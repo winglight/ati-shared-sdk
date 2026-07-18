@@ -7,7 +7,6 @@ import logging
 import traceback
 import uuid
 from datetime import datetime, timezone
-from importlib.util import find_spec
 import os
 from typing import Sequence
 
@@ -15,10 +14,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-if find_spec("app_logging") is not None:
-    from app_logging.context import ContextRequestIdManager
-else:  # pragma: no cover - fallback when executed as part of the src package
-    from src.app_logging.context import ContextRequestIdManager
+from ati_shared_sdk.app_logging.context import ContextRequestIdManager
 from .security import (
     AuthenticatedUser,
     InvalidTokenError,
