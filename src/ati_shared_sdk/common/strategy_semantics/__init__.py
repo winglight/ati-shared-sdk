@@ -1,0 +1,101 @@
+"""Shared deterministic strategy semantics.
+
+This package contains pure calculation helpers that must behave identically
+across Studio simulation, Studio backtest, workflow runtime, and local runners.
+"""
+
+from .indicators import (
+    adx_series,
+    atr_series,
+    hma_series,
+    infer_interval_seconds_from_timestamps,
+    percentile_linear,
+    rsi_series,
+    wma_series,
+)
+from .basic_signal_rules import evaluate_basic_signal_rule
+from .ae_smf import (
+    AeSmfEvaluation,
+    evaluate_ae_smf_liquidity_sweep,
+    supports_ae_smf_semantics,
+)
+from .quadratic_projection import (
+    QuadraticProjectionEvaluation,
+    evaluate_quadratic_projection_signals,
+    supports_quadratic_projection_semantics,
+    weighted_quadratic_projection,
+)
+from .tension_flow_bos import (
+    TensionFlowBosEvaluation,
+    evaluate_tension_flow_bos_signals,
+    supports_tension_flow_bos_semantics,
+)
+from .trend_context import (
+    TrendBiasContext,
+    TrendBiasPoint,
+    compute_trend_bias_series,
+    latest_trend_at_or_before,
+    trend_bias_context_at,
+)
+from .combined_rsi_pivot import (
+    emit_combined_rsi_pivot_reversal_signals,
+    evaluate_combined_rsi_pivot_reversal,
+)
+from .trendtracker import emit_trendtracker_state_machine_signals
+from .volatility_range_gate import evaluate_volatility_range_gate
+from .live_guardrails import (
+    evaluate_live_entry_guardrails,
+    next_allowed_window_start,
+    parse_allowed_windows,
+    resolve_spread_ticks,
+    resolve_total_depth,
+)
+from .signal_rule_engine_dsl import (
+    DSL_VERSION,
+    SIGNAL_RULE_ENGINE_DSL_OPERATORS,
+    SignalRuleEngineDslError,
+    SignalRuleEngineEvaluation,
+    compile_signal_rule_engine_config,
+    evaluate_signal_rule_engine_vectorized,
+)
+
+__all__ = [
+    "TrendBiasContext",
+    "TrendBiasPoint",
+    "AeSmfEvaluation",
+    "QuadraticProjectionEvaluation",
+    "TensionFlowBosEvaluation",
+    "DSL_VERSION",
+    "SIGNAL_RULE_ENGINE_DSL_OPERATORS",
+    "SignalRuleEngineDslError",
+    "SignalRuleEngineEvaluation",
+    "adx_series",
+    "atr_series",
+    "compute_trend_bias_series",
+    "emit_combined_rsi_pivot_reversal_signals",
+    "emit_trendtracker_state_machine_signals",
+    "evaluate_basic_signal_rule",
+    "evaluate_ae_smf_liquidity_sweep",
+    "evaluate_combined_rsi_pivot_reversal",
+    "evaluate_live_entry_guardrails",
+    "evaluate_quadratic_projection_signals",
+    "evaluate_tension_flow_bos_signals",
+    "compile_signal_rule_engine_config",
+    "evaluate_signal_rule_engine_vectorized",
+    "evaluate_volatility_range_gate",
+    "hma_series",
+    "infer_interval_seconds_from_timestamps",
+    "latest_trend_at_or_before",
+    "percentile_linear",
+    "next_allowed_window_start",
+    "parse_allowed_windows",
+    "resolve_spread_ticks",
+    "resolve_total_depth",
+    "rsi_series",
+    "supports_ae_smf_semantics",
+    "supports_quadratic_projection_semantics",
+    "weighted_quadratic_projection",
+    "supports_tension_flow_bos_semantics",
+    "trend_bias_context_at",
+    "wma_series",
+]

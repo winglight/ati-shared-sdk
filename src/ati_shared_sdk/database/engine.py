@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import logging
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from .settings import DatabaseSettings
+
+# SQLAlchemy imports (required for MariaDB/MySQL)
+try:
+    from sqlalchemy.ext.asyncio import AsyncEngine as SQLAlchemyAsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncSession as SQLAlchemyAsyncSession
+    from sqlalchemy.ext.asyncio import create_async_engine as sqlalchemy_create_async_engine
+    from sqlalchemy import event, text
+    SQLALCHEMY_AVAILABLE = True
+except ImportError:  # pragma: no cover - defensive
+    SQLALCHEMY_AVAILABLE = False
+
+
+if SQLALCHEMY_AVAILABLE:
+    def _prepare_sqlalchemy_statement(
+        sql: str, parameters: Sequence | None
+    ) -> tuple[str, Mapping[str, object]]:
+        if parameters is None:
+            return sql, {}
+
+        bound_params: dict[str, object] = {}
+        parts: list[str] = []
+        param_index = 0
+
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            if ch == "?":
+                key = f"param_{param_index}"
+                parts.append(f":{key}")
+                try:
+                    bound_params[key] = parameters[param_index]
+                except IndexError as exc:  # pragma: no cover - defensive
+                    raise ValueError("parameter count does not match placeholders") from exc
+                param_index += 1
+                i += 1
+                continue
+            if ch == "%" and i + 1 < n and sql[i + 1] == "s":
+                key = f"param_{param_index}"
+                parts.append(f":{key}")
+                try:
+                    bound_params[key] = parameters[param_index]
+                except IndexError as exc:  # pragma: no cover - defensive
+                    raise ValueError("parameter count does not match placeholders") from exc
+                param_index += 1
+                i += 2
+                continue
+            parts.append(ch)
+            i += 1
+
+        if param_index != len(parameters):  # pragma: no cover - defensive
+            raise ValueError("parameter count does not match placeholders")
+
+        return "".join(parts), bound_params
+
+
+    @dataclass(slots=True)
+    class AsyncCursorResult:
+        _result: object
+
+        def fetchall(self):
+            return self._result.fetchall()
+
+        def fetchone(self):
+            return self._result.fetchone()
+
+        @property
+        def rowcount(self):
+            return self._result.rowcount
+
+        def mappings(self):
+            return self._result.mappings()
+
+        @property
+        def lastrowid(self) -> int | None:
+            return getattr(self._result, "lastrowid", None)
+
+
+    class AsyncSession:
+        def __init__(self, session: SQLAlchemyAsyncSession):
+            self._session = session
+            self._transaction_finalized = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            if exc_type is None and not self._transaction_finalized:
+                await self._session.commit()
+                self._transaction_finalized = True
+            elif exc_type is not None and not self._transaction_finalized:
+                await self._session.rollback()
+                self._transaction_finalized = True
+            await self._session.close()
+
+        async def execute(self, sql: str, parameters=None):
+            statement = sql
+            bound_parameters: Mapping[str, object] | None = None
+
+            if parameters is None:
+                bound_parameters = {}
+            elif isinstance(parameters, Mapping):
+                bound_parameters = dict(parameters)
+            elif isinstance(parameters, Sequence):
+                statement, bound_parameters = _prepare_sqlalchemy_statement(
+                    sql, list(parameters)
+                )
+            else:  # pragma: no cover - defensive
+                statement, bound_parameters = _prepare_sqlalchemy_statement(sql, [parameters])
+
+            result = await self._session.execute(text(statement), bound_parameters)
+            return AsyncCursorResult(result)
+
+        async def commit(self):
+            await self._session.commit()
+            self._transaction_finalized = True
+
+        async def rollback(self):
+            await self._session.rollback()
+            self._transaction_finalized = True
+
+
+    class AsyncEngine:
+        def __init__(self, engine: SQLAlchemyAsyncEngine):
+            self._engine = engine
+
+        @asynccontextmanager
+        async def begin(self):
+            async with self._engine.begin() as conn:
+                session = AsyncSession(SQLAlchemyAsyncSession(bind=conn))
+                yield session
+
+        def session_factory(self):
+            def _session_factory():
+                session = SQLAlchemyAsyncSession(self._engine)
+                return AsyncSession(session)
+
+            return _session_factory
+
+        async def dispose(self):
+            class _PoolCloseErrorFilter(logging.Filter):
+                def filter(self, record: logging.LogRecord) -> bool:
+                    try:
+                        msg = record.getMessage()
+                    except Exception:
+                        return True
+                    if "Exception closing connection" in msg:
+                        return False
+                    if "unable to perform operation" in msg and "handler is closed" in msg:
+                        return False
+                    return True
+
+            filter_ = _PoolCloseErrorFilter()
+            loggers = (
+                logging.getLogger("sqlalchemy.pool"),
+                logging.getLogger("sqlalchemy.pool.impl.AsyncAdaptedQueuePool"),
+            )
+            for lg in loggers:
+                lg.addFilter(filter_)
+            try:
+                await self._engine.dispose()
+            finally:
+                for lg in loggers:
+                    try:
+                        lg.removeFilter(filter_)
+                    except Exception:
+                        pass
+
+
+def _create_sqlite_connection(dsn: str):  # pragma: no cover - legacy stub
+	raise RuntimeError("SQLite support has been removed; use MariaDB/MySQL instead.")
+
+
+def create_async_engine(settings: DatabaseSettings) -> AsyncEngine:
+	"""Create an async engine for MariaDB/MySQL using SQLAlchemy."""
+
+	dsn = settings.dsn
+
+	if dsn.startswith("sqlite"):
+		raise ValueError("SQLite DSNs are not supported; use MariaDB/MySQL instead.")
+
+	if dsn.startswith(("mariadb://", "mysql://")):
+		if not SQLALCHEMY_AVAILABLE:
+			raise RuntimeError(
+				"SQLAlchemy is required for MariaDB/MySQL connections. "
+				"Please install it with: pip install sqlalchemy aiomysql"
+			)
+
+		if dsn.startswith("mariadb://"):
+			sqlalchemy_dsn = dsn.replace("mariadb://", "mysql+aiomysql://", 1)
+		else:
+			sqlalchemy_dsn = dsn.replace("mysql://", "mysql+aiomysql://", 1)
+
+		sqlalchemy_engine = sqlalchemy_create_async_engine(
+				sqlalchemy_dsn,
+				**settings.engine_options(),
+		)
+		_set_mysql_session_timezone(sqlalchemy_engine)
+
+		return AsyncEngine(sqlalchemy_engine)
+
+	raise ValueError(f"Unsupported DSN: {dsn}")
+
+
+def _set_mysql_session_timezone(sqlalchemy_engine: SQLAlchemyAsyncEngine) -> None:
+    """Keep SQL CURRENT_TIMESTAMP semantics aligned with UTC storage rules."""
+
+    @event.listens_for(sqlalchemy_engine.sync_engine, "connect")
+    def _on_connect(dbapi_connection, connection_record):  # noqa: ANN001, ARG001
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("SET time_zone = '+00:00'")
+        finally:
+            cursor.close()
+
+
+def create_session_factory(engine: AsyncEngine):
+    """Expose a callable producing ``AsyncSession`` instances."""
+
+    return engine.session_factory()
+
+
+__all__ = [
+	"AsyncCursorResult",
+	"AsyncEngine",
+	"AsyncSession",
+	"create_async_engine",
+	"create_session_factory",
+]

@@ -1,0 +1,656 @@
+"""Client compatible with the current IBAsyncClient service-facing surface."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import suppress
+from datetime import datetime
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
+
+import httpx
+
+from ati_shared_sdk.common.trade_update import TradeUpdate
+from ati_shared_sdk.redis_client.manager import RedisClientManager
+from ati_shared_sdk.redis_client.pubsub import PubSubChannel, PubSubListener
+from ati_shared_sdk.shared.service_config import ServiceConfigResolver
+
+from .dto import (
+    AccountSummaryItem,
+    FutureOrderRequest,
+    HistoricalBar,
+    HistoricalTickBidAsk,
+    HistoricalTickLast,
+    OptionOrderRequest,
+    OrderResult,
+    PositionItem,
+    RealTimePrice,
+    StockOrderRequest,
+    TickByTickBidAsk,
+    TickByTickLast,
+    TickByTickMidPoint,
+    dataclass_from_payload,
+    dataclass_to_payload,
+    parse_datetime,
+    trade_update_from_payload,
+)
+from .errors import (
+    BrokerCapabilityError,
+    BrokerConnectionError,
+    BrokerError,
+    BrokerOrderError,
+    options_trading_not_supported,
+)
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+class _RemoteStream:
+    def __init__(
+        self,
+        *,
+        client: "BrokerRunnerClient",
+        stream_id: str,
+        req_id: int | None,
+        listener: PubSubListener,
+        item_cls: type[Any] | None,
+    ) -> None:
+        self._client = client
+        self._stream_id = stream_id
+        self._listener = listener
+        self._item_cls = item_cls
+        self.req_id = req_id
+        self._closed = False
+
+    def __aiter__(self) -> "_RemoteStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        message = await self._listener.__anext__()
+        payload = message.get("payload") if isinstance(message, Mapping) else message
+        if self._item_cls is not None and isinstance(payload, Mapping):
+            return dataclass_from_payload(self._item_cls, payload)
+        return payload
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with suppress(Exception):
+            await self._listener.aclose()
+        with suppress(Exception):
+            await self._client._delete(f"/broker/streams/{self._stream_id}")
+
+
+class BrokerRunnerClient:
+    """REST/pubsub client exposing the broker adapter surface to services."""
+
+    def __init__(
+        self,
+        resolver: ServiceConfigResolver,
+        *,
+        redis_manager: RedisClientManager | None = None,
+        timeout: float = 20.0,
+        market_data_timeout: float | None = None,
+        explicit_channels: Mapping[str, str] | None = None,
+    ) -> None:
+        self._resolver = resolver
+        self._redis_manager = redis_manager
+        self._timeout = timeout
+        self._market_data_timeout = (
+            max(float(market_data_timeout), float(timeout))
+            if market_data_timeout is not None
+            else float(timeout)
+        )
+        self._client: httpx.AsyncClient | None = None
+        self._base_url: str | None = None
+        self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
+        self._position_update_handler: Callable[[list[PositionItem]], Awaitable[None]] | None = None
+        self._account_update_handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None = None
+        self._connection_listeners: list[
+            Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
+        ] = []
+        self._resub_tasks: list[Callable[[], Awaitable[None]]] = []
+        self._resub_lock = asyncio.Lock()
+        self._resub_task: asyncio.Task[None] | None = None
+        self._event_tasks: list[asyncio.Task[None]] = []
+        self._pubsub = PubSubChannel(redis_manager) if redis_manager is not None else None
+        self._explicit_channels = dict(explicit_channels or {})
+
+    @property
+    def is_connected(self) -> bool:
+        return True
+
+    @property
+    def client_id(self) -> int:
+        return 0
+
+    async def start(self) -> None:
+        # Broker Runner owns the underlying broker connection lifecycle.  A
+        # consumer starting its REST/pubsub client must only verify that the
+        # runner is reachable; calling /broker/connect here makes every
+        # dependent service request an IB connection from the runner.
+        await self.ensure_connected()
+        self._ensure_event_tasks()
+
+    async def close(self) -> None:
+        for task in list(self._event_tasks):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._event_tasks.clear()
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
+
+    async def connect(self) -> None:
+        await self._post("/broker/connect", {})
+
+    async def disconnect(self, reason: str | None = None) -> None:
+        await self._post("/broker/disconnect", {"reason": reason})
+
+    async def reconnect(self, *, reason: str | None = None) -> None:
+        await self._post("/broker/reconnect", {"reason": reason})
+
+    async def ensure_connected(self) -> None:
+        await self._get("/broker/connection")
+
+    def connection_state_snapshot(self) -> Mapping[str, Any]:
+        return {"connected": True, "adapter": "broker-runner"}
+
+    async def get_manifest(self) -> Mapping[str, Any]:
+        return await self._get("/broker/manifest")
+
+    async def get_capabilities(self) -> Mapping[str, Any]:
+        return await self._get("/broker/capabilities")
+
+    def set_trade_update_handler(
+        self, handler: Callable[[TradeUpdate], Awaitable[None]] | None
+    ) -> None:
+        self._trade_update_handler = handler
+        self._ensure_event_tasks()
+
+    def set_position_update_handler(
+        self, handler: Callable[[list[PositionItem]], Awaitable[None]] | None
+    ) -> None:
+        self._position_update_handler = handler
+        self._ensure_event_tasks()
+
+    def set_account_update_handler(
+        self, handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None
+    ) -> None:
+        self._account_update_handler = handler
+        self._ensure_event_tasks()
+
+    def add_connection_listener(
+        self, listener: Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
+    ) -> None:
+        self._connection_listeners.append(listener)
+        self._ensure_event_tasks()
+
+    def remove_connection_listener(
+        self, listener: Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
+    ) -> None:
+        with suppress(ValueError):
+            self._connection_listeners.remove(listener)
+
+    def add_resub_task(self, coro_factory: Callable[[], Awaitable[None]]) -> None:
+        self._resub_tasks.append(coro_factory)
+
+    async def get_account_summary(self, account: str | None = None) -> list[AccountSummaryItem]:
+        payload = await self._get("/broker/account/summary", params={"account": account})
+        return [dataclass_from_payload(AccountSummaryItem, item) for item in payload]
+
+    async def get_account_pnl(
+        self,
+        account: str | None = None,
+        *,
+        model_code: str | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, float | None] | None:
+        return await self._get(
+            "/broker/account/pnl",
+            params={"model_code": model_code, "timeout": timeout},
+        )
+
+    async def get_positions(self) -> list[PositionItem]:
+        payload = await self._get("/broker/account/positions")
+        return [dataclass_from_payload(PositionItem, item) for item in payload]
+
+    async def place_stock_order(self, request: StockOrderRequest) -> OrderResult:
+        return dataclass_from_payload(
+            OrderResult,
+            await self._post("/broker/orders/stock", dataclass_to_payload(request)),
+        )
+
+    async def place_future_order(self, request: FutureOrderRequest) -> OrderResult:
+        return dataclass_from_payload(
+            OrderResult,
+            await self._post("/broker/orders/future", dataclass_to_payload(request)),
+        )
+
+    async def place_option_order(self, request: OptionOrderRequest) -> OrderResult:
+        return dataclass_from_payload(
+            OrderResult,
+            await self._post("/broker/orders/option", dataclass_to_payload(request)),
+        )
+
+    async def cancel_order(self, order_id: int | str) -> None:
+        await self._post(f"/broker/orders/{order_id}/cancel", {})
+
+    async def request_open_orders(self) -> list[TradeUpdate]:
+        payload = await self._get("/broker/orders/open")
+        return [trade_update_from_payload(item) for item in payload]
+
+    async def request_executions(self, since: datetime | str | None = None) -> list[TradeUpdate]:
+        payload = await self._get("/broker/orders/executions", params={"since": since})
+        return [trade_update_from_payload(item) for item in payload]
+
+    async def request_completed_orders(self) -> list[TradeUpdate]:
+        payload = await self._get("/broker/orders/completed")
+        return [trade_update_from_payload(item) for item in payload]
+
+    async def qualify_contract(self, contract: Mapping[str, Any] | Any) -> dict[str, Any] | Any:
+        payload = await self._post("/broker/contracts/qualify", _contract_payload(contract))
+        return _contract_result(payload, like=contract)
+
+    async def request_contract_details(self, contract: Mapping[str, Any] | Any) -> list[dict[str, Any]]:
+        return await self._post("/broker/contracts/details", _contract_payload(contract))
+
+    async def request_option_parameters(
+        self, *, symbol: str, con_id: int, sec_type: str = "STK", exchange: str = ""
+    ) -> list[dict[str, Any]]:
+        raise options_trading_not_supported()
+
+    async def request_scanner_parameters(self) -> str:
+        payload = await self._get("/broker/scanner/parameters")
+        return str(payload.get("xml", ""))
+
+    async def request_scanner_data(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        tag_filters: Any = None,
+        stream_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self._post(
+            "/broker/scanner/data",
+            {
+                "payload": dict(payload),
+                "tag_filters": tag_filters,
+                "stream_seconds": stream_seconds,
+            },
+        )
+
+    async def request_market_snapshot(
+        self,
+        contract: Mapping[str, Any] | Any,
+        *,
+        generic_tick_list: str = "",
+        snapshot_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._post(
+            "/broker/market/snapshot",
+            {
+                "contract": _contract_payload(contract),
+                "generic_tick_list": generic_tick_list,
+                "snapshot_timeout": snapshot_timeout,
+            },
+        )
+
+    async def request_option_snapshot(
+        self, contract: Mapping[str, Any] | Any, *, snapshot_timeout: float | None = None
+    ) -> dict[str, Any]:
+        raise options_trading_not_supported()
+
+    async def request_option_greeks(
+        self, contract: Mapping[str, Any] | Any, *, snapshot_timeout: float | None = None
+    ) -> dict[str, Any]:
+        raise options_trading_not_supported()
+
+    async def get_historical_data(
+        self,
+        contract: Mapping[str, Any] | Any,
+        *,
+        end_datetime: datetime | str | None = None,
+        duration: str = "1 D",
+        bar_size: str = "1 min",
+        what_to_show: str = "TRADES",
+        use_rth: bool = True,
+    ) -> list[HistoricalBar]:
+        payload = await self._post(
+            "/broker/market/historical-bars",
+            {
+                "contract": _contract_payload(contract),
+                "end_datetime": _datetime_payload(end_datetime),
+                "duration": duration,
+                "bar_size": bar_size,
+                "what_to_show": what_to_show,
+                "use_rth": use_rth,
+            },
+            timeout=self._market_data_timeout,
+        )
+        return [dataclass_from_payload(HistoricalBar, item) for item in payload]
+
+    async def get_historical_ticks(
+        self,
+        contract: Mapping[str, Any] | Any,
+        *,
+        start_datetime: datetime | str | None = None,
+        end_datetime: datetime | str | None = None,
+        number_of_ticks: int = 1000,
+        what_to_show: str = "MIDPOINT",
+        use_rth: bool = False,
+        ignore_size: bool = False,
+    ) -> list[HistoricalTickBidAsk | HistoricalTickLast]:
+        payload = await self._post(
+            "/broker/market/historical-ticks",
+            {
+                "contract": _contract_payload(contract),
+                "start_datetime": _datetime_payload(start_datetime),
+                "end_datetime": _datetime_payload(end_datetime),
+                "number_of_ticks": number_of_ticks,
+                "what_to_show": what_to_show,
+                "use_rth": use_rth,
+                "ignore_size": ignore_size,
+            },
+            timeout=self._market_data_timeout,
+        )
+        result: list[HistoricalTickBidAsk | HistoricalTickLast] = []
+        for item in payload:
+            if "bid_price" in item:
+                result.append(dataclass_from_payload(HistoricalTickBidAsk, item))
+            else:
+                result.append(dataclass_from_payload(HistoricalTickLast, item))
+        return result
+
+    async def stream_historical_bars(
+        self,
+        contract: Mapping[str, Any] | Any,
+        *,
+        end_datetime: datetime | str | None = None,
+        duration: str = "1 D",
+        bar_size: str = "1 min",
+        what_to_show: str = "TRADES",
+        use_rth: bool = True,
+        keep_up_to_date: bool = True,
+        emit_history: bool = False,
+    ) -> AsyncIterator[HistoricalBar]:
+        handle = await self._post(
+            "/broker/streams/historical-bars",
+            {
+                "contract": _contract_payload(contract),
+                "end_datetime": _datetime_payload(end_datetime),
+                "duration": duration,
+                "bar_size": bar_size,
+                "what_to_show": what_to_show,
+                "use_rth": use_rth,
+                "keep_up_to_date": keep_up_to_date,
+                "emit_history": emit_history,
+            },
+            timeout=self._market_data_timeout,
+        )
+        return await self._remote_stream(handle, HistoricalBar)
+
+    async def stream_real_time_price(
+        self, contract: Mapping[str, Any] | Any, *, snapshot: bool = False
+    ) -> AsyncIterator[RealTimePrice]:
+        handle = await self._post(
+            "/broker/streams/realtime-price",
+            {"contract": _contract_payload(contract), "snapshot": snapshot},
+            timeout=self._market_data_timeout,
+        )
+        return await self._remote_stream(handle, RealTimePrice)
+
+    async def stream_tick_by_tick_data(
+        self,
+        contract: Mapping[str, Any] | Any,
+        *,
+        tick_type: str = "BidAsk",
+        number_of_ticks: int = 0,
+        ignore_size: bool = False,
+    ) -> AsyncIterator[TickByTickBidAsk | TickByTickLast | TickByTickMidPoint]:
+        handle = await self._post(
+            "/broker/streams/tick-by-tick",
+            {
+                "contract": _contract_payload(contract),
+                "tick_type": tick_type,
+                "number_of_ticks": number_of_ticks,
+                "ignore_size": ignore_size,
+            },
+            timeout=self._market_data_timeout,
+        )
+        return await self._remote_stream(handle, None)
+
+    async def stream_market_depth(self, contract: Mapping[str, Any] | Any, *, depth: int | None = None):
+        await self._post("/broker/streams/dom", {"contract": _contract_payload(contract), "depth": depth})
+
+    async def _remote_stream(self, handle: Mapping[str, Any], item_cls: type[Any] | None):
+        if self._pubsub is None:
+            raise BrokerConnectionError("Redis pub/sub is required for broker runner streams")
+        listener = await self._pubsub.listen(str(handle["channel"]))
+        return _RemoteStream(
+            client=self,
+            stream_id=str(handle["stream_id"]),
+            req_id=handle.get("req_id"),
+            listener=listener,
+            item_cls=item_cls,
+        )
+
+    def _ensure_event_tasks(self) -> None:
+        if self._pubsub is None:
+            return
+        if self._event_tasks:
+            return
+        channels = {
+            "trade_updates": self._channel("trade_updates", "broker_runner.trade_updates"),
+            "account_summaries": self._channel("account_summaries", "broker_runner.account_summaries"),
+            "position_snapshots": self._channel("position_snapshots", "broker_runner.position_snapshots"),
+            "connection_state": self._channel("connection_state", "broker_runner.connection_state"),
+        }
+        self._event_tasks.append(asyncio.create_task(self._listen_trade_updates(channels["trade_updates"])))
+        self._event_tasks.append(asyncio.create_task(self._listen_account_summaries(channels["account_summaries"])))
+        self._event_tasks.append(asyncio.create_task(self._listen_positions(channels["position_snapshots"])))
+        self._event_tasks.append(asyncio.create_task(self._listen_connection(channels["connection_state"])))
+
+    async def _listen_trade_updates(self, channel: str) -> None:
+        listener = await self._pubsub.listen(channel)  # type: ignore[union-attr]
+        async for message in listener:
+            handler = self._trade_update_handler
+            if handler is not None and isinstance(message, Mapping):
+                await handler(trade_update_from_payload(message))
+
+    async def _listen_account_summaries(self, channel: str) -> None:
+        listener = await self._pubsub.listen(channel)  # type: ignore[union-attr]
+        async for message in listener:
+            handler = self._account_update_handler
+            if handler is None or not isinstance(message, Mapping):
+                continue
+            raw_summary = message.get("summary") or []
+            items = [
+                dataclass_from_payload(AccountSummaryItem, item)
+                for item in raw_summary
+                if isinstance(item, Mapping)
+            ]
+            if items:
+                await handler(items)
+
+    async def _listen_positions(self, channel: str) -> None:
+        listener = await self._pubsub.listen(channel)  # type: ignore[union-attr]
+        async for message in listener:
+            handler = self._position_update_handler
+            if handler is None or not isinstance(message, Mapping):
+                continue
+            raw_positions = message.get("positions") or []
+            positions = [
+                dataclass_from_payload(PositionItem, item)
+                for item in raw_positions
+                if isinstance(item, Mapping)
+            ]
+            await handler(positions)
+
+    async def _listen_connection(self, channel: str) -> None:
+        listener = await self._pubsub.listen(channel)  # type: ignore[union-attr]
+        async for message in listener:
+            if not isinstance(message, Mapping):
+                continue
+            state = str(message.get("state") or "")
+            for listener_cb in list(self._connection_listeners):
+                result = listener_cb(state, message)
+                if asyncio.iscoroutine(result):
+                    await result
+            if state in {"connected", "restored"}:
+                self._schedule_resubscribe(reason=f"connection_state:{state}")
+
+    def _schedule_resubscribe(self, *, reason: str) -> None:
+        if not self._resub_tasks:
+            return
+        task = self._resub_task
+        if task is not None and not task.done():
+            return
+        self._resub_task = asyncio.create_task(
+            self._resubscribe_after_reconnect(reason=reason),
+            name="broker_runner_client.resubscribe",
+        )
+
+    async def _resubscribe_after_reconnect(self, *, reason: str) -> None:
+        async with self._resub_lock:
+            for fn in list(self._resub_tasks):
+                try:
+                    await fn()
+                except Exception as exc:  # pragma: no cover - subscription failure
+                    LOGGER.error(
+                        "Broker runner resubscribe task failed: %r",
+                        exc,
+                        extra={"event": "broker_runner_client.resubscribe_failed", "reason": reason},
+                    )
+
+    def _channel(self, key: str, default: str) -> str:
+        return self._explicit_channels.get(key) or self._resolver.current.channel(key, default) or default
+
+    async def _get(self, path: str, *, params: Mapping[str, Any] | None = None) -> Any:
+        client = await self._ensure_client()
+        response = await client.get(path, params=_filter_params(params))
+        return self._handle_response(response)
+
+    async def _post(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        client = await self._ensure_client()
+        response = await client.post(
+            path,
+            json=dataclass_to_payload(payload),
+            timeout=timeout if timeout is not None else self._timeout,
+        )
+        return self._handle_response(response)
+
+    async def _delete(self, path: str) -> Any:
+        client = await self._ensure_client()
+        response = await client.delete(path)
+        return self._handle_response(response)
+
+    async def _ensure_client(self) -> httpx.AsyncClient:
+        config = await self._resolver.resolve()
+        base_url = config.base_url
+        if not base_url:
+            raise BrokerConnectionError("Broker runner base URL is not configured")
+        if self._client is not None and self._base_url == base_url:
+            return self._client
+        if self._client is not None:
+            await self._client.aclose()
+        self._base_url = base_url
+        self._client = httpx.AsyncClient(base_url=base_url, timeout=self._timeout)
+        return self._client
+
+    @staticmethod
+    def _handle_response(response: httpx.Response) -> Any:
+        if response.status_code < 400:
+            return response.json()
+        try:
+            payload = response.json()
+        except Exception:
+            payload = {"message": response.text}
+        detail = payload.get("detail", payload) if isinstance(payload, Mapping) else payload
+        message = detail.get("message") if isinstance(detail, Mapping) else str(detail)
+        code = detail.get("code") if isinstance(detail, Mapping) else None
+        details = {"status_code": response.status_code, "payload": payload}
+        text = str(message or "Broker runner request failed")
+        if code in {
+            "dom_not_supported",
+            "options_trading_not_supported",
+            "unsupported_broker_capability",
+        } or (isinstance(code, str) and code.endswith("_not_supported")):
+            raise BrokerCapabilityError(text, code=str(code), details=details)
+        # A broker-runner 503 means the runner is reachable but its upstream
+        # broker session is not.  Preserve that distinction for callers so a
+        # temporary IB disconnect is surfaced as 503, rather than being
+        # treated as a contract/business failure (or an unhandled 500).
+        if response.status_code == 503 or code == "broker_connection_error":
+            raise BrokerConnectionError(text, details=details)
+        if isinstance(code, str) and ("order" in code or response.status_code == 400):
+            raise BrokerOrderError(text, code=code, details=details)
+        if isinstance(code, str):
+            raise BrokerError(text, code=code, details=details)
+        raise BrokerConnectionError(text, details=details)
+
+
+def _filter_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {key: value for key, value in (params or {}).items() if value is not None}
+
+
+def _datetime_payload(value: datetime | str | None) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _contract_payload(contract: Mapping[str, Any] | Any) -> dict[str, Any]:
+    if isinstance(contract, Mapping):
+        return {str(key): dataclass_to_payload(value) for key, value in contract.items()}
+    fields = (
+        "conId",
+        "symbol",
+        "secType",
+        "exchange",
+        "primaryExchange",
+        "currency",
+        "localSymbol",
+        "tradingClass",
+        "lastTradeDateOrContractMonth",
+        "strike",
+        "right",
+        "multiplier",
+        "includeExpired",
+        "secIdType",
+        "secId",
+    )
+    payload: dict[str, Any] = {}
+    for field in fields:
+        value = getattr(contract, field, None)
+        if value not in (None, ""):
+            payload[field] = dataclass_to_payload(value)
+    return payload
+
+
+def _contract_result(payload: Any, *, like: Any) -> Any:
+    if isinstance(like, Mapping) or not isinstance(payload, Mapping):
+        return payload
+    try:
+        from ib_async import Contract
+    except Exception:
+        return payload
+    allowed = set(getattr(Contract, "__dataclass_fields__", {}) or {})
+    values = {key: value for key, value in payload.items() if key in allowed}
+    try:
+        return Contract.create(**values)
+    except Exception:
+        try:
+            return Contract(**values)
+        except Exception:
+            return payload

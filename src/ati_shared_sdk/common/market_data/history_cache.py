@@ -1,0 +1,165 @@
+"""Shared Redis history bar cache helpers."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+from ati_shared_sdk.redis_client.manager import RedisClientManager
+from ati_shared_sdk.redis_client.serialization import deserialize_message
+
+_BAR_KEY_PREFIX = "market:history_cache:bars"
+_TIMEFRAME_ALIAS_PATTERN = re.compile(
+    r"^\s*(?:bar_)?(?P<value>\d+)\s*(?P<unit>[a-zA-Z]+)\s*$"
+)
+
+
+def normalize_history_cache_timeframe(value: str | None) -> str | None:
+    if value is None:
+        return None
+    token = value.strip()
+    if not token:
+        return None
+    if token.lower().startswith("bar_"):
+        token = token[4:].strip()
+    match = _TIMEFRAME_ALIAS_PATTERN.match(token)
+    if not match:
+        return None
+    unit_token = match.group("unit")
+    if unit_token == "M":
+        unit = "mo"
+    else:
+        unit = {
+            "s": "s",
+            "sec": "s",
+            "secs": "s",
+            "second": "s",
+            "seconds": "s",
+            "m": "m",
+            "min": "m",
+            "mins": "m",
+            "minute": "m",
+            "minutes": "m",
+            "h": "h",
+            "hr": "h",
+            "hrs": "h",
+            "hour": "h",
+            "hours": "h",
+            "d": "d",
+            "day": "d",
+            "days": "d",
+            "w": "w",
+            "week": "w",
+            "weeks": "w",
+            "mo": "mo",
+            "mon": "mo",
+            "month": "mo",
+            "months": "mo",
+            "y": "y",
+            "yr": "y",
+            "year": "y",
+            "years": "y",
+        }.get(unit_token.lower())
+    if unit is None:
+        return None
+    return f"bar_{match.group('value')}{unit}"
+
+
+def history_cache_target_key(symbol: str, timeframe: str) -> str:
+    return f"{symbol.strip().upper()}:{timeframe.strip().lower()}"
+
+
+def history_cache_bar_key(symbol: str, timeframe: str) -> str:
+    normalized_timeframe = normalize_history_cache_timeframe(timeframe) or timeframe
+    return f"{_BAR_KEY_PREFIX}:{history_cache_target_key(symbol, normalized_timeframe)}"
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _normalise_bar(record: Mapping[str, Any], *, symbol: str) -> dict[str, Any] | None:
+    timestamp = _parse_timestamp(record.get("timestamp") or record.get("time"))
+    if timestamp is None:
+        return None
+    try:
+        normalised = {
+            "symbol": str(record.get("symbol") or symbol).strip().upper(),
+            "timestamp": timestamp.isoformat(),
+            "time": timestamp.isoformat(),
+            "open": float(record.get("open")),
+            "high": float(record.get("high")),
+            "low": float(record.get("low")),
+            "close": float(record.get("close")),
+            "volume": float(record.get("volume") or 0.0),
+        }
+        for key in ("start", "end", "timeframe", "interval", "is_closed"):
+            if key in record:
+                normalised[key] = record[key]
+        return normalised
+    except (TypeError, ValueError):
+        return None
+
+
+class RedisHistoryBarCache:
+    """Read historical bars written by the market-data history cache."""
+
+    def __init__(self, redis_manager: RedisClientManager | None) -> None:
+        self._redis_manager = redis_manager
+
+    async def read_bars(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._redis_manager is None:
+            return []
+        normalized_symbol = symbol.strip().upper()
+        normalized_timeframe = normalize_history_cache_timeframe(timeframe)
+        if not normalized_symbol or normalized_timeframe is None:
+            return []
+        client = await self._redis_manager.get_client()
+
+        key = history_cache_bar_key(normalized_symbol, normalized_timeframe)
+        slice_start = -max(1, int(limit)) if limit is not None and int(limit) > 0 else 0
+        payloads = await client.lrange(key, slice_start, -1)
+
+        start_utc = _parse_timestamp(start) if start is not None else None
+        end_utc = _parse_timestamp(end) if end is not None else None
+        bars: list[dict[str, Any]] = []
+        for payload in payloads or []:
+            try:
+                decoded = deserialize_message(payload)
+            except Exception:
+                continue
+            if not isinstance(decoded, Mapping):
+                continue
+            normalised = _normalise_bar(decoded, symbol=normalized_symbol)
+            if normalised is None:
+                continue
+            timestamp = _parse_timestamp(normalised["timestamp"])
+            if timestamp is None:
+                continue
+            if start_utc is not None and timestamp < start_utc:
+                continue
+            if end_utc is not None and timestamp > end_utc:
+                continue
+            bars.append(normalised)
+        bars.sort(key=lambda item: item["timestamp"])
+        if limit is not None and int(limit) > 0:
+            return bars[-int(limit) :]
+        return bars

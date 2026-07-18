@@ -1,0 +1,500 @@
+"""Risk/Exit Engine SPEC V2 template registry and validation helpers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ati_shared_sdk.common.risk_runtime import SUPPORTED_RUNTIME_RISK_RULE_TYPES
+from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec, StrategySpecDocument
+
+
+_EE_RULES: dict[str, dict[str, Any]] = {
+    "hard_stop.fixed_points": {"layer": "risk", "type": "hardStop"},
+    "hard_stop.percent": {"layer": "risk", "type": "hardStop"},
+    "hard_stop.atr_multiple": {"layer": "risk", "type": "hardStop"},
+    "max_unrealized_loss.points": {"layer": "risk", "type": "maxUnrealizedLoss"},
+    "time_stop.not_profitable": {"layer": "risk", "type": "timeStop"},
+    "stale_data.freeze_or_exit": {"layer": "risk", "type": "staleDataExit"},
+    "take_profit.rr": {"layer": "profit", "type": "takeProfit"},
+    "take_profit.percent": {"layer": "profit", "type": "takeProfit"},
+    "partial_take_profit.rr_ladder": {"layer": "profit", "type": "partialTakeProfit"},
+    "break_even.after_rr": {"layer": "profit", "type": "breakEven"},
+    "trailing_stop.atr": {"layer": "profit", "type": "trailingStop"},
+    "profit_giveback.percent": {"layer": "profit", "type": "profitGiveback"},
+    "reverse_signal.reduce_then_close": {"layer": "state", "type": "reverseSignal"},
+    "trend_invalidation.close_confirmed": {"layer": "state", "type": "trendInvalidation"},
+    "emergency_exit.engine_or_order_error": {"layer": "state", "type": "emergencyExit"},
+}
+
+_RISK_RULES: set[str] = set(SUPPORTED_RUNTIME_RISK_RULE_TYPES)
+_FUTURE_ASSET_CLASS_MARKERS = frozenset({"FUT", "FUTURE", "FUTURES", "FOP", "FUTOPT"})
+_STOCK_ASSET_CLASS_MARKERS = frozenset({"STK", "STOCK", "STOCKS", "EQUITY", "EQUITIES", "ETF"})
+_INDEX_FUTURE_ROOTS = frozenset({"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"})
+
+
+class SpecValidationIssue(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    severity: Literal["error", "warning"]
+    path: str
+    message: str
+
+
+@dataclass(frozen=True)
+class EETemplate:
+    template_id: str
+    rules: tuple[str, ...]
+    params: dict[str, Any]
+
+
+EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
+    "ee_template.scalping_fixed_rr": EETemplate(
+        template_id="ee_template.scalping_fixed_rr",
+        rules=("hard_stop.fixed_points", "take_profit.rr", "time_stop.not_profitable", "stale_data.freeze_or_exit"),
+        params={"timeframe": "1m", "hardStopPoints": 8, "takeProfitRR": 1.5, "maxHoldingBars": 8},
+    ),
+    "ee_template.intraday_trend_atr_trailing": EETemplate(
+        template_id="ee_template.intraday_trend_atr_trailing",
+        rules=(
+            "hard_stop.atr_multiple",
+            "take_profit.rr",
+            "break_even.after_rr",
+            "trailing_stop.atr",
+            "profit_giveback.percent",
+            "stale_data.freeze_or_exit",
+        ),
+        params={
+            "timeframe": "5m",
+            "atrPeriod": 14,
+            "hardStopAtr": 2.0,
+            "takeProfitRR": 2.0,
+            "breakEvenAtRR": 1.0,
+            "trailActivateAtRR": 1.5,
+            "trailAtr": 2.0,
+            "maxGivebackPercent": 45,
+            "minMfeAtrMultiple": 1.0,
+        },
+    ),
+    "ee_template.breakout_partial_profit": EETemplate(
+        template_id="ee_template.breakout_partial_profit",
+        rules=("hard_stop.atr_multiple", "take_profit.rr", "partial_take_profit.rr_ladder", "break_even.after_rr", "trailing_stop.atr"),
+        params={
+            "hardStopAtr": 1.8,
+            "takeProfitRR": 2.0,
+            "partialLevels": [{"atRR": 1.25, "closePercent": 0.33}, {"atRR": 2.0, "closePercent": 0.33}],
+            "breakEvenAtRR": 1.0,
+            "trailActivateAtRR": 2.0,
+            "trailAtr": 2.5,
+        },
+    ),
+    "ee_template.mean_reversion_time_stop": EETemplate(
+        template_id="ee_template.mean_reversion_time_stop",
+        rules=("hard_stop.fixed_points", "take_profit.rr", "time_stop.not_profitable", "profit_giveback.percent"),
+        params={
+            "hardStopPoints": 15,
+            "takeProfitRR": 1.2,
+            "maxHoldingBars": 10,
+            "maxGivebackPercent": 35,
+            "minMfeAtrMultiple": 1.0,
+        },
+    ),
+    "ee_template.news_event_emergency": EETemplate(
+        template_id="ee_template.news_event_emergency",
+        rules=(
+            "hard_stop.fixed_points",
+            "max_unrealized_loss.points",
+            "stale_data.freeze_or_exit",
+            "emergency_exit.engine_or_order_error",
+        ),
+        params={"hardStopPoints": 20, "maxLossPoints": 30, "maxDataAgeSeconds": 10},
+    ),
+}
+
+
+def get_ee_template_registry() -> dict[str, EETemplate]:
+    return dict(EE_TEMPLATE_REGISTRY)
+
+
+def get_ee_rule_registry() -> dict[str, dict[str, Any]]:
+    return {rule_id: dict(metadata) for rule_id, metadata in _EE_RULES.items()}
+
+
+def get_risk_rule_registry() -> set[str]:
+    return set(_RISK_RULES)
+
+
+def resolve_default_max_symbol_position(*, asset_class: str | None = None, symbols: list[str] | None = None) -> int:
+    normalized_asset_class = str(asset_class or "").strip().upper()
+    asset_tokens = {item for item in normalized_asset_class.replace("-", "_").replace("/", "_").split("_") if item}
+    if normalized_asset_class in _FUTURE_ASSET_CLASS_MARKERS or asset_tokens.intersection(_FUTURE_ASSET_CLASS_MARKERS):
+        return 2
+    if normalized_asset_class in _STOCK_ASSET_CLASS_MARKERS or asset_tokens.intersection(_STOCK_ASSET_CLASS_MARKERS):
+        return 100
+    normalized_symbols = [str(item).strip().upper() for item in symbols or [] if str(item).strip()]
+    sorted_future_roots = sorted(_INDEX_FUTURE_ROOTS, key=len, reverse=True)
+    if any(any(symbol == root or symbol.startswith(root) for root in sorted_future_roots) for symbol in normalized_symbols):
+        return 2
+    return 100
+
+
+def build_minimal_risk_management_spec(
+    *,
+    workflow_id: str | None = None,
+    strategy_id: str | None = None,
+    symbols: list[str] | None = None,
+    asset_class: str | None = None,
+) -> dict[str, Any]:
+    normalized_symbols = [str(item).strip().upper() for item in symbols or [] if str(item).strip()]
+    max_symbol_position = resolve_default_max_symbol_position(asset_class=asset_class, symbols=normalized_symbols)
+    return {
+        "schemaVersion": "risk.v2",
+        "riskSpecId": f"risk.{strategy_id or workflow_id or 'workflow'}.minimal_guardrails",
+        "enabled": True,
+        "mode": "strategy_first",
+        "scope": "strategy",
+        "target": {
+            "workflowId": workflow_id,
+            "strategyId": strategy_id or workflow_id,
+            "symbols": normalized_symbols,
+            "assetClass": asset_class,
+        },
+        "rules": {
+            "preEntry": [
+                {
+                    "ruleId": "daily_trade_limit.default",
+                    "type": "daily_trade_limit",
+                    "enabled": True,
+                    "params": {"maxTradesPerDay": 5},
+                },
+                {
+                    "ruleId": "market_close_protection.default",
+                    "type": "market_close_protection",
+                    "enabled": False,
+                    "params": {
+                        "sessions": [],
+                        "timezone": "",
+                        "marketCloseTime": "",
+                        "marketReopenTime": "",
+                        "noEntryBeforeCloseMinutes": 60,
+                        "forceCloseBeforeCloseMinutes": 30,
+                        "forceClosePosition": True,
+                    },
+                }
+            ],
+            "order": [
+                {
+                    "ruleId": "max_order_quantity.default",
+                    "type": "max_order_quantity",
+                    "enabled": True,
+                    "params": {"maxQuantity": 1},
+                }
+            ],
+            "position": [
+                {
+                    "ruleId": "max_symbol_position.default",
+                    "type": "max_symbol_position",
+                    "enabled": True,
+                    "params": {"maxSymbolPosition": max_symbol_position},
+                }
+            ],
+            "account": [],
+        },
+        "arbitration": {"decisionPolicy": "most_restrictive", "blockOnCritical": True},
+        "telemetry": {"emitDecisionTrace": True, "emitRuleBreakdown": True},
+    }
+
+
+def build_default_order_spec() -> dict[str, Any]:
+    return {
+        "schemaVersion": "order.v2",
+        "enabled": True,
+        "mode": "paper_or_research_only",
+        "defaults": {
+            "orderType": "limit",
+            "timeInForce": "DAY",
+            "allowLiveOrders": False,
+            "requiresHumanReview": True,
+        },
+        "capabilities": {
+            "allowedOrderTypes": ["MKT", "LMT"],
+            "brokerSupportsStopOrders": False,
+            "brokerSupportsTakeProfitOrders": False,
+        },
+        "riskGuards": {"maxSlippageTicks": 1, "rejectIfStaleQuoteSeconds": 10},
+        "exitProtection": {
+            "enabled": True,
+            "scope": "strategy_symbol_position",
+            "tickSize": 0.25,
+            "trigger": {
+                "mode": "pre_cross",
+                "priceSource": "bid_ask",
+                "preExitTicks": 4,
+                "staleQuoteRejectMs": 1000,
+            },
+            "execution": {
+                "primaryOrderType": "LMT",
+                "limitPolicy": "marketable_limit",
+                "maxInitialSlippageTicks": 8,
+                "retry": {
+                    "enabled": True,
+                    "timeoutMs": 400,
+                    "maxAttempts": 3,
+                    "widenTicksPerAttempt": 4,
+                    "cancelBeforeReplace": True,
+                },
+                "marketFallback": {
+                    "enabled": False,
+                    "requiresHumanReview": False,
+                    "afterAttempts": 3,
+                    "afterElapsedMs": 1500,
+                },
+            },
+            "failurePolicy": {
+                "freezeNewEntriesUntilFlat": True,
+                "emitAuditEvent": True,
+                "blockOnMissingQuote": True,
+                "blockOnUnsupportedOrderType": True,
+            },
+            "telemetry": {"emitExecutionTrace": True, "emitAttemptEvents": True},
+        },
+    }
+
+
+def build_strategy_exit_engine_spec(
+    *,
+    workflow_id: str | None = None,
+    strategy_id: str | None = None,
+    symbols: list[str] | None = None,
+    timeframe: str | None = None,
+    hard_stop_points: float | None = 10,
+    take_profit_rr: float | None = 2.0,
+) -> ExitEngineSpec:
+    normalized_symbols = [str(item).strip().upper() for item in symbols or [] if str(item).strip()]
+    rules: dict[str, list[dict[str, Any]]] = {
+        "risk": [
+            {
+                "ruleId": "hard_stop.fixed_points",
+                "layer": "risk",
+                "type": "hardStop",
+                "enabled": True,
+                "params": {"mode": "fixed_points", "value": hard_stop_points or 10, "unit": "points", "orderType": "stop_market", "triggerMode": "realtime_price", "orderLink": "broker_side_oco_preferred"},
+            }
+        ],
+        "profit": [
+            {
+                "ruleId": "take_profit.rr",
+                "layer": "profit",
+                "type": "takeProfit",
+                "enabled": True,
+                "params": {"mode": "risk_reward", "rr": take_profit_rr or 2.0, "action": "exit_position", "orderType": "limit", "triggerMode": "realtime_price", "orderLink": "broker_side_oco_preferred"},
+            }
+        ],
+        "state": [],
+    }
+    return ExitEngineSpec.model_validate(
+        {
+            "schemaVersion": "ee.v2",
+            "eeSpecId": f"ee.{strategy_id or workflow_id or 'workflow'}.layered_v2",
+            "enabled": True,
+            "mode": "strategy_first",
+            "strategyEESpec": {
+                "scope": "strategy_position",
+                "target": {
+                    "workflowId": workflow_id,
+                    "strategyId": strategy_id or workflow_id,
+                    "symbols": normalized_symbols,
+                    "positionScope": "strategy_symbol_position",
+                },
+                "runtime": {
+                    "evaluationFrequency": "on_bar_close",
+                    "timeframe": timeframe,
+                    "priceSource": "last",
+                    "allowIntrabarRiskExit": True,
+                    "allowIntrabarProfitUpdate": False,
+                },
+                "layers": rules,
+                "arbitration": {
+                    "decisionPolicy": "highest_priority",
+                    "profitLayerMayOnlyTightenRisk": True,
+                    "oneCloseActionPerEvaluation": True,
+                },
+                "telemetry": {"emitDecisionTrace": True, "emitStateSnapshot": True},
+            },
+        }
+    )
+
+
+def build_percent_exit_engine_spec(
+    *,
+    workflow_id: str | None = None,
+    strategy_id: str | None = None,
+    symbols: list[str] | None = None,
+    timeframe: str | None = None,
+    stop_loss_pct: float | None = None,
+    take_profit_pct: float | None = None,
+) -> ExitEngineSpec:
+    normalized_symbols = [str(item).strip().upper() for item in symbols or [] if str(item).strip()]
+    return ExitEngineSpec.model_validate(
+        {
+            "schemaVersion": "ee.v2",
+            "eeSpecId": f"ee.{strategy_id or workflow_id or 'workflow'}.fixed_percent_v2",
+            "enabled": True,
+            "mode": "strategy_first",
+            "strategyEESpec": {
+                "scope": "strategy_position",
+                "target": {
+                    "workflowId": workflow_id,
+                    "strategyId": strategy_id or workflow_id,
+                    "symbols": normalized_symbols,
+                    "positionScope": "strategy_symbol_position",
+                },
+                "runtime": {
+                    "evaluationFrequency": "on_bar_close",
+                    "timeframe": timeframe,
+                    "priceSource": "last",
+                    "allowIntrabarRiskExit": True,
+                    "allowIntrabarProfitUpdate": False,
+                },
+                "layers": {
+                    "risk": [
+                        {
+                            "ruleId": "hard_stop.percent",
+                            "layer": "risk",
+                            "type": "hardStop",
+                            "enabled": True,
+                            "params": {"mode": "percent", "value": stop_loss_pct or 0.005, "unit": "pct", "orderType": "stop_market", "triggerMode": "realtime_price", "orderLink": "broker_side_oco_preferred"},
+                        }
+                    ],
+                    "profit": [
+                        {
+                            "ruleId": "take_profit.percent",
+                            "layer": "profit",
+                            "type": "takeProfit",
+                            "enabled": True,
+                            "params": {"mode": "percent", "value": take_profit_pct or 0.01, "action": "exit_position", "orderType": "limit", "triggerMode": "realtime_price", "orderLink": "broker_side_oco_preferred"},
+                        }
+                    ],
+                    "state": [],
+                },
+                "arbitration": {
+                    "decisionPolicy": "highest_priority",
+                    "profitLayerMayOnlyTightenRisk": True,
+                    "oneCloseActionPerEvaluation": True,
+                },
+                "telemetry": {"emitDecisionTrace": True, "emitStateSnapshot": True},
+            },
+        }
+    )
+
+
+def validate_strategy_spec_risk_ee(spec: StrategySpecDocument) -> list[SpecValidationIssue]:
+    issues: list[SpecValidationIssue] = []
+    _validate_risk_spec(spec, issues)
+    _validate_exit_engine_spec(spec, issues)
+    return issues
+
+
+def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
+    risk = spec.risk_management_spec
+    if risk.schema_version and risk.schema_version != "risk.v2":
+        issues.append(SpecValidationIssue(severity="error", path="riskManagementSpec.schemaVersion", message="unsupported risk schemaVersion"))
+    for group, rules in risk.rules.items():
+        for index, rule in enumerate(rules):
+            rule_type = str(rule.get("type") or rule.get("ruleType") or rule.get("ruleId") or "")
+            if rule_type and rule_type not in _RISK_RULES:
+                issues.append(SpecValidationIssue(severity="error", path=f"riskManagementSpec.rules.{group}[{index}]", message=f"unsupported risk rule: {rule_type}"))
+
+
+def _validate_exit_engine_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
+    ee = spec.exit_engine_spec
+    if ee is None:
+        return
+    if ee.schema_version != "ee.v2":
+        issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.schemaVersion", message="unsupported exit engine schemaVersion"))
+    rules = _iter_ee_rules(ee)
+    _validate_supported_ee_rules(rules, issues)
+    _validate_timeframes(spec, ee, rules, issues)
+    _validate_initial_risk(rules, issues)
+    _validate_profit_monotonic(ee, rules, issues)
+    _validate_trailing_atr_take_profit_dependency(rules, issues)
+
+
+def _iter_ee_rules(ee: ExitEngineSpec) -> list[EERuleSpec]:
+    if ee.strategy_ee_spec is None:
+        return []
+    layers = ee.strategy_ee_spec.layers
+    return [*layers.risk, *layers.profit, *layers.state]
+
+
+def _validate_supported_ee_rules(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    for rule in rules:
+        template = _EE_RULES.get(rule.rule_id)
+        if template is None:
+            issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}", message=f"unsupported EE rule: {rule.rule_id}"))
+            continue
+        if template["layer"] != rule.layer:
+            issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}", message=f"EE rule belongs to {template['layer']} layer"))
+
+
+def _validate_timeframes(spec: StrategySpecDocument, ee: ExitEngineSpec, rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    subscribed = {
+        str(item.timeframe).strip().lower().removeprefix("bar_")
+        for item in spec.data_subscription_spec.subscriptions
+        if item.stream == "bars" and item.timeframe
+    }
+    runtime_timeframe = ee.strategy_ee_spec.runtime.timeframe if ee.strategy_ee_spec else None
+    required = {str(runtime_timeframe).strip().lower().removeprefix("bar_")} if runtime_timeframe else set()
+    for rule in rules:
+        for key in ("timeframe", "monitorTimeframe", "monitor_timeframe"):
+            timeframe = rule.params.get(key)
+            if timeframe:
+                required.add(str(timeframe).strip().lower().removeprefix("bar_"))
+    for timeframe in sorted(item for item in required if item):
+        if subscribed and timeframe not in subscribed:
+            issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.strategyEESpec.runtime.timeframe", message=f"EE timeframe {timeframe} is not present in dataSubscriptionSpec"))
+
+
+def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    needs_risk = any(rule.enabled and rule.rule_id in {"take_profit.rr", "take_profit.percent", "partial_take_profit.rr_ladder", "break_even.after_rr", "trailing_stop.atr", "profit_giveback.percent"} for rule in rules)
+    has_risk = any(
+        rule.enabled
+        and (
+            rule.rule_id in {"hard_stop.fixed_points", "hard_stop.atr_multiple", "hard_stop.percent"}
+            or rule.params.get("initialRiskPoints") is not None
+        )
+        for rule in rules
+    )
+    if needs_risk and not has_risk:
+        issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.strategyEESpec.layers", message="profit-layer RR rules require a hard stop or explicit initialRiskPoints"))
+
+
+def _validate_profit_monotonic(ee: ExitEngineSpec, rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    if ee.strategy_ee_spec is None:
+        return
+    arbitration = ee.strategy_ee_spec.arbitration
+    if arbitration.get("profitLayerMayOnlyTightenRisk") is not True:
+        issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.strategyEESpec.arbitration.profitLayerMayOnlyTightenRisk", message="profit layer must explicitly be constrained to only tighten risk"))
+    for rule in rules:
+        if rule.rule_id == "trailing_stop.atr" and rule.params.get("monotonic") is False:
+            issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.profit.{rule.rule_id}.params.monotonic", message="trailing stop must be monotonic"))
+
+
+def _validate_trailing_atr_take_profit_dependency(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    has_trailing_atr = any(rule.enabled and rule.rule_id == "trailing_stop.atr" for rule in rules)
+    if not has_trailing_atr:
+        return
+    has_take_profit = any(
+        rule.enabled and rule.rule_id in {"take_profit.rr", "take_profit.percent"}
+        for rule in rules
+    )
+    if not has_take_profit:
+        issues.append(
+            SpecValidationIssue(
+                severity="error",
+                path="exitEngineSpec.strategyEESpec.layers.profit.trailing_stop.atr",
+                message="trailing ATR requires an enabled take profit rule to define the initial TP target",
+            )
+        )
