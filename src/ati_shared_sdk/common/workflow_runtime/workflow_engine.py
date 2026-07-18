@@ -1,0 +1,4646 @@
+"""Workflow engine for Strategy Studio DAG execution."""
+
+from __future__ import annotations
+
+import ast
+import builtins
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+import hashlib
+import json
+import math
+import os
+from statistics import pstdev
+import traceback
+from typing import Any, Awaitable, Callable, Mapping, Sequence
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from ati_shared_sdk.common.market_data.api import MarketDataBarPayload, MarketDataServiceClient
+from ati_shared_sdk.common.ee_engine import EEContext, EEMarketSnapshot, EEPosition, EERiskState, EEStateMetrics, evaluate_ee
+from ati_shared_sdk.common.node_semantics_registry import (
+    DISABLED_STATUS,
+    DISABLED_WORKFLOW_NODE_TYPES,
+    NOT_RECOMMENDED_STATUS,
+    NOT_RECOMMENDED_WORKFLOW_NODE_TYPES,
+    UNIMPLEMENTED_STATUS,
+    UNIMPLEMENTED_WORKFLOW_NODE_TYPES,
+)
+from ati_shared_sdk.market_data.storage import DataUnavailableError, HistoricalDataProvider
+from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
+from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
+from ati_shared_sdk.common.strategy_semantics import (
+    adx_series as _shared_adx_series,
+    atr_series as _shared_atr_series,
+    DSL_VERSION,
+    SIGNAL_RULE_ENGINE_DSL_OPERATORS,
+    SignalRuleEngineDslError,
+    compile_signal_rule_engine_config,
+    emit_trendtracker_state_machine_signals,
+    evaluate_ae_smf_liquidity_sweep,
+    evaluate_signal_rule_engine_vectorized,
+    evaluate_volatility_range_gate,
+    hma_series as _shared_hma_series,
+    percentile_linear as _shared_percentile_linear,
+    rsi_series as _shared_rsi_series,
+    weighted_quadratic_projection,
+)
+
+from .builtin_nodes import (
+    AnalysisMarketRegimeNode,
+    AnalysisNewsSentimentNode,
+    ContentNewsFetchNode,
+    DecisionCodedSignalNode,
+    DecisionSignalRuleEngineNode,
+    DecisionEESignalEngineNode,
+    ExitEERuleNode,
+    ExecutionTradeSignalBatchNode,
+    FeatureIndicatorPackNode,
+    RiskSignalGuardrailsNode,
+    RiskRuntimeRuleNode,
+    RiskTrendGuardrailsNode,
+    RiskVolatilityRangeGateNode,
+    SelectorSymbolRankerNode,
+    SourceAccountPositionsNode,
+    SourceMarketBarsNode,
+    SourceMarketQuoteNode,
+    SourceOptionChainNode,
+    SourceRealtimeSubscriptionNode,
+)
+from .signal_feature_contract import SUPPORTED_DECLARATIVE_INDICATORS, available_signal_rule_features
+from .node_framework import NodeContext as RuntimeNodeContext
+from .schemas import (
+    StrategyStudioNodeDefinition,
+    StrategyStudioWorkflowDefinition,
+    StrategyStudioWorkflowNode,
+    StrategyStudioWorkflowNodeRun,
+    StrategyStudioWorkflowRunState,
+    StrategyStudioWorkflowValidationIssue,
+    strategy_studio_node_compatible_from_paths,
+    strategy_studio_node_input_contracts,
+    strategy_studio_node_output_contract,
+    strategy_studio_node_primary_from_path,
+)
+
+_US_EASTERN = ZoneInfo("America/New_York")
+_OPTION_LATE_CLOSE_UNDERLYINGS = frozenset({"SPY", "QQQ", "IWM"})
+_CODED_SIGNAL_ALLOWED_IMPORTS = frozenset({"datetime", "math", "statistics", "zoneinfo"})
+_CODED_SIGNAL_ENTRY_ARG_COUNT = 3
+
+
+def _coded_signal_import(
+    name: str,
+    globals: Mapping[str, Any] | None = None,
+    locals: Mapping[str, Any] | None = None,
+    fromlist: Sequence[str] | None = (),
+    level: int = 0,
+) -> Any:
+    if level != 0:
+        raise ImportError("relative imports are not allowed in coded signal nodes")
+    root_name = name.split(".", 1)[0]
+    if root_name not in _CODED_SIGNAL_ALLOWED_IMPORTS:
+        raise ImportError(f"module `{name}` is not allowed in coded signal nodes")
+    safe_globals = dict(globals or {})
+    safe_locals = dict(locals or {})
+    safe_fromlist = tuple(fromlist or ())
+    return builtins.__import__(name, safe_globals, safe_locals, safe_fromlist, level)
+
+
+def _validate_coded_signal_source(
+    source_code: str,
+    *,
+    entry_function: str,
+) -> list[str]:
+    try:
+        module = ast.parse(source_code)
+    except SyntaxError as exc:
+        return [f"sourceCode is not valid Python: {exc.msg}."]
+
+    issues: list[str] = []
+    entry_node: ast.FunctionDef | None = None
+    for node in ast.walk(module):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_name = alias.name.split(".", 1)[0]
+                if root_name not in _CODED_SIGNAL_ALLOWED_IMPORTS:
+                    issues.append(f"module `{alias.name}` is not allowed in coded signal nodes")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                issues.append("relative imports are not allowed in coded signal nodes")
+                continue
+            module_name = node.module or ""
+            root_name = module_name.split(".", 1)[0]
+            if root_name not in _CODED_SIGNAL_ALLOWED_IMPORTS:
+                issues.append(f"module `{module_name}` is not allowed in coded signal nodes")
+        elif isinstance(node, ast.FunctionDef) and node.name == entry_function:
+            entry_node = node
+        elif isinstance(node, ast.AsyncFunctionDef) and node.name == entry_function:
+            issues.append(f"entryFunction `{entry_function}` must be a synchronous function.")
+
+    if entry_node is None:
+        issues.append(f"sourceCode must define entryFunction `{entry_function}`.")
+        return issues
+    positional_args = len(entry_node.args.posonlyargs) + len(entry_node.args.args)
+    if positional_args != _CODED_SIGNAL_ENTRY_ARG_COUNT or entry_node.args.vararg is not None:
+        issues.append(
+            f"entryFunction `{entry_function}` must accept exactly "
+            "`inputs, config, helpers` arguments."
+        )
+    return issues
+
+
+def _format_coded_signal_exception(source_code: str, exc: Exception) -> str:
+    trace = traceback.TracebackException.from_exception(exc)
+    code_lines = source_code.splitlines()
+    relevant_frames: list[str] = []
+    for frame in trace.stack:
+        if frame.filename != "<string>":
+            continue
+        source_line = ""
+        if frame.lineno and 1 <= frame.lineno <= len(code_lines):
+            source_line = code_lines[frame.lineno - 1].strip()
+        relevant_frames.append(
+            f"line {frame.lineno}, in {frame.name}: {source_line}" if source_line else f"line {frame.lineno}, in {frame.name}"
+        )
+    trace_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+    parts = [str(exc)]
+    if relevant_frames:
+        parts.append("coded signal frames: " + " | ".join(relevant_frames))
+    if trace_text:
+        parts.append("traceback:\n" + trace_text)
+    return "\n".join(parts)
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    normalized = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _is_us_equity_option_session(timestamp: Any, symbol: Any = None) -> bool:
+    parsed = _parse_timestamp(timestamp)
+    if parsed is None:
+        return False
+    eastern = parsed.astimezone(_US_EASTERN)
+    if eastern.weekday() >= 5:
+        return False
+    start = time(9, 30)
+    symbol_token = str(symbol or "").strip().upper()
+    end = time(16, 15) if symbol_token in _OPTION_LATE_CLOSE_UNDERLYINGS else time(16, 0)
+    current = eastern.time()
+    return start <= current <= end
+
+
+def _coerce_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip().replace("%", "")
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_int(value: Any, *, default: int) -> int:
+    parsed = _coerce_float(value)
+    if parsed is None:
+        return default
+    return int(parsed)
+
+
+def _is_active_account_position(position: Mapping[str, Any]) -> bool:
+    for key in (
+        "position",
+        "netPosition",
+        "net_position",
+        "quantity",
+        "netQuantity",
+        "net_quantity",
+        "size",
+    ):
+        if key not in position:
+            continue
+        value = _coerce_float(position.get(key))
+        if value is None:
+            continue
+        return abs(value) > 1e-9
+    return True
+
+
+def _coerce_bool(value: Any, *, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if not lowered:
+            return default
+        return lowered in {"1", "true", "yes", "on"}
+    if value is None:
+        return default
+    return bool(value)
+
+
+def _normalize_symbol(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().upper()
+    return text or None
+
+
+def _extract_contract_identity(source: Any) -> dict[str, Any]:
+    if not isinstance(source, Mapping):
+        return {}
+    candidates: list[Mapping[str, Any]] = [source]
+    for key in ("contractIdentity", "contract_identity", "contract"):
+        nested = source.get(key)
+        if isinstance(nested, Mapping):
+            candidates.append(nested)
+
+    def first_text(*keys: str) -> str | None:
+        for candidate in candidates:
+            for key in keys:
+                value = candidate.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        return None
+
+    def first_int(*keys: str) -> int | None:
+        for candidate in candidates:
+            for key in keys:
+                value = candidate.get(key)
+                if value is None or isinstance(value, bool):
+                    continue
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    identity: dict[str, Any] = {}
+    sec_type = first_text("secType", "sec_type")
+    if sec_type:
+        identity["secType"] = sec_type.upper()
+        identity["sec_type"] = sec_type.upper()
+    exchange = first_text("exchange")
+    if exchange:
+        identity["exchange"] = exchange
+    currency = first_text("currency")
+    if currency:
+        identity["currency"] = currency
+    local_symbol = first_text("localSymbol", "local_symbol", "ibLocalSymbol", "ib_local_symbol")
+    if local_symbol:
+        identity["localSymbol"] = local_symbol
+        identity["local_symbol"] = local_symbol
+    contract_id = first_int("contractId", "contract_id", "conId", "con_id", "ibContractId", "ib_contract_id")
+    if contract_id is not None:
+        identity["contractId"] = contract_id
+        identity["contract_id"] = contract_id
+    last_trade_date = first_text(
+        "lastTradeDate",
+        "last_trade_date",
+        "lastTradeDateOrContractMonth",
+        "expiry",
+        "expiration",
+    )
+    if last_trade_date:
+        identity["lastTradeDate"] = last_trade_date
+        identity["last_trade_date"] = last_trade_date
+    strike = first_text("strike")
+    if strike:
+        identity["strike"] = strike
+    right = first_text("right")
+    if right:
+        identity["right"] = right.upper()
+    underlying_symbol = first_text("underlyingSymbol", "underlying_symbol")
+    if underlying_symbol:
+        identity["underlyingSymbol"] = underlying_symbol
+        identity["underlying_symbol"] = underlying_symbol
+    return identity
+
+
+def _bars_to_dicts(items: Sequence[MarketDataBarPayload]) -> list[dict[str, Any]]:
+    return [item.model_dump(mode="json") for item in items]
+
+
+def _bar_timestamp(bar: Mapping[str, Any]) -> datetime | None:
+    return _parse_timestamp(bar.get("timestamp") or bar.get("time") or bar.get("end") or bar.get("start"))
+
+
+def _merge_bars_by_timestamp(*groups: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    undated: list[dict[str, Any]] = []
+    for group in groups:
+        for item in group:
+            if not isinstance(item, Mapping):
+                continue
+            record = dict(item)
+            timestamp = _bar_timestamp(record)
+            if timestamp is None:
+                undated.append(record)
+                continue
+            merged[timestamp.astimezone(UTC).isoformat()] = record
+    dated = sorted(merged.values(), key=lambda item: _bar_timestamp(item) or datetime.min.replace(tzinfo=UTC))
+    return [*undated, *dated]
+
+
+def _latest_closed_bar_end_at(
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    interval_seconds: int,
+    now: datetime,
+) -> datetime | None:
+    interval = timedelta(seconds=max(int(interval_seconds), 1))
+    latest_end: datetime | None = None
+    for bar in bars:
+        if not isinstance(bar, Mapping):
+            continue
+        if bar.get("is_closed") is False:
+            continue
+        timestamp = _parse_timestamp(bar.get("timestamp") or bar.get("time"))
+        if timestamp is None:
+            continue
+        end_at = _parse_timestamp(bar.get("end")) or (timestamp + interval)
+        if end_at > now:
+            continue
+        if latest_end is None or end_at > latest_end:
+            latest_end = end_at
+    return latest_end
+
+
+def _bars_are_current_for_realtime(
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str | None = None,
+    timeframe: str | None = None,
+    interval_seconds: int,
+    now: datetime,
+) -> bool:
+    latest_closed_end = _latest_closed_bar_end_at(
+        bars,
+        interval_seconds=interval_seconds,
+        now=now,
+    )
+    if latest_closed_end is None:
+        return False
+    if interval_seconds >= 86400 and _is_cme_index_future_symbol(symbol):
+        return latest_closed_end >= _latest_cme_daily_close_before(now)
+    return now - latest_closed_end < timedelta(seconds=max(interval_seconds, 1))
+
+
+_CME_INDEX_FUTURE_ROOTS = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"}
+
+
+def _is_cme_index_future_symbol(symbol: str | None) -> bool:
+    token = str(symbol or "").strip().upper()
+    if token.startswith("FUT:"):
+        token = token[4:]
+    token = token.split()[0].split("-")[0].split("_")[0].split("/")[0]
+    return bool(token and any(token == root or token.startswith(root) for root in _CME_INDEX_FUTURE_ROOTS))
+
+
+def _latest_cme_daily_close_before(now: datetime) -> datetime:
+    market_tz = ZoneInfo("America/New_York")
+    current = now.astimezone(market_tz)
+    candidate_day = current.date()
+    candidate_close = datetime.combine(candidate_day, time(17, 0), tzinfo=market_tz)
+    if current < candidate_close:
+        candidate_day -= timedelta(days=1)
+    while candidate_day.weekday() >= 5:
+        candidate_day -= timedelta(days=1)
+    return datetime.combine(candidate_day, time(17, 0), tzinfo=market_tz).astimezone(UTC)
+
+
+def _infer_interval_seconds_from_timestamps(timestamps: Sequence[Any]) -> int | None:
+    parsed = [
+        item.astimezone(UTC)
+        for item in (_parse_timestamp(value) for value in timestamps)
+        if item is not None
+    ]
+    if len(parsed) < 2:
+        return None
+    deltas = [
+        int((current - previous).total_seconds())
+        for previous, current in zip(parsed[:-1], parsed[1:], strict=False)
+        if int((current - previous).total_seconds()) > 0
+    ]
+    if not deltas:
+        return None
+    deltas.sort()
+    return deltas[len(deltas) // 2]
+
+
+def _timestamp_to_iso(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        timestamp = value if value.tzinfo else value.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC).isoformat()
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            timestamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+        timestamp = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC).isoformat()
+    return None
+
+
+def _interval_seconds(timeframe: str) -> int:
+    normalized = (timeframe or "").strip().lower()
+    if not normalized:
+        return 300
+    if normalized.startswith("bar_"):
+        normalized = normalized[4:]
+    digits = "".join(char for char in normalized if char.isdigit())
+    unit = normalized[len(digits) :]
+    magnitude = int(digits or "1")
+    mapping = {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400,
+        "w": 604800,
+        "mo": 2592000,
+        "y": 31536000,
+    }
+    return magnitude * mapping.get(unit, 300)
+
+
+def _history_window_seconds_for_bars(lookback_bars: int, interval_seconds: int) -> int:
+    base_seconds = max(lookback_bars, 1) * max(interval_seconds, 1)
+    if interval_seconds < 3600:
+        multiplier = 4
+        minimum_seconds = 4 * 86400
+    elif interval_seconds < 86400:
+        multiplier = 3
+        minimum_seconds = 14 * 86400
+    else:
+        multiplier = 2
+        minimum_seconds = 120 * 86400
+    return max(base_seconds * multiplier, minimum_seconds)
+
+
+def _duration_seconds(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = int(float(value))
+        return seconds if seconds > 0 else None
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if not normalized:
+        return None
+    digits = "".join(char for char in normalized if char.isdigit())
+    unit = normalized[len(digits) :]
+    magnitude = int(digits or "1")
+    mapping = {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400,
+        "w": 604800,
+        "mo": 2592000,
+        "y": 31536000,
+    }
+    seconds = magnitude * mapping.get(unit, 0)
+    return seconds if seconds > 0 else None
+
+
+def _json_path_get(payload: Any, path: str) -> Any:
+    normalized = (path or "$").strip()
+    if normalized in {"", "$"}:
+        return payload
+    if not normalized.startswith("$."):
+        if normalized.startswith("."):
+            normalized = f"${normalized}"
+        elif normalized.startswith("$"):
+            raise ValueError(f"Unsupported JSON path: {path}")
+        else:
+            normalized = f"$.{normalized.lstrip('.')}"
+    current = payload
+    for token in normalized[2:].split("."):
+        if isinstance(current, Mapping):
+            current = current.get(token)
+        else:
+            return None
+    return current
+
+
+def _unwrap_node_output_data(payload: Any) -> Mapping[str, Any] | None:
+    if not isinstance(payload, Mapping):
+        return None
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        return data
+    return payload
+
+
+def _extract_signal_rows(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, Mapping):
+        return []
+    candidates: list[Any] = [payload]
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        candidates.append(data)
+    signals: list[dict[str, Any]] = []
+    for candidate in candidates:
+        raw_signals = candidate.get("signals")
+        if isinstance(raw_signals, Sequence) and not isinstance(raw_signals, (str, bytes)):
+            for item in raw_signals:
+                if isinstance(item, Mapping):
+                    signals.append(dict(item))
+        latest_signal = candidate.get("latestSignal")
+        if not signals and isinstance(latest_signal, Mapping):
+            signals.append(dict(latest_signal))
+    return signals
+
+
+def _extract_runtime_signal_rows(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, Mapping):
+        return []
+    candidates: list[Any] = [payload]
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        candidates.append(data)
+    signals: list[dict[str, Any]] = []
+    saw_runtime_contract = False
+    for candidate in candidates:
+        if "runtimeSignals" in candidate or "latestSignal" in candidate:
+            saw_runtime_contract = True
+        raw_signals = candidate.get("runtimeSignals")
+        if isinstance(raw_signals, Sequence) and not isinstance(raw_signals, (str, bytes)):
+            for item in raw_signals:
+                if isinstance(item, Mapping):
+                    signals.append(dict(item))
+        latest_signal = candidate.get("latestSignal")
+        if not signals and isinstance(latest_signal, Mapping):
+            signals.append(dict(latest_signal))
+    if signals:
+        return signals
+    if saw_runtime_contract:
+        return []
+    return _extract_signal_rows(payload)
+
+
+def _preserve_vector_signal_contract(payload: Any) -> dict[str, Any]:
+    """Keep vectorized decision rows intact while a scalar risk node transforms latest data.
+
+    Risk nodes are evaluated once per vectorized backtest run.  Their scalar
+    ``data`` payload describes the latest bar only, whereas ``signals`` carries
+    the historical decision rows consumed by ``execution.trade_signal_batch``.
+    Dropping that contract turns a valid replay into an all-HOLD result.
+    """
+    if not isinstance(payload, Mapping):
+        return {}
+    candidates: list[Mapping[str, Any]] = [payload]
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        candidates.append(data)
+    preserved: dict[str, Any] = {}
+    for key in ("signals", "runtimeSignals", "latestSignal", "latestHistoricalSignal"):
+        for candidate in candidates:
+            if key not in candidate:
+                continue
+            value = candidate.get(key)
+            if key in {"signals", "runtimeSignals"} and isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+                preserved[key] = [dict(item) for item in value if isinstance(item, Mapping)]
+            elif key in {"latestSignal", "latestHistoricalSignal"} and isinstance(value, Mapping):
+                preserved[key] = dict(value)
+            break
+    return preserved
+
+
+def _is_legacy_trendtracker_signal_rule_config(config: Mapping[str, Any]) -> bool:
+    strategy_type = str(config.get("strategyType") or config.get("strategy_type") or "").strip().lower()
+    return strategy_type in {"trendtracker_2_pro", "mnq_trend_tracker_pro"}
+
+
+def _sort_bars_chronologically(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    parsed: list[tuple[int, datetime | None, dict[str, Any]]] = []
+    has_timestamp = False
+    for index, row in enumerate(rows):
+        timestamp = _parse_timestamp(row.get("timestamp") or row.get("time") or row.get("end") or row.get("start"))
+        if timestamp is not None:
+            has_timestamp = True
+        parsed.append((index, timestamp, row))
+    if not has_timestamp:
+        return rows
+    return [
+        row
+        for index, timestamp, row in sorted(
+            parsed,
+            key=lambda item: (item[1] is None, item[1] or datetime.max.replace(tzinfo=UTC), item[0]),
+        )
+    ]
+
+
+def _wma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    result: list[float | None] = []
+    weights = list(range(1, period + 1))
+    divisor = float(sum(weights))
+    for index in range(len(values)):
+        if index + 1 < period:
+            result.append(None)
+            continue
+        window = values[index - period + 1 : index + 1]
+        if any(item is None for item in window):
+            result.append(None)
+            continue
+        weighted = sum(float(value) * weight for value, weight in zip(window, weights, strict=False))
+        result.append(weighted / divisor)
+    return result
+
+
+def _hma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    return _shared_hma_series(values, period)
+
+
+def _rsi_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    return _shared_rsi_series(values, period)
+
+
+def _atr_series(
+    highs: Sequence[float | None],
+    lows: Sequence[float | None],
+    closes: Sequence[float | None],
+    period: int,
+    *,
+    timestamps: Sequence[Any] | None = None,
+    interval_seconds: int | None = None,
+) -> list[float | None]:
+    return _shared_atr_series(
+        highs,
+        lows,
+        closes,
+        period,
+        timestamps=timestamps,
+        interval_seconds=interval_seconds,
+    )
+
+
+def _adx_series(
+    highs: Sequence[float | None],
+    lows: Sequence[float | None],
+    closes: Sequence[float | None],
+    di_len: int,
+    adx_smoothing: int,
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    return _shared_adx_series(highs, lows, closes, di_len, adx_smoothing)
+
+
+def _percentile_linear(values: Sequence[float], percentile: float) -> float | None:
+    return _shared_percentile_linear(values, percentile)
+
+
+def _ema_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    """EMA which keeps its warm-up values explicit instead of inventing data."""
+    result: list[float | None] = []
+    alpha = 2.0 / (max(period, 1) + 1.0)
+    previous: float | None = None
+    for value in values:
+        if value is None:
+            result.append(None)
+            continue
+        previous = float(value) if previous is None else alpha * float(value) + (1.0 - alpha) * previous
+        result.append(previous)
+    return result
+
+
+def _cci_series(highs: Sequence[float | None], lows: Sequence[float | None], closes: Sequence[float | None], period: int) -> list[float | None]:
+    typical = [None if high is None or low is None or close is None else (high + low + close) / 3.0 for high, low, close in zip(highs, lows, closes, strict=False)]
+    result: list[float | None] = []
+    for index in range(len(typical)):
+        window = typical[max(0, index - period + 1) : index + 1]
+        if len(window) < period or any(value is None for value in window):
+            result.append(None)
+            continue
+        mean = sum(float(value) for value in window) / period
+        mean_deviation = sum(abs(float(value) - mean) for value in window) / period
+        result.append(0.0 if mean_deviation == 0 else (float(typical[index]) - mean) / (0.015 * mean_deviation))
+    return result
+
+
+def _wavetrend_series(source: Sequence[float | None], channel_length: int, average_length: int) -> list[float | None]:
+    esa = _ema_series(source, channel_length)
+    deviation = _ema_series([None if value is None or baseline is None else abs(value - baseline) for value, baseline in zip(source, esa, strict=False)], channel_length)
+    ci = [None if value is None or baseline is None or spread in (None, 0) else (value - baseline) / (0.015 * spread) for value, baseline, spread in zip(source, esa, deviation, strict=False)]
+    return _ema_series(ci, average_length)
+
+
+_DERIVED_EXPRESSION_MARKET_TZ = ZoneInfo("America/New_York")
+_DERIVED_EXPRESSION_RAW_BAR_FIELDS = frozenset(
+    {"symbol", "timestamp", "time", "timeframe", "open", "high", "low", "close", "volume"}
+)
+_DERIVED_EXPRESSION_FUNCTIONS = frozenset({"min", "max", "abs", "clamp", "highest", "lowest"})
+
+
+@dataclass(frozen=True)
+class _CompiledDerivedFeature:
+    name: str
+    expression: str
+    dependencies: frozenset[str]
+
+
+class _DerivedFeatureCompilationError(ValueError):
+    def __init__(
+        self,
+        feature_name: str,
+        message: str,
+        *,
+        code: str = "derived_feature_expression_invalid",
+    ) -> None:
+        super().__init__(message)
+        self.feature_name = feature_name
+        self.code = code
+
+
+def _derived_expression_market_time(value: Any) -> str | None:
+    timestamp = _parse_timestamp(value)
+    return timestamp.astimezone(_DERIVED_EXPRESSION_MARKET_TZ).strftime("%H:%M:%S") if timestamp else None
+
+
+def _derived_expression_base_names(config: Mapping[str, Any]) -> set[str]:
+    names = {"hma", "rsi", "atr", "adx", "plusDi", "minusDi"}
+
+    def add_outputs(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            names.add(value.strip())
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    names.add(item.strip())
+                elif isinstance(item, Mapping):
+                    for key in ("outputs", "featureOutputs", "outputFeatures"):
+                        add_outputs(item.get(key))
+
+    for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
+        add_outputs(config.get(key))
+    indicators = config.get("indicators")
+    if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
+        for indicator in indicators:
+            if isinstance(indicator, Mapping):
+                add_outputs(indicator.get("outputs"))
+    return names
+
+
+def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDerivedFeature, ...]:
+    derived = config.get("derivedFeatures")
+    if not isinstance(derived, Mapping):
+        return ()
+
+    expressions: dict[str, str] = {}
+    original_order: dict[str, int] = {}
+    for index, (raw_name, raw_expression) in enumerate(derived.items()):
+        feature_name = str(raw_name).strip()
+        expression = str(raw_expression).strip()
+        if not feature_name or not expression:
+            continue
+        if feature_name in expressions:
+            raise _DerivedFeatureCompilationError(
+                feature_name,
+                f"Duplicate derived feature name `{feature_name}`.",
+            )
+        if feature_name in _DERIVED_EXPRESSION_RAW_BAR_FIELDS:
+            raise _DerivedFeatureCompilationError(
+                feature_name,
+                f"Derived feature `{feature_name}` cannot overwrite a raw bar field.",
+                code="derived_feature_reserved_name",
+            )
+        expressions[feature_name] = expression
+        original_order[feature_name] = index
+
+    derived_names = set(expressions)
+    allowed_names = (
+        _derived_expression_base_names(config)
+        | derived_names
+        | set(_DERIVED_EXPRESSION_RAW_BAR_FIELDS)
+        | set(_DERIVED_EXPRESSION_FUNCTIONS)
+        | {"bar"}
+    )
+    dependencies: dict[str, frozenset[str]] = {}
+    for feature_name, expression in expressions.items():
+        try:
+            tree = ast.parse(expression, mode="eval")
+        except SyntaxError as exc:
+            raise _DerivedFeatureCompilationError(feature_name, str(exc)) from exc
+        referenced_names: set[str] = set()
+        called_function_nodes = {
+            id(node.func)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _DERIVED_EXPRESSION_FUNCTIONS
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                if node.id not in allowed_names:
+                    raise _DerivedFeatureCompilationError(
+                        feature_name,
+                        f"Unknown feature `{node.id}` in derived expression.",
+                    )
+                if id(node) not in called_function_nodes:
+                    referenced_names.add(node.id)
+            if isinstance(node, ast.Attribute):
+                valid_bar_attribute = (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id == "bar"
+                    and node.attr in _DERIVED_EXPRESSION_RAW_BAR_FIELDS
+                )
+                if not valid_bar_attribute:
+                    raise _DerivedFeatureCompilationError(
+                        feature_name,
+                        "Only declared bar.<field> attributes are supported in derived expressions.",
+                    )
+        dependencies[feature_name] = frozenset(referenced_names & derived_names)
+
+    ordered_names: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    path: list[str] = []
+
+    def visit(feature_name: str) -> None:
+        if feature_name in visited:
+            return
+        if feature_name in visiting:
+            cycle_start = path.index(feature_name)
+            cycle = path[cycle_start:] + [feature_name]
+            raise _DerivedFeatureCompilationError(
+                cycle[0],
+                f"Circular derived feature dependency: {' -> '.join(cycle)}.",
+                code="derived_feature_dependency_cycle",
+            )
+        visiting.add(feature_name)
+        path.append(feature_name)
+        for dependency in sorted(
+            dependencies[feature_name],
+            key=original_order.__getitem__,
+        ):
+            visit(dependency)
+        path.pop()
+        visiting.remove(feature_name)
+        visited.add(feature_name)
+        ordered_names.append(feature_name)
+
+    for feature_name in expressions:
+        visit(feature_name)
+
+    return tuple(
+        _CompiledDerivedFeature(
+            name=name,
+            expression=expressions[name],
+            dependencies=dependencies[name],
+        )
+        for name in ordered_names
+    )
+
+
+def _evaluate_derived_feature_expression(
+    expression: str,
+    values: Mapping[str, Any],
+    *,
+    series: Mapping[str, Sequence[Any]] | None = None,
+    index: int | None = None,
+) -> Any:
+    tree = ast.parse(expression, mode="eval")
+
+    def value_for_name(name: str, at_index: int | None) -> Any:
+        if at_index is not None and series is not None:
+            items = series.get(name)
+            if items is not None:
+                return items[at_index] if 0 <= at_index < len(items) else None
+        if name not in values:
+            raise ValueError(f"Unknown feature `{name}` in derived expression.")
+        return values[name]
+
+    def bar_field_name(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "bar":
+            return node.attr
+        return None
+
+    def history_offset(node: ast.AST) -> int | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return abs(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if isinstance(node.operand.value, int) and not isinstance(node.operand.value, bool):
+                return abs(node.operand.value)
+        return None
+
+    def evaluate(node: ast.AST, at_index: int | None = index) -> Any:
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body, at_index)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (bool, int, float, str)):
+            return node.value
+        if isinstance(node, ast.Name):
+            return value_for_name(node.id, at_index)
+        if isinstance(node, ast.Attribute):
+            field = bar_field_name(node)
+            if field is None:
+                raise ValueError("Only bar.<field> attributes are supported in derived expressions.")
+            return value_for_name(field, at_index)
+        if isinstance(node, ast.Subscript):
+            offset = history_offset(node.slice)
+            if offset is None:
+                raise ValueError("History offsets must be integer literals in derived expressions.")
+            target_index = (at_index if at_index is not None else 0) - offset
+            return evaluate(node.value, target_index)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            left = evaluate(node.left, at_index)
+            right = evaluate(node.right, at_index)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            return left / right
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
+            operand = evaluate(node.operand, at_index)
+            if isinstance(node.op, ast.Not):
+                return not bool(operand)
+            if operand is None:
+                return None
+            return operand if isinstance(node.op, ast.UAdd) else -operand
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+            operands = [evaluate(item, at_index) for item in node.values]
+            return all(bool(item) for item in operands) if isinstance(node.op, ast.And) else any(bool(item) for item in operands)
+        if isinstance(node, ast.Compare):
+            left = evaluate(node.left, at_index)
+            for operator, comparator in zip(node.ops, node.comparators, strict=False):
+                right = evaluate(comparator, at_index)
+                if left is None or right is None:
+                    return False
+                if isinstance(operator, ast.Lt):
+                    matched = left < right
+                elif isinstance(operator, ast.LtE):
+                    matched = left <= right
+                elif isinstance(operator, ast.Gt):
+                    matched = left > right
+                elif isinstance(operator, ast.GtE):
+                    matched = left >= right
+                elif isinstance(operator, ast.Eq):
+                    matched = left == right
+                elif isinstance(operator, ast.NotEq):
+                    matched = left != right
+                else:
+                    raise ValueError("Unsupported comparison in derived expression.")
+                if not matched:
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"highest", "lowest"} and len(node.args) == 2:
+                field = bar_field_name(node.args[0])
+                lookback = evaluate(node.args[1], at_index)
+                if field is None or not isinstance(lookback, (int, float)) or isinstance(lookback, bool):
+                    raise ValueError(f"{node.func.id} requires a bar or feature name and an integer lookback.")
+                items = series.get(field) if series is not None else None
+                current_index = at_index if at_index is not None else 0
+                if items is None:
+                    items = [value_for_name(field, current_index)]
+                    current_index = 0
+                window = [value for value in items[max(0, current_index - int(lookback) + 1) : current_index + 1] if isinstance(value, (int, float)) and not isinstance(value, bool)]
+                if not window:
+                    return None
+                return max(window) if node.func.id == "highest" else min(window)
+            arguments = [evaluate(item, at_index) for item in node.args]
+            if any(item is None for item in arguments):
+                return None
+            if node.func.id == "min":
+                return min(arguments)
+            if node.func.id == "max":
+                return max(arguments)
+            if node.func.id == "abs" and len(arguments) == 1:
+                return abs(arguments[0])
+            if node.func.id == "clamp" and len(arguments) == 3:
+                return min(max(arguments[0], arguments[1]), arguments[2])
+        raise ValueError("Unsupported syntax in derived feature expression.")
+
+    return evaluate(tree)
+
+
+def _lorentzian_classification_series(
+    closes: Sequence[float | None],
+    features: Sequence[Sequence[float | None]],
+    *,
+    neighbors_count: int,
+    max_bars_back: int,
+    prediction_horizon: int,
+    chronological_spacing: int,
+) -> tuple[list[float | None], list[int | None]]:
+    """Causal k-NN classifier using TradingView's Lorentzian distance metric."""
+    predictions: list[float | None] = []
+    signals: list[int | None] = []
+    spacing = max(chronological_spacing, 1)
+    for index in range(len(closes)):
+        current = [series[index] for series in features]
+        if closes[index] is None or any(value is None for value in current):
+            predictions.append(None)
+            signals.append(None)
+            continue
+        first = max(0, index - max(max_bars_back, 1))
+        candidates: list[tuple[float, int]] = []
+        for history_index in range(first, index - prediction_horizon + 1):
+            if (index - history_index) % spacing:
+                continue
+            before, after = closes[history_index], closes[history_index + prediction_horizon]
+            historical = [series[history_index] for series in features]
+            if before is None or after is None or any(value is None for value in historical):
+                continue
+            label = 1 if after > before else -1 if after < before else 0
+            distance = sum(math.log1p(abs(float(value) - float(previous))) for value, previous in zip(current, historical, strict=False))
+            candidates.append((distance, label))
+        if not candidates:
+            predictions.append(None)
+            signals.append(None)
+            continue
+        nearest = sorted(candidates, key=lambda item: item[0])[: max(neighbors_count, 1)]
+        prediction = float(sum(label for _, label in nearest))
+        predictions.append(prediction)
+        signals.append(1 if prediction > 0 else -1 if prediction < 0 else 0)
+    return predictions, signals
+
+
+@dataclass
+class WorkflowExecutionContext:
+    workflow: StrategyStudioWorkflowDefinition
+    inputs: Mapping[str, Any]
+    variables: Mapping[str, Any]
+    market_data_client: MarketDataServiceClient | None = None
+    workflow_resolver: Callable[[str], Awaitable[StrategyStudioWorkflowDefinition]] | None = None
+    run_recorder: Callable[[StrategyStudioWorkflowRunState], Awaitable[None]] | None = None
+    event_emitter: Callable[[dict[str, Any]], None] | None = None
+
+
+WorkflowExecutor = Callable[[StrategyStudioWorkflowNode, dict[str, Any], WorkflowExecutionContext], Awaitable[Any]]
+
+
+class StrategyStudioWorkflowEngine:
+    def __init__(
+        self,
+        *,
+        market_data_client: MarketDataServiceClient | None = None,
+        workflow_resolver: Callable[[str], Awaitable[StrategyStudioWorkflowDefinition]] | None = None,
+        run_recorder: Callable[[StrategyStudioWorkflowRunState], Awaitable[None]] | None = None,
+        event_emitter: Callable[[dict[str, Any]], None] | None = None,
+        coded_signal_execution_mode: str | None = None,
+    ) -> None:
+        self._market_data_client = market_data_client
+        self._workflow_resolver = workflow_resolver
+        self._run_recorder = run_recorder
+        self._event_emitter = event_emitter
+        self._coded_signal_execution_mode = (
+            coded_signal_execution_mode
+            or os.environ.get("STRATEGY_STUDIO_CODED_SIGNAL_EXECUTION_MODE")
+            or "in_process"
+        ).strip().lower()
+        self._node_cache: dict[str, dict[str, Any]] = {}
+        self._definitions: dict[str, StrategyStudioNodeDefinition] = {
+            "input.market_bars": StrategyStudioNodeDefinition(
+                nodeType="input.market_bars",
+                title="Market Bars",
+                category="input",
+                description="读取内联 bars 或通过 market_data_service 拉取历史 K 线。",
+                inputKeys=[],
+                configSchema={"required": ["symbol", "timeframe"]},
+                uiSchema={"fields": [
+                    {"name": "symbol", "component": "text"},
+                    {"name": "timeframe", "component": "select", "options": ["1m", "5m", "1h", "1d"]},
+                    {"name": "lookbackBars", "component": "number"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "source.market_bars": StrategyStudioNodeDefinition(
+                nodeType="source.market_bars",
+                title="Market Bars",
+                category="source",
+                description="读取内联 bars 或通过 market_data_service / Parquet 拉取历史 K 线。",
+                inputKeys=[],
+                configSchema={"required": ["symbol", "timeframe"]},
+                uiSchema={"fields": [
+                    {"name": "symbol", "component": "text"},
+                    {"name": "timeframe", "component": "select", "options": ["1m", "5m", "1h", "1d"]},
+                    {"name": "lookbackBars", "component": "number"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "source.market_quote": StrategyStudioNodeDefinition(
+                nodeType="source.market_quote",
+                title="Market Quote",
+                category="source",
+                description="读取行情快照并输出 market_snapshot。",
+                inputKeys=[],
+                configSchema={"required": ["symbol"]},
+                uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "source.option_chain": StrategyStudioNodeDefinition(
+                nodeType="source.option_chain",
+                title="Option Chain",
+                category="source",
+                description="读取期权链快照并输出 market_snapshot。",
+                inputKeys=[],
+                configSchema={"required": ["symbol"]},
+                uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "source.realtime_subscription": StrategyStudioNodeDefinition(
+                nodeType="source.realtime_subscription",
+                title="Realtime Subscription",
+                category="source",
+                description="输出 research/paper 模式下的实时快照结果。",
+                inputKeys=[],
+                configSchema={"required": ["symbol"]},
+                uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "content.news_fetch": StrategyStudioNodeDefinition(
+                nodeType="content.news_fetch",
+                title="News Fetch",
+                category="content",
+                description="读取新闻并输出 content_bundle。",
+                inputKeys=[],
+                configSchema={"required": []},
+                uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "analysis.news_sentiment": StrategyStudioNodeDefinition(
+                nodeType="analysis.news_sentiment",
+                title="News Sentiment",
+                category="analysis",
+                description="对新闻 bundle 做情绪分析，输出 analysis_result。",
+                inputKeys=["content"],
+                configSchema={"required": []},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "analysis.market_regime": StrategyStudioNodeDefinition(
+                nodeType="analysis.market_regime",
+                title="Market Regime",
+                category="analysis",
+                description="结合 bars 和新闻上下文判断市场状态。",
+                inputKeys=["bars", "content"],
+                configSchema={"required": []},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "selector.symbol_ranker": StrategyStudioNodeDefinition(
+                nodeType="selector.symbol_ranker",
+                title="Symbol Ranker",
+                category="selector",
+                description="根据 feature_set 和 analysis_result 输出 selection_result。",
+                inputKeys=["features", "analysis"],
+                configSchema={"required": []},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "feature.indicator_pack": StrategyStudioNodeDefinition(
+                nodeType="feature.indicator_pack",
+                title="Indicator Pack",
+                category="feature",
+                description="计算 HMA / RSI / ATR / ADX 等技术特征，输出 feature_set。",
+                inputKeys=["bars"],
+                configSchema={"required": []},
+                uiSchema={"fields": [
+                    {"name": "hmaLen", "component": "number"},
+                    {"name": "rsiLen", "component": "number"},
+                    {"name": "adxLen", "component": "number"},
+                    {"name": "adxSmooth", "component": "number"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "decision.signal_rule_engine": StrategyStudioNodeDefinition(
+                nodeType="decision.signal_rule_engine",
+                title="Signal Rule Engine",
+                category="decision",
+                description="根据 feature_set 和规则配置输出 decision_result。",
+                inputKeys=["features"],
+                configSchema={
+                    "required": ["version", "entryRules"],
+                    "properties": {
+                        "version": {"type": "string", "const": DSL_VERSION},
+                        "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
+                        "combine": {"type": "string", "enum": ["all", "any"]},
+                        "entryRules": {"type": "array"},
+                        "exitRules": {"type": "array"},
+                        "metadata": {"type": "object"},
+                    },
+                },
+                uiSchema={"fields": [
+                    {"name": "version", "component": "text"},
+                    {"name": "direction", "component": "select"},
+                    {"name": "combine", "component": "select"},
+                    {"name": "entryRules", "component": "json"},
+                    {"name": "exitRules", "component": "json"},
+                    {"name": "metadata", "component": "json"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "decision.coded_signal": StrategyStudioNodeDefinition(
+                nodeType="decision.coded_signal",
+                title="Coded Signal",
+                category="decision",
+                description="通过可编辑 Python 代码实现自定义交易信号逻辑。",
+                inputKeys=[],
+                optionalInputKeys=["bars", "features", "analysis", "market", "context"],
+                configSchema={"required": ["sourceCode"]},
+                uiSchema={"fields": [
+                    {"name": "entryFunction", "component": "text"},
+                    {"name": "promptTemplateId", "component": "text"},
+                    {"name": "sourceCode", "component": "textarea"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "decision.ee_signal_engine": StrategyStudioNodeDefinition(
+                nodeType="decision.ee_signal_engine",
+                title="EE Signal Engine",
+                category="decision",
+                description="结合 feature_set 与 analysis_result 输出增强 decision_result。",
+                inputKeys=["features", "analysis"],
+                configSchema={"required": []},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "exit.ee_rule": StrategyStudioNodeDefinition(
+                nodeType="exit.ee_rule",
+                title="Exit Engine Rule",
+                category="exit",
+                description="用节点配置表达单条 Exit Engine 规则，并通过共享 ee_engine 语义评估退出动作。",
+                inputKeys=["position", "market"],
+                optionalInputKeys=["risk", "state", "signal"],
+                configSchema={"required": ["ruleId", "layer", "type"]},
+                uiSchema={"fields": [
+                    {"name": "ruleId", "component": "text"},
+                    {"name": "layer", "component": "text"},
+                    {"name": "type", "component": "text"},
+                    {"name": "enabled", "component": "boolean"},
+                    {"name": "params", "component": "json"},
+                    {"name": "runtime", "component": "json"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "risk.signal_guardrails": StrategyStudioNodeDefinition(
+                nodeType="risk.signal_guardrails",
+                title="Signal Guardrails",
+                category="risk",
+                description="根据账户与市场快照过滤 decision_result。",
+                inputKeys=["decision", "market", "account"],
+                optionalInputKeys=["market", "account"],
+                configSchema={"required": []},
+                uiSchema={"fields": []},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "risk.trend_guardrails": StrategyStudioNodeDefinition(
+                nodeType="risk.trend_guardrails",
+                title="Trend Guardrails",
+                category="risk",
+                description="在开仓前基于多周期趋势、regime、位置和执行质量对 decision_result 做 allow/degrade/block 评估。",
+                inputKeys=["decision", "features"],
+                optionalInputKeys=["trendFeatures", "trendFeaturesList", "market", "execution", "context", "account"],
+                configSchema={"required": []},
+                uiSchema={"fields": [
+                    {"name": "requireMtfAlignment", "component": "boolean"},
+                    {"name": "minAdx", "component": "number"},
+                    {"name": "maxDistanceToVwapAtr", "component": "number"},
+                    {"name": "maxSpreadTicks", "component": "number"},
+                    {"name": "maxEstimatedSlippageTicks", "component": "number"},
+                    {"name": "allowThreshold", "component": "number"},
+                    {"name": "degradeThreshold", "component": "number"},
+                    {"name": "degradePositionMultiplier", "component": "number"},
+                    {"name": "degradeRequireLimitOrder", "component": "boolean"},
+                    {"name": "degradeTtlSeconds", "component": "number"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "risk.runtime_rule": StrategyStudioNodeDefinition(
+                nodeType="risk.runtime_rule",
+                title="Runtime Risk Rule",
+                category="risk",
+                description="用节点配置表达单条 risk.v2 规则，并通过共享 runtime risk 语义执行 allow/degrade/block。",
+                inputKeys=["decision"],
+                optionalInputKeys=["market", "account", "context"],
+                configSchema={"required": ["scope", "type"]},
+                uiSchema={"fields": [
+                    {"name": "scope", "component": "text"},
+                    {"name": "type", "component": "text"},
+                    {"name": "ruleId", "component": "text"},
+                    {"name": "params", "component": "json"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "risk.volatility_range_gate": StrategyStudioNodeDefinition(
+                nodeType="risk.volatility_range_gate",
+                title="Volatility Range Gate",
+                category="risk",
+                description="在开仓前过滤 ATR、近期振幅、K 线实体和方向效率不足的低波动压缩时段。",
+                inputKeys=["decision", "bars"],
+                configSchema={"required": []},
+                uiSchema={"fields": [
+                    {"name": "atrLen", "component": "number"},
+                    {"name": "minAtrPoints", "component": "number"},
+                    {"name": "rangeLookback", "component": "number"},
+                    {"name": "minRangePoints", "component": "number"},
+                    {"name": "minRangeAtr", "component": "number"},
+                    {"name": "minBodyAtrRatio", "component": "number"},
+                    {"name": "minDirectionalEfficiency", "component": "number"},
+                ]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "execution.trade_signal_batch": StrategyStudioNodeDefinition(
+                nodeType="execution.trade_signal_batch",
+                title="Trade Signal Batch",
+                category="output",
+                description="将 decision_result 标准化为可发布 workflow 的 trade_signal_batch 最终输出。",
+                inputKeys=["decision"],
+                configSchema={"required": []},
+                outputSchema={
+                    "type": "object",
+                    "required": ["type", "data"],
+                    "properties": {
+                        "latestSignal": {"type": ["object", "null"]},
+                        "runtimeSignals": {"type": "array"},
+                    },
+                },
+            ),
+            "source.account_positions": StrategyStudioNodeDefinition(
+                nodeType="source.account_positions",
+                title="Account Positions",
+                category="source",
+                description="读取账户/仓位快照并输出 market_snapshot。",
+                inputKeys=[],
+                configSchema={"required": []},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+            ),
+            "strategy.trend_tracker": StrategyStudioNodeDefinition(
+                nodeType="strategy.trend_tracker",
+                title="TrendTracker Strategy",
+                category="strategy",
+                description="执行 TrendTracker Pine Script 对应的趋势跟踪策略逻辑。`signals` 保留历史触发，`runtimeSignals`/`latestSignal` 只表示当前运行可发出的信号。",
+                inputKeys=["bars"],
+                configSchema={"required": ["hmaLen", "rsiLen", "autoLen"]},
+                uiSchema={"fields": [
+                    {"name": "hmaLen", "component": "number"},
+                    {"name": "rsiLen", "component": "number"},
+                    {"name": "autoLen", "component": "number"},
+                    {"name": "useAdxFilter", "component": "boolean"},
+                ]},
+                outputSchema={"type": "object", "required": ["signals", "runtimeSignals", "latestSignal", "summary"]},
+            ),
+            "signal.trade_plan": StrategyStudioNodeDefinition(
+                nodeType="signal.trade_plan",
+                title="Trade Plan",
+                category="planning",
+                description="将策略运行结果整理为供 UI/人工检查使用的交易计划，不作为可发布 workflow 的最终输出。",
+                inputKeys=["strategy"],
+                configSchema={"required": []},
+                outputSchema={"type": "object", "required": ["status", "latestSignal", "summary"]},
+            ),
+            "workflow.subflow": StrategyStudioNodeDefinition(
+                nodeType="workflow.subflow",
+                title="Workflow Subflow",
+                category="workflow",
+                description="执行一个已存在的子工作流，并将其输出映射回当前 DAG。",
+                inputKeys=[],
+                configSchema={"required": ["workflowId"]},
+                outputSchema={"type": "object", "required": ["subflowRunId", "result"]},
+            ),
+        }
+        self._executors: dict[str, WorkflowExecutor] = {
+            "input.market_bars": self._execute_input_market_bars,
+            "source.market_bars": self._execute_source_market_bars,
+            "source.market_quote": self._execute_market_quote,
+            "source.option_chain": self._execute_option_chain,
+            "source.realtime_subscription": self._execute_realtime_subscription,
+            "content.news_fetch": self._execute_news_fetch,
+            "analysis.news_sentiment": self._execute_news_sentiment,
+            "analysis.market_regime": self._execute_market_regime,
+            "selector.symbol_ranker": self._execute_symbol_ranker,
+            "feature.indicator_pack": self._execute_indicator_pack,
+            "decision.signal_rule_engine": self._execute_signal_rule_engine,
+            "decision.coded_signal": self._execute_coded_signal,
+            "decision.ee_signal_engine": self._execute_ee_signal_engine,
+            "exit.ee_rule": self._execute_exit_ee_rule,
+            "risk.signal_guardrails": self._execute_signal_guardrails,
+            "risk.trend_guardrails": self._execute_trend_guardrails,
+            "risk.runtime_rule": self._execute_runtime_risk_rule,
+            "risk.volatility_range_gate": self._execute_volatility_range_gate,
+            "execution.trade_signal_batch": self._execute_trade_signal_batch,
+            "source.account_positions": self._execute_account_positions,
+            "strategy.trend_tracker": self._execute_trend_tracker,
+            "signal.trade_plan": self._execute_trade_plan,
+            "workflow.subflow": self._execute_subflow,
+        }
+        self._framework_nodes: dict[str, FunctionNode] = {}
+        self._register_framework_nodes()
+        self._local_bar_provider: HistoricalDataProvider | None = None
+
+    def list_node_definitions(self) -> list[StrategyStudioNodeDefinition]:
+        return [self._decorate_node_definition(self._definitions[item]) for item in sorted(self._definitions.keys())]
+
+    def get_node_definition(self, node_type: str) -> StrategyStudioNodeDefinition:
+        return self._decorate_node_definition(self._definitions[node_type])
+
+    def _decorate_node_definition(self, definition: StrategyStudioNodeDefinition) -> StrategyStudioNodeDefinition:
+        status = definition.status
+        if definition.node_type in DISABLED_WORKFLOW_NODE_TYPES:
+            status = DISABLED_STATUS
+        elif definition.node_type in NOT_RECOMMENDED_WORKFLOW_NODE_TYPES:
+            status = NOT_RECOMMENDED_STATUS
+        elif definition.node_type in UNIMPLEMENTED_WORKFLOW_NODE_TYPES:
+            status = UNIMPLEMENTED_STATUS
+        return definition.model_copy(
+            update={
+                "status": status,
+                "input_contracts": strategy_studio_node_input_contracts(
+                    definition.node_type,
+                    definition.input_keys,
+                    definition.optional_input_keys,
+                ),
+                "output_contract": strategy_studio_node_output_contract(definition.node_type),
+            },
+            deep=True,
+        )
+
+    def _register_framework_nodes(self) -> None:
+        self._framework_nodes["source.market_bars"] = SourceMarketBarsNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.market_bars", node_ctx, inputs)
+        )
+        self._framework_nodes["source.market_quote"] = SourceMarketQuoteNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.market_quote", node_ctx, inputs)
+        )
+        self._framework_nodes["source.option_chain"] = SourceOptionChainNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.option_chain", node_ctx, inputs)
+        )
+        self._framework_nodes["source.realtime_subscription"] = SourceRealtimeSubscriptionNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.realtime_subscription", node_ctx, inputs)
+        )
+        self._framework_nodes["content.news_fetch"] = ContentNewsFetchNode(
+            lambda node_ctx, inputs: self._run_framework_node("content.news_fetch", node_ctx, inputs)
+        )
+        self._framework_nodes["analysis.news_sentiment"] = AnalysisNewsSentimentNode(
+            lambda node_ctx, inputs: self._run_framework_node("analysis.news_sentiment", node_ctx, inputs)
+        )
+        self._framework_nodes["analysis.market_regime"] = AnalysisMarketRegimeNode(
+            lambda node_ctx, inputs: self._run_framework_node("analysis.market_regime", node_ctx, inputs)
+        )
+        self._framework_nodes["selector.symbol_ranker"] = SelectorSymbolRankerNode(
+            lambda node_ctx, inputs: self._run_framework_node("selector.symbol_ranker", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.indicator_pack"] = FeatureIndicatorPackNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.indicator_pack", node_ctx, inputs)
+        )
+        self._framework_nodes["decision.signal_rule_engine"] = DecisionSignalRuleEngineNode(
+            lambda node_ctx, inputs: self._run_framework_node("decision.signal_rule_engine", node_ctx, inputs)
+        )
+        self._framework_nodes["decision.coded_signal"] = DecisionCodedSignalNode(
+            lambda node_ctx, inputs: self._run_framework_node("decision.coded_signal", node_ctx, inputs)
+        )
+        self._framework_nodes["decision.ee_signal_engine"] = DecisionEESignalEngineNode(
+            lambda node_ctx, inputs: self._run_framework_node("decision.ee_signal_engine", node_ctx, inputs)
+        )
+        self._framework_nodes["exit.ee_rule"] = ExitEERuleNode(
+            lambda node_ctx, inputs: self._run_framework_node("exit.ee_rule", node_ctx, inputs)
+        )
+        self._framework_nodes["risk.signal_guardrails"] = RiskSignalGuardrailsNode(
+            lambda node_ctx, inputs: self._run_framework_node("risk.signal_guardrails", node_ctx, inputs)
+        )
+        self._framework_nodes["risk.trend_guardrails"] = RiskTrendGuardrailsNode(
+            lambda node_ctx, inputs: self._run_framework_node("risk.trend_guardrails", node_ctx, inputs)
+        )
+        self._framework_nodes["risk.runtime_rule"] = RiskRuntimeRuleNode(
+            lambda node_ctx, inputs: self._run_framework_node("risk.runtime_rule", node_ctx, inputs)
+        )
+        self._framework_nodes["risk.volatility_range_gate"] = RiskVolatilityRangeGateNode(
+            lambda node_ctx, inputs: self._run_framework_node("risk.volatility_range_gate", node_ctx, inputs)
+        )
+        self._framework_nodes["execution.trade_signal_batch"] = ExecutionTradeSignalBatchNode(
+            lambda node_ctx, inputs: self._run_framework_node("execution.trade_signal_batch", node_ctx, inputs)
+        )
+        self._framework_nodes["source.account_positions"] = SourceAccountPositionsNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.account_positions", node_ctx, inputs)
+        )
+
+    async def _run_framework_node(
+        self,
+        node_type: str,
+        node_ctx: RuntimeNodeContext,
+        inputs: dict[str, Any],
+    ) -> dict[str, Any]:
+        workflow_definition = node_ctx.variables.get("__workflow_definition__")
+        if isinstance(workflow_definition, StrategyStudioWorkflowDefinition):
+            workflow = workflow_definition
+        else:
+            workflow = StrategyStudioWorkflowDefinition(
+                workflowId=node_ctx.workflow_id,
+                name=node_ctx.workflow_id,
+                executionProfile={"mode": node_ctx.mode},
+            )
+        workflow_ctx = WorkflowExecutionContext(
+            workflow=workflow,
+            inputs=node_ctx.runtime_inputs,
+            variables=node_ctx.variables,
+            market_data_client=self._market_data_client,
+            workflow_resolver=self._workflow_resolver,
+            run_recorder=self._run_recorder,
+            event_emitter=self._event_emitter,
+        )
+        legacy_node = StrategyStudioWorkflowNode(
+            nodeId=node_ctx.node_id,
+            type=node_type,
+            title=node_type,
+            config=node_ctx.config,
+        )
+        return await self._executors[node_type](legacy_node, inputs, workflow_ctx)
+
+    def _build_node_context(
+        self,
+        *,
+        run_id: str,
+        node: StrategyStudioWorkflowNode,
+        workflow: StrategyStudioWorkflowDefinition,
+        resolved_inputs: dict[str, Any],
+        workflow_inputs: Mapping[str, Any],
+        variables: Mapping[str, Any],
+    ) -> RuntimeNodeContext:
+        runtime_variables = dict(variables)
+        runtime_variables["__workflow_definition__"] = workflow
+        return RuntimeNodeContext(
+            workflow_id=workflow.workflow_id,
+            workflow_version="1",
+            run_id=run_id,
+            node_id=node.node_id,
+            node_type=node.type,
+            mode=workflow.execution_profile.mode,
+            config=dict(node.config),
+            runtime_inputs=dict(workflow_inputs),
+            variables=runtime_variables,
+        )
+
+    def validate(self, workflow: StrategyStudioWorkflowDefinition) -> list[StrategyStudioWorkflowValidationIssue]:
+        issues: list[StrategyStudioWorkflowValidationIssue] = []
+        nodes_by_id: dict[str, StrategyStudioWorkflowNode] = {}
+        incoming: dict[str, list[str]] = defaultdict(list)
+        outgoing: dict[str, list[str]] = defaultdict(list)
+
+        if not workflow.universe_spec.symbols:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="universeSpec.symbols",
+                    message="Universe symbols are empty. Configure at least one primary symbol for a stable SPEC V2 package.",
+                )
+            )
+        if not workflow.universe_spec.primary_timeframe:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="universeSpec.primaryTimeframe",
+                    message="Primary timeframe is empty. Configure `universeSpec.primaryTimeframe` or `executionProfile.timeframe`.",
+                )
+            )
+        if not workflow.data_subscription_spec.subscriptions:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="dataSubscriptionSpec.subscriptions",
+                    message="No explicit data subscriptions are configured. The package will fall back to execution profile derived subscriptions.",
+                )
+            )
+        if not workflow.runtime_specs.risk_spec:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="runtimeSpecs.riskSpec",
+                    message="Risk spec is empty. SPEC V2 packages should provide explicit riskSpec configuration.",
+                )
+            )
+        if not workflow.runtime_specs.order_spec:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="runtimeSpecs.orderSpec",
+                    message="Order spec is empty. SPEC V2 packages should provide explicit orderSpec configuration.",
+                )
+            )
+        if not workflow.runtime_specs.ee_spec:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="runtimeSpecs.eeSpec",
+                    message="Exit Engine spec is empty. SPEC V2 packages must provide an explicit strategy-level eeSpec configuration.",
+                )
+            )
+
+        workflow_symbol = str(workflow.execution_profile.symbol or "").strip().upper()
+        workflow_timeframe = str(workflow.execution_profile.timeframe or "").strip()
+        universe_symbols = {str(item).strip().upper() for item in workflow.universe_spec.symbols if str(item).strip()}
+        primary_timeframe = str(workflow.universe_spec.primary_timeframe or "").strip()
+        if workflow_symbol and universe_symbols and workflow_symbol not in universe_symbols:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="executionProfile.symbol",
+                    message=(
+                        f"Execution profile symbol `{workflow_symbol}` must be included in universeSpec.symbols "
+                        "so workflow run, backtest, and simulation use the same symbol."
+                    ),
+                )
+            )
+        if workflow_timeframe and primary_timeframe and workflow_timeframe != primary_timeframe:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="universeSpec.primaryTimeframe",
+                    message=(
+                        f"Universe primary timeframe `{primary_timeframe}` must match executionProfile.timeframe "
+                        f"`{workflow_timeframe}`."
+                    ),
+                )
+            )
+        for index, subscription in enumerate(workflow.data_subscription_spec.subscriptions):
+            subscription_symbol = str(subscription.symbol or "").strip().upper()
+            subscription_timeframe = str(subscription.timeframe or "").strip()
+            if workflow_symbol and subscription.stream == "bars" and subscription_symbol and subscription_symbol != workflow_symbol:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"dataSubscriptionSpec.subscriptions[{index}].symbol",
+                        message=(
+                            f"Bar subscription symbol `{subscription_symbol}` must match executionProfile.symbol "
+                            f"`{workflow_symbol}`."
+                        ),
+                    )
+                )
+
+        for index, node in enumerate(workflow.nodes):
+            if node.node_id in nodes_by_id:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"nodes[{index}].nodeId",
+                        message=f"Duplicate nodeId `{node.node_id}`.",
+                    )
+                )
+                continue
+            nodes_by_id[node.node_id] = node
+            if node.type not in self._definitions:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"nodes[{index}].type",
+                        message=f"Unsupported node type `{node.type}`.",
+                    )
+                )
+            if node.type in {"source.market_bars", "input.market_bars"}:
+                node_symbol = str(node.config.get("symbol") or "").strip().upper()
+                node_timeframe = str(node.config.get("timeframe") or node.config.get("interval") or "").strip()
+                if workflow_symbol and node_symbol and node_symbol != workflow_symbol:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.symbol",
+                            message=(
+                                f"Market bars node symbol `{node_symbol}` must match executionProfile.symbol "
+                                f"`{workflow_symbol}`."
+                            ),
+                        )
+                    )
+            if node.type == "feature.indicator_pack":
+                derived_features = node.config.get("derivedFeatures")
+                if isinstance(derived_features, Mapping):
+                    try:
+                        _compile_derived_features(node.config)
+                    except _DerivedFeatureCompilationError as exc:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.derivedFeatures.{exc.feature_name}",
+                                message=f"Invalid derived feature `{exc.feature_name}` expression: {exc}",
+                                code=exc.code,
+                                nodeId=node.node_id,
+                            )
+                        )
+                indicators = node.config.get("indicators")
+                if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
+                    for indicator_index, indicator in enumerate(indicators):
+                        if not isinstance(indicator, Mapping):
+                            continue
+                        outputs = indicator.get("outputs")
+                        has_outputs = isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes)) and bool(outputs)
+                        indicator_name = str(indicator.get("name") or "").strip().lower()
+                        if has_outputs and indicator_name not in SUPPORTED_DECLARATIVE_INDICATORS:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.indicators[{indicator_index}].name",
+                                    message=f"Unsupported indicator_pack indicator `{indicator_name or '-'}`.",
+                                    code="indicator_pack_unsupported_indicator",
+                                    nodeId=node.node_id,
+                                )
+                            )
+            if node.type == "decision.signal_rule_engine":
+                signal_rule_engine_errors = 0
+                if _is_legacy_trendtracker_signal_rule_config(node.config):
+                    continue
+                if node.config.get("version") != DSL_VERSION:
+                    signal_rule_engine_errors += 1
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.version",
+                            message="decision.signal_rule_engine config.version must be signal_rule_engine.dsl.v1.",
+                            code="signal_rule_dsl_missing_version",
+                            nodeId=node.node_id,
+                        )
+                    )
+                entry_rules = node.config.get("entryRules")
+                if not isinstance(entry_rules, Sequence) or isinstance(entry_rules, (str, bytes)) or not any(
+                    isinstance(rule, Mapping) and rule.get("enabled", True) is not False for rule in entry_rules
+                ):
+                    signal_rule_engine_errors += 1
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.entryRules",
+                            message="decision.signal_rule_engine config.entryRules must contain at least one enabled DSL rule.",
+                            code="signal_rule_dsl_missing_entry_rules",
+                            nodeId=node.node_id,
+                        )
+                    )
+                elif isinstance(entry_rules, Sequence) and not isinstance(entry_rules, (str, bytes)):
+                    seen_rule_ids: set[str] = set()
+                    for rule_index, rule in enumerate(entry_rules):
+                        if not isinstance(rule, Mapping):
+                            continue
+                        rule_id = str(rule.get("id") or "").strip()
+                        if not rule_id or rule_id in seen_rule_ids:
+                            signal_rule_engine_errors += 1
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.entryRules[{rule_index}].id",
+                                    message="entryRules[].id must be present and unique.",
+                                    code="signal_rule_dsl_invalid_rule",
+                                    nodeId=node.node_id,
+                                    ruleId=rule_id or None,
+                                )
+                            )
+                        seen_rule_ids.add(rule_id)
+                        operator = str(rule.get("operator") or "").strip().lower()
+                        if not operator:
+                            signal_rule_engine_errors += 1
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.entryRules[{rule_index}].operator",
+                                    message="decision.signal_rule_engine config.entryRules[].operator is required.",
+                                    code="signal_rule_dsl_missing_operator",
+                                    nodeId=node.node_id,
+                                    ruleId=rule_id or None,
+                                )
+                            )
+                            continue
+                        if operator not in SIGNAL_RULE_ENGINE_DSL_OPERATORS:
+                            signal_rule_engine_errors += 1
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.entryRules[{rule_index}].operator",
+                                    message=f"Unsupported signal rule DSL operator `{operator}`.",
+                                    code="signal_rule_dsl_invalid_operator",
+                                    nodeId=node.node_id,
+                                    ruleId=rule_id or None,
+                                )
+                            )
+                if signal_rule_engine_errors == 0:
+                    try:
+                        compile_signal_rule_engine_config(
+                            node.config,
+                            available_features=available_signal_rule_features(workflow, node.node_id),
+                            node_id=node.node_id,
+                        )
+                    except SignalRuleEngineDslError as exc:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].{exc.path}",
+                                message=str(exc),
+                                code=exc.code,
+                                nodeId=exc.node_id,
+                                ruleId=exc.rule_id,
+                            )
+                        )
+
+        for index, edge in enumerate(workflow.edges):
+            if edge.from_node_id not in nodes_by_id:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{index}].fromNodeId",
+                        message=f"Unknown source node `{edge.from_node_id}`.",
+                    )
+                )
+                continue
+            if edge.to_node_id not in nodes_by_id:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{index}].toNodeId",
+                        message=f"Unknown target node `{edge.to_node_id}`.",
+                    )
+                )
+                continue
+            incoming[edge.to_node_id].append(edge.to_input_key)
+            outgoing[edge.from_node_id].append(edge.to_node_id)
+            source_node = nodes_by_id[edge.from_node_id]
+            target_node = nodes_by_id[edge.to_node_id]
+            target_definition = self._definitions.get(target_node.type)
+            if target_definition is not None:
+                allowed_input_keys = set(target_definition.input_keys) | set(target_definition.optional_input_keys)
+                if edge.to_input_key not in allowed_input_keys:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"edges[{index}].toInputKey",
+                            message=(
+                                f"Edge to `{edge.to_node_id}` (`{target_node.type}`) uses unsupported input "
+                                f"`{edge.to_input_key}`. Allowed inputs: {', '.join(sorted(allowed_input_keys))}."
+                            ),
+                        )
+                    )
+                else:
+                    target_contracts = strategy_studio_node_input_contracts(
+                        target_definition.node_type,
+                        target_definition.input_keys,
+                        target_definition.optional_input_keys,
+                    )
+                    input_contract = target_contracts.get(edge.to_input_key) or {}
+                    expected_object_types = {
+                        str(item).strip()
+                        for item in input_contract.get("expectedObjectTypes", [])
+                        if isinstance(item, str) and item.strip()
+                    }
+                    source_object_type = str(
+                        strategy_studio_node_output_contract(source_node.type).get("objectType") or ""
+                    ).strip()
+                    if (
+                        expected_object_types
+                        and "generic_object" not in expected_object_types
+                        and source_object_type
+                        and source_object_type not in expected_object_types
+                    ):
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"edges[{index}].toInputKey",
+                                message=(
+                                    f"Edge to `{edge.to_node_id}` input `{edge.to_input_key}` expects "
+                                    f"{', '.join(sorted(expected_object_types))}, but source `{edge.from_node_id}` "
+                                    f"outputs `{source_object_type}`."
+                                ),
+                            )
+                        )
+            normalized_from_path = str(edge.from_path or "$").strip() or "$"
+            compatible_paths = strategy_studio_node_compatible_from_paths(source_node.type)
+            preferred_path = strategy_studio_node_primary_from_path(source_node.type)
+            if normalized_from_path not in compatible_paths:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{index}].fromPath",
+                        message=(
+                            f"Edge from `{edge.from_node_id}` (`{source_node.type}`) uses unsupported fromPath "
+                            f"`{edge.from_path}`. Preferred path is `{preferred_path}`; allowed paths: {', '.join(compatible_paths)}."
+                        ),
+                    )
+                )
+
+        if workflow.output_node_id and workflow.output_node_id not in nodes_by_id:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="outputNodeId",
+                    message=f"Unknown output node `{workflow.output_node_id}`.",
+                )
+            )
+        if workflow.output_contract.publishable or workflow.output_contract.type == "trade_signal_batch":
+            output_node = nodes_by_id.get(workflow.output_node_id or "")
+            if output_node is None:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="outputNodeId",
+                        message="Publishable strategy workflows must explicitly set outputNodeId to an `execution.trade_signal_batch` node.",
+                    )
+                )
+            elif output_node.type != "execution.trade_signal_batch":
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="outputNodeId",
+                        message=(
+                            "Publishable strategy workflows must output `trade_signal_batch`; "
+                            f"output node `{output_node.node_id}` is `{output_node.type}`."
+                        ),
+                    )
+                )
+
+        order = self._topological_order(workflow)
+        if order is None:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="edges",
+                    message="Workflow contains a cycle.",
+                )
+            )
+
+        for index, node in enumerate(workflow.nodes):
+            definition = self._definitions.get(node.type)
+            if definition is None:
+                continue
+            optional_inputs = set(definition.optional_input_keys)
+            required_inputs = {key for key in definition.input_keys if key not in optional_inputs}
+            input_contracts = strategy_studio_node_input_contracts(
+                definition.node_type,
+                definition.input_keys,
+                definition.optional_input_keys,
+            )
+            incoming_counts: dict[str, int] = {}
+            for key in incoming.get(node.node_id, []):
+                incoming_counts[key] = incoming_counts.get(key, 0) + 1
+            for key, count in sorted(incoming_counts.items()):
+                if count <= 1:
+                    continue
+                contract = input_contracts.get(key) or {}
+                max_connections = contract.get("maxConnections")
+                allow_multiple = contract.get("allowMultiple") is True
+                if not allow_multiple:
+                    try:
+                        allow_multiple = float(max_connections) > 1
+                    except (TypeError, ValueError):
+                        allow_multiple = False
+                if not allow_multiple:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].inputs.{key}",
+                            message=(
+                                f"Node `{node.node_id}` input `{key}` has {count} incoming edges but its "
+                                "input contract does not allow multiple connections."
+                            ),
+                        )
+                    )
+            missing_inputs = sorted(key for key in required_inputs if key not in incoming.get(node.node_id, []))
+            for key in missing_inputs:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"nodes[{index}]",
+                        message=f"Node `{node.node_id}` is missing required input `{key}`.",
+                    )
+                )
+            required_config = definition.config_schema.get("required", [])
+            for key in required_config:
+                if (
+                    node.type == "decision.signal_rule_engine"
+                    and key in {"version", "entryRules"}
+                    and _is_legacy_trendtracker_signal_rule_config(node.config)
+                ):
+                    continue
+                if key not in node.config:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config",
+                            message=f"Node `{node.node_id}` is missing required config `{key}`.",
+                        )
+                    )
+            if node.type == "decision.coded_signal":
+                if self._coded_signal_execution_mode != "in_process":
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.sourceCode",
+                            message=(
+                                f"Node `{node.node_id}` uses decision.coded_signal, but coded signal execution "
+                                f"mode is `{self._coded_signal_execution_mode}`. Configure an isolated coded "
+                                "signal runner before enabling this node."
+                            ),
+                        )
+                    )
+                source_code = str(
+                    node.config.get("sourceCode")
+                    or node.config.get("code")
+                    or ""
+                ).strip()
+                entry_function = str(node.config.get("entryFunction") or "generate_signal").strip() or "generate_signal"
+                if source_code:
+                    for message in _validate_coded_signal_source(source_code, entry_function=entry_function):
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.sourceCode",
+                                message=f"Node `{node.node_id}` coded signal contract error: {message}",
+                            )
+                        )
+            if node.type == "strategy.trend_tracker":
+                auto_len = _coerce_int(node.config.get("autoLen"), default=600)
+                bars_requirement = max(
+                    auto_len + 20,
+                    _coerce_int(node.config.get("hmaLen"), default=30) * 3,
+                    _coerce_int(node.config.get("adxLen"), default=14) + _coerce_int(node.config.get("adxSmooth"), default=14),
+                )
+                source_nodes = [
+                    edge.from_node_id
+                    for edge in workflow.edges
+                    if edge.to_node_id == node.node_id and edge.to_input_key == "bars"
+                ]
+                source_lookback = None
+                for source_node_id in source_nodes:
+                    source_node = nodes_by_id.get(source_node_id)
+                    if source_node and source_node.type == "input.market_bars":
+                        source_lookback = _coerce_int(source_node.config.get("lookbackBars"), default=720)
+                        break
+                if bars_requirement > 0 and source_lookback is not None and source_lookback < bars_requirement:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="warning",
+                            path=f"nodes[{index}].config.autoLen",
+                            message=(
+                                f"TrendTracker 建议至少提供 {bars_requirement} 根 bars；运行时会自动补足，"
+                                "少量数据优先走 market_data API，大窗口优先读取本地 Parquet。"
+                            ),
+                        )
+                    )
+        return issues
+
+    async def debug_node(
+        self,
+        *,
+        node_type: str,
+        config: Mapping[str, Any] | None = None,
+        resolved_inputs: Mapping[str, Any] | None = None,
+        runtime_mode: str = "research",
+        workflow_id: str | None = None,
+        variables: Mapping[str, Any] | None = None,
+    ) -> StrategyStudioWorkflowNodeRun:
+        definition = self.get_node_definition(node_type)
+        node = StrategyStudioWorkflowNode(
+            nodeId="debug-node",
+            type=node_type,
+            title=definition.title,
+            description=definition.description,
+            config=dict(config or {}),
+        )
+        workflow = StrategyStudioWorkflowDefinition(
+            workflowId=workflow_id or "debug-workflow",
+            name="Debug Workflow",
+            executionProfile={"mode": runtime_mode},
+            nodes=[node],
+            edges=[],
+            outputNodeId=node.node_id,
+        )
+        started_at = datetime.now(UTC)
+        context = WorkflowExecutionContext(
+            workflow=workflow,
+            inputs=dict(resolved_inputs or {}),
+            variables=dict(variables or {}),
+            market_data_client=self._market_data_client,
+            workflow_resolver=self._workflow_resolver,
+            run_recorder=self._run_recorder,
+            event_emitter=self._event_emitter,
+        )
+        try:
+            if node_type in self._framework_nodes:
+                output = await self._framework_nodes[node_type].run(
+                    self._build_node_context(
+                        run_id="debug-run",
+                        node=node,
+                        workflow=workflow,
+                        resolved_inputs=dict(resolved_inputs or {}),
+                        workflow_inputs=dict(resolved_inputs or {}),
+                        variables=dict(variables or {}),
+                    ),
+                    dict(resolved_inputs or {}),
+                )
+            else:
+                output = await self._executors[node_type](node, dict(resolved_inputs or {}), context)
+            finished_at = datetime.now(UTC)
+            return StrategyStudioWorkflowNodeRun(
+                nodeId=node.node_id,
+                nodeType=node.type,
+                status="completed",
+                inputs=dict(resolved_inputs or {}),
+                output=output,
+                metrics={"debugRun": True, "explain": self._build_explain_summary(output)},
+                startedAt=started_at.isoformat(),
+                finishedAt=finished_at.isoformat(),
+                durationMs=(finished_at - started_at).total_seconds() * 1000.0,
+            )
+        except Exception as exc:
+            finished_at = datetime.now(UTC)
+            return StrategyStudioWorkflowNodeRun(
+                nodeId=node.node_id,
+                nodeType=node.type,
+                status="failed",
+                inputs=dict(resolved_inputs or {}),
+                output=None,
+                metrics={"debugRun": True},
+                error=str(exc),
+                startedAt=started_at.isoformat(),
+                finishedAt=finished_at.isoformat(),
+                durationMs=(finished_at - started_at).total_seconds() * 1000.0,
+            )
+
+    async def run(
+        self,
+        workflow: StrategyStudioWorkflowDefinition,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        variables: Mapping[str, Any] | None = None,
+        run_id: str | None = None,
+    ) -> StrategyStudioWorkflowRunState:
+        run_id = run_id or f"workflow-run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}-{uuid4().hex[:6]}"
+        started_at = datetime.now(UTC).isoformat()
+        issues = self.validate(workflow)
+        hard_errors = [item for item in issues if item.severity == "error"]
+        if hard_errors:
+            return StrategyStudioWorkflowRunState(
+                runId=run_id,
+                workflowId=workflow.workflow_id,
+                status="failed",
+                startedAt=started_at,
+                finishedAt=datetime.now(UTC).isoformat(),
+                outputNodeId=workflow.output_node_id,
+                output=None,
+                nodeRuns=[],
+                validationIssues=issues,
+                error="Workflow validation failed.",
+            )
+
+        runtime_variables = dict(variables or {})
+        workflow_stack = runtime_variables.get("__workflow_stack__")
+        normalized_stack = list(workflow_stack) if isinstance(workflow_stack, Sequence) and not isinstance(workflow_stack, (str, bytes)) else []
+        runtime_variables["__workflow_stack__"] = [*normalized_stack, workflow.workflow_id]
+        context = WorkflowExecutionContext(
+            workflow=workflow,
+            inputs=dict(inputs or {}),
+            variables=runtime_variables,
+            market_data_client=self._market_data_client,
+            workflow_resolver=self._workflow_resolver,
+            run_recorder=self._run_recorder,
+            event_emitter=self._event_emitter,
+        )
+        outputs: dict[str, Any] = {}
+        node_runs: list[StrategyStudioWorkflowNodeRun] = []
+        edges_by_target: dict[str, list[Any]] = defaultdict(list)
+        for edge in workflow.edges:
+            edges_by_target[edge.to_node_id].append(edge)
+
+        order = self._topological_order(workflow) or []
+        nodes_by_id = {node.node_id: node for node in workflow.nodes}
+        workflow_error: str | None = None
+        status = "completed"
+        self._emit_event(context, {"runId": run_id, "workflowId": workflow.workflow_id, "kind": "run_started", "status": "running"})
+        for node_id in order:
+            node = nodes_by_id[node_id]
+            if not node.enabled:
+                skipped_time = datetime.now(UTC).isoformat()
+                self._emit_event(
+                    context,
+                    {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_skipped", "status": "skipped", "timestamp": skipped_time},
+                )
+                node_runs.append(
+                    StrategyStudioWorkflowNodeRun(
+                        nodeId=node.node_id,
+                        nodeType=node.type,
+                        status="skipped",
+                        inputs={},
+                        output=None,
+                        metrics={"streamEvents": 1, "cacheHit": False},
+                        startedAt=skipped_time,
+                        finishedAt=skipped_time,
+                    )
+                )
+                continue
+            executor = self._executors[node.type]
+            resolved_inputs: dict[str, Any] = {}
+            for edge in edges_by_target.get(node.node_id, []):
+                input_value = _json_path_get(outputs.get(edge.from_node_id), edge.from_path)
+                if edge.to_input_key in resolved_inputs:
+                    list_key = f"{edge.to_input_key}List"
+                    if list_key not in resolved_inputs:
+                        resolved_inputs[list_key] = [resolved_inputs[edge.to_input_key]]
+                    resolved_inputs[list_key].append(input_value)
+                resolved_inputs[edge.to_input_key] = input_value
+            node_started_at = datetime.now(UTC)
+            cache_key = self._build_cache_key(node, resolved_inputs)
+            cache_enabled = self._is_cache_enabled(node)
+            stream_events = 1
+            self._emit_event(
+                context,
+                {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_started", "status": "running", "timestamp": node_started_at.isoformat()},
+            )
+            try:
+                cached = self._node_cache.get(cache_key) if cache_enabled and cache_key else None
+                cache_hit = cached is not None
+                if cache_hit:
+                    output = cached["output"]
+                    stream_events += 1
+                    self._emit_event(
+                        context,
+                        {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_cache_hit", "status": "running", "timestamp": datetime.now(UTC).isoformat()},
+                    )
+                else:
+                    if node.type in self._framework_nodes:
+                        output = await self._framework_nodes[node.type].run(
+                            self._build_node_context(
+                                run_id=run_id,
+                                node=node,
+                                workflow=workflow,
+                                resolved_inputs=resolved_inputs,
+                                workflow_inputs=context.inputs,
+                                variables=context.variables,
+                            ),
+                            resolved_inputs,
+                        )
+                    else:
+                        output = await executor(node, resolved_inputs, context)
+                    if cache_enabled and cache_key:
+                        self._node_cache[cache_key] = {"output": output, "cachedAt": datetime.now(UTC).isoformat()}
+                outputs[node.node_id] = output
+                finished_at = datetime.now(UTC)
+                duration_ms = (finished_at - node_started_at).total_seconds() * 1000.0
+                stream_events += 1
+                metrics = {
+                    "cacheEnabled": cache_enabled,
+                    "cacheHit": cache_hit,
+                    "streamEvents": stream_events,
+                    "inputKeys": sorted(resolved_inputs.keys()),
+                    "explain": self._build_explain_summary(output),
+                }
+                self._emit_event(
+                    context,
+                    {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_completed", "status": "completed", "timestamp": finished_at.isoformat(), "metrics": metrics},
+                )
+                node_runs.append(
+                    StrategyStudioWorkflowNodeRun(
+                        nodeId=node.node_id,
+                        nodeType=node.type,
+                        status="completed",
+                        inputs=resolved_inputs,
+                        output=output,
+                        metrics=metrics,
+                        startedAt=node_started_at.isoformat(),
+                        finishedAt=finished_at.isoformat(),
+                        durationMs=duration_ms,
+                    )
+                )
+            except Exception as exc:
+                workflow_error = str(exc)
+                status = "failed"
+                finished_at = datetime.now(UTC)
+                duration_ms = (finished_at - node_started_at).total_seconds() * 1000.0
+                stream_events += 1
+                self._emit_event(
+                    context,
+                    {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_failed", "status": "failed", "timestamp": finished_at.isoformat(), "error": workflow_error},
+                )
+                node_runs.append(
+                    StrategyStudioWorkflowNodeRun(
+                        nodeId=node.node_id,
+                        nodeType=node.type,
+                        status="failed",
+                        inputs=resolved_inputs,
+                        output=None,
+                        metrics={"cacheEnabled": cache_enabled, "cacheHit": False, "streamEvents": stream_events},
+                        error=workflow_error,
+                        startedAt=node_started_at.isoformat(),
+                        finishedAt=finished_at.isoformat(),
+                        durationMs=duration_ms,
+                    )
+                )
+                break
+
+        output_node_id = workflow.output_node_id or (order[-1] if order else None)
+        self._emit_event(
+            context,
+            {
+                "runId": run_id,
+                "workflowId": workflow.workflow_id,
+                "kind": "run_completed" if status == "completed" else "run_failed",
+                "status": status,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "error": workflow_error,
+            },
+        )
+        return StrategyStudioWorkflowRunState(
+            runId=run_id,
+            workflowId=workflow.workflow_id,
+            status=status,
+            startedAt=started_at,
+            finishedAt=datetime.now(UTC).isoformat(),
+            outputNodeId=output_node_id,
+            output=outputs.get(output_node_id) if output_node_id else None,
+            nodeRuns=node_runs,
+            validationIssues=issues,
+            error=workflow_error,
+        )
+
+    def _emit_event(self, context: WorkflowExecutionContext, event: dict[str, Any]) -> None:
+        if context.event_emitter is not None:
+            context.event_emitter(event)
+
+    def _is_cache_enabled(self, node: StrategyStudioWorkflowNode) -> bool:
+        policy = node.config.get("cachePolicy")
+        if isinstance(policy, Mapping):
+            return _coerce_bool(policy.get("enabled"), default=False)
+        return _coerce_bool(node.config.get("useCache"), default=False)
+
+    def _build_cache_key(self, node: StrategyStudioWorkflowNode, inputs: Mapping[str, Any]) -> str | None:
+        if not self._is_cache_enabled(node):
+            return None
+        payload = {
+            "type": node.type,
+            "config": node.config,
+            "inputs": inputs,
+        }
+        digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        return f"{node.type}:{digest}"
+
+    def _build_explain_summary(self, output: Any) -> dict[str, Any]:
+        if isinstance(output, Mapping):
+            signals = _extract_signal_rows(output)
+            runtime_signals = _extract_runtime_signal_rows(output)
+            data = output.get("data") if isinstance(output.get("data"), Mapping) else None
+            latest_signal = (
+                output.get("latestSignal")
+                if isinstance(output.get("latestSignal"), Mapping)
+                else (
+                    output.get("data", {}).get("latestSignal")
+                    if isinstance(output.get("data"), Mapping) and isinstance(output.get("data", {}).get("latestSignal"), Mapping)
+                    else (signals[-1] if signals else None)
+                )
+            )
+            summary = output.get("summary")
+            decision = None
+            guardrails: dict[str, Any] = {}
+            if isinstance(data, Mapping):
+                action = data.get("action")
+                reason = data.get("reason")
+                if action is not None or reason is not None:
+                    decision = {
+                        "action": action,
+                        "reason": reason,
+                        "symbol": data.get("symbol"),
+                        "confidence": data.get("confidence"),
+                        "entryPrice": data.get("entryPrice") or data.get("price"),
+                        "timestamp": data.get("timestamp"),
+                    }
+                pre_entry_risk = data.get("preEntryRisk")
+                guardrails = {
+                    "preEntryRisk": dict(pre_entry_risk) if isinstance(pre_entry_risk, Mapping) else None,
+                    "quantityMultiplier": data.get("quantityMultiplier"),
+                    "effectiveQuantity": data.get("effectiveQuantity"),
+                    "marketPrice": data.get("marketPrice"),
+                }
+            return {
+                "shape": "object",
+                "keys": sorted(str(key) for key in output.keys()),
+                "signals": len(signals),
+                "runtimeSignals": len(runtime_signals),
+                "latestSignalAction": (
+                    latest_signal.get("action")
+                    if isinstance(latest_signal, Mapping)
+                    else (decision or {}).get("action")
+                ),
+                "decision": decision,
+                "summary": dict(summary) if isinstance(summary, Mapping) else None,
+                "meta": dict(output.get("meta")) if isinstance(output.get("meta"), Mapping) else None,
+                "stats": dict(output.get("stats")) if isinstance(output.get("stats"), Mapping) else None,
+                "trace": dict(output.get("trace")) if isinstance(output.get("trace"), Mapping) else None,
+                "guardrails": guardrails,
+            }
+        if isinstance(output, Sequence) and not isinstance(output, (str, bytes)):
+            return {"shape": "array", "rows": len(output)}
+        return {"shape": type(output).__name__}
+
+    def _topological_order(self, workflow: StrategyStudioWorkflowDefinition) -> list[str] | None:
+        indegree: dict[str, int] = {node.node_id: 0 for node in workflow.nodes}
+        outgoing: dict[str, list[str]] = defaultdict(list)
+        for edge in workflow.edges:
+            if edge.from_node_id not in indegree or edge.to_node_id not in indegree:
+                continue
+            indegree[edge.to_node_id] += 1
+            outgoing[edge.from_node_id].append(edge.to_node_id)
+        queue: deque[str] = deque(node_id for node_id, count in indegree.items() if count == 0)
+        ordered: list[str] = []
+        while queue:
+            node_id = queue.popleft()
+            ordered.append(node_id)
+            for target in outgoing.get(node_id, []):
+                indegree[target] -= 1
+                if indegree[target] == 0:
+                    queue.append(target)
+        if len(ordered) != len(indegree):
+            return None
+        return ordered
+
+    async def _execute_market_bars(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config)
+        runtime_bars = context.inputs.get(node.node_id) or context.inputs.get("bars")
+        runtime_payload = runtime_bars if isinstance(runtime_bars, Mapping) else None
+        runtime_payload_bars = runtime_payload.get("bars") if runtime_payload is not None else None
+        bars = (
+            runtime_payload_bars
+            if isinstance(runtime_payload_bars, Sequence) and not isinstance(runtime_payload_bars, (str, bytes))
+            else runtime_bars
+            if isinstance(runtime_bars, Sequence) and not isinstance(runtime_bars, (str, bytes))
+            else config.get("bars")
+        )
+        symbol = _normalize_symbol(
+            (runtime_payload or {}).get("symbol")
+            or context.variables.get("symbol")
+            or context.inputs.get("symbol")
+            or config.get("symbol")
+            or context.workflow.execution_profile.symbol
+        )
+        timeframe = (
+            str(
+                (runtime_payload or {}).get("timeframe")
+                # The trigger timeframe describes what woke the workflow; it
+                # must not replace an explicit timeframe on another market
+                # bars node in a multi-timeframe graph.
+                or config.get("timeframe")
+                or context.variables.get("timeframe")
+                or context.inputs.get("timeframe")
+                or context.workflow.execution_profile.timeframe
+                or "5m"
+            )
+            .strip()
+        )
+        configured_lookback = max(_coerce_int(config.get("lookbackBars"), default=720), 50)
+        required_lookback = self._required_lookback_for_node(context.workflow, node.node_id)
+        lookback_bars = max(configured_lookback, required_lookback)
+        end = datetime.now(UTC)
+        interval_seconds = _interval_seconds(timeframe)
+        runtime_mode = str(
+            context.variables.get("runtimeMode") or context.workflow.execution_profile.mode or ""
+        ).strip().lower()
+        if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
+            normalized_bars = _sort_bars_chronologically([dict(item) for item in bars if isinstance(item, Mapping)])
+            if not normalized_bars:
+                raise RuntimeError("Inline bars input is empty.")
+            if runtime_mode == "backtest":
+                return {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "bars": normalized_bars,
+                    "source": "inline",
+                    "requestedBars": configured_lookback,
+                    "effectiveBars": len(normalized_bars),
+                    "minimumRequiredBars": required_lookback,
+                }
+            inline_current = True
+            if runtime_mode == "realtime":
+                inline_current = _bars_are_current_for_realtime(
+                    normalized_bars,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    interval_seconds=interval_seconds,
+                    now=end,
+                )
+            if inline_current and len(normalized_bars) >= lookback_bars:
+                return {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "bars": normalized_bars[-lookback_bars:],
+                    "source": "inline",
+                    "requestedBars": configured_lookback,
+                    "effectiveBars": lookback_bars,
+                    "minimumRequiredBars": required_lookback,
+                }
+        prefer_local_threshold = max(_coerce_int(config.get("preferLocalAboveBars"), default=600), 1)
+        requested_window_seconds = self._resolve_history_window_seconds(
+            workflow=context.workflow,
+            node=node,
+            symbol=symbol,
+            timeframe=timeframe,
+            lookback_bars=lookback_bars,
+            interval_seconds=interval_seconds,
+        )
+        start = datetime.fromtimestamp(end.timestamp() - requested_window_seconds, UTC)
+
+        # Small windows use the market-data API only when a service endpoint is available.
+        # Cloud Studio can run from mounted local cache data without depending on that service.
+        if lookback_bars < prefer_local_threshold and self._market_data_api_available():
+            api_result = await self._load_bars_from_api(
+                symbol=symbol,
+                timeframe=timeframe,
+                start=start,
+                end=end,
+            )
+            api_result = _sort_bars_chronologically(api_result)
+            api_current = runtime_mode != "realtime" or _bars_are_current_for_realtime(
+                api_result,
+                symbol=symbol,
+                timeframe=timeframe,
+                interval_seconds=interval_seconds,
+                now=end,
+            )
+            if api_current and len(api_result) >= required_lookback:
+                return {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "bars": api_result[-lookback_bars:],
+                    "source": "market_data_service",
+                    "requestedBars": configured_lookback,
+                    "effectiveBars": lookback_bars,
+                    "minimumRequiredBars": required_lookback,
+                }
+
+        local_result = await self._load_bars_from_local_cache(
+            symbol=symbol,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            use_latest_cached_history=runtime_mode in {"", "research"},
+        )
+        local_result = _sort_bars_chronologically(local_result)
+        local_current = runtime_mode != "realtime" or _bars_are_current_for_realtime(
+            local_result,
+            symbol=symbol,
+            timeframe=timeframe,
+            interval_seconds=interval_seconds,
+            now=end,
+        )
+        if local_current and len(local_result) >= required_lookback:
+            return {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "bars": local_result[-lookback_bars:],
+                "source": "local_parquet",
+                "requestedBars": configured_lookback,
+                "effectiveBars": lookback_bars,
+                "minimumRequiredBars": required_lookback,
+            }
+
+        if not self._market_data_api_available():
+            raise RuntimeError("Local market data cache was insufficient and market data service is not configured.")
+        api_result = await self._load_required_bars_from_api(
+            symbol=symbol,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            required_lookback=required_lookback,
+            interval_seconds=interval_seconds,
+            source="ib",
+        )
+        api_result = _sort_bars_chronologically(api_result)
+        api_current = runtime_mode != "realtime" or _bars_are_current_for_realtime(
+            api_result,
+            symbol=symbol,
+            timeframe=timeframe,
+            interval_seconds=interval_seconds,
+            now=end,
+        )
+        if len(api_result) < required_lookback or not api_current:
+            raise RuntimeError(
+                f"Market bars are insufficient for workflow execution: required {required_lookback}, got {len(api_result)}."
+            )
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "bars": api_result[-lookback_bars:],
+            "source": "market_data_service",
+            "requestedBars": configured_lookback,
+            "effectiveBars": lookback_bars,
+            "minimumRequiredBars": required_lookback,
+        }
+
+    def _build_market_bars_output(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        bars = _sort_bars_chronologically([dict(item) for item in payload.get("bars", []) if isinstance(item, Mapping)])
+        return {
+            "type": "market_bars",
+            "data": {
+                "symbol": payload.get("symbol"),
+                "timeframe": payload.get("timeframe"),
+                "bars": bars,
+            },
+            "meta": {
+                "source": payload.get("source"),
+                "requestedBars": payload.get("requestedBars"),
+                "effectiveBars": payload.get("effectiveBars"),
+            },
+            "trace": {},
+            "artifacts": {},
+            "stats": {"rows": len(bars)},
+            "bars": bars,
+            "symbol": payload.get("symbol"),
+            "timeframe": payload.get("timeframe"),
+            "source": payload.get("source"),
+        }
+
+    async def _execute_input_market_bars(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        payload = await self._execute_market_bars(node, inputs, context)
+        return self._build_market_bars_output(payload)
+
+    def _resolve_history_window_seconds(
+        self,
+        *,
+        workflow: StrategyStudioWorkflowDefinition,
+        node: StrategyStudioWorkflowNode,
+        symbol: str | None,
+        timeframe: str,
+        lookback_bars: int,
+        interval_seconds: int,
+    ) -> int:
+        config = dict(node.config)
+        explicit_window = _duration_seconds(
+            config.get("historyLookback") or config.get("duration")
+        )
+        if explicit_window:
+            return max(
+                explicit_window,
+                _history_window_seconds_for_bars(lookback_bars, interval_seconds),
+            )
+        for target in workflow.execution_profile.subscription_targets:
+            if target.stream != "bars":
+                continue
+            if symbol and str(target.symbol).strip().upper() != symbol:
+                continue
+            target_timeframe = str(target.timeframe or "").strip()
+            if target_timeframe and target_timeframe != timeframe:
+                continue
+            target_window = _duration_seconds(target.history_lookback)
+            if target_window:
+                return max(
+                    target_window,
+                    _history_window_seconds_for_bars(lookback_bars, interval_seconds),
+                )
+        workflow_window = _duration_seconds(workflow.execution_profile.duration)
+        if workflow_window:
+            return max(
+                workflow_window,
+                _history_window_seconds_for_bars(lookback_bars, interval_seconds),
+            )
+        return _history_window_seconds_for_bars(lookback_bars, interval_seconds)
+
+    async def _execute_source_market_bars(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        payload = await self._execute_market_bars(node, inputs, context)
+        return self._build_market_bars_output(payload)
+
+    async def _execute_market_quote(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config)
+        snapshot = context.inputs.get(node.node_id) or context.inputs.get("quote") or config.get("quote") or {}
+        if not isinstance(snapshot, Mapping):
+            snapshot = {}
+        symbol = _normalize_symbol(
+            snapshot.get("symbol")
+            or context.variables.get("symbol")
+            or config.get("symbol")
+            or context.workflow.execution_profile.symbol
+        )
+        last_price = _coerce_float(snapshot.get("last") or snapshot.get("price") or snapshot.get("markPrice")) or 0.0
+        return {
+            "type": "market_snapshot",
+            "data": {
+                "symbol": symbol,
+                "price": last_price,
+                "bid": _coerce_float(snapshot.get("bid")) or last_price,
+                "ask": _coerce_float(snapshot.get("ask")) or last_price,
+                "timestamp": _timestamp_to_iso(snapshot.get("timestamp")) or datetime.now(UTC).isoformat(),
+            },
+            "meta": {"snapshotType": "quote"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"fields": 4},
+        }
+
+    async def _execute_option_chain(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config)
+        snapshot = context.inputs.get(node.node_id) or context.inputs.get("optionChain") or config.get("optionChain") or {}
+        contracts = snapshot.get("contracts") if isinstance(snapshot, Mapping) else None
+        rows = [dict(item) for item in contracts if isinstance(item, Mapping)] if isinstance(contracts, Sequence) and not isinstance(contracts, (str, bytes)) else []
+        return {
+            "type": "market_snapshot",
+            "data": {
+                "symbol": _normalize_symbol(
+                    (snapshot.get("symbol") if isinstance(snapshot, Mapping) else None)
+                    or context.variables.get("symbol")
+                    or config.get("symbol")
+                    or context.workflow.execution_profile.symbol
+                ),
+                "contracts": rows,
+            },
+            "meta": {"snapshotType": "option_chain"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"contracts": len(rows)},
+        }
+
+    async def _execute_realtime_subscription(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config)
+        snapshot = context.inputs.get(node.node_id) or context.inputs.get("realtime") or config.get("snapshot") or {}
+        if not isinstance(snapshot, Mapping):
+            snapshot = {}
+        symbol = _normalize_symbol(
+            snapshot.get("symbol")
+            or context.variables.get("symbol")
+            or config.get("symbol")
+            or context.workflow.execution_profile.symbol
+        )
+        price = _coerce_float(snapshot.get("price") or snapshot.get("last") or snapshot.get("markPrice")) or 0.0
+        return {
+            "type": "market_snapshot",
+            "data": {
+                "symbol": symbol,
+                "price": price,
+                "timestamp": _timestamp_to_iso(snapshot.get("timestamp")) or datetime.now(UTC).isoformat(),
+                "stream": str(config.get("stream") or "market_realtime"),
+            },
+            "meta": {"snapshotType": "realtime"},
+            "trace": {"runtimeMode": context.workflow.execution_profile.mode},
+            "artifacts": {},
+            "stats": {"streaming": False},
+        }
+
+    async def _execute_news_fetch(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config)
+        raw_items = context.inputs.get(node.node_id) or context.inputs.get("news") or config.get("items") or []
+        items = [dict(item) for item in raw_items if isinstance(item, Mapping)] if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)) else []
+        return {
+            "type": "content_bundle",
+            "data": {
+                "items": items,
+                "symbol": _normalize_symbol(context.variables.get("symbol") or config.get("symbol") or context.workflow.execution_profile.symbol),
+            },
+            "meta": {"contentType": "news"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"items": len(items)},
+        }
+
+    async def _execute_news_sentiment(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        content = inputs.get("content")
+        items = []
+        if isinstance(content, Mapping):
+            raw_items = content.get("data", {}).get("items") if isinstance(content.get("data"), Mapping) else content.get("items")
+            if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+                items = [dict(item) for item in raw_items if isinstance(item, Mapping)]
+        positive_tokens = {"beat", "bullish", "surge", "growth", "upgrade", "strong"}
+        negative_tokens = {"miss", "bearish", "drop", "downgrade", "weak", "selloff"}
+        score = 0
+        for item in items:
+            text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
+            score += sum(1 for token in positive_tokens if token in text)
+            score -= sum(1 for token in negative_tokens if token in text)
+        sentiment = "positive" if score > 0 else ("negative" if score < 0 else "neutral")
+        return {
+            "type": "analysis_result",
+            "data": {"sentiment": sentiment, "score": score, "items": len(items)},
+            "meta": {"model": "rules"},
+            "trace": {"reasons": [f"news_items={len(items)}", f"score={score}"]},
+            "artifacts": {},
+            "stats": {"items": len(items)},
+        }
+
+    async def _execute_market_regime(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        bars_payload = inputs.get("bars")
+        rows = self._extract_bars_rows(bars_payload)
+        closes = [_coerce_float(item.get("close")) for item in rows]
+        valid_closes = [item for item in closes if item is not None]
+        trend = 0.0
+        if len(valid_closes) >= 20:
+            trend = float(valid_closes[-1]) - float(valid_closes[-20])
+        content = inputs.get("content")
+        sentiment_score = 0
+        if isinstance(content, Mapping):
+            data = content.get("data")
+            if isinstance(data, Mapping):
+                sentiment_score = _coerce_int(data.get("score"), default=0)
+        regime = "bullish" if trend > 0 and sentiment_score >= 0 else ("bearish" if trend < 0 and sentiment_score <= 0 else "neutral")
+        return {
+            "type": "analysis_result",
+            "data": {"regime": regime, "trendDelta": trend, "sentimentScore": sentiment_score},
+            "meta": {"source": "bars+content"},
+            "trace": {"reasons": [f"trend_delta={trend}", f"sentiment_score={sentiment_score}"]},
+            "artifacts": {},
+            "stats": {"bars": len(rows)},
+        }
+
+    async def _execute_indicator_pack(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        bars_payload = inputs.get("bars")
+        rows = self._extract_bars_rows(bars_payload)
+        if not rows:
+            raise RuntimeError("Indicator pack requires market_bars input.")
+        closes = [_coerce_float(bar.get("close")) for bar in rows]
+        highs = [_coerce_float(bar.get("high")) for bar in rows]
+        lows = [_coerce_float(bar.get("low")) for bar in rows]
+        timestamps = [bar.get("timestamp") or bar.get("time") or bar.get("end") or bar.get("start") for bar in rows]
+        hma_len = max(_coerce_int(node.config.get("hmaLen"), default=30), 1)
+        rsi_len = max(_coerce_int(node.config.get("rsiLen"), default=14), 1)
+        adx_len = max(_coerce_int(node.config.get("adxLen"), default=14), 1)
+        adx_smooth = max(_coerce_int(node.config.get("adxSmooth"), default=14), 1)
+        hma = _hma_series(closes, hma_len)
+        rsi = _rsi_series(closes, rsi_len)
+        atr = _atr_series(highs, lows, closes, 14, timestamps=timestamps)
+        plus_di, minus_di, adx = _adx_series(highs, lows, closes, adx_len, adx_smooth)
+        latest_index = len(rows) - 1
+        latest = {
+            "symbol": rows[-1].get("symbol"),
+            "hma": hma[latest_index],
+            "rsi": rsi[latest_index],
+            "atr": atr[latest_index],
+            "plusDi": plus_di[latest_index],
+            "minusDi": minus_di[latest_index],
+            "adx": adx[latest_index],
+            "close": closes[latest_index],
+            "open": _coerce_float(rows[latest_index].get("open")),
+            "high": highs[latest_index],
+            "low": lows[latest_index],
+            "volume": _coerce_float(rows[latest_index].get("volume")),
+            "timestamp": (
+                _timestamp_to_iso(rows[latest_index].get("time"))
+                or _timestamp_to_iso(rows[latest_index].get("timestamp"))
+                or _timestamp_to_iso(rows[latest_index].get("end"))
+            ),
+            "time": _derived_expression_market_time(
+                rows[latest_index].get("time")
+                or rows[latest_index].get("timestamp")
+                or rows[latest_index].get("end")
+                or rows[latest_index].get("start")
+            ),
+            "timeframe": rows[-1].get("timeframe") or rows[-1].get("interval"),
+        }
+        feature_rows: list[dict[str, Any]] = []
+        for index, bar in enumerate(rows):
+            timestamp = (
+                _timestamp_to_iso(bar.get("time"))
+                or _timestamp_to_iso(bar.get("timestamp"))
+                or _timestamp_to_iso(bar.get("end"))
+                or _timestamp_to_iso(bar.get("start"))
+            )
+            feature_rows.append(
+                {
+                    "symbol": bar.get("symbol") or context.variables.get("symbol") or context.workflow.execution_profile.symbol,
+                    "hma": hma[index],
+                    "rsi": rsi[index],
+                    "atr": atr[index],
+                    "plusDi": plus_di[index],
+                    "minusDi": minus_di[index],
+                    "adx": adx[index],
+                    "close": closes[index],
+                    "open": _coerce_float(bar.get("open")),
+                    "high": highs[index],
+                    "low": lows[index],
+                    "volume": _coerce_float(bar.get("volume")),
+                    "timestamp": timestamp,
+                    "time": _derived_expression_market_time(
+                        bar.get("time") or bar.get("timestamp") or bar.get("end") or bar.get("start")
+                    ),
+                    "timeframe": bar.get("timeframe") or bar.get("interval") or context.variables.get("timeframe"),
+                }
+            )
+        declarative_features: dict[str, list[Any]] = {}
+        indicators = node.config.get("indicators")
+        if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
+            volumes = [_coerce_float(bar.get("volume")) or 0.0 for bar in rows]
+            opens = [_coerce_float(bar.get("open")) for bar in rows]
+            for indicator in indicators:
+                if not isinstance(indicator, Mapping):
+                    continue
+                indicator_name = str(indicator.get("name") or "").strip().lower()
+                output_names = [
+                    str(output).strip()
+                    for output in indicator.get("outputs", [])
+                    if isinstance(output, str) and output.strip()
+                ] if isinstance(indicator.get("outputs"), Sequence) and not isinstance(indicator.get("outputs"), (str, bytes)) else []
+                if not output_names:
+                    continue
+                if indicator_name == "weighted_quadratic_regression":
+                    lookback = max(_coerce_int(indicator.get("lookback"), default=50), 3)
+                    horizon = max(_coerce_int(indicator.get("forecastHorizon"), default=20), 1)
+                    weighting = str(indicator.get("weighting") or "").strip().lower()
+                    weight_strength = _coerce_float(indicator.get("weightStrength"))
+                    if weight_strength is None:
+                        weight_strength = 1.0 if weighting == "recent_linear" else 0.0
+                    projection_rows = [
+                        weighted_quadratic_projection(closes, index, lookback, horizon, weight_strength)
+                        for index in range(len(rows))
+                    ]
+                    for output_index, output_name in enumerate(output_names[:3]):
+                        declarative_features[output_name] = [values[output_index] for values in projection_rows]
+                elif indicator_name == "ema":
+                    period = max(_coerce_int(indicator.get("period"), default=50), 1)
+                    declarative_features[output_names[0]] = _ema_series(closes, period)
+                elif indicator_name == "atr":
+                    period = max(_coerce_int(indicator.get("period"), default=14), 1)
+                    declarative_features[output_names[0]] = _atr_series(
+                        highs,
+                        lows,
+                        closes,
+                        period,
+                        timestamps=timestamps,
+                    )
+                elif indicator_name == "bullish_bearish_candle_volume_ratio":
+                    lookback = max(_coerce_int(indicator.get("lookback"), default=10), 1)
+                    zero_volume_fallback = _coerce_float(indicator.get("zeroVolumeFallback"))
+                    fallback = 0.5 if zero_volume_fallback is None else zero_volume_fallback
+                    ratios: list[float] = []
+                    for index in range(len(rows)):
+                        bullish_volume = 0.0
+                        bearish_volume = 0.0
+                        for cursor in range(max(0, index - lookback + 1), index + 1):
+                            if closes[cursor] is None or opens[cursor] is None:
+                                continue
+                            if closes[cursor] > opens[cursor]:
+                                bullish_volume += volumes[cursor]
+                            elif closes[cursor] < opens[cursor]:
+                                bearish_volume += volumes[cursor]
+                        denominator = bullish_volume + bearish_volume
+                        ratios.append(bullish_volume / denominator if denominator > 0 else fallback)
+                    declarative_features[output_names[0]] = ratios
+            for index, feature_row in enumerate(feature_rows):
+                for name, series in declarative_features.items():
+                    feature_row[name] = series[index]
+            if feature_rows:
+                latest = {**latest, **{name: series[-1] for name, series in declarative_features.items()}}
+        # A feature declaration is not an output value.  Materialize every configured
+        # Lorentzian input and classifier output so DSL validation and execution use
+        # the same feature contract.
+        configured_features = node.config.get("features")
+        computed_features: dict[str, list[float | int | None]] = {}
+        if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
+            hlc3 = [None if high is None or low is None or close is None else (high + low + close) / 3.0 for high, low, close in zip(highs, lows, closes, strict=False)]
+            for definition in configured_features:
+                if not isinstance(definition, Mapping):
+                    continue
+                definition_type = str(definition.get("type") or "").strip().lower()
+                parameters = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
+                outputs = definition.get("outputs") if isinstance(definition.get("outputs"), Sequence) and not isinstance(definition.get("outputs"), (str, bytes)) else []
+                output_names = [str(output).strip() for output in outputs if str(output).strip()]
+                if not output_names:
+                    continue
+                source_name = str((definition.get("inputs") or {}).get("source") or "close").lower() if isinstance(definition.get("inputs"), Mapping) else "close"
+                source = hlc3 if source_name == "hlc3" else closes
+                if definition_type == "rsi":
+                    values = _rsi_series(source, max(_coerce_int(parameters.get("length"), default=14), 1))
+                elif definition_type == "cci":
+                    values = _cci_series(highs, lows, closes, max(_coerce_int(parameters.get("length"), default=20), 1))
+                elif definition_type == "adx":
+                    values = adx
+                elif definition_type == "wavetrend":
+                    values = _wavetrend_series(
+                        source,
+                        max(_coerce_int(parameters.get("channelLength"), default=10), 1),
+                        max(_coerce_int(parameters.get("averageLength"), default=11), 1),
+                    )
+                else:
+                    continue
+                for output_name in output_names:
+                    computed_features[output_name] = values
+
+            for definition in configured_features:
+                if not isinstance(definition, Mapping) or str(definition.get("type") or "").strip().lower() != "lorentzian_classification":
+                    continue
+                inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
+                references = inputs.get("featureRefs") if isinstance(inputs.get("featureRefs"), Sequence) and not isinstance(inputs.get("featureRefs"), (str, bytes)) else []
+                feature_series = [computed_features.get(str(reference).strip()) for reference in references]
+                if not feature_series or any(series is None for series in feature_series):
+                    continue
+                parameters = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
+                prediction, signal = _lorentzian_classification_series(
+                    closes,
+                    feature_series,  # type: ignore[arg-type]
+                    neighbors_count=max(_coerce_int(parameters.get("neighborsCount"), default=8), 1),
+                    max_bars_back=max(_coerce_int(parameters.get("maxBarsBack"), default=len(rows)), 1),
+                    prediction_horizon=max(_coerce_int(parameters.get("predictionHorizonBars"), default=4), 1),
+                    chronological_spacing=max(_coerce_int(parameters.get("chronologicalSpacingBars"), default=4), 1),
+                )
+                outputs = definition.get("outputs") if isinstance(definition.get("outputs"), Sequence) and not isinstance(definition.get("outputs"), (str, bytes)) else []
+                for output_name in (str(output).strip() for output in outputs):
+                    if output_name == "lorentzian_prediction":
+                        computed_features[output_name] = prediction
+                    elif output_name == "lorentzian_signal":
+                        computed_features[output_name] = signal
+            for index, row in enumerate(feature_rows):
+                for name, series in computed_features.items():
+                    row[name] = series[index]
+            if feature_rows:
+                latest = {**latest, **{name: series[-1] for name, series in computed_features.items()}}
+        ae_smf_rows: list[dict[str, Any]] = []
+        if any(
+            isinstance(item, Mapping)
+            and str(item.get("type") or "")
+            in {
+                "confirmed_pivot_pools",
+                "liquidity_sweep",
+                "online_draw_on_liquidity_feature_set",
+                "ucb_threshold_by_trend_strength_regime",
+            }
+            for item in node.config.get("features", [])
+            if isinstance(node.config.get("features"), Sequence) and not isinstance(node.config.get("features"), (str, bytes))
+        ):
+            ae_smf = evaluate_ae_smf_liquidity_sweep(
+                rows,
+                node.config,
+                {"rules": [{"signal": "long", "all": ["barIndex < 0"]}]},
+                symbol=str(latest.get("symbol") or context.variables.get("symbol") or context.workflow.execution_profile.symbol or ""),
+                replay_source="workflow_engine_indicator_pack",
+            )
+            ae_smf_rows = ae_smf.feature_rows
+            if ae_smf_rows:
+                feature_rows = [{**base, **extra} for base, extra in zip(feature_rows, ae_smf_rows, strict=False)]
+                latest = {**latest, **ae_smf_rows[-1]}
+        derived_features = node.config.get("derivedFeatures")
+        if isinstance(derived_features, Mapping):
+            try:
+                compiled_derived_features = _compile_derived_features(node.config)
+            except _DerivedFeatureCompilationError as exc:
+                raise RuntimeError(
+                    f"Invalid derived feature `{exc.feature_name}` expression: {exc}"
+                ) from exc
+            for compiled_feature in compiled_derived_features:
+                feature_name = compiled_feature.name
+                expression_series = {
+                    key: [row.get(key) for row in feature_rows]
+                    for key in {key for row in feature_rows for key in row}
+                }
+                for index, feature_row in enumerate(feature_rows):
+                    try:
+                        feature_row[feature_name] = _evaluate_derived_feature_expression(
+                            compiled_feature.expression,
+                            feature_row,
+                            series=expression_series,
+                            index=index,
+                        )
+                    except (SyntaxError, TypeError, ValueError, ZeroDivisionError) as exc:
+                        raise RuntimeError(
+                            f"Invalid derived feature `{feature_name}` expression: {exc}"
+                        ) from exc
+            if feature_rows:
+                latest = dict(feature_rows[-1])
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "rows": len(rows),
+                "symbol": rows[-1].get("symbol"),
+                "featureRows": feature_rows,
+            },
+            "meta": {"featureNames": sorted(latest.keys()), "indicatorConfig": dict(node.config)},
+            "trace": {},
+            "artifacts": {"bars": rows},
+            "stats": {"rows": len(rows)},
+        }
+
+    async def _execute_symbol_ranker(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        features = inputs.get("features")
+        analysis = inputs.get("analysis")
+        latest = {}
+        if isinstance(features, Mapping):
+            data = features.get("data")
+            if isinstance(data, Mapping):
+                latest = dict(data.get("latest") or {})
+        regime_bonus = 0.0
+        if isinstance(analysis, Mapping):
+            data = analysis.get("data")
+            if isinstance(data, Mapping):
+                regime_bonus = 1.0 if data.get("regime") == "bullish" else (-1.0 if data.get("regime") == "bearish" else 0.0)
+        score = (_coerce_float(latest.get("rsi")) or 50.0) + regime_bonus * 10.0 + (_coerce_float(latest.get("adx")) or 0.0)
+        symbol = latest.get("symbol") or node.config.get("symbol") or "UNKNOWN"
+        return {
+            "type": "selection_result",
+            "data": {"candidates": [{"symbol": symbol, "score": score, "reason": "feature+analysis ranker"}]},
+            "meta": {},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"candidates": 1},
+        }
+
+    async def _execute_signal_rule_engine(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        if _is_legacy_trendtracker_signal_rule_config(node.config):
+            return await self._execute_legacy_trendtracker_signal_rule(node, inputs, context)
+        features = inputs.get("features")
+        bars = self._extract_bars_rows(features)
+        latest = self._extract_feature_latest(features)
+        latest = {
+            **dict(latest),
+            "symbol": latest.get("symbol")
+            or context.variables.get("symbol")
+            or context.workflow.execution_profile.symbol,
+        }
+        contract_identity = (
+            _extract_contract_identity(context.variables.get("contractIdentity"))
+            or _extract_contract_identity(context.variables.get("contract"))
+            or _extract_contract_identity(latest)
+            or _extract_contract_identity(features)
+        )
+        if contract_identity:
+            latest = {**latest, **contract_identity}
+        feature_rows = self._extract_feature_rows(features)
+        runtime_mode = (
+            str(context.variables.get("runtimeMode") or context.workflow.execution_profile.mode or "").strip().lower()
+            if context is not None
+            else ""
+        )
+        evaluation = evaluate_signal_rule_engine_vectorized(
+            bars,
+            feature_rows,
+            node.config,
+            symbol=str(latest.get("symbol") or ""),
+            timeframe=str(latest.get("timeframe") or context.variables.get("timeframe") or ""),
+            parameters={
+                **(context.variables if isinstance(context.variables, Mapping) else {}),
+                **(node.config.get("parameters") if isinstance(node.config.get("parameters"), Mapping) else {}),
+            },
+            runtime_mode=runtime_mode,
+            node_id=node.node_id,
+        )
+        latest_feature = evaluation.feature_rows[-1] if evaluation.feature_rows else latest
+        if contract_identity:
+            latest_feature = {**latest_feature, **contract_identity}
+        latest_signal = evaluation.latest_signal
+        if runtime_mode == "backtest" and evaluation.signals:
+            latest_signal = evaluation.signals[-1]
+        action = str(latest_signal.get("action") or "HOLD").upper() if latest_signal else "HOLD"
+        confidence = _coerce_float(latest_signal.get("confidence")) if latest_signal else 0.0
+        data = {
+            **dict(latest_feature),
+            "action": action,
+            "confidence": confidence,
+            "reason": latest_signal.get("reason") if latest_signal else "signal_rule_engine_no_signal",
+            **(dict(latest_signal) if latest_signal else {}),
+        }
+        return {
+            "type": "decision_result",
+            "data": data,
+            "meta": {
+                "engine": "signal_rule_engine_dsl_v1",
+                "rules": evaluation.stats.get("rules"),
+                "signals": len(evaluation.signals),
+            },
+            "trace": evaluation.rule_traces,
+            "artifacts": {"featureRows": evaluation.feature_rows},
+            "stats": evaluation.stats,
+            "signals": evaluation.signals,
+            "runtimeSignals": evaluation.runtime_signals,
+            "latestSignal": evaluation.latest_signal,
+        }
+
+    async def _execute_legacy_trendtracker_signal_rule(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        features = inputs.get("features")
+        bars = self._extract_bars_rows(features)
+        if not bars:
+            raise RuntimeError("Legacy TrendTracker signal rule requires `features.data.bars` input.")
+        latest = self._extract_feature_latest(features)
+        latest_bar = bars[-1]
+        symbol = _normalize_symbol(
+            latest.get("symbol")
+            or latest_bar.get("symbol")
+            or context.variables.get("symbol")
+            or context.workflow.execution_profile.symbol
+        )
+        signals = emit_trendtracker_state_machine_signals(
+            bars,
+            node.config,
+            symbol=symbol,
+            replay_source="workflow_engine_trendtracker",
+        )
+        event_timestamp = _timestamp_to_iso(context.variables.get("eventTimestamp"))
+        latest_bar_timestamp = _timestamp_to_iso(latest_bar.get("time")) or _timestamp_to_iso(latest_bar.get("timestamp"))
+        runtime_signal_timestamps = {
+            stamp
+            for stamp in (event_timestamp, latest_bar_timestamp)
+            if isinstance(stamp, str) and stamp.strip()
+        }
+        runtime_signals = [
+            dict(signal)
+            for signal in signals
+            if _timestamp_to_iso(signal.get("timestamp")) in runtime_signal_timestamps
+        ]
+        latest_signal = runtime_signals[-1] if runtime_signals else None
+        latest_historical_signal = signals[-1] if signals else None
+        if latest_signal is not None:
+            action = str(latest_signal.get("action") or "HOLD").upper()
+            confidence = _coerce_float(latest_signal.get("confidence")) or 0.0
+            reason = str(latest_signal.get("reason") or "trendtracker_signal")
+            data = {
+                **dict(latest),
+                **dict(latest_signal),
+                "symbol": latest_signal.get("symbol") or symbol,
+                "action": action,
+                "confidence": confidence,
+                "reason": reason,
+            }
+        else:
+            action = "HOLD"
+            confidence = 0.32 if latest_historical_signal is not None else 0.0
+            reason = "trendtracker_spacing_or_threshold_blocked" if latest_historical_signal is not None else "trendtracker_no_signal"
+            data = {
+                **dict(latest),
+                "symbol": symbol,
+                "action": action,
+                "confidence": confidence,
+                "price": latest.get("close") or latest_bar.get("close"),
+                "entryPrice": latest.get("close") or latest_bar.get("close"),
+                "timestamp": _timestamp_to_iso(latest.get("timestamp") or latest_bar.get("timestamp") or latest_bar.get("time")),
+                "reason": reason,
+            }
+        trace = {
+            "rule": str(node.config.get("strategyType") or "trendtracker_2_pro"),
+            "acceptedSignals": [
+                {"index": item.get("barIndex"), "side": item.get("side") or item.get("action")}
+                for item in signals
+            ],
+            "latest": dict(latest_historical_signal) if latest_historical_signal is not None else None,
+            "reasons": [] if latest_signal is not None else [reason],
+        }
+        return {
+            "type": "decision_result",
+            "data": data,
+            "meta": {
+                "engine": "workflow_engine_trendtracker",
+                "signals": len(signals),
+                "runtimeSignals": len(runtime_signals),
+            },
+            "trace": trace,
+            "artifacts": {"bars": bars},
+            "stats": {
+                "signals": len(signals),
+                "runtimeSignals": len(runtime_signals),
+            },
+            "signals": signals,
+            "runtimeSignals": runtime_signals,
+            "latestSignal": latest_signal,
+            "latestHistoricalSignal": latest_historical_signal,
+        }
+
+    @staticmethod
+    def _indicator_config_from_features(features: Any) -> Mapping[str, Any]:
+        if not isinstance(features, Mapping):
+            return {}
+        meta = features.get("meta")
+        if isinstance(meta, Mapping) and isinstance(meta.get("indicatorConfig"), Mapping):
+            return meta["indicatorConfig"]
+        config = features.get("config")
+        if isinstance(config, Mapping):
+            return config
+        return {}
+
+    @staticmethod
+    def _bars_since_timestamp(
+        bars: Sequence[Mapping[str, Any]],
+        timestamp: datetime,
+    ) -> int | None:
+        target = timestamp.astimezone(UTC)
+        for index in range(len(bars) - 1, -1, -1):
+            bar_time = _parse_timestamp(bars[index].get("time") or bars[index].get("timestamp"))
+            if bar_time is None:
+                continue
+            if bar_time.astimezone(UTC) <= target:
+                return len(bars) - 1 - index
+        return None
+
+    async def _execute_coded_signal(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        if self._coded_signal_execution_mode != "in_process":
+            raise RuntimeError(
+                "Coded Signal execution is disabled because no isolated coded signal runner is configured."
+            )
+        source_code = str(
+            node.config.get("sourceCode")
+            or node.config.get("code")
+            or ""
+        ).strip()
+        if not source_code:
+            raise RuntimeError("Coded Signal 节点缺少 sourceCode 配置。")
+        entry_function = str(node.config.get("entryFunction") or "generate_signal").strip() or "generate_signal"
+        latest = self._extract_feature_latest(inputs.get("features"))
+        helpers = {
+            "decision_result": self._decision_result,
+            "coerce_float": _coerce_float,
+            "is_us_equity_option_session": _is_us_equity_option_session,
+            "latest": latest,
+        }
+        safe_globals: dict[str, Any] = {
+            "__builtins__": {
+                "abs": abs,
+                "all": all,
+                "any": any,
+                "min": min,
+                "max": max,
+                "sum": sum,
+                "len": len,
+                "range": range,
+                "enumerate": enumerate,
+                "getattr": getattr,
+                "sorted": sorted,
+                "round": round,
+                "str": str,
+                "int": int,
+                "float": float,
+                "bool": bool,
+                "dict": dict,
+                "list": list,
+                "set": set,
+                "tuple": tuple,
+                "zip": zip,
+                "isinstance": isinstance,
+                "Exception": Exception,
+                "__import__": _coded_signal_import,
+            }
+        }
+        local_scope: dict[str, Any] = {}
+        try:
+            exec(source_code, safe_globals, local_scope)
+        except Exception as exc:
+            raise RuntimeError(f"Coded Signal 代码执行失败: {_format_coded_signal_exception(source_code, exc)}") from exc
+        safe_globals.update(local_scope)
+        signal_fn = local_scope.get(entry_function) or safe_globals.get(entry_function)
+        if not callable(signal_fn):
+            raise RuntimeError(f"Coded Signal 未定义入口函数 `{entry_function}`。")
+        try:
+            result = signal_fn(inputs, dict(node.config), helpers)
+        except Exception as exc:
+            raise RuntimeError(f"Coded Signal 运行失败: {_format_coded_signal_exception(source_code, exc)}") from exc
+        if not isinstance(result, Mapping):
+            raise RuntimeError("Coded Signal 必须返回 dict。")
+        if isinstance(result.get("data"), Mapping) and isinstance(result.get("type"), str):
+            return dict(result)
+        action = str(result.get("action") or "HOLD").upper()
+        confidence = _coerce_float(result.get("confidence")) or (0.0 if action == "HOLD" else 0.5)
+        reason = str(result.get("reason") or "coded_signal")
+        wrapped = self._decision_result(action=action, confidence=confidence, latest=latest, reason=reason)
+        if isinstance(wrapped.get("data"), Mapping):
+            wrapped["data"] = {
+                **dict(wrapped["data"]),
+                **{key: value for key, value in result.items() if key not in {"type", "data"}},
+            }
+        return wrapped
+
+    async def _execute_ee_signal_engine(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        features = inputs.get("features")
+        analysis = inputs.get("analysis")
+        latest = self._extract_feature_latest(features)
+        base = await self._execute_signal_rule_engine(node, {"features": features}, _)
+        decision = dict(base["data"]) if isinstance(base.get("data"), Mapping) else {}
+        if isinstance(analysis, Mapping):
+            analysis_data = analysis.get("data")
+            if isinstance(analysis_data, Mapping):
+                sentiment = str(analysis_data.get("sentiment") or analysis_data.get("regime") or "neutral")
+                if sentiment in {"positive", "bullish"} and decision.get("action") == "BUY":
+                    decision["confidence"] = min(0.95, (_coerce_float(decision.get("confidence")) or 0.7) + 0.1)
+                if sentiment in {"negative", "bearish"} and decision.get("action") == "BUY":
+                    decision["action"] = "HOLD"
+                    decision["reason"] = "ee_signal_engine vetoed buy due to negative analysis"
+        return {
+            "type": "decision_result",
+            "data": decision or self._decision_result(action="HOLD", confidence=0.3, latest=latest, reason="ee_signal_engine")["data"],
+            "meta": {"engine": "ee"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"signals": 1},
+        }
+
+    async def _execute_exit_ee_rule(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        rule_id = str(node.config.get("ruleId") or node.config.get("rule_id") or "").strip()
+        layer = str(node.config.get("layer") or "").strip().lower()
+        rule_type = str(node.config.get("type") or node.config.get("ruleType") or "").strip()
+        if not rule_id or layer not in {"risk", "profit", "state"} or not rule_type:
+            raise RuntimeError("Exit Engine rule requires node config `ruleId`, `layer`, and `type`.")
+        raw_params = node.config.get("params") or {}
+        params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+        raw_runtime = node.config.get("runtime") or {}
+        runtime = dict(raw_runtime) if isinstance(raw_runtime, Mapping) else {}
+
+        def _payload(value: Any) -> dict[str, Any]:
+            data = _unwrap_node_output_data(value)
+            if isinstance(data, Mapping):
+                latest = data.get("latest")
+                if isinstance(latest, Mapping):
+                    return {**dict(data), **dict(latest)}
+                return dict(data)
+            if isinstance(value, Mapping):
+                return dict(value)
+            return {}
+
+        position_payload = _payload(inputs.get("position"))
+        market_payload = _payload(inputs.get("market"))
+        risk_payload = {
+            **position_payload,
+            **_payload(inputs.get("risk")),
+        }
+        state_payload = _payload(inputs.get("state"))
+        signal_payload = _payload(inputs.get("signal"))
+
+        symbol = str(position_payload.get("symbol") or market_payload.get("symbol") or "").strip()
+        side = str(
+            position_payload.get("side")
+            or position_payload.get("positionSide")
+            or position_payload.get("direction")
+            or ""
+        ).strip().lower()
+        if side in {"buy", "long"}:
+            side = "long"
+        elif side in {"sell", "short"}:
+            side = "short"
+        quantity = (
+            _coerce_float(position_payload.get("quantity"))
+            or _coerce_float(position_payload.get("position"))
+            or _coerce_float(position_payload.get("size"))
+        )
+        entry_price = (
+            _coerce_float(position_payload.get("entryPrice"))
+            or _coerce_float(position_payload.get("avgCost"))
+            or _coerce_float(position_payload.get("averagePrice"))
+        )
+        if not symbol or side not in {"long", "short"} or quantity is None or quantity <= 0 or entry_price is None:
+            raise RuntimeError("Exit Engine rule requires position symbol, side, quantity, and entryPrice.")
+
+        price = (
+            _coerce_float(market_payload.get("price"))
+            or _coerce_float(market_payload.get("lastPrice"))
+            or _coerce_float(market_payload.get("close"))
+            or _coerce_float(position_payload.get("currentPrice"))
+        )
+        if price is None:
+            raise RuntimeError("Exit Engine rule requires market price.")
+
+        enabled_value = node.config.get("enabled", True)
+        enabled = enabled_value if isinstance(enabled_value, bool) else str(enabled_value).strip().lower() not in {"0", "false", "no", "off"}
+        spec = ExitEngineSpec.model_validate(
+            {
+                "schemaVersion": "ee.v2",
+                "eeSpecId": node.config.get("eeSpecId") or f"workflow-node.{node.node_id}",
+                "strategyEESpec": {
+                    "runtime": runtime,
+                    "layers": {
+                        "risk": [
+                            {
+                                "ruleId": rule_id,
+                                "layer": "risk",
+                                "type": rule_type,
+                                "enabled": enabled,
+                                "params": params,
+                            }
+                        ]
+                        if layer == "risk"
+                        else [],
+                        "profit": [
+                            {
+                                "ruleId": rule_id,
+                                "layer": "profit",
+                                "type": rule_type,
+                                "enabled": enabled,
+                                "params": params,
+                            }
+                        ]
+                        if layer == "profit"
+                        else [],
+                        "state": [
+                            {
+                                "ruleId": rule_id,
+                                "layer": "state",
+                                "type": rule_type,
+                                "enabled": enabled,
+                                "params": params,
+                            }
+                        ]
+                        if layer == "state"
+                        else [],
+                    },
+                },
+            }
+        )
+        state = str(state_payload.get("state") or "ACTIVE").strip().upper()
+        confirmed_raw = market_payload.get("confirmedTimeframes") or market_payload.get("confirmed_timeframes") or []
+        confirmed_timeframes = [confirmed_raw] if isinstance(confirmed_raw, str) else list(confirmed_raw) if isinstance(confirmed_raw, Sequence) and not isinstance(confirmed_raw, (bytes, bytearray)) else []
+        signal_action = str(signal_payload.get("action") or "").strip().upper() or None
+        signal_side = str(signal_payload.get("side") or "").strip().lower() or None
+        if signal_action not in {"BUY", "SELL", "HOLD"}:
+            signal_action = None
+        if signal_side not in {"long", "short"}:
+            signal_side = None
+
+        context = EEContext(
+            state=state,  # type: ignore[arg-type]
+            position=EEPosition(
+                symbol=symbol,
+                side=side,  # type: ignore[arg-type]
+                quantity=abs(quantity),
+                entryPrice=entry_price,
+                currentPrice=price,
+                entryTime=position_payload.get("entryTime") or position_payload.get("entryTimestamp"),
+            ),
+            risk=EERiskState(
+                initialStopPrice=_coerce_float(risk_payload.get("initialStopPrice")),
+                initialRiskPoints=_coerce_float(risk_payload.get("initialRiskPoints")),
+                currentStopPrice=_coerce_float(risk_payload.get("currentStopPrice")),
+                currentTakeProfitPrice=_coerce_float(risk_payload.get("currentTakeProfitPrice")),
+                currentRR=_coerce_float(risk_payload.get("currentRR")) or 0.0,
+                unrealizedPnLPoints=_coerce_float(risk_payload.get("unrealizedPnLPoints")) or 0.0,
+            ),
+            stateMetrics=EEStateMetrics(
+                holdingBars=max(_coerce_int(state_payload.get("holdingBars"), default=0), 0),
+                holdingSeconds=max(_coerce_int(state_payload.get("holdingSeconds"), default=0), 0),
+                mfePoints=_coerce_float(state_payload.get("mfePoints")) or 0.0,
+                maePoints=_coerce_float(state_payload.get("maePoints")) or 0.0,
+                highWatermark=_coerce_float(state_payload.get("highWatermark")),
+                lowWatermark=_coerce_float(state_payload.get("lowWatermark")),
+            ),
+            triggeredRules=(
+                dict(state_payload.get("triggeredRules"))
+                if isinstance(state_payload.get("triggeredRules"), Mapping)
+                else {}
+            ),
+            orders=dict(state_payload.get("orders")) if isinstance(state_payload.get("orders"), Mapping) else {},
+        )
+        market = EEMarketSnapshot(
+            price=price,
+            timestamp=market_payload.get("timestamp") or market_payload.get("time"),
+            timeframe=market_payload.get("timeframe") or market_payload.get("interval"),
+            atr=_coerce_float(market_payload.get("atr")),
+            barIndex=_coerce_int(market_payload.get("barIndex"), default=0) if market_payload.get("barIndex") is not None else None,
+            isBarClose=bool(market_payload.get("isBarClose", market_payload.get("is_bar_close", False))),
+            confirmedTimeframes=confirmed_timeframes,
+            dataAgeSeconds=_coerce_float(market_payload.get("dataAgeSeconds")),
+            signalAction=signal_action,  # type: ignore[arg-type]
+            signalSide=signal_side,  # type: ignore[arg-type]
+        )
+        decision = evaluate_ee(spec, context, market)
+        payload = decision.model_dump(mode="json", by_alias=True)
+        return {
+            "type": "exit_decision",
+            "data": payload,
+            "meta": {"exitRuleApplied": True, "ruleId": rule_id, "layer": layer},
+            "trace": {
+                "exitEngineRule": {
+                    "ruleId": rule_id,
+                    "layer": layer,
+                    "type": rule_type,
+                    "params": params,
+                    "decision": payload,
+                }
+            },
+            "artifacts": {},
+            "stats": {"actions": 0 if payload.get("action", {}).get("type") == "NO_ACTION" else 1},
+        }
+
+    async def _execute_signal_guardrails(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        decision = inputs.get("decision")
+        market = inputs.get("market")
+        account = inputs.get("account")
+        decision_data = _unwrap_node_output_data(decision)
+        if not isinstance(decision_data, Mapping):
+            raise RuntimeError("Signal guardrails requires decision_result input.")
+        data = dict(decision_data)
+        market_price = None
+        market_snapshot = _unwrap_node_output_data(market)
+        if isinstance(market_snapshot, Mapping):
+            market_price = _coerce_float(market_snapshot.get("price"))
+        account_positions = []
+        account_snapshot = _unwrap_node_output_data(account)
+        if isinstance(account_snapshot, Mapping):
+            raw_positions = account_snapshot.get("positions")
+            if isinstance(raw_positions, Sequence) and not isinstance(raw_positions, (str, bytes)):
+                account_positions = [dict(item) for item in raw_positions if isinstance(item, Mapping)]
+        active_positions = [item for item in account_positions if _is_active_account_position(item)]
+        if market_price is not None:
+            data["marketPrice"] = market_price
+        return {
+            "type": "decision_result",
+            "data": data,
+            "meta": {"guardrailsApplied": True},
+            "trace": {},
+            "artifacts": {},
+            **_preserve_vector_signal_contract(decision),
+            "stats": {
+                "positions": len(active_positions),
+                "rawPositions": len(account_positions),
+                "activePositions": len(active_positions),
+            },
+        }
+
+    async def _execute_trend_guardrails(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        decision = inputs.get("decision")
+        decision_data = _unwrap_node_output_data(decision)
+        if not isinstance(decision_data, Mapping):
+            raise RuntimeError("Trend guardrails requires decision_result input.")
+        signal_data = dict(decision_data)
+        input_trace = (
+            dict(decision.get("trace"))
+            if isinstance(decision, Mapping) and isinstance(decision.get("trace"), Mapping)
+            else {}
+        )
+        result = evaluate_pre_entry_trend_risk(
+            decision={
+                "type": "decision_result",
+                "data": dict(signal_data),
+            },
+            signal={
+                "symbol": signal_data.get("symbol"),
+                "side": signal_data.get("action"),
+                "intendedQty": signal_data.get("quantity") or signal_data.get("targetQuantity") or 1.0,
+                "timestamp": signal_data.get("timestamp"),
+            },
+            features=inputs.get("features"),
+            trend_features=inputs.get("trendFeaturesList") or inputs.get("trendFeatures"),
+            market=inputs.get("market"),
+            execution=inputs.get("execution"),
+            context=inputs.get("context") or inputs.get("account"),
+            config=node.config,
+        )
+        data = dict(signal_data)
+        data["preEntryRisk"] = result.to_payload()
+        if result.decision == "block":
+            data["blockedAction"] = signal_data.get("action")
+            data["blockedSide"] = signal_data.get("side") or signal_data.get("action")
+            data["action"] = "HOLD"
+            data["reason"] = "trend_guardrails blocked entry"
+        elif result.decision == "degrade":
+            actions = result.actions
+            configured_multiplier = _coerce_float(actions.get("max_position_multiplier"))
+            multiplier = configured_multiplier if configured_multiplier is not None else 0.5
+            data["quantityMultiplier"] = multiplier
+            data["effectiveQuantity"] = result.effective_qty
+            if actions.get("require_limit_order"):
+                data["executionTarget"] = "limit"
+            max_slippage = _coerce_float(actions.get("cancel_if_slippage_gt_ticks"))
+            if max_slippage is not None:
+                data["maxSlippageTicks"] = max_slippage
+            ttl_seconds = _coerce_float(actions.get("ttl_seconds"))
+            if ttl_seconds is not None:
+                data["ttlSeconds"] = ttl_seconds
+            data["reason"] = "trend_guardrails degraded entry"
+        else:
+            data["reason"] = data.get("reason") or "trend_guardrails allowed entry"
+        return {
+            "type": "decision_result",
+            "data": data,
+            "meta": {"guardrailsApplied": True, "preEntryDecision": result.decision},
+            "trace": {
+                "reasons": result.reasons,
+                "guardrailReasons": result.reasons,
+                "inputRuleTrace": input_trace,
+            },
+            "artifacts": {},
+            **_preserve_vector_signal_contract(decision),
+            "stats": {
+                "score": result.score,
+                "allow": 1 if result.decision == "allow" else 0,
+                "degrade": 1 if result.decision == "degrade" else 0,
+                "block": 1 if result.decision == "block" else 0,
+            },
+        }
+
+    async def _execute_runtime_risk_rule(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        decision = inputs.get("decision")
+        decision_data = _unwrap_node_output_data(decision)
+        if not isinstance(decision_data, Mapping):
+            raise RuntimeError("Runtime risk rule requires decision_result input.")
+
+        scope = str(node.config.get("scope") or "").strip()
+        rule_type = str(node.config.get("type") or node.config.get("ruleType") or "").strip()
+        if not scope or not rule_type:
+            raise RuntimeError("Runtime risk rule requires node config `scope` and `type`.")
+        raw_params = node.config.get("params") or node.config.get("config") or {}
+        params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+        rule = {
+            "ruleId": node.config.get("ruleId") or node.config.get("rule_id") or rule_type,
+            "type": rule_type,
+            "params": params,
+        }
+
+        def _payload(value: Any) -> dict[str, Any]:
+            data = _unwrap_node_output_data(value)
+            if isinstance(data, Mapping):
+                return dict(data)
+            if isinstance(value, Mapping):
+                return dict(value)
+            return {}
+
+        market_payload = _payload(inputs.get("market"))
+        account_payload = _payload(inputs.get("account"))
+        context_payload = _payload(inputs.get("context"))
+        signal = {
+            **market_payload,
+            **account_payload,
+            **context_payload,
+            **dict(decision_data),
+        }
+        if "side" not in signal and signal.get("action"):
+            signal["side"] = signal.get("action")
+        if "price" not in signal:
+            for key in ("entryPrice", "close", "marketPrice", "lastPrice"):
+                if signal.get(key) is not None:
+                    signal["price"] = signal.get(key)
+                    break
+
+        positions_by_symbol: dict[str, float] = {}
+        for payload in (account_payload, context_payload):
+            raw_positions = payload.get("positionsBySymbol") or payload.get("positions_by_symbol")
+            if isinstance(raw_positions, Mapping):
+                for symbol, quantity in raw_positions.items():
+                    parsed_quantity = _coerce_float(quantity)
+                    if parsed_quantity is not None:
+                        positions_by_symbol[str(symbol)] = parsed_quantity
+            raw_list = payload.get("positions")
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes, bytearray)):
+                for item in raw_list:
+                    if not isinstance(item, Mapping):
+                        continue
+                    symbol = item.get("symbol") or item.get("ticker") or item.get("underlyingSymbol")
+                    quantity = (
+                        _coerce_float(item.get("position"))
+                        or _coerce_float(item.get("quantity"))
+                        or _coerce_float(item.get("netPosition"))
+                        or _coerce_float(item.get("netQuantity"))
+                    )
+                    if symbol and quantity is not None:
+                        positions_by_symbol[str(symbol)] = quantity
+
+        configured_default_qty = _coerce_float(node.config.get("defaultQuantity"))
+        signal_qty = (
+            _coerce_float(signal.get("riskAdjustedQuantity"))
+            or _coerce_float(signal.get("quantity"))
+            or _coerce_float(signal.get("targetQuantity"))
+            or _coerce_float(signal.get("intendedQty"))
+            or _coerce_float(signal.get("size"))
+        )
+        default_quantity = configured_default_qty or signal_qty or 1.0
+        symbols = [str(signal.get("symbol"))] if signal.get("symbol") else []
+
+        result = evaluate_runtime_risk_rule(
+            rule,
+            scope=scope,
+            signal=signal,
+            default_quantity=default_quantity,
+            symbols=symbols,
+            positions_by_symbol=positions_by_symbol,
+        )
+        if result is None:
+            raise RuntimeError(f"Runtime risk rule `{rule_type}` is not supported by shared risk runtime.")
+
+        data = dict(decision_data)
+        data["runtimeRisk"] = result
+        data["preEntryRisk"] = result
+        decision_status = str(result.get("decision") or "not_evaluated")
+        adjustment = result.get("adjustment") if isinstance(result.get("adjustment"), Mapping) else {}
+        if decision_status == "block":
+            data["blockedAction"] = decision_data.get("action")
+            data["blockedSide"] = decision_data.get("side") or decision_data.get("action")
+            data["action"] = "HOLD"
+            data["reason"] = result.get("reason") or "runtime risk rule blocked signal"
+        elif decision_status == "degrade":
+            effective_quantity = _coerce_float(adjustment.get("effectiveQuantity"))
+            quantity_multiplier = _coerce_float(adjustment.get("quantityMultiplier"))
+            if effective_quantity is not None:
+                data["effectiveQuantity"] = effective_quantity
+                data["quantity"] = effective_quantity
+            if quantity_multiplier is not None:
+                data["quantityMultiplier"] = quantity_multiplier
+            data["reason"] = result.get("reason") or "runtime risk rule degraded signal"
+        else:
+            data["reason"] = data.get("reason") or result.get("reason") or "runtime risk rule allowed signal"
+
+        return {
+            "type": "decision_result",
+            "data": data,
+            "meta": {"runtimeRiskRuleApplied": True, "runtimeRiskDecision": decision_status},
+            "trace": {
+                "runtimeRiskRule": result,
+                "inputRuleTrace": (
+                    dict(decision.get("trace"))
+                    if isinstance(decision, Mapping) and isinstance(decision.get("trace"), Mapping)
+                    else {}
+                ),
+            },
+            "artifacts": {},
+            **_preserve_vector_signal_contract(decision),
+            "stats": {
+                "allow": 1 if decision_status == "allow" else 0,
+                "degrade": 1 if decision_status == "degrade" else 0,
+                "block": 1 if decision_status == "block" else 0,
+                "notEvaluated": 1 if decision_status == "not_evaluated" else 0,
+            },
+        }
+
+    async def _execute_volatility_range_gate(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        decision = inputs.get("decision")
+        decision_data = _unwrap_node_output_data(decision)
+        if not isinstance(decision_data, Mapping):
+            raise RuntimeError("Volatility range gate requires decision_result input.")
+        data = dict(decision_data)
+        action = str(data.get("action") or data.get("side") or "HOLD").upper()
+        config = dict(node.config or {})
+        if action not in {"BUY", "SELL", "LONG", "SHORT"} or not _coerce_bool(config.get("enabled"), default=True):
+            return {
+                "type": "decision_result",
+                "data": data,
+                "meta": {"volatilityRangeGateApplied": False},
+                "trace": {},
+                "artifacts": {},
+                **_preserve_vector_signal_contract(decision),
+                "stats": {"allow": 1, "block": 0},
+            }
+
+        raw_bars = inputs.get("bars")
+        if isinstance(raw_bars, Mapping):
+            raw_data = raw_bars.get("data")
+            if isinstance(raw_data, Mapping):
+                raw_bars = raw_data.get("bars") or raw_data.get("rows") or raw_data
+            else:
+                raw_bars = raw_bars.get("bars") or raw_bars.get("rows")
+        if not isinstance(raw_bars, Sequence) or isinstance(raw_bars, (str, bytes)):
+            raise RuntimeError("Volatility range gate requires bars input.")
+        bars = self._extract_bars_rows(raw_bars)
+        if not bars:
+            raise RuntimeError("Volatility range gate received empty bars input.")
+
+        gate_result = evaluate_volatility_range_gate(bars, config, signal_timestamp=data.get("timestamp"))
+        reasons = list(gate_result["reasons"])
+        diagnostics = dict(gate_result["diagnostics"])
+
+        data["volatilityRangeGate"] = {
+            "decision": "block" if reasons else "allow",
+            "reasons": reasons,
+            "diagnostics": diagnostics,
+        }
+        if reasons:
+            upstream_pre_entry = data.get("preEntryRisk")
+            data["action"] = "HOLD"
+            data["side"] = "HOLD"
+            data["reason"] = "volatility_range_gate blocked entry"
+            data["preEntryRisk"] = {
+                "decision": "block",
+                "source": "risk.volatility_range_gate",
+                "reason": "low_volatility_compression",
+                "reasons": reasons,
+                "diagnostics": diagnostics,
+                **({"upstream": dict(upstream_pre_entry)} if isinstance(upstream_pre_entry, Mapping) else {}),
+            }
+        return {
+            "type": "decision_result",
+            "data": data,
+            "meta": {"volatilityRangeGateApplied": True, "preEntryDecision": "block" if reasons else "allow"},
+            "trace": {"volatilityRangeGateReasons": reasons, "diagnostics": diagnostics},
+            "artifacts": {},
+            **_preserve_vector_signal_contract(decision),
+            "stats": {"allow": 0 if reasons else 1, "block": 1 if reasons else 0},
+        }
+
+    async def _execute_trade_signal_batch(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        decision = inputs.get("decision")
+        data = _unwrap_node_output_data(decision)
+        if not isinstance(decision, Mapping) and not isinstance(data, Mapping):
+            raise RuntimeError("Trade signal batch requires decision_result input.")
+        if not isinstance(data, Mapping):
+            raise RuntimeError("Trade signal batch requires decision_result.data.")
+        action = str(data.get("action") or "HOLD").upper()
+        timestamp = _timestamp_to_iso(data.get("timestamp")) or datetime.now(UTC).isoformat()
+        decision_trace = (
+            dict(decision.get("trace"))
+            if isinstance(decision, Mapping) and isinstance(decision.get("trace"), Mapping)
+            else {}
+        )
+        decision_meta = (
+            dict(decision.get("meta"))
+            if isinstance(decision, Mapping) and isinstance(decision.get("meta"), Mapping)
+            else {}
+        )
+        runtime_mode = (
+            str(context.variables.get("runtimeMode") or context.workflow.execution_profile.mode or "").strip().lower()
+            if context is not None
+            else ""
+        )
+        if runtime_mode == "backtest":
+            passthrough_rows = _extract_signal_rows(decision)
+            engine_name = str(decision_meta.get("engine") or "").strip()
+            has_signal_rows_contract = False
+            if isinstance(decision, Mapping) and "signals" in decision:
+                has_signal_rows_contract = True
+            if isinstance(data, Mapping) and "signals" in data:
+                has_signal_rows_contract = True
+            if engine_name == "signal_rule_engine_dsl_v1" and not has_signal_rows_contract:
+                raise RuntimeError(
+                    "execution.trade_signal_batch expected vectorized signal rows from "
+                    "decision.signal_rule_engine in backtest mode."
+                )
+        else:
+            passthrough_rows = _extract_runtime_signal_rows(decision)
+
+        def normalize_signal(raw: Mapping[str, Any]) -> dict[str, Any]:
+            row = dict(raw)
+            row_action = str(row.get("action") or row.get("side") or action or "HOLD").upper()
+            row["action"] = row_action
+            row["side"] = row.get("side") or ("long" if row_action in {"BUY", "EXIT_SHORT"} else "short" if row_action in {"SELL", "EXIT_LONG"} else row_action)
+            row["timestamp"] = _timestamp_to_iso(row.get("timestamp") or row.get("time")) or timestamp
+            if "entryPrice" not in row and "price" in row:
+                row["entryPrice"] = row.get("price")
+            return row
+
+        signals = [
+            normalize_signal(item)
+            for item in passthrough_rows
+            if str(item.get("action") or item.get("side") or "").upper() not in {"", "HOLD"}
+        ]
+        if not passthrough_rows:
+            signal = {
+                "symbol": data.get("symbol"),
+                "action": action,
+                "side": action,
+                "timestamp": timestamp,
+                "entryPrice": data.get("entryPrice") or data.get("price"),
+                "reason": data.get("reason"),
+                "confidence": data.get("confidence"),
+            }
+            for key in (
+                "contract",
+                "direction",
+                "secType",
+                "underlyingSymbol",
+                "executionTarget",
+                "metadata",
+                "limitPrice",
+                "effectiveQuantity",
+                "quantityMultiplier",
+                "maxSlippageTicks",
+                "ttlSeconds",
+                "preEntryRisk",
+            ):
+                if key in data:
+                    signal[key] = data.get(key)
+            signals = [] if action == "HOLD" else [signal]
+        runtime_signals = list(signals)
+        latest_signal = signals[-1] if signals else None
+        summary = {
+            "symbol": data.get("symbol"),
+            "action": action,
+            "reason": data.get("reason"),
+            "confidence": data.get("confidence"),
+            "entryPrice": data.get("entryPrice") or data.get("price"),
+            "timestamp": timestamp,
+            "signals": len(signals),
+        }
+        if decision_trace:
+            summary["ruleTrace"] = decision_trace
+        if decision_meta:
+            summary["decisionMeta"] = decision_meta
+        if isinstance(data.get("preEntryRisk"), Mapping):
+            summary["preEntryRisk"] = dict(data["preEntryRisk"])
+        return {
+            "type": "trade_signal_batch",
+            "data": {"signals": signals, "runtimeSignals": runtime_signals, "latestSignal": latest_signal},
+            "meta": {"count": len(signals)},
+            "trace": decision_trace,
+            "artifacts": {},
+            "stats": {"signals": len(signals)},
+            "signals": signals,
+            "runtimeSignals": runtime_signals,
+            "latestSignal": latest_signal,
+            "summary": summary,
+        }
+
+    async def _execute_account_positions(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config)
+        raw_positions = context.inputs.get(node.node_id) or context.inputs.get("positions") or config.get("positions") or []
+        positions = [dict(item) for item in raw_positions if isinstance(item, Mapping)] if isinstance(raw_positions, Sequence) and not isinstance(raw_positions, (str, bytes)) else []
+        return {
+            "type": "market_snapshot",
+            "data": {"positions": positions, "accountId": config.get("accountId")},
+            "meta": {"snapshotType": "account_positions"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"positions": len(positions)},
+        }
+
+    def _extract_bars_rows(self, payload: Any) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
+            rows = [dict(item) for item in payload if isinstance(item, Mapping)]
+        elif isinstance(payload, Mapping):
+            data = payload.get("data")
+            if isinstance(data, Mapping):
+                bars = data.get("bars")
+                if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
+                    rows = [dict(item) for item in bars if isinstance(item, Mapping)]
+                data_rows = data.get("rows")
+                if not rows and isinstance(data_rows, Sequence) and not isinstance(data_rows, (str, bytes)):
+                    rows = [dict(item) for item in data_rows if isinstance(item, Mapping)]
+            artifacts = payload.get("artifacts")
+            if not rows and isinstance(artifacts, Mapping):
+                bars = artifacts.get("bars")
+                if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
+                    rows = [dict(item) for item in bars if isinstance(item, Mapping)]
+            payload_rows = payload.get("bars")
+            if not rows and isinstance(payload_rows, Sequence) and not isinstance(payload_rows, (str, bytes)):
+                rows = [dict(item) for item in payload_rows if isinstance(item, Mapping)]
+        return _sort_bars_chronologically(rows)
+
+    def _extract_feature_latest(self, payload: Any) -> dict[str, Any]:
+        if isinstance(payload, Mapping):
+            latest = payload.get("latest")
+            if isinstance(latest, Mapping):
+                merged = dict(latest)
+                symbol = payload.get("symbol")
+                if symbol is not None and merged.get("symbol") is None:
+                    merged["symbol"] = symbol
+                return merged
+            data = payload.get("data")
+            if isinstance(data, Mapping):
+                latest = data.get("latest")
+                if isinstance(latest, Mapping):
+                    merged = dict(latest)
+                    symbol = data.get("symbol")
+                    if symbol is None:
+                        symbol = payload.get("symbol")
+                    if symbol is not None and merged.get("symbol") is None:
+                        merged["symbol"] = symbol
+                    return merged
+        return {}
+
+    def _extract_feature_rows(self, payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, Mapping):
+            data = payload.get("data")
+            if isinstance(data, Mapping):
+                rows = data.get("featureRows") or data.get("features")
+                if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+                    return [dict(item) for item in rows if isinstance(item, Mapping)]
+            artifacts = payload.get("artifacts")
+            if isinstance(artifacts, Mapping):
+                rows = artifacts.get("featureRows")
+                if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+                    return [dict(item) for item in rows if isinstance(item, Mapping)]
+        return []
+
+    def _decision_result(
+        self,
+        *,
+        action: str,
+        confidence: float,
+        latest: Mapping[str, Any],
+        reason: str,
+        timestamp: Any | None = None,
+        trace: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resolved_timestamp = (
+            _timestamp_to_iso(timestamp)
+            or _timestamp_to_iso(latest.get("timestamp"))
+            or _timestamp_to_iso(latest.get("time"))
+            or _timestamp_to_iso(latest.get("end"))
+            or datetime.now(UTC).isoformat()
+        )
+        contract_identity = _extract_contract_identity(latest)
+        metadata = {"engine": "rules"}
+        if contract_identity:
+            metadata["contractIdentity"] = contract_identity
+        return {
+            "type": "decision_result",
+            "data": {
+                "symbol": latest.get("symbol"),
+                "action": action,
+                "confidence": confidence,
+                "price": latest.get("close"),
+                "entryPrice": latest.get("close"),
+                "timestamp": resolved_timestamp,
+                "reason": reason,
+                **contract_identity,
+            },
+            "meta": metadata,
+            "trace": dict(trace or {}),
+            "artifacts": {},
+            "stats": {"signals": 0 if action == "HOLD" else 1},
+        }
+
+    async def _load_bars_from_api(
+        self,
+        *,
+        symbol: str | None,
+        timeframe: str,
+        start: datetime,
+        end: datetime,
+        source: str | None = "cache",
+    ) -> list[dict[str, Any]]:
+        if not self._market_data_api_available():
+            return []
+        response = await self._market_data_client.fetch_historical(
+            symbol=symbol or "",
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            source=source,
+            schedule_backfill=False,
+        )
+        return _bars_to_dicts(response.items)
+
+    def _market_data_api_available(self) -> bool:
+        client = self._market_data_client
+        if client is None:
+            return False
+        base_url = getattr(client, "base_url", None)
+        if isinstance(base_url, str):
+            return bool(base_url.strip())
+        return True
+
+    async def _load_required_bars_from_api(
+        self,
+        *,
+        symbol: str | None,
+        timeframe: str,
+        start: datetime,
+        end: datetime,
+        required_lookback: int,
+        interval_seconds: int,
+        source: str | None = None,
+    ) -> list[dict[str, Any]]:
+        window_seconds = max(
+            int((end - start).total_seconds()),
+            _history_window_seconds_for_bars(required_lookback, interval_seconds),
+        )
+        merged = await self._load_bars_from_api(
+            symbol=symbol,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            source=source,
+        )
+        if len(merged) >= required_lookback:
+            return merged
+
+        cursor_end = end
+        interval_delta = timedelta(seconds=max(interval_seconds, 1))
+        max_pages = max(12, min(48, int(required_lookback / 20) + 8))
+        empty_pages = 0
+        for _ in range(max_pages):
+            timestamps = [_bar_timestamp(item) for item in merged]
+            earliest = min((item for item in timestamps if item is not None), default=None)
+            if earliest is not None:
+                cursor_end = earliest - interval_delta
+            else:
+                cursor_end = cursor_end - timedelta(seconds=window_seconds)
+            cursor_start = cursor_end - timedelta(seconds=window_seconds)
+            if cursor_start >= cursor_end:
+                break
+            previous = await self._load_bars_from_api(
+                symbol=symbol,
+                timeframe=timeframe,
+                start=cursor_start,
+                end=cursor_end,
+                source=source,
+            )
+            if previous:
+                before_count = len(merged)
+                merged = _merge_bars_by_timestamp(previous, merged)
+                if len(merged) >= required_lookback:
+                    return merged
+                if len(merged) == before_count:
+                    empty_pages += 1
+                else:
+                    empty_pages = 0
+            else:
+                empty_pages += 1
+                cursor_end = cursor_start
+            if empty_pages >= 10:
+                break
+        return merged
+
+    async def _load_bars_from_local_cache(
+        self,
+        *,
+        symbol: str | None,
+        timeframe: str,
+        start: datetime,
+        end: datetime,
+        use_latest_cached_history: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not symbol:
+            return []
+        provider = self._get_local_bar_provider()
+        if provider is None:
+            return []
+        try:
+            rows = await provider.fetch_bars(symbol, timeframe, start=start, end=end)
+        except DataUnavailableError as exc:
+            # A designer research run has no explicit historical date range.  When
+            # its recent window lands outside a weekend/holiday or an older local
+            # cache, preview the latest cached bars rather than reporting an empty
+            # successful market-bars node. Backtest and runtime modes keep their
+            # requested window strict.
+            if not use_latest_cached_history or exc.reason != "window_empty":
+                return []
+            try:
+                rows = await provider.fetch_bars(symbol, timeframe, end=end)
+            except (DataUnavailableError, ImportError):
+                return []
+        except ImportError:
+            return []
+        normalized: list[dict[str, Any]] = []
+        for row in rows:
+            timestamp = row.get("timestamp")
+            normalized.append(
+                {
+                    "symbol": row.get("symbol", symbol),
+                    "timestamp": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                    "time": timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp,
+                    "open": row.get("open"),
+                    "high": row.get("high"),
+                    "low": row.get("low"),
+                    "close": row.get("close"),
+                    "volume": row.get("volume"),
+                }
+            )
+        return normalized
+
+    def _get_local_bar_provider(self) -> HistoricalDataProvider | None:
+        if self._local_bar_provider is not None:
+            return self._local_bar_provider
+        base_path = os.environ.get("MARKET_DATA_PERSISTENCE_BASE_PATH", "data/market-data").strip() or "data/market-data"
+        bars_subdir = os.environ.get("MARKET_DATA_PERSISTENCE_BARS_SUBDIR", "").strip()
+        if bars_subdir:
+            base_path = os.path.join(base_path, bars_subdir)
+        try:
+            self._local_bar_provider = HistoricalDataProvider(base_path=base_path)
+        except ImportError:
+            self._local_bar_provider = None
+        return self._local_bar_provider
+
+    def _required_lookback_for_node(
+        self,
+        workflow: StrategyStudioWorkflowDefinition,
+        node_id: str,
+    ) -> int:
+        outgoing_by_source: dict[str, list[str]] = defaultdict(list)
+        for edge in workflow.edges:
+            outgoing_by_source[edge.from_node_id].append(edge.to_node_id)
+        nodes_by_id = {node.node_id: node for node in workflow.nodes}
+
+        def _required_for_target(target_id: str, visited: set[str]) -> int:
+            if target_id in visited:
+                return 0
+            visited = {*visited, target_id}
+            target = nodes_by_id.get(target_id)
+            if target is None:
+                return 0
+            required = 0
+            if target.type == "feature.indicator_pack":
+                config = dict(target.config)
+                hma_len = max(_coerce_int(config.get("hmaLen"), default=30), 1)
+                rsi_len = max(_coerce_int(config.get("rsiLen"), default=14), 1)
+                adx_len = max(_coerce_int(config.get("adxLen"), default=14), 1)
+                adx_smooth = max(_coerce_int(config.get("adxSmooth"), default=14), 1)
+                ema_periods = [
+                    _coerce_int(item, default=0)
+                    for item in config.get("emaPeriods", [])
+                    if item is not None
+                ]
+                required = max(
+                    required,
+                    hma_len * 3,
+                    rsi_len + 20,
+                    adx_len + adx_smooth + 20,
+                    max(ema_periods, default=0),
+                )
+            if target.type == "decision.signal_rule_engine":
+                config = dict(target.config)
+                for key in ("entryRules", "exitRules"):
+                    rules = config.get(key)
+                    if not isinstance(rules, Sequence) or isinstance(rules, (str, bytes)):
+                        continue
+                    for rule in rules:
+                        if not isinstance(rule, Mapping):
+                            continue
+                        required = max(
+                            required,
+                            _coerce_int(rule.get("lookback"), default=1) + 1,
+                            _coerce_int(rule.get("window"), default=1) + 1,
+                        )
+            if target.type == "strategy.trend_tracker":
+                config = dict(target.config)
+                auto_len = max(_coerce_int(config.get("autoLen"), default=600), 10)
+                hma_len = max(_coerce_int(config.get("hmaLen"), default=30), 1)
+                slope_lookback = max(_coerce_int(config.get("slopeLookback"), default=4), 1)
+                adx_len = max(_coerce_int(config.get("adxLen"), default=14), 1)
+                adx_smooth = max(_coerce_int(config.get("adxSmooth"), default=14), 1)
+                atr_len_trade = max(_coerce_int(config.get("atrLenTrade"), default=14), 1)
+                required = max(
+                    required,
+                    auto_len + 20,
+                    hma_len + slope_lookback + 20,
+                    adx_len + adx_smooth + 20,
+                    atr_len_trade + 20,
+                )
+            for child_id in outgoing_by_source.get(target_id, []):
+                required = max(required, _required_for_target(child_id, visited))
+            return required
+
+        required = 0
+        for target_id in outgoing_by_source.get(node_id, []):
+            required = max(required, _required_for_target(target_id, {node_id}))
+        return required
+
+    async def _execute_trend_tracker(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        raw_bars = inputs.get("bars")
+        if not isinstance(raw_bars, Sequence) or isinstance(raw_bars, (str, bytes)):
+            raise RuntimeError("TrendTracker node requires `bars` input.")
+        bars = _sort_bars_chronologically([dict(item) for item in raw_bars if isinstance(item, Mapping)])
+        if not bars:
+            raise RuntimeError("TrendTracker received empty bars input.")
+        config = dict(node.config)
+        hma_len = max(_coerce_int(config.get("hmaLen"), default=30), 1)
+        adx_len = max(_coerce_int(config.get("adxLen"), default=14), 1)
+        adx_smooth = max(_coerce_int(config.get("adxSmooth"), default=14), 1)
+        slope_lookback = max(_coerce_int(config.get("slopeLookback"), default=4), 1)
+        auto_len = max(_coerce_int(config.get("autoLen"), default=600), 10)
+        atr_len_trade = max(_coerce_int(config.get("atrLenTrade"), default=14), 1)
+        minimum_bars = max(auto_len + 5, hma_len + slope_lookback + 5, adx_len + adx_smooth + 5, atr_len_trade + 5)
+        if len(bars) < minimum_bars:
+            raise RuntimeError(f"TrendTracker requires at least {minimum_bars} bars, received {len(bars)}.")
+
+        symbol = _normalize_symbol(context.variables.get("symbol") or context.workflow.execution_profile.symbol)
+        signals = emit_trendtracker_state_machine_signals(
+            bars,
+            config,
+            symbol=symbol,
+            replay_source="workflow_engine_trendtracker",
+        )
+
+        event_timestamp = _timestamp_to_iso(context.variables.get("eventTimestamp"))
+        latest_bar = bars[-1] if bars else {}
+        latest_bar_timestamp = (
+            _timestamp_to_iso(latest_bar.get("time"))
+            or _timestamp_to_iso(latest_bar.get("timestamp"))
+            if isinstance(latest_bar, Mapping)
+            else None
+        )
+        runtime_signal_timestamps = {
+            stamp
+            for stamp in (event_timestamp, latest_bar_timestamp)
+            if isinstance(stamp, str) and stamp.strip()
+        }
+        runtime_signals = [
+            dict(signal)
+            for signal in signals
+            if _timestamp_to_iso(signal.get("timestamp")) in runtime_signal_timestamps
+        ]
+        latest_signal = runtime_signals[-1] if runtime_signals else None
+        latest_historical_signal = signals[-1] if signals else None
+        return {
+            "symbol": _normalize_symbol(context.variables.get("symbol") or context.workflow.execution_profile.symbol),
+            "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
+            "signals": signals,
+            "runtimeSignals": runtime_signals,
+            "latestSignal": latest_signal,
+            "latestHistoricalSignal": latest_historical_signal,
+            "summary": {
+                "bars": len(bars),
+                "signals": len(signals),
+                "runtimeSignals": len(runtime_signals),
+                "trades": 0,
+                "position": "flat",
+                "entryPrice": None,
+            },
+            "trades": [],
+        }
+
+    async def _execute_trade_plan(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        strategy_payload = inputs.get("strategy")
+        if not isinstance(strategy_payload, Mapping):
+            raise RuntimeError("Trade plan node requires strategy input.")
+        latest_signal = strategy_payload.get("latestSignal")
+        if not isinstance(latest_signal, Mapping):
+            data = strategy_payload.get("data")
+            if isinstance(data, Mapping):
+                latest_signal = data.get("latestSignal")
+        if not isinstance(latest_signal, Mapping):
+            signal_rows = _extract_runtime_signal_rows(strategy_payload)
+            latest_signal = signal_rows[-1] if signal_rows else None
+        if not isinstance(latest_signal, Mapping) and str(context.variables.get("runtimeMode") or "").strip().lower() == "backtest":
+            latest_historical_signal = strategy_payload.get("latestHistoricalSignal")
+            if isinstance(latest_historical_signal, Mapping):
+                latest_signal = latest_historical_signal
+            else:
+                signal_rows = _extract_signal_rows(strategy_payload)
+                latest_signal = signal_rows[-1] if signal_rows else None
+        if not isinstance(latest_signal, Mapping):
+            return {
+                "status": "no_signal",
+                "latestSignal": None,
+                "summary": strategy_payload.get("summary"),
+            }
+        take_profits = latest_signal.get("takeProfits")
+        return {
+            "status": "ready",
+            "latestSignal": {
+                "symbol": latest_signal.get("symbol"),
+                "action": latest_signal.get("action"),
+                "entryPrice": latest_signal.get("price"),
+                "stopLoss": latest_signal.get("stopLoss"),
+                "takeProfit": take_profits[0] if isinstance(take_profits, Sequence) and take_profits else None,
+                "takeProfits": list(take_profits) if isinstance(take_profits, Sequence) else [],
+                "timestamp": latest_signal.get("timestamp"),
+                "reason": "trend_tracker_workflow",
+            },
+            "summary": strategy_payload.get("summary"),
+            "signals": strategy_payload.get("signals"),
+        }
+
+    async def _execute_subflow(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        workflow_id = str(node.config.get("workflowId") or "").strip()
+        if not workflow_id:
+            raise RuntimeError("Subflow node requires `workflowId` config.")
+        if context.workflow_resolver is None:
+            raise RuntimeError("Workflow resolver is not configured for subflow execution.")
+        workflow_stack = context.variables.get("__workflow_stack__")
+        normalized_stack = list(workflow_stack) if isinstance(workflow_stack, Sequence) and not isinstance(workflow_stack, (str, bytes)) else []
+        if workflow_id in normalized_stack:
+            raise RuntimeError(f"Subflow recursion is not allowed: `{workflow_id}` is already in the execution stack.")
+
+        child_workflow = await context.workflow_resolver(workflow_id)
+        input_mapping = node.config.get("inputMapping")
+        child_inputs = self._map_subflow_inputs(inputs, input_mapping)
+        child_run = await self.run(
+            child_workflow,
+            inputs=child_inputs,
+            variables=dict(context.variables),
+        )
+        if context.run_recorder is not None:
+            await context.run_recorder(child_run)
+        if child_run.status != "completed":
+            raise RuntimeError(
+                f"Subflow `{workflow_id}` failed with status `{child_run.status}`: {child_run.error or 'unknown error'}"
+            )
+        output_path = str(node.config.get("outputPath") or "$").strip() or "$"
+        return {
+            "subflowWorkflowId": workflow_id,
+            "subflowRunId": child_run.run_id,
+            "subflowStatus": child_run.status,
+            "result": _json_path_get(child_run.output, output_path),
+        }
+
+    def _map_subflow_inputs(
+        self,
+        inputs: dict[str, Any],
+        input_mapping: Any,
+    ) -> dict[str, Any]:
+        if not isinstance(input_mapping, Mapping) or not input_mapping:
+            return dict(inputs)
+        mapped: dict[str, Any] = {}
+        source_envelope = dict(inputs)
+        for target_key, source_spec in input_mapping.items():
+            if not isinstance(target_key, str) or not target_key.strip():
+                continue
+            if isinstance(source_spec, str):
+                if source_spec.startswith("$"):
+                    mapped[target_key] = _json_path_get(source_envelope, source_spec)
+                else:
+                    mapped[target_key] = inputs.get(source_spec)
+                continue
+            if not isinstance(source_spec, Mapping):
+                continue
+            source_key = source_spec.get("inputKey") or source_spec.get("fromInput")
+            source_path = str(source_spec.get("path") or source_spec.get("fromPath") or "$").strip() or "$"
+            source_payload = inputs.get(source_key) if isinstance(source_key, str) and source_key.strip() else source_envelope
+            mapped[target_key] = _json_path_get(source_payload, source_path)
+        return mapped

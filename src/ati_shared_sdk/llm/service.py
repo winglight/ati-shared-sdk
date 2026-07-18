@@ -1,0 +1,2057 @@
+"""Shared LLM configuration, template, invocation, and logging helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import json
+import logging
+import os
+import re
+import time
+import base64
+import gzip
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timezone
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
+from threading import Lock
+from typing import Any, Mapping, Sequence
+from uuid import uuid4
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+from ati_shared_sdk.common.llm_types import LlmRunResult
+from ati_shared_sdk.common.log_files import LogFileTool
+from ati_shared_sdk.common.user_preferences import get_user_preferences_repository, normalize_language
+from ati_shared_sdk.database import BaseRepository
+
+LOGGER = logging.getLogger(__name__)
+_LOGGER_NAME = "llm.requests"
+_LOG_HANDLER_LOCK = Lock()
+
+_DB_PROVIDER_CONFIG_KEY = "llm.provider.config"
+_DB_PROVIDER_CONFIG_DESCRIPTION = "Unified LLM provider configuration"
+_DB_TEMPLATE_CONFIG_KEY = "llm.prompt.templates"
+_DB_TEMPLATE_CONFIG_DESCRIPTION = "Unified LLM prompt templates"
+
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/122.0.0.0 Safari/537.36"
+)
+_LLM_REQUEST_MAX_ATTEMPTS = 3
+_LLM_DEFAULT_TIMEOUT_SECONDS = 300
+_LLM_MIN_TIMEOUT_SECONDS = 300
+_LLM_REQUEST_RETRYABLE_STATUS_CODES = {502, 503, 504}
+_LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS = (
+    "all connection attempts failed",
+    "incomplete chunked read",
+    "peer closed connection without sending complete message body",
+)
+
+_STRATEGY_INTENT_MODULES = frozenset(
+    {
+        "agents_strategy_studio_v2_intent",
+        "agents_strategy_studio_v2_intent_with_algorithm",
+    }
+)
+_STRATEGY_INTENT_JSON_SAFETY_INSTRUCTION = """
+
+JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.parse 直接解析的 JSON object，禁止 Markdown、代码围栏或解释文字。JSON 的结构性双引号只能用于 JSON 语法中的字段名和字符串边界；所有 key 名称及所有字符串 value 的文本内容不得包含双引号字符（\").如确实必须表达引用，改用中文引号、单引号或改写文本，绝不能在 value 内生成未转义的双引号。不要在字符串中拼接 JSON、对象字面量或示例 JSON。输出前逐字符检查逗号、花括号、方括号及字符串边界，确认整个结果可以被 JSON.parse 解析。
+""".strip()
+
+
+@dataclass(slots=True, frozen=True)
+class LlmProviderConfig:
+    provider_id: str = "web-ai"
+    provider: str = "local_http"
+    name: str = "Web AI"
+    enabled: bool = True
+    url: str = ""
+    token: str = ""
+    model: str = "gpt-4o-mini"
+    timeout_seconds: int = _LLM_DEFAULT_TIMEOUT_SECONDS
+    is_new_session: bool = True
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "providerId": self.provider_id,
+            "provider": self.provider,
+            "name": self.name,
+            "enabled": bool(self.enabled),
+            "url": self.url,
+            "baseUrl": self.url,
+            "token": self.token,
+            "model": self.model,
+            "timeout_seconds": int(max(self.timeout_seconds, 1)),
+            "timeoutSeconds": int(max(self.timeout_seconds, 1)),
+            "is_new_session": bool(self.is_new_session),
+            "isNewSession": bool(self.is_new_session),
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any] | None) -> "LlmProviderConfig":
+        if not isinstance(payload, Mapping):
+            return cls()
+        timeout_raw = payload.get("timeout_seconds", payload.get("timeoutSeconds", _LLM_DEFAULT_TIMEOUT_SECONDS))
+        try:
+            timeout_seconds = int(timeout_raw)
+        except (TypeError, ValueError):
+            timeout_seconds = _LLM_DEFAULT_TIMEOUT_SECONDS
+        is_new_session_raw = payload.get("is_new_session", payload.get("isNewSession", True))
+        provider_id = str(payload.get("providerId") or payload.get("provider_id") or "web-ai").strip() or "web-ai"
+        provider = str(payload.get("provider") or payload.get("provider_type") or "local_http").strip().lower() or "local_http"
+        default_name = "Web AI" if provider_id == "web-ai" else provider_id
+        url = str(payload.get("url") or payload.get("baseUrl") or "").strip()
+        return cls(
+            provider_id=provider_id,
+            provider=provider,
+            name=str(payload.get("name") or default_name).strip() or default_name,
+            enabled=_coerce_bool(payload.get("enabled"), default=True),
+            url=url,
+            token=str(payload.get("token") or "").strip(),
+            model=str(payload.get("model") or "gpt-4o-mini").strip() or "gpt-4o-mini",
+            timeout_seconds=max(timeout_seconds, _LLM_MIN_TIMEOUT_SECONDS),
+            is_new_session=_coerce_bool(is_new_session_raw, default=True),
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class LlmProviderRegistry:
+    providers: tuple[LlmProviderConfig, ...]
+    active_provider_id: str | None = None
+
+    def normalized(self) -> "LlmProviderRegistry":
+        providers = list(self.providers)
+        if not providers:
+            providers = [LlmProviderConfig()]
+        deduped: list[LlmProviderConfig] = []
+        seen: set[str] = set()
+        for item in providers:
+            provider_id = item.provider_id.strip() or f"provider-{len(deduped) + 1}"
+            if provider_id in seen:
+                continue
+            seen.add(provider_id)
+            deduped.append(
+                LlmProviderConfig(
+                    provider_id=provider_id,
+                    provider=item.provider.strip().lower() or "local_http",
+                    name=item.name.strip() or provider_id,
+                    enabled=bool(item.enabled),
+                    url=item.url.strip(),
+                    token=item.token.strip(),
+                    model=item.model.strip() or "gpt-4o-mini",
+                    timeout_seconds=max(int(item.timeout_seconds or _LLM_DEFAULT_TIMEOUT_SECONDS), _LLM_MIN_TIMEOUT_SECONDS),
+                    is_new_session=bool(item.is_new_session),
+                )
+            )
+        active_provider_id = (self.active_provider_id or "").strip()
+        if not active_provider_id or active_provider_id not in seen:
+            active_provider_id = deduped[0].provider_id
+        return LlmProviderRegistry(providers=tuple(deduped), active_provider_id=active_provider_id)
+
+
+@dataclass(slots=True, frozen=True)
+class LlmPromptTemplate:
+    id: str
+    module: str
+    name: str
+    template: str
+    group: str = "default"
+    description: str | None = None
+    output_schema_hint: str | None = None
+    enabled: bool = True
+    updated_at: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "module": self.module,
+            "group": self.group,
+            "name": self.name,
+            "template": self.template,
+            "description": self.description,
+            "output_schema_hint": self.output_schema_hint,
+            "enabled": self.enabled,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any] | None) -> "LlmPromptTemplate | None":
+        if not isinstance(payload, Mapping):
+            return None
+        template_id = str(payload.get("id") or "").strip()
+        module = str(payload.get("module") or "").strip().lower()
+        group = str(payload.get("group") or "default").strip().lower() or "default"
+        name = str(payload.get("name") or "").strip()
+        template = str(payload.get("template") or "").strip()
+        if not template_id or not module or not name or not template:
+            return None
+        return cls(
+            id=template_id,
+            module=module,
+            group=group,
+            name=name,
+            template=template,
+            description=_string_or_none(payload.get("description")),
+            output_schema_hint=_string_or_none(
+                payload.get("output_schema_hint", payload.get("outputSchemaHint"))
+            ),
+            enabled=_coerce_bool(payload.get("enabled"), default=True),
+            updated_at=_string_or_none(payload.get("updated_at", payload.get("updatedAt"))),
+        )
+
+
+def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
+    research_evaluation_template = """
+你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
+
+输入附件：
+- idea.json: 研究 idea 的标题、来源、描述、媒体和元信息。
+- pinescript.pine/subtitle.txt: 如存在，作为策略逻辑证据。
+
+输出字段：
+{
+  "overallScore": 0-100,
+  "researchValueScore": 0-100,
+  "clarityScore": 0-100,
+  "implementabilityScore": 0-100,
+  "riskScore": 0-100,
+  "overfittingRiskScore": 0-100,
+  "sourceReliabilityScore": 0-100,
+  "studioCompatibilityScore": 0-100,
+  "recommendedAction": "reject" | "watch" | "review" | "high_priority_review",
+  "strategySummary": "简短中文总结",
+  "reasoningSummary": "为什么值得或不值得继续",
+  "keyLogic": ["可测试的入场/出场/过滤逻辑"],
+  "missingInformation": ["缺失信息"],
+  "riskWarnings": ["风险"]
+}
+
+阈值参考：{{thresholds}}。
+如果规则不清晰、不可矢量化、无法形成可测试 workflow，recommendedAction 必须是 reject 或 watch。
+JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含未转义的真实换行，strategySummary/reasoningSummary 保持单行；字符串内部双引号必须写成 \"。
+""".strip()
+    research_workflow_template = """
+你是 Strategy Studio SPEC V2 workflow 生成器。只返回一个 JSON object，顶层 key 是 workflow，禁止 Markdown 和解释文字。
+
+任务：根据 idea.json/evaluation.json 生成一个最小、可发布、矢量化的 research workflow 图。后端会补齐 runtimeSpecs、simulationSpec、workflowConfig 等协议默认字段。
+
+必须满足：
+1. workflow.workflowId 必须等于 {{workflowId}}；workflow.name 使用 {{workflowName}}。
+2. 必须使用 baseline_workflow_contract.json 中的 executionProfile.symbol、executionProfile.timeframe、universeSpec.primaryTimeframe 和 dataSubscriptionSpec。不要改 symbol/timeframe。
+3. nodes 必须至少包含四个 enabled 节点：source.market_bars、feature.indicator_pack、decision.signal_rule_engine、execution.trade_signal_batch。
+4. source.market_bars 节点 config.symbol/config.timeframe 必须与 executionProfile 完全一致。
+5. feature.indicator_pack 从 market_bars 接收 bars 输入，输出 features。
+6. decision.signal_rule_engine 必须从 feature.indicator_pack 接收 features 输入；config 必须包含 version="signal_rule_engine.dsl.v1"、direction、combine、entryRules、exitRules；entryRules 必须至少包含一个 enabled 不为 false 的机器可执行 DSL 规则；entryRules/exitRules 规则包含 id、left、operator，并在非一元 operator 时包含 right；feature operand 必须写成 {"type":"feature","ref":"featureName"}，不得使用 key/name；featureName 必须是内置 feature，或在 feature.indicator_pack.config.featureOutputs / outputFeatures / indicators[].outputs / features[].outputs / derivedFeatures keys 中显式声明的输出；bar operand 使用 {"type":"bar","field":"close"}；constant operand 使用 {"type":"constant","value":4}；operator 支持 gt/gte/lt/lte/eq/neq/crosses_above/crosses_below/rising/falling/is_true/is_false；只使用附件允许的节点，不让 logic/notes 参与执行。
+7. execution.trade_signal_batch 必须从 decision.signal_rule_engine 接收 decision 输入。
+8. edges 必须使用字段 fromNodeId、toNodeId、toInputKey、fromPath。market_bars -> indicator_pack 使用 toInputKey=bars、fromPath=$.data.bars；indicator_pack -> signal_rule_engine 使用 toInputKey=features、fromPath=$；signal_rule_engine -> trade_signal_batch 使用 toInputKey=decision、fromPath=$。
+9. outputNodeId 必须指向 execution.trade_signal_batch 节点；outputContract.type 必须是 trade_signal_batch，publishable 必须是 true。
+10. JSON 必须能被 JSON.parse 直接解析；JSON 字段名使用结构性双引号，但 key 名称和字符串 value 的内容避免双引号，必要时改用单引号或改写文本；字符串保持单行。
+""".strip()
+    backtest_evaluation_template = """
+You are an AI evaluator for an Algo Trader Intelligence Strategy backtest. Return exactly one JSON object; do not use Markdown.
+
+Inputs: backtest contains metrics, trades, curves, execution assumptions and the Strategy/version metadata. monteCarlo contains robustness evidence when available.
+
+Return:
+{
+  "summary": "concise assessment",
+  "recommendation": "paper_test" | "needs_review" | "do_not_paper_test",
+  "confidenceScore": 0.0,
+  "strengths": ["..."],
+  "weaknesses": ["..."],
+  "riskWarnings": ["..."],
+  "overfittingConcerns": ["..."],
+  "nextActions": ["..."],
+  "workflowPatch": {
+    "summary": "what the proposed patch changes and why",
+    "operations": [
+      {
+        "type": "merge_node_config",
+        "nodeId": "an existing node id from backtest.workflow only",
+        "configPatch": {"a top-level existing configuration key": "a supported replacement value"},
+        "reason": "evidence-based reason",
+        "evidence": "specific metric or robustness observation"
+      }
+    ]
+  }
+}
+
+workflowPatch is optional. Include it only when the input names an existing node and a small, testable configuration change. Never add/delete nodes, change symbols, timeframes, account settings, risk limits, broker settings, credentials, or runtime mode. Do not invent performance. If evidence is insufficient or overfitting risk is high, omit workflowPatch and state why in nextActions/riskWarnings. The patch is only a human-reviewed draft, never an instruction to deploy or trade.
+""".strip()
+    return [
+        LlmPromptTemplate(
+            id="strategy-research-evaluation-default",
+            module="strategy_research_evaluation",
+            group="research",
+            name="Strategy Research Evaluation Default",
+            template=research_evaluation_template,
+            description="Default Strategy Studio research idea evaluation prompt.",
+            output_schema_hint="JSON object with scores, recommendedAction, summaries, keyLogic, missingInformation, riskWarnings.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-research-workflow-default",
+            module="strategy_research_workflow",
+            group="research",
+            name="Strategy Research Workflow Default",
+            template=research_workflow_template,
+            description="Default Strategy Studio SPEC V2 workflow generation prompt.",
+            output_schema_hint="JSON object with workflow containing a publishable vectorized SPEC V2 trade_signal_batch graph.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-backtest-evaluation-default",
+            module="strategy_backtest_evaluation",
+            group="strategy_evaluation",
+            name="Strategy Backtest Evaluation Default",
+            template=backtest_evaluation_template,
+            description="Backtest assessment with an optional constrained, human-reviewed Strategy patch.",
+            output_schema_hint="JSON object with assessment fields and optional workflowPatch.operations using merge_node_config only.",
+        ),
+    ]
+
+
+@dataclass(slots=True, frozen=True)
+class LlmLogEntry:
+    id: str
+    timestamp: datetime
+    module: str
+    template_group: str | None
+    template_id: str | None
+    status: str
+    duration_ms: float | None
+    request_payload: Any
+    response_payload: Any
+    error: str | None
+    model: str | None
+    request_id: str | None
+    token_usage: dict[str, int] | None = None
+
+
+class LlmProviderRateLimitError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        retry_after: int | None = None,
+        retry_at: str | None = None,
+    ) -> None:
+        parts = [message.strip() or "AI provider rate limited", "error_code=AI_PROVIDER_RATE_LIMITED"]
+        if provider:
+            parts.append(f"provider={provider}")
+        if retry_after is not None:
+            parts.append(f"retry_after={int(retry_after)}")
+        if retry_at:
+            parts.append(f"retry_at={retry_at}")
+        super().__init__("; ".join(parts))
+        self.provider = provider
+        self.retry_after = retry_after
+        self.retry_at = retry_at
+
+
+class LlmProviderUnavailableError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        provider: str | None = None,
+        retry_after: int | None = None,
+        retryable: bool = True,
+    ) -> None:
+        parts = [
+            message.strip() or "AI provider is temporarily unavailable",
+            f"error_code={error_code}",
+        ]
+        if provider:
+            parts.append(f"provider={provider}")
+        if retry_after is not None:
+            parts.append(f"retry_after={int(retry_after)}")
+        parts.append(f"retryable={str(bool(retryable)).lower()}")
+        super().__init__("; ".join(parts))
+        self.error_code = error_code
+        self.provider = provider
+        self.retry_after = retry_after
+        self.retryable = retryable
+
+
+class LlmProviderConfigRepository(BaseRepository):
+    async def load(self) -> tuple[dict[str, Any], str | None] | None:
+        row = await self.fetch_one(
+            "SELECT config_value, updated_at FROM config WHERE config_key = ?",
+            (_DB_PROVIDER_CONFIG_KEY,),
+        )
+        if row is None:
+            return None
+        payload = _parse_config_value(row.get("config_value"))
+        if not isinstance(payload, Mapping):
+            payload = {}
+        return dict(payload), _normalize_config_timestamp(row.get("updated_at"))
+
+    async def save(self, payload: Mapping[str, Any]) -> str:
+        serialized = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+        result = await self.execute(
+            "UPDATE config SET config_value = ?, description = ? WHERE config_key = ?",
+            (serialized, _DB_PROVIDER_CONFIG_DESCRIPTION, _DB_PROVIDER_CONFIG_KEY),
+        )
+        if getattr(result, "rowcount", 0) == 0:
+            await self.execute(
+                "INSERT INTO config (config_key, config_value, description) VALUES (?, ?, ?)",
+                (_DB_PROVIDER_CONFIG_KEY, serialized, _DB_PROVIDER_CONFIG_DESCRIPTION),
+            )
+        row = await self.fetch_one(
+            "SELECT updated_at FROM config WHERE config_key = ?",
+            (_DB_PROVIDER_CONFIG_KEY,),
+        )
+        return _normalize_config_timestamp(row.get("updated_at") if row else None) or datetime.now(UTC).isoformat()
+
+
+class LlmPromptTemplateRepository(BaseRepository):
+    async def load(self) -> tuple[list[LlmPromptTemplate], str | None] | None:
+        row = await self.fetch_one(
+            "SELECT config_value, updated_at FROM config WHERE config_key = ?",
+            (_DB_TEMPLATE_CONFIG_KEY,),
+        )
+        if row is None:
+            return None
+        payload = _parse_config_value(row.get("config_value"))
+        raw_templates = payload.get("templates") if isinstance(payload, Mapping) else None
+        templates: list[LlmPromptTemplate] = []
+        if isinstance(raw_templates, Sequence):
+            for item in raw_templates:
+                candidate = LlmPromptTemplate.from_payload(item if isinstance(item, Mapping) else None)
+                if candidate is not None:
+                    templates.append(candidate)
+        return templates, _normalize_config_timestamp(row.get("updated_at"))
+
+    async def save(self, templates: Sequence[LlmPromptTemplate]) -> str:
+        serialized = json.dumps(
+            {"templates": [item.to_payload() for item in templates]},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        result = await self.execute(
+            "UPDATE config SET config_value = ?, description = ? WHERE config_key = ?",
+            (serialized, _DB_TEMPLATE_CONFIG_DESCRIPTION, _DB_TEMPLATE_CONFIG_KEY),
+        )
+        if getattr(result, "rowcount", 0) == 0:
+            await self.execute(
+                "INSERT INTO config (config_key, config_value, description) VALUES (?, ?, ?)",
+                (_DB_TEMPLATE_CONFIG_KEY, serialized, _DB_TEMPLATE_CONFIG_DESCRIPTION),
+            )
+        row = await self.fetch_one(
+            "SELECT updated_at FROM config WHERE config_key = ?",
+            (_DB_TEMPLATE_CONFIG_KEY,),
+        )
+        return _normalize_config_timestamp(row.get("updated_at") if row else None) or datetime.now(UTC).isoformat()
+
+
+class LlmProviderConfigStore:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        repository: LlmProviderConfigRepository | None = None,
+    ) -> None:
+        self._path = path
+        self._repository = repository
+        self._registry = LlmProviderRegistry(providers=(LlmProviderConfig(),), active_provider_id="web-ai")
+        self._updated_at: str | None = None
+
+    @property
+    def updated_at(self) -> str | None:
+        return self._updated_at
+
+    def get_config(self) -> LlmProviderConfig:
+        registry = self._registry.normalized()
+        active_provider_id = registry.active_provider_id
+        for item in registry.providers:
+            if item.provider_id == active_provider_id:
+                return item
+        return registry.providers[0]
+
+    def list_providers(self) -> list[LlmProviderConfig]:
+        return list(self._registry.normalized().providers)
+
+    def get_active_provider_id(self) -> str | None:
+        return self._registry.normalized().active_provider_id
+
+    async def save_provider_registry(
+        self,
+        providers: Sequence[LlmProviderConfig],
+        *,
+        active_provider_id: str | None,
+    ) -> tuple[list[LlmProviderConfig], str]:
+        self._registry = LlmProviderRegistry(
+            providers=tuple(providers),
+            active_provider_id=active_provider_id,
+        ).normalized()
+        self._updated_at = datetime.now(UTC).isoformat()
+        payload = self._registry_to_payload()
+        if self._repository is not None:
+            self._updated_at = await self._repository.save(payload)
+            return list(self._registry.providers), self._updated_at
+        raise RuntimeError("LlmProviderConfigStore requires a repository-backed database")
+
+    async def save_provider(
+        self,
+        config: LlmProviderConfig,
+        *,
+        set_active: bool = False,
+    ) -> tuple[LlmProviderConfig, str]:
+        providers = self.list_providers()
+        updated = False
+        for index, item in enumerate(providers):
+            if item.provider_id == config.provider_id:
+                providers[index] = config
+                updated = True
+                break
+        if not updated:
+            providers.append(config)
+        active_provider_id = config.provider_id if set_active else self.get_active_provider_id()
+        saved, updated_at = await self.save_provider_registry(
+            providers,
+            active_provider_id=active_provider_id,
+        )
+        for item in saved:
+            if item.provider_id == config.provider_id:
+                return item, updated_at
+        return saved[0], updated_at
+
+    async def delete_provider(self, provider_id: str) -> tuple[list[LlmProviderConfig], str]:
+        normalized = provider_id.strip()
+        providers = [item for item in self.list_providers() if item.provider_id != normalized]
+        active_provider_id = self.get_active_provider_id()
+        if active_provider_id == normalized:
+            active_provider_id = providers[0].provider_id if providers else None
+        return await self.save_provider_registry(providers, active_provider_id=active_provider_id)
+
+    async def initialize(self) -> None:
+        if self._repository is None:
+            raise RuntimeError("LlmProviderConfigStore requires a repository-backed database")
+        loaded = await self._repository.load()
+        if loaded is not None:
+            payload, updated_at = loaded
+            self._registry = self._registry_from_payload(payload)
+            self._updated_at = updated_at
+            return
+        self._updated_at = await self._repository.save(self._registry_to_payload())
+
+    async def save_config(self, config: LlmProviderConfig) -> tuple[LlmProviderConfig, str]:
+        target_provider_id = config.provider_id.strip() or self.get_active_provider_id() or "web-ai"
+        existing = self.get_config()
+        effective = LlmProviderConfig(
+            provider_id=target_provider_id,
+            provider=config.provider.strip().lower() or existing.provider or "local_http",
+            name=config.name.strip() or existing.name or target_provider_id,
+            enabled=bool(config.enabled),
+            url=config.url,
+            token=config.token,
+            model=config.model,
+            timeout_seconds=config.timeout_seconds,
+            is_new_session=config.is_new_session,
+        )
+        return await self.save_provider(effective, set_active=True)
+
+    async def refresh(self) -> None:
+        if self._repository is not None:
+            loaded = await self._repository.load()
+            if loaded is not None:
+                payload, updated_at = loaded
+                self._registry = self._registry_from_payload(payload)
+                self._updated_at = updated_at
+                return
+
+    def _registry_to_payload(self) -> dict[str, Any]:
+        registry = self._registry.normalized()
+        active = registry.active_provider_id or registry.providers[0].provider_id
+        active_provider = next((item for item in registry.providers if item.provider_id == active), registry.providers[0])
+        return {
+            "providers": [item.to_payload() for item in registry.providers],
+            "activeProviderId": active,
+            "config": active_provider.to_payload(),
+        }
+
+    def _registry_from_payload(self, payload: Mapping[str, Any] | None) -> LlmProviderRegistry:
+        if not isinstance(payload, Mapping):
+            return LlmProviderRegistry(providers=(LlmProviderConfig(),), active_provider_id="web-ai")
+        raw_providers = payload.get("providers")
+        providers: list[LlmProviderConfig] = []
+        if isinstance(raw_providers, Sequence) and not isinstance(raw_providers, (str, bytes, bytearray)):
+            for item in raw_providers:
+                if isinstance(item, Mapping):
+                    providers.append(LlmProviderConfig.from_payload(item))
+        if not providers:
+            config_payload = payload.get("config", payload)
+            providers = [LlmProviderConfig.from_payload(config_payload if isinstance(config_payload, Mapping) else None)]
+        active_provider_id = _string_or_none(payload.get("activeProviderId", payload.get("active_provider_id")))
+        return LlmProviderRegistry(
+            providers=tuple(providers),
+            active_provider_id=active_provider_id,
+        ).normalized()
+
+
+class LlmPromptTemplateStore:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        repository: LlmPromptTemplateRepository | None = None,
+    ) -> None:
+        self._path = path
+        self._repository = repository
+        self._templates: list[LlmPromptTemplate] = []
+        self._updated_at: str | None = None
+
+    @property
+    def updated_at(self) -> str | None:
+        return self._updated_at
+
+    def list_templates(self) -> list[LlmPromptTemplate]:
+        return list(self._templates)
+
+    async def initialize(self) -> None:
+        if self._repository is None:
+            raise RuntimeError("LlmPromptTemplateStore requires a repository-backed database")
+        loaded = await self._repository.load()
+        if loaded is not None and loaded[0]:
+            self._templates = self._merge_builtin_templates(self._normalize_templates(list(loaded[0])))
+            self._updated_at = loaded[1]
+            return
+        self._templates = self._merge_builtin_templates([])
+
+    def find_template(self, module: str, template_id: str | None = None) -> LlmPromptTemplate | None:
+        normalized_module = (module or "").strip().lower()
+        if not normalized_module:
+            return None
+        if template_id:
+            normalized_template_id = template_id.strip()
+            for item in self._templates:
+                if (
+                    item.enabled
+                    and item.module == normalized_module
+                    and item.id == normalized_template_id
+                ):
+                    return item
+        for item in self._templates:
+            if item.enabled and item.module == normalized_module:
+                return item
+        return None
+
+    async def save_templates(
+        self,
+        templates: Sequence[LlmPromptTemplate],
+    ) -> tuple[list[LlmPromptTemplate], str]:
+        self._templates = self._normalize_templates(list(templates))
+        self._updated_at = datetime.now(UTC).isoformat()
+        if self._repository is not None:
+            self._updated_at = await self._repository.save(self._templates)
+            return self.list_templates(), self._updated_at
+        raise RuntimeError("LlmPromptTemplateStore requires a repository-backed database")
+
+    async def refresh(self) -> None:
+        if self._repository is not None:
+            loaded = await self._repository.load()
+            if loaded is not None and loaded[0]:
+                self._templates = self._merge_builtin_templates(self._normalize_templates(list(loaded[0])))
+                self._updated_at = loaded[1]
+                return
+            self._templates = self._merge_builtin_templates([])
+
+    def _normalize_templates(self, templates: list[LlmPromptTemplate]) -> list[LlmPromptTemplate]:
+        normalized: list[LlmPromptTemplate] = []
+        seen: dict[tuple[str, str], int] = {}
+        for item in templates:
+            key = (item.module.strip().lower(), item.id.strip())
+            template = LlmPromptTemplate(
+                id=item.id.strip(),
+                module=item.module.strip().lower(),
+                group=(item.group or "default").strip().lower() or "default",
+                name=item.name,
+                template=item.template,
+                description=item.description,
+                output_schema_hint=item.output_schema_hint,
+                enabled=item.enabled,
+                updated_at=item.updated_at,
+            )
+            existing_index = seen.get(key)
+            if existing_index is not None:
+                normalized[existing_index] = template
+            else:
+                seen[key] = len(normalized)
+                normalized.append(template)
+        return normalized
+
+    @staticmethod
+    def _merge_builtin_templates(templates: list[LlmPromptTemplate]) -> list[LlmPromptTemplate]:
+        merged = list(templates)
+        existing_keys = {(item.module.strip().lower(), item.id.strip()) for item in merged}
+        for item in _builtin_prompt_templates():
+            key = (item.module.strip().lower(), item.id.strip())
+            if key not in existing_keys:
+                merged.append(item)
+                existing_keys.add(key)
+        return merged
+
+
+
+class LlmLogStore:
+    def __init__(
+        self,
+        log_path: Path,
+        *,
+        rotation: str = "midnight",
+        retention_days: int = 7,
+    ) -> None:
+        self._log_path = log_path
+        self._rotation = rotation
+        self._retention_days = retention_days
+        self._logger = self._ensure_logger()
+
+    def log_request(
+        self,
+        *,
+        module: str,
+        template_group: str | None,
+        template_id: str | None,
+        request_payload: Any,
+        response_payload: Any,
+        error: str | None,
+        duration_ms: float | None,
+        model: str | None,
+        request_id: str | None = None,
+        token_usage: Mapping[str, int] | None = None,
+    ) -> str:
+        log_id = str(uuid4())
+        entry = {
+            "id": log_id,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "module": module,
+            "template_group": template_group,
+            "template_id": template_id,
+            "status": "failed" if error else "success",
+            "duration_ms": duration_ms,
+            "request_payload": _redact_payload(request_payload),
+            "response_payload": _redact_payload(response_payload),
+            "error": error,
+            "model": model,
+            "request_id": request_id,
+            "token_usage": dict(token_usage or {}),
+        }
+        self._logger.info(json.dumps(entry, ensure_ascii=False))
+        return log_id
+
+    def fetch_recent(
+        self,
+        *,
+        limit: int = 20,
+        day: date | None = None,
+        module: str | None = None,
+        group: str | None = None,
+        template_id: str | None = None,
+    ) -> list[LlmLogEntry]:
+        entries = self._load_entries()
+        if day is not None:
+            entries = [
+                entry for entry in entries if entry.timestamp.astimezone().date() == day
+            ]
+        if module:
+            normalized = module.strip().lower()
+            entries = [entry for entry in entries if entry.module.lower() == normalized]
+        if group:
+            normalized_group = group.strip().lower()
+            entries = [
+                entry
+                for entry in entries
+                if (entry.template_group or "").strip().lower() == normalized_group
+            ]
+        if template_id:
+            normalized_template = template_id.strip()
+            entries = [entry for entry in entries if entry.template_id == normalized_template]
+        return entries[: max(limit, 1)]
+
+    def fetch_by_id(self, log_id: str) -> LlmLogEntry | None:
+        normalized = str(log_id or "").strip()
+        if not normalized:
+            return None
+        for entry in self._load_entries():
+            if entry.id == normalized:
+                return entry
+        return None
+
+    def fetch_by_request_prefixes(
+        self,
+        prefixes: set[str],
+        *,
+        limit: int = 100,
+    ) -> list[LlmLogEntry]:
+        normalized_prefixes = {item for item in prefixes if item}
+        if not normalized_prefixes:
+            return []
+        entries = [
+            entry
+            for entry in self._load_entries()
+            if entry.request_id and any(entry.request_id.startswith(prefix) for prefix in normalized_prefixes)
+        ]
+        return entries[: max(limit, 1)]
+
+    def _ensure_logger(self) -> logging.Logger:
+        logger = logging.getLogger(_LOGGER_NAME)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        with _LOG_HANDLER_LOCK:
+            if not self._has_handler(logger):
+                handler = TimedRotatingFileHandler(
+                    self._log_path,
+                    when=self._rotation,
+                    backupCount=self._retention_days,
+                    encoding="utf-8",
+                )
+                handler.setFormatter(logging.Formatter("%(message)s"))
+                logger.addHandler(handler)
+        return logger
+
+    def _has_handler(self, logger: logging.Logger) -> bool:
+        for handler in logger.handlers:
+            filename = getattr(handler, "baseFilename", None)
+            if filename and Path(str(filename)) == self._log_path:
+                return True
+        return False
+
+    def _load_entries(self) -> list[LlmLogEntry]:
+        entries: list[LlmLogEntry] = []
+        for path in _iter_log_files(self._log_path):
+            entries.extend(_read_entries_from_file(path))
+        entries.sort(key=lambda entry: entry.timestamp, reverse=True)
+        return entries
+
+
+class LlmService:
+    def __init__(
+        self,
+        *,
+        config_store: LlmProviderConfigStore,
+        template_store: LlmPromptTemplateStore,
+        log_store: LlmLogStore,
+    ) -> None:
+        self._config_store = config_store
+        self._template_store = template_store
+        self._log_store = log_store
+        self._run_lock = asyncio.Lock()
+
+    async def run(
+        self,
+        *,
+        module: str,
+        variables: Mapping[str, Any],
+        template_id: str | None = None,
+        request_id: str | None = None,
+        max_attempts: int | None = None,
+        timeout_seconds: int | None = None,
+    ) -> LlmRunResult:
+        async with self._run_lock:
+            return await self._run_once(
+                module=module,
+                variables=variables,
+                template_id=template_id,
+                request_id=request_id,
+                max_attempts=max_attempts,
+                timeout_seconds=timeout_seconds,
+            )
+
+    async def _run_once(
+        self,
+        *,
+        module: str,
+        variables: Mapping[str, Any],
+        template_id: str | None = None,
+        request_id: str | None = None,
+        max_attempts: int | None = None,
+        timeout_seconds: int | None = None,
+    ) -> LlmRunResult:
+        await self._config_store.refresh()
+        await self._template_store.refresh()
+        config = self._config_store.get_config()
+        if timeout_seconds is not None:
+            config = replace(
+                config,
+                timeout_seconds=max(int(timeout_seconds), _LLM_MIN_TIMEOUT_SECONDS),
+            )
+        if not config.url:
+            return LlmRunResult(
+                ok=False,
+                text=None,
+                json_payload=None,
+                error="LLM URL is not configured",
+                duration_ms=None,
+                model=config.model or None,
+                log_id=None,
+                request_payload=None,
+                response_payload=None,
+                token_usage=None,
+            )
+
+        template = self._template_store.find_template(module, template_id)
+        if template is None:
+            return LlmRunResult(
+                ok=False,
+                text=None,
+                json_payload=None,
+                error=f"No enabled template configured for module '{module}'",
+                duration_ms=None,
+                model=config.model or None,
+                log_id=None,
+                request_payload=None,
+                response_payload=None,
+                token_usage=None,
+            )
+
+        attachments, rendered_files = _extract_attachments_from_variables(variables)
+        rendered_variables = dict(variables)
+        if rendered_files is not None:
+            rendered_variables["files"] = rendered_files
+        prompt = render_prompt(template.template, rendered_variables)
+        prompt = apply_module_output_guard(prompt, module)
+        prompt = apply_prompt_language_instruction(prompt, rendered_variables)
+        prompt = prompt.strip() or "请根据附件和上下文生成结构化结果。"
+        request_variables = _summarize_request_variables(rendered_variables)
+        request_payload = {
+            "module": module,
+            "template_id": template.id,
+            "variables": request_variables,
+            "prompt": prompt,
+            "model": config.model,
+            "attachments": [
+                {
+                    "name": item.get("name"),
+                    "mime_type": item.get("mime_type"),
+                }
+                for item in attachments
+            ],
+        }
+
+        start = time.perf_counter()
+        response_text: str | None = None
+        upstream_token_usage: dict[str, int] | None = None
+        json_payload: Any = None
+        error_message: str | None = None
+        logged_response_payload: Any = None
+        try:
+            response_text, upstream_token_usage = await _request_chat_completion(
+                config=config,
+                prompt=prompt,
+                attachments=attachments,
+                max_attempts=max_attempts,
+            )
+            if isinstance(response_text, str):
+                normalized_text = response_text.strip().lower()
+                if normalized_text in {"", "no response found"}:
+                    raise RuntimeError("No response found from upstream AI service")
+            json_payload = extract_json_payload(response_text)
+            if json_payload == {}:
+                raise RuntimeError("AI service returned an empty JSON object")
+            logged_response_payload = {"text": response_text, "json": json_payload}
+        except Exception as exc:  # noqa: BLE001
+            error_message = str(exc).strip() or exc.__class__.__name__
+            logged_response_payload = {"text": response_text, "json": json_payload}
+
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        token_usage = upstream_token_usage or _estimate_token_usage(prompt, response_text)
+        log_id = self._log_store.log_request(
+            module=module,
+            template_group=template.group,
+            template_id=template.id,
+            request_payload=request_payload,
+            response_payload={"text": response_text, "json": json_payload},
+            error=error_message,
+            duration_ms=duration_ms,
+            model=config.model or None,
+            request_id=request_id,
+            token_usage=token_usage,
+        )
+
+        return LlmRunResult(
+            ok=error_message is None,
+            text=response_text,
+            json_payload=json_payload,
+            error=error_message,
+            duration_ms=duration_ms,
+            model=config.model or None,
+            log_id=log_id,
+            request_payload=request_payload,
+            response_payload=logged_response_payload,
+            token_usage=token_usage,
+        )
+
+    async def check_health(
+        self,
+        *,
+        config_override: LlmProviderConfig | None = None,
+    ) -> dict[str, Any]:
+        await self._config_store.refresh()
+        config = config_override or self._config_store.get_config()
+        if not config.url:
+            return {
+                "ok": False,
+                "status_code": None,
+                "url": None,
+                "message": "LLM URL is not configured",
+                "payload": None,
+            }
+
+        target_url = _resolve_upstream_health_url(config.url)
+        headers = _build_upstream_headers(token=config.token)
+        timeout_seconds = max(1, min(int(config.timeout_seconds or 10), 60))
+        timeout = httpx.Timeout(
+            connect=min(5.0, float(timeout_seconds)),
+            read=float(timeout_seconds),
+            write=min(5.0, float(timeout_seconds)),
+            pool=min(5.0, float(timeout_seconds)),
+        )
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(target_url, headers=headers)
+            raw_text = response.text.strip()
+            payload = _safe_parse_json(raw_text)
+            if payload is None:
+                status_value = _extract_text_health_status(raw_text)
+                connected = _extract_text_health_connected(raw_text)
+                ok = bool(response.is_success) and status_value == "ok" and bool(connected)
+                message = raw_text or None
+            else:
+                message = _extract_health_message(payload)
+                status_value = _extract_health_status(payload)
+                payload_reports_error = status_value in {"error", "failed", "unhealthy", "disconnected"}
+                ok = bool(response.is_success) and not payload_reports_error
+            if not ok and not message:
+                message = f"Health check failed with status {response.status_code}"
+            return {
+                "ok": ok,
+                "status_code": response.status_code,
+                "url": target_url,
+                "message": message or ("ok" if ok else "Health check failed"),
+                "payload": payload if payload is not None else raw_text or None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            error_message = str(exc).strip() or exc.__class__.__name__
+            return {
+                "ok": False,
+                "status_code": None,
+                "url": target_url,
+                "message": error_message,
+                "payload": {
+                    "error_type": exc.__class__.__name__,
+                    "error": error_message,
+                },
+            }
+
+
+def render_prompt(template: str, variables: Mapping[str, Any]) -> str:
+    rendered = str(template)
+    for key, value in variables.items():
+        rendered = rendered.replace(f"{{{{{key}}}}}", _format_prompt_value(value))
+    return rendered
+
+
+def _default_prompt_language() -> str:
+    configured_language = normalize_language(
+        os.environ.get("USER_LANGUAGE") or os.environ.get("APP_LANGUAGE")
+    )
+    if configured_language:
+        return configured_language
+    username = os.environ.get("ADMIN_USERNAME", "admin")
+    try:
+        return get_user_preferences_repository().get(username).language or "en"
+    except Exception:
+        LOGGER.warning("Failed to load persisted prompt language preference", exc_info=True)
+        return "en"
+
+
+def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any]) -> str:
+    user_language = normalize_language(
+        variables.get("user_language") or variables.get("language")
+    ) or _default_prompt_language()
+    response_language = "Chinese" if user_language == "zh" else "English"
+    instruction = (
+        f"Respond in {response_language}. Keep JSON keys, identifiers, code, and schema field names unchanged."
+    )
+    normalized_prompt = prompt.strip()
+    if not normalized_prompt:
+        return instruction
+    return f"{instruction}\n\n{normalized_prompt}"
+
+
+def apply_module_output_guard(prompt: str, module: str) -> str:
+    """Append non-negotiable output rules for modules with strict JSON artifacts.
+
+    Prompt templates are database-managed and may be edited independently of the
+    running service. Keeping this guard at render time makes the JSON safety rule
+    effective for every active Strategy Intent template, including older records.
+    """
+
+    normalized_module = str(module or "").strip().lower()
+    if normalized_module not in _STRATEGY_INTENT_MODULES:
+        return prompt
+    normalized_prompt = str(prompt or "").strip()
+    if not normalized_prompt:
+        return _STRATEGY_INTENT_JSON_SAFETY_INSTRUCTION
+    return f"{normalized_prompt}\n\n{_STRATEGY_INTENT_JSON_SAFETY_INSTRUCTION}"
+
+
+def extract_json_payload(text: str | None) -> Any:
+    if text is None:
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    parsed = _safe_parse_json(raw)
+    if parsed is not None:
+        return _unwrap_nested_json_text(parsed)
+
+    parsed_values = _parse_json_value_sequence(raw)
+    for value in parsed_values:
+        normalized = _unwrap_nested_json_text(value)
+        if normalized is not None:
+            return normalized
+
+    match = re.search(r"\{.*\}|\[.*\]", raw, flags=re.DOTALL)
+    if match:
+        snippet = match.group(0)
+        parsed = _safe_parse_json(snippet)
+        if parsed is not None:
+            return _unwrap_nested_json_text(parsed)
+    return None
+
+
+def resolve_llm_provider_config_path(path_value: str | None = None) -> Path:
+    candidate = path_value or os.environ.get("LLM_PROVIDER_CONFIG_PATH") or "data/llm_provider_config.json"
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[2] / path
+    return path
+
+
+def resolve_llm_prompt_templates_path(path_value: str | None = None) -> Path:
+    candidate = path_value or os.environ.get("LLM_PROMPT_TEMPLATES_PATH") or "data/llm_prompt_templates.json"
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[2] / path
+    return path
+
+
+def resolve_llm_log_path(path_value: str | None = None) -> Path:
+    if path_value:
+        path = Path(path_value)
+    else:
+        base_dir = os.environ.get("LOG_DIRECTORY") or os.environ.get("LOG_DIR") or "logs"
+        path = Path(base_dir) / "llm_requests.log"
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[2] / path
+    return path
+
+
+
+async def _request_chat_completion(
+    *,
+    config: LlmProviderConfig,
+    prompt: str,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
+    max_attempts: int | None = None,
+) -> tuple[str, dict[str, int] | None]:
+    attempts = max(1, int(max_attempts or 1))
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            result = await _request_chat_completion_once(
+                config=config,
+                prompt=prompt,
+                attachments=attachments,
+            )
+            if not str(result[0] or "").strip():
+                raise RuntimeError("No response found from upstream AI service")
+            return result
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if attempt >= attempts or not _should_retry_llm_request(exc):
+                raise
+            await asyncio.sleep(_llm_request_retry_delay(exc, attempt=attempt))
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No response found from upstream AI service")
+
+
+async def _request_chat_completion_once(
+    *,
+    config: LlmProviderConfig,
+    prompt: str,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str, dict[str, int] | None]:
+    target_url = _resolve_upstream_chat_url(config.url)
+    headers = _build_upstream_headers(token=config.token)
+    message: dict[str, Any] = {"role": "user", "content": prompt}
+    if attachments:
+        message["attachments"] = [dict(item) for item in attachments]
+    request_payload = {
+        "messages": [message],
+        "model": config.model or "gpt-4o-mini",
+        "stream": True,
+        "is_new_session": bool(config.is_new_session),
+    }
+
+    timeout = httpx.Timeout(
+        connect=10.0,
+        read=max(30.0, float(config.timeout_seconds or 30)),
+        write=max(30.0, float(config.timeout_seconds or 30)),
+        pool=10.0,
+    )
+    limits = httpx.Limits(max_connections=10, max_keepalive_connections=0)
+    chunks: list[str] = []
+    stream_error: str | None = None
+    text_buffer = ""
+    raw_segments: list[str] = []
+    full_content_holder: dict[str, str | None] = {"value": None}
+    replacement_chunk_holder: dict[str, Any] = {}
+    usage_holder: dict[str, int] = {}
+
+    def _consume_text_buffer(*, flush: bool = False) -> None:
+        nonlocal text_buffer, stream_error
+        if not text_buffer:
+            return
+        pending_lines = text_buffer.splitlines(keepends=not flush)
+        if not flush and pending_lines:
+            last_line = pending_lines[-1]
+            if not last_line.endswith("\n") and not last_line.endswith("\r"):
+                text_buffer = pending_lines.pop()
+            else:
+                text_buffer = ""
+        else:
+            text_buffer = ""
+        for raw_line in pending_lines:
+            holder = {"value": stream_error}
+            _consume_stream_line(
+                raw_line,
+                chunks=chunks,
+                stream_error_holder=holder,
+                full_content_holder=full_content_holder,
+                replacement_chunk_holder=replacement_chunk_holder,
+                usage_holder=usage_holder,
+            )
+            stream_error = holder["value"]
+
+    decoder = codecs.getincrementaldecoder("utf-8")()
+
+    async with httpx.AsyncClient(timeout=timeout, http2=False, limits=limits) as client:
+        try:
+            async with client.stream("POST", target_url, headers=headers, json=request_payload) as response:
+                if response.status_code == 429:
+                    body = await response.aread()
+                    payload = _safe_parse_json(body.decode("utf-8", errors="replace"))
+                    raise _rate_limit_error_from_payload(payload, response=response)
+                if response.status_code == 503:
+                    body = await response.aread()
+                    payload = _safe_parse_json(body.decode("utf-8", errors="replace"))
+                    unavailable_error = _provider_unavailable_error_from_payload(payload, response=response)
+                    if unavailable_error is not None:
+                        raise unavailable_error
+                response.raise_for_status()
+                try:
+                    async for chunk in response.aiter_bytes():
+                        if not chunk:
+                            continue
+                        text_part = decoder.decode(chunk)
+                        if not text_part:
+                            continue
+                        raw_segments.append(text_part)
+                        text_buffer += text_part
+                        _consume_text_buffer(flush=False)
+                except httpx.RemoteProtocolError as exc:
+                    if not raw_segments and not text_buffer and not chunks:
+                        raise
+                    LOGGER.warning(
+                        "LLM stream ended with remote protocol error after partial body",
+                        extra={"event": "llm.stream.remote_protocol_error", "error": str(exc)},
+                    )
+        except httpx.RemoteProtocolError:
+            if not raw_segments and not text_buffer and not chunks:
+                raise
+
+    trailing_text = decoder.decode(b"", final=True)
+    if trailing_text:
+        raw_segments.append(trailing_text)
+        text_buffer += trailing_text
+    _consume_text_buffer(flush=True)
+    if not chunks:
+        raw_text = "".join(raw_segments).strip()
+        parsed_values = _parse_json_value_sequence(raw_text)
+        parsed_any = bool(parsed_values)
+        for value in parsed_values:
+            holder = {"value": stream_error}
+            _consume_stream_value(
+                value,
+                chunks=chunks,
+                stream_error_holder=holder,
+                full_content_holder=full_content_holder,
+                replacement_chunk_holder=replacement_chunk_holder,
+                usage_holder=usage_holder,
+            )
+            stream_error = holder["value"]
+        if not chunks and raw_text and not parsed_any:
+            chunks.append(raw_text)
+    result = full_content_holder["value"] if isinstance(full_content_holder["value"], str) else "".join(chunks).strip()
+    if not result and stream_error:
+        raise RuntimeError(stream_error)
+    return result, _normalize_token_usage(usage_holder)
+
+
+def _rate_limit_error_from_payload(payload: Any, *, response: httpx.Response | None = None) -> LlmProviderRateLimitError:
+    data = payload if isinstance(payload, Mapping) else {}
+    retry_after = _retry_after_from_payload(data, response=response)
+    message = str(data.get("detail") or data.get("error") or "AI provider rate limited")
+    return LlmProviderRateLimitError(
+        message,
+        provider=str(data.get("provider") or "").strip() or None,
+        retry_after=retry_after,
+        retry_at=str(data.get("retry_at") or "").strip() or None,
+    )
+
+
+def _provider_unavailable_error_from_payload(
+    payload: Any,
+    *,
+    response: httpx.Response | None = None,
+) -> LlmProviderUnavailableError | None:
+    data = payload if isinstance(payload, Mapping) else {}
+    error_code = str(data.get("error_code") or "").strip()
+    if error_code not in {
+        "AI_PROVIDER_TEMPORARILY_UNAVAILABLE",
+        "AI_PROVIDER_SUSPENDED",
+    }:
+        return None
+    retryable = error_code == "AI_PROVIDER_TEMPORARILY_UNAVAILABLE"
+    return LlmProviderUnavailableError(
+        str(data.get("detail") or data.get("error") or "AI provider is temporarily unavailable"),
+        error_code=error_code,
+        provider=str(data.get("provider") or "").strip() or None,
+        retry_after=_retry_after_from_payload(data, response=response),
+        retryable=retryable,
+    )
+
+
+def _retry_after_from_payload(data: Mapping[str, Any], *, response: httpx.Response | None = None) -> int | None:
+    headers = getattr(response, "headers", {}) if response is not None else {}
+    retry_after_header = headers.get("Retry-After") if headers is not None else None
+    retry_raw = data.get("recommended_wait_seconds") or data.get("retry_after") or retry_after_header
+    try:
+        return int(float(str(retry_raw))) if retry_raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _should_retry_llm_request(exc: Exception) -> bool:
+    if isinstance(exc, LlmProviderUnavailableError):
+        return exc.retryable
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _LLM_REQUEST_RETRYABLE_STATUS_CODES
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ReadError,
+            httpx.ReadTimeout,
+            httpx.RemoteProtocolError,
+            httpx.PoolTimeout,
+        ),
+    ):
+        return True
+    error_text = str(exc or "").strip().lower()
+    return any(fragment in error_text for fragment in _LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS)
+
+
+def _llm_request_retry_delay(exc: Exception, *, attempt: int) -> float:
+    if isinstance(exc, LlmProviderUnavailableError) and exc.retry_after is not None:
+        return max(0, float(exc.retry_after))
+    return min(2 ** (attempt - 1), 8)
+
+
+def _consume_stream_line(
+    raw_line: str,
+    *,
+    chunks: list[str],
+    stream_error_holder: dict[str, str | None],
+    full_content_holder: dict[str, str | None],
+    replacement_chunk_holder: dict[str, Any],
+    usage_holder: dict[str, int],
+) -> None:
+    text = (raw_line or "").strip()
+    if not text:
+        return
+    if text.startswith("data:"):
+        text = text[5:].strip()
+        if not text or text == "[DONE]":
+            return
+    event = _safe_parse_json(text)
+    if event is not None:
+        _consume_stream_value(
+            event,
+            raw_text=text,
+            chunks=chunks,
+            stream_error_holder=stream_error_holder,
+            full_content_holder=full_content_holder,
+            replacement_chunk_holder=replacement_chunk_holder,
+            usage_holder=usage_holder,
+        )
+        return
+    parsed_values = _parse_json_value_sequence(text)
+    if parsed_values:
+        for value in parsed_values:
+            _consume_stream_value(
+                value,
+                chunks=chunks,
+                stream_error_holder=stream_error_holder,
+                full_content_holder=full_content_holder,
+                replacement_chunk_holder=replacement_chunk_holder,
+                usage_holder=usage_holder,
+            )
+        return
+    chunks.append(text)
+
+
+def _consume_stream_value(
+    value: Any,
+    *,
+    chunks: list[str],
+    stream_error_holder: dict[str, str | None],
+    full_content_holder: dict[str, str | None],
+    replacement_chunk_holder: dict[str, Any],
+    usage_holder: dict[str, int],
+    raw_text: str | None = None,
+) -> None:
+    if isinstance(value, Mapping):
+        _merge_token_usage(usage_holder, value)
+        error_text = value.get("error")
+        if isinstance(error_text, str) and error_text.strip():
+            if value.get("error_code") == "AI_PROVIDER_RATE_LIMITED":
+                stream_error_holder["value"] = str(
+                    _rate_limit_error_from_payload(value)
+                )
+            else:
+                stream_error_holder["value"] = error_text.strip()
+            return
+        if _consume_replacement_content_event(
+            value,
+            full_content_holder=full_content_holder,
+            replacement_chunk_holder=replacement_chunk_holder,
+            stream_error_holder=stream_error_holder,
+        ):
+            return
+        status = value.get("status")
+        direct_content = value.get("content")
+        if isinstance(direct_content, str) and _safe_parse_json(direct_content.strip()) is not None:
+            full_content_holder["value"] = direct_content
+            return
+        if (
+            isinstance(status, str)
+            and status.strip().lower() in {"success", "completed", "done"}
+            and isinstance(direct_content, str)
+        ):
+            full_content_holder["value"] = direct_content
+            return
+        if _is_non_content_stream_event(value):
+            return
+        if _is_terminal_stream_event(value):
+            return
+        delta = _extract_delta_text(value)
+        if delta:
+            chunks.append(delta)
+            return
+        if raw_text:
+            chunks.append(raw_text)
+            return
+        chunks.append(json.dumps(value, ensure_ascii=False))
+        return
+    if isinstance(value, str):
+        chunks.append(value)
+        return
+    if raw_text:
+        chunks.append(raw_text)
+        return
+    chunks.append(json.dumps(value, ensure_ascii=False))
+
+
+def _consume_replacement_content_event(
+    event: Mapping[str, Any],
+    *,
+    full_content_holder: dict[str, str | None],
+    replacement_chunk_holder: dict[str, Any],
+    stream_error_holder: dict[str, str | None],
+) -> bool:
+    encoding = event.get("contentEncoding")
+    chunk = event.get("contentChunk")
+    if not isinstance(encoding, str) or not isinstance(chunk, str):
+        return False
+    if encoding.strip().lower() != "gzip+base64":
+        return False
+    chunk_index = event.get("chunkIndex", 0)
+    chunk_count = event.get("chunkCount", 1)
+    if not isinstance(chunk_index, int) or not isinstance(chunk_count, int):
+        stream_error_holder["value"] = "invalid chunked full-content payload"
+        return True
+    if chunk_index < 0 or chunk_count <= 0 or chunk_index >= chunk_count:
+        stream_error_holder["value"] = "invalid chunk indexes in full-content payload"
+        return True
+    expected_count = replacement_chunk_holder.get("count")
+    if expected_count != chunk_count:
+        replacement_chunk_holder["count"] = chunk_count
+        replacement_chunk_holder["parts"] = {}
+    parts = replacement_chunk_holder.setdefault("parts", {})
+    if not isinstance(parts, dict):
+        parts = {}
+        replacement_chunk_holder["parts"] = parts
+    parts[chunk_index] = chunk
+    if len(parts) < chunk_count:
+        return True
+    if any(index not in parts for index in range(chunk_count)):
+        return True
+    encoded = "".join(str(parts[index]) for index in range(chunk_count))
+    try:
+        decoded = gzip.decompress(base64.b64decode(encoded)).decode("utf-8")
+    except Exception as exc:
+        stream_error_holder["value"] = f"failed to decode chunked full-content payload: {exc}"
+        return True
+    full_content_holder["value"] = decoded
+    replacement_chunk_holder.clear()
+    return True
+
+
+def _is_terminal_stream_event(event: Mapping[str, Any]) -> bool:
+    done_value = event.get("done")
+    if done_value is not True:
+        return False
+    if "error" in event:
+        return False
+    return not _extract_delta_text(event)
+
+
+def _is_non_content_stream_event(event: Mapping[str, Any]) -> bool:
+    event_type = event.get("type")
+    if isinstance(event_type, str):
+        normalized = event_type.strip().lower()
+        if normalized in {"heartbeat", "keepalive", "keep_alive", "ping", "pong"}:
+            return True
+    event_name = event.get("event")
+    if isinstance(event_name, str):
+        normalized = event_name.strip().lower()
+        if normalized in {"heartbeat", "keepalive", "keep_alive", "ping", "pong"}:
+            return True
+    if _extract_delta_text(event):
+        return False
+    metadata_only_keys = {"timestamp", "created_at", "type", "event", "id", "request_id", "status"}
+    keys = {str(key) for key in event.keys()}
+    if keys and keys.issubset(metadata_only_keys):
+        return True
+    return False
+
+
+def _resolve_upstream_chat_url(raw_url: str) -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        raise RuntimeError("LLM URL is not configured")
+    parsed = urlsplit(text)
+    path = parsed.path.strip()
+    if not path or path == "/":
+        path = "/chat"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+
+
+def _resolve_upstream_health_url(raw_url: str) -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        raise RuntimeError("LLM URL is not configured")
+    parsed = urlsplit(text)
+    path = parsed.path.strip()
+    if not path or path == "/" or path.rstrip("/") == "/chat":
+        path = "/healthz"
+    else:
+        path = f"{path.rstrip('/')}/healthz"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+
+
+def _resolve_authorization_header(token: str) -> str | None:
+    raw = str(token or "").strip()
+    if not raw:
+        return None
+    parts = raw.split(" ", 1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        return f"{parts[0].strip()} {parts[1].strip()}"
+    return f"Bearer {raw}"
+
+
+def _build_upstream_headers(*, token: str) -> dict[str, str]:
+    headers = {
+        "Accept": "application/x-ndjson",
+        "Content-Type": "application/json",
+        "User-Agent": _DEFAULT_USER_AGENT,
+        "Connection": "close",
+    }
+    authorization = _resolve_authorization_header(token)
+    if authorization:
+        headers["Authorization"] = authorization
+    return headers
+
+
+def _extract_delta_text(event: Mapping[str, Any]) -> str:
+    direct = event.get("content")
+    if isinstance(direct, str):
+        return direct
+    if isinstance(direct, Sequence) and not isinstance(direct, (str, bytes, bytearray)):
+        parts = [
+            str(item.get("text"))
+            for item in direct
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+    choices = event.get("choices")
+    if isinstance(choices, Sequence) and choices:
+        first = choices[0]
+        if isinstance(first, Mapping):
+            delta = first.get("delta")
+            if isinstance(delta, Mapping):
+                text = delta.get("content")
+                if isinstance(text, str):
+                    return text
+                if isinstance(text, Sequence) and not isinstance(text, (str, bytes, bytearray)):
+                    parts = [
+                        str(item.get("text"))
+                        for item in text
+                        if isinstance(item, Mapping) and isinstance(item.get("text"), str)
+                    ]
+                    if parts:
+                        return "".join(parts)
+            message = first.get("message")
+            if isinstance(message, Mapping):
+                text = message.get("content")
+                if isinstance(text, str):
+                    return text
+    return ""
+
+
+def _unwrap_nested_json_text(value: Any) -> Any:
+    if isinstance(value, str):
+        nested = _safe_parse_json(value.strip())
+        if nested is not None:
+            return _unwrap_nested_json_text(nested)
+    if isinstance(value, Mapping):
+        content = value.get("content")
+        if isinstance(content, str) and content.strip():
+            nested = _safe_parse_json(content.strip())
+            if nested is not None:
+                return _unwrap_nested_json_text(nested)
+        choices = value.get("choices")
+        if isinstance(choices, Sequence) and choices:
+            first = choices[0]
+            if isinstance(first, Mapping):
+                message = first.get("message")
+                if isinstance(message, Mapping):
+                    message_content = message.get("content")
+                    if isinstance(message_content, str) and message_content.strip():
+                        nested = _safe_parse_json(message_content.strip())
+                        if nested is not None:
+                            return _unwrap_nested_json_text(nested)
+    return value
+
+
+def _parse_json_value_sequence(text: str) -> list[Any]:
+    raw = text.strip()
+    if not raw:
+        return []
+    decoder = json.JSONDecoder()
+    values: list[Any] = []
+    index = 0
+    length = len(raw)
+    while index < length:
+        while index < length and raw[index].isspace():
+            index += 1
+        if index >= length:
+            break
+        try:
+            value, end = decoder.raw_decode(raw, index)
+        except ValueError:
+            break
+        values.append(value)
+        if end <= index:
+            break
+        index = end
+    return values
+
+
+
+
+def _extract_health_message(payload: Any) -> str | None:
+    if isinstance(payload, Mapping):
+        for key in ("message", "detail", "error", "status"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    if isinstance(payload, str) and payload.strip():
+        return payload.strip()
+    return None
+
+
+def _extract_health_status(payload: Any) -> str | None:
+    if isinstance(payload, Mapping):
+        value = payload.get("status")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return None
+
+
+def _extract_text_health_status(text: str) -> str | None:
+    match = re.search(r"\bHealth\s*:\s*([^|\n\r]+)", str(text or ""), flags=re.IGNORECASE)
+    if not match:
+        return None
+    return match.group(1).strip().lower()
+
+
+def _extract_text_health_connected(text: str) -> list[str] | None:
+    match = re.search(r"\bConnected\s*:\s*\[([^\]]*)\]", str(text or ""), flags=re.IGNORECASE)
+    if not match:
+        return None
+    items: list[str] = []
+    for raw_item in match.group(1).split(","):
+        item = raw_item.strip().strip("\"'")
+        if item:
+            items.append(item)
+    return items
+
+
+def _extract_attachments_from_variables(
+    variables: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    raw_files = variables.get("files")
+    if not isinstance(raw_files, Sequence):
+        return [], None
+
+    attachments: list[dict[str, Any]] = []
+    rendered_files: list[dict[str, Any]] = []
+    seen_content: set[str] = set()
+    for item in raw_files:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or item.get("filename") or "").strip()
+        if not name:
+            continue
+        content = item.get("content")
+        if not isinstance(content, str):
+            continue
+        if content in seen_content:
+            continue
+        seen_content.add(content)
+        mime_type = _resolve_attachment_mime_type(
+            name=name,
+            explicit=item.get("mime_type"),
+            format_value=item.get("format"),
+        )
+        data_uri = _text_to_data_uri(content, mime_type=mime_type)
+        attachments.append(
+            {
+                "name": name,
+                "mime_type": mime_type,
+                "data": data_uri,
+            }
+        )
+        rendered_files.append(
+            {
+                "name": name,
+                "mime_type": mime_type,
+                "size": len(content),
+            }
+        )
+    return attachments, rendered_files
+
+
+def _summarize_request_variables(variables: Mapping[str, Any]) -> dict[str, Any]:
+    summarized: dict[str, Any] = {}
+    raw_files = variables.get("files")
+    attached_names = {
+        str(item.get("name") or "").strip()
+        for item in raw_files
+        if isinstance(item, Mapping)
+    } if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes, bytearray)) else set()
+    attachment_backed_keys = {
+        "news": "news.csv",
+        "market_data": "market_data.csv",
+        "position_data": "positions.csv",
+    }
+    for key, value in variables.items():
+        attachment_name = attachment_backed_keys.get(key)
+        if attachment_name and attachment_name in attached_names:
+            summarized[key] = {"attachment": attachment_name}
+            continue
+        summarized[key] = value
+    return summarized
+
+
+def _resolve_attachment_mime_type(*, name: str, explicit: Any, format_value: Any) -> str:
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    lowered_name = name.lower()
+    if lowered_name.endswith(".csv"):
+        return "text/csv"
+    if lowered_name.endswith(".json"):
+        return "application/json"
+    if isinstance(format_value, str):
+        token = format_value.strip().lower()
+        if token == "csv":
+            return "text/csv"
+        if token == "json":
+            return "application/json"
+    return "text/plain"
+
+
+def _text_to_data_uri(content: str, *, mime_type: str) -> str:
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _format_prompt_value(value: Any) -> str:
+    if isinstance(value, (Mapping, list)):
+        try:
+            return json.dumps(value, ensure_ascii=False, indent=2)
+        except Exception:
+            return str(value)
+    return str(value)
+
+
+def _safe_parse_json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _coerce_bool(value: Any, *, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if not lowered:
+            return default
+        return lowered in {"1", "true", "yes", "on"}
+    if value is None:
+        return default
+    return bool(value)
+
+
+def _string_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_config_timestamp(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return _string_or_none(value)
+
+
+def _parse_config_value(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8")
+    if value in (None, ""):
+        return {}
+    parsed = _safe_parse_json(str(value))
+    if isinstance(parsed, Mapping):
+        return dict(parsed)
+    return {}
+
+
+def _redact_payload(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        output: dict[str, Any] = {}
+        for key, item in value.items():
+            if _is_sensitive_key(str(key)):
+                output[str(key)] = "***"
+            else:
+                output[str(key)] = _redact_payload(item)
+        return output
+    if isinstance(value, list):
+        return [_redact_payload(item) for item in value]
+    return value
+
+
+def _estimate_token_count(text: str | None) -> int:
+    raw = str(text or "")
+    if not raw:
+        return 0
+    ascii_words = re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", raw)
+    cjk_chars = re.findall(r"[\u3400-\u9fff]", raw)
+    return max(len(ascii_words), len(cjk_chars), 1)
+
+
+def _estimate_token_usage(prompt: str | None, response_text: str | None) -> dict[str, int]:
+    prompt_tokens = _estimate_token_count(prompt)
+    completion_tokens = _estimate_token_count(response_text)
+    return {
+        "promptTokens": prompt_tokens,
+        "completionTokens": completion_tokens,
+        "totalTokens": prompt_tokens + completion_tokens,
+    }
+
+
+def _merge_token_usage(usage_holder: dict[str, int], payload: Mapping[str, Any]) -> None:
+    usage = payload.get("usage")
+    source = usage if isinstance(usage, Mapping) else payload
+    prompt_tokens = _usage_int(source, "promptTokens", "prompt_tokens", "inputTokens", "input_tokens")
+    completion_tokens = _usage_int(
+        source,
+        "completionTokens",
+        "completion_tokens",
+        "outputTokens",
+        "output_tokens",
+    )
+    total_tokens = _usage_int(source, "totalTokens", "total_tokens")
+    if prompt_tokens is not None:
+        usage_holder["promptTokens"] = prompt_tokens
+    if completion_tokens is not None:
+        usage_holder["completionTokens"] = completion_tokens
+    if total_tokens is not None:
+        usage_holder["totalTokens"] = total_tokens
+
+
+def _normalize_token_usage(usage: Mapping[str, int]) -> dict[str, int] | None:
+    prompt_tokens = int(usage.get("promptTokens") or 0)
+    completion_tokens = int(usage.get("completionTokens") or 0)
+    total_tokens = int(usage.get("totalTokens") or 0)
+    if total_tokens <= 0 and (prompt_tokens > 0 or completion_tokens > 0):
+        total_tokens = prompt_tokens + completion_tokens
+    if total_tokens <= 0:
+        return None
+    return {
+        "promptTokens": prompt_tokens,
+        "completionTokens": completion_tokens,
+        "totalTokens": total_tokens,
+    }
+
+
+def _usage_int(payload: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        if key not in payload:
+            continue
+        try:
+            value = int(payload.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.strip().lower()
+    return lowered in {
+        "token",
+        "authorization",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "password",
+    }
+
+
+def _iter_log_files(log_path: Path) -> list[Path]:
+    return LogFileTool(log_path).iter_rotated_files()
+
+
+def _read_entries_from_file(path: Path) -> list[LlmLogEntry]:
+    entries: list[LlmLogEntry] = []
+    for line in LogFileTool(path).iter_lines():
+        payload = _safe_parse_json(line.strip())
+        if not isinstance(payload, Mapping):
+            continue
+        timestamp = _parse_timestamp(payload.get("timestamp"))
+        if timestamp is None:
+            continue
+        entries.append(
+            LlmLogEntry(
+                id=str(payload.get("id") or uuid4()),
+                timestamp=timestamp,
+                module=str(payload.get("module") or "unknown"),
+                template_group=_string_or_none(
+                    payload.get("template_group", payload.get("templateGroup"))
+                ),
+                template_id=_string_or_none(payload.get("template_id")),
+                status=str(payload.get("status") or "unknown"),
+                duration_ms=_coerce_float(payload.get("duration_ms")),
+                request_payload=payload.get("request_payload"),
+                response_payload=payload.get("response_payload"),
+                error=_string_or_none(payload.get("error")),
+                model=_string_or_none(payload.get("model")),
+                request_id=_string_or_none(payload.get("request_id")),
+                token_usage=(
+                    dict(payload.get("token_usage"))
+                    if isinstance(payload.get("token_usage"), Mapping)
+                    else None
+                ),
+            )
+        )
+    return entries
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _coerce_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+__all__ = [
+    "LlmProviderConfig",
+    "LlmPromptTemplate",
+    "LlmRunResult",
+    "LlmLogEntry",
+    "LlmProviderConfigRepository",
+    "LlmPromptTemplateRepository",
+    "LlmProviderConfigStore",
+    "LlmPromptTemplateStore",
+    "LlmLogStore",
+    "LlmService",
+    "render_prompt",
+    "extract_json_payload",
+    "resolve_llm_provider_config_path",
+    "resolve_llm_prompt_templates_path",
+    "resolve_llm_log_path",
+]
