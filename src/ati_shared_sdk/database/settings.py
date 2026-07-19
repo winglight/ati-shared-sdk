@@ -41,7 +41,7 @@ class DatabaseSettings:
     ) -> "DatabaseSettings":
         """Construct settings from environment variables."""
 
-        # Get DSN from MARIADB_URL environment variable
+        # All services use one canonical database URL key.
         source = env or os.environ
         dsn = source.get("MARIADB_URL")
         if not dsn:
