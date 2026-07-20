@@ -581,10 +581,18 @@ def evaluate_reference_stop_distance_band(rule_id: str, rule_type: str, scope: s
         return _runtime_decision(rule_id, rule_type, scope, allowed=False, action="BLOCK", reason="required stop reference or entry price is missing", metrics={"referencePath": reference_path, "reference": reference, "entryPrice": entry})
     effective_stop = reference - buffer_ticks * tick_size if side == "long" else reference + buffer_ticks * tick_size
     distance = entry - effective_stop if side == "long" else effective_stop - entry
+    min_points = coerce_float(params.get("minPoints"), 0.0) or 0.0
+    max_points = coerce_float(params.get("maxPoints"))
     min_atr = coerce_float(params.get("minAtrMultiple"), 0.0) or 0.0
     max_atr = coerce_float(params.get("maxAtrMultiple"))
-    allowed = distance > 0 and (atr is None or distance >= atr * min_atr) and (atr is None or max_atr is None or distance <= atr * max_atr)
-    return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason="reference stop distance passed" if allowed else "reference stop distance is outside the allowed band", metrics={"effectiveStopPrice": effective_stop, "riskDistance": distance, "referencePrice": reference, "atr": atr})
+    allowed = (
+        distance > 0
+        and distance >= min_points
+        and (max_points is None or distance <= max_points)
+        and (atr is None or distance >= atr * min_atr)
+        and (atr is None or max_atr is None or distance <= atr * max_atr)
+    )
+    return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason="reference stop distance passed" if allowed else "reference stop distance is outside the allowed band", metrics={"effectiveStopPrice": effective_stop, "riskDistance": distance, "referencePrice": reference, "atr": atr, "minPoints": min_points, "maxPoints": max_points})
 
 
 def evaluate_risk_budget_position_sizing(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:

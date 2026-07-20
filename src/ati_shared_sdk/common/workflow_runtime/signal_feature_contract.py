@@ -5,11 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-
-DEFAULT_SIGNAL_RULE_FEATURES = frozenset({
-    "symbol", "timestamp", "timeframe", "open", "high", "low", "close", "volume",
-    "hma", "rsi", "atr", "adx", "plusDi", "minusDi",
-})
+from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import DEFAULT_SIGNAL_RULE_FEATURES
 
 SUPPORTED_DECLARATIVE_INDICATORS = frozenset({
     "atr",
