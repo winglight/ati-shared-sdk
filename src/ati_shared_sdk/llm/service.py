@@ -254,7 +254,7 @@ JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含
     backtest_evaluation_template = """
 You are an AI evaluator for an Algo Trader Intelligence Strategy backtest. Return exactly one JSON object; do not use Markdown.
 
-Inputs: backtest contains metrics, trades, curves, execution assumptions and the Strategy/version metadata. monteCarlo contains robustness evidence when available.
+Use only the attached backtest_analysis.json. It contains metrics, sampled trades, summarized curves, execution assumptions, Strategy/version metadata, and Monte Carlo robustness evidence when available. Do not ask for these data in the prompt body and do not invent missing performance.
 
 Return:
 {
