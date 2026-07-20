@@ -2847,18 +2847,11 @@ class MarketDataServiceClient:
             return exc.__class__.__name__
 
         await self._maybe_refresh_base_url(force=False)
-        try:
+        # Strategy Spec bounds subscription snapshots to three seconds. The old
+        # eight-second readiness preflight guaranteed that the real endpoint was
+        # cancelled first whenever health was degraded but traffic was usable.
+        if not self._base_url:
             await self._wait_until_ready()
-        except MarketDataServiceUnavailable:
-            # Readiness probing is a best-effort preflight check. In live docker runs
-            # we can observe short probe-level false negatives while the real endpoint
-            # is already reachable, so do not fail the request before attempting it.
-            LOGGER.warning(
-                "Market data readiness probe failed for %s %s [base_url=%s]; proceeding with direct request",
-                method.upper(),
-                path,
-                self._base_url or "<empty>",
-            )
         request_headers = self._build_request_headers()
         target_path = path.strip()
         if target_path.startswith("/"):
