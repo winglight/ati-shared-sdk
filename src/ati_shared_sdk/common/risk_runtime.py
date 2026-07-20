@@ -35,6 +35,13 @@ SUPPORTED_RUNTIME_RISK_RULE_SCOPES: dict[str, frozenset[str]] = {
     "max_margin_usage": frozenset({"account"}),
     "global_halt": frozenset({"account"}),
     "loss_streak_days": frozenset({"account"}),
+    "feature_predicate_gate": frozenset({"preEntry"}),
+    "reference_stop_distance_band": frozenset({"preEntry", "order"}),
+    "risk_budget_position_sizing": frozenset({"order"}),
+    "pending_order_max_age": frozenset({"pendingOrder"}),
+    "pending_order_reference_invalidation": frozenset({"pendingOrder"}),
+    "cooldown_after_realized_loss": frozenset({"preEntry"}),
+    "period_loss_budget": frozenset({"account", "preEntry"}),
 }
 SUPPORTED_RUNTIME_RISK_RULE_TYPES: frozenset[str] = frozenset(SUPPORTED_RUNTIME_RISK_RULE_SCOPES)
 
@@ -263,10 +270,29 @@ def evaluate_runtime_risk_rule(
     last_order_by_key: Mapping[str, datetime] | None = None,
     positions_by_symbol: Mapping[str, float] | None = None,
     point_value_resolver: Callable[[str], float | None] | None = None,
+    runtime_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     rule_type = str(rule.get("type") or rule.get("ruleType") or rule.get("rule_id") or rule.get("ruleId") or "").strip()
     rule_id = str(rule.get("ruleId") or rule.get("rule_id") or rule_type or f"risk.{scope}.rule").strip()
     params = dict(rule.get("params") or rule.get("config") or {}) if isinstance(rule.get("params") or rule.get("config"), Mapping) else {}
+    context = {
+        "signal": dict(signal),
+        **dict(runtime_context or {}),
+    }
+    if scope == "preEntry" and rule_type == "feature_predicate_gate":
+        return evaluate_feature_predicate_gate(rule_id, rule_type, scope, context, params)
+    if scope in {"preEntry", "order"} and rule_type == "reference_stop_distance_band":
+        return evaluate_reference_stop_distance_band(rule_id, rule_type, scope, context, params)
+    if scope == "order" and rule_type == "risk_budget_position_sizing":
+        return evaluate_risk_budget_position_sizing(rule_id, rule_type, scope, context, params)
+    if scope == "pendingOrder" and rule_type == "pending_order_max_age":
+        return evaluate_pending_order_max_age(rule_id, rule_type, scope, context, params)
+    if scope == "pendingOrder" and rule_type == "pending_order_reference_invalidation":
+        return evaluate_pending_order_reference_invalidation(rule_id, rule_type, scope, context, params)
+    if scope == "preEntry" and rule_type == "cooldown_after_realized_loss":
+        return evaluate_cooldown_after_realized_loss(rule_id, rule_type, scope, context, params)
+    if scope in {"account", "preEntry"} and rule_type == "period_loss_budget":
+        return evaluate_period_loss_budget(rule_id, rule_type, scope, context, params)
     if scope == "preEntry" and rule_type == "daily_trade_limit":
         return evaluate_daily_trade_limit_rule(
             rule_id=rule_id,
@@ -500,6 +526,127 @@ def evaluate_runtime_risk_rule(
             params=params,
         )
     return None
+
+
+def _runtime_decision(rule_id: str, rule_type: str, scope: str, *, allowed: bool, reason: str, metrics: Mapping[str, Any], action: str | None = None) -> dict[str, Any]:
+    return {"ruleId": rule_id, "type": rule_type, "scope": scope, "decision": "allow" if allowed else "block", "action": action or ("ALLOW" if allowed else "BLOCK"), "reason": reason, "metrics": dict(metrics)}
+
+
+def _path_get(payload: Mapping[str, Any], path: str) -> Any:
+    current: Any = payload
+    for token in str(path or "").strip("$.").split("."):
+        if not token: continue
+        if not isinstance(current, Mapping) or token not in current: return None
+        current = current[token]
+    return current
+
+
+def _compare(left: Any, operator: str, right: Any) -> bool:
+    if operator == "is_present": return left is not None
+    if operator == "is_true": return left is True
+    if operator == "is_false": return left is False
+    if left is None or right is None: return False
+    if operator == "eq": return left == right
+    if operator == "neq": return left != right
+    try:
+        if operator == "gt": return left > right
+        if operator == "gte": return left >= right
+        if operator == "lt": return left < right
+        if operator == "lte": return left <= right
+        return False
+    except TypeError:
+        return False
+
+
+def evaluate_feature_predicate_gate(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    feature = str(params.get("feature") or "").strip()
+    path = str(params.get("path") or params.get("leftPath") or (f"signal.metadata.{feature}" if feature else "signalFeatureSnapshot"))
+    left = _path_get(context, path)
+    operator = str(params.get("operator") or "is_true")
+    right = params.get("value") if "value" in params else _path_get(context, str(params.get("rightPath") or ""))
+    allowed = _compare(left, operator, right)
+    return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason="feature predicate passed" if allowed else "feature predicate blocked entry", metrics={"path": path, "operator": operator, "left": left, "right": right})
+
+
+def evaluate_reference_stop_distance_band(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    signal = context.get("signal") if isinstance(context.get("signal"), Mapping) else {}
+    reference_path = str(params.get("referencePath") or "signal.referenceLevels.structureExtreme")
+    reference = coerce_float(_path_get(context, reference_path))
+    entry = coerce_float(signal.get("entryPrice") or signal.get("price"))
+    side = str(signal.get("side") or "long").lower()
+    tick_size = coerce_float(_path_get(context, "instrument.tickSize"), coerce_float(params.get("tickSize"), 0.25)) or 0.25
+    buffer_ticks = coerce_float(params.get("bufferTicks"), 0.0) or 0.0
+    atr = coerce_float(_path_get(context, "market.atr"))
+    if reference is None or entry is None:
+        return _runtime_decision(rule_id, rule_type, scope, allowed=False, action="BLOCK", reason="required stop reference or entry price is missing", metrics={"referencePath": reference_path, "reference": reference, "entryPrice": entry})
+    effective_stop = reference - buffer_ticks * tick_size if side == "long" else reference + buffer_ticks * tick_size
+    distance = entry - effective_stop if side == "long" else effective_stop - entry
+    min_atr = coerce_float(params.get("minAtrMultiple"), 0.0) or 0.0
+    max_atr = coerce_float(params.get("maxAtrMultiple"))
+    allowed = distance > 0 and (atr is None or distance >= atr * min_atr) and (atr is None or max_atr is None or distance <= atr * max_atr)
+    return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason="reference stop distance passed" if allowed else "reference stop distance is outside the allowed band", metrics={"effectiveStopPrice": effective_stop, "riskDistance": distance, "referencePrice": reference, "atr": atr})
+
+
+def evaluate_risk_budget_position_sizing(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    signal = context.get("signal") if isinstance(context.get("signal"), Mapping) else {}
+    equity = coerce_float(_path_get(context, "account.equity"))
+    distance = coerce_float(_path_get(context, "risk.riskDistance")) or coerce_float(_path_get(context, "signal.riskDistance"))
+    if distance is None:
+        entry = coerce_float(signal.get("entryPrice") or signal.get("price"))
+        reference = coerce_float(_path_get(context, str(params.get("referencePath") or "signal.referenceLevels.structureExtreme")))
+        side = str(signal.get("side") or "long").lower()
+        if entry is not None and reference is not None:
+            distance = entry - reference if side == "long" else reference - entry
+    point_value = coerce_float(_path_get(context, "instrument.pointValue")) or coerce_float(params.get("pointValue"))
+    risk_pct = coerce_float(params.get("riskPct"), 0.0) or 0.0
+    fixed_budget = coerce_float(params.get("riskBudget"))
+    costs = (coerce_float(params.get("commissionPerUnit"), 0.0) or 0.0) + (coerce_float(params.get("slippagePerUnit"), 0.0) or 0.0)
+    if distance is None or point_value is None or distance <= 0 or point_value <= 0 or (fixed_budget is None and (equity is None or equity <= 0 or risk_pct <= 0)):
+        return _runtime_decision(rule_id, rule_type, scope, allowed=False, reason="risk-budget sizing inputs are incomplete", metrics={"equity": equity, "riskDistance": distance, "pointValue": point_value, "riskPct": risk_pct, "riskBudget": fixed_budget})
+    risk_budget = fixed_budget if fixed_budget is not None else equity * risk_pct
+    per_unit = distance * point_value + costs
+    quantity = int(risk_budget // per_unit)
+    max_quantity = int(coerce_float(params.get("maxQuantity"), quantity) or quantity)
+    quantity = min(quantity, max_quantity)
+    return _runtime_decision(rule_id, rule_type, scope, allowed=quantity >= 1, reason="risk-budget sizing passed" if quantity >= 1 else "risk budget cannot fund one unit", metrics={"riskBudget": risk_budget, "riskPerUnit": per_unit, "effectiveQuantity": quantity})
+
+
+def evaluate_pending_order_max_age(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    pending = context.get("pendingOrder") if isinstance(context.get("pendingOrder"), Mapping) else {}
+    current_bar = coerce_float(_path_get(context, "clock.barIndex"))
+    created_bar = coerce_float(pending.get("createdBarIndex"))
+    age_bars = current_bar - created_bar if current_bar is not None and created_bar is not None else None
+    now = parse_dt(_path_get(context, "clock.timestamp"))
+    created_at = parse_dt(pending.get("createdAt"))
+    age_seconds = (now - created_at).total_seconds() if now and created_at else None
+    max_bars = coerce_float(params.get("maxBars", params.get("maxAgeBars")))
+    max_seconds = coerce_float(params.get("maxSeconds"))
+    expired = (max_bars is not None and age_bars is not None and age_bars >= max_bars) or (max_seconds is not None and age_seconds is not None and age_seconds >= max_seconds)
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not expired, action="CANCEL_PENDING_ORDER" if expired else "ALLOW", reason="pending order expired" if expired else "pending order age passed", metrics={"ageBars": age_bars, "ageSeconds": age_seconds, "maxBars": max_bars, "maxSeconds": max_seconds})
+
+
+def evaluate_pending_order_reference_invalidation(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    left_path = str(params.get("leftPath") or "market.price")
+    right_path = str(params.get("rightPath") or "signal.referenceLevels.structureExtreme")
+    operator = str(params.get("operator") or "lte")
+    left, right = _path_get(context, left_path), _path_get(context, right_path)
+    invalid = _compare(left, operator, right)
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not invalid, action="CANCEL_PENDING_ORDER" if invalid else "ALLOW", reason="pending order reference invalidated" if invalid else "pending order reference remains valid", metrics={"leftPath": left_path, "rightPath": right_path, "operator": operator, "left": left, "right": right})
+
+
+def evaluate_cooldown_after_realized_loss(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    last_loss = parse_dt(_path_get(context, "lifecycle.lastRealizedLossAt"))
+    now = parse_dt(_path_get(context, "clock.timestamp")) or parse_dt(_path_get(context, "signal.timestamp"))
+    seconds = coerce_float(params.get("seconds"), 0.0) or 0.0
+    remaining = max(seconds - (now - last_loss).total_seconds(), 0.0) if now and last_loss else 0.0
+    return _runtime_decision(rule_id, rule_type, scope, allowed=remaining <= 0, reason="realized-loss cooldown active" if remaining > 0 else "realized-loss cooldown passed", metrics={"remainingSeconds": remaining, "lastRealizedLossAt": timestamp_iso(last_loss)})
+
+
+def evaluate_period_loss_budget(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    loss = abs(min(coerce_float(_path_get(context, "account.periodRealizedPnl"), 0.0) or 0.0, 0.0))
+    limit = coerce_float(params.get("maxLoss"), 0.0) or 0.0
+    breached = limit > 0 and loss >= limit
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action="HALT_NEW_ENTRIES" if breached else "ALLOW", reason="period loss budget breached" if breached else "period loss budget passed", metrics={"period": params.get("period", "day"), "timezone": params.get("timezone", "America/New_York"), "realizedLoss": loss, "maxLoss": limit})
 
 
 def evaluate_daily_trade_limit_rule(

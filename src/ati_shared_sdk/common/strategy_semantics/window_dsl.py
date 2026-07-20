@@ -1,0 +1,227 @@
+"""Safe, causal expression and window DSL used by state-machine features."""
+
+from __future__ import annotations
+
+import ast
+import math
+import statistics
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+
+WINDOW_DSL_VERSION = "window_dsl.v1"
+WINDOW_FUNCTIONS = frozenset(
+    {
+        "shift", "rolling_min", "rolling_max", "rolling_median", "rolling_sum",
+        "rolling_count", "rolling_any", "rolling_all", "bars_since", "value_when",
+        "cumulative_count", "min", "max", "abs", "round",
+    }
+)
+
+
+class WindowDslError(ValueError):
+    def __init__(self, message: str, *, code: str, path: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.path = path
+
+
+@dataclass(frozen=True)
+class CompiledExpression:
+    source: str
+    tree: ast.Expression
+    names: frozenset[str]
+    required_lookback: int
+
+
+@dataclass(frozen=True)
+class CompiledWindowProgram:
+    outputs: Mapping[str, CompiledExpression]
+    required_lookback: int
+
+
+_ALLOWED_NODES = (
+    ast.Expression, ast.Constant, ast.Name, ast.Load, ast.Attribute, ast.Subscript,
+    ast.UnaryOp, ast.USub, ast.UAdd, ast.Not, ast.BinOp, ast.Add, ast.Sub, ast.Mult,
+    ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.BoolOp, ast.And, ast.Or, ast.Compare,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Call,
+    ast.List, ast.Tuple, ast.Dict, ast.IfExp,
+)
+
+
+def compile_expression(source: str, *, path: str = "expression") -> CompiledExpression:
+    if not isinstance(source, str) or not source.strip():
+        raise WindowDslError("Expression must be a non-empty string.", code="window_expression_invalid", path=path)
+    try:
+        tree = ast.parse(source.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise WindowDslError(str(exc), code="window_expression_syntax", path=path) from exc
+    names: set[str] = set()
+    lookback = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_NODES):
+            raise WindowDslError(
+                f"Unsupported expression syntax: {type(node).__name__}",
+                code="window_expression_unsupported",
+                path=path,
+            )
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in WINDOW_FUNCTIONS:
+                raise WindowDslError("Unregistered function.", code="window_function_unregistered", path=path)
+            if node.func.id == "shift" and len(node.args) >= 2:
+                amount = _literal_int(node.args[1], path)
+                if amount < 0:
+                    raise WindowDslError("Negative shift is forbidden.", code="window_future_reference", path=path)
+                lookback = max(lookback, amount)
+            elif node.func.id.startswith("rolling_") and len(node.args) >= 2:
+                window = _literal_int(node.args[1], path)
+                if window < 1:
+                    raise WindowDslError("Rolling window must be positive.", code="window_invalid_size", path=path)
+                lookback = max(lookback, window - 1)
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
+            amount = _literal_int(node.slice.operand, path)
+            lookback = max(lookback, amount)
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+            if node.slice.value > 0:
+                raise WindowDslError("Future row references are forbidden.", code="window_future_reference", path=path)
+            lookback = max(lookback, abs(node.slice.value))
+    return CompiledExpression(source=source.strip(), tree=tree, names=frozenset(names), required_lookback=lookback)
+
+
+def compile_window_program(windows: Mapping[str, Any]) -> CompiledWindowProgram:
+    outputs: dict[str, CompiledExpression] = {}
+    for name, raw in windows.items():
+        expression = raw.get("expression") if isinstance(raw, Mapping) else raw
+        outputs[str(name)] = compile_expression(str(expression), path=f"windows.{name}")
+    return CompiledWindowProgram(outputs=outputs, required_lookback=max((v.required_lookback for v in outputs.values()), default=0))
+
+
+def evaluate_window_program(
+    rows: Sequence[Mapping[str, Any]], program: CompiledWindowProgram, *, parameters: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    result = [dict(row) for row in rows]
+    for index in range(len(result)):
+        for name, expression in program.outputs.items():
+            result[index][name] = evaluate_expression(expression, result, index, extra={"parameters": dict(parameters or {})})
+    return result
+
+
+def evaluate_expression(
+    expression: CompiledExpression | str,
+    rows: Sequence[Mapping[str, Any]],
+    index: int,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> Any:
+    compiled = expression if isinstance(expression, CompiledExpression) else compile_expression(expression)
+    return _eval(compiled.tree.body, rows, index, dict(extra or {}))
+
+
+def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: Mapping[str, Any]) -> Any:
+    row = rows[index] if 0 <= index < len(rows) else {}
+    if isinstance(node, ast.Constant): return node.value
+    if isinstance(node, ast.Name):
+        if node.id in {"True", "False", "None"}: return {"True": True, "False": False, "None": None}[node.id]
+        return extra.get(node.id, row.get(node.id))
+    if isinstance(node, ast.Attribute):
+        base = _eval(node.value, rows, index, extra)
+        return base.get(node.attr) if isinstance(base, Mapping) else None
+    if isinstance(node, ast.Subscript):
+        offset = _subscript_offset(node.slice)
+        if offset is not None and isinstance(node.value, (ast.Name, ast.Attribute)):
+            target = index + offset
+            return None if target < 0 else _eval(node.value, rows, target, extra)
+        base = _eval(node.value, rows, index, extra)
+        key = _eval(node.slice, rows, index, extra)
+        try: return base[key]
+        except (KeyError, IndexError, TypeError): return None
+    if isinstance(node, ast.UnaryOp):
+        value = _eval(node.operand, rows, index, extra)
+        if isinstance(node.op, ast.Not): return not bool(value)
+        if value is None: return None
+        return -value if isinstance(node.op, ast.USub) else +value
+    if isinstance(node, ast.BoolOp):
+        values = [_eval(value, rows, index, extra) for value in node.values]
+        return all(bool(v) for v in values) if isinstance(node.op, ast.And) else any(bool(v) for v in values)
+    if isinstance(node, ast.BinOp):
+        left, right = _eval(node.left, rows, index, extra), _eval(node.right, rows, index, extra)
+        if left is None or right is None: return None
+        operators = {ast.Add: lambda: left + right, ast.Sub: lambda: left - right, ast.Mult: lambda: left * right,
+                     ast.Div: lambda: left / right, ast.FloorDiv: lambda: left // right, ast.Mod: lambda: left % right,
+                     ast.Pow: lambda: left ** right}
+        try: return operators[type(node.op)]()
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError): return None
+    if isinstance(node, ast.Compare):
+        left = _eval(node.left, rows, index, extra)
+        for operator, comparator in zip(node.ops, node.comparators, strict=True):
+            right = _eval(comparator, rows, index, extra)
+            if isinstance(operator, ast.Eq): passed = left == right
+            elif isinstance(operator, ast.NotEq): passed = left != right
+            elif left is None or right is None: passed = False
+            elif isinstance(operator, ast.Lt): passed = left < right
+            elif isinstance(operator, ast.LtE): passed = left <= right
+            elif isinstance(operator, ast.Gt): passed = left > right
+            elif isinstance(operator, ast.GtE): passed = left >= right
+            elif isinstance(operator, ast.In): passed = left in right
+            else: passed = left not in right
+            if not passed: return False
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        return _eval(node.body if _eval(node.test, rows, index, extra) else node.orelse, rows, index, extra)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        values = [_eval(item, rows, index, extra) for item in node.elts]
+        return values if isinstance(node, ast.List) else tuple(values)
+    if isinstance(node, ast.Dict):
+        return {_eval(k, rows, index, extra): _eval(v, rows, index, extra) for k, v in zip(node.keys, node.values, strict=True)}
+    if isinstance(node, ast.Call): return _eval_call(node, rows, index, extra)
+    raise AssertionError(type(node).__name__)
+
+
+def _eval_call(node: ast.Call, rows: Sequence[Mapping[str, Any]], index: int, extra: Mapping[str, Any]) -> Any:
+    name = node.func.id  # validated by compiler
+    if name in {"min", "max", "abs", "round"}:
+        args = [_eval(arg, rows, index, extra) for arg in node.args]
+        if any(arg is None for arg in args): return None
+        return {"min": min, "max": max, "abs": abs, "round": round}[name](*args)
+    if name == "shift":
+        amount = int(_eval(node.args[1], rows, index, extra))
+        return None if index - amount < 0 else _eval(node.args[0], rows, index - amount, extra)
+    if name.startswith("rolling_"):
+        window = int(_eval(node.args[1], rows, index, extra))
+        min_periods = int(_eval(node.args[2], rows, index, extra)) if len(node.args) > 2 else window
+        values = [_eval(node.args[0], rows, cursor, extra) for cursor in range(max(0, index - window + 1), index + 1)]
+        valid = [value for value in values if value is not None]
+        if len(valid) < min_periods: return None
+        if name == "rolling_min": return min(valid)
+        if name == "rolling_max": return max(valid)
+        if name == "rolling_median": return statistics.median(valid)
+        if name == "rolling_sum": return sum(valid)
+        if name == "rolling_count": return sum(bool(value) for value in valid)
+        if name == "rolling_any": return any(bool(value) for value in valid)
+        if name == "rolling_all": return all(bool(value) for value in valid)
+    if name in {"bars_since", "value_when", "cumulative_count"}:
+        matches = [cursor for cursor in range(index + 1) if bool(_eval(node.args[0], rows, cursor, extra))]
+        if name == "bars_since": return None if not matches else index - matches[-1]
+        if name == "cumulative_count": return len(matches)
+        occurrence = int(_eval(node.args[2], rows, index, extra)) if len(node.args) > 2 else 0
+        if occurrence < 0 or len(matches) <= occurrence: return None
+        return _eval(node.args[1], rows, matches[-1 - occurrence], extra)
+    return math.nan
+
+
+def _literal_int(node: ast.AST, path: str) -> int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int): return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, int):
+        return -node.operand.value
+    raise WindowDslError("Window sizes and shifts must be integer literals.", code="window_argument_invalid", path=path)
+
+
+def _subscript_offset(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int): return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        return -int(node.operand.value)
+    return None
