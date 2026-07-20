@@ -11,6 +11,10 @@ DSL_VERSION = "signal_rule_engine.dsl.v1"
 DSL_V2_VERSION = "signal_rule_engine.dsl.v2"
 SUPPORTED_DSL_VERSIONS = frozenset({DSL_VERSION, DSL_V2_VERSION})
 DEFAULT_BAR_FIELDS = frozenset({"open", "high", "low", "close", "volume", "timestamp", "time", "end", "start"})
+DEFAULT_SIGNAL_RULE_FEATURES = frozenset({
+    "symbol", "timestamp", "timeframe", "open", "high", "low", "close", "volume",
+    "hma", "rsi", "atr", "adx", "plusDi", "minusDi",
+})
 SIGNAL_RULE_ENGINE_DSL_OPERATORS = frozenset(
     {
         "gt",

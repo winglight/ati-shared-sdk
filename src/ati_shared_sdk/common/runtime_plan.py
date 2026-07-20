@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from .schemas.strategy_spec import StrategySpecDocument, compute_strategy_spec_hash
-from .strategy_semantics.signal_rule_engine_dsl import compile_signal_rule_engine_config
+from .strategy_semantics.signal_rule_engine_dsl import (
+    DEFAULT_SIGNAL_RULE_FEATURES,
+    compile_signal_rule_engine_config,
+)
 from .strategy_semantics.state_machine import compile_state_machine_config
 
 
@@ -60,7 +63,14 @@ def compile_strategy_runtime_plan(
                 raise RuntimePlanCompilationError("Risk/exit nodes conflict with runtime Spec ownership.", code="workflow_semantic_owner_conflict", path=f"stageGraphSpec.nodes[{index}].type")
     state_machines: dict[str, Any] = {}
     signal_rules: dict[str, Any] = {}
-    feature_catalog = {"symbol", "timestamp", "timeframe", "open", "high", "low", "close", "volume"}
+    feature_catalog = set(DEFAULT_SIGNAL_RULE_FEATURES)
+    for node in enabled_nodes:
+        if node.type == "feature.indicator_pack":
+            feature_catalog.update(_declared_indicator_features(node.config))
+        elif node.type == "feature.state_machine":
+            feature_catalog.update(str(key) for key in (node.config.get("exports") or {}))
+        elif node.type == "feature.asof_join":
+            feature_catalog.update(str(item) for item in (node.config.get("outputFeatures") or []))
     requirements: set[str] = {"order.lifecycle@order_lifecycle.v1"} if semantics is not None else set()
     for index, node in enumerate(enabled_nodes):
         version = str(node.config.get("version") or "")
@@ -70,11 +80,11 @@ def compile_strategy_runtime_plan(
         if node.type == "feature.state_machine":
             compiled = compile_state_machine_config(node.config)
             state_machines[node.node_id] = compiled
-            feature_catalog.update(str(key) for key in (node.config.get("exports") or {}))
         elif node.type == "feature.asof_join":
             if version != "feature_asof_join.v1" or node.config.get("direction") != "backward" or node.config.get("requireClosed") is not True:
                 raise RuntimePlanCompilationError("ASOF join is not causal.", code="workflow_future_reference_detected", path=f"stageGraphSpec.nodes[{index}].config")
-            feature_catalog.update(str(item) for item in (node.config.get("outputFeatures") or []))
+        elif node.type == "feature.indicator_pack":
+            pass
         elif node.type == "decision.signal_rule_engine":
             signal_rules[node.node_id] = compile_signal_rule_engine_config(node.config, available_features=feature_catalog, node_id=node.node_id)
     supported = _supported_capabilities(capabilities)
@@ -97,6 +107,33 @@ def compile_strategy_runtime_plan(
         capability_requirements=frozenset(requirements),
         spec_hash=spec_hash,
     )
+
+
+def _declared_indicator_features(config: Mapping[str, Any]) -> set[str]:
+    features: set[str] = set()
+
+    def add_outputs(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            features.add(value.strip())
+        elif isinstance(value, Collection) and not isinstance(value, (str, bytes, Mapping)):
+            for item in value:
+                if isinstance(item, str):
+                    add_outputs(item)
+                elif isinstance(item, Mapping):
+                    for key in ("outputs", "featureOutputs", "outputFeatures"):
+                        add_outputs(item.get(key))
+
+    for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
+        add_outputs(config.get(key))
+    indicators = config.get("indicators")
+    if isinstance(indicators, Collection) and not isinstance(indicators, (str, bytes, Mapping)):
+        for indicator in indicators:
+            if isinstance(indicator, Mapping):
+                add_outputs(indicator.get("outputs"))
+    derived = config.get("derivedFeatures")
+    if isinstance(derived, Mapping):
+        features.update(str(name).strip() for name in derived if str(name).strip())
+    return features
 
 
 def _supported_capabilities(value: Collection[str] | Mapping[str, Any] | None) -> set[str]:
