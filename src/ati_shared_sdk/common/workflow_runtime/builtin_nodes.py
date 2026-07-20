@@ -260,6 +260,59 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
     )
 
 
+class FeatureStateMachineNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.state_machine",
+        title="Feature State Machine",
+        category="feature",
+        description="对完整 feature rows 执行确定性窗口计算和状态扫描。",
+        inputKeys=["features"],
+        configSchema={
+            "required": ["version", "partitionBy", "orderBy", "evaluation", "machines", "exports"],
+            "properties": {
+                "version": {"type": "string", "const": "feature_state_machine.v1"},
+                "partitionBy": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "orderBy": {"type": "string", "const": "timestamp"},
+                "evaluation": {"type": "object"}, "parameters": {"type": "object"},
+                "windows": {"type": "object"}, "stores": {"type": "object"},
+                "machines": {"type": "array", "minItems": 1}, "exports": {"type": "object"},
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "version", "component": "text"}, {"name": "partitionBy", "component": "json"},
+            {"name": "parameters", "component": "json"}, {"name": "windows", "component": "json"},
+            {"name": "stores", "component": "json"}, {"name": "machines", "component": "json"},
+            {"name": "exports", "component": "json"},
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class FeatureAsofJoinNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.asof_join",
+        title="Causal ASOF Join",
+        category="feature",
+        description="按已闭合 K 线结束时间将多周期 feature 严格向后合并。",
+        inputKeys=["primary", "contextFeatures"],
+        configSchema={
+            "required": ["version", "leftTime", "rightTime", "direction", "requireClosed", "partitionBy"],
+            "properties": {
+                "version": {"type": "string", "const": "feature_asof_join.v1"},
+                "leftTime": {"type": "string", "const": "end"}, "rightTime": {"type": "string", "const": "end"},
+                "direction": {"type": "string", "const": "backward"}, "allowExactMatches": {"type": "boolean"},
+                "requireClosed": {"type": "boolean", "const": True}, "partitionBy": {"type": "array", "minItems": 1},
+                "prefixByTimeframe": {"type": "boolean"}, "missingMatchPolicy": {"type": "string", "const": "null"},
+                "outputFeatures": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        uiSchema={"fields": [{"name": "version", "component": "text"}, {"name": "partitionBy", "component": "json"}]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
 class DecisionSignalRuleEngineNode(_RunnerBackedNode):
     output_type = "decision_result"
     DEFINITION = StrategyStudioNodeDefinition(
@@ -271,7 +324,7 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
         configSchema={
             "required": ["version", "entryRules"],
             "properties": {
-                "version": {"type": "string", "const": "signal_rule_engine.dsl.v1"},
+                "version": {"type": "string", "enum": ["signal_rule_engine.dsl.v1", "signal_rule_engine.dsl.v2"]},
                 "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
                 "combine": {"type": "string", "enum": ["all", "any"]},
                 "entryRules": {
@@ -286,7 +339,8 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                 "exitRules": {"type": "array", "items": _signal_rule_dsl_rule_schema()},
                 "metadata": {
                     "type": "object",
-                }
+                },
+                "signalTemplate": {"type": "object"},
             },
         },
         uiSchema={"fields": [

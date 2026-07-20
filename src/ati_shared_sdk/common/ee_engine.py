@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime, time, timezone
 import math
 from typing import Any, Literal, Mapping, Sequence
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,8 +18,12 @@ SUPPORTED_EE_RULE_IDS: frozenset[str] = frozenset(
         "hard_stop.fixed_points",
         "hard_stop.percent",
         "hard_stop.atr_multiple",
+        "hard_stop.reference_price",
         "max_unrealized_loss.points",
         "time_stop.not_profitable",
+        "time_stop.mfe_below_rr",
+        "time_stop.max_holding",
+        "session_close.flatten",
         "stale_data.freeze_or_exit",
         "take_profit.rr",
         "take_profit.percent",
@@ -59,6 +64,7 @@ class EERiskState(BaseModel):
     initial_risk_points: float | None = Field(default=None, alias="initialRiskPoints")
     current_stop_price: float | None = Field(default=None, alias="currentStopPrice")
     current_take_profit_price: float | None = Field(default=None, alias="currentTakeProfitPrice")
+    effective_stop_price: float | None = Field(default=None, alias="effectiveStopPrice")
     current_rr: float = Field(default=0.0, alias="currentRR")
     unrealized_pnl_points: float = Field(default=0.0, alias="unrealizedPnLPoints")
 
@@ -482,6 +488,18 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
     if not rule.enabled:
         return None
     if rule.rule_id != "reverse_signal.reduce_then_close":
+        if rule.rule_id == "session_close.flatten":
+            if not _rule_trigger_due(spec, rule, market):
+                return None
+            timestamp = _parse_timestamp(market.timestamp)
+            timezone_name = str(rule.params.get("timezone") or "America/New_York")
+            flatten_at = _parse_local_clock(rule.params.get("flattenAt") or rule.params.get("time") or "15:55")
+            if timestamp is None or flatten_at is None:
+                return None
+            local = timestamp.astimezone(ZoneInfo(timezone_name))
+            if local.time() >= flatten_at:
+                return _decision(spec, context, "EXIT_POSITION", "state", rule.rule_id, 98, "session_close_flatten", target_price=market.price, extra_explanation={"timezone": timezone_name, "flattenAt": flatten_at.isoformat(timespec="minutes"), "localTimestamp": local.isoformat()})
+            return None
         if rule.rule_id == "trend_invalidation.close_confirmed":
             return _evaluate_trend_invalidation_rule(spec, context, market, rule)
         if rule.rule_id == "emergency_exit.engine_or_order_error":
@@ -573,6 +591,21 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
     params = rule.params
     rule_mode = str(params.get("mode") or "").strip()
     rule_unit = str(params.get("unit") or "").strip()
+    if rule.rule_id == "hard_stop.reference_price":
+        reference = context.risk.effective_stop_price or context.risk.initial_stop_price
+        if reference is None:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "required_reference_stop_missing", target_price=market.price, extra_explanation={"required": True})
+        stop = _normalize_stop_price(context, reference)
+        risk_points = abs(context.position.entry_price - stop)
+        if risk_points <= 0:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "invalid_reference_stop", target_price=market.price)
+        _seed_initial_risk(context, stop, risk_points)
+        if not _rule_trigger_due(spec, rule, market):
+            return None
+        crossed = market.price <= stop if context.position.side == "long" else market.price >= stop
+        if crossed:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 99, "reference_stop_crossed", target_price=stop, order_type=rule.params.get("orderType"), extra_explanation={"effectiveStopPrice": stop, "initialRiskPoints": risk_points})
+        return _move_stop_if_tighter(spec, context, rule, stop, "risk", 65)
     is_hard_stop = rule.rule_id in {"hard_stop.fixed_points", "hard_stop.percent", "hard_stop.atr_multiple"}
     is_atr_hard_stop = is_hard_stop and (rule.rule_id == "hard_stop.atr_multiple" or rule_mode in {"atr", "atr_multiple"} or rule_unit == "atr")
     is_percent_hard_stop = is_hard_stop and (rule.rule_id == "hard_stop.percent" or rule_mode in {"percent", "pct"} or rule_unit in {"percent", "pct"})
@@ -725,6 +758,23 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     "unrealizedPnLPoints": context.risk.unrealized_pnl_points,
                 },
             )
+    if rule.rule_id == "time_stop.mfe_below_rr":
+        if not _rule_trigger_due(spec, rule, market):
+            return None
+        after_bars = int(params.get("afterBars") or params.get("minHoldingBars") or 0)
+        threshold = float(params.get("minMfeRR") or params.get("mfeBelowRR") or 0)
+        initial_risk = context.risk.initial_risk_points or 0
+        mfe_rr = context.state_metrics.mfe_points / initial_risk if initial_risk > 0 else None
+        if after_bars > 0 and context.state_metrics.holding_bars >= after_bars and mfe_rr is not None and mfe_rr < threshold:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 82, "time_stop_mfe_below_rr", target_price=market.price, extra_explanation={"holdingBars": context.state_metrics.holding_bars, "afterBars": after_bars, "mfeRR": mfe_rr, "minMfeRR": threshold})
+    if rule.rule_id == "time_stop.max_holding":
+        if not _rule_trigger_due(spec, rule, market):
+            return None
+        max_bars = int(params.get("maxBars") or params.get("maxHoldingBars") or 0)
+        max_seconds = int(params.get("maxSeconds") or params.get("maxHoldingSeconds") or 0)
+        exceeded = (max_bars > 0 and context.state_metrics.holding_bars >= max_bars) or (max_seconds > 0 and context.state_metrics.holding_seconds >= max_seconds)
+        if exceeded:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 81, "time_stop_max_holding", target_price=market.price, extra_explanation={"holdingBars": context.state_metrics.holding_bars, "holdingSeconds": context.state_metrics.holding_seconds, "maxBars": max_bars, "maxSeconds": max_seconds})
     if rule.rule_id == "stale_data.freeze_or_exit":
         max_age = float(params.get("maxDataAgeSeconds") or 0)
         if max_age > 0 and market.data_age_seconds is not None and market.data_age_seconds > max_age:
@@ -865,6 +915,9 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         activate = float(params.get("activateAtRR") or 0)
         if activate > 0 and context.risk.current_rr >= activate:
             offset = float(params.get("offset") or 0)
+            offset_ticks = float(params.get("offsetTicks") or 0)
+            if offset_ticks:
+                offset += offset_ticks * resolve_min_price_increment(context.position.symbol)
             stop = context.position.entry_price + offset if context.position.side == "long" else context.position.entry_price - offset
             return _move_stop_if_tighter(spec, context, rule, stop, "profit", 35)
     if rule.rule_id == "trailing_stop.atr" and market.atr is not None:
@@ -992,6 +1045,16 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                         "unrealizedPnLPoints": context.risk.unrealized_pnl_points,
                     },
                 )
+    return None
+
+
+def _parse_local_clock(value: Any) -> time | None:
+    text = str(value or "").strip()
+    for pattern in ("%H:%M", "%H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern).time()
+        except ValueError:
+            continue
     return None
 
 
