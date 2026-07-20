@@ -596,10 +596,16 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         if reference is None:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "required_reference_stop_missing", target_price=market.price, extra_explanation={"required": True})
         stop = _normalize_stop_price(context, reference)
-        risk_points = abs(context.position.entry_price - stop)
-        if risk_points <= 0:
-            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "invalid_reference_stop", target_price=market.price)
-        _seed_initial_risk(context, stop, risk_points)
+        risk_points = context.risk.initial_risk_points
+        if risk_points is None:
+            risk_points = (
+                context.position.entry_price - stop
+                if context.position.side == "long"
+                else stop - context.position.entry_price
+            )
+            if risk_points <= 0:
+                return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "invalid_reference_stop", target_price=market.price)
+            _seed_initial_risk(context, stop, risk_points)
         if not _rule_trigger_due(spec, rule, market):
             return None
         crossed = market.price <= stop if context.position.side == "long" else market.price >= stop
