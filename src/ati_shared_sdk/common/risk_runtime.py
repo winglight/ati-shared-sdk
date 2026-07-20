@@ -559,7 +559,8 @@ def _compare(left: Any, operator: str, right: Any) -> bool:
 
 
 def evaluate_feature_predicate_gate(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
-    path = str(params.get("path") or params.get("leftPath") or "signalFeatureSnapshot")
+    feature = str(params.get("feature") or "").strip()
+    path = str(params.get("path") or params.get("leftPath") or (f"signal.metadata.{feature}" if feature else "signalFeatureSnapshot"))
     left = _path_get(context, path)
     operator = str(params.get("operator") or "is_true")
     right = params.get("value") if "value" in params else _path_get(context, str(params.get("rightPath") or ""))
@@ -587,14 +588,22 @@ def evaluate_reference_stop_distance_band(rule_id: str, rule_type: str, scope: s
 
 
 def evaluate_risk_budget_position_sizing(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    signal = context.get("signal") if isinstance(context.get("signal"), Mapping) else {}
     equity = coerce_float(_path_get(context, "account.equity"))
     distance = coerce_float(_path_get(context, "risk.riskDistance")) or coerce_float(_path_get(context, "signal.riskDistance"))
-    point_value = coerce_float(_path_get(context, "instrument.pointValue"))
+    if distance is None:
+        entry = coerce_float(signal.get("entryPrice") or signal.get("price"))
+        reference = coerce_float(_path_get(context, str(params.get("referencePath") or "signal.referenceLevels.structureExtreme")))
+        side = str(signal.get("side") or "long").lower()
+        if entry is not None and reference is not None:
+            distance = entry - reference if side == "long" else reference - entry
+    point_value = coerce_float(_path_get(context, "instrument.pointValue")) or coerce_float(params.get("pointValue"))
     risk_pct = coerce_float(params.get("riskPct"), 0.0) or 0.0
+    fixed_budget = coerce_float(params.get("riskBudget"))
     costs = (coerce_float(params.get("commissionPerUnit"), 0.0) or 0.0) + (coerce_float(params.get("slippagePerUnit"), 0.0) or 0.0)
-    if equity is None or distance is None or point_value is None or equity <= 0 or distance <= 0 or point_value <= 0 or risk_pct <= 0:
-        return _runtime_decision(rule_id, rule_type, scope, allowed=False, reason="risk-budget sizing inputs are incomplete", metrics={"equity": equity, "riskDistance": distance, "pointValue": point_value, "riskPct": risk_pct})
-    risk_budget = equity * risk_pct
+    if distance is None or point_value is None or distance <= 0 or point_value <= 0 or (fixed_budget is None and (equity is None or equity <= 0 or risk_pct <= 0)):
+        return _runtime_decision(rule_id, rule_type, scope, allowed=False, reason="risk-budget sizing inputs are incomplete", metrics={"equity": equity, "riskDistance": distance, "pointValue": point_value, "riskPct": risk_pct, "riskBudget": fixed_budget})
+    risk_budget = fixed_budget if fixed_budget is not None else equity * risk_pct
     per_unit = distance * point_value + costs
     quantity = int(risk_budget // per_unit)
     max_quantity = int(coerce_float(params.get("maxQuantity"), quantity) or quantity)
@@ -610,7 +619,7 @@ def evaluate_pending_order_max_age(rule_id: str, rule_type: str, scope: str, con
     now = parse_dt(_path_get(context, "clock.timestamp"))
     created_at = parse_dt(pending.get("createdAt"))
     age_seconds = (now - created_at).total_seconds() if now and created_at else None
-    max_bars = coerce_float(params.get("maxBars"))
+    max_bars = coerce_float(params.get("maxBars", params.get("maxAgeBars")))
     max_seconds = coerce_float(params.get("maxSeconds"))
     expired = (max_bars is not None and age_bars is not None and age_bars >= max_bars) or (max_seconds is not None and age_seconds is not None and age_seconds >= max_seconds)
     return _runtime_decision(rule_id, rule_type, scope, allowed=not expired, action="CANCEL_PENDING_ORDER" if expired else "ALLOW", reason="pending order expired" if expired else "pending order age passed", metrics={"ageBars": age_bars, "ageSeconds": age_seconds, "maxBars": max_bars, "maxSeconds": max_seconds})
