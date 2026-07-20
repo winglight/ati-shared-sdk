@@ -15,8 +15,11 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "hard_stop.fixed_points": {"layer": "risk", "type": "hardStop"},
     "hard_stop.percent": {"layer": "risk", "type": "hardStop"},
     "hard_stop.atr_multiple": {"layer": "risk", "type": "hardStop"},
+    "hard_stop.reference_price": {"layer": "risk", "type": "hardStop"},
     "max_unrealized_loss.points": {"layer": "risk", "type": "maxUnrealizedLoss"},
     "time_stop.not_profitable": {"layer": "risk", "type": "timeStop"},
+    "time_stop.mfe_below_rr": {"layer": "risk", "type": "timeStop"},
+    "time_stop.max_holding": {"layer": "risk", "type": "timeStop"},
     "stale_data.freeze_or_exit": {"layer": "risk", "type": "staleDataExit"},
     "take_profit.rr": {"layer": "profit", "type": "takeProfit"},
     "take_profit.percent": {"layer": "profit", "type": "takeProfit"},
@@ -27,6 +30,7 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "reverse_signal.reduce_then_close": {"layer": "state", "type": "reverseSignal"},
     "trend_invalidation.close_confirmed": {"layer": "state", "type": "trendInvalidation"},
     "emergency_exit.engine_or_order_error": {"layer": "state", "type": "emergencyExit"},
+    "session_close.flatten": {"layer": "state", "type": "sessionClose"},
 }
 
 _RISK_RULES: set[str] = set(SUPPORTED_RUNTIME_RISK_RULE_TYPES)

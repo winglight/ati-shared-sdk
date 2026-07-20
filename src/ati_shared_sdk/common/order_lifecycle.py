@@ -1,0 +1,128 @@
+"""Canonical pending entry order lifecycle shared by historical and live runtimes."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, Literal, Mapping, Sequence
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+OrderLifecycleState = Literal[
+    "ENTRY_CANDIDATE", "RISK_ALLOWED", "PENDING_ORDER", "FILLED", "CANCELLED",
+    "EXPIRED", "REJECTED", "POSITION_OPEN", "POSITION_CLOSED",
+]
+
+
+class PendingEntryOrder(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    order_id: str = Field(default_factory=lambda: f"pending-{uuid4().hex[:12]}", alias="orderId")
+    state: OrderLifecycleState = "PENDING_ORDER"
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    order_type: Literal["MKT", "LMT"] = Field(alias="orderType")
+    quantity: float = Field(gt=0)
+    limit_price: float | None = Field(default=None, alias="limitPrice")
+    created_at: str = Field(alias="createdAt")
+    created_bar_index: int = Field(alias="createdBarIndex")
+    max_age_bars: int | None = Field(default=None, alias="maxAgeBars")
+    max_age_seconds: int | None = Field(default=None, alias="maxAgeSeconds")
+    signal: dict[str, Any] = Field(default_factory=dict)
+    last_evaluated_timestamp: str | None = Field(default=None, alias="lastEvaluatedTimestamp")
+
+
+class OrderLifecycleEvent(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    type: str
+    state: OrderLifecycleState
+    order_id: str = Field(alias="orderId")
+    timestamp: str
+    price: float | None = None
+    reason: str
+    trace: dict[str, Any] = Field(default_factory=dict)
+
+
+def create_pending_entry_order(
+    signal: Mapping[str, Any],
+    *,
+    order_spec: Mapping[str, Any],
+    bar_index: int,
+    timestamp: Any,
+) -> tuple[PendingEntryOrder, OrderLifecycleEvent]:
+    defaults = order_spec.get("defaults") if isinstance(order_spec.get("defaults"), Mapping) else order_spec
+    order_type = str(signal.get("orderType") or defaults.get("orderType") or "LMT").upper()
+    order_type = "LMT" if order_type in {"LIMIT", "LMT"} else "MKT"
+    side = "BUY" if str(signal.get("action") or signal.get("side") or "").upper() in {"BUY", "LONG"} else "SELL"
+    limit = _number(signal.get("entryPrice") or signal.get("limitPrice") or signal.get("price"))
+    if order_type == "LMT" and limit is None:
+        raise ValueError("Limit entry orders require signal.entryPrice or signal.limitPrice.")
+    created_at = _timestamp(timestamp)
+    pending = PendingEntryOrder(
+        symbol=str(signal.get("symbol") or "").strip().upper(), side=side, orderType=order_type,
+        quantity=abs(_number(signal.get("effectiveQuantity") or signal.get("quantity") or defaults.get("defaultQuantity")) or 1.0),
+        limitPrice=limit if order_type == "LMT" else None, createdAt=created_at, createdBarIndex=bar_index,
+        maxAgeBars=_int(signal.get("maxAgeBars") or defaults.get("maxAgeBars")),
+        maxAgeSeconds=_int(signal.get("maxAgeSeconds") or defaults.get("maxAgeSeconds")), signal=dict(signal),
+    )
+    return pending, OrderLifecycleEvent(type="order.pending.created", state="PENDING_ORDER", orderId=pending.order_id, timestamp=created_at, reason="risk_allowed_entry_candidate")
+
+
+def advance_pending_entry_order(
+    pending: PendingEntryOrder,
+    bar: Mapping[str, Any],
+    *,
+    bar_index: int,
+    risk_decisions: Sequence[Mapping[str, Any]] = (),
+) -> tuple[PendingEntryOrder, OrderLifecycleEvent | None]:
+    timestamp = _timestamp(bar.get("timestamp") or bar.get("end"))
+    if pending.state != "PENDING_ORDER":
+        return pending, None
+    if pending.last_evaluated_timestamp == timestamp:
+        return pending, None
+    pending.last_evaluated_timestamp = timestamp
+    cancel = next((item for item in risk_decisions if str(item.get("action") or "").upper() == "CANCEL_PENDING_ORDER"), None)
+    if cancel is not None:
+        pending.state = "CANCELLED"
+        return pending, _event(pending, timestamp, "risk.pending_order.cancelled", "CANCELLED", str(cancel.get("reason") or "risk_cancelled"))
+    age_bars = bar_index - pending.created_bar_index
+    age_seconds = (datetime.fromisoformat(timestamp.replace("Z", "+00:00")) - datetime.fromisoformat(pending.created_at.replace("Z", "+00:00"))).total_seconds()
+    if (pending.max_age_bars is not None and age_bars >= pending.max_age_bars) or (pending.max_age_seconds is not None and age_seconds >= pending.max_age_seconds):
+        pending.state = "EXPIRED"
+        return pending, _event(pending, timestamp, "order.pending.expired", "EXPIRED", "pending_order_ttl_expired", trace={"ageBars": age_bars, "ageSeconds": age_seconds})
+    fill_price: float | None = None
+    if pending.order_type == "MKT":
+        fill_price = _number(bar.get("open") or bar.get("close"))
+    elif pending.limit_price is not None:
+        low, high = _number(bar.get("low")), _number(bar.get("high"))
+        if pending.side == "BUY" and low is not None and low <= pending.limit_price:
+            fill_price = pending.limit_price
+        elif pending.side == "SELL" and high is not None and high >= pending.limit_price:
+            fill_price = pending.limit_price
+    if fill_price is None:
+        return pending, None
+    pending.state = "FILLED"
+    return pending, _event(pending, timestamp, "order.entry.filled", "FILLED", "entry_price_touched", price=fill_price, trace={"intrabarPolicy": "entry_stop_target"})
+
+
+def _event(pending: PendingEntryOrder, timestamp: str, event_type: str, state: OrderLifecycleState, reason: str, *, price: float | None = None, trace: Mapping[str, Any] | None = None) -> OrderLifecycleEvent:
+    return OrderLifecycleEvent(type=event_type, state=state, orderId=pending.order_id, timestamp=timestamp, price=price, reason=reason, trace=dict(trace or {}))
+
+
+def _timestamp(value: Any) -> str:
+    if isinstance(value, datetime): parsed = value
+    else: parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None: parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _number(value: Any) -> float | None:
+    try: return float(value) if value is not None and not isinstance(value, bool) else None
+    except (TypeError, ValueError): return None
+
+
+def _int(value: Any) -> int | None:
+    try: return int(value) if value is not None else None
+    except (TypeError, ValueError): return None
