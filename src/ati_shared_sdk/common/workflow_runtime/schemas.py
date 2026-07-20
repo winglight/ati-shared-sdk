@@ -10,6 +10,7 @@ from ati_shared_sdk.common.schemas import (
     StrategySpecCompatibilityReport,
     StrategySpecDocument,
     StrategySpecRuntimeProfile,
+    RuntimeSemanticsSpec,
     build_subscription_item_id,
 )
 
@@ -133,6 +134,8 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "analysis.market_regime": "analysis_result",
     "selector.symbol_ranker": "selection_result",
     "feature.indicator_pack": "feature_set",
+    "feature.state_machine": "feature_set",
+    "feature.asof_join": "feature_set",
     "decision.signal_rule_engine": "decision_result",
     "decision.coded_signal": "decision_result",
     "decision.ee_signal_engine": "decision_result",
@@ -191,6 +194,30 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "acceptedFromPaths": ["$.data.bars", "$.data.rows", "$.data", "$"],
             "summary": "Indicator pack reads bars arrays; prefer `$.data.bars`.",
         }
+    },
+    "feature.state_machine": {
+        "features": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "State machines consume complete feature envelopes to preserve bars and feature rows.",
+        }
+    },
+    "feature.asof_join": {
+        "primary": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "The primary timeframe feature envelope defines output row cardinality.",
+        },
+        "contextFeatures": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "allowMultiple": True,
+            "maxConnections": 10,
+            "summary": "One or more closed higher-timeframe feature envelopes joined causally backward.",
+        },
     },
     "decision.signal_rule_engine": {
         "features": {
@@ -615,6 +642,7 @@ class StrategyStudioWorkflowDefinition(BaseModel):
         default_factory=StrategyStudioRuntimeSpecs,
         alias="runtimeSpecs",
     )
+    runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(default=None, alias="runtimeSemanticsSpec")
     simulation_spec: dict[str, Any] = Field(default_factory=dict, alias="simulationSpec")
     metrics_spec: dict[str, Any] = Field(default_factory=dict, alias="metricsSpec")
     trade_plan: dict[str, Any] = Field(default_factory=dict, alias="tradePlan")
@@ -836,6 +864,8 @@ class StrategyStudioWorkflowValidationIssue(BaseModel):
     code: str | None = None
     node_id: str | None = Field(default=None, alias="nodeId")
     rule_id: str | None = Field(default=None, alias="ruleId")
+    machine_id: str | None = Field(default=None, alias="machineId")
+    transition_id: str | None = Field(default=None, alias="transitionId")
 
 
 class StrategyStudioWorkflowNodeRun(BaseModel):

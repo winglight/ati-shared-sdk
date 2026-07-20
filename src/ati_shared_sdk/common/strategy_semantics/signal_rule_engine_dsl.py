@@ -8,6 +8,8 @@ from typing import Any, Collection, Mapping, Sequence
 
 
 DSL_VERSION = "signal_rule_engine.dsl.v1"
+DSL_V2_VERSION = "signal_rule_engine.dsl.v2"
+SUPPORTED_DSL_VERSIONS = frozenset({DSL_VERSION, DSL_V2_VERSION})
 DEFAULT_BAR_FIELDS = frozenset({"open", "high", "low", "close", "volume", "timestamp", "time", "end", "start"})
 SIGNAL_RULE_ENGINE_DSL_OPERATORS = frozenset(
     {
@@ -51,6 +53,8 @@ class CompiledSignalRuleEngine:
     exit_rules: tuple[Mapping[str, Any], ...]
     direction: str
     combine: str
+    version: str
+    signal_template: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -70,9 +74,10 @@ def compile_signal_rule_engine_config(
     available_bar_fields: Collection[str] = DEFAULT_BAR_FIELDS,
     node_id: str | None = None,
 ) -> CompiledSignalRuleEngine:
-    if config.get("version") != DSL_VERSION:
+    version = str(config.get("version") or "")
+    if version not in SUPPORTED_DSL_VERSIONS:
         _fail(
-            "decision.signal_rule_engine.config.version must be signal_rule_engine.dsl.v1.",
+            "decision.signal_rule_engine.config.version must be signal_rule_engine.dsl.v1 or signal_rule_engine.dsl.v2.",
             code="signal_rule_dsl_missing_version",
             path="config.version",
             node_id=node_id,
@@ -149,7 +154,30 @@ def compile_signal_rule_engine_config(
                     available_features=available_features,
                     available_bar_fields=available_bar_fields,
                 )
-    return CompiledSignalRuleEngine(config=config, entry_rules=tuple(entry_rules), exit_rules=tuple(exit_rules), direction=direction, combine=combine)
+    signal_template = config.get("signalTemplate") or {}
+    if version == DSL_V2_VERSION:
+        if not isinstance(signal_template, Mapping):
+            _fail("signalTemplate must be an object.", code="signal_rule_template_invalid", path="config.signalTemplate", node_id=node_id)
+        for path, operand in _iter_template_operands(signal_template):
+            _validate_operand(
+                operand,
+                path=f"config.signalTemplate.{path}",
+                node_id=node_id,
+                rule_id=None,
+                available_features=available_features,
+                available_bar_fields=available_bar_fields,
+            )
+    elif signal_template:
+        _fail("signalTemplate requires signal_rule_engine.dsl.v2.", code="signal_rule_template_version_required", path="config.signalTemplate", node_id=node_id)
+    return CompiledSignalRuleEngine(
+        config=config,
+        entry_rules=tuple(entry_rules),
+        exit_rules=tuple(exit_rules),
+        direction=direction,
+        combine=combine,
+        version=version,
+        signal_template=dict(signal_template),
+    )
 
 
 def evaluate_signal_rule_engine_vectorized(
@@ -195,7 +223,17 @@ def evaluate_signal_rule_engine_vectorized(
         )
         for side, matched_ids in entry_matches:
             action = "BUY" if side == "long" else "SELL"
-            price = _number(row_context.get("close")) or _number(row_context.get("price"))
+            default_price = _number(row_context.get("close")) or _number(row_context.get("price"))
+            template = _materialize_signal_template(
+                compiled.signal_template,
+                index=index,
+                rows=rows,
+                bars=bar_rows,
+                parameters=params,
+                node_id=node_id,
+            )
+            price = _number(template.pop("entryPrice", None)) if template else default_price
+            price = price if price is not None else default_price
             signals.append(
                 {
                     "timestamp": _timestamp(row_context),
@@ -210,7 +248,8 @@ def evaluate_signal_rule_engine_vectorized(
                     "reason": ",".join(matched_ids),
                     "matchedRuleIds": matched_ids,
                     "failedOptionalRuleIds": entry_failed_optional.get(side, []),
-                    "replaySource": "signal_rule_engine_dsl_v1",
+                    "replaySource": compiled.version.replace(".", "_"),
+                    **template,
                 }
             )
         exit_matches, exit_failed_optional = _evaluate_rules(
@@ -242,7 +281,7 @@ def evaluate_signal_rule_engine_vectorized(
                     "reason": ",".join(matched_ids),
                     "matchedRuleIds": matched_ids,
                     "failedOptionalRuleIds": exit_failed_optional.get(side, []),
-                    "replaySource": "signal_rule_engine_dsl_v1",
+                    "replaySource": compiled.version.replace(".", "_"),
                 }
             )
     mode = str(runtime_mode or "").strip().lower()
@@ -254,7 +293,7 @@ def evaluate_signal_rule_engine_vectorized(
         runtime_signals=runtime_signals,
         latest_signal=latest_signal,
         feature_rows=rows,
-        rule_traces={"dslVersion": DSL_VERSION, "ruleResults": trace_rules},
+        rule_traces={"dslVersion": compiled.version, "ruleResults": trace_rules},
         stats={"bars": len(bar_rows), "signals": len(signals), "rules": len(compiled.entry_rules) + len(compiled.exit_rules)},
     )
 
@@ -309,6 +348,49 @@ def _validate_operand(
             _fail("Parameter operand ref is required.", code="signal_rule_dsl_invalid_operand", path=f"{path}.ref", node_id=node_id, rule_id=rule_id)
     else:
         _fail(f"Unsupported operand type: {operand_type or '-'}", code="signal_rule_dsl_invalid_operand", path=f"{path}.type", node_id=node_id, rule_id=rule_id)
+
+
+def _iter_template_operands(template: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    operands: list[tuple[str, Mapping[str, Any]]] = []
+    entry_price = template.get("entryPrice")
+    if isinstance(entry_price, Mapping):
+        operands.append(("entryPrice", entry_price))
+    elif entry_price is not None:
+        _fail("signalTemplate.entryPrice must be an operand.", code="signal_rule_template_invalid", path="config.signalTemplate.entryPrice")
+    for section in ("referenceLevels", "metadata"):
+        values = template.get(section) or {}
+        if not isinstance(values, Mapping):
+            _fail(f"signalTemplate.{section} must be an object.", code="signal_rule_template_invalid", path=f"config.signalTemplate.{section}")
+        for key, operand in values.items():
+            if not isinstance(operand, Mapping):
+                _fail("Signal template value must be an operand.", code="signal_rule_template_invalid", path=f"config.signalTemplate.{section}.{key}")
+            operands.append((f"{section}.{key}", operand))
+    return operands
+
+
+def _materialize_signal_template(
+    template: Mapping[str, Any],
+    *,
+    index: int,
+    rows: Sequence[Mapping[str, Any]],
+    bars: Sequence[Mapping[str, Any]],
+    parameters: Mapping[str, Any],
+    node_id: str | None,
+) -> dict[str, Any]:
+    if not template:
+        return {}
+    output: dict[str, Any] = {}
+    entry_price = template.get("entryPrice")
+    if isinstance(entry_price, Mapping):
+        output["entryPrice"] = _operand_value(entry_price, index=index, rows=rows, bars=bars, parameters=parameters, node_id=node_id, rule_id="signalTemplate", path="config.signalTemplate.entryPrice")
+    for section in ("referenceLevels", "metadata"):
+        values = template.get(section)
+        if isinstance(values, Mapping):
+            output[section] = {
+                str(key): _operand_value(operand, index=index, rows=rows, bars=bars, parameters=parameters, node_id=node_id, rule_id="signalTemplate", path=f"config.signalTemplate.{section}.{key}")
+                for key, operand in values.items()
+            }
+    return output
 
 
 def _evaluate_rules(

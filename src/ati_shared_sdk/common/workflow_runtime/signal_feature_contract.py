@@ -54,10 +54,21 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
                         add_output_names(item.get(key))
 
     for node in nodes:
-        if not getattr(node, "enabled", True) or getattr(node, "type", None) != "feature.indicator_pack" or getattr(node, "node_id", None) not in upstream_ids:
+        if not getattr(node, "enabled", True) or getattr(node, "node_id", None) not in upstream_ids:
             continue
         config = getattr(node, "config", {})
         if not isinstance(config, Mapping):
+            continue
+        if getattr(node, "type", None) == "feature.state_machine":
+            exports = config.get("exports")
+            if isinstance(exports, Mapping):
+                features.update(str(key).strip() for key in exports if str(key).strip())
+            continue
+        if getattr(node, "type", None) == "feature.asof_join":
+            declared = config.get("outputFeatures")
+            add_output_names(declared)
+            continue
+        if getattr(node, "type", None) != "feature.indicator_pack":
             continue
         indicators = config.get("indicators")
         if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):

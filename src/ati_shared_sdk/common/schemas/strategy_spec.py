@@ -270,6 +270,37 @@ class SimulationSpec(BaseModel):
     enforcement_mode: str = Field(default="shadow", alias="enforcementMode")
 
 
+class StatefulFeatureRuntimeSpec(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    checkpoint_scope: Literal["deployment_node_partition"] = Field(
+        default="deployment_node_partition", alias="checkpointScope"
+    )
+    out_of_order_policy: Literal["fail"] = Field(default="fail", alias="outOfOrderPolicy")
+    gap_policy: Literal["require_replay"] = Field(default="require_replay", alias="gapPolicy")
+    version_mismatch_policy: Literal["require_replay"] = Field(
+        default="require_replay", alias="versionMismatchPolicy"
+    )
+
+
+class RuntimeSemanticsSpec(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    schema_version: Literal["runtime_semantics.v1"] = Field(
+        default="runtime_semantics.v1", alias="schemaVersion"
+    )
+    feature_owner: Literal["stage_graph"] = Field(default="stage_graph", alias="featureOwner")
+    signal_owner: Literal["stage_graph"] = Field(default="stage_graph", alias="signalOwner")
+    risk_owner: Literal["risk_management_spec"] = Field(
+        default="risk_management_spec", alias="riskOwner"
+    )
+    exit_owner: Literal["exit_engine_spec"] = Field(default="exit_engine_spec", alias="exitOwner")
+    order_owner: Literal["order_spec"] = Field(default="order_spec", alias="orderOwner")
+    stateful_feature_runtime: StatefulFeatureRuntimeSpec | None = Field(
+        default=None, alias="statefulFeatureRuntime"
+    )
+
+
 class ExecutionWiringSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -335,6 +366,7 @@ class StrategySpecDocument(BaseModel):
     exit_engine_spec: ExitEngineSpec | None = Field(default=None, alias="exitEngineSpec")
     order_spec: OrderSpec = Field(default_factory=OrderSpec, alias="orderSpec")
     simulation_spec: SimulationSpec = Field(default_factory=SimulationSpec, alias="simulationSpec")
+    runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(default=None, alias="runtimeSemanticsSpec")
     execution_wiring_spec: ExecutionWiringSpec = Field(
         default_factory=ExecutionWiringSpec,
         alias="executionWiringSpec",

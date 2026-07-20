@@ -1,0 +1,266 @@
+"""Deterministic batch and incremental declarative feature state machines."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from .feature_frame import normalize_feature_frame, partition_feature_frame
+from .window_dsl import CompiledExpression, compile_expression, compile_window_program, evaluate_expression, evaluate_window_program
+
+
+STATE_MACHINE_VERSION = "feature_state_machine.v1"
+
+
+class StateMachineError(ValueError):
+    def __init__(self, message: str, *, code: str, path: str, machine_id: str | None = None, transition_id: str | None = None) -> None:
+        super().__init__(message)
+        self.code, self.path, self.machine_id, self.transition_id = code, path, machine_id, transition_id
+
+
+@dataclass(frozen=True)
+class CompiledTransition:
+    transition_id: str
+    from_states: tuple[str, ...]
+    to_state: str
+    priority: int
+    declaration_index: int
+    when: CompiledExpression
+    assignments: Mapping[str, CompiledExpression]
+    store_ops: tuple[Mapping[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class CompiledMachine:
+    machine_id: str
+    initial_state: str
+    variables: Mapping[str, Any]
+    stores: Mapping[str, Mapping[str, Any]]
+    transitions: tuple[CompiledTransition, ...]
+
+
+@dataclass(frozen=True)
+class CompiledStateMachineProgram:
+    config: Mapping[str, Any]
+    config_hash: str
+    partition_by: tuple[str, ...]
+    windows: Any
+    machines: tuple[CompiledMachine, ...]
+    exports: Mapping[str, CompiledExpression]
+    required_lookback: int
+
+
+@dataclass
+class StateMachineScanResult:
+    feature_rows: list[dict[str, Any]]
+    checkpoints: dict[str, dict[str, Any]]
+    transition_trace: list[dict[str, Any]]
+    required_warmup: int
+
+
+def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMachineProgram:
+    if config.get("version") != STATE_MACHINE_VERSION:
+        raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
+    evaluation = config.get("evaluation") or {}
+    required = {"trigger": "bar_close", "transitionPolicy": "first_match", "assignments": "simultaneous", "nullConditionPolicy": "false"}
+    for key, expected in required.items():
+        if evaluation.get(key, expected) != expected:
+            raise StateMachineError(f"Unsupported evaluation policy for {key}.", code="state_machine_policy_invalid", path=f"config.evaluation.{key}")
+    windows = compile_window_program(config.get("windows") or {})
+    machines: list[CompiledMachine] = []
+    seen_machine_ids: set[str] = set()
+    for machine_index, raw_machine in enumerate(config.get("machines") or []):
+        machine_id = str(raw_machine.get("id") or "").strip()
+        path = f"config.machines[{machine_index}]"
+        if not machine_id or machine_id in seen_machine_ids:
+            raise StateMachineError("Machine id must be unique.", code="state_machine_duplicate_machine", path=f"{path}.id", machine_id=machine_id or None)
+        seen_machine_ids.add(machine_id)
+        variables = dict(raw_machine.get("variables") or {})
+        stores = {**dict(config.get("stores") or {}), **dict(raw_machine.get("stores") or {})}
+        for store_name, store_spec in stores.items():
+            if not isinstance(store_spec, Mapping) or int(store_spec.get("maxItems") or 0) < 1:
+                raise StateMachineError("Bounded stores require maxItems >= 1.", code="state_machine_store_invalid", path=f"{path}.stores.{store_name}", machine_id=machine_id)
+        transitions: list[CompiledTransition] = []
+        seen_transition_ids: set[str] = set()
+        for transition_index, raw_transition in enumerate(raw_machine.get("transitions") or []):
+            transition_id = str(raw_transition.get("id") or "").strip()
+            transition_path = f"{path}.transitions[{transition_index}]"
+            if not transition_id or transition_id in seen_transition_ids:
+                raise StateMachineError("Transition id must be unique.", code="state_machine_duplicate_transition", path=f"{transition_path}.id", machine_id=machine_id, transition_id=transition_id or None)
+            seen_transition_ids.add(transition_id)
+            raw_from = raw_transition.get("from", ["*"])
+            from_states = (raw_from,) if isinstance(raw_from, str) else tuple(str(item) for item in raw_from)
+            assignments = {
+                str(name): compile_expression(str(expression), path=f"{transition_path}.set.{name}")
+                for name, expression in dict(raw_transition.get("set") or {}).items()
+            }
+            unknown = set(assignments) - set(variables)
+            if unknown:
+                raise StateMachineError(f"Unknown variables: {', '.join(sorted(unknown))}", code="state_machine_unknown_variable", path=f"{transition_path}.set", machine_id=machine_id, transition_id=transition_id)
+            transitions.append(CompiledTransition(
+                transition_id=transition_id, from_states=from_states, to_state=str(raw_transition.get("to") or ""),
+                priority=int(raw_transition.get("priority", 0)), declaration_index=transition_index,
+                when=compile_expression(str(raw_transition.get("when") or "False"), path=f"{transition_path}.when"), assignments=assignments,
+                store_ops=tuple(_compile_store_ops(raw_transition.get("storeOps") or [], stores, transition_path, machine_id, transition_id)),
+            ))
+        machines.append(CompiledMachine(
+            machine_id=machine_id, initial_state=str(raw_machine.get("initialState") or "IDLE"), variables=variables, stores=stores,
+            transitions=tuple(sorted(transitions, key=lambda item: (-item.priority, item.declaration_index))),
+        ))
+    exports = {str(name): compile_expression(str(expression), path=f"config.exports.{name}") for name, expression in dict(config.get("exports") or {}).items()}
+    canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    lookback = max([windows.required_lookback, *(item.when.required_lookback for machine in machines for item in machine.transitions)], default=0)
+    return CompiledStateMachineProgram(
+        config=dict(config), config_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+        partition_by=tuple(config.get("partitionBy") or ["symbol"]), windows=windows,
+        machines=tuple(machines), exports=exports, required_lookback=lookback,
+    )
+
+
+def scan_state_machine(
+    rows: Sequence[Mapping[str, Any]],
+    program: CompiledStateMachineProgram | Mapping[str, Any],
+    *,
+    checkpoints: Mapping[str, Mapping[str, Any]] | None = None,
+) -> StateMachineScanResult:
+    compiled = program if isinstance(program, CompiledStateMachineProgram) else compile_state_machine_config(program)
+    normalized = normalize_feature_frame(rows, partition_by=compiled.partition_by)
+    partitions = partition_feature_frame(normalized, compiled.partition_by)
+    all_rows: list[dict[str, Any]] = []
+    output_checkpoints: dict[str, dict[str, Any]] = {}
+    traces: list[dict[str, Any]] = []
+    for partition, partition_rows in partitions.items():
+        partition_key = "|".join(str(item) for item in partition)
+        checkpoint = dict((checkpoints or {}).get(partition_key) or {})
+        if checkpoint and checkpoint.get("configHash") != compiled.config_hash:
+            raise StateMachineError("Checkpoint config hash mismatch; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}")
+        if checkpoint.get("lastInputTimestamp") and partition_rows and partition_rows[0].get("timestamp") <= checkpoint["lastInputTimestamp"]:
+            raise StateMachineError("Duplicate or out-of-order incremental bar.", code="state_machine_replay_required", path=f"rows.{partition_key}.timestamp")
+        history_rows = [dict(item) for item in checkpoint.get("historyRows") or []]
+        combined_rows = [*history_rows, *partition_rows]
+        window_rows = evaluate_window_program(combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {})
+        input_offset = len(history_rows)
+        global_offset = int(checkpoint.get("lastInputBarIndex", -1)) + 1
+        machine_state = _initial_machine_state(compiled.machines, checkpoint.get("machines"))
+        for index in range(input_offset, len(window_rows)):
+            row = window_rows[index]
+            global_index = global_offset + index - input_offset
+            machine_env_before = _machine_environment(machine_state)
+            for machine in compiled.machines:
+                current = machine_state[machine.machine_id]
+                _expire_stores(current, machine, global_index)
+                snapshot = dict(current["variables"])
+                extra = {**snapshot, "barIndex": global_index, "parameters": dict(compiled.config.get("parameters") or {}), "machine": machine_env_before}
+                selected = next((transition for transition in machine.transitions if ("*" in transition.from_states or current["state"] in transition.from_states) and bool(evaluate_expression(transition.when, window_rows, index, extra=extra))), None)
+                previous_state = current["state"]
+                current["transitioned"] = selected is not None
+                current["enteredState"] = None
+                current["exitedState"] = None
+                current["lastTransitionId"] = None
+                if selected is not None:
+                    assignments = {name: evaluate_expression(expression, window_rows, index, extra=extra) for name, expression in selected.assignments.items()}
+                    current["variables"].update(assignments)
+                    _apply_store_ops(current, machine, selected.store_ops, window_rows, index, global_index, extra)
+                    current["state"] = selected.to_state
+                    current["stateAgeBars"] = 0
+                    current["sequence"] += 1
+                    current["lastTransitionId"] = selected.transition_id
+                    current["enteredState"] = selected.to_state
+                    current["exitedState"] = previous_state
+                    traces.append({"partitionKey": partition_key, "barIndex": global_index, "timestamp": row.get("timestamp"), "machineId": machine.machine_id, "transitionId": selected.transition_id, "from": previous_state, "to": selected.to_state, "sequence": current["sequence"]})
+                else:
+                    current["stateAgeBars"] += 1
+            env = {"machine": _machine_environment(machine_state), "barIndex": global_index, "parameters": dict(compiled.config.get("parameters") or {})}
+            output = dict(row)
+            for name, expression in compiled.exports.items():
+                output[name] = evaluate_expression(expression, window_rows, index, extra=env)
+            all_rows.append(output)
+        output_checkpoints[partition_key] = {
+            "schemaVersion": "state_checkpoint.v1", "configHash": compiled.config_hash,
+            "lastInputTimestamp": partition_rows[-1].get("timestamp") if partition_rows else checkpoint.get("lastInputTimestamp"),
+            "lastInputBarIndex": int(checkpoint.get("lastInputBarIndex", -1)) + len(partition_rows),
+            "machines": machine_state,
+            "historyRows": combined_rows[-compiled.required_lookback:] if compiled.required_lookback else [],
+        }
+    return StateMachineScanResult(all_rows, output_checkpoints, traces, compiled.required_lookback)
+
+
+def _initial_machine_state(machines: Sequence[CompiledMachine], existing: Any) -> dict[str, dict[str, Any]]:
+    existing = existing if isinstance(existing, Mapping) else {}
+    result: dict[str, dict[str, Any]] = {}
+    for machine in machines:
+        saved = existing.get(machine.machine_id) if isinstance(existing, Mapping) else None
+        initial_variables = {name: (spec.get("initial") if isinstance(spec, Mapping) else spec) for name, spec in machine.variables.items()}
+        result[machine.machine_id] = {
+            "state": (saved or {}).get("state", machine.initial_state),
+            "stateAgeBars": int((saved or {}).get("stateAgeBars", 0)),
+            "sequence": int((saved or {}).get("sequence", 0)),
+            "variables": {**initial_variables, **dict((saved or {}).get("variables") or {})},
+            "stores": {name: [dict(item) for item in ((saved or {}).get("stores") or {}).get(name, [])] for name in machine.stores},
+            "transitioned": False, "enteredState": None, "exitedState": None,
+            "lastTransitionId": (saved or {}).get("lastTransitionId"),
+        }
+    return result
+
+
+def _machine_environment(state: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    return {machine_id: {**dict(value), "variables": dict(value.get("variables") or {}), "stores": dict(value.get("stores") or {}), **dict(value.get("variables") or {})} for machine_id, value in state.items()}
+
+
+def _compile_store_ops(raw_ops: Any, stores: Mapping[str, Any], path: str, machine_id: str, transition_id: str) -> list[Mapping[str, Any]]:
+    if not isinstance(raw_ops, Sequence) or isinstance(raw_ops, (str, bytes)):
+        raise StateMachineError("storeOps must be an array.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps", machine_id=machine_id, transition_id=transition_id)
+    compiled: list[Mapping[str, Any]] = []
+    for index, raw in enumerate(raw_ops):
+        if not isinstance(raw, Mapping):
+            raise StateMachineError("Store operation must be an object.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps[{index}]", machine_id=machine_id, transition_id=transition_id)
+        store_name = str(raw.get("store") or "")
+        operation = str(raw.get("op") or "")
+        if store_name not in stores or operation not in {"insert", "remove", "remove_where", "clear", "mark"}:
+            raise StateMachineError("Unknown store or operation.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps[{index}]", machine_id=machine_id, transition_id=transition_id)
+        item = dict(raw)
+        if "value" in item and isinstance(item["value"], str): item["value"] = compile_expression(item["value"], path=f"{path}.storeOps[{index}].value")
+        if "when" in item and isinstance(item["when"], str): item["when"] = compile_expression(item["when"], path=f"{path}.storeOps[{index}].when")
+        compiled.append(item)
+    return compiled
+
+
+def _apply_store_ops(current: dict[str, Any], machine: CompiledMachine, operations: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]], index: int, global_index: int, extra: Mapping[str, Any]) -> None:
+    _expire_stores(current, machine, global_index)
+    for operation in operations:
+        name, op = str(operation["store"]), str(operation["op"])
+        items = current["stores"][name]
+        value_expr = operation.get("value")
+        value = evaluate_expression(value_expr, rows, index, extra=extra) if isinstance(value_expr, CompiledExpression) else value_expr
+        when_expr = operation.get("when")
+        if op == "clear":
+            items.clear()
+        elif op == "insert":
+            record = dict(value) if isinstance(value, Mapping) else {"value": value}
+            record.setdefault("createdBarIndex", global_index)
+            dedupe_key = str(machine.stores[name].get("deduplicateBy") or "value")
+            items[:] = [item for item in items if item.get(dedupe_key) != record.get(dedupe_key)]
+            items.append(record)
+            max_items = int(machine.stores[name]["maxItems"])
+            if len(items) > max_items:
+                if machine.stores[name].get("overflowPolicy", "drop_oldest") == "error":
+                    raise StateMachineError("Bounded store overflow.", code="state_machine_store_overflow", path=f"stores.{name}", machine_id=machine.machine_id)
+                del items[: len(items) - max_items]
+        elif op == "remove":
+            items[:] = [item for item in items if item.get("value") != value]
+        elif op in {"remove_where", "mark"} and isinstance(when_expr, CompiledExpression):
+            matched = [item for item in items if bool(evaluate_expression(when_expr, rows, index, extra={**dict(extra), "item": item}))]
+            if op == "remove_where": items[:] = [item for item in items if item not in matched]
+            else:
+                mark = str(operation.get("mark") or "marked")
+                for item in matched: item[mark] = True
+
+
+def _expire_stores(current: dict[str, Any], machine: CompiledMachine, global_index: int) -> None:
+    for name, spec in machine.stores.items():
+        max_age = int(spec.get("maxAgeBars") or 0)
+        if max_age > 0:
+            current["stores"][name] = [item for item in current["stores"][name] if global_index - int(item.get("createdBarIndex", global_index)) <= max_age]

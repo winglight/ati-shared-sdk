@@ -35,9 +35,13 @@ from ati_shared_sdk.common.strategy_semantics import (
     adx_series as _shared_adx_series,
     atr_series as _shared_atr_series,
     DSL_VERSION,
+    SUPPORTED_DSL_VERSIONS,
     SIGNAL_RULE_ENGINE_DSL_OPERATORS,
     SignalRuleEngineDslError,
     compile_signal_rule_engine_config,
+    compile_state_machine_config,
+    scan_state_machine,
+    causal_asof_join,
     emit_trendtracker_state_machine_signals,
     evaluate_ae_smf_liquidity_sweep,
     evaluate_signal_rule_engine_vectorized,
@@ -58,6 +62,8 @@ from .builtin_nodes import (
     ExitEERuleNode,
     ExecutionTradeSignalBatchNode,
     FeatureIndicatorPackNode,
+    FeatureStateMachineNode,
+    FeatureAsofJoinNode,
     RiskSignalGuardrailsNode,
     RiskRuntimeRuleNode,
     RiskTrendGuardrailsNode,
@@ -1225,6 +1231,8 @@ class StrategyStudioWorkflowEngine:
                 ]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
+            "feature.state_machine": FeatureStateMachineNode.DEFINITION,
+            "feature.asof_join": FeatureAsofJoinNode.DEFINITION,
             "decision.signal_rule_engine": StrategyStudioNodeDefinition(
                 nodeType="decision.signal_rule_engine",
                 title="Signal Rule Engine",
@@ -1234,12 +1242,13 @@ class StrategyStudioWorkflowEngine:
                 configSchema={
                     "required": ["version", "entryRules"],
                     "properties": {
-                        "version": {"type": "string", "const": DSL_VERSION},
+                        "version": {"type": "string", "enum": sorted(SUPPORTED_DSL_VERSIONS)},
                         "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
                         "combine": {"type": "string", "enum": ["all", "any"]},
                         "entryRules": {"type": "array"},
                         "exitRules": {"type": "array"},
                         "metadata": {"type": "object"},
+                        "signalTemplate": {"type": "object"},
                     },
                 },
                 uiSchema={"fields": [
@@ -1431,6 +1440,8 @@ class StrategyStudioWorkflowEngine:
             "analysis.market_regime": self._execute_market_regime,
             "selector.symbol_ranker": self._execute_symbol_ranker,
             "feature.indicator_pack": self._execute_indicator_pack,
+            "feature.state_machine": self._execute_feature_state_machine,
+            "feature.asof_join": self._execute_feature_asof_join,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
             "decision.coded_signal": self._execute_coded_signal,
             "decision.ee_signal_engine": self._execute_ee_signal_engine,
@@ -1503,6 +1514,12 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["feature.indicator_pack"] = FeatureIndicatorPackNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.indicator_pack", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.state_machine"] = FeatureStateMachineNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.state_machine", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.asof_join"] = FeatureAsofJoinNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.asof_join", node_ctx, inputs)
         )
         self._framework_nodes["decision.signal_rule_engine"] = DecisionSignalRuleEngineNode(
             lambda node_ctx, inputs: self._run_framework_node("decision.signal_rule_engine", node_ctx, inputs)
@@ -1753,17 +1770,42 @@ class StrategyStudioWorkflowEngine:
                                     nodeId=node.node_id,
                                 )
                             )
+            if node.type == "feature.state_machine":
+                try:
+                    compile_state_machine_config(node.config)
+                except ValueError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].{getattr(exc, 'path', 'config')}",
+                            message=str(exc),
+                            code=getattr(exc, "code", "state_machine_invalid"),
+                            nodeId=node.node_id,
+                            machineId=getattr(exc, "machine_id", None),
+                            transitionId=getattr(exc, "transition_id", None),
+                        )
+                    )
+            if node.type == "feature.asof_join":
+                for key, expected in (("version", "feature_asof_join.v1"), ("direction", "backward"), ("requireClosed", True)):
+                    if node.config.get(key) != expected:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error", path=f"nodes[{index}].config.{key}",
+                                message=f"feature.asof_join config.{key} must be {expected!r}.",
+                                code="asof_config_invalid", nodeId=node.node_id,
+                            )
+                        )
             if node.type == "decision.signal_rule_engine":
                 signal_rule_engine_errors = 0
                 if _is_legacy_trendtracker_signal_rule_config(node.config):
                     continue
-                if node.config.get("version") != DSL_VERSION:
+                if node.config.get("version") not in SUPPORTED_DSL_VERSIONS:
                     signal_rule_engine_errors += 1
                     issues.append(
                         StrategyStudioWorkflowValidationIssue(
                             severity="error",
                             path=f"nodes[{index}].config.version",
-                            message="decision.signal_rule_engine config.version must be signal_rule_engine.dsl.v1.",
+                            message="decision.signal_rule_engine config.version must be signal_rule_engine.dsl.v1 or signal_rule_engine.dsl.v2.",
                             code="signal_rule_dsl_missing_version",
                             nodeId=node.node_id,
                         )
@@ -1845,6 +1887,44 @@ class StrategyStudioWorkflowEngine:
                                 ruleId=exc.rule_id,
                             )
                         )
+
+        semantics = workflow.runtime_semantics_spec
+        enabled_nodes = [node for node in workflow.nodes if node.enabled]
+        if any(node.type == "feature.state_machine" for node in enabled_nodes):
+            if semantics is None or semantics.stateful_feature_runtime is None:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error", path="runtimeSemanticsSpec.statefulFeatureRuntime",
+                        message="feature.state_machine requires the registered stateful runtime semantics.",
+                        code="workflow_runtime_semantics_missing",
+                    )
+                )
+        if semantics is not None:
+            if workflow.runtime_specs.risk_spec.get("enabled") is not True:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error", path="runtimeSpecs.riskSpec.enabled",
+                        message="riskOwner=risk_management_spec requires an enabled Risk Spec.",
+                        code="workflow_semantic_owner_conflict",
+                    )
+                )
+            if workflow.runtime_specs.ee_spec.get("enabled") is not True:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error", path="runtimeSpecs.eeSpec.enabled",
+                        message="exitOwner=exit_engine_spec requires an enabled EE Spec.",
+                        code="workflow_semantic_owner_conflict",
+                    )
+                )
+            for node in enabled_nodes:
+                if node.type.startswith("risk.") or node.type.startswith("exit."):
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error", path=f"nodes.{node.node_id}.type", nodeId=node.node_id,
+                            message="Risk/EE Stage Graph nodes conflict with runtime Spec ownership.",
+                            code="workflow_semantic_owner_conflict",
+                        )
+                    )
 
         for index, edge in enumerate(workflow.edges):
             if edge.from_node_id not in nodes_by_id:
@@ -2947,6 +3027,17 @@ class StrategyStudioWorkflowEngine:
                 or _timestamp_to_iso(bar.get("end"))
                 or _timestamp_to_iso(bar.get("start"))
             )
+            timeframe = str(
+                bar.get("timeframe")
+                or bar.get("interval")
+                or context.variables.get("timeframe")
+                or context.workflow.execution_profile.timeframe
+                or "5m"
+            )
+            end = _timestamp_to_iso(bar.get("end"))
+            if end is None and timestamp is not None:
+                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                end = (parsed_timestamp + timedelta(seconds=_interval_seconds(timeframe))).astimezone(UTC).isoformat()
             feature_rows.append(
                 {
                     "symbol": bar.get("symbol") or context.variables.get("symbol") or context.workflow.execution_profile.symbol,
@@ -2962,10 +3053,12 @@ class StrategyStudioWorkflowEngine:
                     "low": lows[index],
                     "volume": _coerce_float(bar.get("volume")),
                     "timestamp": timestamp,
+                    "end": end,
+                    "is_closed": True,
                     "time": _derived_expression_market_time(
                         bar.get("time") or bar.get("timestamp") or bar.get("end") or bar.get("start")
                     ),
-                    "timeframe": bar.get("timeframe") or bar.get("interval") or context.variables.get("timeframe"),
+                    "timeframe": timeframe,
                 }
             )
         declarative_features: dict[str, list[Any]] = {}
@@ -3253,7 +3346,7 @@ class StrategyStudioWorkflowEngine:
             "type": "decision_result",
             "data": data,
             "meta": {
-                "engine": "signal_rule_engine_dsl_v1",
+                "engine": str(node.config.get("version") or DSL_VERSION).replace(".", "_"),
                 "rules": evaluation.stats.get("rules"),
                 "signals": len(evaluation.signals),
             },
@@ -3263,6 +3356,64 @@ class StrategyStudioWorkflowEngine:
             "signals": evaluation.signals,
             "runtimeSignals": evaluation.runtime_signals,
             "latestSignal": evaluation.latest_signal,
+        }
+
+    async def _execute_feature_state_machine(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        features = inputs.get("features")
+        feature_rows = self._extract_feature_rows(features)
+        if not feature_rows:
+            raise RuntimeError("feature.state_machine requires non-empty featureRows.")
+        checkpoints = context.variables.get("stateMachineCheckpoints")
+        checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
+        result = scan_state_machine(feature_rows, node.config, checkpoints=checkpoint_for_node)
+        latest = dict(result.feature_rows[-1]) if result.feature_rows else {}
+        bars = self._extract_bars_rows(features) or [dict(row) for row in feature_rows]
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "featureRows": result.feature_rows,
+                "rows": len(result.feature_rows),
+                "symbol": latest.get("symbol"),
+            },
+            "meta": {
+                "featureNames": sorted(latest.keys()),
+                "stateMachineVersion": "feature_state_machine.v1",
+                "requiredWarmup": result.required_warmup,
+            },
+            "trace": {"transitions": result.transition_trace},
+            "artifacts": {"bars": bars, "stateMachineCheckpoints": result.checkpoints},
+            "stats": {"rows": len(result.feature_rows), "transitions": len(result.transition_trace)},
+        }
+
+    async def _execute_feature_asof_join(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        primary = inputs.get("primary")
+        primary_rows = self._extract_feature_rows(primary)
+        raw_contexts = inputs.get("contextFeaturesList")
+        if not isinstance(raw_contexts, Sequence) or isinstance(raw_contexts, (str, bytes)):
+            single = inputs.get("contextFeatures")
+            raw_contexts = [single] if single is not None else []
+        context_rows = [self._extract_feature_rows(item) for item in raw_contexts]
+        if not primary_rows or not context_rows or any(not rows for rows in context_rows):
+            raise RuntimeError("feature.asof_join requires primary and non-empty context feature rows.")
+        joined = causal_asof_join(primary_rows, context_rows, config=node.config)
+        latest = dict(joined[-1]) if joined else {}
+        bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
+        return {
+            "type": "feature_set",
+            "data": {"latest": latest, "featureRows": joined, "rows": len(joined), "symbol": latest.get("symbol")},
+            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1"},
+            "trace": {}, "artifacts": {"bars": bars}, "stats": {"rows": len(joined), "contextFrames": len(context_rows)},
         }
 
     async def _execute_legacy_trendtracker_signal_rule(
