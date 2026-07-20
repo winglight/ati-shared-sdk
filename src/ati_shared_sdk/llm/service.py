@@ -51,13 +51,15 @@ _LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS = (
     "peer closed connection without sending complete message body",
 )
 
-_STRATEGY_INTENT_MODULES = frozenset(
+_STRICT_JSON_OUTPUT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_intent",
         "agents_strategy_studio_v2_intent_with_algorithm",
+        "strategy_backtest_evaluation",
+        "strategy_simulation_evaluation",
     }
 )
-_STRATEGY_INTENT_JSON_SAFETY_INSTRUCTION = """
+_STRICT_JSON_OUTPUT_INSTRUCTION = """
 
 JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.parse 直接解析的 JSON object，禁止 Markdown、代码围栏或解释文字。JSON 的结构性双引号只能用于 JSON 语法中的字段名和字符串边界；所有 key 名称及所有字符串 value 的文本内容不得包含双引号字符（\").如确实必须表达引用，改用中文引号、单引号或改写文本，绝不能在 value 内生成未转义的双引号。不要在字符串中拼接 JSON、对象字面量或示例 JSON。输出前逐字符检查逗号、花括号、方括号及字符串边界，确认整个结果可以被 JSON.parse 解析。
 """.strip()
@@ -1086,20 +1088,20 @@ def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any])
 
 
 def apply_module_output_guard(prompt: str, module: str) -> str:
-    """Append non-negotiable output rules for modules with strict JSON artifacts.
+    """Append non-negotiable output rules for modules with strict JSON responses.
 
     Prompt templates are database-managed and may be edited independently of the
     running service. Keeping this guard at render time makes the JSON safety rule
-    effective for every active Strategy Intent template, including older records.
+    effective for every active strict-JSON template, including older records.
     """
 
     normalized_module = str(module or "").strip().lower()
-    if normalized_module not in _STRATEGY_INTENT_MODULES:
+    if normalized_module not in _STRICT_JSON_OUTPUT_MODULES:
         return prompt
     normalized_prompt = str(prompt or "").strip()
     if not normalized_prompt:
-        return _STRATEGY_INTENT_JSON_SAFETY_INSTRUCTION
-    return f"{normalized_prompt}\n\n{_STRATEGY_INTENT_JSON_SAFETY_INSTRUCTION}"
+        return _STRICT_JSON_OUTPUT_INSTRUCTION
+    return f"{normalized_prompt}\n\n{_STRICT_JSON_OUTPUT_INSTRUCTION}"
 
 
 def extract_json_payload(text: str | None) -> Any:
@@ -1202,12 +1204,6 @@ async def _request_chat_completion_once(
         "is_new_session": bool(config.is_new_session),
     }
 
-    timeout = httpx.Timeout(
-        connect=10.0,
-        read=max(30.0, float(config.timeout_seconds or 30)),
-        write=max(30.0, float(config.timeout_seconds or 30)),
-        pool=10.0,
-    )
     limits = httpx.Limits(max_connections=10, max_keepalive_connections=0)
     chunks: list[str] = []
     stream_error: str | None = None
@@ -1244,7 +1240,10 @@ async def _request_chat_completion_once(
 
     decoder = codecs.getincrementaldecoder("utf-8")()
 
-    async with httpx.AsyncClient(timeout=timeout, http2=False, limits=limits) as client:
+    # LLM work is owned by an asynchronous task lifecycle and its result is
+    # delivered separately from the initiating HTTP request. Do not turn a
+    # slow model response into a synthetic failure at the transport layer.
+    async with httpx.AsyncClient(timeout=None, http2=False, limits=limits) as client:
         try:
             async with client.stream("POST", target_url, headers=headers, json=request_payload) as response:
                 if response.status_code == 429:
