@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Mapping, Sequence
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from .workflow_timeframes import workflow_timeframe_seconds
 
 
 OrderLifecycleState = Literal[
@@ -107,15 +109,49 @@ def advance_pending_entry_order(
     return pending, _event(pending, timestamp, "order.entry.filled", "FILLED", "entry_price_touched", price=fill_price, trace={"intrabarPolicy": "entry_stop_target"})
 
 
+def historical_bar_close_time(bar: Mapping[str, Any], timeframe: str) -> datetime:
+    """Return the causal observation time for an OHLC bar-derived event.
+
+    Historical runners only know that a stop, target, or close-based rule was
+    observed somewhere inside a completed bar.  Recording that event at the
+    bar's opening timestamp can create impossible zero-duration trades, so all
+    historical runtimes use the explicit bar end or the declared timeframe's
+    computed close.
+    """
+
+    start_value = bar.get("timestamp") or bar.get("time")
+    start = _datetime(start_value) if start_value is not None else None
+    explicit_end = bar.get("end")
+    if explicit_end is not None:
+        close = _datetime(explicit_end)
+    else:
+        seconds = workflow_timeframe_seconds(timeframe)
+        if start is None:
+            raise ValueError("Historical bar is missing a valid timestamp.")
+        if seconds is None or seconds <= 0:
+            raise ValueError(f"Historical bar has unsupported timeframe: {timeframe!r}.")
+        close = start + timedelta(seconds=seconds)
+    if start is not None and close <= start:
+        raise ValueError("Historical bar end must be later than its start timestamp.")
+    return close
+
+
 def _event(pending: PendingEntryOrder, timestamp: str, event_type: str, state: OrderLifecycleState, reason: str, *, price: float | None = None, trace: Mapping[str, Any] | None = None) -> OrderLifecycleEvent:
     return OrderLifecycleEvent(type=event_type, state=state, orderId=pending.order_id, timestamp=timestamp, price=price, reason=reason, trace=dict(trace or {}))
 
 
 def _timestamp(value: Any) -> str:
-    if isinstance(value, datetime): parsed = value
-    else: parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None: parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return _datetime(value).isoformat().replace("+00:00", "Z")
+
+
+def _datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _number(value: Any) -> float | None:
