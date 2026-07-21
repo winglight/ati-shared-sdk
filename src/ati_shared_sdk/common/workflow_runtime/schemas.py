@@ -145,7 +145,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "risk.runtime_rule": "decision_result",
     "risk.volatility_range_gate": "decision_result",
     "execution.trade_signal_batch": "trade_signal_batch",
-    "strategy.trend_tracker": "trade_signal",
+    "strategy.trend_tracker": "decision_result",
     "signal.trade_plan": "trade_signal",
     "workflow.subflow": "generic_object",
 }
