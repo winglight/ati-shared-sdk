@@ -374,6 +374,55 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
     return selected
 
 
+def initialize_ee_entry_protection(
+    spec: ExitEngineSpec,
+    context: EEContext,
+    *,
+    atr: float | None = None,
+    timestamp: str | None = None,
+    timeframe: str | None = None,
+) -> dict[str, Any]:
+    """Seed entry protection through EE V2 and return its executable price targets."""
+
+    decision = evaluate_ee(
+        spec,
+        context,
+        EEMarketSnapshot(
+            price=context.position.entry_price,
+            timestamp=timestamp,
+            timeframe=timeframe,
+            atr=atr,
+            isBarClose=True,
+            confirmedTimeframes=[timeframe] if timeframe else [],
+        ),
+    )
+    if decision.action.type in {"PLACE_STOP", "MOVE_STOP"} and decision.action.target_price is not None:
+        context.risk.current_stop_price = float(decision.action.target_price)
+    stop_price = context.risk.current_stop_price or context.risk.initial_stop_price
+    stop_rule_id = decision.source.rule_id if stop_price is not None else None
+    take_profit_price = context.risk.current_take_profit_price
+    take_profit_rule_id: str | None = None
+    initial_risk = context.risk.initial_risk_points
+    strategy_spec = spec.strategy_ee_spec
+    if strategy_spec is not None and initial_risk is not None and initial_risk > 0:
+        for rule in strategy_spec.layers.profit:
+            if not rule.enabled or rule.rule_id != "take_profit.rr":
+                continue
+            rr = _first_positive_float_param(rule.params, "rr")
+            if rr > 0:
+                take_profit_price = _price_at_profit_points(context, initial_risk * rr)
+                context.risk.current_take_profit_price = take_profit_price
+                take_profit_rule_id = rule.rule_id
+            break
+    return {
+        "stopLoss": stop_price,
+        "takeProfit": take_profit_price,
+        "initialRiskPoints": initial_risk,
+        "stopRuleId": stop_rule_id,
+        "takeProfitRuleId": take_profit_rule_id,
+    }
+
+
 def _update_context_metrics(context: EEContext, market: EEMarketSnapshot) -> None:
     position = context.position
     position.current_price = market.price
