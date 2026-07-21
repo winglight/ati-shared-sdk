@@ -4559,22 +4559,68 @@ class StrategyStudioWorkflowEngine:
         ]
         latest_signal = runtime_signals[-1] if runtime_signals else None
         latest_historical_signal = signals[-1] if signals else None
+        if latest_signal is not None:
+            action = str(latest_signal.get("action") or "HOLD").upper()
+            confidence = _coerce_float(latest_signal.get("confidence")) or 0.0
+            reason = str(latest_signal.get("reason") or "trendtracker_signal")
+            data = {
+                **dict(latest_signal),
+                "symbol": latest_signal.get("symbol") or symbol,
+                "action": action,
+                "confidence": confidence,
+                "reason": reason,
+            }
+        else:
+            action = "HOLD"
+            confidence = 0.32 if latest_historical_signal is not None else 0.0
+            reason = (
+                "trendtracker_spacing_or_threshold_blocked"
+                if latest_historical_signal is not None
+                else "trendtracker_no_signal"
+            )
+            data = {
+                "symbol": symbol,
+                "action": action,
+                "confidence": confidence,
+                "price": latest_bar.get("close"),
+                "entryPrice": latest_bar.get("close"),
+                "timestamp": latest_bar_timestamp,
+                "reason": reason,
+            }
         return {
-            "symbol": _normalize_symbol(context.variables.get("symbol") or context.workflow.execution_profile.symbol),
-            "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
+            "type": "decision_result",
+            "data": data,
+            "meta": {
+                "engine": "workflow_engine_trendtracker",
+                "signals": len(signals),
+                "runtimeSignals": len(runtime_signals),
+            },
+            "trace": {
+                "rule": "strategy.trend_tracker",
+                "acceptedSignals": [
+                    {
+                        "index": item.get("barIndex"),
+                        "side": item.get("side") or item.get("action"),
+                    }
+                    for item in signals
+                ],
+                "latest": (
+                    dict(latest_historical_signal)
+                    if latest_historical_signal is not None
+                    else None
+                ),
+                "reasons": [] if latest_signal is not None else [reason],
+            },
+            "artifacts": {"bars": bars},
             "signals": signals,
             "runtimeSignals": runtime_signals,
             "latestSignal": latest_signal,
             "latestHistoricalSignal": latest_historical_signal,
-            "summary": {
+            "stats": {
                 "bars": len(bars),
                 "signals": len(signals),
                 "runtimeSignals": len(runtime_signals),
-                "trades": 0,
-                "position": "flat",
-                "entryPrice": None,
             },
-            "trades": [],
         }
 
     async def _execute_trade_plan(
