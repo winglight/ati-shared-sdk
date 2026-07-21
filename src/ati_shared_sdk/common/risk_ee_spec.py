@@ -55,6 +55,21 @@ class EETemplate:
 
 
 EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
+    "ee_template.fixed_rr": EETemplate(
+        template_id="ee_template.fixed_rr",
+        rules=("hard_stop.fixed_points", "take_profit.rr"),
+        params={"fixedStopPoints": 40.0, "riskRatio": 2.0},
+    ),
+    "ee_template.atr_rr": EETemplate(
+        template_id="ee_template.atr_rr",
+        rules=("hard_stop.atr_multiple", "take_profit.rr"),
+        params={"atrPeriod": 14, "atrMultiplier": 2.0, "riskRatio": 2.0},
+    ),
+    "ee_template.trail_atr_rr": EETemplate(
+        template_id="ee_template.trail_atr_rr",
+        rules=("hard_stop.atr_multiple", "take_profit.rr", "trailing_stop.atr"),
+        params={"atrPeriod": 14, "atrMultiplier": 2.0, "riskRatio": 2.0, "activateAtRR": 1.0},
+    ),
     "ee_template.scalping_fixed_rr": EETemplate(
         template_id="ee_template.scalping_fixed_rr",
         rules=("hard_stop.fixed_points", "take_profit.rr", "time_stop.not_profitable", "stale_data.freeze_or_exit"),
@@ -320,6 +335,131 @@ def build_strategy_exit_engine_spec(
                     "allowIntrabarProfitUpdate": False,
                 },
                 "layers": rules,
+                "arbitration": {
+                    "decisionPolicy": "highest_priority",
+                    "profitLayerMayOnlyTightenRisk": True,
+                    "oneCloseActionPerEvaluation": True,
+                },
+                "telemetry": {"emitDecisionTrace": True, "emitStateSnapshot": True},
+            },
+        }
+    )
+
+
+def build_exit_scenario_ee_spec(
+    scenario_type: str,
+    *,
+    workflow_id: str,
+    symbols: list[str],
+    timeframe: str,
+    fixed_stop_points: float = 40.0,
+    risk_ratio: float = 2.0,
+    atr_period: int = 14,
+    atr_multiplier: float = 2.0,
+    activate_at_rr: float = 1.0,
+) -> ExitEngineSpec:
+    """Compile a built-in research exit scenario into the canonical EE V2 contract."""
+
+    scenario = str(scenario_type or "").strip().lower()
+    if scenario not in {"fixed", "atr", "trail_atr"}:
+        raise ValueError(f"unsupported exit scenario: {scenario_type}")
+    if fixed_stop_points <= 0:
+        raise ValueError("fixedStopPoints must be greater than 0")
+    if risk_ratio <= 0:
+        raise ValueError("riskRatio must be greater than 0")
+    if atr_period <= 0:
+        raise ValueError("atrPeriod must be greater than 0")
+    if atr_multiplier <= 0:
+        raise ValueError("atrMultiplier must be greater than 0")
+    if activate_at_rr < 0:
+        raise ValueError("activateAtRR must be greater than or equal to 0")
+
+    normalized_symbols = [str(item).strip().upper() for item in symbols if str(item).strip()]
+    risk_rule = (
+        {
+            "ruleId": "hard_stop.fixed_points",
+            "layer": "risk",
+            "type": "hardStop",
+            "enabled": True,
+            "params": {
+                "mode": "fixed_points",
+                "value": float(fixed_stop_points),
+                "unit": "points",
+                "orderType": "stop_market",
+                "triggerMode": "realtime_price",
+            },
+        }
+        if scenario == "fixed"
+        else {
+            "ruleId": "hard_stop.atr_multiple",
+            "layer": "risk",
+            "type": "hardStop",
+            "enabled": True,
+            "params": {
+                "mode": "atr_multiple",
+                "value": float(atr_multiplier),
+                "atrPeriod": int(atr_period),
+                "unit": "atr",
+                "orderType": "stop_market",
+                "triggerMode": "realtime_price",
+            },
+        }
+    )
+    profit_rules: list[dict[str, Any]] = [
+        {
+            "ruleId": "take_profit.rr",
+            "layer": "profit",
+            "type": "takeProfit",
+            "enabled": True,
+            "params": {
+                "mode": "risk_reward",
+                "rr": float(risk_ratio),
+                "action": "exit_position",
+                "orderType": "limit",
+                "triggerMode": "realtime_price",
+            },
+        }
+    ]
+    if scenario == "trail_atr":
+        profit_rules.append(
+            {
+                "ruleId": "trailing_stop.atr",
+                "layer": "profit",
+                "type": "trailingStop",
+                "enabled": True,
+                "params": {
+                    "atrPeriod": int(atr_period),
+                    "atrMultiplier": float(atr_multiplier),
+                    "activateAtRR": float(activate_at_rr),
+                    "monotonic": True,
+                    "triggerMode": "bar_close_confirmed",
+                    "monitorTimeframe": timeframe,
+                },
+            }
+        )
+    return ExitEngineSpec.model_validate(
+        {
+            "schemaVersion": "ee.v2",
+            "eeSpecId": f"ee.{workflow_id}.{scenario}",
+            "enabled": True,
+            "mode": "strategy_first",
+            "strategyEESpec": {
+                "templateId": f"ee_template.{scenario if scenario != 'trail_atr' else 'trail_atr'}_rr",
+                "scope": "strategy_position",
+                "target": {
+                    "workflowId": workflow_id,
+                    "strategyId": workflow_id,
+                    "symbols": normalized_symbols,
+                    "positionScope": "strategy_symbol_position",
+                },
+                "runtime": {
+                    "evaluationFrequency": "on_bar_close",
+                    "timeframe": timeframe,
+                    "priceSource": "close",
+                    "allowIntrabarRiskExit": True,
+                    "allowIntrabarProfitUpdate": False,
+                },
+                "layers": {"risk": [risk_rule], "profit": profit_rules, "state": []},
                 "arbitration": {
                     "decisionPolicy": "highest_priority",
                     "profitLayerMayOnlyTightenRisk": True,
