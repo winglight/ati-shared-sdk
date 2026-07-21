@@ -63,12 +63,12 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
     "ee_template.atr_rr": EETemplate(
         template_id="ee_template.atr_rr",
         rules=("hard_stop.atr_multiple", "take_profit.rr"),
-        params={"atrPeriod": 14, "atrMultiplier": 2.0, "riskRatio": 2.0},
+        params={"atrPeriod": 14, "atrMultiple": 2.0, "riskRatio": 2.0},
     ),
     "ee_template.trail_atr_rr": EETemplate(
         template_id="ee_template.trail_atr_rr",
         rules=("hard_stop.atr_multiple", "take_profit.rr", "trailing_stop.atr"),
-        params={"atrPeriod": 14, "atrMultiplier": 2.0, "riskRatio": 2.0, "activateAtRR": 1.0},
+        params={"atrPeriod": 14, "atrMultiple": 2.0, "riskRatio": 2.0, "activateAtRR": 1.0},
     ),
     "ee_template.scalping_fixed_rr": EETemplate(
         template_id="ee_template.scalping_fixed_rr",
@@ -355,7 +355,7 @@ def build_exit_scenario_ee_spec(
     fixed_stop_points: float = 40.0,
     risk_ratio: float = 2.0,
     atr_period: int = 14,
-    atr_multiplier: float = 2.0,
+    atr_multiple: float = 2.0,
     activate_at_rr: float = 1.0,
 ) -> ExitEngineSpec:
     """Compile a built-in research exit scenario into the canonical EE V2 contract."""
@@ -369,8 +369,8 @@ def build_exit_scenario_ee_spec(
         raise ValueError("riskRatio must be greater than 0")
     if atr_period <= 0:
         raise ValueError("atrPeriod must be greater than 0")
-    if atr_multiplier <= 0:
-        raise ValueError("atrMultiplier must be greater than 0")
+    if atr_multiple <= 0:
+        raise ValueError("atrMultiple must be greater than 0")
     if activate_at_rr < 0:
         raise ValueError("activateAtRR must be greater than or equal to 0")
 
@@ -382,9 +382,7 @@ def build_exit_scenario_ee_spec(
             "type": "hardStop",
             "enabled": True,
             "params": {
-                "mode": "fixed_points",
                 "value": float(fixed_stop_points),
-                "unit": "points",
                 "orderType": "stop_market",
                 "triggerMode": "realtime_price",
             },
@@ -396,10 +394,8 @@ def build_exit_scenario_ee_spec(
             "type": "hardStop",
             "enabled": True,
             "params": {
-                "mode": "atr_multiple",
-                "value": float(atr_multiplier),
+                "value": float(atr_multiple),
                 "atrPeriod": int(atr_period),
-                "unit": "atr",
                 "orderType": "stop_market",
                 "triggerMode": "realtime_price",
             },
@@ -412,7 +408,6 @@ def build_exit_scenario_ee_spec(
             "type": "takeProfit",
             "enabled": True,
             "params": {
-                "mode": "risk_reward",
                 "rr": float(risk_ratio),
                 "action": "exit_position",
                 "orderType": "limit",
@@ -429,7 +424,7 @@ def build_exit_scenario_ee_spec(
                 "enabled": True,
                 "params": {
                     "atrPeriod": int(atr_period),
-                    "atrMultiplier": float(atr_multiplier),
+                    "atrMultiple": float(atr_multiple),
                     "activateAtRR": float(activate_at_rr),
                     "monotonic": True,
                     "triggerMode": "bar_close_confirmed",
@@ -560,6 +555,7 @@ def _validate_exit_engine_spec(spec: StrategySpecDocument, issues: list[SpecVali
         issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.schemaVersion", message="unsupported exit engine schemaVersion"))
     rules = _iter_ee_rules(ee)
     _validate_supported_ee_rules(rules, issues)
+    _validate_canonical_ee_rule_params(rules, issues)
     _validate_timeframes(spec, ee, rules, issues)
     _validate_initial_risk(rules, issues)
     _validate_profit_monotonic(ee, rules, issues)
@@ -581,6 +577,61 @@ def _validate_supported_ee_rules(rules: list[EERuleSpec], issues: list[SpecValid
             continue
         if template["layer"] != rule.layer:
             issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}", message=f"EE rule belongs to {template['layer']} layer"))
+
+
+def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    semantic_aliases = {
+        "hard_stop.fixed_points": {"points", "stopDistancePoints", "hardStopPoints"},
+        "hard_stop.atr_multiple": {"atrMultiplier", "atr_multiple", "multiplier"},
+        "take_profit.rr": {"riskRatio", "riskRewardRatio", "risk_reward_ratio", "rMultiple", "r_multiple"},
+        "trailing_stop.atr": {"atrMultiplier", "atr_multiplier", "multiplier"},
+    }
+    required_positive = {
+        "hard_stop.fixed_points": "value",
+        "hard_stop.percent": "value",
+        "hard_stop.atr_multiple": "value",
+        "take_profit.rr": "rr",
+        "trailing_stop.atr": "atrMultiple",
+    }
+    for rule in (item for item in rules if item.enabled):
+        path = f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}.params"
+        aliases = sorted(key for key in semantic_aliases.get(rule.rule_id, set()) if key in rule.params)
+        if aliases:
+            issues.append(
+                SpecValidationIssue(
+                    severity="error",
+                    path=path,
+                    message=f"non-canonical EE parameter(s): {', '.join(aliases)}",
+                )
+            )
+        required_key = required_positive.get(rule.rule_id)
+        if required_key is None:
+            continue
+        try:
+            value = float(rule.params.get(required_key))
+        except (TypeError, ValueError):
+            value = 0.0
+        if value <= 0:
+            issues.append(
+                SpecValidationIssue(
+                    severity="error",
+                    path=f"{path}.{required_key}",
+                    message=f"{rule.rule_id} requires positive canonical parameter {required_key}",
+                )
+            )
+        if rule.rule_id == "trailing_stop.atr":
+            try:
+                activate_at_rr = float(rule.params.get("activateAtRR"))
+            except (TypeError, ValueError):
+                activate_at_rr = -1.0
+            if activate_at_rr < 0:
+                issues.append(
+                    SpecValidationIssue(
+                        severity="error",
+                        path=f"{path}.activateAtRR",
+                        message="trailing_stop.atr requires canonical activateAtRR greater than or equal to 0",
+                    )
+                )
 
 
 def _validate_timeframes(spec: StrategySpecDocument, ee: ExitEngineSpec, rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:

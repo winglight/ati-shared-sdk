@@ -127,16 +127,15 @@ def extract_ee_atr_period(ee_spec: ExitEngineSpec) -> int:
     if strategy_spec is None:
         return 14
     for rule in [*strategy_spec.layers.risk, *strategy_spec.layers.profit, *strategy_spec.layers.state]:
-        for key in ("atrPeriod", "period", "lookback"):
-            value = rule.params.get(key)
-            if value is None:
-                continue
-            try:
-                parsed = int(value)
-            except (TypeError, ValueError):
-                continue
-            if parsed > 0:
-                return parsed
+        value = rule.params.get("atrPeriod")
+        if value is None:
+            continue
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0:
+            return parsed
     return 14
 
 
@@ -638,8 +637,6 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
     if not rule.enabled:
         return None
     params = rule.params
-    rule_mode = str(params.get("mode") or "").strip()
-    rule_unit = str(params.get("unit") or "").strip()
     if rule.rule_id == "hard_stop.reference_price":
         reference = context.risk.effective_stop_price or context.risk.initial_stop_price
         if reference is None:
@@ -661,12 +658,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         if crossed:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 99, "reference_stop_crossed", target_price=stop, order_type=rule.params.get("orderType"), extra_explanation={"effectiveStopPrice": stop, "initialRiskPoints": risk_points})
         return _move_stop_if_tighter(spec, context, rule, stop, "risk", 65)
-    is_hard_stop = rule.rule_id in {"hard_stop.fixed_points", "hard_stop.percent", "hard_stop.atr_multiple"}
-    is_atr_hard_stop = is_hard_stop and (rule.rule_id == "hard_stop.atr_multiple" or rule_mode in {"atr", "atr_multiple"} or rule_unit == "atr")
-    is_percent_hard_stop = is_hard_stop and (rule.rule_id == "hard_stop.percent" or rule_mode in {"percent", "pct"} or rule_unit in {"percent", "pct"})
-    is_fixed_hard_stop = is_hard_stop and not is_atr_hard_stop and not is_percent_hard_stop
-    if is_fixed_hard_stop:
-        value = float(params.get("value") or params.get("points") or 0)
+    if rule.rule_id == "hard_stop.fixed_points":
+        value = float(params.get("value") or 0)
         if value <= 0:
             return None
         raw_stop = context.position.entry_price - value if context.position.side == "long" else context.position.entry_price + value
@@ -695,8 +688,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 },
             )
         return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
-    if is_percent_hard_stop:
-        percent = _first_positive_float_param(params, "percent", "pct", "value")
+    if rule.rule_id == "hard_stop.percent":
+        percent = _first_positive_float_param(params, "value")
         if percent <= 0:
             return None
         risk_points = abs(context.position.entry_price * percent)
@@ -729,14 +722,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 },
             )
         return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
-    if is_atr_hard_stop and market.atr is not None:
-        multiplier = _first_positive_float_param(
-            params,
-            "atrMultiplier",
-            "atrMultiple",
-            "multiplier",
-            "value",
-        )
+    if rule.rule_id == "hard_stop.atr_multiple" and market.atr is not None:
+        multiplier = _first_positive_float_param(params, "value")
         if multiplier <= 0:
             return None
         risk_points = market.atr * multiplier
@@ -758,7 +745,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 target_price=stop,
                 order_type=params.get("orderType"),
                 extra_explanation={
-                    "atrMultiplier": multiplier,
+                    "atrMultiple": multiplier,
                     "atr": market.atr,
                     "hardStopPoints": risk_points,
                     "rawHardStopPoints": risk_points,
@@ -979,13 +966,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         if not _rule_trigger_due(spec, rule, market):
             return None
         activate = float(params.get("activateAtRR") or 0)
-        multiplier = _first_positive_float_param(
-            params,
-            "atrMultiplier",
-            "atrMultiple",
-            "multiplier",
-            "value",
-        )
+        multiplier = _first_positive_float_param(params, "atrMultiple")
         # A trailing stop is armed by the best favourable excursion, not by
         # the last price.  A bar can reach the activation RR and retrace
         # before the next evaluation; using current_rr in that case silently
@@ -1005,28 +986,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
             stop_decision = _move_stop_if_tighter(spec, context, rule, stop, "profit", 30)
             if stop_decision is not None:
                 return stop_decision
-            if context.risk.current_take_profit_price is None:
-                return None
-            take_profit = watermark + market.atr * multiplier if context.position.side == "long" else watermark - market.atr * multiplier
-            return _move_take_profit_if_tighter(
-                spec,
-                context,
-                rule,
-                take_profit,
-                "profit",
-                29,
-                "trail_take_profit",
-                {
-                    "activateAtRR": activate,
-                    "activationRR": mfe_rr,
-                    "activationMetric": "mfe_rr",
-                    "atr": market.atr,
-                    "atrMultiplier": multiplier,
-                    "watermark": watermark,
-                    "trailingTakeProfitPrice": take_profit,
-                    "takeProfitRole": "trailing_target",
-                },
-            )
+            return None
     if rule.rule_id == "partial_take_profit.rr_ladder":
         if not _rule_trigger_due(spec, rule, market):
             return None
