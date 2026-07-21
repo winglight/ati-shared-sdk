@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -386,6 +388,24 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
         }
     },
 }
+
+# A deterministic protocol fingerprint identifies the workflow contract loaded
+# by every Strategy Studio process.  The main service and worker pool exchange
+# this value before dispatch, so a process that still has an older contract in
+# memory is replaced instead of validating/executing with different semantics.
+STRATEGY_STUDIO_NODE_OUTPUT_CONTRACT_BY_TYPE = _NODE_OUTPUT_CONTRACT_BY_TYPE
+STRATEGY_STUDIO_NODE_INPUT_CONTRACTS_BY_TYPE = _NODE_INPUT_CONTRACTS_BY_TYPE
+STRATEGY_STUDIO_WORKFLOW_CONTRACT_VERSION = "sha256:" + hashlib.sha256(
+    json.dumps(
+        {
+            "outputs": STRATEGY_STUDIO_NODE_OUTPUT_CONTRACT_BY_TYPE,
+            "inputs": STRATEGY_STUDIO_NODE_INPUT_CONTRACTS_BY_TYPE,
+        },
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
 
 
 def strategy_studio_node_output_contract(node_type: str) -> dict[str, Any]:
