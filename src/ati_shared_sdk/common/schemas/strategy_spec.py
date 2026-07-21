@@ -366,7 +366,10 @@ class StrategySpecDocument(BaseModel):
     exit_engine_spec: ExitEngineSpec | None = Field(default=None, alias="exitEngineSpec")
     order_spec: OrderSpec = Field(default_factory=OrderSpec, alias="orderSpec")
     simulation_spec: SimulationSpec = Field(default_factory=SimulationSpec, alias="simulationSpec")
-    runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(default=None, alias="runtimeSemanticsSpec")
+    runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(
+        default=None,
+        alias="runtimeSemanticsSpec",
+    )
     execution_wiring_spec: ExecutionWiringSpec = Field(
         default_factory=ExecutionWiringSpec,
         alias="executionWiringSpec",
