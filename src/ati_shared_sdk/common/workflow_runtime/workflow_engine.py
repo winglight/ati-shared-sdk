@@ -3888,12 +3888,13 @@ class StrategyStudioWorkflowEngine:
 
         scope = str(node.config.get("scope") or "").strip()
         rule_type = str(node.config.get("type") or node.config.get("ruleType") or "").strip()
-        if not scope or not rule_type:
-            raise RuntimeError("Runtime risk rule requires node config `scope` and `type`.")
+        rule_id = str(node.config.get("ruleId") or node.config.get("rule_id") or "").strip()
+        if not rule_id or not scope or not rule_type:
+            raise RuntimeError("Runtime risk rule requires node config `ruleId`, `scope`, and `type`.")
         raw_params = node.config.get("params") or node.config.get("config") or {}
         params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
         rule = {
-            "ruleId": node.config.get("ruleId") or node.config.get("rule_id") or rule_type,
+            "ruleId": rule_id,
             "type": rule_type,
             "params": params,
         }

@@ -48,8 +48,10 @@ from .strategy_spec import (
     StrategySpecDocument,
     StrategySpecMetadata,
     build_subscription_item_id,
+    build_strategy_spec_identity,
     canonical_strategy_spec_payload,
     compute_strategy_spec_hash,
+    is_opaque_strategy_spec_identity,
 )
 
 __all__ = [
@@ -96,6 +98,8 @@ __all__ = [
     "StrategySpecRuntimeProfile",
     "TradeSignal",
     "build_subscription_item_id",
+    "build_strategy_spec_identity",
     "canonical_strategy_spec_payload",
     "compute_strategy_spec_hash",
+    "is_opaque_strategy_spec_identity",
 ]

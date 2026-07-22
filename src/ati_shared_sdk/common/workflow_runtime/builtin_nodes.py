@@ -459,7 +459,7 @@ class RiskRuntimeRuleNode(_RunnerBackedNode):
         description="用节点配置表达单条 risk.v2 规则，并通过共享 runtime risk 语义执行 allow/degrade/block。",
         inputKeys=["decision"],
         optionalInputKeys=["market", "account", "context"],
-        configSchema={"required": ["scope", "type"]},
+        configSchema={"required": ["ruleId", "scope", "type"]},
         uiSchema={"fields": [
             {"name": "scope", "component": "text"},
             {"name": "type", "component": "text"},

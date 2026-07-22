@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Literal
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
@@ -29,6 +31,27 @@ def canonical_strategy_spec_payload(spec: "StrategySpecDocument") -> str:
 
 def compute_strategy_spec_hash(spec: "StrategySpecDocument") -> str:
     return hashlib.sha256(canonical_strategy_spec_payload(spec).encode("utf-8")).hexdigest()
+
+
+def build_strategy_spec_identity(workflow_id: str, spec_kind: str) -> str:
+    """Build an opaque, stable identity without encoding runtime behavior."""
+    normalized_workflow_id = str(workflow_id or "").strip()
+    normalized_kind = str(spec_kind or "").strip().lower()
+    if not normalized_workflow_id or normalized_kind not in {"risk", "ee", "order", "simulation"}:
+        raise ValueError("workflow_id and a supported spec_kind are required")
+    return f"{normalized_kind}-spec-{uuid5(NAMESPACE_URL, f'algo-trader:strategy-spec:{normalized_workflow_id}:{normalized_kind}')}"
+
+
+_SPEC_IDENTITY_PATTERN = re.compile(
+    r"^(risk|ee|order|simulation)-spec-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+
+def is_opaque_strategy_spec_identity(value: Any, spec_kind: str) -> bool:
+    """Return whether value is a supported opaque top-level SPEC identity."""
+    normalized_kind = str(spec_kind or "").strip().lower()
+    match = _SPEC_IDENTITY_PATTERN.fullmatch(str(value or "").strip().lower())
+    return bool(match and match.group(1) == normalized_kind)
 
 
 class StrategySpecMetadata(BaseModel):
@@ -145,7 +168,7 @@ class StageGraphSpec(BaseModel):
 class RiskRuleSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    rule_id: str = Field(alias="ruleId")
+    rule_id: str = Field(alias="ruleId", min_length=1)
     scope: Literal["strategy", "asset", "global"]
     symbol: str | None = None
     config: dict[str, Any] = Field(default_factory=dict)
@@ -171,7 +194,7 @@ class RiskManagementSpec(BaseModel):
 class EERuleSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    rule_id: str = Field(alias="ruleId")
+    rule_id: str = Field(alias="ruleId", min_length=1)
     layer: Literal["risk", "profit", "state"]
     type: str
     enabled: bool = True
@@ -274,15 +297,46 @@ class OrderSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
     schema_version: str | None = Field(default=None, alias="schemaVersion")
+    order_spec_id: str | None = Field(default=None, alias="orderSpecId", min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_id(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        migrated = dict(value)
+        legacy_id = migrated.pop("id", None)
+        if not migrated.get("orderSpecId") and not migrated.get("order_spec_id") and legacy_id:
+            migrated["orderSpecId"] = legacy_id
+        return migrated
+
+
+class SimulationProfileSpec(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    profile_id: str = Field(alias="profileId", min_length=1)
+    simulation_type: str | None = Field(default=None, alias="simulationType", min_length=1)
 
 
 class SimulationSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
     schema_version: str | None = Field(default=None, alias="schemaVersion")
+    simulation_spec_id: str | None = Field(default=None, alias="simulationSpecId", min_length=1)
     enabled: bool = False
     mode: str = "shadow"
     enforcement_mode: str = Field(default="shadow", alias="enforcementMode")
+    default_profile_id: str | None = Field(default=None, alias="defaultProfileId", min_length=1)
+    profiles: list[SimulationProfileSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_profile_identity_references(self) -> "SimulationSpec":
+        profile_ids = [profile.profile_id for profile in self.profiles]
+        if len(profile_ids) != len(set(profile_ids)):
+            raise ValueError("simulation profileId values must be unique")
+        if self.default_profile_id and self.default_profile_id not in set(profile_ids):
+            raise ValueError("defaultProfileId must reference an existing profileId")
+        return self
 
 
 class StatefulFeatureRuntimeSpec(BaseModel):
@@ -390,3 +444,49 @@ class StrategySpecDocument(BaseModel):
         alias="executionWiringSpec",
     )
     spec_hash: str | None = Field(default=None, alias="specHash")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _assign_stable_spec_identities(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        normalized = dict(value)
+        metadata = normalized.get("metadata")
+        if not isinstance(metadata, dict):
+            return normalized
+        workflow_id = metadata.get("workflowId") or metadata.get("workflow_id")
+        if not workflow_id:
+            return normalized
+        field_specs = (
+            ("riskManagementSpec", "risk_management_spec", "riskSpecId", "risk"),
+            ("exitEngineSpec", "exit_engine_spec", "eeSpecId", "ee"),
+            ("orderSpec", "order_spec", "orderSpecId", "order"),
+            ("simulationSpec", "simulation_spec", "simulationSpecId", "simulation"),
+        )
+        for alias, name, identity_field, kind in field_specs:
+            source_key = alias if alias in normalized else name
+            raw_spec = normalized.get(source_key)
+            if raw_spec is None and kind == "ee":
+                continue
+            spec = dict(raw_spec) if isinstance(raw_spec, dict) else {}
+            if kind == "order" and not spec.get(identity_field):
+                legacy_id = spec.pop("id", None)
+                if legacy_id:
+                    spec[identity_field] = legacy_id
+            if not is_opaque_strategy_spec_identity(spec.get(identity_field), kind):
+                spec[identity_field] = build_strategy_spec_identity(str(workflow_id), kind)
+            normalized[source_key] = spec
+        return normalized
+
+    @model_validator(mode="after")
+    def _ensure_stable_spec_identities(self) -> "StrategySpecDocument":
+        workflow_id = self.metadata.workflow_id
+        if not is_opaque_strategy_spec_identity(self.risk_management_spec.risk_spec_id, "risk"):
+            self.risk_management_spec.risk_spec_id = build_strategy_spec_identity(workflow_id, "risk")
+        if self.exit_engine_spec is not None and not is_opaque_strategy_spec_identity(self.exit_engine_spec.ee_spec_id, "ee"):
+            self.exit_engine_spec.ee_spec_id = build_strategy_spec_identity(workflow_id, "ee")
+        if not is_opaque_strategy_spec_identity(self.order_spec.order_spec_id, "order"):
+            self.order_spec.order_spec_id = build_strategy_spec_identity(workflow_id, "order")
+        if not is_opaque_strategy_spec_identity(self.simulation_spec.simulation_spec_id, "simulation"):
+            self.simulation_spec.simulation_spec_id = build_strategy_spec_identity(workflow_id, "simulation")
+        return self
