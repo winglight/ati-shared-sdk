@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price, resolve_min_price_increment
+from ati_shared_sdk.common.risk_ee_spec import resolve_hard_stop_rule_id
 from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec
 
 SUPPORTED_EE_RULE_IDS: frozenset[str] = frozenset(
@@ -63,6 +64,7 @@ class EERiskState(BaseModel):
     initial_stop_price: float | None = Field(default=None, alias="initialStopPrice")
     initial_risk_points: float | None = Field(default=None, alias="initialRiskPoints")
     current_stop_price: float | None = Field(default=None, alias="currentStopPrice")
+    current_stop_rule_id: str | None = Field(default=None, alias="currentStopRuleId")
     current_take_profit_price: float | None = Field(default=None, alias="currentTakeProfitPrice")
     effective_stop_price: float | None = Field(default=None, alias="effectiveStopPrice")
     current_rr: float = Field(default=0.0, alias="currentRR")
@@ -474,7 +476,7 @@ def _existing_stop_exit_candidate(
         context,
         "EXIT_POSITION",
         "risk",
-        None,
+        context.risk.current_stop_rule_id,
         95,
         "current_stop_crossed",
         target_price=float(stop_price),
@@ -482,6 +484,7 @@ def _existing_stop_exit_candidate(
             "stopThresholdPrice": float(stop_price),
             "breachPoints": abs(market.price - float(stop_price)),
             "sourceStop": "currentStopPrice",
+            "sourceStopRuleId": context.risk.current_stop_rule_id,
         },
     )
 
@@ -637,6 +640,9 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
     if not rule.enabled:
         return None
     params = rule.params
+    effective_hard_stop_rule_id = resolve_hard_stop_rule_id(rule.rule_id, params)
+    if rule.rule_id.startswith("hard_stop.") and effective_hard_stop_rule_id is None:
+        return None
     if rule.rule_id == "hard_stop.reference_price":
         reference = context.risk.effective_stop_price or context.risk.initial_stop_price
         if reference is None:
@@ -658,7 +664,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         if crossed:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 99, "reference_stop_crossed", target_price=stop, order_type=rule.params.get("orderType"), extra_explanation={"effectiveStopPrice": stop, "initialRiskPoints": risk_points})
         return _move_stop_if_tighter(spec, context, rule, stop, "risk", 65)
-    if rule.rule_id == "hard_stop.fixed_points":
+    if effective_hard_stop_rule_id == "hard_stop.fixed_points":
         value = float(params.get("value") or 0)
         if value <= 0:
             return None
@@ -674,7 +680,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 context,
                 "EXIT_POSITION",
                 "risk",
-                rule.rule_id,
+                effective_hard_stop_rule_id,
                 90,
                 "hard_stop_crossed",
                 target_price=stop,
@@ -687,8 +693,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     **_price_increment_explanation(context),
                 },
             )
-        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
-    if rule.rule_id == "hard_stop.percent":
+        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60, rule_id=effective_hard_stop_rule_id)
+    if effective_hard_stop_rule_id == "hard_stop.percent":
         percent = _first_positive_float_param(params, "value")
         if percent <= 0:
             return None
@@ -707,7 +713,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 context,
                 "EXIT_POSITION",
                 "risk",
-                rule.rule_id,
+                effective_hard_stop_rule_id,
                 90,
                 "percent_hard_stop_crossed",
                 target_price=stop,
@@ -721,8 +727,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     **_price_increment_explanation(context),
                 },
             )
-        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
-    if rule.rule_id == "hard_stop.atr_multiple" and market.atr is not None:
+        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60, rule_id=effective_hard_stop_rule_id)
+    if effective_hard_stop_rule_id == "hard_stop.atr_multiple" and market.atr is not None:
         multiplier = _first_positive_float_param(params, "value")
         if multiplier <= 0:
             return None
@@ -739,7 +745,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 context,
                 "EXIT_POSITION",
                 "risk",
-                rule.rule_id,
+                effective_hard_stop_rule_id,
                 90,
                 "atr_hard_stop_crossed",
                 target_price=stop,
@@ -754,7 +760,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     **_price_increment_explanation(context),
                 },
             )
-        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
+        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60, rule_id=effective_hard_stop_rule_id)
     if rule.rule_id == "max_unrealized_loss.points":
         if not _rule_trigger_due(spec, rule, market):
             return None
@@ -1100,7 +1106,16 @@ def _select_ee_candidate(context: EEContext, candidates: list[EEDecision]) -> EE
     return sorted(candidates, key=lambda item: item.source.priority, reverse=True)[0]
 
 
-def _move_stop_if_tighter(spec: ExitEngineSpec, context: EEContext, rule: EERuleSpec, stop: float, layer: Literal["risk", "profit"], priority: int) -> EEDecision | None:
+def _move_stop_if_tighter(
+    spec: ExitEngineSpec,
+    context: EEContext,
+    rule: EERuleSpec,
+    stop: float,
+    layer: Literal["risk", "profit"],
+    priority: int,
+    *,
+    rule_id: str | None = None,
+) -> EEDecision | None:
     raw_stop = stop
     stop = _normalize_stop_price(context, raw_stop)
     explanation = {
@@ -1115,7 +1130,7 @@ def _move_stop_if_tighter(spec: ExitEngineSpec, context: EEContext, rule: EERule
             context,
             "PLACE_STOP",
             layer,
-            rule.rule_id,
+            rule_id or rule.rule_id,
             priority,
             "initial_stop",
             target_price=stop,
@@ -1129,7 +1144,7 @@ def _move_stop_if_tighter(spec: ExitEngineSpec, context: EEContext, rule: EERule
             context,
             "MOVE_STOP",
             layer,
-            rule.rule_id,
+            rule_id or rule.rule_id,
             priority,
             "tighten_stop",
             target_price=stop,
@@ -1287,6 +1302,7 @@ def _decision(
 def _post_update_context(context: EEContext, decision: EEDecision) -> None:
     if decision.action.target_price is not None and decision.action.type in {"PLACE_STOP", "MOVE_STOP"}:
         context.risk.current_stop_price = decision.action.target_price
+        context.risk.current_stop_rule_id = decision.source.rule_id
     if decision.action.target_price is not None and decision.action.type in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
         context.risk.current_take_profit_price = decision.action.target_price
     if decision.source.rule_id:
