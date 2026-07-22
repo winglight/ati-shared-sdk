@@ -267,9 +267,9 @@ class ExitEngineSpec(BaseModel):
     def require_strategy_ee_or_declared_legacy_compatibility(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
-        # EE v2 originally stored the Trail ATR reward ratio only on the
-        # companion takeProfit rule.  Materialize it on trailingStop while
-        # parsing so every runtime sees the same composite SL/TP contract.
+        # Older EE v2 payloads did not expose a separate post-activation
+        # Trail ATR reward ratio. Seed the new explicit field once from the
+        # former take-profit value; subsequent edits keep both rules independent.
         migrated = copy.deepcopy(value)
         strategy = migrated.get("strategyEESpec", migrated.get("strategy_ee_spec"))
         if isinstance(strategy, dict):
