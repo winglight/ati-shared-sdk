@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from ati_shared_sdk.common.risk_runtime import SUPPORTED_RUNTIME_RISK_RULE_TYPES
 from ati_shared_sdk.common.schemas.strategy_spec import (
@@ -189,7 +189,7 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
         template_id="ee_template.breakout_partial_profit",
         rules=("hard_stop.atr_multiple", "take_profit.rr", "partial_take_profit.rr_ladder", "break_even.after_rr", "trailing_stop.atr"),
         params={
-            "hardStopAtr": 1.8,
+            "hardStopAtr": 2.5,
             "takeProfitRR": 2.0,
             "partialLevels": [{"atRR": 1.25, "closePercent": 0.33}, {"atRR": 2.0, "closePercent": 0.33}],
             "breakEvenAtRR": 1.0,
@@ -520,6 +520,7 @@ def build_exit_scenario_ee_spec(
                 "params": {
                     "atrPeriod": int(atr_period),
                     "atrMultiple": float(atr_multiple),
+                    "riskRatio": float(risk_ratio),
                     "activateAtRR": float(activate_at_rr),
                     "monotonic": True,
                     "triggerMode": "bar_close_confirmed",
@@ -672,7 +673,7 @@ def _validate_exit_engine_spec(spec: StrategySpecDocument, issues: list[SpecVali
     _validate_timeframes(spec, ee, rules, issues)
     _validate_initial_risk(rules, issues)
     _validate_profit_monotonic(ee, rules, issues)
-    _validate_trailing_atr_take_profit_dependency(rules, issues)
+    _validate_trailing_atr_rr_contract(rules, issues)
 
 
 def _validate_order_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
@@ -759,6 +760,18 @@ def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[Spe
             )
         if semantic == "trailing_stop.atr":
             try:
+                risk_ratio = float(rule.params.get("riskRatio"))
+            except (TypeError, ValueError):
+                risk_ratio = 0.0
+            if risk_ratio <= 0:
+                issues.append(
+                    SpecValidationIssue(
+                        severity="error",
+                        path=f"{path}.riskRatio",
+                        message="trailing_stop.atr requires positive canonical riskRatio",
+                    )
+                )
+            try:
                 activate_at_rr = float(rule.params.get("activateAtRR"))
             except (TypeError, ValueError):
                 activate_at_rr = -1.0
@@ -820,19 +833,73 @@ def _validate_profit_monotonic(ee: ExitEngineSpec, rules: list[EERuleSpec], issu
             issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.profit.{rule.rule_id}.params.monotonic", message="trailing stop must be monotonic"))
 
 
-def _validate_trailing_atr_take_profit_dependency(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
-    has_trailing_atr = any(rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr" for rule in rules)
-    if not has_trailing_atr:
-        return
-    has_take_profit = any(
-        rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) in {"take_profit.rr", "take_profit.percent"}
-        for rule in rules
+def _validate_trailing_atr_rr_contract(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    trailing_rule = next(
+        (rule for rule in rules if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr"),
+        None,
     )
-    if not has_take_profit:
+    if trailing_rule is None:
+        return
+    take_profit_rule = next(
+        (rule for rule in rules if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.rr"),
+        None,
+    )
+    hard_stop_rule = next(
+        (rule for rule in rules if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "hard_stop.atr_multiple"),
+        None,
+    )
+    if take_profit_rule is None:
         issues.append(
             SpecValidationIssue(
                 severity="error",
                 path="exitEngineSpec.strategyEESpec.layers.profit.trailing_stop.atr",
-                message="trailing ATR requires an enabled take profit rule to define the initial TP target",
+                message="trailing ATR requires an enabled take profit rule using take_profit.rr",
             )
         )
+    if hard_stop_rule is None:
+        issues.append(
+            SpecValidationIssue(
+                severity="error",
+                path="exitEngineSpec.strategyEESpec.layers.risk.trailing_stop.atr",
+                message="trailing ATR requires an enabled hard_stop.atr_multiple companion rule",
+            )
+        )
+    trailing_rr = _positive_float(trailing_rule.params.get("riskRatio"))
+    trailing_atr = _positive_float(trailing_rule.params.get("atrMultiple"))
+    if take_profit_rule is not None:
+        take_profit_rr = _positive_float(take_profit_rule.params.get("rr"))
+        if trailing_rr > 0 and take_profit_rr > 0 and abs(trailing_rr - take_profit_rr) > 1e-12:
+            issues.append(SpecValidationIssue(
+                severity="error",
+                path=f"exitEngineSpec.strategyEESpec.layers.profit.{take_profit_rule.rule_id}.params.rr",
+                message="take_profit.rr must equal trailing_stop.atr riskRatio",
+            ))
+    if hard_stop_rule is not None:
+        hard_stop_atr = _positive_float(hard_stop_rule.params.get("value"))
+        if trailing_atr > 0 and hard_stop_atr > 0 and abs(trailing_atr - hard_stop_atr) > 1e-12:
+            issues.append(SpecValidationIssue(
+                severity="error",
+                path=f"exitEngineSpec.strategyEESpec.layers.risk.{hard_stop_rule.rule_id}.params.value",
+                message="hard_stop.atr_multiple value must equal trailing_stop.atr atrMultiple",
+            ))
+
+
+def _positive_float(value: Any) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return parsed if parsed > 0 else 0.0
+
+
+def resolve_trailing_atr_rr_contract(ee: ExitEngineSpec) -> tuple[float, float] | None:
+    """Return canonical ``(atr_multiple, risk_ratio)`` for an enabled Trail ATR rule."""
+    if ee.strategy_ee_spec is None:
+        return None
+    for rule in ee.strategy_ee_spec.layers.profit:
+        if not rule.enabled or resolve_ee_rule_semantic(rule.type, rule.params) != "trailing_stop.atr":
+            continue
+        atr_multiple = _positive_float(rule.params.get("atrMultiple"))
+        risk_ratio = _positive_float(rule.params.get("riskRatio"))
+        return (atr_multiple, risk_ratio) if atr_multiple > 0 and risk_ratio > 0 else None
+    return None

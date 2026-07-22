@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price, resolve_min_price_increment
-from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
+from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic, resolve_trailing_atr_rr_contract
 from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec
 
 SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
@@ -733,6 +733,9 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
     if semantic == "hard_stop.atr_multiple" and market.atr is not None:
         multiplier = _first_positive_float_param(params, "value")
+        trailing_contract = resolve_trailing_atr_rr_contract(spec)
+        if trailing_contract is not None:
+            multiplier = trailing_contract[0]
         if multiplier <= 0:
             return None
         risk_points = market.atr * multiplier
@@ -898,6 +901,9 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         if not _rule_trigger_due(spec, rule, market):
             return None
         rr = float(params.get("rr") or 0)
+        trailing_contract = resolve_trailing_atr_rr_contract(spec)
+        if trailing_contract is not None:
+            rr = trailing_contract[1]
         if rr > 0:
             target_price = _price_at_profit_points(
                 context,
