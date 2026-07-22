@@ -23,6 +23,7 @@ class BrokerSwitchStoreKeys:
     current: str = "broker_adapter_switch:current"
     operation_prefix: str = "broker_adapter_switch:operation:"
     idempotency_prefix: str = "broker_adapter_switch:idempotency:"
+    execution_mode_prefix: str = "broker_runner:execution_mode:"
 
 
 _COMPARE_DELETE = """
@@ -102,6 +103,61 @@ class BrokerSwitchStore:
                 self.keys.selection,
                 previous or "",
                 target,
+            )
+        )
+
+    def execution_mode_key(self, profile_id: str) -> str:
+        normalized = str(profile_id).strip()
+        if not normalized:
+            raise BrokerSwitchStoreError(
+                "broker_execution_mode_profile_required",
+                "Broker execution-mode profile id is required",
+            )
+        return f"{self.keys.execution_mode_prefix}{normalized}"
+
+    async def read_execution_mode(self, profile_id: str) -> str | None:
+        key = self.execution_mode_key(profile_id)
+        value = self._decode(await (await self._client()).get(key))
+        if value is None:
+            return None
+        normalized = value.strip()
+        if normalized not in {"dry_run", "read_only", "provider_api"}:
+            raise BrokerSwitchStoreError(
+                "broker_execution_mode_invalid",
+                f"Persisted execution mode is invalid for {profile_id}",
+            )
+        return normalized
+
+    async def compare_and_set_execution_mode(
+        self, profile_id: str, previous: str | None, target: str
+    ) -> bool:
+        normalized = str(target).strip()
+        if normalized not in {"dry_run", "read_only", "provider_api"}:
+            raise BrokerSwitchStoreError(
+                "broker_execution_mode_invalid",
+                f"Unsupported execution mode: {target}",
+            )
+        client = await self._client()
+        return bool(
+            await client.eval(
+                _COMPARE_SET,
+                1,
+                self.execution_mode_key(profile_id),
+                previous or "",
+                normalized,
+            )
+        )
+
+    async def compare_and_delete_execution_mode(
+        self, profile_id: str, expected: str
+    ) -> bool:
+        client = await self._client()
+        return bool(
+            await client.eval(
+                _COMPARE_DELETE,
+                1,
+                self.execution_mode_key(profile_id),
+                str(expected).strip(),
             )
         )
 

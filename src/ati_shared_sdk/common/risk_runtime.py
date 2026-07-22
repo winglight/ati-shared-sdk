@@ -42,6 +42,15 @@ SUPPORTED_RUNTIME_RISK_RULE_SCOPES: dict[str, frozenset[str]] = {
     "pending_order_reference_invalidation": frozenset({"pendingOrder"}),
     "cooldown_after_realized_loss": frozenset({"preEntry"}),
     "period_loss_budget": frozenset({"account", "preEntry"}),
+    "equity_floor": frozenset({"account", "preEntry"}),
+    "period_loss_limit": frozenset({"account", "preEntry"}),
+    "period_profit_cap": frozenset({"account", "preEntry"}),
+    "period_profit_objective": frozenset({"account"}),
+    "best_period_ratio": frozenset({"account"}),
+    "minimum_active_periods": frozenset({"account"}),
+    "position_limit": frozenset({"order", "position"}),
+    "event_exposure_limit": frozenset({"preEntry", "order", "account"}),
+    "payout_cycle_gate": frozenset({"account"}),
 }
 SUPPORTED_RUNTIME_RISK_RULE_TYPES: frozenset[str] = frozenset(SUPPORTED_RUNTIME_RISK_RULE_SCOPES)
 
@@ -293,6 +302,24 @@ def evaluate_runtime_risk_rule(
         return evaluate_cooldown_after_realized_loss(rule_id, rule_type, scope, context, params)
     if scope in {"account", "preEntry"} and rule_type == "period_loss_budget":
         return evaluate_period_loss_budget(rule_id, rule_type, scope, context, params)
+    if scope in {"account", "preEntry"} and rule_type == "equity_floor":
+        return evaluate_equity_floor(rule_id, rule_type, scope, context, params)
+    if scope in {"account", "preEntry"} and rule_type == "period_loss_limit":
+        return evaluate_period_loss_limit(rule_id, rule_type, scope, context, params)
+    if scope in {"account", "preEntry"} and rule_type == "period_profit_cap":
+        return evaluate_period_profit_cap(rule_id, rule_type, scope, context, params)
+    if scope == "account" and rule_type == "period_profit_objective":
+        return evaluate_period_profit_objective(rule_id, rule_type, scope, context, params)
+    if scope == "account" and rule_type == "best_period_ratio":
+        return evaluate_best_period_ratio(rule_id, rule_type, scope, context, params)
+    if scope == "account" and rule_type == "minimum_active_periods":
+        return evaluate_minimum_active_periods(rule_id, rule_type, scope, context, params)
+    if scope in {"order", "position"} and rule_type == "position_limit":
+        return evaluate_position_limit(rule_id, rule_type, scope, context, params, default_quantity=default_quantity)
+    if scope in {"preEntry", "order", "account"} and rule_type == "event_exposure_limit":
+        return evaluate_event_exposure_limit(rule_id, rule_type, scope, context, params)
+    if scope == "account" and rule_type == "payout_cycle_gate":
+        return evaluate_payout_cycle_gate(rule_id, rule_type, scope, context, params)
     if scope == "preEntry" and rule_type == "daily_trade_limit":
         return evaluate_daily_trade_limit_rule(
             rule_id=rule_id,
@@ -655,6 +682,186 @@ def evaluate_period_loss_budget(rule_id: str, rule_type: str, scope: str, contex
     limit = coerce_float(params.get("maxLoss"), 0.0) or 0.0
     breached = limit > 0 and loss >= limit
     return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action="HALT_NEW_ENTRIES" if breached else "ALLOW", reason="period loss budget breached" if breached else "period loss budget passed", metrics={"period": params.get("period", "day"), "timezone": params.get("timezone", "America/New_York"), "realizedLoss": loss, "maxLoss": limit})
+
+
+def _first_context_float(context: Mapping[str, Any], *paths: str) -> float | None:
+    for path in paths:
+        value = coerce_float(_path_get(context, path))
+        if value is not None:
+            return value
+    return None
+
+
+def _classification(params: Mapping[str, Any]) -> str:
+    return str(params.get("classification") or "local_guard").strip().lower()
+
+
+def _not_evaluated_decision(
+    rule_id: str,
+    rule_type: str,
+    scope: str,
+    *,
+    reason: str,
+    metrics: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "ruleId": rule_id,
+        "type": rule_type,
+        "scope": scope,
+        "decision": "not_evaluated",
+        "action": "NONE",
+        "reason": reason,
+        "metrics": dict(metrics),
+    }
+
+
+def evaluate_equity_floor(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    equity = _first_context_float(
+        context,
+        "account.realtimeEquityAfterFees",
+        "account.equityAfterFees",
+        "account.equity",
+        "signal.realtimeEquityAfterFees",
+        "signal.equity",
+    )
+    floor = _first_context_float(context, "account.equityFloor", "account.lossLimitFloor", "signal.equityFloor")
+    initial_balance = coerce_float(params.get("initialBalance"))
+    amount = coerce_float(params.get("amount"))
+    if floor is None and initial_balance is not None and amount is not None:
+        floor = initial_balance - abs(amount)
+    classification = _classification(params)
+    if equity is None or floor is None:
+        return _not_evaluated_decision(
+            rule_id,
+            rule_type,
+            scope,
+            reason="equity floor requires realtime equity and an effective floor",
+            metrics={"classification": classification, "equity": equity, "equityFloor": floor},
+        )
+    operator = str(params.get("operator") or "lte").strip().lower()
+    breached = _compare(equity, operator, floor)
+    warning_buffer = coerce_float(params.get("warningBufferAmount"), 0.0) or 0.0
+    liquidation_buffer = coerce_float(params.get("liquidationBufferAmount"), 0.0) or 0.0
+    distance = equity - floor
+    action = "FLATTEN_AND_HALT" if breached else "WARN" if distance <= warning_buffer else "ALLOW"
+    return _runtime_decision(
+        rule_id,
+        rule_type,
+        scope,
+        allowed=not breached,
+        action=action,
+        reason="equity floor breached" if breached else "equity floor passed",
+        metrics={
+            "classification": classification,
+            "equity": equity,
+            "equityFloor": floor,
+            "distanceToFloor": distance,
+            "warningBufferAmount": warning_buffer,
+            "liquidationBufferAmount": liquidation_buffer,
+            "thresholdMode": params.get("thresholdMode", "fixed"),
+        },
+    )
+
+
+def _period_net_pnl(context: Mapping[str, Any]) -> float | None:
+    return _first_context_float(
+        context,
+        "account.periodNetPnl",
+        "account.periodPnlAfterFees",
+        "account.periodRealizedPnl",
+        "signal.periodNetPnl",
+        "signal.dailyPnl",
+    )
+
+
+def evaluate_period_loss_limit(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    pnl = _period_net_pnl(context)
+    amount = coerce_float(params.get("amount"))
+    classification = _classification(params)
+    if pnl is None or amount is None or amount <= 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="period loss limit requires period net PnL and a positive amount", metrics={"classification": classification, "periodNetPnl": pnl, "amount": amount, "window": params.get("window")})
+    breached = pnl <= -abs(amount)
+    configured_action = str(params.get("action") or "").strip().lower()
+    action = "FLATTEN_AND_LOCK_SESSION" if configured_action == "flatten_and_lock_session" else "HALT_NEW_ENTRIES"
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action=action if breached else "ALLOW", reason="period loss limit breached" if breached else "period loss limit passed", metrics={"classification": classification, "periodNetPnl": pnl, "amount": amount, "window": params.get("window")})
+
+
+def evaluate_period_profit_cap(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    pnl = _period_net_pnl(context)
+    amount = coerce_float(params.get("amount"))
+    classification = _classification(params)
+    if pnl is None or amount is None or amount <= 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="period profit cap requires period net PnL and a positive amount", metrics={"classification": classification, "periodNetPnl": pnl, "amount": amount, "window": params.get("window")})
+    reached = pnl >= amount
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not reached, action="HALT_NEW_ENTRIES" if reached else "ALLOW", reason="period profit cap reached" if reached else "period profit cap passed", metrics={"classification": classification, "periodNetPnl": pnl, "amount": amount, "window": params.get("window")})
+
+
+def evaluate_period_profit_objective(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    pnl = _period_net_pnl(context)
+    amount = coerce_float(params.get("amount"))
+    classification = _classification(params)
+    if pnl is None or amount is None or amount <= 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="profit objective requires period net PnL and a positive amount", metrics={"classification": classification, "periodNetPnl": pnl, "amount": amount, "window": params.get("window")})
+    met = pnl >= amount
+    return _runtime_decision(rule_id, rule_type, scope, allowed=True, action="OBJECTIVE_MET" if met else "TRACK_OBJECTIVE", reason="profit objective met" if met else "profit objective not yet met", metrics={"classification": classification, "objectiveMet": met, "periodNetPnl": pnl, "amount": amount, "progressRatio": pnl / amount, "window": params.get("window")})
+
+
+def evaluate_best_period_ratio(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    best_profit = _first_context_float(context, "account.bestPeriodProfit", "account.bestSessionProfit", "signal.bestPeriodProfit")
+    total_profit = _first_context_float(context, "account.totalNetProfit", "account.periodNetPnl", "signal.totalNetProfit")
+    max_ratio = coerce_float(params.get("maxRatio"))
+    classification = _classification(params)
+    if best_profit is None or total_profit is None or max_ratio is None or max_ratio <= 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="best-period ratio requires best profit, total profit, and max ratio", metrics={"classification": classification, "bestPeriodProfit": best_profit, "totalNetProfit": total_profit, "maxRatio": max_ratio})
+    ratio = best_profit / total_profit if total_profit > 0 else None
+    met = ratio is not None and ratio <= max_ratio
+    return _runtime_decision(rule_id, rule_type, scope, allowed=True, action="OBJECTIVE_MET" if met else "TRACK_OBJECTIVE", reason="best-period ratio objective met" if met else "best-period ratio objective not met", metrics={"classification": classification, "objectiveMet": met, "bestPeriodProfit": best_profit, "totalNetProfit": total_profit, "ratio": ratio, "maxRatio": max_ratio, "numeratorPeriod": params.get("numeratorPeriod")})
+
+
+def evaluate_minimum_active_periods(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    active = _first_context_float(context, "account.activePeriodCount", "account.activeSessionCount", "signal.activePeriodCount")
+    minimum = coerce_float(params.get("minimum") if "minimum" in params else params.get("count"))
+    classification = _classification(params)
+    if active is None or minimum is None or minimum <= 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="minimum active periods requires active count and positive minimum", metrics={"classification": classification, "activePeriodCount": active, "minimum": minimum})
+    met = active >= minimum
+    return _runtime_decision(rule_id, rule_type, scope, allowed=True, action="OBJECTIVE_MET" if met else "TRACK_OBJECTIVE", reason="minimum active periods objective met" if met else "minimum active periods objective not met", metrics={"classification": classification, "objectiveMet": met, "activePeriodCount": active, "minimum": minimum, "period": params.get("period")})
+
+
+def evaluate_position_limit(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any], *, default_quantity: float) -> dict[str, Any]:
+    signal = context.get("signal") if isinstance(context.get("signal"), Mapping) else {}
+    product = str(signal.get("product") or signal.get("symbol") or _path_get(context, "instrument.root") or "").strip().upper()
+    quantity = order_quantity(signal, default_quantity=default_quantity)
+    current = _first_context_float(context, "position.miniEquivalent", "account.currentMiniEquivalent") or 0.0
+    multipliers = params.get("productMultipliers") if isinstance(params.get("productMultipliers"), Mapping) else {}
+    multiplier = coerce_float(multipliers.get(product), coerce_float(params.get("defaultMultiplier")))
+    maximum = coerce_float(params.get("maxMiniEquivalent"))
+    classification = _classification(params)
+    if multiplier is None or maximum is None or maximum <= 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="position limit requires a product multiplier and positive limit", metrics={"classification": classification, "product": product, "multiplier": multiplier, "maxMiniEquivalent": maximum})
+    proposed = current + quantity * multiplier
+    breached = proposed > maximum
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action="BLOCK_ORDER" if breached else "ALLOW", reason="position limit exceeded" if breached else "position limit passed", metrics={"classification": classification, "product": product, "quantity": quantity, "multiplier": multiplier, "currentMiniEquivalent": current, "proposedMiniEquivalent": proposed, "maxMiniEquivalent": maximum})
+
+
+def evaluate_event_exposure_limit(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    exposure = _first_context_float(context, "account.eventExposure", "signal.eventExposure")
+    maximum = coerce_float(params.get("maxExposure") if "maxExposure" in params else params.get("amount"))
+    classification = _classification(params)
+    if exposure is None or maximum is None or maximum < 0:
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="event exposure limit requires exposure and maximum", metrics={"classification": classification, "eventExposure": exposure, "maxExposure": maximum})
+    breached = exposure > maximum
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action="BLOCK_ORDER" if breached else "ALLOW", reason="event exposure limit exceeded" if breached else "event exposure limit passed", metrics={"classification": classification, "eventExposure": exposure, "maxExposure": maximum, "event": _path_get(context, "event.name")})
+
+
+def evaluate_payout_cycle_gate(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    eligible = _path_get(context, "account.payoutEligible")
+    if eligible is None:
+        eligible = _path_get(context, "signal.payoutEligible")
+    classification = _classification(params)
+    if not isinstance(eligible, bool):
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="payout cycle gate requires an eligibility state", metrics={"classification": classification, "payoutEligible": None, "cycle": params.get("window", "payout_cycle")})
+    return _runtime_decision(rule_id, rule_type, scope, allowed=True, action="OBJECTIVE_MET" if eligible else "TRACK_OBJECTIVE", reason="payout cycle eligibility met" if eligible else "payout cycle eligibility not met", metrics={"classification": classification, "objectiveMet": eligible, "payoutEligible": eligible, "cycle": params.get("window", "payout_cycle")})
 
 
 def evaluate_daily_trade_limit_rule(
