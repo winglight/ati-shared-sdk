@@ -34,6 +34,7 @@ SUPPORTED_EE_RULE_IDS: frozenset[str] = frozenset(
         "reverse_signal.reduce_then_close",
         "trend_invalidation.close_confirmed",
         "emergency_exit.engine_or_order_error",
+        "emergency_exit.account_risk_intent",
     }
 )
 
@@ -91,6 +92,9 @@ class EEContext(BaseModel):
     state_metrics: EEStateMetrics = Field(default_factory=EEStateMetrics, alias="stateMetrics")
     triggered_rules: dict[str, dict[str, Any]] = Field(default_factory=dict, alias="triggeredRules")
     orders: dict[str, Any] = Field(default_factory=dict)
+    account_risk_exit_intent: bool = Field(
+        default=False, alias="accountRiskExitIntent"
+    )
 
 
 class EEMarketSnapshot(BaseModel):
@@ -550,7 +554,10 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
             return None
         if rule.rule_id == "trend_invalidation.close_confirmed":
             return _evaluate_trend_invalidation_rule(spec, context, market, rule)
-        if rule.rule_id == "emergency_exit.engine_or_order_error":
+        if rule.rule_id in {
+            "emergency_exit.engine_or_order_error",
+            "emergency_exit.account_risk_intent",
+        }:
             return _evaluate_emergency_exit_rule(spec, context, rule, layer="state")
         return None
     if not _rule_trigger_due(spec, rule, market):
@@ -854,6 +861,10 @@ def _evaluate_emergency_exit_rule(
         or params.get("triggered") is True
         or params.get("engineError") is True
         or params.get("orderError") is True
+        or (
+            rule.rule_id == "emergency_exit.account_risk_intent"
+            and context.account_risk_exit_intent
+        )
     )
     if not triggered:
         return None
@@ -868,6 +879,7 @@ def _evaluate_emergency_exit_rule(
         extra_explanation={
             "engineError": params.get("engineError") is True or context.state == "ERROR",
             "orderError": params.get("orderError") is True,
+            "accountRiskExitIntent": context.account_risk_exit_intent,
             "triggered": True,
         },
     )
