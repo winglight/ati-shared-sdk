@@ -399,6 +399,12 @@ def _bars_are_current_for_realtime(
     interval_seconds: int,
     now: datetime,
 ) -> bool:
+    if interval_seconds >= 86400 and _is_cme_index_future_symbol(symbol):
+        latest_daily_close = _latest_cme_daily_bar_close_at(bars, now=now)
+        return (
+            latest_daily_close is not None
+            and latest_daily_close >= _latest_cme_daily_close_before(now)
+        )
     latest_closed_end = _latest_closed_bar_end_at(
         bars,
         interval_seconds=interval_seconds,
@@ -406,8 +412,6 @@ def _bars_are_current_for_realtime(
     )
     if latest_closed_end is None:
         return False
-    if interval_seconds >= 86400 and _is_cme_index_future_symbol(symbol):
-        return latest_closed_end >= _latest_cme_daily_close_before(now)
     return now - latest_closed_end < timedelta(seconds=max(interval_seconds, 1))
 
 
@@ -432,6 +436,34 @@ def _latest_cme_daily_close_before(now: datetime) -> datetime:
     while candidate_day.weekday() >= 5:
         candidate_day -= timedelta(days=1)
     return datetime.combine(candidate_day, time(17, 0), tzinfo=market_tz).astimezone(UTC)
+
+
+def _latest_cme_daily_bar_close_at(
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime,
+) -> datetime | None:
+    """Resolve IB daily-bar trading dates to the CME 17:00 ET session close."""
+
+    market_tz = ZoneInfo("America/New_York")
+    latest_close: datetime | None = None
+    for bar in bars:
+        if not isinstance(bar, Mapping) or bar.get("is_closed") is False:
+            continue
+        timestamp = _parse_timestamp(bar.get("timestamp") or bar.get("time"))
+        if timestamp is None:
+            continue
+        explicit_end = _parse_timestamp(bar.get("end"))
+        if explicit_end is not None:
+            close_at = explicit_end
+        else:
+            trading_day = timestamp.astimezone(market_tz).date()
+            close_at = datetime.combine(trading_day, time(17, 0), tzinfo=market_tz).astimezone(UTC)
+        if close_at > now:
+            continue
+        if latest_close is None or close_at > latest_close:
+            latest_close = close_at
+    return latest_close
 
 
 def _infer_interval_seconds_from_timestamps(timestamps: Sequence[Any]) -> int | None:
