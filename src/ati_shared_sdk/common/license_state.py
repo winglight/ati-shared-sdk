@@ -96,6 +96,10 @@ BOOTSTRAP_ALLOWED_SERVICES = [
     "service-watchdog",
 ]
 
+ONBOARDING_REASON_MEMBERSHIP_EXPIRED = "membership_expired"
+ONBOARDING_REASON_CLOUD_MEMBERSHIP_UNBOUND = "cloud_membership_unbound"
+ONBOARDING_REASON_TRIAL_ENDED = "trial_ended"
+
 CLOUD_TO_LOCAL_SERVICE_MAP = {
     "core": ["api", "broker_runner", "account", "frontend", "service-watchdog"],
     "market_data": ["market_data", "broker_runner"],
@@ -484,6 +488,40 @@ def _default_state(*, install_secret: str | None = None) -> dict[str, Any]:
 
 def _refresh_expiration_state(state: dict[str, Any]) -> dict[str, Any]:
     return _refresh_expiration_state_with_anchor(state)
+
+
+def _license_onboarding_reason(state: Mapping[str, Any]) -> str | None:
+    """Project an activation failure into one user-actionable reason."""
+
+    if not bool(state.get("activation_required")):
+        return None
+
+    subscription = state.get("subscription")
+    subscription_payload = subscription if isinstance(subscription, Mapping) else {}
+    subscription_status = str(subscription_payload.get("status") or "").strip().lower()
+    trial_ends_at = _parse_dt(subscription_payload.get("trial_ends_at"))
+    if (
+        subscription_status == "trialing"
+        and trial_ends_at is not None
+        and _utc_now() >= trial_ends_at
+    ):
+        return ONBOARDING_REASON_TRIAL_ENDED
+
+    cloud_authorization = state.get("cloud_authorization")
+    cloud_authorization_payload = (
+        cloud_authorization if isinstance(cloud_authorization, Mapping) else {}
+    )
+    has_cloud_binding = bool(
+        state.get("environment_id")
+        or isinstance(state.get("runtime_lease"), Mapping)
+        or cloud_authorization_payload.get("enabled")
+        or cloud_authorization_payload.get("environment_id")
+    )
+    license_state = str(state.get("license_state") or "").strip().lower()
+    if has_cloud_binding or license_state in {"expired_hard", "revoked"}:
+        return ONBOARDING_REASON_MEMBERSHIP_EXPIRED
+
+    return ONBOARDING_REASON_CLOUD_MEMBERSHIP_UNBOUND
 
 
 def _refresh_expiration_state_with_anchor(
@@ -1278,6 +1316,7 @@ class LocalLicenseManager:
     def snapshot(self) -> dict[str, Any]:
         state = self.load_state()
         state.pop("install_secret", None)
+        state["onboarding_reason"] = _license_onboarding_reason(state)
         cloud_authorization = dict(state.get("cloud_authorization") or {})
         if cloud_authorization.get("session_token"):
             cloud_authorization["session_token"] = None
@@ -1329,7 +1368,7 @@ class LocalLicenseManager:
             normalize_service_name(str(item)) for item in BOOTSTRAP_ALLOWED_SERVICES
         }
         if license_state in {"expired_hard", "revoked"}:
-            return False
+            return purpose == "runtime" and normalized_service in bootstrap_allowed
         if purpose == "registration":
             return True
         if state.get("activation_required") and not isinstance(state.get("runtime_lease"), Mapping):
