@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,6 +37,61 @@ _RISK_RULES: set[str] = set(SUPPORTED_RUNTIME_RISK_RULE_TYPES)
 _FUTURE_ASSET_CLASS_MARKERS = frozenset({"FUT", "FUTURE", "FUTURES", "FOP", "FUTOPT"})
 _STOCK_ASSET_CLASS_MARKERS = frozenset({"STK", "STOCK", "STOCKS", "EQUITY", "EQUITIES", "ETF"})
 _INDEX_FUTURE_ROOTS = frozenset({"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"})
+
+_HARD_STOP_RULE_IDS = frozenset(
+    {"hard_stop.fixed_points", "hard_stop.percent", "hard_stop.atr_multiple"}
+)
+_HARD_STOP_MODE_RULE_IDS = {
+    "fixed": "hard_stop.fixed_points",
+    "fixed_point": "hard_stop.fixed_points",
+    "fixed_points": "hard_stop.fixed_points",
+    "point": "hard_stop.fixed_points",
+    "points": "hard_stop.fixed_points",
+    "atr": "hard_stop.atr_multiple",
+    "atr_multiple": "hard_stop.atr_multiple",
+    "percent": "hard_stop.percent",
+    "percentage": "hard_stop.percent",
+    "pct": "hard_stop.percent",
+}
+_HARD_STOP_UNIT_RULE_IDS = {
+    "point": "hard_stop.fixed_points",
+    "points": "hard_stop.fixed_points",
+    "atr": "hard_stop.atr_multiple",
+    "percent": "hard_stop.percent",
+    "percentage": "hard_stop.percent",
+    "pct": "hard_stop.percent",
+}
+
+
+def resolve_hard_stop_rule_id(
+    rule_id: Any,
+    params: Mapping[str, Any] | None,
+) -> str | None:
+    """Resolve explicit hard-stop distance semantics.
+
+    Older stored specs can contain a canonical ``ruleId`` that disagrees with
+    their explicit ``mode``/``unit`` fields.  A coherent explicit distance
+    contract wins so execution never interprets an ATR multiple as raw points.
+    Conflicting explicit fields return ``None`` and must not be executed.
+    """
+
+    declared = str(rule_id or "").strip()
+    if declared not in _HARD_STOP_RULE_IDS:
+        return declared
+    values = dict(params or {})
+    mode = str(values.get("mode") or "").strip().lower()
+    unit = str(values.get("unit") or "").strip().lower()
+    explicit = {
+        candidate
+        for candidate in (
+            _HARD_STOP_MODE_RULE_IDS.get(mode) if mode else None,
+            _HARD_STOP_UNIT_RULE_IDS.get(unit) if unit else None,
+        )
+        if candidate is not None
+    }
+    if len(explicit) > 1:
+        return None
+    return next(iter(explicit)) if explicit else declared
 
 
 class SpecValidationIssue(BaseModel):
@@ -595,6 +650,27 @@ def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[Spe
     }
     for rule in (item for item in rules if item.enabled):
         path = f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}.params"
+        if rule.rule_id in _HARD_STOP_RULE_IDS:
+            resolved_rule_id = resolve_hard_stop_rule_id(rule.rule_id, rule.params)
+            if resolved_rule_id is None:
+                issues.append(
+                    SpecValidationIssue(
+                        severity="error",
+                        path=path,
+                        message="hard-stop mode and unit describe conflicting distance semantics",
+                    )
+                )
+            elif resolved_rule_id != rule.rule_id:
+                issues.append(
+                    SpecValidationIssue(
+                        severity="error",
+                        path=path,
+                        message=(
+                            f"{rule.rule_id} conflicts with explicit mode/unit semantics; "
+                            f"use {resolved_rule_id}"
+                        ),
+                    )
+                )
         aliases = sorted(key for key in semantic_aliases.get(rule.rule_id, set()) if key in rule.params)
         if aliases:
             issues.append(
