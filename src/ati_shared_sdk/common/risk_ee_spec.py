@@ -30,6 +30,7 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "reverse_signal.reduce_then_close": {"layer": "state", "type": "reverseSignal"},
     "trend_invalidation.close_confirmed": {"layer": "state", "type": "trendInvalidation"},
     "emergency_exit.engine_or_order_error": {"layer": "state", "type": "emergencyExit"},
+    "emergency_exit.account_risk_intent": {"layer": "state", "type": "emergencyExit"},
     "session_close.flatten": {"layer": "state", "type": "sessionClose"},
 }
 
