@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price, resolve_min_price_increment
-from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic, resolve_trailing_atr_rr_contract
+from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
 from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec
 
 SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
@@ -733,9 +733,6 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
     if semantic == "hard_stop.atr_multiple" and market.atr is not None:
         multiplier = _first_positive_float_param(params, "value")
-        trailing_contract = resolve_trailing_atr_rr_contract(spec)
-        if trailing_contract is not None:
-            multiplier = trailing_contract[0]
         if multiplier <= 0:
             return None
         risk_points = market.atr * multiplier
@@ -901,9 +898,9 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         if not _rule_trigger_due(spec, rule, market):
             return None
         rr = float(params.get("rr") or 0)
-        trailing_contract = resolve_trailing_atr_rr_contract(spec)
-        if trailing_contract is not None:
-            rr = trailing_contract[1]
+        trailing_rule = _enabled_trailing_atr_rule(spec)
+        if trailing_rule is not None and _trailing_atr_is_activated(context, trailing_rule):
+            return None
         if rr > 0:
             target_price = _price_at_profit_points(
                 context,
@@ -988,6 +985,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
             return None
         activate = float(params.get("activateAtRR") or 0)
         multiplier = _first_positive_float_param(params, "atrMultiple")
+        risk_ratio = _first_positive_float_param(params, "riskRatio")
         # A trailing stop is armed by the best favourable excursion, not by
         # the last price.  A bar can reach the activation RR and retrace
         # before the next evaluation; using current_rr in that case silently
@@ -998,16 +996,42 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
             if initial_risk is not None and initial_risk > 0
             else None
         )
-        is_activated = activate <= 0 or (mfe_rr is not None and mfe_rr >= activate)
+        is_activated = _trailing_atr_is_activated(context, rule)
         if is_activated and multiplier > 0:
             watermark = context.state_metrics.high_watermark if context.position.side == "long" else context.state_metrics.low_watermark
             if watermark is None:
                 return None
             stop = watermark - market.atr * multiplier if context.position.side == "long" else watermark + market.atr * multiplier
             stop_decision = _move_stop_if_tighter(spec, context, rule, stop, "profit", 30)
-            if stop_decision is not None:
-                return stop_decision
-            return None
+            take_profit_decision = None
+            if risk_ratio > 0:
+                take_profit_distance = market.atr * multiplier * risk_ratio
+                take_profit = market.price + take_profit_distance if context.position.side == "long" else market.price - take_profit_distance
+                take_profit_decision = _move_take_profit_if_changed(
+                    spec,
+                    context,
+                    rule,
+                    take_profit,
+                    "profit",
+                    29,
+                    "trail_take_profit",
+                    {
+                        "activateAtRR": activate,
+                        "activationRR": mfe_rr,
+                        "activationMetric": "mfe_rr",
+                        "atr": market.atr,
+                        "atrMultiple": multiplier,
+                        "riskRatio": risk_ratio,
+                        "latestPrice": market.price,
+                        "trailingTakeProfitDistance": take_profit_distance,
+                        "trailingTakeProfitPrice": take_profit,
+                        "takeProfitRole": "trailing_target",
+                    },
+                )
+            if stop_decision is not None and take_profit_decision is not None:
+                last_action = context.orders.get(f"{rule.rule_id}:lastProtectionAction")
+                return take_profit_decision if last_action == "stop" else stop_decision
+            return stop_decision or take_profit_decision
     if semantic == "partial_take_profit.rr_ladder":
         if not _rule_trigger_due(spec, rule, market):
             return None
@@ -1212,15 +1236,78 @@ def _move_take_profit_if_tighter(
     return None
 
 
-def _has_enabled_trailing_atr(spec: ExitEngineSpec) -> bool:
+def _move_take_profit_if_changed(
+    spec: ExitEngineSpec,
+    context: EEContext,
+    rule: EERuleSpec,
+    take_profit: float,
+    layer: Literal["risk", "profit"],
+    priority: int,
+    reason: str,
+    explanation: dict[str, Any] | None = None,
+) -> EEDecision | None:
+    current = context.risk.current_take_profit_price
+    extra_explanation = {
+        "previousTakeProfitPrice": current,
+        **(explanation or {}),
+    }
+    if current is None:
+        return _decision(
+            spec,
+            context,
+            "PLACE_TAKE_PROFIT",
+            layer,
+            rule.rule_id,
+            priority,
+            reason,
+            target_price=take_profit,
+            order_type=rule.params.get("orderType"),
+            extra_explanation=extra_explanation,
+        )
+    if abs(take_profit - current) > 1e-12:
+        return _decision(
+            spec,
+            context,
+            "MOVE_TAKE_PROFIT",
+            layer,
+            rule.rule_id,
+            priority,
+            reason,
+            target_price=take_profit,
+            order_type=rule.params.get("orderType"),
+            extra_explanation=extra_explanation,
+        )
+    return None
+
+
+def _enabled_trailing_atr_rule(spec: ExitEngineSpec) -> EERuleSpec | None:
     strategy = spec.strategy_ee_spec
     if strategy is None:
-        return False
-    return any(
-        rule.enabled
-        and resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr"
-        for rule in strategy.layers.profit
+        return None
+    return next(
+        (
+            rule
+            for rule in strategy.layers.profit
+            if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr"
+        ),
+        None,
     )
+
+
+def _trailing_atr_is_activated(context: EEContext, rule: EERuleSpec) -> bool:
+    activate = float(rule.params.get("activateAtRR") or 0)
+    if activate <= 0:
+        return True
+    initial_risk = context.risk.initial_risk_points
+    return bool(
+        initial_risk is not None
+        and initial_risk > 0
+        and context.state_metrics.mfe_points / initial_risk >= activate
+    )
+
+
+def _has_enabled_trailing_atr(spec: ExitEngineSpec) -> bool:
+    return _enabled_trailing_atr_rule(spec) is not None
 
 
 def _normalize_stop_price(context: EEContext, price: float) -> float:
@@ -1322,6 +1409,10 @@ def _post_update_context(context: EEContext, decision: EEDecision) -> None:
         context.risk.current_stop_rule_id = decision.source.rule_id
     if decision.action.target_price is not None and decision.action.type in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
         context.risk.current_take_profit_price = decision.action.target_price
+    if decision.source.rule_id and decision.action.type in {"PLACE_STOP", "MOVE_STOP"}:
+        context.orders[f"{decision.source.rule_id}:lastProtectionAction"] = "stop"
+    elif decision.source.rule_id and decision.action.type in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
+        context.orders[f"{decision.source.rule_id}:lastProtectionAction"] = "take_profit"
     if decision.source.rule_id:
         context.triggered_rules[decision.source.rule_id] = {"triggered": True, "triggeredAt": decision.timestamp}
     if decision.action.type == "FREEZE_EE":

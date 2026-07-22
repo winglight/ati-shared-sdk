@@ -70,7 +70,7 @@ _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
     }
 )
 _WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTION = """
-Trail ATR 统一语义（必须遵守）：trailingStop.params.atrMultiple 同时定义初始 SL 距离和激活后的 ATR trailing 距离；trailingStop.params.riskRatio 定义 TP/SL 比例。SL 距离 = ATR × atrMultiple，TP 距离 = ATR × atrMultiple × riskRatio。必须保持 hardStop ATR value = atrMultiple、takeProfit rr = riskRatio，禁止生成或保留互相漂移的值。
+Trail ATR 两阶段语义（必须遵守）：激活前，hardStop 按自己的 mode/value 独立计算初始 SL 和 1R，takeProfit.params.rr 按初始 1R 独立计算并立即挂出 TP；trailingStop.params.activateAtRR 只使用该初始 1R 判断激活。激活后，Trailing ATR 接管 SL/TP：SL 距离 = ATR × trailingStop.params.atrMultiple，TP 距离 = ATR × atrMultiple × trailingStop.params.riskRatio；追踪 SL 按有利价格水位单调收紧，追踪 TP 以最新价格为基准随价格上下更新。禁止把 hardStop.value、takeProfit.rr 与 trailingStop 的 atrMultiple/riskRatio 强制同步或互相覆盖。
 """.strip()
 
 
@@ -227,7 +227,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 生成约束：
 {{workflow_generation_hint}}
 
-如生成 Trail ATR EE，trailingStop.params.atrMultiple 是初始 SL 与后续 trailing 的 ATR 距离，riskRatio 是 TP/SL 比例；TP 距离 = ATR × atrMultiple × riskRatio。hardStop ATR value 必须等于 atrMultiple，takeProfit rr 必须等于 riskRatio。
+如生成 Trail ATR EE，必须保留激活前后的两套独立规则：激活前 hardStop 按自身 mode/value 计算 SL/1R，takeProfit.rr 立即生成初始 TP；activateAtRR 使用初始 1R。激活后 trailingStop.atrMultiple 定义追踪 SL 距离，trailingStop.riskRatio 定义追踪 TP/SL 比例，追踪 TP 以最新价格为基准动态更新。禁止同步或覆盖 hardStop.value、takeProfit.rr 与 trailingStop 参数。
 """.strip()
     workflow_revision_template = """
 你是 Strategy Studio SPEC V2 Workflow 修改器。只返回一个可由 JSON.parse 解析的 JSON object，禁止 Markdown、代码围栏和解释文字。
@@ -240,7 +240,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 修改约束：
 {{revision_generation_hint}}
 
-Trail ATR 使用统一 SL/TP 契约：trailingStop.params.atrMultiple 定义初始 SL 与后续 trailing 的 ATR 距离，riskRatio 定义 TP/SL 比例；TP 距离 = ATR × atrMultiple × riskRatio。同步 hardStop ATR value 与 takeProfit rr，禁止漂移。
+Trail ATR 使用两阶段契约：激活前 hardStop 与 takeProfit RR 各自独立生效，activateAtRR 使用 hardStop 定义的初始 1R；激活后 trailingStop.params.atrMultiple 与 riskRatio 接管追踪 SL/TP，追踪 TP 以最新价格为基准动态更新。禁止同步或覆盖 hardStop.value、takeProfit.rr 与 trailingStop 参数。
 """.strip()
     research_evaluation_template = """
 你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
