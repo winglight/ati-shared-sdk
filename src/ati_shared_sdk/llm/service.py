@@ -63,6 +63,15 @@ _STRICT_JSON_OUTPUT_INSTRUCTION = """
 
 JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.parse 直接解析的 JSON object，禁止 Markdown、代码围栏或解释文字。JSON 的结构性双引号只能用于 JSON 语法中的字段名和字符串边界；所有 key 名称及所有字符串 value 的文本内容不得包含双引号字符（\").如确实必须表达引用，改用中文引号、单引号或改写文本，绝不能在 value 内生成未转义的双引号。不要在字符串中拼接 JSON、对象字面量或示例 JSON。输出前逐字符检查逗号、花括号、方括号及字符串边界，确认整个结果可以被 JSON.parse 解析。
 """.strip()
+_WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
+    {
+        "agents_strategy_studio_v2_workflow_generation",
+        "agents_strategy_studio_v2_workflow_revision",
+    }
+)
+_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTION = """
+Trail ATR 统一语义（必须遵守）：trailingStop.params.atrMultiple 同时定义初始 SL 距离和激活后的 ATR trailing 距离；trailingStop.params.riskRatio 定义 TP/SL 比例。SL 距离 = ATR × atrMultiple，TP 距离 = ATR × atrMultiple × riskRatio。必须保持 hardStop ATR value = atrMultiple、takeProfit rr = riskRatio，禁止生成或保留互相漂移的值。
+""".strip()
 
 
 @dataclass(slots=True, frozen=True)
@@ -207,6 +216,32 @@ class LlmPromptTemplate:
 
 
 def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
+    workflow_generation_template = """
+你是 Strategy Studio SPEC V2 Workflow 生成器。只返回一个可由 JSON.parse 解析的 JSON object，禁止 Markdown、代码围栏和解释文字。
+
+用户需求：{{latest_user_request}}
+目标 workflow：{{target_workflow_id}} / {{target_workflow_name}}
+附件说明：
+{{workflow_generation_attachment_purpose}}
+
+生成约束：
+{{workflow_generation_hint}}
+
+如生成 Trail ATR EE，trailingStop.params.atrMultiple 是初始 SL 与后续 trailing 的 ATR 距离，riskRatio 是 TP/SL 比例；TP 距离 = ATR × atrMultiple × riskRatio。hardStop ATR value 必须等于 atrMultiple，takeProfit rr 必须等于 riskRatio。
+""".strip()
+    workflow_revision_template = """
+你是 Strategy Studio SPEC V2 Workflow 修改器。只返回一个可由 JSON.parse 解析的 JSON object，禁止 Markdown、代码围栏和解释文字。
+
+用户需求：{{latest_user_request}}
+修改目标：{{target_workflow_id}}
+修改范围：{{workflow_revision_goal_hint}}
+附件：{{attachment_context_hint}}
+
+修改约束：
+{{revision_generation_hint}}
+
+Trail ATR 使用统一 SL/TP 契约：trailingStop.params.atrMultiple 定义初始 SL 与后续 trailing 的 ATR 距离，riskRatio 定义 TP/SL 比例；TP 距离 = ATR × atrMultiple × riskRatio。同步 hardStop ATR value 与 takeProfit rr，禁止漂移。
+""".strip()
     research_evaluation_template = """
 你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
 
@@ -285,6 +320,24 @@ Return:
 workflowPatch is optional. Include it only when the input names an existing node and a small, testable configuration change. Never add/delete nodes, change symbols, timeframes, account settings, risk limits, broker settings, credentials, or runtime mode. Do not invent performance. If evidence is insufficient or overfitting risk is high, omit workflowPatch and state why in nextActions/riskWarnings. The patch is only a human-reviewed draft, never an instruction to deploy or trade.
 """.strip()
     return [
+        LlmPromptTemplate(
+            id="agents-strategy-studio-v2-workflow-generation-default",
+            module="agents_strategy_studio_v2_workflow_generation",
+            group="agents",
+            name="Strategy Studio V2 Workflow Generation Default",
+            template=workflow_generation_template,
+            description="Generate a Strategy Studio V2 workflow with canonical runtime contracts.",
+            output_schema_hint="JSON object containing workflow.",
+        ),
+        LlmPromptTemplate(
+            id="agents-strategy-studio-v2-workflow-revision-default",
+            module="agents_strategy_studio_v2_workflow_revision",
+            group="agents",
+            name="Strategy Studio V2 Workflow Revision Default",
+            template=workflow_revision_template,
+            description="Revise a Strategy Studio V2 workflow using attachment-governed patch semantics.",
+            output_schema_hint="JSON object containing workflowPatch or workflow.",
+        ),
         LlmPromptTemplate(
             id="strategy-research-evaluation-default",
             module="strategy_research_evaluation",
@@ -620,10 +673,16 @@ class LlmPromptTemplateStore:
             raise RuntimeError("LlmPromptTemplateStore requires a repository-backed database")
         loaded = await self._repository.load()
         if loaded is not None and loaded[0]:
-            self._templates = self._merge_builtin_templates(self._normalize_templates(list(loaded[0])))
-            self._updated_at = loaded[1]
+            normalized = self._normalize_templates(list(loaded[0]))
+            self._templates = self._merge_builtin_templates(normalized)
+            self._updated_at = (
+                await self._repository.save(self._templates)
+                if len(self._templates) != len(normalized)
+                else loaded[1]
+            )
             return
         self._templates = self._merge_builtin_templates([])
+        self._updated_at = await self._repository.save(self._templates)
 
     def find_template(self, module: str, template_id: str | None = None) -> LlmPromptTemplate | None:
         normalized_module = (module or "").strip().lower()
@@ -1096,12 +1155,16 @@ def apply_module_output_guard(prompt: str, module: str) -> str:
     """
 
     normalized_module = str(module or "").strip().lower()
-    if normalized_module not in _STRICT_JSON_OUTPUT_MODULES:
-        return prompt
     normalized_prompt = str(prompt or "").strip()
-    if not normalized_prompt:
-        return _STRICT_JSON_OUTPUT_INSTRUCTION
-    return f"{normalized_prompt}\n\n{_STRICT_JSON_OUTPUT_INSTRUCTION}"
+    instructions: list[str] = []
+    if normalized_module in _STRICT_JSON_OUTPUT_MODULES:
+        instructions.append(_STRICT_JSON_OUTPUT_INSTRUCTION)
+    if normalized_module in _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES:
+        instructions.append(_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTION)
+    if not instructions:
+        return prompt
+    suffix = "\n\n".join(instructions)
+    return f"{normalized_prompt}\n\n{suffix}" if normalized_prompt else suffix
 
 
 def extract_json_payload(text: str | None) -> Any:
