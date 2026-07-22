@@ -30,8 +30,11 @@ DEFAULT_EULA_VERSION = "draft-2026-05-08"
 DEFAULT_LOCAL_INSTALLATION_BOOTSTRAP_PATH = "/cloud/local-installations/bootstrap"
 RUNTIME_STATE_CACHE_PREFIX = "license:runtime-state"
 RUNTIME_STATE_CACHE_TTL_SECONDS = 3600
-LOCAL_LICENSE_REDIS_KEY_PREFIX = "license:local-runtime:state"
-DEFAULT_LOCAL_LICENSE_REDIS_TTL_SECONDS = 365 * 24 * 60 * 60
+LOCAL_LICENSE_REDIS_STATE_KEY = "license:local-runtime:state:local"
+LEGACY_LOCAL_LICENSE_REDIS_STATE_KEY = (
+    f"license:local-runtime:state:{LOCAL_LICENSE_REDIS_STATE_KEY}"
+)
+LOCAL_LICENSE_REDIS_STATE_TTL_SECONDS = 365 * 24 * 60 * 60
 # The API gateway checks the local license state for most requests.  It must not
 # perform a synchronous Redis round trip for every concurrent dashboard request:
 # that would both serialize the async event loop and amplify a transient Redis
@@ -591,17 +594,6 @@ def _local_license_redis_timeout_seconds(name: str) -> float:
     )
 
 
-def _local_license_redis_ttl_seconds() -> int:
-    raw_value = str(os.getenv("LOCAL_LICENSE_REDIS_TTL_SECONDS") or "").strip()
-    if not raw_value:
-        return DEFAULT_LOCAL_LICENSE_REDIS_TTL_SECONDS
-    try:
-        value = int(raw_value)
-    except ValueError:
-        return DEFAULT_LOCAL_LICENSE_REDIS_TTL_SECONDS
-    return value if value > 0 else DEFAULT_LOCAL_LICENSE_REDIS_TTL_SECONDS
-
-
 def _usable_runtime_access_token(cloud_authorization: Mapping[str, Any]) -> str | None:
     """Return the runtime credential only while its recorded expiry is valid.
 
@@ -624,7 +616,6 @@ def _usable_runtime_access_token(cloud_authorization: Mapping[str, Any]) -> str 
 @dataclass(slots=True)
 class LocalLicenseManager:
     redis_client: Any | None = field(default=None, repr=False)
-    redis_key: str | None = None
     _lock: RLock = field(init=False, repr=False)
     _cached_state: dict[str, Any] | None = field(init=False, default=None, repr=False)
     _cached_at_monotonic: float | None = field(init=False, default=None, repr=False)
@@ -636,6 +627,7 @@ class LocalLicenseManager:
     _redis_client: Any | None = field(init=False, default=None, repr=False)
     _redis_key: str | None = field(init=False, default=None, repr=False)
     _legacy_redis_key: str | None = field(init=False, default=None, repr=False)
+    _legacy_migration_pending: bool = field(init=False, default=True, repr=False)
 
     def __post_init__(self) -> None:
         if self.redis_client is None:
@@ -656,15 +648,9 @@ class LocalLicenseManager:
             )
         else:
             self._redis_client = self.redis_client
-        key_suffix = str(self.redis_key or os.getenv("LOCAL_LICENSE_REDIS_KEY") or "").strip()
-        if not key_suffix:
-            key_suffix = platform.node().strip().lower() or "unknown-host"
-        if key_suffix.startswith(LOCAL_LICENSE_REDIS_KEY_PREFIX + ":"):
-            self._redis_key = key_suffix
-            self._legacy_redis_key = f"{LOCAL_LICENSE_REDIS_KEY_PREFIX}:{key_suffix}"
-        else:
-            self._redis_key = f"{LOCAL_LICENSE_REDIS_KEY_PREFIX}:{key_suffix}"
-            self._legacy_redis_key = None
+        self._redis_key = LOCAL_LICENSE_REDIS_STATE_KEY
+        self._legacy_redis_key = LEGACY_LOCAL_LICENSE_REDIS_STATE_KEY
+        self._legacy_migration_pending = True
         self._lock = RLock()
         self._cached_state = None
         self._cached_at_monotonic = None
@@ -677,8 +663,8 @@ class LocalLicenseManager:
     def _read_redis_state_unlocked(self) -> dict[str, Any] | None:
         if self._redis_client is None or not self._redis_key:
             return None
-        ttl_seconds = _local_license_redis_ttl_seconds()
-        if self._legacy_redis_key:
+        ttl_seconds = LOCAL_LICENSE_REDIS_STATE_TTL_SECONDS
+        if self._legacy_redis_key and self._legacy_migration_pending:
             raw = self._redis_client.eval(
                 """
                 local current = redis.call('GET', KEYS[1])
@@ -699,6 +685,7 @@ class LocalLicenseManager:
                 self._legacy_redis_key,
                 ttl_seconds,
             )
+            self._legacy_migration_pending = False
         else:
             raw = self._redis_client.getex(self._redis_key, ex=ttl_seconds)
         if not raw:
@@ -766,7 +753,7 @@ class LocalLicenseManager:
         self._redis_client.set(
             self._redis_key,
             json.dumps(dict(state), ensure_ascii=False),
-            ex=_local_license_redis_ttl_seconds(),
+            ex=LOCAL_LICENSE_REDIS_STATE_TTL_SECONDS,
         )
 
     def _state_for_persistence(self, state: Mapping[str, Any]) -> dict[str, Any]:
