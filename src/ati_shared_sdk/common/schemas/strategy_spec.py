@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 def build_subscription_item_id(stream: str, symbol: str, timeframe: str | None = None) -> str:
@@ -235,14 +235,19 @@ class ExitEngineSpec(BaseModel):
     # is being migrated.  Keep this nullable so old persisted packages remain
     # readable; runtime code already treats a missing strategy EE as inactive.
     strategy_ee_spec: StrategyEESpec | None = Field(default=None, alias="strategyEESpec")
+    legacy_asset_ee_spec: dict[str, Any] | None = Field(default=None, alias="legacyAssetEESpec")
+    fallback_policy: dict[str, Any] = Field(default_factory=dict, alias="fallbackPolicy")
 
     @model_validator(mode="before")
     @classmethod
     def require_strategy_ee_or_declared_legacy_compatibility(cls, value: Any) -> Any:
-        if not isinstance(value, dict) or value.get("strategyEESpec") is not None:
+        if not isinstance(value, dict):
             return value
-        legacy_spec = value.get("legacyAssetEESpec")
-        fallback_policy = value.get("fallbackPolicy")
+        strategy_ee_spec = value.get("strategyEESpec", value.get("strategy_ee_spec"))
+        if strategy_ee_spec is not None:
+            return value
+        legacy_spec = value.get("legacyAssetEESpec", value.get("legacy_asset_ee_spec"))
+        fallback_policy = value.get("fallbackPolicy", value.get("fallback_policy"))
         legacy_enabled = (
             isinstance(legacy_spec, dict)
             and isinstance(fallback_policy, dict)
@@ -253,6 +258,16 @@ class ExitEngineSpec(BaseModel):
                 "strategyEESpec is required unless declared legacy asset EE compatibility is enabled"
             )
         return value
+
+    @model_serializer(mode="wrap")
+    def serialize_declared_legacy_compatibility(self, handler: Any, info: Any) -> dict[str, Any]:
+        payload = handler(self)
+        if self.strategy_ee_spec is not None:
+            legacy_key = "legacyAssetEESpec" if info.by_alias else "legacy_asset_ee_spec"
+            fallback_key = "fallbackPolicy" if info.by_alias else "fallback_policy"
+            payload.pop(legacy_key, None)
+            payload.pop(fallback_key, None)
+        return payload
 
 
 class OrderSpec(BaseModel):
