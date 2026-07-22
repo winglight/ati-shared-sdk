@@ -281,8 +281,8 @@ def evaluate_runtime_risk_rule(
     point_value_resolver: Callable[[str], float | None] | None = None,
     runtime_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    rule_type = str(rule.get("type") or rule.get("ruleType") or rule.get("rule_id") or rule.get("ruleId") or "").strip()
-    rule_id = str(rule.get("ruleId") or rule.get("rule_id") or rule_type or f"risk.{scope}.rule").strip()
+    rule_type = str(rule.get("type") or rule.get("ruleType") or "").strip()
+    rule_id = str(rule.get("ruleId") or rule.get("rule_id") or "").strip()
     params = dict(rule.get("params") or rule.get("config") or {}) if isinstance(rule.get("params") or rule.get("config"), Mapping) else {}
     context = {
         "signal": dict(signal),

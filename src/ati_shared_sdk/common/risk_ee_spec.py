@@ -4,11 +4,28 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.risk_runtime import SUPPORTED_RUNTIME_RISK_RULE_TYPES
-from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec, StrategySpecDocument
+from ati_shared_sdk.common.schemas.strategy_spec import (
+    EERuleSpec,
+    ExitEngineSpec,
+    StrategySpecDocument,
+    build_strategy_spec_identity,
+)
+
+
+def _spec_identity(kind: str, workflow_id: str | None, strategy_id: str | None = None) -> str:
+    owner_id = str(strategy_id or workflow_id or "").strip()
+    return build_strategy_spec_identity(owner_id, kind) if owner_id else f"{kind}-spec-{uuid4()}"
+
+
+def _rule_identity(owner_id: str | None, collection: str, slot: int) -> str:
+    owner = str(owner_id or "").strip()
+    value = uuid5(NAMESPACE_URL, f"algo-trader:strategy-rule:{owner}:{collection}:{slot}") if owner else uuid4()
+    return f"rule-{value}"
 
 
 _EE_RULES: dict[str, dict[str, Any]] = {
@@ -39,60 +56,75 @@ _FUTURE_ASSET_CLASS_MARKERS = frozenset({"FUT", "FUTURE", "FUTURES", "FOP", "FUT
 _STOCK_ASSET_CLASS_MARKERS = frozenset({"STK", "STOCK", "STOCKS", "EQUITY", "EQUITIES", "ETF"})
 _INDEX_FUTURE_ROOTS = frozenset({"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"})
 
-_HARD_STOP_RULE_IDS = frozenset(
-    {"hard_stop.fixed_points", "hard_stop.percent", "hard_stop.atr_multiple"}
-)
-_HARD_STOP_MODE_RULE_IDS = {
-    "fixed": "hard_stop.fixed_points",
-    "fixed_point": "hard_stop.fixed_points",
-    "fixed_points": "hard_stop.fixed_points",
-    "point": "hard_stop.fixed_points",
-    "points": "hard_stop.fixed_points",
-    "atr": "hard_stop.atr_multiple",
-    "atr_multiple": "hard_stop.atr_multiple",
-    "percent": "hard_stop.percent",
-    "percentage": "hard_stop.percent",
-    "pct": "hard_stop.percent",
-}
-_HARD_STOP_UNIT_RULE_IDS = {
-    "point": "hard_stop.fixed_points",
-    "points": "hard_stop.fixed_points",
-    "atr": "hard_stop.atr_multiple",
-    "percent": "hard_stop.percent",
-    "percentage": "hard_stop.percent",
-    "pct": "hard_stop.percent",
-}
-
-
-def resolve_hard_stop_rule_id(
-    rule_id: Any,
+def resolve_ee_rule_semantic(
+    rule_type: Any,
     params: Mapping[str, Any] | None,
 ) -> str | None:
-    """Resolve explicit hard-stop distance semantics.
+    """Resolve executable EE behavior without consulting ``ruleId``."""
 
-    Older stored specs can contain a canonical ``ruleId`` that disagrees with
-    their explicit ``mode``/``unit`` fields.  A coherent explicit distance
-    contract wins so execution never interprets an ATR multiple as raw points.
-    Conflicting explicit fields return ``None`` and must not be executed.
-    """
-
-    declared = str(rule_id or "").strip()
-    if declared not in _HARD_STOP_RULE_IDS:
-        return declared
     values = dict(params or {})
+    type_token = str(rule_type or "").strip().replace("_", "").lower()
     mode = str(values.get("mode") or "").strip().lower()
     unit = str(values.get("unit") or "").strip().lower()
-    explicit = {
-        candidate
-        for candidate in (
-            _HARD_STOP_MODE_RULE_IDS.get(mode) if mode else None,
-            _HARD_STOP_UNIT_RULE_IDS.get(unit) if unit else None,
-        )
-        if candidate is not None
-    }
-    if len(explicit) > 1:
+    if type_token == "hardstop":
+        candidates = {
+            candidate
+            for candidate in (
+                {
+                    "fixed": "hard_stop.fixed_points",
+                    "fixed_point": "hard_stop.fixed_points",
+                    "fixed_points": "hard_stop.fixed_points",
+                    "points": "hard_stop.fixed_points",
+                    "atr": "hard_stop.atr_multiple",
+                    "atr_multiple": "hard_stop.atr_multiple",
+                    "percent": "hard_stop.percent",
+                    "percentage": "hard_stop.percent",
+                    "pct": "hard_stop.percent",
+                    "reference": "hard_stop.reference_price",
+                    "reference_price": "hard_stop.reference_price",
+                }.get(mode),
+                {
+                    "point": "hard_stop.fixed_points",
+                    "points": "hard_stop.fixed_points",
+                    "atr": "hard_stop.atr_multiple",
+                    "percent": "hard_stop.percent",
+                    "percentage": "hard_stop.percent",
+                    "pct": "hard_stop.percent",
+                }.get(unit),
+            )
+            if candidate is not None
+        }
+        if len(candidates) > 1:
+            return None
+        if candidates:
+            return next(iter(candidates))
+        if values.get("reference") is not None:
+            return "hard_stop.reference_price"
         return None
-    return next(iter(explicit)) if explicit else declared
+    if type_token == "takeprofit":
+        if mode in {"percent", "percentage", "pct"}:
+            return "take_profit.percent"
+        if mode in {"risk_reward", "rr", "r_multiple"} or values.get("rr") is not None:
+            return "take_profit.rr"
+        return None
+    if type_token == "timestop":
+        if values.get("minMfeRR") is not None or values.get("min_mfe_rr") is not None:
+            return "time_stop.mfe_below_rr"
+        if values.get("onlyWhenNotProfitable") is True or values.get("only_when_not_profitable") is True:
+            return "time_stop.not_profitable"
+        return "time_stop.max_holding"
+    return {
+        "maxunrealizedloss": "max_unrealized_loss.points",
+        "staledataexit": "stale_data.freeze_or_exit",
+        "partialtakeprofit": "partial_take_profit.rr_ladder",
+        "breakeven": "break_even.after_rr",
+        "trailingstop": "trailing_stop.atr",
+        "profitgiveback": "profit_giveback.percent",
+        "reversesignal": "reverse_signal.reduce_then_close",
+        "trendinvalidation": "trend_invalidation.close_confirmed",
+        "emergencyexit": "emergency_exit.engine_or_order_error",
+        "sessionclose": "session_close.flatten",
+    }.get(type_token)
 
 
 class SpecValidationIssue(BaseModel):
@@ -226,7 +258,7 @@ def build_minimal_risk_management_spec(
     max_symbol_position = resolve_default_max_symbol_position(asset_class=asset_class, symbols=normalized_symbols)
     return {
         "schemaVersion": "risk.v2",
-        "riskSpecId": f"risk.{strategy_id or workflow_id or 'workflow'}.minimal_guardrails",
+        "riskSpecId": _spec_identity("risk", workflow_id, strategy_id),
         "enabled": True,
         "mode": "strategy_first",
         "scope": "strategy",
@@ -239,13 +271,13 @@ def build_minimal_risk_management_spec(
         "rules": {
             "preEntry": [
                 {
-                    "ruleId": "daily_trade_limit.default",
+                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 1),
                     "type": "daily_trade_limit",
                     "enabled": True,
                     "params": {"maxTradesPerDay": 5},
                 },
                 {
-                    "ruleId": "market_close_protection.default",
+                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 2),
                     "type": "market_close_protection",
                     "enabled": False,
                     "params": {
@@ -261,7 +293,7 @@ def build_minimal_risk_management_spec(
             ],
             "order": [
                 {
-                    "ruleId": "max_order_quantity.default",
+                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 3),
                     "type": "max_order_quantity",
                     "enabled": True,
                     "params": {"maxQuantity": 1},
@@ -269,7 +301,7 @@ def build_minimal_risk_management_spec(
             ],
             "position": [
                 {
-                    "ruleId": "max_symbol_position.default",
+                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 4),
                     "type": "max_symbol_position",
                     "enabled": True,
                     "params": {"maxSymbolPosition": max_symbol_position},
@@ -282,8 +314,8 @@ def build_minimal_risk_management_spec(
     }
 
 
-def build_default_order_spec() -> dict[str, Any]:
-    return {
+def build_default_order_spec(*, workflow_id: str | None = None, strategy_id: str | None = None) -> dict[str, Any]:
+    spec = {
         "schemaVersion": "order.v2",
         "enabled": True,
         "mode": "paper_or_research_only",
@@ -336,6 +368,8 @@ def build_default_order_spec() -> dict[str, Any]:
             "telemetry": {"emitExecutionTrace": True, "emitAttemptEvents": True},
         },
     }
+    spec["orderSpecId"] = _spec_identity("order", workflow_id, strategy_id)
+    return spec
 
 
 def build_strategy_exit_engine_spec(
@@ -351,7 +385,7 @@ def build_strategy_exit_engine_spec(
     rules: dict[str, list[dict[str, Any]]] = {
         "risk": [
             {
-                "ruleId": "hard_stop.fixed_points",
+                "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 1),
                 "layer": "risk",
                 "type": "hardStop",
                 "enabled": True,
@@ -360,7 +394,7 @@ def build_strategy_exit_engine_spec(
         ],
         "profit": [
             {
-                "ruleId": "take_profit.rr",
+                "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 2),
                 "layer": "profit",
                 "type": "takeProfit",
                 "enabled": True,
@@ -372,7 +406,7 @@ def build_strategy_exit_engine_spec(
     return ExitEngineSpec.model_validate(
         {
             "schemaVersion": "ee.v2",
-            "eeSpecId": f"ee.{strategy_id or workflow_id or 'workflow'}.layered_v2",
+            "eeSpecId": _spec_identity("ee", workflow_id, strategy_id),
             "enabled": True,
             "mode": "strategy_first",
             "strategyEESpec": {
@@ -433,11 +467,13 @@ def build_exit_scenario_ee_spec(
     normalized_symbols = [str(item).strip().upper() for item in symbols if str(item).strip()]
     risk_rule = (
         {
-            "ruleId": "hard_stop.fixed_points",
+            "ruleId": _rule_identity(workflow_id, "ee", 1),
             "layer": "risk",
             "type": "hardStop",
             "enabled": True,
             "params": {
+                "mode": "fixed_points",
+                "unit": "points",
                 "value": float(fixed_stop_points),
                 "orderType": "stop_market",
                 "triggerMode": "realtime_price",
@@ -445,11 +481,13 @@ def build_exit_scenario_ee_spec(
         }
         if scenario == "fixed"
         else {
-            "ruleId": "hard_stop.atr_multiple",
+            "ruleId": _rule_identity(workflow_id, "ee", 1),
             "layer": "risk",
             "type": "hardStop",
             "enabled": True,
             "params": {
+                "mode": "atr_multiple",
+                "unit": "atr",
                 "value": float(atr_multiple),
                 "atrPeriod": int(atr_period),
                 "orderType": "stop_market",
@@ -459,11 +497,12 @@ def build_exit_scenario_ee_spec(
     )
     profit_rules: list[dict[str, Any]] = [
         {
-            "ruleId": "take_profit.rr",
+            "ruleId": _rule_identity(workflow_id, "ee", 2),
             "layer": "profit",
             "type": "takeProfit",
             "enabled": True,
             "params": {
+                "mode": "risk_reward",
                 "rr": float(risk_ratio),
                 "action": "exit_position",
                 "orderType": "limit",
@@ -474,7 +513,7 @@ def build_exit_scenario_ee_spec(
     if scenario == "trail_atr":
         profit_rules.append(
             {
-                "ruleId": "trailing_stop.atr",
+                "ruleId": _rule_identity(workflow_id, "ee", 3),
                 "layer": "profit",
                 "type": "trailingStop",
                 "enabled": True,
@@ -491,7 +530,7 @@ def build_exit_scenario_ee_spec(
     return ExitEngineSpec.model_validate(
         {
             "schemaVersion": "ee.v2",
-            "eeSpecId": f"ee.{workflow_id}.{scenario}",
+            "eeSpecId": _spec_identity("ee", workflow_id),
             "enabled": True,
             "mode": "strategy_first",
             "strategyEESpec": {
@@ -535,7 +574,7 @@ def build_percent_exit_engine_spec(
     return ExitEngineSpec.model_validate(
         {
             "schemaVersion": "ee.v2",
-            "eeSpecId": f"ee.{strategy_id or workflow_id or 'workflow'}.fixed_percent_v2",
+            "eeSpecId": _spec_identity("ee", workflow_id, strategy_id),
             "enabled": True,
             "mode": "strategy_first",
             "strategyEESpec": {
@@ -556,7 +595,7 @@ def build_percent_exit_engine_spec(
                 "layers": {
                     "risk": [
                         {
-                            "ruleId": "hard_stop.percent",
+                            "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 1),
                             "layer": "risk",
                             "type": "hardStop",
                             "enabled": True,
@@ -565,7 +604,7 @@ def build_percent_exit_engine_spec(
                     ],
                     "profit": [
                         {
-                            "ruleId": "take_profit.percent",
+                            "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 2),
                             "layer": "profit",
                             "type": "takeProfit",
                             "enabled": True,
@@ -586,27 +625,45 @@ def build_percent_exit_engine_spec(
 
 
 def validate_strategy_spec_risk_ee(spec: StrategySpecDocument) -> list[SpecValidationIssue]:
+    """Validate runtime contracts for all four strategy SPEC sections."""
     issues: list[SpecValidationIssue] = []
     _validate_risk_spec(spec, issues)
     _validate_exit_engine_spec(spec, issues)
+    _validate_order_spec(spec, issues)
+    _validate_simulation_spec(spec, issues)
     return issues
 
 
 def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
     risk = spec.risk_management_spec
+    if not str(risk.risk_spec_id or "").strip():
+        issues.append(SpecValidationIssue(severity="error", path="riskManagementSpec.riskSpecId", message="risk SPEC requires a stable riskSpecId"))
     if risk.schema_version and risk.schema_version != "risk.v2":
         issues.append(SpecValidationIssue(severity="error", path="riskManagementSpec.schemaVersion", message="unsupported risk schemaVersion"))
+    seen_rule_ids: set[str] = set()
     for group, rules in risk.rules.items():
         for index, rule in enumerate(rules):
-            rule_type = str(rule.get("type") or rule.get("ruleType") or rule.get("ruleId") or "")
-            if rule_type and rule_type not in _RISK_RULES:
-                issues.append(SpecValidationIssue(severity="error", path=f"riskManagementSpec.rules.{group}[{index}]", message=f"unsupported risk rule: {rule_type}"))
+            path = f"riskManagementSpec.rules.{group}[{index}]"
+            rule_id = str(rule.get("ruleId") or rule.get("rule_id") or "").strip()
+            if not rule_id:
+                issues.append(SpecValidationIssue(severity="error", path=path, message="risk rule requires a stable ruleId"))
+            elif rule_id in seen_rule_ids:
+                issues.append(SpecValidationIssue(severity="error", path=path, message="duplicate risk ruleId"))
+            else:
+                seen_rule_ids.add(rule_id)
+            rule_type = str(rule.get("type") or rule.get("ruleType") or "")
+            if not rule_type:
+                issues.append(SpecValidationIssue(severity="error", path=path, message="risk rule requires type"))
+            elif rule_type not in _RISK_RULES:
+                issues.append(SpecValidationIssue(severity="error", path=path, message=f"unsupported risk rule: {rule_type}"))
 
 
 def _validate_exit_engine_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
     ee = spec.exit_engine_spec
     if ee is None:
         return
+    if not str(ee.ee_spec_id or "").strip():
+        issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.eeSpecId", message="exit engine SPEC requires a stable eeSpecId"))
     if ee.schema_version != "ee.v2":
         issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.schemaVersion", message="unsupported exit engine schemaVersion"))
     rules = _iter_ee_rules(ee)
@@ -618,6 +675,22 @@ def _validate_exit_engine_spec(spec: StrategySpecDocument, issues: list[SpecVali
     _validate_trailing_atr_take_profit_dependency(rules, issues)
 
 
+def _validate_order_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
+    order = spec.order_spec
+    if order.schema_version and order.schema_version != "order.v2":
+        issues.append(SpecValidationIssue(severity="error", path="orderSpec.schemaVersion", message="unsupported order schemaVersion"))
+    if not str(order.order_spec_id or "").strip():
+        issues.append(SpecValidationIssue(severity="error", path="orderSpec.orderSpecId", message="order SPEC requires a stable orderSpecId"))
+
+
+def _validate_simulation_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
+    simulation = spec.simulation_spec
+    if simulation.schema_version and simulation.schema_version != "simulation.v2":
+        issues.append(SpecValidationIssue(severity="error", path="simulationSpec.schemaVersion", message="unsupported simulation schemaVersion"))
+    if not str(simulation.simulation_spec_id or "").strip():
+        issues.append(SpecValidationIssue(severity="error", path="simulationSpec.simulationSpecId", message="simulation SPEC requires a stable simulationSpecId"))
+
+
 def _iter_ee_rules(ee: ExitEngineSpec) -> list[EERuleSpec]:
     if ee.strategy_ee_spec is None:
         return []
@@ -626,13 +699,19 @@ def _iter_ee_rules(ee: ExitEngineSpec) -> list[EERuleSpec]:
 
 
 def _validate_supported_ee_rules(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    seen_rule_ids: set[str] = set()
     for rule in rules:
-        template = _EE_RULES.get(rule.rule_id)
-        if template is None:
-            issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}", message=f"unsupported EE rule: {rule.rule_id}"))
+        path = f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}"
+        if rule.rule_id in seen_rule_ids:
+            issues.append(SpecValidationIssue(severity="error", path=path, message="duplicate EE ruleId"))
+        seen_rule_ids.add(rule.rule_id)
+        semantic = resolve_ee_rule_semantic(rule.type, rule.params)
+        if semantic is None:
+            issues.append(SpecValidationIssue(severity="error", path=path, message=f"unsupported or ambiguous EE rule type/mode: {rule.type}"))
             continue
-        if template["layer"] != rule.layer:
-            issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}", message=f"EE rule belongs to {template['layer']} layer"))
+        expected_layer = "profit" if semantic.startswith(("take_profit.", "partial_take_profit.", "break_even.", "trailing_stop.", "profit_giveback.")) else "state" if semantic.startswith(("reverse_signal.", "trend_invalidation.", "emergency_exit.", "session_close.")) else "risk"
+        if expected_layer != rule.layer:
+            issues.append(SpecValidationIssue(severity="error", path=path, message=f"EE rule type belongs to {expected_layer} layer"))
 
 
 def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
@@ -651,28 +730,10 @@ def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[Spe
     }
     for rule in (item for item in rules if item.enabled):
         path = f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}.params"
-        if rule.rule_id in _HARD_STOP_RULE_IDS:
-            resolved_rule_id = resolve_hard_stop_rule_id(rule.rule_id, rule.params)
-            if resolved_rule_id is None:
-                issues.append(
-                    SpecValidationIssue(
-                        severity="error",
-                        path=path,
-                        message="hard-stop mode and unit describe conflicting distance semantics",
-                    )
-                )
-            elif resolved_rule_id != rule.rule_id:
-                issues.append(
-                    SpecValidationIssue(
-                        severity="error",
-                        path=path,
-                        message=(
-                            f"{rule.rule_id} conflicts with explicit mode/unit semantics; "
-                            f"use {resolved_rule_id}"
-                        ),
-                    )
-                )
-        aliases = sorted(key for key in semantic_aliases.get(rule.rule_id, set()) if key in rule.params)
+        semantic = resolve_ee_rule_semantic(rule.type, rule.params)
+        if semantic is None:
+            continue
+        aliases = sorted(key for key in semantic_aliases.get(semantic, set()) if key in rule.params)
         if aliases:
             issues.append(
                 SpecValidationIssue(
@@ -681,7 +742,7 @@ def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[Spe
                     message=f"non-canonical EE parameter(s): {', '.join(aliases)}",
                 )
             )
-        required_key = required_positive.get(rule.rule_id)
+        required_key = required_positive.get(semantic)
         if required_key is None:
             continue
         try:
@@ -693,10 +754,10 @@ def _validate_canonical_ee_rule_params(rules: list[EERuleSpec], issues: list[Spe
                 SpecValidationIssue(
                     severity="error",
                     path=f"{path}.{required_key}",
-                    message=f"{rule.rule_id} requires positive canonical parameter {required_key}",
+                    message=f"{semantic} requires positive canonical parameter {required_key}",
                 )
             )
-        if rule.rule_id == "trailing_stop.atr":
+        if semantic == "trailing_stop.atr":
             try:
                 activate_at_rr = float(rule.params.get("activateAtRR"))
             except (TypeError, ValueError):
@@ -730,11 +791,16 @@ def _validate_timeframes(spec: StrategySpecDocument, ee: ExitEngineSpec, rules: 
 
 
 def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
-    needs_risk = any(rule.enabled and rule.rule_id in {"take_profit.rr", "take_profit.percent", "partial_take_profit.rr_ladder", "break_even.after_rr", "trailing_stop.atr", "profit_giveback.percent"} for rule in rules)
+    needs_risk = any(
+        rule.enabled
+        and resolve_ee_rule_semantic(rule.type, rule.params)
+        in {"take_profit.rr", "take_profit.percent", "partial_take_profit.rr_ladder", "break_even.after_rr", "trailing_stop.atr", "profit_giveback.percent"}
+        for rule in rules
+    )
     has_risk = any(
         rule.enabled
         and (
-            rule.rule_id in {"hard_stop.fixed_points", "hard_stop.atr_multiple", "hard_stop.percent"}
+            resolve_ee_rule_semantic(rule.type, rule.params) in {"hard_stop.fixed_points", "hard_stop.atr_multiple", "hard_stop.percent"}
             or rule.params.get("initialRiskPoints") is not None
         )
         for rule in rules
@@ -750,16 +816,16 @@ def _validate_profit_monotonic(ee: ExitEngineSpec, rules: list[EERuleSpec], issu
     if arbitration.get("profitLayerMayOnlyTightenRisk") is not True:
         issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec.strategyEESpec.arbitration.profitLayerMayOnlyTightenRisk", message="profit layer must explicitly be constrained to only tighten risk"))
     for rule in rules:
-        if rule.rule_id == "trailing_stop.atr" and rule.params.get("monotonic") is False:
+        if resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr" and rule.params.get("monotonic") is False:
             issues.append(SpecValidationIssue(severity="error", path=f"exitEngineSpec.strategyEESpec.layers.profit.{rule.rule_id}.params.monotonic", message="trailing stop must be monotonic"))
 
 
 def _validate_trailing_atr_take_profit_dependency(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
-    has_trailing_atr = any(rule.enabled and rule.rule_id == "trailing_stop.atr" for rule in rules)
+    has_trailing_atr = any(rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr" for rule in rules)
     if not has_trailing_atr:
         return
     has_take_profit = any(
-        rule.enabled and rule.rule_id in {"take_profit.rr", "take_profit.percent"}
+        rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) in {"take_profit.rr", "take_profit.percent"}
         for rule in rules
     )
     if not has_take_profit:

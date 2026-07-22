@@ -11,10 +11,10 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price, resolve_min_price_increment
-from ati_shared_sdk.common.risk_ee_spec import resolve_hard_stop_rule_id
+from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
 from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec
 
-SUPPORTED_EE_RULE_IDS: frozenset[str] = frozenset(
+SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
     {
         "hard_stop.fixed_points",
         "hard_stop.percent",
@@ -404,14 +404,14 @@ def initialize_ee_entry_protection(
     if decision.action.type in {"PLACE_STOP", "MOVE_STOP"} and decision.action.target_price is not None:
         context.risk.current_stop_price = float(decision.action.target_price)
     stop_price = context.risk.current_stop_price or context.risk.initial_stop_price
-    stop_rule_id = decision.source.rule_id if stop_price is not None else None
+    stop_rule_id = context.risk.current_stop_rule_id if stop_price is not None else None
     take_profit_price = context.risk.current_take_profit_price
     take_profit_rule_id: str | None = None
     initial_risk = context.risk.initial_risk_points
     strategy_spec = spec.strategy_ee_spec
     if strategy_spec is not None and initial_risk is not None and initial_risk > 0:
         for rule in strategy_spec.layers.profit:
-            if not rule.enabled or rule.rule_id != "take_profit.rr":
+            if not rule.enabled or resolve_ee_rule_semantic(rule.type, rule.params) != "take_profit.rr":
                 continue
             rr = _first_positive_float_param(rule.params, "rr")
             if rr > 0:
@@ -531,7 +531,7 @@ def _coerce_marketable_stop_action(
 def _apply_state_rule(context: EEContext, rule: EERuleSpec, market: EEMarketSnapshot) -> None:
     if not rule.enabled:
         return
-    if rule.rule_id == "reverse_signal.reduce_then_close":
+    if resolve_ee_rule_semantic(rule.type, rule.params) == "reverse_signal.reduce_then_close":
         return
     if context.risk.current_rr >= 1.5:
         context.state = "TRAILING"
@@ -542,8 +542,9 @@ def _apply_state_rule(context: EEContext, rule: EERuleSpec, market: EEMarketSnap
 def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot, rule: EERuleSpec) -> EEDecision | None:
     if not rule.enabled:
         return None
-    if rule.rule_id != "reverse_signal.reduce_then_close":
-        if rule.rule_id == "session_close.flatten":
+    semantic = resolve_ee_rule_semantic(rule.type, rule.params)
+    if semantic != "reverse_signal.reduce_then_close":
+        if semantic == "session_close.flatten":
             if not _rule_trigger_due(spec, rule, market):
                 return None
             timestamp = _parse_timestamp(market.timestamp)
@@ -555,12 +556,9 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
             if local.time() >= flatten_at:
                 return _decision(spec, context, "EXIT_POSITION", "state", rule.rule_id, 98, "session_close_flatten", target_price=market.price, extra_explanation={"timezone": timezone_name, "flattenAt": flatten_at.isoformat(timespec="minutes"), "localTimestamp": local.isoformat()})
             return None
-        if rule.rule_id == "trend_invalidation.close_confirmed":
+        if semantic == "trend_invalidation.close_confirmed":
             return _evaluate_trend_invalidation_rule(spec, context, market, rule)
-        if rule.rule_id in {
-            "emergency_exit.engine_or_order_error",
-            "emergency_exit.account_risk_intent",
-        }:
+        if semantic == "emergency_exit.engine_or_order_error":
             return _evaluate_emergency_exit_rule(spec, context, rule, layer="state")
         return None
     if not _rule_trigger_due(spec, rule, market):
@@ -647,10 +645,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
     if not rule.enabled:
         return None
     params = rule.params
-    effective_hard_stop_rule_id = resolve_hard_stop_rule_id(rule.rule_id, params)
-    if rule.rule_id.startswith("hard_stop.") and effective_hard_stop_rule_id is None:
-        return None
-    if rule.rule_id == "hard_stop.reference_price":
+    semantic = resolve_ee_rule_semantic(rule.type, params)
+    if semantic == "hard_stop.reference_price":
         reference = context.risk.effective_stop_price or context.risk.initial_stop_price
         if reference is None:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "required_reference_stop_missing", target_price=market.price, extra_explanation={"required": True})
@@ -671,7 +667,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         if crossed:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 99, "reference_stop_crossed", target_price=stop, order_type=rule.params.get("orderType"), extra_explanation={"effectiveStopPrice": stop, "initialRiskPoints": risk_points})
         return _move_stop_if_tighter(spec, context, rule, stop, "risk", 65)
-    if effective_hard_stop_rule_id == "hard_stop.fixed_points":
+    if semantic == "hard_stop.fixed_points":
         value = float(params.get("value") or 0)
         if value <= 0:
             return None
@@ -687,7 +683,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 context,
                 "EXIT_POSITION",
                 "risk",
-                effective_hard_stop_rule_id,
+                rule.rule_id,
                 90,
                 "hard_stop_crossed",
                 target_price=stop,
@@ -700,8 +696,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     **_price_increment_explanation(context),
                 },
             )
-        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60, rule_id=effective_hard_stop_rule_id)
-    if effective_hard_stop_rule_id == "hard_stop.percent":
+        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
+    if semantic == "hard_stop.percent":
         percent = _first_positive_float_param(params, "value")
         if percent <= 0:
             return None
@@ -720,7 +716,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 context,
                 "EXIT_POSITION",
                 "risk",
-                effective_hard_stop_rule_id,
+                rule.rule_id,
                 90,
                 "percent_hard_stop_crossed",
                 target_price=stop,
@@ -734,8 +730,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     **_price_increment_explanation(context),
                 },
             )
-        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60, rule_id=effective_hard_stop_rule_id)
-    if effective_hard_stop_rule_id == "hard_stop.atr_multiple" and market.atr is not None:
+        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
+    if semantic == "hard_stop.atr_multiple" and market.atr is not None:
         multiplier = _first_positive_float_param(params, "value")
         if multiplier <= 0:
             return None
@@ -752,7 +748,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                 context,
                 "EXIT_POSITION",
                 "risk",
-                effective_hard_stop_rule_id,
+                rule.rule_id,
                 90,
                 "atr_hard_stop_crossed",
                 target_price=stop,
@@ -767,8 +763,8 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     **_price_increment_explanation(context),
                 },
             )
-        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60, rule_id=effective_hard_stop_rule_id)
-    if rule.rule_id == "max_unrealized_loss.points":
+        return _move_stop_if_tighter(spec, context, rule, raw_stop, "risk", 60)
+    if semantic == "max_unrealized_loss.points":
         if not _rule_trigger_due(spec, rule, market):
             return None
         value = float(params.get("value") or 0)
@@ -793,7 +789,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     "unrealizedPnLPoints": context.risk.unrealized_pnl_points,
                 },
             )
-    if rule.rule_id == "time_stop.not_profitable":
+    if semantic == "time_stop.not_profitable":
         if not _rule_trigger_due(spec, rule, market):
             return None
         max_bars = int(params.get("maxHoldingBars") or 0)
@@ -813,7 +809,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     "unrealizedPnLPoints": context.risk.unrealized_pnl_points,
                 },
             )
-    if rule.rule_id == "time_stop.mfe_below_rr":
+    if semantic == "time_stop.mfe_below_rr":
         if not _rule_trigger_due(spec, rule, market):
             return None
         after_bars = int(params.get("afterBars") or params.get("minHoldingBars") or 0)
@@ -822,7 +818,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         mfe_rr = context.state_metrics.mfe_points / initial_risk if initial_risk > 0 else None
         if after_bars > 0 and context.state_metrics.holding_bars >= after_bars and mfe_rr is not None and mfe_rr < threshold:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 82, "time_stop_mfe_below_rr", target_price=market.price, extra_explanation={"holdingBars": context.state_metrics.holding_bars, "afterBars": after_bars, "mfeRR": mfe_rr, "minMfeRR": threshold})
-    if rule.rule_id == "time_stop.max_holding":
+    if semantic == "time_stop.max_holding":
         if not _rule_trigger_due(spec, rule, market):
             return None
         max_bars = int(params.get("maxBars") or params.get("maxHoldingBars") or 0)
@@ -830,7 +826,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
         exceeded = (max_bars > 0 and context.state_metrics.holding_bars >= max_bars) or (max_seconds > 0 and context.state_metrics.holding_seconds >= max_seconds)
         if exceeded:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 81, "time_stop_max_holding", target_price=market.price, extra_explanation={"holdingBars": context.state_metrics.holding_bars, "holdingSeconds": context.state_metrics.holding_seconds, "maxBars": max_bars, "maxSeconds": max_seconds})
-    if rule.rule_id == "stale_data.freeze_or_exit":
+    if semantic == "stale_data.freeze_or_exit":
         max_age = float(params.get("maxDataAgeSeconds") or 0)
         if max_age > 0 and market.data_age_seconds is not None and market.data_age_seconds > max_age:
             action = "EXIT_POSITION" if params.get("exitIfPositionOpen") is True else "FREEZE_EE"
@@ -849,7 +845,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     "conclusion": action,
                 },
             )
-    if rule.rule_id == "emergency_exit.engine_or_order_error":
+    if semantic == "emergency_exit.engine_or_order_error":
         return _evaluate_emergency_exit_rule(spec, context, rule, layer="risk")
     return None
 
@@ -868,7 +864,7 @@ def _evaluate_emergency_exit_rule(
         or params.get("engineError") is True
         or params.get("orderError") is True
         or (
-            rule.rule_id == "emergency_exit.account_risk_intent"
+            str(rule.type or "").strip().replace("_", "").lower() == "emergencyexit"
             and context.account_risk_exit_intent
         )
     )
@@ -894,10 +890,11 @@ def _evaluate_emergency_exit_rule(
 def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot, rule: EERuleSpec) -> EEDecision | None:
     if not rule.enabled:
         return None
-    if not context.risk.initial_risk_points and rule.rule_id != "take_profit.percent":
-        return None
     params = rule.params
-    if rule.rule_id == "take_profit.rr":
+    semantic = resolve_ee_rule_semantic(rule.type, params)
+    if not context.risk.initial_risk_points and semantic != "take_profit.percent":
+        return None
+    if semantic == "take_profit.rr":
         if not _rule_trigger_due(spec, rule, market):
             return None
         rr = float(params.get("rr") or 0)
@@ -944,7 +941,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                     "takeProfitThresholdPrice": target_price,
                 },
             )
-    if rule.rule_id == "take_profit.percent":
+    if semantic == "take_profit.percent":
         if not _rule_trigger_due(spec, rule, market):
             return None
         percent = _first_positive_float_param(params, "percent", "pct", "value")
@@ -969,7 +966,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                         "takeProfitThresholdPrice": threshold_price,
                     },
                 )
-    if rule.rule_id == "break_even.after_rr":
+    if semantic == "break_even.after_rr":
         if not _rule_trigger_due(spec, rule, market):
             return None
         activate = float(params.get("activateAtRR") or 0)
@@ -980,7 +977,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                 offset += offset_ticks * resolve_min_price_increment(context.position.symbol)
             stop = context.position.entry_price + offset if context.position.side == "long" else context.position.entry_price - offset
             return _move_stop_if_tighter(spec, context, rule, stop, "profit", 35)
-    if rule.rule_id == "trailing_stop.atr" and market.atr is not None:
+    if semantic == "trailing_stop.atr" and market.atr is not None:
         if not _rule_trigger_due(spec, rule, market):
             return None
         activate = float(params.get("activateAtRR") or 0)
@@ -1005,7 +1002,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
             if stop_decision is not None:
                 return stop_decision
             return None
-    if rule.rule_id == "partial_take_profit.rr_ladder":
+    if semantic == "partial_take_profit.rr_ladder":
         if not _rule_trigger_due(spec, rule, market):
             return None
         for level in params.get("levels") or []:
@@ -1035,7 +1032,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                         "takeProfitThresholdPrice": target_price,
                     },
                 )
-    if rule.rule_id == "profit_giveback.percent":
+    if semantic == "profit_giveback.percent":
         activate = float(params.get("activateAtRR") or 0)
         giveback = float(params.get("maxGivebackPercent") or 0)
         min_mfe_atr_multiple = float(
@@ -1125,8 +1122,6 @@ def _move_stop_if_tighter(
     stop: float,
     layer: Literal["risk", "profit"],
     priority: int,
-    *,
-    rule_id: str | None = None,
 ) -> EEDecision | None:
     raw_stop = stop
     stop = _normalize_stop_price(context, raw_stop)
@@ -1142,7 +1137,7 @@ def _move_stop_if_tighter(
             context,
             "PLACE_STOP",
             layer,
-            rule_id or rule.rule_id,
+            rule.rule_id,
             priority,
             "initial_stop",
             target_price=stop,
@@ -1156,7 +1151,7 @@ def _move_stop_if_tighter(
             context,
             "MOVE_STOP",
             layer,
-            rule_id or rule.rule_id,
+            rule.rule_id,
             priority,
             "tighten_stop",
             target_price=stop,
@@ -1215,7 +1210,11 @@ def _has_enabled_trailing_atr(spec: ExitEngineSpec) -> bool:
     strategy = spec.strategy_ee_spec
     if strategy is None:
         return False
-    return any(rule.enabled and rule.rule_id == "trailing_stop.atr" for rule in strategy.layers.profit)
+    return any(
+        rule.enabled
+        and resolve_ee_rule_semantic(rule.type, rule.params) == "trailing_stop.atr"
+        for rule in strategy.layers.profit
+    )
 
 
 def _normalize_stop_price(context: EEContext, price: float) -> float:
