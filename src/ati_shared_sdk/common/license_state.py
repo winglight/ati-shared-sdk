@@ -8,15 +8,15 @@ import os
 import platform
 import secrets
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Any, Mapping, Literal
 from uuid import uuid4
+
+import httpx
 
 try:  # pragma: no cover - dependency is required by production runtime
     import redis
@@ -818,20 +818,29 @@ class LocalLicenseManager:
             headers["cookie"] = f"{default_cloud_session_cookie_name()}={session_token}"
         if json_payload is not None:
             body = json.dumps(json_payload).encode("utf-8")
-        request = urllib.request.Request(
-            f"{base_url.rstrip('/')}{path}",
-            data=body,
-            headers=headers,
-            method=method.upper(),
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                payload = response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise PermissionError(f"cloud_request_failed:{exc.code}:{detail}") from exc
-        except urllib.error.URLError as exc:
-            raise ConnectionError(f"cloud_request_failed:{exc.reason}") from exc
+        response: httpx.Response | None = None
+        last_request_error: httpx.RequestError | None = None
+        for attempt in range(3):
+            try:
+                response = httpx.request(
+                    method.upper(),
+                    f"{base_url.rstrip('/')}{path}",
+                    content=body,
+                    headers=headers,
+                    timeout=10,
+                )
+                break
+            except httpx.RequestError as exc:
+                last_request_error = exc
+                if attempt < 2:
+                    time.sleep(0.2 * (attempt + 1))
+        if response is None:
+            raise ConnectionError(f"cloud_request_failed:{last_request_error}") from last_request_error
+        if response.status_code >= 400:
+            raise PermissionError(
+                f"cloud_request_failed:{response.status_code}:{response.text}"
+            )
+        payload = response.text
         if not payload:
             return {}
         parsed = json.loads(payload)
