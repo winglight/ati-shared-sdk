@@ -113,6 +113,11 @@ def resolve_ee_rule_semantic(
         if values.get("onlyWhenNotProfitable") is True or values.get("only_when_not_profitable") is True:
             return "time_stop.not_profitable"
         return "time_stop.max_holding"
+    if type_token == "emergencyexit":
+        trigger = str(values.get("trigger") or "").strip().lower()
+        if trigger == "account_risk_exit_intent":
+            return "emergency_exit.account_risk_intent"
+        return "emergency_exit.engine_or_order_error"
     return {
         "maxunrealizedloss": "max_unrealized_loss.points",
         "staledataexit": "stale_data.freeze_or_exit",
@@ -122,7 +127,6 @@ def resolve_ee_rule_semantic(
         "profitgiveback": "profit_giveback.percent",
         "reversesignal": "reverse_signal.reduce_then_close",
         "trendinvalidation": "trend_invalidation.close_confirmed",
-        "emergencyexit": "emergency_exit.engine_or_order_error",
         "sessionclose": "session_close.flatten",
     }.get(type_token)
 
