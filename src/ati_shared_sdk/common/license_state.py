@@ -134,6 +134,12 @@ def default_cloud_gateway_url() -> str:
     return ATI_CLOUD_PLATFORM_URL
 
 
+def default_cloud_studio_url() -> str:
+    """Return the only supported Cloud Studio origin for local runtimes."""
+
+    return ATI_CLOUD_STUDIO_URL
+
+
 def default_cloud_session_token() -> str:
     return os.getenv("ATI_CLOUD_SESSION_TOKEN") or ""
 
