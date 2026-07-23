@@ -156,7 +156,7 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
     "ee_template.trail_atr_rr": EETemplate(
         template_id="ee_template.trail_atr_rr",
         rules=("hard_stop.atr_multiple", "take_profit.rr", "trailing_stop.atr"),
-        params={"atrPeriod": 14, "atrMultiple": 2.0, "riskRatio": 2.0, "activateAtRR": 1.0},
+        params={"atrPeriod": 14, "atrMultiple": 2.0, "takeProfitRR": 2.0, "trailingRiskRatio": 2.0, "activateAtRR": 1.0},
     ),
     "ee_template.scalping_fixed_rr": EETemplate(
         template_id="ee_template.scalping_fixed_rr",
@@ -446,6 +446,7 @@ def build_exit_scenario_ee_spec(
     timeframe: str,
     fixed_stop_points: float = 40.0,
     risk_ratio: float = 2.0,
+    trailing_risk_ratio: float | None = None,
     atr_period: int = 14,
     atr_multiple: float = 2.0,
     activate_at_rr: float = 1.0,
@@ -459,6 +460,8 @@ def build_exit_scenario_ee_spec(
         raise ValueError("fixedStopPoints must be greater than 0")
     if risk_ratio <= 0:
         raise ValueError("riskRatio must be greater than 0")
+    if scenario == "trail_atr" and (trailing_risk_ratio is None or trailing_risk_ratio <= 0):
+        raise ValueError("trailingRiskRatio must be greater than 0 for trail_atr")
     if atr_period <= 0:
         raise ValueError("atrPeriod must be greater than 0")
     if atr_multiple <= 0:
@@ -522,7 +525,7 @@ def build_exit_scenario_ee_spec(
                 "params": {
                     "atrPeriod": int(atr_period),
                     "atrMultiple": float(atr_multiple),
-                    "riskRatio": float(risk_ratio),
+                    "riskRatio": float(trailing_risk_ratio),
                     "activateAtRR": float(activate_at_rr),
                     "monotonic": True,
                     "triggerMode": "bar_close_confirmed",
@@ -703,6 +706,7 @@ def _iter_ee_rules(ee: ExitEngineSpec) -> list[EERuleSpec]:
 
 def _validate_supported_ee_rules(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
     seen_rule_ids: set[str] = set()
+    seen_enabled_semantics: set[str] = set()
     for rule in rules:
         path = f"exitEngineSpec.strategyEESpec.layers.{rule.layer}.{rule.rule_id}"
         if rule.rule_id in seen_rule_ids:
@@ -712,6 +716,10 @@ def _validate_supported_ee_rules(rules: list[EERuleSpec], issues: list[SpecValid
         if semantic is None:
             issues.append(SpecValidationIssue(severity="error", path=path, message=f"unsupported or ambiguous EE rule type/mode: {rule.type}"))
             continue
+        if rule.enabled and semantic in seen_enabled_semantics:
+            issues.append(SpecValidationIssue(severity="error", path=path, message=f"duplicate enabled EE rule semantic: {semantic}"))
+        if rule.enabled:
+            seen_enabled_semantics.add(semantic)
         expected_layer = "profit" if semantic.startswith(("take_profit.", "partial_take_profit.", "break_even.", "trailing_stop.", "profit_giveback.")) else "state" if semantic.startswith(("reverse_signal.", "trend_invalidation.", "emergency_exit.", "session_close.")) else "risk"
         if expected_layer != rule.layer:
             issues.append(SpecValidationIssue(severity="error", path=path, message=f"EE rule type belongs to {expected_layer} layer"))
@@ -806,6 +814,17 @@ def _validate_timeframes(spec: StrategySpecDocument, ee: ExitEngineSpec, rules: 
 
 
 def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    enabled_hard_stops = [
+        rule
+        for rule in rules
+        if rule.enabled and (resolve_ee_rule_semantic(rule.type, rule.params) or "").startswith("hard_stop.")
+    ]
+    if len(enabled_hard_stops) > 1:
+        issues.append(SpecValidationIssue(
+            severity="error",
+            path="exitEngineSpec.strategyEESpec.layers.risk",
+            message="exactly one enabled hard-stop rule may define initialR",
+        ))
     needs_risk = any(
         rule.enabled
         and resolve_ee_rule_semantic(rule.type, rule.params)

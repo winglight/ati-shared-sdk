@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
@@ -267,38 +266,6 @@ class ExitEngineSpec(BaseModel):
     def require_strategy_ee_or_declared_legacy_compatibility(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
-        # Older EE v2 payloads did not expose a separate post-activation
-        # Trail ATR reward ratio. Seed the new explicit field once from the
-        # former take-profit value; subsequent edits keep both rules independent.
-        migrated = copy.deepcopy(value)
-        strategy = migrated.get("strategyEESpec", migrated.get("strategy_ee_spec"))
-        if isinstance(strategy, dict):
-            layers = strategy.get("layers")
-            if isinstance(layers, dict):
-                profit_rules = layers.get("profit")
-                if isinstance(profit_rules, list):
-                    take_profit_rr = None
-                    for rule in profit_rules:
-                        if not isinstance(rule, dict) or rule.get("enabled", True) is False:
-                            continue
-                        params = rule.get("params")
-                        if not isinstance(params, dict):
-                            continue
-                        rule_type = str(rule.get("type") or "").replace("_", "").lower()
-                        mode = str(params.get("mode") or "").lower()
-                        if rule_type == "takeprofit" and (mode in {"risk_reward", "rr", "r_multiple"} or params.get("rr") is not None):
-                            take_profit_rr = params.get("rr")
-                            break
-                    if take_profit_rr is not None:
-                        for rule in profit_rules:
-                            if not isinstance(rule, dict) or rule.get("enabled", True) is False:
-                                continue
-                            if str(rule.get("type") or "").replace("_", "").lower() != "trailingstop":
-                                continue
-                            params = rule.get("params")
-                            if isinstance(params, dict) and params.get("riskRatio") is None:
-                                params["riskRatio"] = take_profit_rr
-        value = migrated
         strategy_ee_spec = value.get("strategyEESpec", value.get("strategy_ee_spec"))
         if strategy_ee_spec is not None:
             return value

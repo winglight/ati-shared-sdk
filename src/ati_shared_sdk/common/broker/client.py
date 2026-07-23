@@ -198,6 +198,11 @@ class BrokerRunnerClient:
 
     def add_resub_task(self, coro_factory: Callable[[], Awaitable[None]]) -> None:
         self._resub_tasks.append(coro_factory)
+        # A resubscription callback is driven by Broker Runner connection-state
+        # events.  Services such as market-data may not register any of the
+        # trade/account handlers, so registering this callback must itself
+        # start the Redis event listeners.
+        self._ensure_event_tasks()
 
     async def get_account_summary(self, account: str | None = None) -> list[AccountSummaryItem]:
         payload = await self._get("/broker/account/summary", params={"account": account})
