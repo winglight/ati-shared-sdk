@@ -112,6 +112,7 @@ CLOUD_TO_LOCAL_SERVICE_MAP = {
 BROKER_RUNNER_DEPENDENT_SERVICES = frozenset({"account", "orders", "market_data"})
 ATI_CLOUD_PLATFORM_URL = "https://ati.broyustudio.com"
 ATI_CLOUD_STUDIO_URL = "https://ati-studio.broyustudio.com"
+ATI_CLOUD_GATEWAY_URL = "https://ati-gateway.broyustudio.com"
 ATI_LOCAL_RUNTIME_USER_AGENT = "ATI-Local-Trading/1.0"
 LOCAL_SERVICE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "account": ("broker_runner",),
@@ -129,7 +130,13 @@ def cloud_license_sync_enabled() -> bool:
 
 
 def default_cloud_gateway_url() -> str:
-    """Return the only supported Cloud Platform origin for local runtimes."""
+    """Return the only supported Cloud API Gateway origin for local runtimes."""
+
+    return ATI_CLOUD_GATEWAY_URL
+
+
+def default_cloud_platform_url() -> str:
+    """Return the only supported browser-facing Cloud Platform origin."""
 
     return ATI_CLOUD_PLATFORM_URL
 
@@ -718,7 +725,7 @@ class LocalLicenseManager:
             state.update(payload)
             cloud_authorization = dict(state.get("cloud_authorization") or {})
             if cloud_authorization:
-                cloud_authorization["gateway_url"] = ATI_CLOUD_PLATFORM_URL
+                cloud_authorization["gateway_url"] = ATI_CLOUD_GATEWAY_URL
                 state["cloud_authorization"] = cloud_authorization
             state["allowed_services"] = _expand_allowed_services(
                 list(state.get("allowed_services") or [])
@@ -739,7 +746,7 @@ class LocalLicenseManager:
             mutable = dict(state)
             cloud_authorization = dict(mutable.get("cloud_authorization") or {})
             if cloud_authorization:
-                cloud_authorization["gateway_url"] = ATI_CLOUD_PLATFORM_URL
+                cloud_authorization["gateway_url"] = ATI_CLOUD_GATEWAY_URL
                 mutable["cloud_authorization"] = cloud_authorization
             mutable["updated_at"] = _utc_now().isoformat()
             mutable["allowed_services"] = _expand_allowed_services(
@@ -1110,7 +1117,7 @@ class LocalLicenseManager:
         mutable["last_online_at"] = _utc_now().isoformat()
         mutable["cloud_authorization"] = {
             "enabled": True,
-            "gateway_url": ATI_CLOUD_PLATFORM_URL,
+            "gateway_url": ATI_CLOUD_GATEWAY_URL,
             "environment_id": local_lease["sub"],
             "runtime_lease_id": local_lease["cloud_lease_id"],
             "session_token": session_token
