@@ -9,6 +9,7 @@ import platform
 import secrets
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -109,6 +110,9 @@ CLOUD_TO_LOCAL_SERVICE_MAP = {
 }
 
 BROKER_RUNNER_DEPENDENT_SERVICES = frozenset({"account", "orders", "market_data"})
+ATI_CLOUD_PLATFORM_URL = "https://ati.broyustudio.com"
+ATI_CLOUD_STUDIO_URL = "https://ati-studio.broyustudio.com"
+ATI_LOCAL_RUNTIME_USER_AGENT = "ATI-Local-Trading/1.0"
 LOCAL_SERVICE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "account": ("broker_runner",),
     "orders": ("broker_runner",),
@@ -125,15 +129,9 @@ def cloud_license_sync_enabled() -> bool:
 
 
 def default_cloud_gateway_url() -> str:
-    explicit = os.getenv("ATI_CLOUD_GATEWAY_URL") or os.getenv("CLOUD_GATEWAY_URL")
-    if explicit:
-        return explicit.rstrip("/")
-    app_env = str(os.getenv("APP_ENV") or "").strip().lower()
-    if app_env in {"development", "dev", "local"}:
-        return "http://localhost:8200"
-    return (
-        "https://ati-gateway.broyustudio.com"
-    ).rstrip("/")
+    """Return the only supported Cloud Platform origin for local runtimes."""
+
+    return ATI_CLOUD_PLATFORM_URL
 
 
 def default_cloud_session_token() -> str:
@@ -712,6 +710,10 @@ class LocalLicenseManager:
                 raise RuntimeError("local license Redis state is missing installation secret")
             state = _default_state(install_secret=install_secret)
             state.update(payload)
+            cloud_authorization = dict(state.get("cloud_authorization") or {})
+            if cloud_authorization:
+                cloud_authorization["gateway_url"] = ATI_CLOUD_PLATFORM_URL
+                state["cloud_authorization"] = cloud_authorization
             state["allowed_services"] = _expand_allowed_services(
                 list(state.get("allowed_services") or [])
             )
@@ -729,6 +731,10 @@ class LocalLicenseManager:
     def save_state(self, state: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             mutable = dict(state)
+            cloud_authorization = dict(mutable.get("cloud_authorization") or {})
+            if cloud_authorization:
+                cloud_authorization["gateway_url"] = ATI_CLOUD_PLATFORM_URL
+                mutable["cloud_authorization"] = cloud_authorization
             mutable["updated_at"] = _utc_now().isoformat()
             mutable["allowed_services"] = _expand_allowed_services(
                 list(mutable.get("allowed_services") or [])
@@ -801,7 +807,11 @@ class LocalLicenseManager:
         if require_session_token and not session_token and not runtime_access_token:
             raise PermissionError("cloud_session_token_required")
         body = None
-        headers = {"content-type": "application/json"}
+        headers = {
+            "accept": "application/json",
+            "content-type": "application/json",
+            "user-agent": ATI_LOCAL_RUNTIME_USER_AGENT,
+        }
         if runtime_access_token:
             headers["Authorization"] = f"Bearer {runtime_access_token}"
         elif session_token:
@@ -859,11 +869,9 @@ class LocalLicenseManager:
 
     def sync_install_anchor_with_cloud(
         self,
-        *,
-        base_url: str | None = None,
     ) -> dict[str, Any]:
         state = self.load_state()
-        resolved_base_url = (base_url or default_cloud_gateway_url()).rstrip("/")
+        resolved_base_url = default_cloud_gateway_url()
         install_id = str(state.get("install_id") or "").strip()
         fingerprint = str(
             state.get("machine_fingerprint_hash")
@@ -915,7 +923,6 @@ class LocalLicenseManager:
     def create_cloud_local_bind_request(
         self,
         *,
-        base_url: str | None = None,
         local_origin: str,
     ) -> dict[str, Any]:
         """Create a one-time Cloud Studio binding request for this runtime.
@@ -938,10 +945,10 @@ class LocalLicenseManager:
         origin = str(local_origin or "").strip()
         if not origin:
             raise ValueError("local_origin_missing")
-        return self._cloud_request(
+        response = self._cloud_request(
             "POST",
             "/cloud/local-bind-requests",
-            base_url=(base_url or default_cloud_gateway_url()).rstrip("/"),
+            base_url=default_cloud_gateway_url(),
             json_payload={
                 "fingerprint": fingerprint,
                 "installId": install_id,
@@ -950,6 +957,20 @@ class LocalLicenseManager:
             },
             require_session_token=False,
         )
+        studio_url = str(response.get("studioUrl") or "").strip()
+        if studio_url:
+            parsed_studio_url = urllib.parse.urlsplit(studio_url)
+            studio_origin = urllib.parse.urlsplit(ATI_CLOUD_STUDIO_URL)
+            response["studioUrl"] = urllib.parse.urlunsplit(
+                (
+                    studio_origin.scheme,
+                    studio_origin.netloc,
+                    parsed_studio_url.path or "/",
+                    parsed_studio_url.query,
+                    parsed_studio_url.fragment,
+                )
+            )
+        return response
 
     def install_anchor_cache_key(self, *, boot_id: str, install_id: str | None = None) -> str:
         resolved_install_id = install_id or str(self.load_state().get("install_id") or "").strip() or "unknown"
@@ -1052,7 +1073,6 @@ class LocalLicenseManager:
         self,
         state: Mapping[str, Any],
         *,
-        base_url: str,
         session_token: str | None = None,
         runtime_access_token: str | None = None,
         runtime_access_token_expires_at: str | None = None,
@@ -1075,7 +1095,7 @@ class LocalLicenseManager:
         mutable["last_online_at"] = _utc_now().isoformat()
         mutable["cloud_authorization"] = {
             "enabled": True,
-            "gateway_url": base_url,
+            "gateway_url": ATI_CLOUD_PLATFORM_URL,
             "environment_id": local_lease["sub"],
             "runtime_lease_id": local_lease["cloud_lease_id"],
             "session_token": session_token
@@ -1132,9 +1152,7 @@ class LocalLicenseManager:
         state = self.load_state()
         authorization = state.get("cloud_authorization")
         cloud_authorization = authorization if isinstance(authorization, Mapping) else {}
-        gateway_url = str(
-            cloud_authorization.get("gateway_url") or default_cloud_gateway_url()
-        ).strip().rstrip("/")
+        gateway_url = default_cloud_gateway_url()
         session_token = str(
             cloud_authorization.get("session_token") or default_cloud_session_token()
         ).strip()
@@ -1380,12 +1398,11 @@ class LocalLicenseManager:
         self,
         *,
         username: str | None = None,
-        base_url: str | None = None,
         session_token: str | None = None,
         runtime_access_token: str | None = None,
         runtime_access_token_expires_at: str | None = None,
     ) -> dict[str, Any]:
-        resolved_base_url = (base_url or default_cloud_gateway_url()).rstrip("/")
+        resolved_base_url = default_cloud_gateway_url()
         resolved_token = session_token if session_token is not None else default_cloud_session_token()
         state = self.load_state()
         fingerprint = str(
@@ -1444,7 +1461,6 @@ class LocalLicenseManager:
                 ).strip() or None
             return self._apply_cloud_runtime_lease(
                 state,
-                base_url=resolved_base_url,
                 session_token=resolved_token,
                 runtime_access_token=resolved_runtime_token or None,
                 runtime_access_token_expires_at=resolved_runtime_token_expires_at,
@@ -1470,9 +1486,7 @@ class LocalLicenseManager:
     def fetch_cloud_account_summary(self) -> dict[str, Any]:
         state = self.load_state()
         cloud_authorization = dict(state.get("cloud_authorization") or {})
-        resolved_base_url = str(
-            cloud_authorization.get("gateway_url") or default_cloud_gateway_url()
-        ).rstrip("/")
+        resolved_base_url = default_cloud_gateway_url()
         resolved_token = str(
             cloud_authorization.get("session_token") or default_cloud_session_token()
         ).strip()
@@ -1568,9 +1582,7 @@ class LocalLicenseManager:
         ).strip()
         if not cloud_authorization.get("enabled") or not environment_id:
             return self.snapshot()
-        resolved_base_url = str(
-            cloud_authorization.get("gateway_url") or default_cloud_gateway_url()
-        ).rstrip("/")
+        resolved_base_url = default_cloud_gateway_url()
         resolved_token = str(
             cloud_authorization.get("session_token") or default_cloud_session_token()
         ).strip()
@@ -1630,7 +1642,7 @@ class LocalLicenseManager:
         cloud_authorization = dict(state.get("cloud_authorization") or {})
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
         if cloud_license_sync_enabled() and cloud_lease_id:
-            resolved_base_url = str(cloud_authorization.get("gateway_url") or default_cloud_gateway_url()).rstrip("/")
+            resolved_base_url = default_cloud_gateway_url()
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
             auth_kwargs = (
@@ -1656,7 +1668,6 @@ class LocalLicenseManager:
             }
             return self._apply_cloud_runtime_lease(
                 state,
-                base_url=resolved_base_url,
                 session_token=resolved_token,
                 runtime_access_token=str(response.get("runtimeToken") or runtime_access_token or "").strip() or None,
                 runtime_access_token_expires_at=str(response.get("runtimeTokenExpiresAt") or "").strip()
@@ -1700,7 +1711,7 @@ class LocalLicenseManager:
         cloud_authorization = dict(state.get("cloud_authorization") or {})
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
         if cloud_license_sync_enabled() and cloud_lease_id:
-            resolved_base_url = str(cloud_authorization.get("gateway_url") or default_cloud_gateway_url()).rstrip("/")
+            resolved_base_url = default_cloud_gateway_url()
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
             auth_kwargs = (
@@ -1726,7 +1737,6 @@ class LocalLicenseManager:
             }
             return self._apply_cloud_runtime_lease(
                 state,
-                base_url=resolved_base_url,
                 session_token=resolved_token,
                 runtime_access_token=runtime_access_token or None,
                 runtime_access_token_expires_at=cloud_authorization.get("runtime_access_token_expires_at"),

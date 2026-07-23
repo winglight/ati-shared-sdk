@@ -419,6 +419,19 @@ def initialize_ee_entry_protection(
                 context.risk.current_take_profit_price = take_profit_price
                 take_profit_rule_id = rule.rule_id
             break
+    if strategy_spec is not None and atr is not None and atr > 0:
+        for rule in strategy_spec.layers.profit:
+            if not rule.enabled or resolve_ee_rule_semantic(rule.type, rule.params) != "trailing_stop.atr":
+                continue
+            if float(rule.params.get("activateAtRR") or 0) != 0:
+                continue
+            multiplier = _first_positive_float_param(rule.params, "atrMultiple")
+            risk_ratio = _first_positive_float_param(rule.params, "riskRatio")
+            if multiplier > 0 and risk_ratio > 0:
+                take_profit_price = _price_at_profit_points(context, atr * multiplier * risk_ratio)
+                context.risk.current_take_profit_price = take_profit_price
+                take_profit_rule_id = rule.rule_id
+            break
     return {
         "stopLoss": stop_price,
         "takeProfit": take_profit_price,
@@ -892,7 +905,11 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         return None
     params = rule.params
     semantic = resolve_ee_rule_semantic(rule.type, params)
-    if not context.risk.initial_risk_points and semantic != "take_profit.percent":
+    immediate_trailing = (
+        semantic == "trailing_stop.atr"
+        and float(params.get("activateAtRR") or 0) <= 0
+    )
+    if not context.risk.initial_risk_points and semantic != "take_profit.percent" and not immediate_trailing:
         return None
     if semantic == "take_profit.rr":
         if not _rule_trigger_due(spec, rule, market):
