@@ -157,7 +157,7 @@ _MARKET_DATA_SERVICE_BASELINE: Mapping[str, object] = {
     "ib_restart_url": None,
     "ib_restart_docker_container": "ib-gateway",
     "ib_restart_docker_host": None,
-    "ib_restart_timeout_seconds": 10.0,
+    "ib_restart_timeout_seconds": 360.0,
     "ib_restart_post_restart_grace_seconds": 20.0,
     "passive_config_ttl_seconds": 3600.0,
 }
@@ -266,7 +266,7 @@ def _load_market_data_env_defaults() -> Mapping[str, str]:
         "MARKET_DATA_IB_RESTART_URL": "",
         "MARKET_DATA_IB_RESTART_DOCKER_CONTAINER": "ib-gateway",
         "MARKET_DATA_IB_RESTART_DOCKER_HOST": "",
-        "MARKET_DATA_IB_RESTART_TIMEOUT_SECONDS": "10.0",
+        "MARKET_DATA_IB_RESTART_TIMEOUT_SECONDS": "360.0",
         "MARKET_DATA_IB_RESTART_POST_RESTART_GRACE_SECONDS": "20.0",
         "MARKET_DATA_PASSIVE_CONFIG_TTL_SECONDS": "3600.0",
     }

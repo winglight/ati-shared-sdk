@@ -151,12 +151,12 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
     "ee_template.atr_rr": EETemplate(
         template_id="ee_template.atr_rr",
         rules=("hard_stop.atr_multiple", "take_profit.rr"),
-        params={"atrPeriod": 14, "atrMultiple": 2.0, "riskRatio": 2.0},
+        params={"atrPeriod": 14, "atrMultiple": 1.0, "riskRatio": 2.0},
     ),
     "ee_template.trail_atr_rr": EETemplate(
         template_id="ee_template.trail_atr_rr",
-        rules=("hard_stop.atr_multiple", "take_profit.rr", "trailing_stop.atr"),
-        params={"atrPeriod": 14, "atrMultiple": 2.0, "takeProfitRR": 2.0, "trailingRiskRatio": 2.0, "activateAtRR": 1.0},
+        rules=("trailing_stop.atr",),
+        params={"atrPeriod": 14, "atrMultiple": 1.0, "riskRatio": 2.0, "activateAtRR": 0.0},
     ),
     "ee_template.scalping_fixed_rr": EETemplate(
         template_id="ee_template.scalping_fixed_rr",
@@ -446,10 +446,9 @@ def build_exit_scenario_ee_spec(
     timeframe: str,
     fixed_stop_points: float = 40.0,
     risk_ratio: float = 2.0,
-    trailing_risk_ratio: float | None = None,
     atr_period: int = 14,
-    atr_multiple: float = 2.0,
-    activate_at_rr: float = 1.0,
+    atr_multiple: float = 1.0,
+    activate_at_rr: float = 0.0,
 ) -> ExitEngineSpec:
     """Compile a built-in research exit scenario into the canonical EE V2 contract."""
 
@@ -460,17 +459,17 @@ def build_exit_scenario_ee_spec(
         raise ValueError("fixedStopPoints must be greater than 0")
     if risk_ratio <= 0:
         raise ValueError("riskRatio must be greater than 0")
-    if scenario == "trail_atr" and (trailing_risk_ratio is None or trailing_risk_ratio <= 0):
-        raise ValueError("trailingRiskRatio must be greater than 0 for trail_atr")
     if atr_period <= 0:
         raise ValueError("atrPeriod must be greater than 0")
     if atr_multiple <= 0:
         raise ValueError("atrMultiple must be greater than 0")
     if activate_at_rr < 0:
         raise ValueError("activateAtRR must be greater than or equal to 0")
+    if scenario == "trail_atr" and activate_at_rr != 0:
+        raise ValueError("trail_atr requires activateAtRR=0")
 
     normalized_symbols = [str(item).strip().upper() for item in symbols if str(item).strip()]
-    risk_rule = (
+    risk_rule = None if scenario == "trail_atr" else (
         {
             "ruleId": _rule_identity(workflow_id, "ee", 1),
             "layer": "risk",
@@ -500,7 +499,7 @@ def build_exit_scenario_ee_spec(
             },
         }
     )
-    profit_rules: list[dict[str, Any]] = [
+    profit_rules: list[dict[str, Any]] = [] if scenario == "trail_atr" else [
         {
             "ruleId": _rule_identity(workflow_id, "ee", 2),
             "layer": "profit",
@@ -525,7 +524,7 @@ def build_exit_scenario_ee_spec(
                 "params": {
                     "atrPeriod": int(atr_period),
                     "atrMultiple": float(atr_multiple),
-                    "riskRatio": float(trailing_risk_ratio),
+                    "riskRatio": float(risk_ratio),
                     "activateAtRR": float(activate_at_rr),
                     "monotonic": True,
                     "triggerMode": "bar_close_confirmed",
@@ -555,7 +554,7 @@ def build_exit_scenario_ee_spec(
                     "allowIntrabarRiskExit": True,
                     "allowIntrabarProfitUpdate": False,
                 },
-                "layers": {"risk": [risk_rule], "profit": profit_rules, "state": []},
+                "layers": {"risk": [risk_rule] if risk_rule is not None else [], "profit": profit_rules, "state": []},
                 "arbitration": {
                     "decisionPolicy": "highest_priority",
                     "profitLayerMayOnlyTightenRisk": True,
@@ -814,6 +813,18 @@ def _validate_timeframes(spec: StrategySpecDocument, ee: ExitEngineSpec, rules: 
 
 
 def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationIssue]) -> None:
+    def requires_initial_risk(rule: EERuleSpec) -> bool:
+        semantic = resolve_ee_rule_semantic(rule.type, rule.params)
+        if semantic == "trailing_stop.atr":
+            try:
+                return float(rule.params.get("activateAtRR")) > 0
+            except (TypeError, ValueError):
+                return False
+        return semantic in {
+            "take_profit.rr", "take_profit.percent", "partial_take_profit.rr_ladder",
+            "break_even.after_rr", "profit_giveback.percent",
+        }
+
     enabled_hard_stops = [
         rule
         for rule in rules
@@ -825,12 +836,7 @@ def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationI
             path="exitEngineSpec.strategyEESpec.layers.risk",
             message="exactly one enabled hard-stop rule may define initialR",
         ))
-    needs_risk = any(
-        rule.enabled
-        and resolve_ee_rule_semantic(rule.type, rule.params)
-        in {"take_profit.rr", "take_profit.percent", "partial_take_profit.rr_ladder", "break_even.after_rr", "trailing_stop.atr", "profit_giveback.percent"}
-        for rule in rules
-    )
+    needs_risk = any(rule.enabled and requires_initial_risk(rule) for rule in rules)
     has_risk = any(
         rule.enabled
         and (
@@ -860,6 +866,12 @@ def _validate_trailing_atr_dependencies(rules: list[EERuleSpec], issues: list[Sp
         None,
     )
     if trailing_rule is None:
+        return
+    try:
+        activate_at_rr = float(trailing_rule.params.get("activateAtRR"))
+    except (TypeError, ValueError):
+        activate_at_rr = -1.0
+    if activate_at_rr == 0:
         return
     take_profit_rule = next(
         (rule for rule in rules if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.rr"),
