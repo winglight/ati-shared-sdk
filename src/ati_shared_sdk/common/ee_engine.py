@@ -571,7 +571,7 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
             return None
         if semantic == "trend_invalidation.close_confirmed":
             return _evaluate_trend_invalidation_rule(spec, context, market, rule)
-        if semantic == "emergency_exit.engine_or_order_error":
+        if semantic in {"emergency_exit.engine_or_order_error", "emergency_exit.account_risk_intent"}:
             return _evaluate_emergency_exit_rule(spec, context, rule, layer="state")
         return None
     if not _rule_trigger_due(spec, rule, market):
@@ -858,7 +858,7 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
                     "conclusion": action,
                 },
             )
-    if semantic == "emergency_exit.engine_or_order_error":
+    if semantic in {"emergency_exit.engine_or_order_error", "emergency_exit.account_risk_intent"}:
         return _evaluate_emergency_exit_rule(spec, context, rule, layer="risk")
     return None
 
@@ -871,14 +871,20 @@ def _evaluate_emergency_exit_rule(
     layer: Literal["risk", "state"] = "state",
 ) -> EEDecision | None:
     params = rule.params
+    trigger = str(params.get("trigger") or "").strip().lower()
     triggered = (
-        context.state == "ERROR"
-        or params.get("triggered") is True
-        or params.get("engineError") is True
-        or params.get("orderError") is True
-        or (
-            str(rule.type or "").strip().replace("_", "").lower() == "emergencyexit"
+        (
+            trigger == "account_risk_exit_intent"
             and context.account_risk_exit_intent
+        )
+        or (
+            trigger != "account_risk_exit_intent"
+            and (
+                context.state == "ERROR"
+                or params.get("triggered") is True
+                or params.get("engineError") is True
+                or params.get("orderError") is True
+            )
         )
     )
     if not triggered:

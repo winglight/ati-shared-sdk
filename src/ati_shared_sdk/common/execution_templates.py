@@ -380,7 +380,47 @@ def _topstep_ee_spec() -> dict[str, Any]:
             "scope": "strategy_position",
             "target": {"symbols": ["MNQ"], "positionScope": "strategy_symbol_position"},
             "runtime": {"evaluationFrequency": "on_price_update", "timeframe": "1m", "priceSource": "last", "allowIntrabarRiskExit": True, "allowIntrabarProfitUpdate": False},
-            "layers": {"risk": [], "profit": [], "state": [{"ruleId": "rule-1", "layer": "state", "type": "emergencyExit", "enabled": True, "params": {"trigger": "account_risk_exit_intent", "action": "exit_position", "reduceOnly": True}}]},
+            "layers": {
+                "risk": [{
+                    "ruleId": "rule-1",
+                    "layer": "risk",
+                    "type": "hardStop",
+                    "enabled": True,
+                    "params": {
+                        "mode": "fixed_points",
+                        "value": 10,
+                        "unit": "points",
+                        "orderType": "stop_market",
+                        "triggerMode": "realtime_price",
+                        "orderLink": "broker_side_oco_preferred",
+                    },
+                }],
+                "profit": [{
+                    "ruleId": "rule-2",
+                    "layer": "profit",
+                    "type": "takeProfit",
+                    "enabled": True,
+                    "params": {
+                        "mode": "risk_reward",
+                        "rr": 2,
+                        "action": "exit_position",
+                        "orderType": "limit",
+                        "triggerMode": "realtime_price",
+                        "orderLink": "broker_side_oco_preferred",
+                    },
+                }],
+                "state": [{
+                    "ruleId": "rule-3",
+                    "layer": "state",
+                    "type": "emergencyExit",
+                    "enabled": True,
+                    "params": {
+                        "trigger": "account_risk_exit_intent",
+                        "action": "exit_position",
+                        "reduceOnly": True,
+                    },
+                }],
+            },
             "arbitration": {"decisionPolicy": "highest_priority", "riskOverridesProfit": True, "profitLayerMayOnlyTightenRisk": True, "oneCloseActionPerEvaluation": True},
         },
     }
