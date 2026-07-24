@@ -1215,7 +1215,7 @@ def resolve_llm_log_path(path_value: str | None = None) -> Path:
         base_dir = os.environ.get("LOG_DIRECTORY") or os.environ.get("LOG_DIR") or "logs"
         path = Path(base_dir) / "llm_requests.log"
     if not path.is_absolute():
-        path = Path(__file__).resolve().parents[2] / path
+        path = Path.cwd() / path
     return path
 
 
