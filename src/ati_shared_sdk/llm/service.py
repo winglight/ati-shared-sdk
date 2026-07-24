@@ -18,7 +18,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -1131,7 +1131,10 @@ class LlmService:
                 "payload": None,
             }
 
-        target_url = _resolve_upstream_health_url(config.url)
+        target_url = _resolve_upstream_health_url(
+            config.url,
+            provider=config.provider,
+        )
         headers = _build_upstream_headers(token=config.token)
         timeout_seconds = max(1, min(int(config.timeout_seconds or 10), 60))
         timeout = httpx.Timeout(
@@ -1333,17 +1336,13 @@ async def _request_chat_completion_once(
     prompt: str,
     attachments: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, dict[str, int] | None]:
-    target_url = _resolve_upstream_chat_url(config.url)
+    target_url = _resolve_upstream_chat_url(config.url, provider=config.provider)
     headers = _build_upstream_headers(token=config.token)
-    message: dict[str, Any] = {"role": "user", "content": prompt}
-    if attachments:
-        message["attachments"] = [dict(item) for item in attachments]
-    request_payload = {
-        "messages": [message],
-        "model": config.model or "gpt-4o-mini",
-        "stream": True,
-        "is_new_session": bool(config.is_new_session),
-    }
+    request_payload = _build_chat_request_payload(
+        config=config,
+        prompt=prompt,
+        attachments=attachments,
+    )
 
     limits = httpx.Limits(max_connections=10, max_keepalive_connections=0)
     chunks: list[str] = []
@@ -1697,28 +1696,95 @@ def _is_non_content_stream_event(event: Mapping[str, Any]) -> bool:
     return False
 
 
-def _resolve_upstream_chat_url(raw_url: str) -> str:
+def _is_openai_compatible_provider(provider: str | None) -> bool:
+    return str(provider or "").strip().lower().replace("-", "_") in {
+        "openai",
+        "openai_compatible",
+    }
+
+
+def _resolve_upstream_chat_url(raw_url: str, *, provider: str | None = None) -> str:
     text = str(raw_url or "").strip()
     if not text:
         raise RuntimeError("LLM URL is not configured")
     parsed = urlsplit(text)
     path = parsed.path.strip()
-    if not path or path == "/":
+    if _is_openai_compatible_provider(provider):
+        normalized_path = path.rstrip("/")
+        if normalized_path.endswith("/chat/completions"):
+            path = normalized_path
+        elif not normalized_path:
+            path = "/v1/chat/completions"
+        else:
+            path = f"{normalized_path}/chat/completions"
+    elif not path or path == "/":
         path = "/chat"
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
 
 
-def _resolve_upstream_health_url(raw_url: str) -> str:
+def _resolve_upstream_health_url(raw_url: str, *, provider: str | None = None) -> str:
     text = str(raw_url or "").strip()
     if not text:
         raise RuntimeError("LLM URL is not configured")
     parsed = urlsplit(text)
     path = parsed.path.strip()
-    if not path or path == "/" or path.rstrip("/") == "/chat":
+    if _is_openai_compatible_provider(provider):
+        normalized_path = path.rstrip("/")
+        if normalized_path.endswith("/chat/completions"):
+            normalized_path = normalized_path[: -len("/chat/completions")]
+        path = f"{normalized_path or '/v1'}/models"
+    elif not path or path == "/" or path.rstrip("/") == "/chat":
         path = "/healthz"
     else:
         path = f"{path.rstrip('/')}/healthz"
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+
+
+def _build_chat_request_payload(
+    *,
+    config: LlmProviderConfig,
+    prompt: str,
+    attachments: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "user", "content": prompt}
+    payload: dict[str, Any] = {
+        "messages": [message],
+        "model": config.model or "gpt-4o-mini",
+        "stream": True,
+    }
+    if _is_openai_compatible_provider(config.provider):
+        attachment_text = _render_openai_compatible_attachments(attachments)
+        if attachment_text:
+            message["content"] = f"{prompt.rstrip()}\n\n{attachment_text}"
+        return payload
+    if attachments:
+        message["attachments"] = [dict(item) for item in attachments]
+    payload["is_new_session"] = bool(config.is_new_session)
+    return payload
+
+
+def _render_openai_compatible_attachments(
+    attachments: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    sections: list[str] = []
+    for item in attachments or ():
+        name = str(item.get("name") or "attachment").strip() or "attachment"
+        data = str(item.get("data") or "")
+        if not data.startswith("data:") or "," not in data:
+            continue
+        metadata, encoded = data.split(",", 1)
+        try:
+            content = (
+                base64.b64decode(encoded).decode("utf-8", errors="replace")
+                if ";base64" in metadata
+                else unquote(encoded)
+            )
+        except (ValueError, TypeError):
+            continue
+        sections.append(f"--- Attachment: {name} ---\n{content}")
+    if not sections:
+        return ""
+    return "Attached files:\n\n" + "\n\n".join(sections)
 
 
 def _resolve_authorization_header(token: str) -> str | None:
