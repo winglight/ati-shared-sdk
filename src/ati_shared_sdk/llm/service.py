@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import Lock
-from typing import Any, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -961,10 +961,12 @@ class LlmService:
         config_store: LlmProviderConfigStore,
         template_store: LlmPromptTemplateStore,
         log_store: LlmLogStore,
+        upstream_5xx_notifier: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._config_store = config_store
         self._template_store = template_store
         self._log_store = log_store
+        self._upstream_5xx_notifier = upstream_5xx_notifier
         self._run_lock = asyncio.Lock()
 
     async def run(
@@ -1086,6 +1088,28 @@ class LlmService:
         except Exception as exc:  # noqa: BLE001
             error_message = str(exc).strip() or exc.__class__.__name__
             logged_response_payload = {"text": response_text, "json": json_payload}
+            upstream_status_code = _upstream_http_status_code(exc)
+            if (
+                upstream_status_code is not None
+                and 500 <= upstream_status_code <= 599
+                and self._upstream_5xx_notifier is not None
+            ):
+                try:
+                    await self._upstream_5xx_notifier(
+                        {
+                            "event": "cloud.llm.provider_5xx",
+                            "module": module,
+                            "requestId": request_id,
+                            "providerId": config.provider_id,
+                            "provider": config.provider,
+                            "providerName": config.name,
+                            "model": config.model,
+                            "statusCode": upstream_status_code,
+                            "error": error_message,
+                        }
+                    )
+                except Exception:  # noqa: BLE001
+                    LOGGER.exception("Failed to send LLM provider 5xx notification")
 
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
         token_usage = upstream_token_usage or _estimate_token_usage(prompt, response_text)
@@ -1135,6 +1159,7 @@ class LlmService:
             config.url,
             provider=config.provider,
         )
+        candidate_urls = list(dict.fromkeys((target_url, str(config.url).strip())))
         headers = _build_upstream_headers(token=config.token)
         timeout_seconds = max(1, min(int(config.timeout_seconds or 10), 60))
         timeout = httpx.Timeout(
@@ -1144,27 +1169,33 @@ class LlmService:
             pool=min(5.0, float(timeout_seconds)),
         )
         try:
+            last_response: httpx.Response | None = None
             async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.get(target_url, headers=headers)
-            raw_text = response.text.strip()
+                for candidate_url in candidate_urls:
+                    response = await client.get(candidate_url, headers=headers)
+                    last_response = response
+                    raw_text = response.text.strip()
+                    payload = _safe_parse_json(raw_text)
+                    if response.status_code == 200:
+                        return {
+                            "ok": True,
+                            "status_code": 200,
+                            "url": candidate_url,
+                            "message": _extract_health_message(payload)
+                            or raw_text
+                            or "HTTP 200",
+                            "payload": payload if payload is not None else raw_text or None,
+                        }
+            assert last_response is not None
+            raw_text = last_response.text.strip()
             payload = _safe_parse_json(raw_text)
-            if payload is None:
-                status_value = _extract_text_health_status(raw_text)
-                connected = _extract_text_health_connected(raw_text)
-                ok = bool(response.is_success) and status_value == "ok" and bool(connected)
-                message = raw_text or None
-            else:
-                message = _extract_health_message(payload)
-                status_value = _extract_health_status(payload)
-                payload_reports_error = status_value in {"error", "failed", "unhealthy", "disconnected"}
-                ok = bool(response.is_success) and not payload_reports_error
-            if not ok and not message:
-                message = f"Health check failed with status {response.status_code}"
+            message = _extract_health_message(payload) or raw_text
             return {
-                "ok": ok,
-                "status_code": response.status_code,
-                "url": target_url,
-                "message": message or ("ok" if ok else "Health check failed"),
+                "ok": False,
+                "status_code": last_response.status_code,
+                "url": str(last_response.request.url),
+                "message": message
+                or f"Health check failed with status {last_response.status_code}",
                 "payload": payload if payload is not None else raw_text or None,
             }
         except Exception as exc:  # noqa: BLE001
@@ -1478,6 +1509,14 @@ def _provider_unavailable_error_from_payload(
         retry_after=_retry_after_from_payload(data, response=response),
         retryable=retryable,
     )
+
+
+def _upstream_http_status_code(exc: Exception) -> int | None:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return int(exc.response.status_code)
+    if isinstance(exc, LlmProviderUnavailableError):
+        return 503
+    return None
 
 
 def _retry_after_from_payload(data: Mapping[str, Any], *, response: httpx.Response | None = None) -> int | None:
