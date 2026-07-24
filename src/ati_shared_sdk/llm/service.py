@@ -56,22 +56,33 @@ _STRICT_JSON_OUTPUT_MODULES = frozenset(
         "agents_strategy_studio_v2_intent",
         "agents_strategy_studio_v2_intent_with_algorithm",
         "strategy_backtest_evaluation",
+        "strategy_spec_runtime_daily_report",
+        "strategy_spec_runtime_periodic_report",
         "strategy_simulation_evaluation",
     }
 )
-_STRICT_JSON_OUTPUT_INSTRUCTION = """
-
+_STRICT_JSON_OUTPUT_INSTRUCTIONS = {
+    "en": """
+JSON output integrity (mandatory): The final response must be exactly one JSON object that JSON.parse can parse directly. Do not include Markdown, code fences, explanations, or any surrounding text. Use structural double quotes only for JSON property names and string boundaries; property names and string values must not contain double-quote characters ("). If a quotation is essential, use single quotes or rephrase the text, and never emit an unescaped double quote inside a value. Do not embed JSON, object literals, or example JSON inside strings. Before responding, check every comma, brace, bracket, and string boundary and confirm that JSON.parse can parse the entire result.
+""".strip(),
+    "zh": """
 JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.parse 直接解析的 JSON object，禁止 Markdown、代码围栏或解释文字。JSON 的结构性双引号只能用于 JSON 语法中的字段名和字符串边界；所有 key 名称及所有字符串 value 的文本内容不得包含双引号字符（\").如确实必须表达引用，改用中文引号、单引号或改写文本，绝不能在 value 内生成未转义的双引号。不要在字符串中拼接 JSON、对象字面量或示例 JSON。输出前逐字符检查逗号、花括号、方括号及字符串边界，确认整个结果可以被 JSON.parse 解析。
-""".strip()
+""".strip(),
+}
 _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_workflow_generation",
         "agents_strategy_studio_v2_workflow_revision",
     }
 )
-_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTION = """
+_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTIONS = {
+    "en": """
+Trail ATR semantics (mandatory): The standard trail_atr_rr template enables only trailingStop with activateAtRR=0, atrMultiple=1, and riskRatio=2, so the rule calculates SL/TP immediately upon entry. SL distance = ATR × atrMultiple; TP distance = ATR × atrMultiple × riskRatio. The trailing SL may only tighten as price moves favorably, while the trailing TP updates from the latest price in either direction. Only a custom rule with activateAtRR>0 uses the two-stage mode and requires a separate hardStop to define initialR. Each rule has local params; never read a sibling rule's params as defaults, fallbacks, or derivation inputs. Only RR rules that explicitly declare this behavior may read runtime initialR.
+""".strip(),
+    "zh": """
 Trail ATR 语义（必须遵守）：标准 trail_atr_rr 模板只启用 trailingStop，参数为 activateAtRR=0、atrMultiple=1、riskRatio=2，从开仓起立即由该规则计算 SL/TP；SL 距离 = ATR × atrMultiple，TP 距离 = ATR × atrMultiple × riskRatio，追踪 SL 按有利价格水位单调收紧，追踪 TP 以最新价格为基准随价格上下更新。只有 activateAtRR>0 的自定义规则才使用两阶段模式，并要求独立 hardStop 定义 initialR。每条规则的 params 都是局部作用域，禁止读取兄弟规则的 params 作为默认值、缺失值回退或推导来源；只有规范明确声明的 RR 规则可以读取运行时 initialR。
-""".strip()
+""".strip(),
+}
 
 
 @dataclass(slots=True, frozen=True)
@@ -319,6 +330,40 @@ Return:
 
 workflowPatch is optional. Include it only when the input names an existing node and a small, testable configuration change. Never add/delete nodes, change symbols, timeframes, account settings, risk limits, broker settings, credentials, or runtime mode. Do not invent performance. If evidence is insufficient or overfitting risk is high, omit workflowPatch and state why in nextActions/riskWarnings. The patch is only a human-reviewed draft, never an instruction to deploy or trade.
 """.strip()
+    runtime_report_evaluation_template = """
+You evaluate an Algo Trader Intelligence Strategy Spec runtime report. Use only current_report.json and return exactly one JSON object.
+
+Assess the whole reporting period and every strategy row using the supplied performance, comparison, execution quality, sample quality, and local analysis. Do not invent missing trades, metrics, causes, or strategy behavior. Treat small samples as uncertain. Recommendations are advisory and must never instruct the system to place trades or change a live deployment automatically.
+
+Return:
+{
+  "status": "evaluated",
+  "summary": "concise period assessment",
+  "strengths": ["evidence-based strength"],
+  "weaknesses": ["evidence-based weakness"],
+  "riskWarnings": ["risk or uncertainty"],
+  "strategyComments": [
+    {
+      "deploymentId": 0,
+      "strategyName": "name from the report",
+      "assessment": "evidence-based assessment",
+      "recommendation": "keep" | "observe" | "optimize" | "pause" | "retire"
+    }
+  ],
+  "actionPlan": [
+    {
+      "priority": "high" | "medium" | "low",
+      "action": "human review or observation action",
+      "reason": "supporting report evidence"
+    }
+  ],
+  "finalRecommendation": "keep" | "observe" | "optimize" | "pause" | "retire",
+  "confidenceScore": 0.0,
+  "error": null
+}
+
+confidenceScore must be between 0 and 1. Include a strategyComments item only for a strategy present in the report, preserve its deploymentId and strategyName, and lower confidence when evidence is sparse or inconsistent.
+""".strip()
     return [
         LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-generation-default",
@@ -364,6 +409,24 @@ workflowPatch is optional. Include it only when the input names an existing node
             template=backtest_evaluation_template,
             description="Backtest assessment with an optional constrained, human-reviewed Strategy patch.",
             output_schema_hint="JSON object with assessment fields and optional workflowPatch.operations using merge_node_config only.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-spec-runtime-daily-report-default",
+            module="strategy_spec_runtime_daily_report",
+            group="strategy_evaluation",
+            name="Strategy Spec Runtime Daily Report Default",
+            template=runtime_report_evaluation_template,
+            description="Evaluate a local Strategy Spec runtime daily report.",
+            output_schema_hint="SpecRuntimeReportLlmEvaluationV1 JSON object.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-spec-runtime-periodic-report-default",
+            module="strategy_spec_runtime_periodic_report",
+            group="strategy_evaluation",
+            name="Strategy Spec Runtime Periodic Report Default",
+            template=runtime_report_evaluation_template,
+            description="Evaluate a local Strategy Spec runtime weekly or monthly report.",
+            output_schema_hint="SpecRuntimeReportLlmEvaluationV1 JSON object.",
         ),
     ]
 
@@ -976,9 +1039,13 @@ class LlmService:
         if rendered_files is not None:
             rendered_variables["files"] = rendered_files
         prompt = render_prompt(template.template, rendered_variables)
-        prompt = apply_module_output_guard(prompt, module)
+        prompt = apply_module_output_guard(prompt, module, rendered_variables)
         prompt = apply_prompt_language_instruction(prompt, rendered_variables)
-        prompt = prompt.strip() or "请根据附件和上下文生成结构化结果。"
+        prompt = prompt.strip() or (
+            "请根据附件和上下文生成结构化结果。"
+            if _resolve_prompt_language(rendered_variables) == "zh"
+            else "Generate a structured result from the attachments and context."
+        )
         request_variables = _summarize_request_variables(rendered_variables)
         request_payload = {
             "module": module,
@@ -1132,13 +1199,19 @@ def _default_prompt_language() -> str:
         return "en"
 
 
-def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any]) -> str:
-    user_language = normalize_language(
-        variables.get("user_language") or variables.get("language")
+def _resolve_prompt_language(variables: Mapping[str, Any] | None = None) -> str:
+    values = variables or {}
+    return normalize_language(
+        values.get("user_language") or values.get("language")
     ) or _default_prompt_language()
-    response_language = "Chinese" if user_language == "zh" else "English"
+
+
+def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any]) -> str:
+    user_language = _resolve_prompt_language(variables)
     instruction = (
-        f"Respond in {response_language}. Keep JSON keys, identifiers, code, and schema field names unchanged."
+        "请使用中文回答。JSON 字段名、标识符、代码及 schema 字段名保持不变。"
+        if user_language == "zh"
+        else "Respond in English. Keep JSON keys, identifiers, code, and schema field names unchanged."
     )
     normalized_prompt = prompt.strip()
     if not normalized_prompt:
@@ -1146,7 +1219,11 @@ def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any])
     return f"{instruction}\n\n{normalized_prompt}"
 
 
-def apply_module_output_guard(prompt: str, module: str) -> str:
+def apply_module_output_guard(
+    prompt: str,
+    module: str,
+    variables: Mapping[str, Any] | None = None,
+) -> str:
     """Append non-negotiable output rules for modules with strict JSON responses.
 
     Prompt templates are database-managed and may be edited independently of the
@@ -1156,11 +1233,12 @@ def apply_module_output_guard(prompt: str, module: str) -> str:
 
     normalized_module = str(module or "").strip().lower()
     normalized_prompt = str(prompt or "").strip()
+    user_language = _resolve_prompt_language(variables)
     instructions: list[str] = []
     if normalized_module in _STRICT_JSON_OUTPUT_MODULES:
-        instructions.append(_STRICT_JSON_OUTPUT_INSTRUCTION)
+        instructions.append(_STRICT_JSON_OUTPUT_INSTRUCTIONS[user_language])
     if normalized_module in _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES:
-        instructions.append(_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTION)
+        instructions.append(_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTIONS[user_language])
     if not instructions:
         return prompt
     suffix = "\n\n".join(instructions)
