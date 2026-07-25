@@ -96,6 +96,7 @@ class LlmProviderConfig:
     model: str = "gpt-4o-mini"
     timeout_seconds: int = _LLM_DEFAULT_TIMEOUT_SECONDS
     is_new_session: bool = True
+    priority: int = 100
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -111,6 +112,7 @@ class LlmProviderConfig:
             "timeoutSeconds": int(max(self.timeout_seconds, 1)),
             "is_new_session": bool(self.is_new_session),
             "isNewSession": bool(self.is_new_session),
+            "priority": int(max(self.priority, 0)),
         }
 
     @classmethod
@@ -137,6 +139,36 @@ class LlmProviderConfig:
             model=str(payload.get("model") or "gpt-4o-mini").strip() or "gpt-4o-mini",
             timeout_seconds=max(timeout_seconds, _LLM_MIN_TIMEOUT_SECONDS),
             is_new_session=_coerce_bool(is_new_session_raw, default=True),
+            priority=max(_coerce_int(payload.get("priority"), default=100), 0),
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class LlmFailoverPolicy:
+    enabled: bool = False
+    cooldown_seconds: int = 60
+    max_cooldown_seconds: int = 900
+    quota_probe_seconds: int = 900
+    auto_failback: bool = True
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "cooldownSeconds": self.cooldown_seconds,
+            "maxCooldownSeconds": self.max_cooldown_seconds,
+            "quotaProbeSeconds": self.quota_probe_seconds,
+            "autoFailback": self.auto_failback,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any] | None) -> "LlmFailoverPolicy":
+        values = payload if isinstance(payload, Mapping) else {}
+        return cls(
+            enabled=_coerce_bool(values.get("enabled"), default=False),
+            cooldown_seconds=max(_coerce_int(values.get("cooldownSeconds"), default=60), 1),
+            max_cooldown_seconds=max(_coerce_int(values.get("maxCooldownSeconds"), default=900), 1),
+            quota_probe_seconds=max(_coerce_int(values.get("quotaProbeSeconds"), default=900), 1),
+            auto_failback=_coerce_bool(values.get("autoFailback"), default=True),
         )
 
 
@@ -144,6 +176,7 @@ class LlmProviderConfig:
 class LlmProviderRegistry:
     providers: tuple[LlmProviderConfig, ...]
     active_provider_id: str | None = None
+    failover_policy: LlmFailoverPolicy = LlmFailoverPolicy()
 
     def normalized(self) -> "LlmProviderRegistry":
         providers = list(self.providers)
@@ -167,12 +200,18 @@ class LlmProviderRegistry:
                     model=item.model.strip() or "gpt-4o-mini",
                     timeout_seconds=max(int(item.timeout_seconds or _LLM_DEFAULT_TIMEOUT_SECONDS), _LLM_MIN_TIMEOUT_SECONDS),
                     is_new_session=bool(item.is_new_session),
+                    priority=max(int(item.priority), 0),
                 )
             )
+        deduped.sort(key=lambda item: (item.priority, item.provider_id))
         active_provider_id = (self.active_provider_id or "").strip()
         if not active_provider_id or active_provider_id not in seen:
             active_provider_id = deduped[0].provider_id
-        return LlmProviderRegistry(providers=tuple(deduped), active_provider_id=active_provider_id)
+        return LlmProviderRegistry(
+            providers=tuple(deduped),
+            active_provider_id=active_provider_id,
+            failover_policy=self.failover_policy,
+        )
 
 
 @dataclass(slots=True, frozen=True)
@@ -500,6 +539,60 @@ class LlmProviderUnavailableError(RuntimeError):
         self.retryable = retryable
 
 
+class _LlmCompletionText(str):
+    def __new__(
+        cls,
+        value: str,
+        token_usage: dict[str, int] | None = None,
+    ) -> "_LlmCompletionText":
+        instance = str.__new__(cls, value)
+        instance.token_usage = token_usage
+        return instance
+
+    def __iter__(self):
+        yield str(self)
+        yield self.token_usage
+
+
+@dataclass(slots=True)
+class _LlmProviderRuntimeState:
+    status: str = "closed"
+    consecutive_failures: int = 0
+    cooldown_seconds: int = 0
+    open_until: float | None = None
+    last_error: str | None = None
+    last_failure_at: str | None = None
+    last_success_at: str | None = None
+    failure_reason: str | None = None
+
+    def to_payload(self, *, provider_id: str, effective: bool) -> dict[str, Any]:
+        return {
+            "providerId": provider_id,
+            "status": self.status,
+            "consecutiveFailures": self.consecutive_failures,
+            "cooldownSeconds": self.cooldown_seconds,
+            "openUntil": (
+                datetime.fromtimestamp(self.open_until, tz=UTC).isoformat()
+                if self.open_until is not None
+                else None
+            ),
+            "lastError": self.last_error,
+            "lastFailureAt": self.last_failure_at,
+            "lastSuccessAt": self.last_success_at,
+            "failureReason": self.failure_reason,
+            "effective": effective,
+        }
+
+
+@dataclass(slots=True, frozen=True)
+class _LlmFailureDecision:
+    reason: str
+    failover: bool
+    immediate_open: bool
+    retry_same_provider: bool
+    cooldown_seconds: int | None = None
+
+
 class LlmProviderConfigRepository(BaseRepository):
     async def load(self) -> tuple[dict[str, Any], str | None] | None:
         row = await self.fetch_one(
@@ -601,6 +694,9 @@ class LlmProviderConfigStore:
     def get_active_provider_id(self) -> str | None:
         return self._registry.normalized().active_provider_id
 
+    def get_failover_policy(self) -> LlmFailoverPolicy:
+        return self._registry.normalized().failover_policy
+
     async def save_provider_registry(
         self,
         providers: Sequence[LlmProviderConfig],
@@ -610,6 +706,7 @@ class LlmProviderConfigStore:
         self._registry = LlmProviderRegistry(
             providers=tuple(providers),
             active_provider_id=active_provider_id,
+            failover_policy=self.get_failover_policy(),
         ).normalized()
         self._updated_at = datetime.now(UTC).isoformat()
         payload = self._registry_to_payload()
@@ -651,6 +748,19 @@ class LlmProviderConfigStore:
             active_provider_id = providers[0].provider_id if providers else None
         return await self.save_provider_registry(providers, active_provider_id=active_provider_id)
 
+    async def save_failover_policy(self, policy: LlmFailoverPolicy) -> tuple[LlmFailoverPolicy, str]:
+        registry = self._registry.normalized()
+        self._registry = LlmProviderRegistry(
+            providers=registry.providers,
+            active_provider_id=registry.active_provider_id,
+            failover_policy=policy,
+        ).normalized()
+        self._updated_at = datetime.now(UTC).isoformat()
+        if self._repository is None:
+            raise RuntimeError("LlmProviderConfigStore requires a repository-backed database")
+        self._updated_at = await self._repository.save(self._registry_to_payload())
+        return self._registry.failover_policy, self._updated_at
+
     async def initialize(self) -> None:
         if self._repository is None:
             raise RuntimeError("LlmProviderConfigStore requires a repository-backed database")
@@ -675,6 +785,7 @@ class LlmProviderConfigStore:
             model=config.model,
             timeout_seconds=config.timeout_seconds,
             is_new_session=config.is_new_session,
+            priority=config.priority,
         )
         return await self.save_provider(effective, set_active=True)
 
@@ -694,6 +805,7 @@ class LlmProviderConfigStore:
         return {
             "providers": [item.to_payload() for item in registry.providers],
             "activeProviderId": active,
+            "failoverPolicy": registry.failover_policy.to_payload(),
             "config": active_provider.to_payload(),
         }
 
@@ -703,9 +815,12 @@ class LlmProviderConfigStore:
         raw_providers = payload.get("providers")
         providers: list[LlmProviderConfig] = []
         if isinstance(raw_providers, Sequence) and not isinstance(raw_providers, (str, bytes, bytearray)):
-            for item in raw_providers:
+            for index, item in enumerate(raw_providers):
                 if isinstance(item, Mapping):
-                    providers.append(LlmProviderConfig.from_payload(item))
+                    provider = LlmProviderConfig.from_payload(item)
+                    if "priority" not in item:
+                        provider = replace(provider, priority=index * 10)
+                    providers.append(provider)
         if not providers:
             config_payload = payload.get("config", payload)
             providers = [LlmProviderConfig.from_payload(config_payload if isinstance(config_payload, Mapping) else None)]
@@ -713,6 +828,9 @@ class LlmProviderConfigStore:
         return LlmProviderRegistry(
             providers=tuple(providers),
             active_provider_id=active_provider_id,
+            failover_policy=LlmFailoverPolicy.from_payload(
+                payload.get("failoverPolicy") if isinstance(payload.get("failoverPolicy"), Mapping) else None
+            ),
         ).normalized()
 
 
@@ -972,6 +1090,30 @@ class LlmService:
         self._log_store = log_store
         self._upstream_5xx_notifier = upstream_5xx_notifier
         self._run_lock = asyncio.Lock()
+        self._provider_states: dict[str, _LlmProviderRuntimeState] = {}
+        self._effective_provider_id: str | None = None
+        self._last_all_unavailable_signature: str | None = None
+
+    def runtime_status(self) -> dict[str, Any]:
+        providers = self._list_configured_providers()
+        active_provider_id = self._active_provider_id()
+        policy = self._failover_policy()
+        return {
+            "preferredProviderId": active_provider_id,
+            "effectiveProviderId": self._effective_provider_id,
+            "failoverPolicy": policy.to_payload(),
+            "providers": [
+                self._provider_states.get(item.provider_id, _LlmProviderRuntimeState()).to_payload(
+                    provider_id=item.provider_id,
+                    effective=item.provider_id == self._effective_provider_id,
+                )
+                for item in providers
+            ],
+        }
+
+    def reset_provider_circuit(self, provider_id: str) -> dict[str, Any]:
+        self._provider_states[provider_id] = _LlmProviderRuntimeState()
+        return self.runtime_status()
 
     async def run(
         self,
@@ -1005,20 +1147,27 @@ class LlmService:
     ) -> LlmRunResult:
         await self._config_store.refresh()
         await self._template_store.refresh()
-        config = self._config_store.get_config()
+        active_config = self._config_store.get_config()
+        policy = self._failover_policy()
+        candidates = self._eligible_provider_candidates(policy)
         if timeout_seconds is not None:
-            config = replace(
-                config,
-                timeout_seconds=max(int(timeout_seconds), _LLM_MIN_TIMEOUT_SECONDS),
+            candidates = [
+                replace(item, timeout_seconds=max(int(timeout_seconds), _LLM_MIN_TIMEOUT_SECONDS))
+                for item in candidates
+            ]
+        if not candidates:
+            await self._notify_all_providers_unavailable(
+                module=module,
+                request_id=request_id,
+                reason="No enabled or recoverable LLM provider is available",
             )
-        if not config.url:
             return LlmRunResult(
                 ok=False,
                 text=None,
                 json_payload=None,
-                error="LLM URL is not configured",
+                error="No enabled LLM provider is available; error_code=LLM_ALL_PROVIDERS_UNAVAILABLE",
                 duration_ms=None,
-                model=config.model or None,
+                model=active_config.model or None,
                 log_id=None,
                 request_payload=None,
                 response_payload=None,
@@ -1033,7 +1182,7 @@ class LlmService:
                 json_payload=None,
                 error=f"No enabled template configured for module '{module}'",
                 duration_ms=None,
-                model=config.model or None,
+                model=active_config.model or None,
                 log_id=None,
                 request_payload=None,
                 response_payload=None,
@@ -1058,7 +1207,7 @@ class LlmService:
             "template_id": template.id,
             "variables": request_variables,
             "prompt": prompt,
-            "model": config.model,
+            "model": active_config.model,
             "attachments": [
                 {
                     "name": item.get("name"),
@@ -1074,13 +1223,129 @@ class LlmService:
         json_payload: Any = None
         error_message: str | None = None
         logged_response_payload: Any = None
+        selected_config = active_config
+        provider_attempts: list[dict[str, Any]] = []
+        failed_provider: LlmProviderConfig | None = None
         try:
-            response_text, upstream_token_usage = await _request_chat_completion(
-                config=config,
-                prompt=prompt,
-                attachments=attachments,
-                max_attempts=max_attempts,
-            )
+            last_provider_error: Exception | None = None
+            for candidate_index, selected_config in enumerate(candidates):
+                state = self._provider_states.setdefault(
+                    selected_config.provider_id,
+                    _LlmProviderRuntimeState(),
+                )
+                half_open_probe = state.status == "half_open"
+                provider_succeeded = False
+                attempt_limit = 1 if half_open_probe else 2
+                for attempt in range(1, attempt_limit + 1):
+                    try:
+                        if not selected_config.url:
+                            raise RuntimeError("LLM URL is not configured")
+                        completion = await _request_chat_completion(
+                            config=selected_config,
+                            prompt=prompt,
+                            attachments=attachments,
+                            max_attempts=1,
+                        )
+                        if isinstance(completion, tuple):
+                            response_text, upstream_token_usage = completion
+                        else:
+                            response_text = str(completion)
+                            upstream_token_usage = getattr(completion, "token_usage", None)
+                        provider_attempts.append({
+                            "providerId": selected_config.provider_id,
+                            "attempt": attempt,
+                            "ok": True,
+                        })
+                        recovered = state.status in {"open", "half_open", "quota_exhausted"}
+                        self._mark_provider_success(selected_config.provider_id)
+                        self._effective_provider_id = selected_config.provider_id
+                        self._last_all_unavailable_signature = None
+                        if recovered:
+                            await self._notify_provider_event(
+                                "cloud.llm.provider_recovered",
+                                module=module,
+                                request_id=request_id,
+                                config=selected_config,
+                                error=None,
+                                reason="provider_recovered",
+                            )
+                            if selected_config.provider_id == self._active_provider_id():
+                                await self._notify_provider_event(
+                                    "cloud.llm.preferred_provider_restored",
+                                    module=module,
+                                    request_id=request_id,
+                                    config=selected_config,
+                                    error=None,
+                                    reason="preferred_provider_restored",
+                                )
+                        if failed_provider is not None and failed_provider.provider_id != selected_config.provider_id:
+                            await self._notify_provider_failover(
+                                module=module,
+                                request_id=request_id,
+                                failed=failed_provider,
+                                selected=selected_config,
+                                attempts=provider_attempts,
+                            )
+                        provider_succeeded = True
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_provider_error = exc
+                        decision = _classify_llm_failure(exc)
+                        provider_attempts.append({
+                            "providerId": selected_config.provider_id,
+                            "attempt": attempt,
+                            "ok": False,
+                            "reason": decision.reason,
+                            "statusCode": _upstream_http_status_code(exc),
+                            "error": str(exc).strip() or exc.__class__.__name__,
+                        })
+                        if decision.retry_same_provider and attempt < attempt_limit:
+                            await asyncio.sleep(_llm_request_retry_delay(exc, attempt=attempt))
+                            continue
+                        self._mark_provider_failure(
+                            selected_config.provider_id,
+                            decision=decision,
+                            policy=policy,
+                            error=str(exc).strip() or exc.__class__.__name__,
+                        )
+                        await self._notify_failure_if_required(
+                            module=module,
+                            request_id=request_id,
+                            config=selected_config,
+                            exc=exc,
+                            decision=decision,
+                        )
+                        failed_provider = selected_config
+                        if not policy.enabled or not decision.failover:
+                            if decision.failover:
+                                await self._notify_all_providers_unavailable(
+                                    module=module,
+                                    request_id=request_id,
+                                    reason=str(exc).strip() or exc.__class__.__name__,
+                                    attempts=provider_attempts,
+                                )
+                            raise
+                        if candidate_index == len(candidates) - 1:
+                            await self._notify_all_providers_unavailable(
+                                module=module,
+                                request_id=request_id,
+                                reason=str(exc).strip() or exc.__class__.__name__,
+                                attempts=provider_attempts,
+                            )
+                        break
+                if provider_succeeded:
+                    break
+            else:
+                await self._notify_all_providers_unavailable(
+                    module=module,
+                    request_id=request_id,
+                    reason=str(last_provider_error or "All configured providers failed"),
+                    attempts=provider_attempts,
+                )
+                raise RuntimeError(
+                    "All enabled LLM providers are unavailable; "
+                    "error_code=LLM_ALL_PROVIDERS_UNAVAILABLE"
+                ) from last_provider_error
             if isinstance(response_text, str):
                 normalized_text = response_text.strip().lower()
                 if normalized_text in {"", "no response found"}:
@@ -1092,28 +1357,8 @@ class LlmService:
         except Exception as exc:  # noqa: BLE001
             error_message = str(exc).strip() or exc.__class__.__name__
             logged_response_payload = {"text": response_text, "json": json_payload}
-            upstream_status_code = _upstream_http_status_code(exc)
-            if (
-                upstream_status_code is not None
-                and 500 <= upstream_status_code <= 599
-                and self._upstream_5xx_notifier is not None
-            ):
-                try:
-                    await self._upstream_5xx_notifier(
-                        {
-                            "event": "cloud.llm.provider_5xx",
-                            "module": module,
-                            "requestId": request_id,
-                            "providerId": config.provider_id,
-                            "provider": config.provider,
-                            "providerName": config.name,
-                            "model": config.model,
-                            "statusCode": upstream_status_code,
-                            "error": error_message,
-                        }
-                    )
-                except Exception:  # noqa: BLE001
-                    LOGGER.exception("Failed to send LLM provider 5xx notification")
+        request_payload["providerId"] = selected_config.provider_id
+        request_payload["providerAttempts"] = provider_attempts
 
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
         token_usage = upstream_token_usage or _estimate_token_usage(prompt, response_text)
@@ -1125,7 +1370,7 @@ class LlmService:
             response_payload={"text": response_text, "json": json_payload},
             error=error_message,
             duration_ms=duration_ms,
-            model=config.model or None,
+            model=selected_config.model or None,
             request_id=request_id,
             token_usage=token_usage,
         )
@@ -1136,11 +1381,225 @@ class LlmService:
             json_payload=json_payload,
             error=error_message,
             duration_ms=duration_ms,
-            model=config.model or None,
+            model=selected_config.model or None,
             log_id=log_id,
             request_payload=request_payload,
             response_payload=logged_response_payload,
             token_usage=token_usage,
+        )
+
+    def _eligible_provider_candidates(self, policy: LlmFailoverPolicy) -> list[LlmProviderConfig]:
+        providers = [item for item in self._list_configured_providers() if item.enabled]
+        active_provider_id = self._active_provider_id()
+        providers.sort(key=lambda item: (item.priority, item.provider_id))
+        preferred_id = active_provider_id
+        if not policy.auto_failback and self._effective_provider_id:
+            preferred_id = self._effective_provider_id
+        if preferred_id:
+            providers.sort(key=lambda item: item.provider_id != preferred_id)
+        if not policy.enabled:
+            providers = [item for item in providers if item.provider_id == active_provider_id][:1]
+
+        now = time.time()
+        eligible: list[LlmProviderConfig] = []
+        for item in providers:
+            state = self._provider_states.setdefault(item.provider_id, _LlmProviderRuntimeState())
+            if state.status in {"open", "quota_exhausted"}:
+                if state.open_until is not None and state.open_until > now:
+                    continue
+                state.status = "half_open"
+            eligible.append(item)
+        return eligible
+
+    def _list_configured_providers(self) -> list[LlmProviderConfig]:
+        list_providers = getattr(self._config_store, "list_providers", None)
+        if callable(list_providers):
+            return list(list_providers())
+        return [self._config_store.get_config()]
+
+    def _active_provider_id(self) -> str | None:
+        getter = getattr(self._config_store, "get_active_provider_id", None)
+        if callable(getter):
+            return getter()
+        return self._config_store.get_config().provider_id
+
+    def _failover_policy(self) -> LlmFailoverPolicy:
+        getter = getattr(self._config_store, "get_failover_policy", None)
+        if callable(getter):
+            return getter()
+        return LlmFailoverPolicy()
+
+    def _mark_provider_success(self, provider_id: str) -> None:
+        state = self._provider_states.setdefault(provider_id, _LlmProviderRuntimeState())
+        state.status = "closed"
+        state.consecutive_failures = 0
+        state.cooldown_seconds = 0
+        state.open_until = None
+        state.last_error = None
+        state.failure_reason = None
+        state.last_success_at = datetime.now(UTC).isoformat()
+
+    def _mark_provider_failure(
+        self,
+        provider_id: str,
+        *,
+        decision: _LlmFailureDecision,
+        policy: LlmFailoverPolicy,
+        error: str,
+    ) -> None:
+        state = self._provider_states.setdefault(provider_id, _LlmProviderRuntimeState())
+        state.consecutive_failures += 1
+        state.last_error = error[:1000]
+        state.last_failure_at = datetime.now(UTC).isoformat()
+        state.failure_reason = decision.reason
+        if not decision.failover:
+            return
+        if decision.reason == "quota_exhausted":
+            cooldown = policy.quota_probe_seconds
+            state.status = "quota_exhausted"
+        else:
+            previous = state.cooldown_seconds or policy.cooldown_seconds
+            cooldown = decision.cooldown_seconds or (
+                policy.cooldown_seconds
+                if state.status not in {"open", "half_open"}
+                else min(previous * 2, policy.max_cooldown_seconds)
+            )
+            state.status = "open"
+        state.cooldown_seconds = min(max(int(cooldown), 1), policy.max_cooldown_seconds if decision.reason != "quota_exhausted" else max(int(cooldown), 1))
+        state.open_until = time.time() + state.cooldown_seconds
+
+    async def _notify_provider_event(
+        self,
+        event: str,
+        *,
+        module: str,
+        request_id: str | None,
+        config: LlmProviderConfig,
+        error: str | None,
+        reason: str,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self._upstream_5xx_notifier is None:
+            return
+        payload = {
+            "event": event,
+            "module": module,
+            "requestId": request_id,
+            "providerId": config.provider_id,
+            "provider": config.provider,
+            "providerName": config.name,
+            "model": config.model,
+            "priority": config.priority,
+            "error": error,
+            "reason": reason,
+            **dict(extra or {}),
+        }
+        try:
+            await self._upstream_5xx_notifier(payload)
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Failed to send LLM provider notification", extra={"event": event})
+
+    async def _notify_failure_if_required(
+        self,
+        *,
+        module: str,
+        request_id: str | None,
+        config: LlmProviderConfig,
+        exc: Exception,
+        decision: _LlmFailureDecision,
+    ) -> None:
+        status_code = _upstream_http_status_code(exc)
+        if decision.reason == "quota_exhausted":
+            event = "cloud.llm.provider_quota_exhausted"
+        elif decision.reason == "authentication_failed":
+            event = "cloud.llm.provider_auth_failed"
+        elif status_code is not None and 500 <= status_code <= 599:
+            event = "cloud.llm.provider_5xx"
+        else:
+            return
+        await self._notify_provider_event(
+            event,
+            module=module,
+            request_id=request_id,
+            config=config,
+            error=str(exc).strip() or exc.__class__.__name__,
+            reason=decision.reason,
+            extra={"statusCode": status_code},
+        )
+
+    async def _notify_provider_failover(
+        self,
+        *,
+        module: str,
+        request_id: str | None,
+        failed: LlmProviderConfig,
+        selected: LlmProviderConfig,
+        attempts: Sequence[Mapping[str, Any]],
+    ) -> None:
+        await self._notify_provider_event(
+            "cloud.llm.provider_failover",
+            module=module,
+            request_id=request_id,
+            config=failed,
+            error=next(
+                (
+                    str(item.get("error"))
+                    for item in reversed(attempts)
+                    if item.get("providerId") == failed.provider_id and item.get("error")
+                ),
+                None,
+            ),
+            reason=self._provider_states.get(failed.provider_id, _LlmProviderRuntimeState()).failure_reason or "unknown",
+            extra={
+                "fromProviderId": failed.provider_id,
+                "fromProviderName": failed.name,
+                "fromModel": failed.model,
+                "toProviderId": selected.provider_id,
+                "toProviderName": selected.name,
+                "toModel": selected.model,
+                "attempts": list(attempts),
+            },
+        )
+
+    async def _notify_all_providers_unavailable(
+        self,
+        *,
+        module: str,
+        request_id: str | None,
+        reason: str,
+        attempts: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        providers = self._list_configured_providers()
+        details = [
+            {
+                "providerId": item.provider_id,
+                "name": item.name,
+                "model": item.model,
+                "priority": item.priority,
+                "enabled": item.enabled,
+                **self._provider_states.get(item.provider_id, _LlmProviderRuntimeState()).to_payload(
+                    provider_id=item.provider_id,
+                    effective=False,
+                ),
+            }
+            for item in providers
+        ]
+        signature = json.dumps(
+            [(item["providerId"], item["status"], item["failureReason"]) for item in details],
+            sort_keys=True,
+        )
+        if signature == self._last_all_unavailable_signature:
+            return
+        self._last_all_unavailable_signature = signature
+        active = self._config_store.get_config()
+        await self._notify_provider_event(
+            "cloud.llm.all_providers_unavailable",
+            module=module,
+            request_id=request_id,
+            config=active,
+            error=reason,
+            reason="all_providers_unavailable",
+            extra={"providers": details, "attempts": list(attempts or ())},
         )
 
     async def check_health(
@@ -1342,7 +1801,7 @@ async def _request_chat_completion(
     prompt: str,
     attachments: Sequence[Mapping[str, Any]] | None = None,
     max_attempts: int | None = None,
-) -> tuple[str, dict[str, int] | None]:
+) -> str:
     attempts = max(1, int(max_attempts or 1))
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -1354,7 +1813,7 @@ async def _request_chat_completion(
             )
             if not str(result[0] or "").strip():
                 raise RuntimeError("No response found from upstream AI service")
-            return result
+            return _LlmCompletionText(result[0], result[1])
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if attempt >= attempts or not _should_retry_llm_request(exc):
@@ -1518,9 +1977,121 @@ def _provider_unavailable_error_from_payload(
 def _upstream_http_status_code(exc: Exception) -> int | None:
     if isinstance(exc, httpx.HTTPStatusError):
         return int(exc.response.status_code)
+    if isinstance(exc, LlmProviderRateLimitError):
+        return 429
     if isinstance(exc, LlmProviderUnavailableError):
         return 503
     return None
+
+
+def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
+    status_code = _upstream_http_status_code(exc)
+    error_text = str(exc or "").strip().lower()
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            error_text = f"{error_text} {exc.response.text}".lower()
+        except Exception:  # noqa: BLE001
+            pass
+
+    quota_fragments = (
+        "insufficient_quota",
+        "quota_exceeded",
+        "quota exceeded",
+        "quota exhausted",
+        "billing_limit",
+        "billing limit",
+        "credit balance",
+        "credits exhausted",
+        "token quota",
+        "余额不足",
+        "额度不足",
+        "额度已用完",
+    )
+    if status_code == 402 or any(fragment in error_text for fragment in quota_fragments):
+        return _LlmFailureDecision(
+            reason="quota_exhausted",
+            failover=True,
+            immediate_open=True,
+            retry_same_provider=False,
+        )
+    context_fragments = (
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "too many tokens",
+    )
+    if any(fragment in error_text for fragment in context_fragments):
+        return _LlmFailureDecision(
+            reason="context_length_exceeded",
+            failover=False,
+            immediate_open=False,
+            retry_same_provider=False,
+        )
+    if status_code in {401, 403}:
+        return _LlmFailureDecision(
+            reason="authentication_failed",
+            failover=True,
+            immediate_open=True,
+            retry_same_provider=False,
+        )
+    if status_code == 404 or "model_not_found" in error_text or "model not found" in error_text:
+        return _LlmFailureDecision(
+            reason="provider_configuration_error",
+            failover=True,
+            immediate_open=True,
+            retry_same_provider=False,
+        )
+    if isinstance(exc, LlmProviderRateLimitError) or status_code == 429:
+        retry_after = exc.retry_after if isinstance(exc, LlmProviderRateLimitError) else None
+        return _LlmFailureDecision(
+            reason="rate_limited",
+            failover=True,
+            immediate_open=True,
+            retry_same_provider=False,
+            cooldown_seconds=retry_after,
+        )
+    if isinstance(exc, LlmProviderUnavailableError) and not exc.retryable:
+        return _LlmFailureDecision(
+            reason="provider_suspended",
+            failover=True,
+            immediate_open=True,
+            retry_same_provider=False,
+        )
+    if (
+        isinstance(exc, LlmProviderUnavailableError)
+        or (status_code is not None and 500 <= status_code <= 599)
+        or isinstance(
+            exc,
+            (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.RemoteProtocolError,
+                httpx.PoolTimeout,
+            ),
+        )
+        or any(fragment in error_text for fragment in _LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS)
+    ):
+        return _LlmFailureDecision(
+            reason="transient_upstream_failure",
+            failover=True,
+            immediate_open=False,
+            retry_same_provider=True,
+        )
+    if "llm url is not configured" in error_text:
+        return _LlmFailureDecision(
+            reason="provider_configuration_error",
+            failover=True,
+            immediate_open=True,
+            retry_same_provider=False,
+        )
+    return _LlmFailureDecision(
+        reason="response_processing_failed",
+        failover=False,
+        immediate_open=False,
+        retry_same_provider=False,
+    )
 
 
 def _retry_after_from_payload(data: Mapping[str, Any], *, response: httpx.Response | None = None) -> int | None:
@@ -2095,6 +2666,13 @@ def _coerce_bool(value: Any, *, default: bool) -> bool:
     if value is None:
         return default
     return bool(value)
+
+
+def _coerce_int(value: Any, *, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _string_or_none(value: Any) -> str | None:
