@@ -342,26 +342,26 @@ def _topstep_risk_spec() -> dict[str, Any]:
         "target": {"symbols": ["MNQ"], "assetClass": "FUT"},
         "rules": {
             "preEntry": [{
-                "ruleId": "rule-1",
+                "ruleId": "market_close_protection",
                 "type": "market_close_protection",
                 "enabled": True,
                 "params": {"timezone": "America/Chicago", "marketCloseTime": "15:10", "marketReopenTime": "17:00", "noEntryBeforeCloseMinutes": 5, "forceCloseBeforeCloseMinutes": 2, "forceClosePosition": True},
             }],
             "order": [{
-                "ruleId": "rule-2",
+                "ruleId": "position_limit",
                 "type": "position_limit",
                 "enabled": True,
                 "params": {"classification": "compliance_breach", "maxMiniEquivalent": 5, "productMultipliers": {"MNQ": 0.1}},
             }],
             "position": [],
             "account": [
-                {"ruleId": "rule-3", "type": "equity_floor", "enabled": True, "params": {"classification": "hard_breach", "metric": "realtime_equity_after_fees", "thresholdMode": "trailing_eod_balance", "initialBalance": 50000, "amount": 2000, "upperLock": 50000, "operator": "lte", "warningBufferAmount": 300, "liquidationBufferAmount": 150, "includeEstimatedExitCost": True}},
-                {"ruleId": "rule-4", "type": "period_profit_objective", "enabled": True, "params": {"classification": "objective", "window": "evaluation_phase", "amount": 3000}},
-                {"ruleId": "rule-5", "type": "best_period_ratio", "enabled": True, "params": {"classification": "objective", "numeratorPeriod": "trading_session", "denominator": "total_net_profit", "maxRatio": 0.5}},
-                {"ruleId": "rule-6", "type": "period_loss_limit", "enabled": False, "params": {"classification": "session_lock", "window": "trading_session", "amount": 1000, "action": "flatten_and_lock_session"}},
-                {"ruleId": "rule-7", "type": "period_profit_objective", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
-                {"ruleId": "rule-8", "type": "period_loss_limit", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
-                {"ruleId": "rule-9", "type": "period_profit_cap", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
+                {"ruleId": "equity_floor.trailing_eod_balance", "type": "equity_floor", "enabled": True, "params": {"classification": "hard_breach", "metric": "realtime_equity_after_fees", "thresholdMode": "trailing_eod_balance", "initialBalance": 50000, "amount": 2000, "upperLock": 50000, "operator": "lte", "warningBufferAmount": 300, "liquidationBufferAmount": 150, "includeEstimatedExitCost": True}},
+                {"ruleId": "period_profit_objective.evaluation_phase", "type": "period_profit_objective", "enabled": True, "params": {"classification": "objective", "window": "evaluation_phase", "amount": 3000}},
+                {"ruleId": "best_period_ratio.trading_session", "type": "best_period_ratio", "enabled": True, "params": {"classification": "objective", "numeratorPeriod": "trading_session", "denominator": "total_net_profit", "maxRatio": 0.5}},
+                {"ruleId": "period_loss_limit.trading_session", "type": "period_loss_limit", "enabled": False, "params": {"classification": "session_lock", "window": "trading_session", "amount": 1000, "action": "flatten_and_lock_session"}},
+                {"ruleId": "period_profit_objective.calendar_month", "type": "period_profit_objective", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
+                {"ruleId": "period_loss_limit.calendar_month", "type": "period_loss_limit", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
+                {"ruleId": "period_profit_cap.calendar_month", "type": "period_profit_cap", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
             ],
         },
         "arbitration": {"decisionPolicy": "most_restrictive", "blockOnCritical": True},
@@ -382,7 +382,7 @@ def _topstep_ee_spec() -> dict[str, Any]:
             "runtime": {"evaluationFrequency": "on_price_update", "timeframe": "1m", "priceSource": "last", "allowIntrabarRiskExit": True, "allowIntrabarProfitUpdate": False},
             "layers": {
                 "risk": [{
-                    "ruleId": "rule-1",
+                    "ruleId": "hard_stop.fixed_points",
                     "layer": "risk",
                     "type": "hardStop",
                     "enabled": True,
@@ -396,7 +396,7 @@ def _topstep_ee_spec() -> dict[str, Any]:
                     },
                 }],
                 "profit": [{
-                    "ruleId": "rule-2",
+                    "ruleId": "take_profit.rr",
                     "layer": "profit",
                     "type": "takeProfit",
                     "enabled": True,
@@ -410,7 +410,7 @@ def _topstep_ee_spec() -> dict[str, Any]:
                     },
                 }],
                 "state": [{
-                    "ruleId": "rule-3",
+                    "ruleId": "emergency_exit.account_risk_intent",
                     "layer": "state",
                     "type": "emergencyExit",
                     "enabled": True,

@@ -238,6 +238,8 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 生成约束：
 {{workflow_generation_hint}}
 
+顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，不得改写或展示为业务配置。内部 ruleId 必须是稳定、可读的业务语义标识：Risk 规则使用 canonical type（例如 daily_trade_limit），EE 规则使用具体语义（例如 hard_stop.fixed_points、take_profit.rr）；禁止为内部规则生成 UUID。解析器和 Runner 仍以 type + params 决定行为，ruleId 用于人类识别、引用和追踪。
+
 如生成标准 Trail ATR EE，只启用 trailingStop，并设置 activateAtRR=0、atrMultiple=1、riskRatio=2，使其从开仓起立即计算动态 SL/TP。追踪 TP 以最新价格为基准更新。只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
 """.strip()
     workflow_revision_template = """
@@ -250,6 +252,8 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 
 修改约束：
 {{revision_generation_hint}}
+
+顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，修改时必须原样保留。内部 ruleId 必须保留或使用稳定、可读的业务语义标识：Risk 规则使用 canonical type，EE 规则使用具体语义；禁止把内部 ruleId 改成 UUID。解析器和 Runner 仍以 type + params 决定行为。
 
 标准 Trail ATR 只启用 trailingStop，使用 activateAtRR=0、atrMultiple=1、riskRatio=2 并从开仓起立即计算动态 SL/TP；只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。追踪 TP 以最新价格为基准动态更新。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
 """.strip()

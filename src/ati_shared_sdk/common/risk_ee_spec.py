@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
@@ -20,12 +20,6 @@ from ati_shared_sdk.common.schemas.strategy_spec import (
 def _spec_identity(kind: str, workflow_id: str | None, strategy_id: str | None = None) -> str:
     owner_id = str(strategy_id or workflow_id or "").strip()
     return build_strategy_spec_identity(owner_id, kind) if owner_id else f"{kind}-spec-{uuid4()}"
-
-
-def _rule_identity(owner_id: str | None, collection: str, slot: int) -> str:
-    owner = str(owner_id or "").strip()
-    value = uuid5(NAMESPACE_URL, f"algo-trader:strategy-rule:{owner}:{collection}:{slot}") if owner else uuid4()
-    return f"rule-{value}"
 
 
 _EE_RULES: dict[str, dict[str, Any]] = {
@@ -277,13 +271,13 @@ def build_minimal_risk_management_spec(
         "rules": {
             "preEntry": [
                 {
-                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 1),
+                    "ruleId": "daily_trade_limit",
                     "type": "daily_trade_limit",
                     "enabled": True,
                     "params": {"maxTradesPerDay": 5},
                 },
                 {
-                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 2),
+                    "ruleId": "market_close_protection",
                     "type": "market_close_protection",
                     "enabled": False,
                     "params": {
@@ -299,7 +293,7 @@ def build_minimal_risk_management_spec(
             ],
             "order": [
                 {
-                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 3),
+                    "ruleId": "max_order_quantity",
                     "type": "max_order_quantity",
                     "enabled": True,
                     "params": {"maxQuantity": 1},
@@ -307,7 +301,7 @@ def build_minimal_risk_management_spec(
             ],
             "position": [
                 {
-                    "ruleId": _rule_identity(strategy_id or workflow_id, "risk", 4),
+                    "ruleId": "max_symbol_position",
                     "type": "max_symbol_position",
                     "enabled": True,
                     "params": {"maxSymbolPosition": max_symbol_position},
@@ -391,7 +385,7 @@ def build_strategy_exit_engine_spec(
     rules: dict[str, list[dict[str, Any]]] = {
         "risk": [
             {
-                "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 1),
+                "ruleId": "hard_stop.fixed_points",
                 "layer": "risk",
                 "type": "hardStop",
                 "enabled": True,
@@ -400,7 +394,7 @@ def build_strategy_exit_engine_spec(
         ],
         "profit": [
             {
-                "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 2),
+                "ruleId": "take_profit.rr",
                 "layer": "profit",
                 "type": "takeProfit",
                 "enabled": True,
@@ -475,7 +469,7 @@ def build_exit_scenario_ee_spec(
     normalized_symbols = [str(item).strip().upper() for item in symbols if str(item).strip()]
     risk_rule = None if scenario == "trail_atr" else (
         {
-            "ruleId": _rule_identity(workflow_id, "ee", 1),
+            "ruleId": "hard_stop.fixed_points",
             "layer": "risk",
             "type": "hardStop",
             "enabled": True,
@@ -489,7 +483,7 @@ def build_exit_scenario_ee_spec(
         }
         if scenario == "fixed"
         else {
-            "ruleId": _rule_identity(workflow_id, "ee", 1),
+            "ruleId": "hard_stop.atr_multiple",
             "layer": "risk",
             "type": "hardStop",
             "enabled": True,
@@ -505,7 +499,7 @@ def build_exit_scenario_ee_spec(
     )
     profit_rules: list[dict[str, Any]] = [] if scenario == "trail_atr" else [
         {
-            "ruleId": _rule_identity(workflow_id, "ee", 2),
+            "ruleId": "take_profit.rr",
             "layer": "profit",
             "type": "takeProfit",
             "enabled": True,
@@ -521,7 +515,7 @@ def build_exit_scenario_ee_spec(
     if scenario == "trail_atr":
         profit_rules.append(
             {
-                "ruleId": _rule_identity(workflow_id, "ee", 3),
+                "ruleId": "trailing_stop.atr",
                 "layer": "profit",
                 "type": "trailingStop",
                 "enabled": True,
@@ -604,7 +598,7 @@ def build_percent_exit_engine_spec(
                 "layers": {
                     "risk": [
                         {
-                            "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 1),
+                            "ruleId": "hard_stop.percent",
                             "layer": "risk",
                             "type": "hardStop",
                             "enabled": True,
@@ -613,7 +607,7 @@ def build_percent_exit_engine_spec(
                     ],
                     "profit": [
                         {
-                            "ruleId": _rule_identity(strategy_id or workflow_id, "ee", 2),
+                            "ruleId": "take_profit.percent",
                             "layer": "profit",
                             "type": "takeProfit",
                             "enabled": True,
