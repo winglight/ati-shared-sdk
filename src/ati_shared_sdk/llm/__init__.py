@@ -4,6 +4,7 @@ from ati_shared_sdk.common.llm_types import LlmRunResult
 
 from .service import (
     LlmProviderConfig,
+    LlmFailoverPolicy,
     LlmPromptTemplate,
     LlmLogEntry,
     LlmProviderConfigRepository,
@@ -21,6 +22,7 @@ from .service import (
 
 __all__ = [
     "LlmProviderConfig",
+    "LlmFailoverPolicy",
     "LlmPromptTemplate",
     "LlmRunResult",
     "LlmLogEntry",

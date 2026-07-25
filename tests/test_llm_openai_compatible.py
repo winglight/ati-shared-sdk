@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from ati_shared_sdk.llm.service import (
+    LlmFailoverPolicy,
     LlmPromptTemplate,
     LlmProviderConfig,
     LlmService,
@@ -197,11 +198,142 @@ async def test_llm_service_notifies_once_for_upstream_5xx(
     result = await service.run(module="test_module", variables={})
 
     assert result.ok is False
-    assert len(notifications) == 1
-    assert notifications[0]["statusCode"] == 502
-    assert notifications[0]["providerId"] == "provider-1"
-    assert notifications[0]["module"] == "test_module"
+    provider_5xx = [item for item in notifications if item["event"] == "cloud.llm.provider_5xx"]
+    assert len(provider_5xx) == 1
+    assert provider_5xx[0]["statusCode"] == 502
+    assert provider_5xx[0]["providerId"] == "provider-1"
+    assert provider_5xx[0]["module"] == "test_module"
+    assert any(item["event"] == "cloud.llm.all_providers_unavailable" for item in notifications)
+
+
+@pytest.mark.asyncio
+async def test_llm_service_immediately_fails_over_when_quota_is_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = LlmProviderConfig(
+        provider_id="primary",
+        name="Primary",
+        url="https://primary.example/v1",
+        model="primary-model",
+        priority=0,
+    )
+    backup = LlmProviderConfig(
+        provider_id="backup",
+        name="Backup",
+        url="https://backup.example/v1",
+        model="backup-model",
+        priority=10,
+    )
+    calls: list[str] = []
+    notifications: list[dict[str, object]] = []
+
+    async def request(**kwargs: object) -> tuple[str, dict[str, int] | None]:
+        config = kwargs["config"]
+        calls.append(config.provider_id)  # type: ignore[union-attr]
+        if config.provider_id == "primary":  # type: ignore[union-attr]
+            response = httpx.Response(
+                429,
+                request=httpx.Request("POST", "https://primary.example/v1/chat/completions"),
+                json={"error": {"code": "insufficient_quota", "message": "quota exhausted"}},
+            )
+            raise httpx.HTTPStatusError(
+                "quota exhausted",
+                request=response.request,
+                response=response,
+            )
+        return '{"ok":true}', {"total_tokens": 4}
+
+    async def notify(details: object) -> None:
+        notifications.append(dict(details))  # type: ignore[arg-type]
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: primary,
+            get_active_provider_id=lambda: "primary",
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=True),
+            list_providers=lambda: [primary, backup],
+        ),
+        template_store=SimpleNamespace(
+            refresh=_async_noop,
+            find_template=lambda *_args: LlmPromptTemplate(
+                id="template-1",
+                module="test_module",
+                group="test",
+                name="Test",
+                template="Hello",
+            ),
+        ),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+        upstream_5xx_notifier=notify,
+    )
+
+    result = await service.run(module="test_module", variables={}, request_id="request-1")
+
+    assert result.ok is True
+    assert result.model == "backup-model"
+    assert calls == ["primary", "backup"]
+    assert [item["event"] for item in notifications] == [
+        "cloud.llm.provider_quota_exhausted",
+        "cloud.llm.provider_failover",
+    ]
+    runtime = service.runtime_status()
+    primary_state = next(item for item in runtime["providers"] if item["providerId"] == "primary")
+    assert primary_state["status"] == "quota_exhausted"
+    assert runtime["effectiveProviderId"] == "backup"
+
+
+@pytest.mark.asyncio
+async def test_llm_service_retries_transient_5xx_once_before_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = LlmProviderConfig(provider_id="primary", url="https://primary.example/v1", priority=0)
+    backup = LlmProviderConfig(provider_id="backup", url="https://backup.example/v1", priority=10)
+    calls: list[str] = []
+
+    async def request(**kwargs: object) -> tuple[str, dict[str, int] | None]:
+        config = kwargs["config"]
+        calls.append(config.provider_id)  # type: ignore[union-attr]
+        if config.provider_id == "primary":  # type: ignore[union-attr]
+            response = httpx.Response(
+                503,
+                request=httpx.Request("POST", "https://primary.example/v1/chat/completions"),
+            )
+            raise httpx.HTTPStatusError("unavailable", request=response.request, response=response)
+        return '{"ok":true}', None
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    monkeypatch.setattr("ati_shared_sdk.llm.service.asyncio.sleep", _async_sleep_noop)
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: primary,
+            get_active_provider_id=lambda: "primary",
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=True),
+            list_providers=lambda: [primary, backup],
+        ),
+        template_store=SimpleNamespace(
+            refresh=_async_noop,
+            find_template=lambda *_args: LlmPromptTemplate(
+                id="template-1",
+                module="test_module",
+                name="Test",
+                template="Hello",
+            ),
+        ),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+    )
+
+    result = await service.run(module="test_module", variables={})
+
+    assert result.ok is True
+    assert calls == ["primary", "primary", "backup"]
 
 
 async def _async_noop() -> None:
+    return None
+
+
+async def _async_sleep_noop(_seconds: float) -> None:
     return None
