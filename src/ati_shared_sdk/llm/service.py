@@ -1994,6 +1994,8 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
             pass
 
     quota_fragments = (
+        "insufficient_credits",
+        "insufficient credits",
         "insufficient_quota",
         "quota_exceeded",
         "quota exceeded",

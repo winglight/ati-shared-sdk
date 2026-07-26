@@ -207,8 +207,18 @@ async def test_llm_service_notifies_once_for_upstream_5xx(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "error_payload"),
+    [
+        (429, {"error": {"code": "insufficient_quota", "message": "quota exhausted"}}),
+        (402, {"detail": "insufficient_credits"}),
+    ],
+    ids=["429-insufficient-quota", "402-insufficient-credits"],
+)
 async def test_llm_service_immediately_fails_over_when_quota_is_exhausted(
     monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    error_payload: dict[str, object],
 ) -> None:
     primary = LlmProviderConfig(
         provider_id="primary",
@@ -232,9 +242,9 @@ async def test_llm_service_immediately_fails_over_when_quota_is_exhausted(
         calls.append(config.provider_id)  # type: ignore[union-attr]
         if config.provider_id == "primary":  # type: ignore[union-attr]
             response = httpx.Response(
-                429,
+                status_code,
                 request=httpx.Request("POST", "https://primary.example/v1/chat/completions"),
-                json={"error": {"code": "insufficient_quota", "message": "quota exhausted"}},
+                json=error_payload,
             )
             raise httpx.HTTPStatusError(
                 "quota exhausted",
@@ -281,6 +291,7 @@ async def test_llm_service_immediately_fails_over_when_quota_is_exhausted(
     runtime = service.runtime_status()
     primary_state = next(item for item in runtime["providers"] if item["providerId"] == "primary")
     assert primary_state["status"] == "quota_exhausted"
+    assert primary_state["failureReason"] == "quota_exhausted"
     assert runtime["effectiveProviderId"] == "backup"
 
 
