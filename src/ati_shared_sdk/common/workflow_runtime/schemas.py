@@ -138,6 +138,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "feature.indicator_pack": "feature_set",
     "feature.state_machine": "feature_set",
     "feature.asof_join": "feature_set",
+    "feature.market_regime_classifier": "feature_set",
     "decision.signal_rule_engine": "decision_result",
     "decision.coded_signal": "decision_result",
     "decision.ee_signal_engine": "decision_result",
@@ -221,11 +222,29 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "summary": "One or more closed higher-timeframe feature envelopes joined causally backward.",
         },
     },
+    "feature.market_regime_classifier": {
+        "primary": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "The primary-timeframe feature envelope defines output row cardinality.",
+        },
+        "contextFeatures": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "allowMultiple": True,
+            "maxConnections": 4,
+            "summary": "Optional closed higher-timeframe feature envelopes aligned causally backward.",
+        },
+    },
     "decision.signal_rule_engine": {
         "features": {
             "expectedObjectTypes": ["feature_set"],
             "preferredFromPaths": ["$"],
             "acceptedFromPaths": ["$", "$.data"],
+            "allowMultiple": True,
+            "maxConnections": 8,
             "summary": "Signal rule engine should normally receive the full feature envelope.",
         }
     },
@@ -608,6 +627,7 @@ class StrategyStudioWorkflowEdge(BaseModel):
     from_node_id: str = Field(alias="fromNodeId")
     to_node_id: str = Field(alias="toNodeId")
     to_input_key: str = Field(alias="toInputKey")
+    to_input_alias: str | None = Field(default=None, alias="toInputAlias")
     from_path: str = Field(default="$", alias="fromPath")
 
     @model_validator(mode="after")

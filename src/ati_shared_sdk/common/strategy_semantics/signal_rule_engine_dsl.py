@@ -9,7 +9,8 @@ from typing import Any, Collection, Mapping, Sequence
 
 DSL_VERSION = "signal_rule_engine.dsl.v1"
 DSL_V2_VERSION = "signal_rule_engine.dsl.v2"
-SUPPORTED_DSL_VERSIONS = frozenset({DSL_VERSION, DSL_V2_VERSION})
+DSL_V3_VERSION = "signal_rule_engine.dsl.v3"
+SUPPORTED_DSL_VERSIONS = frozenset({DSL_VERSION, DSL_V2_VERSION, DSL_V3_VERSION})
 DEFAULT_BAR_FIELDS = frozenset({"open", "high", "low", "close", "volume", "timestamp", "time", "end", "start"})
 DEFAULT_SIGNAL_RULE_FEATURES = frozenset({
     "symbol", "timestamp", "timeframe", "open", "high", "low", "close", "volume",
@@ -81,7 +82,7 @@ def compile_signal_rule_engine_config(
     version = str(config.get("version") or "")
     if version not in SUPPORTED_DSL_VERSIONS:
         _fail(
-            "decision.signal_rule_engine.config.version must be signal_rule_engine.dsl.v1 or signal_rule_engine.dsl.v2.",
+            "decision.signal_rule_engine.config.version must be signal_rule_engine.dsl.v1, signal_rule_engine.dsl.v2, or signal_rule_engine.dsl.v3.",
             code="signal_rule_dsl_missing_version",
             path="config.version",
             node_id=node_id,
@@ -92,6 +93,13 @@ def compile_signal_rule_engine_config(
             "decision.signal_rule_engine.config.direction must be long_only, short_only, or long_short.",
             code="signal_rule_dsl_invalid_direction",
             path="config.direction",
+            node_id=node_id,
+        )
+    if version == DSL_V3_VERSION:
+        return _compile_signal_rule_engine_v3(
+            config,
+            available_features=available_features,
+            available_bar_fields=available_bar_fields,
             node_id=node_id,
         )
     combine = str(config.get("combine") or "all").strip().lower()
@@ -184,6 +192,208 @@ def compile_signal_rule_engine_config(
     )
 
 
+def _compile_signal_rule_engine_v3(
+    config: Mapping[str, Any],
+    *,
+    available_features: Collection[str],
+    available_bar_fields: Collection[str],
+    node_id: str | None,
+) -> CompiledSignalRuleEngine:
+    anchor_input = str(config.get("anchorInput") or "").strip()
+    feature_sets = config.get("featureSets")
+    if not anchor_input:
+        _fail(
+            "signal_rule_engine.dsl.v3 requires anchorInput.",
+            code="signal_rule_v3_anchor_required",
+            path="config.anchorInput",
+            node_id=node_id,
+        )
+    if not isinstance(feature_sets, Sequence) or isinstance(feature_sets, (str, bytes)) or not feature_sets:
+        _fail(
+            "signal_rule_engine.dsl.v3 requires non-empty featureSets.",
+            code="signal_rule_v3_feature_sets_required",
+            path="config.featureSets",
+            node_id=node_id,
+        )
+    aliases: set[str] = set()
+    entry_rule_count = 0
+    for index, group in enumerate(feature_sets):
+        if not isinstance(group, Mapping):
+            _fail(
+                "featureSets item must be an object.",
+                code="signal_rule_v3_feature_set_invalid",
+                path=f"config.featureSets[{index}]",
+                node_id=node_id,
+            )
+        alias = str(group.get("inputAlias") or "").strip()
+        if not alias or alias in aliases:
+            _fail(
+                "featureSets inputAlias must be present and unique.",
+                code="signal_rule_v3_feature_set_alias_invalid",
+                path=f"config.featureSets[{index}].inputAlias",
+                node_id=node_id,
+            )
+        aliases.add(alias)
+        for phase in ("entry", "exit"):
+            rules = _rules(
+                group.get(f"{phase}Rules") or [],
+                path=f"config.featureSets[{index}].{phase}Rules",
+                node_id=node_id,
+                require_enabled=False,
+            )
+            combine = str(group.get(f"{phase}Combine") or ("all" if phase == "entry" else "any")).strip().lower()
+            if combine not in {"all", "any"}:
+                _fail(
+                    f"{phase}Combine must be all or any.",
+                    code="signal_rule_v3_combine_invalid",
+                    path=f"config.featureSets[{index}].{phase}Combine",
+                    node_id=node_id,
+                )
+            _validate_rule_collection(
+                rules,
+                rules_path=f"config.featureSets[{index}].{phase}Rules",
+                available_features=available_features,
+                available_bar_fields=available_bar_fields,
+                node_id=node_id,
+            )
+            if phase == "entry":
+                entry_rule_count += len([rule for rule in rules if rule.get("enabled", True) is not False])
+    if entry_rule_count == 0:
+        _fail(
+            "signal_rule_engine.dsl.v3 requires at least one enabled entry rule.",
+            code="signal_rule_dsl_missing_entry_rules",
+            path="config.featureSets",
+            node_id=node_id,
+        )
+    if anchor_input not in aliases:
+        _fail(
+            "anchorInput must reference a featureSets inputAlias.",
+            code="signal_rule_v3_anchor_unknown",
+            path="config.anchorInput",
+            node_id=node_id,
+        )
+    alignment = config.get("alignment") or {}
+    if not isinstance(alignment, Mapping) or str(alignment.get("mode") or "exact").strip().lower() != "exact":
+        _fail(
+            "signal_rule_engine.dsl.v3 alignment.mode must be exact.",
+            code="signal_rule_v3_alignment_invalid",
+            path="config.alignment.mode",
+            node_id=node_id,
+        )
+    if str(alignment.get("onMissing") or "unknown").strip().lower() != "unknown":
+        _fail(
+            "signal_rule_engine.dsl.v3 alignment.onMissing must be unknown.",
+            code="signal_rule_v3_alignment_invalid",
+            path="config.alignment.onMissing",
+            node_id=node_id,
+        )
+    if str(config.get("unknownPolicy") or "no_signal").strip().lower() != "no_signal":
+        _fail(
+            "signal_rule_engine.dsl.v3 unknownPolicy must be no_signal.",
+            code="signal_rule_v3_unknown_policy_invalid",
+            path="config.unknownPolicy",
+            node_id=node_id,
+        )
+    feature_set_combine = config.get("featureSetCombine") or {}
+    if not isinstance(feature_set_combine, Mapping):
+        _fail(
+            "featureSetCombine must be an object.",
+            code="signal_rule_v3_combine_invalid",
+            path="config.featureSetCombine",
+            node_id=node_id,
+        )
+    for phase, default in (("entry", "all"), ("exit", "any")):
+        if str(feature_set_combine.get(phase) or default).strip().lower() not in {"all", "any"}:
+            _fail(
+                f"featureSetCombine.{phase} must be all or any.",
+                code="signal_rule_v3_combine_invalid",
+                path=f"config.featureSetCombine.{phase}",
+                node_id=node_id,
+            )
+    direction = str(config.get("direction") or "long_short").strip().lower()
+    if direction not in {"long_only", "short_only", "long_short"}:
+        _fail(
+            "direction must be long_only, short_only, or long_short.",
+            code="signal_rule_dsl_invalid_direction",
+            path="config.direction",
+            node_id=node_id,
+        )
+    signal_template = config.get("signalTemplate") or {}
+    if not isinstance(signal_template, Mapping):
+        _fail(
+            "signalTemplate must be an object.",
+            code="signal_rule_template_invalid",
+            path="config.signalTemplate",
+            node_id=node_id,
+        )
+    for path, operand in _iter_template_operands(signal_template):
+        _validate_operand(
+            operand,
+            path=f"config.signalTemplate.{path}",
+            node_id=node_id,
+            rule_id=None,
+            available_features=available_features,
+            available_bar_fields=available_bar_fields,
+        )
+    return CompiledSignalRuleEngine(
+        config=config,
+        entry_rules=(),
+        exit_rules=(),
+        direction=direction,
+        combine="all",
+        version=DSL_V3_VERSION,
+        signal_template=dict(signal_template),
+    )
+
+
+def _validate_rule_collection(
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    rules_path: str,
+    available_features: Collection[str],
+    available_bar_fields: Collection[str],
+    node_id: str | None,
+) -> None:
+    seen: set[str] = set()
+    for index, rule in enumerate(rules):
+        rule_id = str(rule.get("id") or "").strip()
+        if not rule_id or rule_id in seen:
+            _fail(
+                "Signal rule id must be present and unique within its feature set.",
+                code="signal_rule_dsl_invalid_rule",
+                path=f"{rules_path}[{index}].id",
+                node_id=node_id,
+                rule_id=rule_id or None,
+            )
+        seen.add(rule_id)
+        operator = str(rule.get("operator") or "").strip().lower()
+        if operator not in SIGNAL_RULE_ENGINE_DSL_OPERATORS:
+            _fail(
+                f"Unsupported signal rule operator: {operator or '-'}",
+                code="signal_rule_dsl_invalid_operator",
+                path=f"{rules_path}[{index}].operator",
+                node_id=node_id,
+                rule_id=rule_id,
+            )
+        _validate_operand(
+            rule.get("left"),
+            path=f"{rules_path}[{index}].left",
+            node_id=node_id,
+            rule_id=rule_id,
+            available_features=available_features,
+            available_bar_fields=available_bar_fields,
+        )
+        if operator not in {"is_true", "is_false", "rising", "falling"}:
+            _validate_operand(
+                rule.get("right"),
+                path=f"{rules_path}[{index}].right",
+                node_id=node_id,
+                rule_id=rule_id,
+                available_features=available_features,
+                available_bar_fields=available_bar_fields,
+            )
+
+
 def evaluate_signal_rule_engine_vectorized(
     bars: Sequence[Mapping[str, Any]],
     feature_rows: Sequence[Mapping[str, Any]],
@@ -195,6 +405,13 @@ def evaluate_signal_rule_engine_vectorized(
     runtime_mode: str = "backtest",
     node_id: str | None = None,
 ) -> SignalRuleEngineEvaluation:
+    if config.get("version") == DSL_V3_VERSION:
+        _fail(
+            "signal_rule_engine.dsl.v3 requires named feature sets.",
+            code="signal_rule_v3_named_inputs_required",
+            path="features",
+            node_id=node_id,
+        )
     rows = [dict(item) for item in feature_rows if isinstance(item, Mapping)]
     bar_rows = [dict(item) for item in bars if isinstance(item, Mapping)]
     if not rows and bar_rows:
@@ -299,6 +516,236 @@ def evaluate_signal_rule_engine_vectorized(
         feature_rows=rows,
         rule_traces={"dslVersion": compiled.version, "ruleResults": trace_rules},
         stats={"bars": len(bar_rows), "signals": len(signals), "rules": len(compiled.entry_rules) + len(compiled.exit_rules)},
+    )
+
+
+def evaluate_signal_rule_engine_feature_sets_vectorized(
+    feature_sets: Mapping[str, Sequence[Mapping[str, Any]]],
+    bars: Sequence[Mapping[str, Any]],
+    config: Mapping[str, Any],
+    *,
+    symbol: str | None,
+    timeframe: str | None,
+    parameters: Mapping[str, Any] | None = None,
+    runtime_mode: str = "backtest",
+    node_id: str | None = None,
+) -> SignalRuleEngineEvaluation:
+    if config.get("version") != DSL_V3_VERSION:
+        _fail(
+            "Named feature-set evaluation requires signal_rule_engine.dsl.v3.",
+            code="signal_rule_v3_version_required",
+            path="config.version",
+            node_id=node_id,
+        )
+    rows_by_alias = {
+        str(alias): [dict(item) for item in rows if isinstance(item, Mapping)]
+        for alias, rows in feature_sets.items()
+    }
+    available = {key for rows in rows_by_alias.values() for row in rows for key in row}
+    compiled = compile_signal_rule_engine_config(config, available_features=available, node_id=node_id)
+    anchor_alias = str(config.get("anchorInput") or "").strip()
+    anchor_rows = rows_by_alias.get(anchor_alias)
+    if not anchor_rows:
+        _fail(
+            f"Missing or empty anchor feature set: {anchor_alias}",
+            code="signal_rule_v3_anchor_missing",
+            path="features",
+            node_id=node_id,
+        )
+    bar_rows = [dict(item) for item in bars if isinstance(item, Mapping)]
+    if not bar_rows:
+        bar_rows = [dict(item) for item in anchor_rows]
+    if len(bar_rows) != len(anchor_rows):
+        _fail(
+            "Anchor feature row count must match bar count.",
+            code="signal_rule_dsl_series_length_mismatch",
+            path=f"features.{anchor_alias}",
+            node_id=node_id,
+        )
+    expected_timestamps = [_timestamp(row) for row in anchor_rows]
+    expected_symbol = {str(row.get("symbol") or symbol or "") for row in anchor_rows}
+    for alias, rows in rows_by_alias.items():
+        if len(rows) != len(anchor_rows):
+            _fail(
+                f"Feature set `{alias}` row count must match anchor `{anchor_alias}`.",
+                code="signal_rule_v3_alignment_mismatch",
+                path=f"features.{alias}",
+                node_id=node_id,
+            )
+        if [_timestamp(row) for row in rows] != expected_timestamps:
+            _fail(
+                f"Feature set `{alias}` timestamps must exactly match anchor `{anchor_alias}`.",
+                code="signal_rule_v3_alignment_mismatch",
+                path=f"features.{alias}",
+                node_id=node_id,
+            )
+        symbols = {str(row.get("symbol") or symbol or "") for row in rows}
+        if symbols != expected_symbol:
+            _fail(
+                f"Feature set `{alias}` symbol must match anchor `{anchor_alias}`.",
+                code="signal_rule_v3_symbol_mismatch",
+                path=f"features.{alias}.symbol",
+                node_id=node_id,
+            )
+    configured_groups = list(config.get("featureSets") or [])
+    configured_aliases = {str(group.get("inputAlias") or "").strip() for group in configured_groups if isinstance(group, Mapping)}
+    if configured_aliases != set(rows_by_alias):
+        _fail(
+            "Connected feature aliases must exactly match config.featureSets inputAlias values.",
+            code="signal_rule_v3_feature_set_mismatch",
+            path="features",
+            node_id=node_id,
+        )
+    for group_index, group in enumerate(configured_groups):
+        alias = str(group.get("inputAlias") or "").strip()
+        alias_features = {key for row in rows_by_alias[alias] for key in row}
+        for phase in ("entry", "exit"):
+            rules = _rules(
+                group.get(f"{phase}Rules") or [],
+                path=f"config.featureSets[{group_index}].{phase}Rules",
+                node_id=node_id,
+                require_enabled=False,
+            )
+            _validate_rule_collection(
+                rules,
+                rules_path=f"config.featureSets[{group_index}].{phase}Rules",
+                available_features=alias_features,
+                available_bar_fields=DEFAULT_BAR_FIELDS,
+                node_id=node_id,
+            )
+    params = parameters or {}
+    trace_rules: dict[str, Any] = {}
+    signals: list[dict[str, Any]] = []
+    direction_side = _default_entry_side(compiled.direction)
+    sides = ["long", "short"] if direction_side == "both" else [direction_side]
+    phase_combine = config.get("featureSetCombine") or {}
+    total_rules = sum(
+        len(
+            [
+                rule
+                for rule in _rules(
+                    group.get(f"{phase}Rules") or [],
+                    path=f"config.featureSets[{group_index}].{phase}Rules",
+                    node_id=node_id,
+                    require_enabled=False,
+                )
+                if rule.get("enabled", True) is not False
+            ]
+        )
+        for group_index, group in enumerate(configured_groups)
+        for phase in ("entry", "exit")
+    )
+    for index, anchor_row in enumerate(anchor_rows):
+        for phase in ("entry", "exit"):
+            group_results: dict[str, dict[str, tuple[bool, list[str]]]] = {side: {} for side in sides}
+            for group_index, group in enumerate(configured_groups):
+                alias = str(group.get("inputAlias") or "").strip()
+                rules = _rules(
+                    group.get(f"{phase}Rules") or [],
+                    path=f"config.featureSets[{group_index}].{phase}Rules",
+                    node_id=node_id,
+                    require_enabled=False,
+                )
+                enabled_rules = [rule for rule in rules if rule.get("enabled", True) is not False]
+                if not enabled_rules:
+                    continue
+                matches, _ = _evaluate_rules(
+                    rules,
+                    rules_path=f"config.featureSets[{group_index}].{phase}Rules",
+                    index=index,
+                    rows=rows_by_alias[alias],
+                    bars=bar_rows,
+                    parameters=params,
+                    combine=str(group.get(f"{phase}Combine") or ("all" if phase == "entry" else "any")).strip().lower(),
+                    default_side=direction_side,
+                    node_id=node_id,
+                    trace_rules=trace_rules,
+                )
+                matches_by_side = {side: ids for side, ids in matches}
+                for side in sides:
+                    group_results[side][alias] = (
+                        side in matches_by_side,
+                        [f"{alias}:{rule_id}" for rule_id in matches_by_side.get(side, [])],
+                    )
+            combine = str(phase_combine.get(phase) or ("all" if phase == "entry" else "any")).strip().lower()
+            for side in sides:
+                applicable = list(group_results[side].values())
+                if not applicable:
+                    continue
+                passed = all(item[0] for item in applicable) if combine == "all" else any(item[0] for item in applicable)
+                if not passed:
+                    continue
+                matched_ids = [rule_id for _, ids in applicable for rule_id in ids]
+                row_context = {**bar_rows[index], **anchor_row}
+                regime_context: dict[str, Any] = {}
+                for rows in rows_by_alias.values():
+                    source_row = rows[index]
+                    for key in (
+                        "marketRegime",
+                        "trendDirection",
+                        "directionalityScore",
+                        "volatilityScore",
+                        "marketRegimeConfidence",
+                    ):
+                        if key in source_row:
+                            regime_context[key] = source_row[key]
+                action = ("BUY" if side == "long" else "SELL") if phase == "entry" else (
+                    "EXIT_LONG" if side == "long" else "EXIT_SHORT"
+                )
+                price = _number(row_context.get("close")) or _number(row_context.get("price"))
+                template = (
+                    _materialize_signal_template(
+                        compiled.signal_template,
+                        index=index,
+                        rows=anchor_rows,
+                        bars=bar_rows,
+                        parameters=params,
+                        node_id=node_id,
+                    )
+                    if phase == "entry"
+                    else {}
+                )
+                template_price = _number(template.pop("entryPrice", None)) if template else None
+                if template_price is not None:
+                    price = template_price
+                signals.append(
+                    {
+                        "timestamp": _timestamp(row_context),
+                        "barIndex": index,
+                        "symbol": row_context.get("symbol") or symbol,
+                        "timeframe": row_context.get("timeframe") or timeframe,
+                        "action": action,
+                        "side": side,
+                        "price": price,
+                        "entryPrice": price,
+                        "confidence": 1,
+                        "reason": ",".join(matched_ids),
+                        "matchedRuleIds": matched_ids,
+                        "replaySource": DSL_V3_VERSION.replace(".", "_"),
+                        **regime_context,
+                        **template,
+                    }
+                )
+    mode = str(runtime_mode or "").strip().lower()
+    latest_index = len(anchor_rows) - 1
+    runtime_signals = [item for item in signals if mode != "backtest" and item.get("barIndex") == latest_index]
+    return SignalRuleEngineEvaluation(
+        signals=signals,
+        runtime_signals=runtime_signals,
+        latest_signal=runtime_signals[-1] if runtime_signals else None,
+        feature_rows=anchor_rows,
+        rule_traces={
+            "dslVersion": DSL_V3_VERSION,
+            "anchorInput": anchor_alias,
+            "featureSetCombine": dict(phase_combine),
+            "ruleResults": trace_rules,
+        },
+        stats={
+            "bars": len(anchor_rows),
+            "signals": len(signals),
+            "rules": total_rules,
+            "featureSets": len(rows_by_alias),
+        },
     )
 
 

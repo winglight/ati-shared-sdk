@@ -12,12 +12,15 @@ from .strategy_semantics.signal_rule_engine_dsl import (
     compile_signal_rule_engine_config,
 )
 from .strategy_semantics.state_machine import compile_state_machine_config
+from .strategy_semantics.market_regime import compile_market_regime_config
 
 
 CAPABILITY_BY_NODE_VERSION = {
     ("feature.state_machine", "feature_state_machine.v1"): "feature.state_machine@feature_state_machine.v1",
     ("feature.asof_join", "feature_asof_join.v1"): "feature.asof_join@feature_asof_join.v1",
+    ("feature.market_regime_classifier", "market_regime.two_axis.v1"): "feature.market_regime_classifier@market_regime.two_axis.v1",
     ("decision.signal_rule_engine", "signal_rule_engine.dsl.v2"): "decision.signal_rule_engine@signal_rule_engine.dsl.v2",
+    ("decision.signal_rule_engine", "signal_rule_engine.dsl.v3"): "decision.signal_rule_engine@signal_rule_engine.dsl.v3",
 }
 
 
@@ -71,6 +74,22 @@ def compile_strategy_runtime_plan(
             feature_catalog.update(str(key) for key in (node.config.get("exports") or {}))
         elif node.type == "feature.asof_join":
             feature_catalog.update(str(item) for item in (node.config.get("outputFeatures") or []))
+        elif node.type == "feature.market_regime_classifier":
+            feature_catalog.update(
+                {
+                    "marketRegime",
+                    "trendDirection",
+                    "directionalityState",
+                    "directionalityScore",
+                    "volatilityState",
+                    "volatilityScore",
+                    "marketRegimeConfidence",
+                    "previousMarketRegime",
+                    "regimeChanged",
+                    "regimeBarsHeld",
+                    "regimeReasonCodes",
+                }
+            )
     requirements: set[str] = {"order.lifecycle@order_lifecycle.v1"} if semantics is not None else set()
     for index, node in enumerate(enabled_nodes):
         version = str(node.config.get("version") or "")
@@ -83,6 +102,8 @@ def compile_strategy_runtime_plan(
         elif node.type == "feature.asof_join":
             if version != "feature_asof_join.v1" or node.config.get("direction") != "backward" or node.config.get("requireClosed") is not True:
                 raise RuntimePlanCompilationError("ASOF join is not causal.", code="workflow_future_reference_detected", path=f"stageGraphSpec.nodes[{index}].config")
+        elif node.type == "feature.market_regime_classifier":
+            compile_market_regime_config(node.config)
         elif node.type == "feature.indicator_pack":
             pass
         elif node.type == "decision.signal_rule_engine":

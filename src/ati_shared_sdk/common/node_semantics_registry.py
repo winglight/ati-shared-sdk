@@ -51,6 +51,7 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "feature.indicator_pack",
         "feature.state_machine",
         "feature.asof_join",
+        "feature.market_regime_classifier",
         "decision.signal_rule_engine",
         "decision.coded_signal",
         "decision.ee_signal_engine",
@@ -130,6 +131,11 @@ BUSINESS_NODE_SEMANTICS: dict[str, WorkflowNodeSemanticCoverage] = {
     ),
     "feature.asof_join": WorkflowNodeSemanticCoverage(
         "feature.asof_join", "signal", "ati_shared_sdk.common.strategy_semantics.asof_join"
+    ),
+    "feature.market_regime_classifier": WorkflowNodeSemanticCoverage(
+        "feature.market_regime_classifier",
+        "signal",
+        "ati_shared_sdk.common.strategy_semantics.market_regime",
     ),
     "decision.signal_rule_engine": WorkflowNodeSemanticCoverage(
         "decision.signal_rule_engine",

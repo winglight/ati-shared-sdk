@@ -29,15 +29,16 @@ from ati_shared_sdk.common.node_semantics_registry import (
 )
 from ati_shared_sdk.market_data.storage import DataUnavailableError, HistoricalDataProvider
 from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
-from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_subscription_item_id
 from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
 from ati_shared_sdk.common.strategy_semantics import (
     adx_series as _shared_adx_series,
     atr_series as _shared_atr_series,
     DSL_VERSION,
+    DSL_V3_VERSION,
     SUPPORTED_DSL_VERSIONS,
-    SIGNAL_RULE_ENGINE_DSL_OPERATORS,
     SignalRuleEngineDslError,
+    compile_market_regime_config,
     compile_signal_rule_engine_config,
     compile_state_machine_config,
     scan_state_machine,
@@ -45,6 +46,8 @@ from ati_shared_sdk.common.strategy_semantics import (
     emit_trendtracker_state_machine_signals,
     evaluate_ae_smf_liquidity_sweep,
     evaluate_signal_rule_engine_vectorized,
+    evaluate_signal_rule_engine_feature_sets_vectorized,
+    evaluate_market_regime_series,
     evaluate_volatility_range_gate,
     hma_series as _shared_hma_series,
     percentile_linear as _shared_percentile_linear,
@@ -62,6 +65,7 @@ from .builtin_nodes import (
     ExitEERuleNode,
     ExecutionTradeSignalBatchNode,
     FeatureIndicatorPackNode,
+    FeatureMarketRegimeClassifierNode,
     FeatureStateMachineNode,
     FeatureAsofJoinNode,
     RiskSignalGuardrailsNode,
@@ -1260,6 +1264,7 @@ class StrategyStudioWorkflowEngine:
             ),
             "feature.state_machine": FeatureStateMachineNode.DEFINITION,
             "feature.asof_join": FeatureAsofJoinNode.DEFINITION,
+            "feature.market_regime_classifier": FeatureMarketRegimeClassifierNode.DEFINITION,
             "decision.signal_rule_engine": StrategyStudioNodeDefinition(
                 nodeType="decision.signal_rule_engine",
                 title="Signal Rule Engine",
@@ -1267,7 +1272,7 @@ class StrategyStudioWorkflowEngine:
                 description="根据 feature_set 和规则配置输出 decision_result。",
                 inputKeys=["features"],
                 configSchema={
-                    "required": ["version", "entryRules"],
+                    "required": ["version"],
                     "properties": {
                         "version": {"type": "string", "enum": sorted(SUPPORTED_DSL_VERSIONS)},
                         "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
@@ -1276,6 +1281,11 @@ class StrategyStudioWorkflowEngine:
                         "exitRules": {"type": "array"},
                         "metadata": {"type": "object"},
                         "signalTemplate": {"type": "object"},
+                        "anchorInput": {"type": "string"},
+                        "alignment": {"type": "object"},
+                        "featureSets": {"type": "array"},
+                        "featureSetCombine": {"type": "object"},
+                        "unknownPolicy": {"type": "string", "enum": ["no_signal"]},
                     },
                 },
                 uiSchema={"fields": [
@@ -1469,6 +1479,7 @@ class StrategyStudioWorkflowEngine:
             "feature.indicator_pack": self._execute_indicator_pack,
             "feature.state_machine": self._execute_feature_state_machine,
             "feature.asof_join": self._execute_feature_asof_join,
+            "feature.market_regime_classifier": self._execute_market_regime_classifier,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
             "decision.coded_signal": self._execute_coded_signal,
             "decision.ee_signal_engine": self._execute_ee_signal_engine,
@@ -1547,6 +1558,9 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["feature.asof_join"] = FeatureAsofJoinNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.asof_join", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.market_regime_classifier"] = FeatureMarketRegimeClassifierNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.market_regime_classifier", node_ctx, inputs)
         )
         self._framework_nodes["decision.signal_rule_engine"] = DecisionSignalRuleEngineNode(
             lambda node_ctx, inputs: self._run_framework_node("decision.signal_rule_engine", node_ctx, inputs)
@@ -1639,6 +1653,7 @@ class StrategyStudioWorkflowEngine:
         issues: list[StrategyStudioWorkflowValidationIssue] = []
         nodes_by_id: dict[str, StrategyStudioWorkflowNode] = {}
         incoming: dict[str, list[str]] = defaultdict(list)
+        incoming_aliases: dict[tuple[str, str], list[str | None]] = defaultdict(list)
         outgoing: dict[str, list[str]] = defaultdict(list)
 
         if not workflow.universe_spec.symbols:
@@ -1822,86 +1837,49 @@ class StrategyStudioWorkflowEngine:
                                 code="asof_config_invalid", nodeId=node.node_id,
                             )
                         )
+            if node.type == "feature.market_regime_classifier":
+                try:
+                    compile_market_regime_config(node.config)
+                except ValueError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].{getattr(exc, 'path', 'config')}",
+                            message=str(exc),
+                            code=getattr(exc, "code", "market_regime_config_invalid"),
+                            nodeId=node.node_id,
+                        )
+                    )
             if node.type == "decision.signal_rule_engine":
-                signal_rule_engine_errors = 0
-                if node.config.get("version") not in SUPPORTED_DSL_VERSIONS:
-                    signal_rule_engine_errors += 1
-                    issues.append(
-                        StrategyStudioWorkflowValidationIssue(
-                            severity="error",
-                            path=f"nodes[{index}].config.version",
-                            message="decision.signal_rule_engine config.version must be signal_rule_engine.dsl.v1 or signal_rule_engine.dsl.v2.",
-                            code="signal_rule_dsl_missing_version",
-                            nodeId=node.node_id,
+                entry_rules_missing = False
+                if node.config.get("version") != DSL_V3_VERSION:
+                    entry_rules = node.config.get("entryRules")
+                    entry_rules_missing = (
+                        not isinstance(entry_rules, Sequence)
+                        or isinstance(entry_rules, (str, bytes))
+                        or not any(
+                            isinstance(rule, Mapping) and rule.get("enabled", True) is not False
+                            for rule in entry_rules
                         )
                     )
-                entry_rules = node.config.get("entryRules")
-                if not isinstance(entry_rules, Sequence) or isinstance(entry_rules, (str, bytes)) or not any(
-                    isinstance(rule, Mapping) and rule.get("enabled", True) is not False for rule in entry_rules
-                ):
-                    signal_rule_engine_errors += 1
-                    issues.append(
-                        StrategyStudioWorkflowValidationIssue(
-                            severity="error",
-                            path=f"nodes[{index}].config.entryRules",
-                            message="decision.signal_rule_engine config.entryRules must contain at least one enabled DSL rule.",
-                            code="signal_rule_dsl_missing_entry_rules",
-                            nodeId=node.node_id,
+                    if entry_rules_missing:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.entryRules",
+                                message="decision.signal_rule_engine config.entryRules must contain at least one enabled DSL rule.",
+                                code="signal_rule_dsl_missing_entry_rules",
+                                nodeId=node.node_id,
+                            )
                         )
+                try:
+                    compile_signal_rule_engine_config(
+                        node.config,
+                        available_features=available_signal_rule_features(workflow, node.node_id),
+                        node_id=node.node_id,
                     )
-                elif isinstance(entry_rules, Sequence) and not isinstance(entry_rules, (str, bytes)):
-                    seen_rule_ids: set[str] = set()
-                    for rule_index, rule in enumerate(entry_rules):
-                        if not isinstance(rule, Mapping):
-                            continue
-                        rule_id = str(rule.get("id") or "").strip()
-                        if not rule_id or rule_id in seen_rule_ids:
-                            signal_rule_engine_errors += 1
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.entryRules[{rule_index}].id",
-                                    message="entryRules[].id must be present and unique.",
-                                    code="signal_rule_dsl_invalid_rule",
-                                    nodeId=node.node_id,
-                                    ruleId=rule_id or None,
-                                )
-                            )
-                        seen_rule_ids.add(rule_id)
-                        operator = str(rule.get("operator") or "").strip().lower()
-                        if not operator:
-                            signal_rule_engine_errors += 1
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.entryRules[{rule_index}].operator",
-                                    message="decision.signal_rule_engine config.entryRules[].operator is required.",
-                                    code="signal_rule_dsl_missing_operator",
-                                    nodeId=node.node_id,
-                                    ruleId=rule_id or None,
-                                )
-                            )
-                            continue
-                        if operator not in SIGNAL_RULE_ENGINE_DSL_OPERATORS:
-                            signal_rule_engine_errors += 1
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.entryRules[{rule_index}].operator",
-                                    message=f"Unsupported signal rule DSL operator `{operator}`.",
-                                    code="signal_rule_dsl_invalid_operator",
-                                    nodeId=node.node_id,
-                                    ruleId=rule_id or None,
-                                )
-                            )
-                if signal_rule_engine_errors == 0:
-                    try:
-                        compile_signal_rule_engine_config(
-                            node.config,
-                            available_features=available_signal_rule_features(workflow, node.node_id),
-                            node_id=node.node_id,
-                        )
-                    except SignalRuleEngineDslError as exc:
+                except SignalRuleEngineDslError as exc:
+                    if not (entry_rules_missing and exc.code == "signal_rule_dsl_missing_entry_rules"):
                         issues.append(
                             StrategyStudioWorkflowValidationIssue(
                                 severity="error",
@@ -1912,6 +1890,32 @@ class StrategyStudioWorkflowEngine:
                                 ruleId=exc.rule_id,
                             )
                         )
+
+        subscription_sources: dict[str, str] = {}
+        for index, node in enumerate(workflow.nodes):
+            if not node.enabled or node.type not in {"source.market_bars", "input.market_bars"}:
+                continue
+            symbol = str(node.config.get("symbol") or "").strip()
+            timeframe = str(node.config.get("timeframe") or "").strip()
+            if not symbol or not timeframe:
+                continue
+            identity = build_subscription_item_id("bars", symbol, timeframe)
+            previous_node_id = subscription_sources.get(identity)
+            if previous_node_id is not None:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="warning",
+                        path=f"nodes[{index}].config.subscriptionId",
+                        message=(
+                            f"Duplicate canonical market-data subscription `{identity}`; reuse source "
+                            f"`{previous_node_id}` via fan-out instead of creating `{node.node_id}`."
+                        ),
+                        code="workflow_duplicate_canonical_subscription",
+                        nodeId=node.node_id,
+                    )
+                )
+            else:
+                subscription_sources[identity] = node.node_id
 
         semantics = workflow.runtime_semantics_spec
         enabled_nodes = [node for node in workflow.nodes if node.enabled]
@@ -1971,6 +1975,7 @@ class StrategyStudioWorkflowEngine:
                 )
                 continue
             incoming[edge.to_node_id].append(edge.to_input_key)
+            incoming_aliases[(edge.to_node_id, edge.to_input_key)].append(edge.to_input_alias)
             outgoing[edge.from_node_id].append(edge.to_node_id)
             source_node = nodes_by_id[edge.from_node_id]
             target_node = nodes_by_id[edge.to_node_id]
@@ -2089,6 +2094,24 @@ class StrategyStudioWorkflowEngine:
             incoming_counts: dict[str, int] = {}
             for key in incoming.get(node.node_id, []):
                 incoming_counts[key] = incoming_counts.get(key, 0) + 1
+            if (
+                node.type == "decision.signal_rule_engine"
+                and node.config.get("version") == DSL_V3_VERSION
+                and incoming_counts.get("features") == 1
+                and any(
+                    not str(alias or "").strip()
+                    for alias in incoming_aliases.get((node.node_id, "features"), [])
+                )
+            ):
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"nodes[{index}].inputs.features",
+                        message=f"Node `{node.node_id}` DSL v3 features input requires a stable toInputAlias.",
+                        code="workflow_input_alias_required",
+                        nodeId=node.node_id,
+                    )
+                )
             for key, count in sorted(incoming_counts.items()):
                 if count <= 1:
                     continue
@@ -2100,6 +2123,12 @@ class StrategyStudioWorkflowEngine:
                         allow_multiple = float(max_connections) > 1
                     except (TypeError, ValueError):
                         allow_multiple = False
+                if (
+                    node.type == "decision.signal_rule_engine"
+                    and key == "features"
+                    and node.config.get("version") != DSL_V3_VERSION
+                ):
+                    allow_multiple = False
                 if not allow_multiple:
                     issues.append(
                         StrategyStudioWorkflowValidationIssue(
@@ -2109,6 +2138,65 @@ class StrategyStudioWorkflowEngine:
                                 f"Node `{node.node_id}` input `{key}` has {count} incoming edges but its "
                                 "input contract does not allow multiple connections."
                             ),
+                        )
+                    )
+                    continue
+                aliases = incoming_aliases.get((node.node_id, key), [])
+                normalized_aliases = [str(alias or "").strip() for alias in aliases]
+                aliases_required = (
+                    (node.type == "feature.market_regime_classifier" and key == "contextFeatures")
+                    or (
+                        node.type == "decision.signal_rule_engine"
+                        and key == "features"
+                        and node.config.get("version") == "signal_rule_engine.dsl.v3"
+                    )
+                )
+                if aliases_required and any(not alias for alias in normalized_aliases):
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].inputs.{key}",
+                            message=f"Node `{node.node_id}` repeated input `{key}` requires a stable toInputAlias on every edge.",
+                            code="workflow_input_alias_required",
+                            nodeId=node.node_id,
+                        )
+                    )
+                nonempty_aliases = [alias for alias in normalized_aliases if alias]
+                if len(nonempty_aliases) != len(set(nonempty_aliases)):
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].inputs.{key}",
+                            message=f"Node `{node.node_id}` input `{key}` contains duplicate toInputAlias values.",
+                            code="workflow_input_alias_duplicate",
+                            nodeId=node.node_id,
+                        )
+                    )
+            if (
+                node.type == "decision.signal_rule_engine"
+                and node.config.get("version") == DSL_V3_VERSION
+            ):
+                connected_aliases = {
+                    str(alias or "").strip()
+                    for alias in incoming_aliases.get((node.node_id, "features"), [])
+                    if str(alias or "").strip()
+                }
+                configured_aliases = {
+                    str(group.get("inputAlias") or "").strip()
+                    for group in (node.config.get("featureSets") or [])
+                    if isinstance(group, Mapping) and str(group.get("inputAlias") or "").strip()
+                }
+                if connected_aliases and connected_aliases != configured_aliases:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.featureSets",
+                            message=(
+                                f"Node `{node.node_id}` connected features aliases must exactly match "
+                                "config.featureSets inputAlias values."
+                            ),
+                            code="signal_rule_v3_feature_set_mismatch",
+                            nodeId=node.node_id,
                         )
                     )
             missing_inputs = sorted(key for key in required_inputs if key not in incoming.get(node.node_id, []))
@@ -2342,6 +2430,12 @@ class StrategyStudioWorkflowEngine:
             resolved_inputs: dict[str, Any] = {}
             for edge in edges_by_target.get(node.node_id, []):
                 input_value = _json_path_get(outputs.get(edge.from_node_id), edge.from_path)
+                input_alias = str(edge.to_input_alias or "").strip()
+                if input_alias:
+                    alias_key = f"{edge.to_input_key}ByAlias"
+                    alias_values = resolved_inputs.setdefault(alias_key, {})
+                    if isinstance(alias_values, dict):
+                        alias_values[input_alias] = input_value
                 if edge.to_input_key in resolved_inputs:
                     list_key = f"{edge.to_input_key}List"
                     if list_key not in resolved_inputs:
@@ -3308,7 +3402,15 @@ class StrategyStudioWorkflowEngine:
         inputs: dict[str, Any],
         context: WorkflowExecutionContext,
     ) -> dict[str, Any]:
-        features = inputs.get("features")
+        features_by_alias = inputs.get("featuresByAlias")
+        is_v3 = node.config.get("version") == DSL_V3_VERSION
+        if is_v3:
+            if not isinstance(features_by_alias, Mapping):
+                raise RuntimeError("signal_rule_engine.dsl.v3 requires aliased features inputs.")
+            anchor_alias = str(node.config.get("anchorInput") or "").strip()
+            features = features_by_alias.get(anchor_alias)
+        else:
+            features = inputs.get("features")
         bars = self._extract_bars_rows(features)
         latest = self._extract_feature_latest(features)
         latest = {
@@ -3331,19 +3433,35 @@ class StrategyStudioWorkflowEngine:
             if context is not None
             else ""
         )
-        evaluation = evaluate_signal_rule_engine_vectorized(
-            bars,
-            feature_rows,
-            node.config,
-            symbol=str(latest.get("symbol") or ""),
-            timeframe=str(latest.get("timeframe") or context.variables.get("timeframe") or ""),
-            parameters={
-                **(context.variables if isinstance(context.variables, Mapping) else {}),
-                **(node.config.get("parameters") if isinstance(node.config.get("parameters"), Mapping) else {}),
-            },
-            runtime_mode=runtime_mode,
-            node_id=node.node_id,
-        )
+        parameters = {
+            **(context.variables if isinstance(context.variables, Mapping) else {}),
+            **(node.config.get("parameters") if isinstance(node.config.get("parameters"), Mapping) else {}),
+        }
+        if is_v3:
+            evaluation = evaluate_signal_rule_engine_feature_sets_vectorized(
+                {
+                    str(alias): self._extract_feature_rows(payload)
+                    for alias, payload in features_by_alias.items()
+                },
+                bars,
+                node.config,
+                symbol=str(latest.get("symbol") or ""),
+                timeframe=str(latest.get("timeframe") or context.variables.get("timeframe") or ""),
+                parameters=parameters,
+                runtime_mode=runtime_mode,
+                node_id=node.node_id,
+            )
+        else:
+            evaluation = evaluate_signal_rule_engine_vectorized(
+                bars,
+                feature_rows,
+                node.config,
+                symbol=str(latest.get("symbol") or ""),
+                timeframe=str(latest.get("timeframe") or context.variables.get("timeframe") or ""),
+                parameters=parameters,
+                runtime_mode=runtime_mode,
+                node_id=node.node_id,
+            )
         latest_feature = evaluation.feature_rows[-1] if evaluation.feature_rows else latest
         if contract_identity:
             latest_feature = {**latest_feature, **contract_identity}
@@ -3431,6 +3549,71 @@ class StrategyStudioWorkflowEngine:
             "data": {"latest": latest, "featureRows": joined, "rows": len(joined), "symbol": latest.get("symbol")},
             "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1"},
             "trace": {}, "artifacts": {"bars": bars}, "stats": {"rows": len(joined), "contextFrames": len(context_rows)},
+        }
+
+    async def _execute_market_regime_classifier(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        primary = inputs.get("primary")
+        primary_rows = self._extract_feature_rows(primary)
+        if not primary_rows:
+            raise RuntimeError("feature.market_regime_classifier requires non-empty primary feature rows.")
+        contexts_by_alias = inputs.get("contextFeaturesByAlias")
+        if isinstance(contexts_by_alias, Mapping):
+            context_rows = {
+                str(alias): self._extract_feature_rows(item)
+                for alias, item in contexts_by_alias.items()
+            }
+        else:
+            raw_contexts = inputs.get("contextFeaturesList")
+            if not isinstance(raw_contexts, Sequence) or isinstance(raw_contexts, (str, bytes)):
+                single = inputs.get("contextFeatures")
+                raw_contexts = [single] if single is not None else []
+            context_rows = {
+                f"context_{index}": self._extract_feature_rows(item)
+                for index, item in enumerate(raw_contexts)
+            }
+        if any(not rows for rows in context_rows.values()):
+            raise RuntimeError("feature.market_regime_classifier context feature rows must be non-empty.")
+        checkpoints = context.variables.get("marketRegimeCheckpoints")
+        checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
+        result = evaluate_market_regime_series(
+            primary_rows,
+            context_rows,
+            node.config,
+            checkpoint=checkpoint_for_node,
+        )
+        latest = dict(result.feature_rows[-1]) if result.feature_rows else {}
+        bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "featureRows": result.feature_rows,
+                "rows": len(result.feature_rows),
+                "symbol": latest.get("symbol"),
+            },
+            "meta": {
+                "featureNames": sorted(latest.keys()),
+                "marketRegimeVersion": "market_regime.two_axis.v1",
+                "enumValues": [
+                    "RANGE_LOW_VOL",
+                    "TREND_LOW_VOL",
+                    "RANGE_HIGH_VOL",
+                    "TREND_HIGH_VOL",
+                    "UNKNOWN",
+                ],
+                "requiredWarmup": result.required_warmup,
+            },
+            "trace": {"transitions": result.transition_trace},
+            "artifacts": {
+                "bars": bars,
+                "marketRegimeCheckpoints": {node.node_id: result.checkpoint},
+            },
+            "stats": result.stats,
         }
 
     @staticmethod
@@ -4503,6 +4686,11 @@ class StrategyStudioWorkflowEngine:
                     adx_len + adx_smooth + 20,
                     max(ema_periods, default=0),
                 )
+            if target.type == "feature.market_regime_classifier":
+                try:
+                    required = max(required, compile_market_regime_config(target.config).required_lookback)
+                except ValueError:
+                    pass
             if target.type == "decision.signal_rule_engine":
                 config = dict(target.config)
                 for key in ("entryRules", "exitRules"):

@@ -53,15 +53,27 @@ from .live_guardrails import (
 from .signal_rule_engine_dsl import (
     DSL_VERSION,
     DSL_V2_VERSION,
+    DSL_V3_VERSION,
     SUPPORTED_DSL_VERSIONS,
     SIGNAL_RULE_ENGINE_DSL_OPERATORS,
     SignalRuleEngineDslError,
     SignalRuleEngineEvaluation,
     compile_signal_rule_engine_config,
     evaluate_signal_rule_engine_vectorized,
+    evaluate_signal_rule_engine_feature_sets_vectorized,
 )
 from .state_machine import compile_state_machine_config, scan_state_machine
 from .asof_join import causal_asof_join
+from .market_regime import (
+    MARKET_REGIME_VALUES,
+    MARKET_REGIME_VERSION,
+    TREND_DIRECTION_VALUES,
+    CompiledMarketRegimeConfig,
+    MarketRegimeError,
+    MarketRegimeEvaluation,
+    compile_market_regime_config,
+    evaluate_market_regime_series,
+)
 
 __all__ = [
     "TrendBiasContext",
@@ -71,6 +83,7 @@ __all__ = [
     "TensionFlowBosEvaluation",
     "DSL_VERSION",
     "DSL_V2_VERSION",
+    "DSL_V3_VERSION",
     "SUPPORTED_DSL_VERSIONS",
     "SIGNAL_RULE_ENGINE_DSL_OPERATORS",
     "SignalRuleEngineDslError",
@@ -88,9 +101,18 @@ __all__ = [
     "evaluate_tension_flow_bos_signals",
     "compile_signal_rule_engine_config",
     "evaluate_signal_rule_engine_vectorized",
+    "evaluate_signal_rule_engine_feature_sets_vectorized",
     "compile_state_machine_config",
     "scan_state_machine",
     "causal_asof_join",
+    "MARKET_REGIME_VALUES",
+    "MARKET_REGIME_VERSION",
+    "TREND_DIRECTION_VALUES",
+    "CompiledMarketRegimeConfig",
+    "MarketRegimeError",
+    "MarketRegimeEvaluation",
+    "compile_market_regime_config",
+    "evaluate_market_regime_series",
     "evaluate_volatility_range_gate",
     "hma_series",
     "infer_interval_seconds_from_timestamps",

@@ -71,21 +71,21 @@ def run_monte_carlo(
     observed_pnl = sum(pnls)
     observed_dd = max_drawdown_pct_from_pnls(pnls, initial_cash)
 
-    shuffled_total_pnls: list[float] = []
     shuffled_drawdowns: list[float] = []
     bootstrap_expectancy: list[float] = []
     bootstrap_sharpe: list[float] = []
     bootstrap_profit_factor: list[float] = []
+    bootstrap_total_pnls: list[float] = []
     ruin_by_quantity: dict[float, float] = {}
 
     returns = [pnl / initial_cash for pnl in pnls]
     for _ in range(iterations):
         shuffled = list(pnls)
         rng.shuffle(shuffled)
-        shuffled_total_pnls.append(sum(shuffled))
         shuffled_drawdowns.append(max_drawdown_pct_from_pnls(shuffled, initial_cash))
 
         sample = [pnls[rng.randrange(trade_count)] for _ in range(trade_count)]
+        bootstrap_total_pnls.append(sum(sample))
         bootstrap_expectancy.append(mean(sample))
         bootstrap_sharpe.append(sharpe_from_returns([item / initial_cash for item in sample]))
         bootstrap_profit_factor.append(profit_factor(sample))
@@ -95,6 +95,11 @@ def run_monte_carlo(
     max_dd_limit = float(config.position_sizing.get("maxDrawdownPct") or config.constraints.get("maxP95DrawdownPct") or 0.2)
     ruin_equity_pct = float(config.position_sizing.get("ruinEquityPct") or 0.5)
     max_ruin_probability = float(config.constraints.get("maxRuinProbability") or 0.01)
+    market_regime_stress = _daily_block_bootstrap(
+        input_set=input_set,
+        config=config,
+        initial_cash=initial_cash,
+    )
 
     for quantity in quantity_candidates:
         scale = quantity / current_quantity
@@ -125,6 +130,8 @@ def run_monte_carlo(
         p95_drawdown=p95_dd,
         ruin_probability=current_ruin,
     )
+    if market_regime_stress.get("status") == "fragile":
+        reliability_score = max(0.0, reliability_score - 0.2)
     verdict = classify_verdict(
         reliability_score=reliability_score,
         ruin_probability=current_ruin,
@@ -161,7 +168,7 @@ def run_monte_carlo(
         "reliabilityScore": reliability_score,
         "sampleStatus": "usable" if trade_count >= 30 else "small_sample",
         "tradeCount": trade_count,
-        "originalPnlPercentile": percentile_rank(shuffled_total_pnls, observed_pnl),
+        "originalPnlPercentile": percentile_rank(bootstrap_total_pnls, observed_pnl),
         "originalMaxDrawdownPercentile": percentile_rank(shuffled_drawdowns, observed_dd),
         "expectancyCiLow": quantile(bootstrap_expectancy, 0.05),
         "expectancyCiHigh": quantile(bootstrap_expectancy, 0.95),
@@ -217,11 +224,81 @@ def run_monte_carlo(
         },
         costStress=cost_stress,
         intradayStopRules=intraday_stop_rules,
+        marketRegimeStress=market_regime_stress,
         overfit={"risk": "unknown", "reason": "Overfit analysis requires batch/window inputs."},
         recommendations=recommendations,
         compareMetrics=compare_metrics,
         generatedAt=generated,
     )
+
+
+def _daily_block_bootstrap(
+    *,
+    input_set: MonteCarloInputSet,
+    config: MonteCarloAnalysisConfig,
+    initial_cash: float,
+) -> dict[str, Any]:
+    methods = {str(item) for item in config.methods}
+    if methods and "daily_block_bootstrap" not in methods:
+        return {
+            "status": "not_evaluated",
+            "reason": "daily_block_bootstrap was not selected in methods.",
+        }
+    daily_pnls: list[float] = []
+    for row in input_set.daily_pnl:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get("pnl", row.get("value", row.get("dailyPnl")))
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value == value:
+            daily_pnls.append(value)
+    day_count = len(daily_pnls)
+    if day_count < 5:
+        return {
+            "status": "insufficient_daily_sample",
+            "dayCount": day_count,
+            "warnings": ["Daily block bootstrap requires at least 5 daily PnL observations."],
+        }
+    iterations = int(config.iteration_count)
+    requested_block = config.constraints.get("dailyBlockLength")
+    try:
+        block_length = int(requested_block)
+    except (TypeError, ValueError):
+        block_length = max(2, min(10, round(day_count**0.5)))
+    block_length = max(2, min(block_length, day_count))
+    rng = random.Random(int(config.seed) + 7919)
+    totals: list[float] = []
+    drawdowns: list[float] = []
+    for _ in range(iterations):
+        sampled: list[float] = []
+        while len(sampled) < day_count:
+            start = rng.randrange(day_count)
+            sampled.extend(
+                daily_pnls[(start + offset) % day_count]
+                for offset in range(block_length)
+            )
+        sampled = sampled[:day_count]
+        totals.append(sum(sampled))
+        drawdowns.append(max_drawdown_pct_from_pnls(sampled, initial_cash))
+    total_ci = [quantile(totals, 0.05), quantile(totals, 0.95)]
+    p95_drawdown = quantile(drawdowns, 0.95)
+    loss_probability = sum(1 for item in totals if item <= 0) / len(totals)
+    max_dd_limit = float(config.constraints.get("maxP95DrawdownPct") or 0.2)
+    fragile = total_ci[0] <= 0 or loss_probability > 0.25 or p95_drawdown > max_dd_limit
+    return {
+        "status": "fragile" if fragile else "resilient",
+        "method": "circular_moving_block_bootstrap",
+        "dayCount": day_count,
+        "blockLength": block_length,
+        "iterations": iterations,
+        "observedTotalPnl": sum(daily_pnls),
+        "totalPnlCi": total_ci,
+        "lossProbability": loss_probability,
+        "p95MaxDrawdownPct": p95_drawdown,
+    }
 
 
 def _source(input_set: MonteCarloInputSet, input_hash: str) -> dict[str, Any]:
