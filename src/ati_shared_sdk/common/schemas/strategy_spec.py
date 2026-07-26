@@ -154,6 +154,7 @@ class StageGraphEdgeSpec(BaseModel):
     from_node_id: str = Field(alias="fromNodeId")
     to_node_id: str = Field(alias="toNodeId")
     to_input_key: str = Field(alias="toInputKey")
+    to_input_alias: str | None = Field(default=None, alias="toInputAlias")
     from_path: str = Field(default="$", alias="fromPath")
 
 

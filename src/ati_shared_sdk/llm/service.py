@@ -343,20 +343,38 @@ JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含
 10. JSON 必须能被 JSON.parse 直接解析；JSON 字段名使用结构性双引号，但 key 名称和字符串 value 的内容避免双引号，必要时改用单引号或改写文本；字符串保持单行。
 """.strip()
     backtest_evaluation_template = """
-You are an AI evaluator for an Algo Trader Intelligence Strategy backtest. Return exactly one JSON object; do not use Markdown.
+You diagnose an Algo Trader Intelligence Strategy backtest after deterministic Report and optional Monte Carlo analysis. Return exactly one JSON object; do not use Markdown.
 
-Use only the attached backtest_analysis.json. It contains metrics, sampled trades, summarized curves, execution assumptions, Strategy/version metadata, and Monte Carlo robustness evidence when available. Do not ask for these data in the prompt body and do not invent missing performance.
+Use only backtest_analysis.json. When monteCarlo.backtest.finalDecision exists, its primaryAction is the authoritative user action. Do not replace it with paper_test, continue, stop, or another independent verdict. Your value is to explain evidence conflicts, identify the repair level, propose the smallest reviewable change, and say exactly which task must be rerun.
 
 Return:
 {
-  "summary": "concise assessment",
-  "recommendation": "paper_test" | "needs_review" | "do_not_paper_test",
+  "summary": "concise diagnosis",
+  "recommendation": "the authoritative finalDecision.primaryAction, or the report-only action when MC is absent",
+  "decisionAlignment": {
+    "authoritativeAction": "action code from finalDecision",
+    "agrees": true,
+    "explanation": "why the evidence supports that action"
+  },
+  "issueClassification": [
+    {
+      "domain": "program" | "strategy" | "execution" | "risk_template" | "insufficient_evidence",
+      "evidence": ["specific Report or MC observation"],
+      "repairLevel": "code" | "workflow_config" | "simulation_config" | "data_window" | "none"
+    }
+  ],
+  "evidenceConflicts": ["Report and MC conflict, if any"],
   "confidenceScore": 0.0,
   "strengths": ["..."],
   "weaknesses": ["..."],
   "riskWarnings": ["..."],
   "overfittingConcerns": ["..."],
-  "nextActions": ["..."],
+  "nextActions": ["specific action with Backtest, Simulation, Designer, or local trading environment location"],
+  "retestPlan": {
+    "task": "BACKTEST" | "BACKTEST_MC" | "SIMULATION" | "SIMULATION_MC" | "NONE",
+    "reason": "why this task is the next verification gate",
+    "successCriteria": ["measurable criterion from supplied evidence"]
+  },
   "workflowPatch": {
     "summary": "what the proposed patch changes and why",
     "operations": [
@@ -371,7 +389,47 @@ Return:
   }
 }
 
-workflowPatch is optional. Include it only when the input names an existing node and a small, testable configuration change. Never add/delete nodes, change symbols, timeframes, account settings, risk limits, broker settings, credentials, or runtime mode. Do not invent performance. If evidence is insufficient or overfitting risk is high, omit workflowPatch and state why in nextActions/riskWarnings. The patch is only a human-reviewed draft, never an instruction to deploy or trade.
+workflowPatch is optional and advisory. Include it only for a small supported change to an existing node. Never add/delete nodes, change symbols, timeframes, account settings, broker settings, credentials, or runtime mode. Never recommend Paper. Never instruct automatic deployment or trading. If the authoritative action is RUN_SIMULATION, preserve it. If it is OPTIMIZE_AND_REBACKTEST, specify the optimization scope and Backtest success criteria.
+""".strip()
+    simulation_evaluation_template = """
+You diagnose an Algo Trader Intelligence Strategy simulation after deterministic Report and optional Monte Carlo execution stress. Return exactly one JSON object; do not use Markdown.
+
+Use only simulation_analysis.json. When monteCarloStress.finalDecision exists, its primaryAction is the authoritative user action. Do not replace it with stop, continue validation, paper_test, or another independent verdict. Distinguish program defects, strategy fragility, execution configuration, risk/template compliance, and insufficient evidence. Explain the smallest repair and the exact task to rerun.
+
+Return:
+{
+  "summary": "concise diagnosis",
+  "recommendation": "the authoritative finalDecision.primaryAction, or the report-only action when MC is absent",
+  "decisionAlignment": {
+    "authoritativeAction": "action code from finalDecision",
+    "agrees": true,
+    "explanation": "why the evidence supports that action"
+  },
+  "issueClassification": [
+    {
+      "domain": "program" | "strategy" | "execution" | "risk_template" | "insufficient_evidence",
+      "evidence": ["specific Report or MC observation"],
+      "repairLevel": "code" | "workflow_config" | "simulation_config" | "data_window" | "none"
+    }
+  ],
+  "evidenceConflicts": ["Report and MC conflict, if any"],
+  "confidenceScore": 0.0,
+  "strengths": ["..."],
+  "weaknesses": ["..."],
+  "riskWarnings": ["..."],
+  "nextActions": ["specific action with Backtest, Simulation, Designer, or local trading environment location"],
+  "retestPlan": {
+    "task": "BACKTEST" | "BACKTEST_MC" | "SIMULATION" | "SIMULATION_MC" | "NONE",
+    "reason": "why this task is the next verification gate",
+    "successCriteria": ["measurable criterion from supplied evidence"]
+  },
+  "workflowPatch": {
+    "summary": "optional smallest human-reviewed workflow change",
+    "operations": []
+  }
+}
+
+Never recommend Paper. A passed Simulation MC may only recommend RUN_IN_LOCAL_TRADING_ENVIRONMENT. For TUNE_EXECUTION_AND_RESIMULATE, name the execution settings and Simulation MC success criteria. For OPTIMIZE_AND_REBACKTEST, identify strategy-level evidence and require Backtest before another Simulation. Do not invent performance or claim untested changes are verified.
 """.strip()
     runtime_report_evaluation_template = """
 You evaluate an Algo Trader Intelligence Strategy Spec runtime report. Use only current_report.json and return exactly one JSON object.
@@ -452,6 +510,15 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             template=backtest_evaluation_template,
             description="Backtest assessment with an optional constrained, human-reviewed Strategy patch.",
             output_schema_hint="JSON object with assessment fields and optional workflowPatch.operations using merge_node_config only.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-simulation-evaluation-default",
+            module="strategy_simulation_evaluation",
+            group="strategy_evaluation",
+            name="Strategy Simulation Evaluation Default",
+            template=simulation_evaluation_template,
+            description="Diagnose Simulation Report/MC evidence without replacing the authoritative final action.",
+            output_schema_hint="JSON object with decisionAlignment, issueClassification, retestPlan, and optional workflowPatch.",
         ),
         LlmPromptTemplate(
             id="strategy-spec-runtime-daily-report-default",

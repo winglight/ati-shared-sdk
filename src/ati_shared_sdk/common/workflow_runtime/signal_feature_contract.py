@@ -64,6 +64,23 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
             declared = config.get("outputFeatures")
             add_output_names(declared)
             continue
+        if getattr(node, "type", None) == "feature.market_regime_classifier":
+            features.update(
+                {
+                    "marketRegime",
+                    "trendDirection",
+                    "directionalityState",
+                    "directionalityScore",
+                    "volatilityState",
+                    "volatilityScore",
+                    "marketRegimeConfidence",
+                    "previousMarketRegime",
+                    "regimeChanged",
+                    "regimeBarsHeld",
+                    "regimeReasonCodes",
+                }
+            )
+            continue
         if getattr(node, "type", None) != "feature.indicator_pack":
             continue
         indicators = config.get("indicators")

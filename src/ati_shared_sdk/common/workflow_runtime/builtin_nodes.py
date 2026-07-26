@@ -313,6 +313,89 @@ class FeatureAsofJoinNode(_RunnerBackedNode):
     )
 
 
+class FeatureMarketRegimeClassifierNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.market_regime_classifier",
+        title="Market Regime Classifier",
+        category="feature",
+        description="基于主周期与可选高周期特征，将市场分类为趋势/震荡 × 高/低波动四种状态。",
+        inputKeys=["primary"],
+        optionalInputKeys=["contextFeatures"],
+        configSchema={
+            "required": ["version"],
+            "properties": {
+                "version": {"type": "string", "const": "market_regime.two_axis.v1"},
+                "sourceWeights": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+                "directionality": {
+                    "type": "object",
+                    "properties": {
+                        "efficiencyLookback": {"type": "integer", "minimum": 1},
+                        "adxLength": {"type": "integer", "minimum": 1},
+                        "adxSmoothing": {"type": "integer", "minimum": 1},
+                        "regressionLookback": {"type": "integer", "minimum": 2},
+                        "weights": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+                    },
+                },
+                "volatility": {
+                    "type": "object",
+                    "properties": {
+                        "atrLength": {"type": "integer", "minimum": 1},
+                        "realizedVolatilityLookback": {"type": "integer", "minimum": 2},
+                        "bandwidthLookback": {"type": "integer", "minimum": 2},
+                        "percentileLookback": {"type": "integer", "minimum": 2},
+                        "weights": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+                    },
+                },
+                "thresholds": {"type": "object"},
+                "transition": {"type": "object"},
+            },
+        },
+        uiSchema={
+            "fields": [
+                {"name": "version", "component": "text"},
+                {"name": "sourceWeights", "component": "json"},
+                {"name": "directionality", "component": "json"},
+                {"name": "volatility", "component": "json"},
+                {"name": "thresholds", "component": "json"},
+                {"name": "transition", "component": "json"},
+            ]
+        },
+        outputSchema={
+            "type": "object",
+            "required": ["type", "data"],
+            "properties": {
+                "type": {"const": "feature_set"},
+                "data": {"type": "object"},
+            },
+            "xFeatureSchema": {
+                "marketRegime": {
+                    "type": "string",
+                    "enum": [
+                        "RANGE_LOW_VOL",
+                        "TREND_LOW_VOL",
+                        "RANGE_HIGH_VOL",
+                        "TREND_HIGH_VOL",
+                        "UNKNOWN",
+                    ],
+                },
+                "trendDirection": {"type": "string", "enum": ["UP", "DOWN", "NONE", "UNKNOWN"]},
+                "directionalityScore": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                "volatilityScore": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                "marketRegimeConfidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                "regimeChanged": {"type": "boolean"},
+            },
+            "xEnumStrategyGuidance": {
+                "RANGE_LOW_VOL": "Prefer range and mean-reversion strategies.",
+                "TREND_LOW_VOL": "Prefer trend pullback/continuation and also check trendDirection.",
+                "RANGE_HIGH_VOL": "Default to no new entry.",
+                "TREND_HIGH_VOL": "Prefer volatility-scaled momentum and also check trendDirection.",
+                "UNKNOWN": "Default to no new entry; do not force an existing position exit.",
+            },
+        },
+    )
+
+
 class DecisionSignalRuleEngineNode(_RunnerBackedNode):
     output_type = "decision_result"
     DEFINITION = StrategyStudioNodeDefinition(
@@ -322,9 +405,16 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
         description="根据 feature_set 和 Signal Rule DSL 输出 decision_result 和历史 signal rows。",
         inputKeys=["features"],
         configSchema={
-            "required": ["version", "entryRules"],
+            "required": ["version"],
             "properties": {
-                "version": {"type": "string", "enum": ["signal_rule_engine.dsl.v1", "signal_rule_engine.dsl.v2"]},
+                "version": {
+                    "type": "string",
+                    "enum": [
+                        "signal_rule_engine.dsl.v1",
+                        "signal_rule_engine.dsl.v2",
+                        "signal_rule_engine.dsl.v3",
+                    ],
+                },
                 "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
                 "combine": {"type": "string", "enum": ["all", "any"]},
                 "entryRules": {
@@ -341,6 +431,11 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                     "type": "object",
                 },
                 "signalTemplate": {"type": "object"},
+                "anchorInput": {"type": "string"},
+                "alignment": {"type": "object"},
+                "featureSets": {"type": "array", "items": {"type": "object"}},
+                "featureSetCombine": {"type": "object"},
+                "unknownPolicy": {"type": "string", "enum": ["no_signal"]},
             },
         },
         uiSchema={"fields": [
@@ -350,6 +445,9 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
             {"name": "entryRules", "component": "json"},
             {"name": "exitRules", "component": "json"},
             {"name": "metadata", "component": "json"},
+            {"name": "anchorInput", "component": "text"},
+            {"name": "featureSets", "component": "json"},
+            {"name": "featureSetCombine", "component": "json"},
         ]},
         outputSchema={"type": "object", "required": ["type", "data"]},
     )
