@@ -281,8 +281,9 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 states/actions/events 或 reset_all_stores、emit_long_entry 等伪字段/伪操作；每个 transition 必须有唯一 id，
 stores 的每个值必须是含 maxItems>=1 的对象，标量状态放 variables。表达式仅可使用注册函数
 shift、rolling_min、rolling_max、rolling_median、rolling_sum、rolling_count、rolling_any、rolling_all、
-bars_since、value_when、cumulative_count、min、max、abs、round，禁止 clamp。系统会为合法 state machine
-补齐 runtimeSemanticsSpec.statefulFeatureRuntime。
+bars_since、value_when、cumulative_count、min、max、abs、round，禁止 clamp。只要存在启用的 state machine，
+workflow 就必须同时输出 node_registry.json 中 requiredWorkflowRuntimeSemantics 给出的完整 canonical
+runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
 
 顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，不得改写或展示为业务配置。内部 ruleId 必须是稳定、可读的业务语义标识：Risk 规则使用 canonical type（例如 daily_trade_limit），EE 规则使用具体语义（例如 hard_stop.fixed_points、take_profit.rr）；禁止为内部规则生成 UUID。解析器和 Runner 仍以 type + params 决定行为，ruleId 用于人类识别、引用和追踪。
 
