@@ -1602,6 +1602,13 @@ class StrategyStudioWorkflowEngine:
         workflow_definition = node_ctx.variables.get("__workflow_definition__")
         if isinstance(workflow_definition, StrategyStudioWorkflowDefinition):
             workflow = workflow_definition
+        elif workflow_definition is not None:
+            payload = (
+                workflow_definition.model_dump(by_alias=True)
+                if hasattr(workflow_definition, "model_dump")
+                else workflow_definition
+            )
+            workflow = StrategyStudioWorkflowDefinition.model_validate(payload)
         else:
             workflow = StrategyStudioWorkflowDefinition(
                 workflowId=node_ctx.workflow_id,
