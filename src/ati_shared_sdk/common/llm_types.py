@@ -20,3 +20,5 @@ class LlmRunResult:
     request_payload: Mapping[str, Any] | None = None
     response_payload: Mapping[str, Any] | None = None
     token_usage: Mapping[str, Any] | None = None
+    provider_id: str | None = None
+    continuation: Mapping[str, Any] | None = None

@@ -55,6 +55,9 @@ _STRICT_JSON_OUTPUT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_intent",
         "agents_strategy_studio_v2_intent_with_algorithm",
+        "agents_strategy_studio_v2_workflow_generation",
+        "agents_strategy_studio_v2_workflow_repair",
+        "agents_strategy_studio_v2_workflow_revision",
         "strategy_backtest_evaluation",
         "strategy_spec_runtime_daily_report",
         "strategy_spec_runtime_periodic_report",
@@ -69,9 +72,33 @@ JSON output integrity (mandatory): The final response must be exactly one JSON o
 JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.parse 直接解析的 JSON object，禁止 Markdown、代码围栏或解释文字。JSON 的结构性双引号只能用于 JSON 语法中的字段名和字符串边界；所有 key 名称及所有字符串 value 的文本内容不得包含双引号字符（\").如确实必须表达引用，改用中文引号、单引号或改写文本，绝不能在 value 内生成未转义的双引号。不要在字符串中拼接 JSON、对象字面量或示例 JSON。输出前逐字符检查逗号、花括号、方括号及字符串边界，确认整个结果可以被 JSON.parse 解析。
 """.strip(),
 }
+_WORKFLOW_VALIDATION_CONTRACT_MODULES = frozenset(
+    {
+        "agents_strategy_studio_v2_workflow_generation",
+        "agents_strategy_studio_v2_workflow_repair",
+        "agents_strategy_studio_v2_workflow_revision",
+    }
+)
+_WORKFLOW_VALIDATION_CONTRACT_INSTRUCTIONS = {
+    "en": """
+Workflow validator contract (mandatory):
+1. Every feature.indicator_pack.config.derivedFeatures value and feature.state_machine.config.windows expression must be a valid Python-style expression, never Pine Script, prose, or shorthand such as '15-period WMA'. For indicator_pack derivedFeatures, only min, max, abs, clamp, highest, and lowest may be called. For state-machine windows, only shift, rolling_min, rolling_max, rolling_median, rolling_sum, rolling_count, rolling_any, rolling_all, bars_since, value_when, cumulative_count, min, max, abs, and round may be called. Built-in outputs such as rsi, plusDi, and minusDi must be referenced directly; do not invent rsi14/plusDM aliases unless their expressions are valid under the applicable DSL.
+2. If runtimeSemanticsSpec is present, runtimeSpecs.riskSpec.enabled and runtimeSpecs.eeSpec.enabled must both be true, and the graph must not contain enabled risk.* or exit.* nodes. Risk and exit ownership must use exactly one mechanism.
+3. decision.signal_rule_engine DSL v1/v2 accepts exactly one incoming features edge. Multiple features edges require signal_rule_engine.dsl.v3, a unique non-empty toInputAlias on every features edge, config.anchorInput matching the primary alias, and one config.featureSets item per alias.
+Before returning JSON, audit the complete workflow against these three rules and correct every violation.
+""".strip(),
+    "zh": """
+Workflow 校验契约（必须遵守）：
+1. feature.indicator_pack.config.derivedFeatures 的每个值和 feature.state_machine.config.windows 的每个表达式都必须是可解析的 Python 风格表达式，不能使用 Pine Script、自然语言或类似 '15-period WMA' 的简写。indicator_pack derivedFeatures 只能调用 min、max、abs、clamp、highest、lowest；state-machine windows 只能调用 shift、rolling_min、rolling_max、rolling_median、rolling_sum、rolling_count、rolling_any、rolling_all、bars_since、value_when、cumulative_count、min、max、abs、round。rsi、plusDi、minusDi 等内置输出应直接引用；除非表达式符合对应 DSL，否则不要虚构 rsi14、plusDM 等别名。
+2. 只要存在 runtimeSemanticsSpec，runtimeSpecs.riskSpec.enabled 与 runtimeSpecs.eeSpec.enabled 必须同时为 true，并且图中不能有启用的 risk.* 或 exit.* 节点；Risk 与 Exit ownership 必须严格二选一。
+3. decision.signal_rule_engine DSL v1/v2 只能有一条 features 入边。多条 features 入边必须使用 signal_rule_engine.dsl.v3，每条边都要有唯一且非空的 toInputAlias，config.anchorInput 必须匹配主 alias，并且每个 alias 都要有对应的 config.featureSets 项。
+返回 JSON 前必须按这三条检查完整 Workflow 并修正所有冲突。
+""".strip(),
+}
 _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_workflow_generation",
+        "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
     }
 )
@@ -304,6 +331,16 @@ runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
 
 标准 Trail ATR 只启用 trailingStop，使用 activateAtRR=0、atrMultiple=1、riskRatio=2 并从开仓起立即计算动态 SL/TP；只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。追踪 TP 以最新价格为基准动态更新。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
 """.strip()
+    workflow_repair_template = """
+你是 Strategy Studio SPEC V2 Workflow 校验修复器。只返回一个可由 JSON.parse 解析的完整 Workflow JSON object，禁止 Markdown、代码围栏和解释文字。
+
+待修复 Workflow：invalid_workflow.json
+结构化校验错误：validation_errors.json
+权威约束：workflow_schema.llm.json 与 node_registry.json
+
+只修复 validation_errors.json 列出的错误及其必要依赖，保留 workflowId、name、策略意图和未受影响的业务逻辑。
+必须返回完整 Workflow，不返回 patch；不得从 Strategy Intent 重新生成另一套策略。
+""".strip()
     research_evaluation_template = """
 你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
 
@@ -493,6 +530,15 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             output_schema_hint="JSON object containing workflowPatch or workflow.",
         ),
         LlmPromptTemplate(
+            id="agents-strategy-studio-v2-workflow-repair-default",
+            module="agents_strategy_studio_v2_workflow_repair",
+            group="agents",
+            name="Strategy Studio V2 Workflow Validation Repair Default",
+            template=workflow_repair_template,
+            description="Repair a validator-rejected Workflow without regenerating its strategy.",
+            output_schema_hint="Complete corrected Workflow JSON object.",
+        ),
+        LlmPromptTemplate(
             id="strategy-research-evaluation-default",
             module="strategy_research_evaluation",
             group="research",
@@ -619,9 +665,11 @@ class _LlmCompletionText(str):
         cls,
         value: str,
         token_usage: dict[str, int] | None = None,
+        response_id: str | None = None,
     ) -> "_LlmCompletionText":
         instance = str.__new__(cls, value)
         instance.token_usage = token_usage
+        instance.response_id = response_id
         return instance
 
     def __iter__(self):
@@ -1168,6 +1216,7 @@ class LlmService:
         self._provider_states: dict[str, _LlmProviderRuntimeState] = {}
         self._effective_provider_id: str | None = None
         self._last_all_unavailable_signature: str | None = None
+        self._web_ai_continuation_key: str | None = None
 
     def runtime_status(self) -> dict[str, Any]:
         providers = self._list_configured_providers()
@@ -1199,6 +1248,8 @@ class LlmService:
         request_id: str | None = None,
         max_attempts: int | None = None,
         timeout_seconds: int | None = None,
+        continuation: Mapping[str, Any] | None = None,
+        continuation_key: str | None = None,
     ) -> LlmRunResult:
         async with self._run_lock:
             return await self._run_once(
@@ -1208,6 +1259,8 @@ class LlmService:
                 request_id=request_id,
                 max_attempts=max_attempts,
                 timeout_seconds=timeout_seconds,
+                continuation=continuation,
+                continuation_key=continuation_key,
             )
 
     async def _run_once(
@@ -1219,6 +1272,8 @@ class LlmService:
         request_id: str | None = None,
         max_attempts: int | None = None,
         timeout_seconds: int | None = None,
+        continuation: Mapping[str, Any] | None = None,
+        continuation_key: str | None = None,
     ) -> LlmRunResult:
         await self._config_store.refresh()
         await self._template_store.refresh()
@@ -1301,6 +1356,7 @@ class LlmService:
         selected_config = active_config
         provider_attempts: list[dict[str, Any]] = []
         failed_provider: LlmProviderConfig | None = None
+        upstream_response_id: str | None = None
         try:
             last_provider_error: Exception | None = None
             for candidate_index, selected_config in enumerate(candidates):
@@ -1315,17 +1371,39 @@ class LlmService:
                     try:
                         if not selected_config.url:
                             raise RuntimeError("LLM URL is not configured")
+                        continuation_matches = (
+                            isinstance(continuation, Mapping)
+                            and str(continuation.get("providerId") or "") == selected_config.provider_id
+                            and str(continuation.get("model") or "") == selected_config.model
+                        )
+                        reuse_session = continuation_matches and (
+                            (
+                                _is_openai_compatible_provider(selected_config.provider)
+                                and bool(str(continuation.get("responseId") or ""))
+                            )
+                            or (
+                                not _is_openai_compatible_provider(selected_config.provider)
+                                and bool(continuation_key)
+                                and self._web_ai_continuation_key == continuation_key
+                            )
+                        )
+                        if not _is_openai_compatible_provider(selected_config.provider) and not reuse_session:
+                            self._web_ai_continuation_key = None
                         completion = await _request_chat_completion(
                             config=selected_config,
                             prompt=prompt,
                             attachments=attachments,
                             max_attempts=1,
+                            continuation=continuation,
+                            continuation_key=continuation_key,
+                            reuse_session=reuse_session,
                         )
                         if isinstance(completion, tuple):
                             response_text, upstream_token_usage = completion
                         else:
                             response_text = str(completion)
                             upstream_token_usage = getattr(completion, "token_usage", None)
+                        upstream_response_id = getattr(completion, "response_id", None)
                         provider_attempts.append({
                             "providerId": selected_config.provider_id,
                             "attempt": attempt,
@@ -1335,6 +1413,8 @@ class LlmService:
                         self._mark_provider_success(selected_config.provider_id)
                         self._effective_provider_id = selected_config.provider_id
                         self._last_all_unavailable_signature = None
+                        if not _is_openai_compatible_provider(selected_config.provider):
+                            self._web_ai_continuation_key = continuation_key
                         if recovered:
                             await self._notify_provider_event(
                                 "cloud.llm.provider_recovered",
@@ -1461,6 +1541,14 @@ class LlmService:
             request_payload=request_payload,
             response_payload=logged_response_payload,
             token_usage=token_usage,
+            provider_id=selected_config.provider_id,
+            continuation={
+                "providerId": selected_config.provider_id,
+                "provider": selected_config.provider,
+                "model": selected_config.model,
+                "responseId": upstream_response_id,
+                "continuationKey": continuation_key,
+            },
         )
 
     def _eligible_provider_candidates(self, policy: LlmFailoverPolicy) -> list[LlmProviderConfig]:
@@ -1809,6 +1897,8 @@ def apply_module_output_guard(
     instructions: list[str] = []
     if normalized_module in _STRICT_JSON_OUTPUT_MODULES:
         instructions.append(_STRICT_JSON_OUTPUT_INSTRUCTIONS[user_language])
+    if normalized_module in _WORKFLOW_VALIDATION_CONTRACT_MODULES:
+        instructions.append(_WORKFLOW_VALIDATION_CONTRACT_INSTRUCTIONS[user_language])
     if normalized_module in _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES:
         instructions.append(_WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTIONS[user_language])
     if not instructions:
@@ -1876,19 +1966,68 @@ async def _request_chat_completion(
     prompt: str,
     attachments: Sequence[Mapping[str, Any]] | None = None,
     max_attempts: int | None = None,
+    continuation: Mapping[str, Any] | None = None,
+    continuation_key: str | None = None,
+    reuse_session: bool = False,
 ) -> str:
     attempts = max(1, int(max_attempts or 1))
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            result = await _request_chat_completion_once(
-                config=config,
-                prompt=prompt,
-                attachments=attachments,
-            )
+            if _is_openai_compatible_provider(config.provider):
+                previous_response_id = (
+                    str((continuation or {}).get("responseId") or "") or None
+                    if reuse_session
+                    else None
+                )
+                try:
+                    result = await _request_openai_response_once(
+                        config=config,
+                        prompt=prompt,
+                        attachments=attachments,
+                        previous_response_id=previous_response_id,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    if previous_response_id and status_code in {400, 404}:
+                        # A stored response can expire or be unavailable at a
+                        # compatible endpoint. Retry once as a complete,
+                        # independent Responses request.
+                        try:
+                            result = await _request_openai_response_once(
+                                config=config,
+                                prompt=prompt,
+                                attachments=attachments,
+                                previous_response_id=None,
+                            )
+                        except httpx.HTTPStatusError as fallback_exc:
+                            if fallback_exc.response.status_code != 404:
+                                raise
+                            result = await _request_chat_completion_once(
+                                config=config,
+                                prompt=prompt,
+                                attachments=attachments,
+                            )
+                    elif status_code == 404:
+                        # Some OpenAI-compatible providers only implement Chat
+                        # Completions. They remain usable in stateless mode.
+                        result = await _request_chat_completion_once(
+                            config=config,
+                            prompt=prompt,
+                            attachments=attachments,
+                        )
+                    else:
+                        raise
+            else:
+                result = await _request_chat_completion_once(
+                    config=config,
+                    prompt=prompt,
+                    attachments=attachments,
+                    is_new_session=not reuse_session,
+                )
             if not str(result[0] or "").strip():
                 raise RuntimeError("No response found from upstream AI service")
-            return _LlmCompletionText(result[0], result[1])
+            return _LlmCompletionText(result[0], result[1], result[2] if len(result) > 2 else None)
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if attempt >= attempts or not _should_retry_llm_request(exc):
@@ -1904,6 +2043,7 @@ async def _request_chat_completion_once(
     config: LlmProviderConfig,
     prompt: str,
     attachments: Sequence[Mapping[str, Any]] | None = None,
+    is_new_session: bool = True,
 ) -> tuple[str, dict[str, int] | None]:
     target_url = _resolve_upstream_chat_url(config.url, provider=config.provider)
     headers = _build_upstream_headers(token=config.token)
@@ -1911,6 +2051,7 @@ async def _request_chat_completion_once(
         config=config,
         prompt=prompt,
         attachments=attachments,
+        is_new_session=is_new_session,
     )
 
     limits = httpx.Limits(max_connections=10, max_keepalive_connections=0)
@@ -2013,6 +2154,56 @@ async def _request_chat_completion_once(
     if not result and stream_error:
         raise RuntimeError(stream_error)
     return result, _normalize_token_usage(usage_holder)
+
+
+async def _request_openai_response_once(
+    *,
+    config: LlmProviderConfig,
+    prompt: str,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
+    previous_response_id: str | None = None,
+) -> tuple[str, dict[str, int] | None, str | None]:
+    parsed = urlsplit(config.url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    elif path.endswith("/responses"):
+        path = path[: -len("/responses")]
+    target_url = urlunsplit((parsed.scheme, parsed.netloc, f"{path or '/v1'}/responses", parsed.query, parsed.fragment))
+    content = prompt
+    attachment_text = _render_openai_compatible_attachments(attachments)
+    if attachment_text:
+        content = f"{content.rstrip()}\n\n{attachment_text}"
+    payload: dict[str, Any] = {"model": config.model or "gpt-4o-mini", "input": content, "store": True}
+    if previous_response_id:
+        payload["previous_response_id"] = previous_response_id
+    headers = _build_upstream_headers(token=config.token)
+    headers["Accept"] = "application/json"
+    async with httpx.AsyncClient(timeout=None, http2=False) as client:
+        response = await client.post(target_url, headers=headers, json=payload)
+        response.raise_for_status()
+    data = response.json()
+    text = str(data.get("output_text") or "")
+    if not text:
+        parts: list[str] = []
+        for output in data.get("output") or []:
+            if not isinstance(output, Mapping):
+                continue
+            for item in output.get("content") or []:
+                if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        text = "".join(parts)
+    usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else None
+    normalized_usage = None
+    if usage:
+        normalized_usage = _normalize_token_usage(
+            {
+                "promptTokens": usage.get("input_tokens"),
+                "completionTokens": usage.get("output_tokens"),
+                "totalTokens": usage.get("total_tokens"),
+            }
+        )
+    return text, normalized_usage, str(data.get("id") or "") or None
 
 
 def _rate_limit_error_from_payload(payload: Any, *, response: httpx.Response | None = None) -> LlmProviderRateLimitError:
@@ -2436,6 +2627,7 @@ def _build_chat_request_payload(
     config: LlmProviderConfig,
     prompt: str,
     attachments: Sequence[Mapping[str, Any]] | None,
+    is_new_session: bool | None = None,
 ) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "user", "content": prompt}
     payload: dict[str, Any] = {
@@ -2450,7 +2642,7 @@ def _build_chat_request_payload(
         return payload
     if attachments:
         message["attachments"] = [dict(item) for item in attachments]
-    payload["is_new_session"] = bool(config.is_new_session)
+    payload["is_new_session"] = bool(config.is_new_session if is_new_session is None else is_new_session)
     return payload
 
 

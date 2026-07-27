@@ -12,6 +12,8 @@ from ati_shared_sdk.llm.service import (
     LlmProviderConfig,
     LlmService,
     _build_chat_request_payload,
+    _request_chat_completion,
+    _request_openai_response_once,
     _resolve_upstream_chat_url,
     _resolve_upstream_health_url,
 )
@@ -88,6 +90,148 @@ def test_local_http_request_preserves_attachment_extension() -> None:
 
     assert payload["messages"][0]["attachments"] == [attachment]
     assert payload["is_new_session"] is True
+
+
+def test_local_http_request_can_continue_current_web_session() -> None:
+    payload = _build_chat_request_payload(
+        config=LlmProviderConfig(provider="local_http", url="http://provider/chat"),
+        prompt="Continue.",
+        attachments=[],
+        is_new_session=False,
+    )
+
+    assert payload["is_new_session"] is False
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_request_uses_previous_response_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "Client":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: object) -> httpx.Response:
+            captured.update(url=url, payload=kwargs["json"])
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "id": "resp-next",
+                    "output_text": "{\"ok\":true}",
+                    "usage": {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+                },
+            )
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service.httpx.AsyncClient", Client)
+    text, usage, response_id = await _request_openai_response_once(
+        config=LlmProviderConfig(
+            provider="openai_compatible",
+            url="https://provider.example/v1",
+            model="test-model",
+        ),
+        prompt="Continue.",
+        previous_response_id="resp-previous",
+    )
+
+    assert captured["url"] == "https://provider.example/v1/responses"
+    assert captured["payload"]["previous_response_id"] == "resp-previous"  # type: ignore[index]
+    assert text == "{\"ok\":true}"
+    assert response_id == "resp-next"
+    assert usage == {"promptTokens": 12, "completionTokens": 3, "totalTokens": 15}
+
+
+@pytest.mark.asyncio
+async def test_expired_openai_continuation_retries_as_new_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous_ids: list[str | None] = []
+
+    async def response_request(**kwargs: object):
+        previous_id = kwargs["previous_response_id"]
+        previous_ids.append(previous_id)  # type: ignore[arg-type]
+        if previous_id:
+            response = httpx.Response(
+                400,
+                request=httpx.Request("POST", "https://provider.example/v1/responses"),
+            )
+            raise httpx.HTTPStatusError(
+                "invalid previous response",
+                request=response.request,
+                response=response,
+            )
+        return '{"ok":true}', None, "resp-new"
+
+    monkeypatch.setattr(
+        "ati_shared_sdk.llm.service._request_openai_response_once",
+        response_request,
+    )
+    completion = await _request_chat_completion(
+        config=LlmProviderConfig(
+            provider="openai_compatible",
+            url="https://provider.example/v1",
+            model="test-model",
+        ),
+        prompt="Complete authoritative input.",
+        continuation={"responseId": "resp-expired"},
+        reuse_session=True,
+    )
+
+    assert str(completion) == '{"ok":true}'
+    assert completion.response_id == "resp-new"
+    assert previous_ids == ["resp-expired", None]
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_without_responses_uses_stateless_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def response_request(**_kwargs: object):
+        response = httpx.Response(
+            404,
+            request=httpx.Request("POST", "https://provider.example/v1/responses"),
+        )
+        raise httpx.HTTPStatusError(
+            "not found",
+            request=response.request,
+            response=response,
+        )
+
+    async def chat_request(**_kwargs: object):
+        return '{"ok":true}', {"promptTokens": 4, "completionTokens": 2, "totalTokens": 6}
+
+    monkeypatch.setattr(
+        "ati_shared_sdk.llm.service._request_openai_response_once",
+        response_request,
+    )
+    monkeypatch.setattr(
+        "ati_shared_sdk.llm.service._request_chat_completion_once",
+        chat_request,
+    )
+    completion = await _request_chat_completion(
+        config=LlmProviderConfig(
+            provider="openai_compatible",
+            url="https://provider.example/v1",
+            model="test-model",
+        ),
+        prompt="Complete authoritative input.",
+    )
+
+    assert str(completion) == '{"ok":true}'
+    assert completion.response_id is None
+    assert completion.token_usage == {
+        "promptTokens": 4,
+        "completionTokens": 2,
+        "totalTokens": 6,
+    }
 
 
 @pytest.mark.asyncio
@@ -340,6 +484,121 @@ async def test_llm_service_retries_transient_5xx_once_before_failover(
 
     assert result.ok is True
     assert calls == ["primary", "primary", "backup"]
+
+
+@pytest.mark.asyncio
+async def test_web_ai_reuses_only_the_current_users_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[bool] = []
+    config = LlmProviderConfig(
+        provider_id="web-ai",
+        provider="local_http",
+        url="http://web-ai.example/chat",
+    )
+
+    async def request(**kwargs: object) -> tuple[str, dict[str, int] | None]:
+        calls.append(bool(kwargs["reuse_session"]))
+        return '{"ok":true}', None
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = _test_llm_service(config)
+
+    first_a = await service.run(
+        module="test_module",
+        variables={},
+        continuation_key="tenant:user-a:session-a",
+    )
+    second_a = await service.run(
+        module="test_module",
+        variables={},
+        continuation=first_a.continuation,
+        continuation_key="tenant:user-a:session-a",
+    )
+    first_b = await service.run(
+        module="test_module",
+        variables={},
+        continuation_key="tenant:user-b:session-b",
+    )
+    resumed_a_after_b = await service.run(
+        module="test_module",
+        variables={},
+        continuation=second_a.continuation,
+        continuation_key="tenant:user-a:session-a",
+    )
+
+    assert first_a.ok and second_a.ok and first_b.ok and resumed_a_after_b.ok
+    assert calls == [False, True, False, False]
+
+
+@pytest.mark.asyncio
+async def test_openai_continuation_requires_same_provider_and_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[bool] = []
+    current = {
+        "config": LlmProviderConfig(
+            provider_id="openai-main",
+            provider="openai_compatible",
+            url="https://api.openai.example/v1",
+            model="model-a",
+        )
+    }
+
+    class Completion(str):
+        token_usage = None
+        response_id = "resp-next"
+
+    async def request(**kwargs: object) -> Completion:
+        calls.append(bool(kwargs["reuse_session"]))
+        return Completion('{"ok":true}')
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = _test_llm_service(current["config"], config_getter=lambda: current["config"])
+
+    first = await service.run(module="test_module", variables={})
+    second = await service.run(
+        module="test_module",
+        variables={},
+        continuation=first.continuation,
+    )
+    current["config"] = LlmProviderConfig(
+        provider_id="openai-main",
+        provider="openai_compatible",
+        url="https://api.openai.example/v1",
+        model="model-b",
+    )
+    after_model_switch = await service.run(
+        module="test_module",
+        variables={},
+        continuation=second.continuation,
+    )
+
+    assert first.ok and second.ok and after_model_switch.ok
+    assert calls == [False, True, False]
+
+
+def _test_llm_service(
+    config: LlmProviderConfig,
+    *,
+    config_getter=None,
+) -> LlmService:
+    return LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=config_getter or (lambda: config),
+        ),
+        template_store=SimpleNamespace(
+            refresh=_async_noop,
+            find_template=lambda *_args: LlmPromptTemplate(
+                id="template-1",
+                module="test_module",
+                name="Test",
+                template="Hello",
+            ),
+        ),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+    )
 
 
 async def _async_noop() -> None:
