@@ -277,6 +277,13 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 生成约束：
 {{workflow_generation_hint}}
 
+若使用 feature.state_machine，必须逐字段遵循 node_registry.json 的封闭 configSchema。不得生成
+states/actions/events 或 reset_all_stores、emit_long_entry 等伪字段/伪操作；每个 transition 必须有唯一 id，
+stores 的每个值必须是含 maxItems>=1 的对象，标量状态放 variables。表达式仅可使用注册函数
+shift、rolling_min、rolling_max、rolling_median、rolling_sum、rolling_count、rolling_any、rolling_all、
+bars_since、value_when、cumulative_count、min、max、abs、round，禁止 clamp。系统会为合法 state machine
+补齐 runtimeSemanticsSpec.statefulFeatureRuntime。
+
 顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，不得改写或展示为业务配置。内部 ruleId 必须是稳定、可读的业务语义标识：Risk 规则使用 canonical type（例如 daily_trade_limit），EE 规则使用具体语义（例如 hard_stop.fixed_points、take_profit.rr）；禁止为内部规则生成 UUID。解析器和 Runner 仍以 type + params 决定行为，ruleId 用于人类识别、引用和追踪。
 
 如生成标准 Trail ATR EE，只启用 trailingStop，并设置 activateAtRR=0、atrMultiple=1、riskRatio=2，使其从开仓起立即计算动态 SL/TP。追踪 TP 以最新价格为基准更新。只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
