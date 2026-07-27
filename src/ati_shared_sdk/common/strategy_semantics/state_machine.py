@@ -14,11 +14,39 @@ from .window_dsl import CompiledExpression, compile_expression, compile_window_p
 
 STATE_MACHINE_VERSION = "feature_state_machine.v1"
 
+_CONFIG_FIELDS = frozenset(
+    {"version", "partitionBy", "orderBy", "evaluation", "parameters", "windows", "stores", "machines", "exports"}
+)
+_EVALUATION_FIELDS = frozenset({"trigger", "transitionPolicy", "assignments", "nullConditionPolicy"})
+_MACHINE_FIELDS = frozenset({"id", "initialState", "variables", "stores", "transitions"})
+_TRANSITION_FIELDS = frozenset({"id", "from", "to", "priority", "when", "set", "storeOps"})
+_STORE_FIELDS = frozenset({"type", "maxItems", "maxAgeBars", "deduplicateBy", "overflowPolicy"})
+_STORE_OPERATION_FIELDS = frozenset({"store", "op", "value", "when", "mark"})
+
 
 class StateMachineError(ValueError):
     def __init__(self, message: str, *, code: str, path: str, machine_id: str | None = None, transition_id: str | None = None) -> None:
         super().__init__(message)
         self.code, self.path, self.machine_id, self.transition_id = code, path, machine_id, transition_id
+
+
+def _reject_unknown_fields(
+    value: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    path: str,
+    machine_id: str | None = None,
+    transition_id: str | None = None,
+) -> None:
+    unknown = sorted(str(key) for key in value if key not in allowed)
+    if unknown:
+        raise StateMachineError(
+            f"Unsupported field(s): {', '.join(unknown)}.",
+            code="state_machine_unknown_field",
+            path=f"{path}.{unknown[0]}",
+            machine_id=machine_id,
+            transition_id=transition_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -62,9 +90,13 @@ class StateMachineScanResult:
 
 
 def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMachineProgram:
+    _reject_unknown_fields(config, _CONFIG_FIELDS, path="config")
     if config.get("version") != STATE_MACHINE_VERSION:
         raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
     evaluation = config.get("evaluation") or {}
+    if not isinstance(evaluation, Mapping):
+        raise StateMachineError("evaluation must be an object.", code="state_machine_policy_invalid", path="config.evaluation")
+    _reject_unknown_fields(evaluation, _EVALUATION_FIELDS, path="config.evaluation")
     required = {"trigger": "bar_close", "transitionPolicy": "first_match", "assignments": "simultaneous", "nullConditionPolicy": "false"}
     for key, expected in required.items():
         if evaluation.get(key, expected) != expected:
@@ -73,8 +105,15 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
     machines: list[CompiledMachine] = []
     seen_machine_ids: set[str] = set()
     for machine_index, raw_machine in enumerate(config.get("machines") or []):
+        if not isinstance(raw_machine, Mapping):
+            raise StateMachineError(
+                "Machine must be an object.",
+                code="state_machine_machine_invalid",
+                path=f"config.machines[{machine_index}]",
+            )
         machine_id = str(raw_machine.get("id") or "").strip()
         path = f"config.machines[{machine_index}]"
+        _reject_unknown_fields(raw_machine, _MACHINE_FIELDS, path=path, machine_id=machine_id or None)
         if not machine_id or machine_id in seen_machine_ids:
             raise StateMachineError("Machine id must be unique.", code="state_machine_duplicate_machine", path=f"{path}.id", machine_id=machine_id or None)
         seen_machine_ids.add(machine_id)
@@ -83,11 +122,31 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
         for store_name, store_spec in stores.items():
             if not isinstance(store_spec, Mapping) or int(store_spec.get("maxItems") or 0) < 1:
                 raise StateMachineError("Bounded stores require maxItems >= 1.", code="state_machine_store_invalid", path=f"{path}.stores.{store_name}", machine_id=machine_id)
+            _reject_unknown_fields(
+                store_spec,
+                _STORE_FIELDS,
+                path=f"{path}.stores.{store_name}",
+                machine_id=machine_id,
+            )
         transitions: list[CompiledTransition] = []
         seen_transition_ids: set[str] = set()
         for transition_index, raw_transition in enumerate(raw_machine.get("transitions") or []):
+            if not isinstance(raw_transition, Mapping):
+                raise StateMachineError(
+                    "Transition must be an object.",
+                    code="state_machine_transition_invalid",
+                    path=f"{path}.transitions[{transition_index}]",
+                    machine_id=machine_id,
+                )
             transition_id = str(raw_transition.get("id") or "").strip()
             transition_path = f"{path}.transitions[{transition_index}]"
+            _reject_unknown_fields(
+                raw_transition,
+                _TRANSITION_FIELDS,
+                path=transition_path,
+                machine_id=machine_id,
+                transition_id=transition_id or None,
+            )
             if not transition_id or transition_id in seen_transition_ids:
                 raise StateMachineError("Transition id must be unique.", code="state_machine_duplicate_transition", path=f"{transition_path}.id", machine_id=machine_id, transition_id=transition_id or None)
             seen_transition_ids.add(transition_id)
@@ -217,6 +276,13 @@ def _compile_store_ops(raw_ops: Any, stores: Mapping[str, Any], path: str, machi
     for index, raw in enumerate(raw_ops):
         if not isinstance(raw, Mapping):
             raise StateMachineError("Store operation must be an object.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps[{index}]", machine_id=machine_id, transition_id=transition_id)
+        _reject_unknown_fields(
+            raw,
+            _STORE_OPERATION_FIELDS,
+            path=f"{path}.storeOps[{index}]",
+            machine_id=machine_id,
+            transition_id=transition_id,
+        )
         store_name = str(raw.get("store") or "")
         operation = str(raw.get("op") or "")
         if store_name not in stores or operation not in {"insert", "remove", "remove_where", "clear", "mark"}:
