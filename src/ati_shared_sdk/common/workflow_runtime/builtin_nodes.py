@@ -319,7 +319,10 @@ class FeatureMarketRegimeClassifierNode(_RunnerBackedNode):
         nodeType="feature.market_regime_classifier",
         title="Market Regime Classifier",
         category="feature",
-        description="直接从主周期与可选高周期行情中提取所需指标，将市场分类为趋势/震荡 × 高/低波动四种状态。",
+        description=(
+            "Extract required indicators from primary and optional higher-timeframe market bars, "
+            "then classify the market into trend/range and high/low-volatility regimes."
+        ),
         inputKeys=["primary"],
         optionalInputKeys=["contextFeatures"],
         configSchema={
