@@ -64,6 +64,9 @@ def _parse_timestamp(token: str) -> datetime | None:
 class MarketDataBarPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
     timestamp: datetime = Field(...)
+    start: datetime | None = Field(None)
+    end: datetime | None = Field(None)
+    is_closed: bool | None = Field(None)
     open: float = Field(...)
     high: float = Field(...)
     low: float = Field(...)

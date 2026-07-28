@@ -917,6 +917,8 @@ def _eval_rule(
         if previous_index < 0:
             return False
         previous = _operand_value(rule["left"], index=previous_index, rows=rows, bars=bars, parameters=parameters, node_id=node_id, rule_id=str(rule.get("id") or ""), path=f"{rule_path}.left")
+        if isinstance(left, bool) and isinstance(previous, bool):
+            return (left and not previous) if operator == "rising" else (previous and not left)
         return (_number(left) or 0) > (_number(previous) or 0) if operator == "rising" else (_number(left) or 0) < (_number(previous) or 0)
     right = _operand_value(rule["right"], index=index, rows=rows, bars=bars, parameters=parameters, node_id=node_id, rule_id=str(rule.get("id") or ""), path=f"{rule_path}.right")
     if operator in {"crosses_above", "crosses_below"}:
