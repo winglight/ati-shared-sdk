@@ -21,6 +21,8 @@ def test_workflow_generation_runtime_guard_covers_known_validator_failures() -> 
     assert "runtimeSpecs.eeSpec.enabled" in prompt
     assert "DSL v1/v2 accepts exactly one incoming features edge" in prompt
     assert "Multiple features edges require signal_rule_engine.dsl.v3" in prompt
+    assert "node_registry.json item contains integrationGuide" in prompt
+    assert "defaultRuleGroup" in prompt
     research_template = next(
         item
         for item in _builtin_prompt_templates()
@@ -28,6 +30,22 @@ def test_workflow_generation_runtime_guard_covers_known_validator_failures() -> 
     )
     assert "一旦存在多条 features 边" in research_template.template
     assert "market_bars -> market_regime_classifier.primary/contextFeatures" in research_template.template
+    assert "integrationGuide" in research_template.template
+
+
+def test_preset_runtime_guard_requires_complex_node_integration_contract() -> None:
+    for module in (
+        "agents_strategy_studio_v2_preset",
+        "agents_strategy_studio_v2_preset_revision",
+    ):
+        prompt = apply_module_output_guard(
+            "Use the database-backed preset template.",
+            module,
+            variables={"user_language": "en"},
+        )
+        assert "node_registry.json item contains integrationGuide" in prompt
+        assert "defaultRuleGroup" in prompt
+        assert "connected feature-set group with no enabled entry or exit rule is invalid" in prompt
 
 
 def test_workflow_repair_has_dedicated_non_regeneration_template() -> None:

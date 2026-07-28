@@ -234,6 +234,7 @@ def _compile_signal_rule_engine_v3(
                 node_id=node_id,
             )
         aliases.add(alias)
+        enabled_group_rule_count = 0
         for phase in ("entry", "exit"):
             rules = _rules(
                 group.get(f"{phase}Rules") or [],
@@ -256,8 +257,17 @@ def _compile_signal_rule_engine_v3(
                 available_bar_fields=available_bar_fields,
                 node_id=node_id,
             )
+            enabled_rules = [rule for rule in rules if rule.get("enabled", True) is not False]
+            enabled_group_rule_count += len(enabled_rules)
             if phase == "entry":
-                entry_rule_count += len([rule for rule in rules if rule.get("enabled", True) is not False])
+                entry_rule_count += len(enabled_rules)
+        if enabled_group_rule_count == 0:
+            _fail(
+                f"Feature set `{alias}` is connected but has no enabled entry or exit rules.",
+                code="signal_rule_v3_feature_set_unused",
+                path=f"config.featureSets[{index}]",
+                node_id=node_id,
+            )
     if entry_rule_count == 0:
         _fail(
             "signal_rule_engine.dsl.v3 requires at least one enabled entry rule.",

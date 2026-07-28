@@ -55,6 +55,8 @@ _STRICT_JSON_OUTPUT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_intent",
         "agents_strategy_studio_v2_intent_with_algorithm",
+        "agents_strategy_studio_v2_preset",
+        "agents_strategy_studio_v2_preset_revision",
         "agents_strategy_studio_v2_workflow_generation",
         "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
@@ -74,6 +76,8 @@ JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.
 }
 _WORKFLOW_VALIDATION_CONTRACT_MODULES = frozenset(
     {
+        "agents_strategy_studio_v2_preset",
+        "agents_strategy_studio_v2_preset_revision",
         "agents_strategy_studio_v2_workflow_generation",
         "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
@@ -85,14 +89,16 @@ Workflow validator contract (mandatory):
 1. Every feature.indicator_pack.config.derivedFeatures value and feature.state_machine.config.windows expression must be a valid Python-style expression, never Pine Script, prose, or shorthand such as '15-period WMA'. For indicator_pack derivedFeatures, only min, max, abs, clamp, highest, and lowest may be called. WMA is not a registered derived-feature function: never emit values such as 'WMA 15', '15-period WMA', 'ta.wma(close, 15)', or 'wma(close, 15)'. Use only outputs explicitly supported by node_registry.json; if exact WMA is unavailable, do not fabricate a wma15 derived feature. For state-machine windows, only shift, rolling_min, rolling_max, rolling_median, rolling_sum, rolling_count, rolling_any, rolling_all, bars_since, value_when, cumulative_count, min, max, abs, and round may be called. Built-in outputs such as rsi, plusDi, and minusDi must be referenced directly. For example, a window named plusDI14 must use the expression 'plusDi', not '14-period plusDI', 'plusDI(14)', or another descriptive label. Do not invent rsi14/plusDM aliases unless their expressions are valid under the applicable DSL.
 2. If runtimeSemanticsSpec is present, runtimeSpecs.riskSpec.enabled and runtimeSpecs.eeSpec.enabled must both be true, and the graph must not contain enabled risk.* or exit.* nodes. Risk and exit ownership must use exactly one mechanism.
 3. decision.signal_rule_engine DSL v1/v2 accepts exactly one incoming features edge. Multiple features edges require signal_rule_engine.dsl.v3, a unique non-empty toInputAlias on every features edge, config.anchorInput matching the primary alias, and one config.featureSets item per alias.
-Before returning JSON, audit the complete workflow against these three rules and correct every violation.
+4. For every selected node whose node_registry.json item contains integrationGuide, follow its upstreamSteps and matching downstreamIntegrations entry. Apply requiredTargetConfigVersion, targetConfigPatch, suggestedInputAlias, and defaultRuleGroup when adding that connection. A connected feature-set group with no enabled entry or exit rule is invalid and must never be emitted. Preserve existing user rules instead of replacing them with defaults.
+Before returning JSON, audit the complete workflow against these four rules and correct every violation.
 """.strip(),
     "zh": """
 Workflow 校验契约（必须遵守）：
 1. feature.indicator_pack.config.derivedFeatures 的每个值和 feature.state_machine.config.windows 的每个表达式都必须是可解析的 Python 风格表达式，不能使用 Pine Script、自然语言或类似 '15-period WMA' 的简写。indicator_pack derivedFeatures 只能调用 min、max、abs、clamp、highest、lowest；WMA 不是已注册的 derived-feature 函数，绝不能输出 'WMA 15'、'15-period WMA'、'ta.wma(close, 15)' 或 'wma(close, 15)'。只能使用 node_registry.json 明确支持的输出；如果没有精确的 WMA 支持，不得虚构 wma15 derived feature。state-machine windows 只能调用 shift、rolling_min、rolling_max、rolling_median、rolling_sum、rolling_count、rolling_any、rolling_all、bars_since、value_when、cumulative_count、min、max、abs、round。rsi、plusDi、minusDi 等内置输出应直接引用；例如名为 plusDI14 的 window，其表达式应为 'plusDi'，不能写成 '14-period plusDI'、'plusDI(14)' 或其他描述文本。除非表达式符合对应 DSL，否则不要虚构 rsi14、plusDM 等别名。
 2. 只要存在 runtimeSemanticsSpec，runtimeSpecs.riskSpec.enabled 与 runtimeSpecs.eeSpec.enabled 必须同时为 true，并且图中不能有启用的 risk.* 或 exit.* 节点；Risk 与 Exit ownership 必须严格二选一。
 3. decision.signal_rule_engine DSL v1/v2 只能有一条 features 入边。多条 features 入边必须使用 signal_rule_engine.dsl.v3，每条边都要有唯一且非空的 toInputAlias，config.anchorInput 必须匹配主 alias，并且每个 alias 都要有对应的 config.featureSets 项。
-返回 JSON 前必须按这三条检查完整 Workflow 并修正所有冲突。
+4. 对每个 node_registry.json 中含 integrationGuide 的已选节点，必须遵循其 upstreamSteps 和匹配的 downstreamIntegrations 项；新增连接时应用 requiredTargetConfigVersion、targetConfigPatch、suggestedInputAlias 和 defaultRuleGroup。已连接的 feature-set 分组如果没有任何启用的入场或出场规则，则属于无效 Workflow，绝不能输出。已有用户规则必须保留，不得用默认规则覆盖。
+返回 JSON 前必须按这四条检查完整 Workflow 并修正所有冲突。
 """.strip(),
 }
 _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
@@ -313,8 +319,11 @@ workflow 就必须同时输出 node_registry.json 中 requiredWorkflowRuntimeSem
 runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
 
 顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，不得改写或展示为业务配置。内部 ruleId 必须是稳定、可读的业务语义标识：Risk 规则使用 canonical type（例如 daily_trade_limit），EE 规则使用具体语义（例如 hard_stop.fixed_points、take_profit.rr）；禁止为内部规则生成 UUID。解析器和 Runner 仍以 type + params 决定行为，ruleId 用于人类识别、引用和追踪。
+simulationSpec 只配置实际执行字段：enabled、可选 targets.targetSignalsPerDay，以及可选 runtime.mode/thresholds/degrade 下单前保护。历史/反事实阶段、行情窗口、手续费、滑点及 Risk/EE/Order 是否参与由 Run Simulation 请求模板与阶段决定；禁止生成 profiles、profileId、defaultProfileId、executionModel 或 Runtime Links。
 
 如生成标准 Trail ATR EE，只启用 trailingStop，并设置 activateAtRR=0、atrMultiple=1、riskRatio=2，使其从开仓起立即计算动态 SL/TP。追踪 TP 以最新价格为基准更新。只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
+
+node_registry.json 是节点功能、输出字段及上下游协同配置的权威来源。凡节点含 integrationGuide，必须同时遵循 upstreamSteps 和匹配的 downstreamIntegrations：按其连接方式设置 edge，并把 requiredTargetConfigVersion、targetConfigPatch、suggestedInputAlias 与 defaultRuleGroup 写入下游节点。默认规则是可编辑起点，不得覆盖已有用户规则；不得创建只有连线、没有任何启用规则的空 feature-set 分组。
 """.strip()
     workflow_revision_template = """
 你是 Strategy Studio SPEC V2 Workflow 修改器。只返回一个可由 JSON.parse 解析的 JSON object，禁止 Markdown、代码围栏和解释文字。
@@ -328,8 +337,11 @@ runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
 {{revision_generation_hint}}
 
 顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，修改时必须原样保留。内部 ruleId 必须保留或使用稳定、可读的业务语义标识：Risk 规则使用 canonical type，EE 规则使用具体语义；禁止把内部 ruleId 改成 UUID。解析器和 Runner 仍以 type + params 决定行为。
+修改 simulationSpec 时只使用实际执行字段 enabled、可选 targets.targetSignalsPerDay、可选 runtime.mode/thresholds/degrade。不得添加 profiles/profileId/defaultProfileId/executionModel/Runtime Links；批量 Simulation 的阶段、行情、费用、滑点和 Runtime Specs 由任务请求配置。
 
 标准 Trail ATR 只启用 trailingStop，使用 activateAtRR=0、atrMultiple=1、riskRatio=2 并从开仓起立即计算动态 SL/TP；只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。追踪 TP 以最新价格为基准动态更新。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
+
+node_registry.json 是节点功能、输出字段及上下游协同配置的权威来源。修改复杂节点或其连接时，必须读取该节点的 integrationGuide，并应用匹配 downstreamIntegrations 中的版本、alias、targetConfigPatch 和 defaultRuleGroup；仅在对应规则组尚无用户规则时使用默认规则，绝不能留下“已连接但无启用规则”的空分组。
 """.strip()
     workflow_repair_template = """
 你是 Strategy Studio SPEC V2 Workflow 校验修复器。只返回一个可由 JSON.parse 解析的完整 Workflow JSON object，禁止 Markdown、代码围栏和解释文字。
@@ -340,6 +352,7 @@ runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
 
 只修复 validation_errors.json 列出的错误及其必要依赖，保留 workflowId、name、策略意图和未受影响的业务逻辑。
 必须返回完整 Workflow，不返回 patch；不得从 Strategy Intent 重新生成另一套策略。
+如错误涉及复杂节点的上下游连接或规则，必须以 node_registry.json 的 integrationGuide 为准补齐匹配的连接、版本、alias 和默认规则，同时保留已有用户规则。
 """.strip()
     research_evaluation_template = """
 你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
@@ -385,7 +398,9 @@ JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含
 7. execution.trade_signal_batch 必须从 decision.signal_rule_engine 接收 decision 输入。
 8. edges 必须使用字段 fromNodeId、toNodeId、toInputKey、fromPath。market_bars -> indicator_pack 使用 toInputKey=bars、fromPath=$.data.bars；market_bars -> market_regime_classifier.primary/contextFeatures 也使用 fromPath=$.data.bars，由 classifier 内部提取指标；indicator_pack/market_regime_classifier -> signal_rule_engine 使用 toInputKey=features、fromPath=$；signal_rule_engine -> trade_signal_batch 使用 toInputKey=decision、fromPath=$。
 9. outputNodeId 必须指向 execution.trade_signal_batch 节点；outputContract.type 必须是 trade_signal_batch，publishable 必须是 true。
-10. JSON 必须能被 JSON.parse 直接解析；JSON 字段名使用结构性双引号，但 key 名称和字符串 value 的内容避免双引号，必要时改用单引号或改写文本；字符串保持单行。
+10. 对 node_registry.json 中含 integrationGuide 的节点，必须按 upstreamSteps 连接上游，并按匹配的 downstreamIntegrations 填写下游版本、alias、targetConfigPatch 和 defaultRuleGroup；默认规则是用户后续修改的起点，不得生成已连接但没有启用规则的 feature-set 分组。
+11. 如输出 simulationSpec，只能使用 enabled、可选 targets.targetSignalsPerDay、可选 runtime.mode/thresholds/degrade；不得生成 profiles/profileId/defaultProfileId/executionModel/Runtime Links。历史/反事实阶段、行情、手续费、滑点和 Runtime Specs 由 Run Simulation 请求决定。
+12. JSON 必须能被 JSON.parse 直接解析；JSON 字段名使用结构性双引号，但 key 名称和字符串 value 的内容避免双引号，必要时改用单引号或改写文本；字符串保持单行。
 """.strip()
     backtest_evaluation_template = """
 You diagnose an Algo Trader Intelligence Strategy backtest after deterministic Report and optional Monte Carlo analysis. Return exactly one JSON object; do not use Markdown.
