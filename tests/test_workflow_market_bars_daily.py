@@ -66,3 +66,27 @@ def test_cme_daily_query_uses_explicit_close_boundary() -> None:
     assert [datetime.fromisoformat(bar["end"].replace("Z", "+00:00")) for bar in bars] == [
         datetime(2026, 7, 28, 0, 0, tzinfo=UTC)
     ]
+
+
+def test_market_bars_output_carries_symbol_and_timeframe_on_each_row() -> None:
+    engine = StrategyStudioWorkflowEngine()
+
+    output = engine._build_market_bars_output(
+        {
+            "symbol": "MNQ",
+            "timeframe": "5m",
+            "bars": [
+                {
+                    "timestamp": "2026-07-28T04:00:00+00:00",
+                    "open": 1,
+                    "high": 2,
+                    "low": 0,
+                    "close": 1,
+                    "volume": 10,
+                }
+            ],
+        }
+    )
+
+    assert output["data"]["bars"][0]["symbol"] == "MNQ"
+    assert output["data"]["bars"][0]["timeframe"] == "5m"
