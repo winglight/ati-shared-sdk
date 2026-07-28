@@ -4516,15 +4516,39 @@ class StrategyStudioWorkflowEngine:
     ) -> list[dict[str, Any]]:
         if not self._market_data_api_available():
             return []
+        interval_seconds = _interval_seconds(timeframe)
+        request_end = end
+        if interval_seconds >= 86400 and _is_cme_index_future_symbol(symbol):
+            # IB daily bars use a provider timestamp that can be later than
+            # their explicit session boundary. Query one interval beyond the
+            # evaluation time, then retain only bars whose actual end closed.
+            request_end = end + timedelta(seconds=interval_seconds)
         response = await self._market_data_client.fetch_historical(
             symbol=symbol or "",
             timeframe=timeframe,
             start=start,
-            end=end,
+            end=request_end,
             source=source,
             schedule_backfill=False,
         )
-        return _bars_to_dicts(response.items)
+        bars = _bars_to_dicts(response.items)
+        interval = timedelta(seconds=max(interval_seconds, 1))
+        closed: list[dict[str, Any]] = []
+        for bar in bars:
+            if bar.get("is_closed") is False:
+                continue
+            timestamp = _parse_timestamp(bar.get("timestamp") or bar.get("time"))
+            start_at = _parse_timestamp(bar.get("start")) or timestamp
+            end_at = _parse_timestamp(bar.get("end"))
+            if start_at is None:
+                continue
+            if end_at is None:
+                end_at = start_at + interval
+            elif start_at + interval != end_at:
+                continue
+            if end_at <= end:
+                closed.append(bar)
+        return closed
 
     def _market_data_api_available(self) -> bool:
         client = self._market_data_client
