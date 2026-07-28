@@ -11,6 +11,7 @@ from ati_shared_sdk.redis_client.manager import RedisClientManager
 from ati_shared_sdk.redis_client.serialization import deserialize_message
 
 _BAR_KEY_PREFIX = "market:history_cache:bars"
+_DEFAULT_SLIDING_TTL_SECONDS = 30 * 24 * 60 * 60
 _TIMEFRAME_ALIAS_PATTERN = re.compile(
     r"^\s*(?:bar_)?(?P<value>\d+)\s*(?P<unit>[a-zA-Z]+)\s*$"
 )
@@ -114,8 +115,14 @@ def _normalise_bar(record: Mapping[str, Any], *, symbol: str) -> dict[str, Any] 
 class RedisHistoryBarCache:
     """Read historical bars written by the market-data history cache."""
 
-    def __init__(self, redis_manager: RedisClientManager | None) -> None:
+    def __init__(
+        self,
+        redis_manager: RedisClientManager | None,
+        *,
+        ttl_seconds: int = _DEFAULT_SLIDING_TTL_SECONDS,
+    ) -> None:
         self._redis_manager = redis_manager
+        self._ttl_seconds = max(24 * 60 * 60, int(ttl_seconds))
 
     async def read_bars(
         self,
@@ -137,6 +144,8 @@ class RedisHistoryBarCache:
         key = history_cache_bar_key(normalized_symbol, normalized_timeframe)
         slice_start = -max(1, int(limit)) if limit is not None and int(limit) > 0 else 0
         payloads = await client.lrange(key, slice_start, -1)
+        if payloads:
+            await client.expire(key, self._ttl_seconds)
 
         start_utc = _parse_timestamp(start) if start is not None else None
         end_utc = _parse_timestamp(end) if end is not None else None
