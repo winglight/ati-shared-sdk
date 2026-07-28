@@ -2931,12 +2931,24 @@ class StrategyStudioWorkflowEngine:
         }
 
     def _build_market_bars_output(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        bars = _sort_bars_chronologically([dict(item) for item in payload.get("bars", []) if isinstance(item, Mapping)])
+        symbol = payload.get("symbol")
+        timeframe = payload.get("timeframe")
+        bars = _sort_bars_chronologically(
+            [
+                {
+                    **dict(item),
+                    **({"symbol": symbol} if symbol and not item.get("symbol") else {}),
+                    **({"timeframe": timeframe} if timeframe and not item.get("timeframe") else {}),
+                }
+                for item in payload.get("bars", [])
+                if isinstance(item, Mapping)
+            ]
+        )
         return {
             "type": "market_bars",
             "data": {
-                "symbol": payload.get("symbol"),
-                "timeframe": payload.get("timeframe"),
+                "symbol": symbol,
+                "timeframe": timeframe,
                 "bars": bars,
             },
             "meta": {
@@ -2948,8 +2960,8 @@ class StrategyStudioWorkflowEngine:
             "artifacts": {},
             "stats": {"rows": len(bars)},
             "bars": bars,
-            "symbol": payload.get("symbol"),
-            "timeframe": payload.get("timeframe"),
+            "symbol": symbol,
+            "timeframe": timeframe,
             "source": payload.get("source"),
         }
 
