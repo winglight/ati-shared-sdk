@@ -797,8 +797,15 @@ class MarketDataSubscriptionBootstrapper:
         metadata: Mapping[str, str] | None = None,
         channels: Mapping[str, str] | None = None,
         force_restart: bool = False,
+        replay_cached_request: bool = False,
     ) -> SubscriptionEnsureResult:
-        """Create or update a market data subscription."""
+        """Create or update a market data subscription.
+
+        ``replay_cached_request`` sends one idempotent start request even when
+        this helper already has a matching local record. Callers use it only
+        after observing stale data or in response to an explicit refresh; the
+        market-data service decides whether the underlying stream needs work.
+        """
 
         normalized_symbol = symbol.strip().upper()
         normalized_source = self._normalise_source(source)
@@ -834,7 +841,11 @@ class MarketDataSubscriptionBootstrapper:
                     )
 
             if record is not None:
-                if not increment_reference and not force_restart:
+                if (
+                    not increment_reference
+                    and not force_restart
+                    and not replay_cached_request
+                ):
                     return SubscriptionEnsureResult(
                         success=True,
                         subscription_id=record.subscription_id,
@@ -1087,6 +1098,40 @@ class MarketDataSubscriptionBootstrapper:
         """Fetch the current subscription list from the market-data service."""
 
         return await self._client.list_subscriptions()
+
+    async def fetch_latest_price(
+        self,
+        *,
+        symbol: str,
+        subscription_id: str | None = None,
+        force_refresh: bool = False,
+    ) -> Mapping[str, Any]:
+        """Fetch one latest-price payload, optionally forcing a broker snapshot."""
+
+        response = await self._client.fetch_latest_price(
+            symbol,
+            subscription_id=subscription_id,
+            snapshot=force_refresh,
+            force_refresh=force_refresh,
+        )
+        if hasattr(response, "model_dump"):
+            payload = response.model_dump(mode="json")
+            if isinstance(payload, Mapping):
+                result = dict(payload)
+                result.setdefault("symbol", symbol)
+                if subscription_id:
+                    result.setdefault("subscription_id", subscription_id)
+                return result
+        if isinstance(response, Mapping):
+            result = dict(response)
+            result.setdefault("symbol", symbol)
+            if subscription_id:
+                result.setdefault("subscription_id", subscription_id)
+            return result
+        raise MarketDataServiceResponseError(
+            500,
+            "Market data service returned an invalid latest-price payload",
+        )
 
     async def release_subscription(
         self,
