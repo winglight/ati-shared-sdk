@@ -13,6 +13,7 @@ import math
 import os
 from statistics import pstdev
 import traceback
+from types import CodeType
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -791,6 +792,8 @@ _DERIVED_EXPRESSION_FUNCTIONS = frozenset({"min", "max", "abs", "clamp", "highes
 class _CompiledDerivedFeature:
     name: str
     expression: str
+    tree: ast.Expression
+    arithmetic_code: CodeType | None
     dependencies: frozenset[str]
 
 
@@ -836,6 +839,72 @@ def _derived_expression_base_names(config: Mapping[str, Any]) -> set[str]:
     return names
 
 
+def _compile_derived_arithmetic_expression(tree: ast.Expression) -> CodeType | None:
+    """Compile the hot arithmetic-only subset after the full validator accepts it."""
+    allowed = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Name,
+        ast.Subscript,
+        ast.Constant,
+        ast.Load,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.UAdd,
+        ast.USub,
+    )
+    if any(not isinstance(node, allowed) for node in ast.walk(tree)):
+        return None
+
+    def history_offset(node: ast.AST) -> int | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return abs(node.value)
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, int)
+            and not isinstance(node.operand.value, bool)
+        ):
+            return abs(node.operand.value)
+        return None
+
+    def transform(node: ast.AST, at_index: ast.expr) -> ast.expr:
+        if isinstance(node, ast.Constant):
+            return ast.Constant(node.value)
+        if isinstance(node, ast.Name):
+            return ast.Call(
+                func=ast.Name(id="__value", ctx=ast.Load()),
+                args=[ast.Constant(node.id), at_index],
+                keywords=[],
+            )
+        if isinstance(node, ast.Subscript):
+            offset = history_offset(node.slice)
+            if offset is None:
+                raise ValueError("History offsets must be integer literals in derived expressions.")
+            return transform(
+                node.value,
+                ast.BinOp(left=at_index, op=ast.Sub(), right=ast.Constant(offset)),
+            )
+        if isinstance(node, ast.BinOp):
+            return ast.BinOp(
+                left=transform(node.left, at_index),
+                op=node.op,
+                right=transform(node.right, at_index),
+            )
+        if isinstance(node, ast.UnaryOp):
+            return ast.UnaryOp(op=node.op, operand=transform(node.operand, at_index))
+        raise ValueError("Unsupported arithmetic syntax in derived expression.")
+
+    optimized = ast.fix_missing_locations(
+        ast.Expression(body=transform(tree.body, ast.Name(id="__index", ctx=ast.Load())))
+    )
+    return compile(optimized, "<derived-feature>", "eval")
+
+
 def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDerivedFeature, ...]:
     derived = config.get("derivedFeatures")
     if not isinstance(derived, Mapping):
@@ -871,6 +940,7 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
         | {"bar"}
     )
     dependencies: dict[str, frozenset[str]] = {}
+    trees: dict[str, ast.Expression] = {}
     for feature_name, expression in expressions.items():
         try:
             tree = ast.parse(expression, mode="eval")
@@ -905,6 +975,7 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
                         "Only declared bar.<field> attributes are supported in derived expressions.",
                     )
         dependencies[feature_name] = frozenset(referenced_names & derived_names)
+        trees[feature_name] = tree
 
     ordered_names: list[str] = []
     visiting: set[str] = set()
@@ -941,6 +1012,8 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
         _CompiledDerivedFeature(
             name=name,
             expression=expressions[name],
+            tree=trees[name],
+            arithmetic_code=_compile_derived_arithmetic_expression(trees[name]),
             dependencies=dependencies[name],
         )
         for name in ordered_names
@@ -948,13 +1021,31 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
 
 
 def _evaluate_derived_feature_expression(
-    expression: str,
+    expression: str | ast.Expression | CodeType,
     values: Mapping[str, Any],
     *,
     series: Mapping[str, Sequence[Any]] | None = None,
     index: int | None = None,
 ) -> Any:
-    tree = ast.parse(expression, mode="eval")
+    if isinstance(expression, CodeType):
+        def compiled_value(name: str, at_index: int | None) -> Any:
+            if at_index is not None and series is not None:
+                items = series.get(name)
+                if items is not None:
+                    return items[at_index] if 0 <= at_index < len(items) else None
+            if name not in values:
+                raise ValueError(f"Unknown feature `{name}` in derived expression.")
+            return values[name]
+
+        try:
+            return eval(  # noqa: S307 - code is generated from the validated arithmetic-only AST above.
+                expression,
+                {"__builtins__": {}},
+                {"__value": compiled_value, "__index": index},
+            )
+        except (TypeError, ZeroDivisionError):
+            return None
+    tree = ast.parse(expression, mode="eval") if isinstance(expression, str) else expression
 
     def value_for_name(name: str, at_index: int | None) -> Any:
         if at_index is not None and series is not None:
@@ -3340,24 +3431,28 @@ class StrategyStudioWorkflowEngine:
                 raise RuntimeError(
                     f"Invalid derived feature `{exc.feature_name}` expression: {exc}"
                 ) from exc
+            expression_series = {
+                key: [row.get(key) for row in feature_rows]
+                for key in {key for row in feature_rows for key in row}
+            }
             for compiled_feature in compiled_derived_features:
                 feature_name = compiled_feature.name
-                expression_series = {
-                    key: [row.get(key) for row in feature_rows]
-                    for key in {key for row in feature_rows for key in row}
-                }
+                computed_series: list[Any] = []
                 for index, feature_row in enumerate(feature_rows):
                     try:
-                        feature_row[feature_name] = _evaluate_derived_feature_expression(
-                            compiled_feature.expression,
+                        value = _evaluate_derived_feature_expression(
+                            compiled_feature.arithmetic_code or compiled_feature.tree,
                             feature_row,
                             series=expression_series,
                             index=index,
                         )
+                        feature_row[feature_name] = value
+                        computed_series.append(value)
                     except (SyntaxError, TypeError, ValueError, ZeroDivisionError) as exc:
                         raise RuntimeError(
                             f"Invalid derived feature `{feature_name}` expression: {exc}"
                         ) from exc
+                expression_series[feature_name] = computed_series
             if feature_rows:
                 latest = dict(feature_rows[-1])
         return {
