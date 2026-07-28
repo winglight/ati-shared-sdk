@@ -601,17 +601,17 @@ def _extract_signal_rows(payload: Any) -> list[dict[str, Any]]:
     data = payload.get("data")
     if isinstance(data, Mapping):
         candidates.append(data)
-    signals: list[dict[str, Any]] = []
     for candidate in candidates:
         raw_signals = candidate.get("signals")
         if isinstance(raw_signals, Sequence) and not isinstance(raw_signals, (str, bytes)):
-            for item in raw_signals:
-                if isinstance(item, Mapping):
-                    signals.append(dict(item))
+            signals = [dict(item) for item in raw_signals if isinstance(item, Mapping)]
+            if signals:
+                return signals
+    for candidate in candidates:
         latest_signal = candidate.get("latestSignal")
-        if not signals and isinstance(latest_signal, Mapping):
-            signals.append(dict(latest_signal))
-    return signals
+        if isinstance(latest_signal, Mapping):
+            return [dict(latest_signal)]
+    return []
 
 
 def _extract_runtime_signal_rows(payload: Any) -> list[dict[str, Any]]:
@@ -621,21 +621,19 @@ def _extract_runtime_signal_rows(payload: Any) -> list[dict[str, Any]]:
     data = payload.get("data")
     if isinstance(data, Mapping):
         candidates.append(data)
-    signals: list[dict[str, Any]] = []
     saw_runtime_contract = False
     for candidate in candidates:
         if "runtimeSignals" in candidate or "latestSignal" in candidate:
             saw_runtime_contract = True
         raw_signals = candidate.get("runtimeSignals")
         if isinstance(raw_signals, Sequence) and not isinstance(raw_signals, (str, bytes)):
-            for item in raw_signals:
-                if isinstance(item, Mapping):
-                    signals.append(dict(item))
+            signals = [dict(item) for item in raw_signals if isinstance(item, Mapping)]
+            if signals:
+                return signals
+    for candidate in candidates:
         latest_signal = candidate.get("latestSignal")
-        if not signals and isinstance(latest_signal, Mapping):
-            signals.append(dict(latest_signal))
-    if signals:
-        return signals
+        if isinstance(latest_signal, Mapping):
+            return [dict(latest_signal)]
     if saw_runtime_contract:
         return []
     return _extract_signal_rows(payload)
@@ -4434,7 +4432,7 @@ class StrategyStudioWorkflowEngine:
             if context is not None
             else ""
         )
-        if runtime_mode == "backtest":
+        if runtime_mode in {"backtest", "research", "replay"}:
             passthrough_rows = _extract_signal_rows(decision)
             engine_name = str(decision_meta.get("engine") or "").strip()
             has_signal_rows_contract = False
@@ -4442,7 +4440,7 @@ class StrategyStudioWorkflowEngine:
                 has_signal_rows_contract = True
             if isinstance(data, Mapping) and "signals" in data:
                 has_signal_rows_contract = True
-            if engine_name == "signal_rule_engine_dsl_v1" and not has_signal_rows_contract:
+            if runtime_mode == "backtest" and engine_name == "signal_rule_engine_dsl_v1" and not has_signal_rows_contract:
                 raise RuntimeError(
                     "execution.trade_signal_batch expected vectorized signal rows from "
                     "decision.signal_rule_engine in backtest mode."

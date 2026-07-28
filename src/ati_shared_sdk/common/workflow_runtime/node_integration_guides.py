@@ -1,0 +1,132 @@
+"""Canonical UI and agent guidance for nodes that require coordinated wiring.
+
+The guide is deliberately data-only. Strategy Studio uses it to seed a safe
+downstream configuration, while Agents receives the same payload in
+``node_registry.json``. Adding another complex node should require one registry
+entry instead of separate frontend and prompt-specific instructions.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+
+_MARKET_REGIME_TREND_RULES: list[dict[str, Any]] = [
+    {
+        "id": "regime-long-trend-state",
+        "side": "long",
+        "left": {"type": "feature", "ref": "directionalityState"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": "TREND"},
+    },
+    {
+        "id": "regime-long-direction",
+        "side": "long",
+        "left": {"type": "feature", "ref": "trendDirection"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": "UP"},
+    },
+    {
+        "id": "regime-short-trend-state",
+        "side": "short",
+        "left": {"type": "feature", "ref": "directionalityState"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": "TREND"},
+    },
+    {
+        "id": "regime-short-direction",
+        "side": "short",
+        "left": {"type": "feature", "ref": "trendDirection"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": "DOWN"},
+    },
+]
+
+
+NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
+    "feature.market_regime_classifier": {
+        "schemaVersion": "node_integration_guide.v1",
+        "title": "Market Regime integration",
+        "titleZh": "Market Regime 节点设置方法",
+        "summary": (
+            "This node extracts its own indicators from market bars and emits a typed feature set. "
+            "Connecting it to a decision node is not enough: the decision node must contain rules "
+            "that reference this input alias."
+        ),
+        "summaryZh": (
+            "该节点直接从行情中提取内部指标并输出带类型的 feature set。仅完成连线不会让过滤器生效；"
+            "下游决策节点还必须包含引用该输入 alias 的规则。"
+        ),
+        "upstreamSteps": [
+            "Fan out the existing primary market-bars source to the primary input; do not duplicate the subscription.",
+            "Connect only genuinely different, closed higher-timeframe market-bars sources to contextFeatures.",
+            "Use $.data.bars for every market-bars edge. The classifier computes ATR, ADX, efficiency and volatility internally.",
+        ],
+        "upstreamStepsZh": [
+            "将现有主周期行情源同时连接到 primary，不要重复创建相同订阅。",
+            "仅将确实不同且已收盘的高周期行情源连接到 contextFeatures。",
+            "所有行情边使用 $.data.bars；ATR、ADX、效率和波动率由节点内部计算。",
+        ],
+        "outputFields": [
+            {"name": "marketRegime", "type": "enum", "values": ["RANGE_LOW_VOL", "TREND_LOW_VOL", "RANGE_HIGH_VOL", "TREND_HIGH_VOL", "UNKNOWN"]},
+            {"name": "trendDirection", "type": "enum", "values": ["UP", "DOWN", "NONE", "UNKNOWN"]},
+            {"name": "directionalityState", "type": "enum", "values": ["TREND", "RANGE", "UNKNOWN"]},
+            {"name": "volatilityState", "type": "enum", "values": ["HIGH", "LOW", "UNKNOWN"]},
+            {"name": "directionalityScore", "type": "number"},
+            {"name": "volatilityScore", "type": "number"},
+            {"name": "marketRegimeConfidence", "type": "number"},
+            {"name": "regimeChanged", "type": "boolean"},
+        ],
+        "downstreamIntegrations": [
+            {
+                "targetNodeType": "decision.signal_rule_engine",
+                "targetInputKey": "features",
+                "suggestedInputAlias": "regime",
+                "requiredTargetConfigVersion": "signal_rule_engine.dsl.v3",
+                "title": "Trend regime entry filter",
+                "titleZh": "趋势场景入场过滤器",
+                "description": (
+                    "The default group permits long entries only in an UP trend and short entries only "
+                    "in a DOWN trend. It is combined with the primary entry feature set using AND."
+                ),
+                "descriptionZh": (
+                    "默认规则仅在上涨趋势允许做多、下跌趋势允许做空，并通过 AND 与主入场 feature set 合并。"
+                ),
+                "defaultRuleGroup": {
+                    "entryCombine": "all",
+                    "entryRules": _MARKET_REGIME_TREND_RULES,
+                    "exitCombine": "any",
+                    "exitRules": [],
+                },
+                "targetConfigPatch": {
+                    "alignment": {"mode": "exact", "onMissing": "unknown"},
+                    "featureSetCombine": {"entry": "all", "exit": "any"},
+                    "unknownPolicy": "no_signal",
+                },
+                "customizationSteps": [
+                    "Edit the regime featureSets group in Signal Rule Engine; do not place these refs in another input alias.",
+                    "For a range strategy, replace directionalityState TREND with RANGE and remove directional UP/DOWN rules if they are not part of the strategy.",
+                    "Use volatilityState or marketRegime to include or exclude high-volatility entries. UNKNOWN should normally remain blocked.",
+                    "Keep at least one enabled entry or exit rule in every connected feature-set group.",
+                ],
+                "customizationStepsZh": [
+                    "在 Signal Rule Engine 的 regime featureSets 分组中修改规则；不要在其他输入 alias 中引用这些字段。",
+                    "震荡策略可将 directionalityState 的 TREND 改为 RANGE；若策略不要求方向则移除 UP/DOWN 条件。",
+                    "使用 volatilityState 或 marketRegime 控制高波动入场；通常应继续阻止 UNKNOWN。",
+                    "每个已连接的 feature-set 分组至少保留一条启用的入场或出场规则。",
+                ],
+            }
+        ],
+    }
+}
+
+
+def get_node_integration_guide(node_type: str) -> dict[str, Any] | None:
+    """Return an isolated guide payload for a registered node type."""
+
+    guide = NODE_INTEGRATION_GUIDES.get(str(node_type or "").strip())
+    return deepcopy(guide) if guide is not None else None
+
+
+__all__ = ["NODE_INTEGRATION_GUIDES", "get_node_integration_guide"]
