@@ -15,6 +15,8 @@ def test_workflow_generation_runtime_guard_covers_known_validator_failures() -> 
 
     assert "valid Python-style expression" in prompt
     assert "rsi, plusDi, and minusDi must be referenced directly" in prompt
+    assert "WMA is not a registered derived-feature function" in prompt
+    assert "a window named plusDI14 must use the expression 'plusDi'" in prompt
     assert "runtimeSpecs.riskSpec.enabled" in prompt
     assert "runtimeSpecs.eeSpec.enabled" in prompt
     assert "DSL v1/v2 accepts exactly one incoming features edge" in prompt
