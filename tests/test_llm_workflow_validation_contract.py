@@ -21,6 +21,13 @@ def test_workflow_generation_runtime_guard_covers_known_validator_failures() -> 
     assert "runtimeSpecs.eeSpec.enabled" in prompt
     assert "DSL v1/v2 accepts exactly one incoming features edge" in prompt
     assert "Multiple features edges require signal_rule_engine.dsl.v3" in prompt
+    research_template = next(
+        item
+        for item in _builtin_prompt_templates()
+        if item.module == "strategy_research_workflow"
+    )
+    assert "一旦存在多条 features 边" in research_template.template
+    assert "market_bars -> market_regime_classifier.primary/contextFeatures" in research_template.template
 
 
 def test_workflow_repair_has_dedicated_non_regeneration_template() -> None:

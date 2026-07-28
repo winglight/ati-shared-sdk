@@ -224,18 +224,24 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
     },
     "feature.market_regime_classifier": {
         "primary": {
-            "expectedObjectTypes": ["feature_set"],
-            "preferredFromPaths": ["$"],
-            "acceptedFromPaths": ["$", "$.data"],
-            "summary": "The primary-timeframe feature envelope defines output row cardinality.",
+            "expectedObjectTypes": ["market_bars", "feature_set"],
+            "preferredFromPaths": ["$.data.bars", "$"],
+            "acceptedFromPaths": ["$.data.bars", "$", "$.data"],
+            "summary": (
+                "Primary-timeframe market bars define output row cardinality. "
+                "Legacy feature envelopes remain accepted for existing workflows."
+            ),
         },
         "contextFeatures": {
-            "expectedObjectTypes": ["feature_set"],
-            "preferredFromPaths": ["$"],
-            "acceptedFromPaths": ["$", "$.data"],
+            "expectedObjectTypes": ["market_bars", "feature_set"],
+            "preferredFromPaths": ["$.data.bars", "$"],
+            "acceptedFromPaths": ["$.data.bars", "$", "$.data"],
             "allowMultiple": True,
             "maxConnections": 4,
-            "summary": "Optional closed higher-timeframe feature envelopes aligned causally backward.",
+            "summary": (
+                "Optional closed higher-timeframe market bars aligned causally backward. "
+                "Legacy feature envelopes remain accepted for existing workflows."
+            ),
         },
     },
     "decision.signal_rule_engine": {
@@ -628,6 +634,7 @@ class StrategyStudioWorkflowEdge(BaseModel):
     to_node_id: str = Field(alias="toNodeId")
     to_input_key: str = Field(alias="toInputKey")
     to_input_alias: str | None = Field(default=None, alias="toInputAlias")
+    to_input_handle: str | None = Field(default=None, alias="toInputHandle")
     from_path: str = Field(default="$", alias="fromPath")
 
     @model_validator(mode="after")

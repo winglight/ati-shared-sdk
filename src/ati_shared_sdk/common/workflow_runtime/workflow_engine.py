@@ -3660,13 +3660,13 @@ class StrategyStudioWorkflowEngine:
         context: WorkflowExecutionContext,
     ) -> dict[str, Any]:
         primary = inputs.get("primary")
-        primary_rows = self._extract_feature_rows(primary)
+        primary_rows = self._extract_market_regime_rows(primary)
         if not primary_rows:
-            raise RuntimeError("feature.market_regime_classifier requires non-empty primary feature rows.")
+            raise RuntimeError("feature.market_regime_classifier requires non-empty primary market bars.")
         contexts_by_alias = inputs.get("contextFeaturesByAlias")
         if isinstance(contexts_by_alias, Mapping):
             context_rows = {
-                str(alias): self._extract_feature_rows(item)
+                str(alias): self._extract_market_regime_rows(item)
                 for alias, item in contexts_by_alias.items()
             }
         else:
@@ -3675,11 +3675,11 @@ class StrategyStudioWorkflowEngine:
                 single = inputs.get("contextFeatures")
                 raw_contexts = [single] if single is not None else []
             context_rows = {
-                f"context_{index}": self._extract_feature_rows(item)
+                f"context_{index}": self._extract_market_regime_rows(item)
                 for index, item in enumerate(raw_contexts)
             }
         if any(not rows for rows in context_rows.values()):
-            raise RuntimeError("feature.market_regime_classifier context feature rows must be non-empty.")
+            raise RuntimeError("feature.market_regime_classifier context market bars must be non-empty.")
         checkpoints = context.variables.get("marketRegimeCheckpoints")
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
         result = evaluate_market_regime_series(
@@ -3717,6 +3717,32 @@ class StrategyStudioWorkflowEngine:
             },
             "stats": result.stats,
         }
+
+    def _extract_market_regime_rows(self, payload: Any) -> list[dict[str, Any]]:
+        """Accept direct market-bar inputs while preserving legacy feature envelopes."""
+        rows = self._extract_feature_rows(payload)
+        if rows:
+            return rows
+        bars = self._extract_bars_rows(payload)
+        if not bars:
+            return []
+        symbol: Any = None
+        timeframe: Any = None
+        if isinstance(payload, Mapping):
+            data = payload.get("data")
+            symbol = payload.get("symbol")
+            timeframe = payload.get("timeframe")
+            if isinstance(data, Mapping):
+                symbol = data.get("symbol") or symbol
+                timeframe = data.get("timeframe") or timeframe
+        return [
+            {
+                **row,
+                **({"symbol": symbol} if symbol and not row.get("symbol") else {}),
+                **({"timeframe": timeframe} if timeframe and not row.get("timeframe") else {}),
+            }
+            for row in bars
+        ]
 
     @staticmethod
     def _indicator_config_from_features(features: Any) -> Mapping[str, Any]:
