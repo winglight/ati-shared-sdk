@@ -317,10 +317,11 @@ def build_minimal_risk_management_spec(
 def build_default_order_spec(*, workflow_id: str | None = None, strategy_id: str | None = None) -> dict[str, Any]:
     spec = {
         "schemaVersion": "order.v2",
+        "templateId": "order_template.market",
         "enabled": True,
-        "mode": "paper_or_research_only",
+        "mode": "live_only",
         "defaults": {
-            "orderType": "limit",
+            "orderType": "market",
             "timeInForce": "DAY",
             "allowLiveOrders": False,
             "requiresHumanReview": True,
@@ -330,9 +331,17 @@ def build_default_order_spec(*, workflow_id: str | None = None, strategy_id: str
             "brokerSupportsStopOrders": False,
             "brokerSupportsTakeProfitOrders": False,
         },
-        "riskGuards": {"maxSlippageTicks": 1, "rejectIfStaleQuoteSeconds": 10},
+        "entry": {
+            "mode": "MARKET",
+            "fallback": "REJECT_IF_NO_PRICE",
+        },
+        "exit": {
+            "mode": "MARKET",
+            "fallback": "REJECT_IF_NO_PRICE",
+        },
+        "riskGuards": {"maxSlippageTicks": 0, "rejectIfStaleQuoteSeconds": 5},
         "exitProtection": {
-            "enabled": True,
+            "enabled": False,
             "scope": "strategy_symbol_position",
             "tickSize": 0.25,
             "trigger": {
