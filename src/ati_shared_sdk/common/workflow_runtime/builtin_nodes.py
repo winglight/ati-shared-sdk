@@ -207,7 +207,27 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                             "id": {"type": "string"},
                             "name": {
                                 "type": "string",
-                                "enum": ["atr", "bullish_bearish_candle_volume_ratio", "ema", "weighted_quadratic_regression"],
+                                "enum": [
+                                    "atr",
+                                    "bullish_bearish_candle_volume_ratio",
+                                    "ema",
+                                    "session_vwap",
+                                    "weighted_quadratic_regression",
+                                ],
+                            },
+                            "priceSource": {
+                                "type": "string",
+                                "enum": ["hlc3", "close"],
+                                "description": "Price source for session_vwap.",
+                            },
+                            "sessionTimezone": {
+                                "type": "string",
+                                "description": "IANA timezone used to determine session_vwap reset boundaries.",
+                            },
+                            "resetTime": {
+                                "type": "string",
+                                "pattern": "^\\d{2}:\\d{2}:\\d{2}$",
+                                "description": "Local HH:MM:SS at which session_vwap cumulative state resets.",
                             },
                             "outputs": {
                                 "type": "array",

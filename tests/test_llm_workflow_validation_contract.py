@@ -76,6 +76,10 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         for item in contract["knownFailurePrevention"]
     }
     assert {
+        "vwap_misclassified_as_unavailable",
+        "cvd_proxy_semantic_substitution",
+        "runtime_spec_rule_rejected_as_graph_capability",
+        "empty_workflow_refusal_accepted_as_graph",
         "risk_or_ee_owner_conflict",
         "identity_only_spec_stub",
         "empty_node_config_projection",
@@ -96,6 +100,18 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "state_machine_bare_export_variable"
     ]
     assert contract["output"]["shape"]["workflow"]
+    assert (
+        contract["output"]["failureShape"]["error"]["code"]
+        == "workflow_platform_capability_unsupported"
+    )
     assert contract["rules"]["generationDefaults"][1].endswith(
         "minimal Risk template."
     )
+    capability_rules = " ".join(contract["rules"]["assetAndDataCapabilities"])
+    indicator_rules = " ".join(contract["rules"]["indicatorExpressions"])
+    assert "VWAP is available from OHLCV bars" in capability_rules
+    assert "DOM cumulative OFI" in capability_rules
+    assert "name=session_vwap" in indicator_rules
+    runtime_rules = " ".join(contract["rules"]["runtimeSpecResponsibility"])
+    assert "union of graph nodes" in runtime_rules
+    assert "partial coverage" in runtime_rules
