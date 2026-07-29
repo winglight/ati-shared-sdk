@@ -61,3 +61,28 @@ def test_state_machine_rejects_unknown_pseudo_dsl_fields(mutate, expected_path: 
 
     assert exc_info.value.code == "state_machine_unknown_field"
     assert exc_info.value.path == expected_path
+
+
+def test_state_machine_rejects_bare_parameter_reference() -> None:
+    config = _valid_config()
+    config["parameters"] = {"threshold": 10}
+    config["machines"][0]["transitions"][0]["when"] = "close > threshold"
+
+    with pytest.raises(StateMachineError) as exc_info:
+        compile_state_machine_config(config)
+
+    assert exc_info.value.code == "state_machine_parameter_reference_invalid"
+    assert exc_info.value.path == "config.machines[0].transitions[0].when"
+    assert "parameters.threshold" in str(exc_info.value)
+
+
+def test_state_machine_rejects_bare_machine_variable_export() -> None:
+    config = _valid_config()
+    config["exports"] = {"entry_price": "entry_price"}
+
+    with pytest.raises(StateMachineError) as exc_info:
+        compile_state_machine_config(config)
+
+    assert exc_info.value.code == "state_machine_export_reference_invalid"
+    assert exc_info.value.path == "config.exports.entry_price"
+    assert "machine.<machineId>.variables" in str(exc_info.value)

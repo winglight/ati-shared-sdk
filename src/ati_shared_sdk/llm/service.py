@@ -117,6 +117,14 @@ Trail ATR semantics (mandatory): The standard trail_atr_rr template enables only
 Trail ATR 语义（必须遵守）：标准 trail_atr_rr 模板只启用 trailingStop，参数为 activateAtRR=0、atrMultiple=1、riskRatio=2，从开仓起立即由该规则计算 SL/TP；SL 距离 = ATR × atrMultiple，TP 距离 = ATR × atrMultiple × riskRatio，追踪 SL 按有利价格水位单调收紧，追踪 TP 以最新价格为基准随价格上下更新。只有 activateAtRR>0 的自定义规则才使用两阶段模式，并要求独立 hardStop 定义 initialR。每条规则的 params 都是局部作用域，禁止读取兄弟规则的 params 作为默认值、缺失值回退或推导来源；只有规范明确声明的 RR 规则可以读取运行时 initialR。
 """.strip(),
 }
+_ATTACHMENT_GOVERNED_WORKFLOW_MODULES = frozenset(
+    {
+        "agents_strategy_studio_v2_workflow_generation",
+        "agents_strategy_studio_v2_workflow_repair",
+        "agents_strategy_studio_v2_workflow_revision",
+        "strategy_research_workflow",
+    }
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -301,61 +309,42 @@ class LlmPromptTemplate:
 
 def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
     workflow_generation_template = """
-你是 Strategy Studio SPEC V2 Workflow 生成器。只返回一个可由 JSON.parse 解析的 JSON object，禁止 Markdown、代码围栏和解释文字。
+用户输入：
+{{latest_user_request}}
 
-用户需求：{{latest_user_request}}
-目标 workflow：{{target_workflow_id}} / {{target_workflow_name}}
+目标 Workflow：
+- workflowId: {{target_workflow_id}}
+- name: {{target_workflow_name}}
+
 附件说明：
-{{workflow_generation_attachment_purpose}}
+{{attachment_context_hint}}
 
-生成约束：
-{{workflow_generation_hint}}
-
-若使用 feature.state_machine，必须逐字段遵循 node_registry.json 的封闭 configSchema。不得生成
-states/actions/events 或 reset_all_stores、emit_long_entry 等伪字段/伪操作；每个 transition 必须有唯一 id，
-stores 的每个值必须是含 maxItems>=1 的对象，标量状态放 variables。表达式仅可使用注册函数
-shift、rolling_min、rolling_max、rolling_median、rolling_sum、rolling_count、rolling_any、rolling_all、
-bars_since、value_when、cumulative_count、min、max、abs、round，禁止 clamp。只要存在启用的 state machine，
-workflow 就必须同时输出 node_registry.json 中 requiredWorkflowRuntimeSemantics 给出的完整 canonical
-runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
-
-顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，不得改写或展示为业务配置。内部 ruleId 必须是稳定、可读的业务语义标识：Risk 规则使用 canonical type（例如 daily_trade_limit），EE 规则使用具体语义（例如 hard_stop.fixed_points、take_profit.rr）；禁止为内部规则生成 UUID。解析器和 Runner 仍以 type + params 决定行为，ruleId 用于人类识别、引用和追踪。
-Order Spec 仅用于真实交易环境中的滑点控制，Run Workflow、Backtest 和 Simulation 均不得读取或应用它。只允许三种模板语义：默认 order_template.market（市价单，优先成交）、order_template.marketable_limit（接近盘口的可成交限价单，在价格上限内追价）和 order_template.passive（被动挂单，不追价并允许不成交）。next_bar_open 等历史成交模型属于 Backtest/Simulation 任务请求，不属于 Order Spec，也不属于 Exit Engine。
-simulationSpec 只配置实际执行字段：enabled、可选 targets.targetSignalsPerDay，以及可选 runtime.mode/thresholds/degrade 下单前保护。历史/反事实阶段、行情窗口、手续费、滑点及 Risk/EE 由 Run Simulation 请求模板与阶段决定；禁止生成 profiles、profileId、defaultProfileId、executionModel 或 Runtime Links。
-
-如生成标准 Trail ATR EE，只启用 trailingStop，并设置 activateAtRR=0、atrMultiple=1、riskRatio=2，使其从开仓起立即计算动态 SL/TP。追踪 TP 以最新价格为基准更新。只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
-
-node_registry.json 是节点功能、输出字段及上下游协同配置的权威来源。凡节点含 integrationGuide，必须同时遵循 upstreamSteps 和匹配的 downstreamIntegrations：按其连接方式设置 edge，并把 requiredTargetConfigVersion、targetConfigPatch、suggestedInputAlias 与 defaultRuleGroup 写入下游节点。默认规则是可编辑起点，不得覆盖已有用户规则；不得创建只有连线、没有任何启用规则的空 feature-set 分组。
+执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     workflow_revision_template = """
-你是 Strategy Studio SPEC V2 Workflow 修改器。只返回一个可由 JSON.parse 解析的 JSON object，禁止 Markdown、代码围栏和解释文字。
+用户输入：
+{{latest_user_request}}
 
-用户需求：{{latest_user_request}}
-修改目标：{{target_workflow_id}}
-修改范围：{{workflow_revision_goal_hint}}
-附件：{{attachment_context_hint}}
+目标 Workflow：
+- workflowId: {{target_workflow_id}}
 
-修改约束：
-{{revision_generation_hint}}
+附件说明：
+{{attachment_context_hint}}
 
-顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，修改时必须原样保留。内部 ruleId 必须保留或使用稳定、可读的业务语义标识：Risk 规则使用 canonical type，EE 规则使用具体语义；禁止把内部 ruleId 改成 UUID。解析器和 Runner 仍以 type + params 决定行为。
-Order Spec 仅用于真实交易环境中的滑点控制，Run Workflow、Backtest 和 Simulation 均不得读取或应用它。只允许三种模板语义：默认 order_template.market（市价单）、order_template.marketable_limit（有价格上限的可成交限价单）和 order_template.passive（不追价、允许不成交的被动挂单）。next_bar_open 等历史成交模型属于 Backtest/Simulation 任务请求，不属于 Order Spec 或 Exit Engine。
-修改 simulationSpec 时只使用实际执行字段 enabled、可选 targets.targetSignalsPerDay、可选 runtime.mode/thresholds/degrade。不得添加 profiles/profileId/defaultProfileId/executionModel/Runtime Links；批量 Simulation 的阶段、行情、费用、滑点和 Risk/EE 由任务请求配置。
-
-标准 Trail ATR 只启用 trailingStop，使用 activateAtRR=0、atrMultiple=1、riskRatio=2 并从开仓起立即计算动态 SL/TP；只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。追踪 TP 以最新价格为基准动态更新。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
-
-node_registry.json 是节点功能、输出字段及上下游协同配置的权威来源。修改复杂节点或其连接时，必须读取该节点的 integrationGuide，并应用匹配 downstreamIntegrations 中的版本、alias、targetConfigPatch 和 defaultRuleGroup；仅在对应规则组尚无用户规则时使用默认规则，绝不能留下“已连接但无启用规则”的空分组。
+执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     workflow_repair_template = """
-你是 Strategy Studio SPEC V2 Workflow 校验修复器。只返回一个可由 JSON.parse 解析的完整 Workflow JSON object，禁止 Markdown、代码围栏和解释文字。
+用户输入：
+{{latest_user_request}}
 
-待修复 Workflow：invalid_workflow.json
-结构化校验错误：validation_errors.json
-权威约束：workflow_schema.llm.json 与 node_registry.json
+目标 Workflow：
+- workflowId: {{target_workflow_id}}
+- name: {{target_workflow_name}}
 
-只修复 validation_errors.json 列出的错误及其必要依赖，保留 workflowId、name、策略意图和未受影响的业务逻辑。
-必须返回完整 Workflow，不返回 patch；不得从 Strategy Intent 重新生成另一套策略。
-如错误涉及复杂节点的上下游连接或规则，必须以 node_registry.json 的 integrationGuide 为准补齐匹配的连接、版本、alias 和默认规则，同时保留已有用户规则。
+附件说明：
+{{attachment_context_hint}}
+
+执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     research_evaluation_template = """
 你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
@@ -387,23 +376,17 @@ node_registry.json 是节点功能、输出字段及上下游协同配置的权�
 JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含未转义的真实换行，strategySummary/reasoningSummary 保持单行；字符串内部双引号必须写成 \"。
 """.strip()
     research_workflow_template = """
-你是 Strategy Studio SPEC V2 workflow 生成器。只返回一个 JSON object，顶层 key 是 workflow，禁止 Markdown 和解释文字。
+用户输入：
+{{latest_user_request}}
 
-任务：根据 idea.json/evaluation.json 生成一个最小、可发布、矢量化的 research workflow 图。后端会补齐 runtimeSpecs、simulationSpec、workflowConfig 等协议默认字段。
+目标 Workflow：
+- workflowId: {{target_workflow_id}}
+- name: {{target_workflow_name}}
 
-必须满足：
-1. workflow.workflowId 必须等于 {{workflowId}}；workflow.name 使用 {{workflowName}}。
-2. 必须使用 baseline_workflow_contract.json 中的 executionProfile.symbol、executionProfile.timeframe、universeSpec.primaryTimeframe 和 dataSubscriptionSpec。不要改 symbol/timeframe。
-3. nodes 必须至少包含四个 enabled 节点：source.market_bars、feature.indicator_pack、decision.signal_rule_engine、execution.trade_signal_batch。
-4. source.market_bars 节点 config.symbol/config.timeframe 必须与 executionProfile 完全一致。
-5. feature.indicator_pack 从 market_bars 接收 bars 输入，输出 features。
-6. decision.signal_rule_engine 必须接收 features 输入。只有一条 features 边时可使用 signal_rule_engine.dsl.v1，并包含 direction、combine、entryRules、exitRules；一旦存在多条 features 边（包括增加 feature.market_regime_classifier 过滤分支），必须使用 signal_rule_engine.dsl.v3，并完整生成 anchorInput、alignment、featureSets、featureSetCombine、unknownPolicy，每条 features 边必须有唯一 toInputAlias 且与 featureSets[].inputAlias 一一对应。entryRules 或 featureSets 中必须至少包含一个 enabled 不为 false 的机器可执行 DSL 规则；规则包含 id、left、operator，并在非一元 operator 时包含 right；feature operand 必须写成 {"type":"feature","ref":"featureName"}，不得使用 key/name；featureName 必须是内置 feature，或在对应上游 feature_set 中明确声明的输出；bar operand 使用 {"type":"bar","field":"close"}；constant operand 使用 {"type":"constant","value":4}；operator 支持 gt/gte/lt/lte/eq/neq/crosses_above/crosses_below/rising/falling/is_true/is_false；只使用附件允许的节点，不让 logic/notes 参与执行。
-7. execution.trade_signal_batch 必须从 decision.signal_rule_engine 接收 decision 输入。
-8. edges 必须使用字段 fromNodeId、toNodeId、toInputKey、fromPath。market_bars -> indicator_pack 使用 toInputKey=bars、fromPath=$.data.bars；market_bars -> market_regime_classifier.primary/contextFeatures 也使用 fromPath=$.data.bars，由 classifier 内部提取指标；indicator_pack/market_regime_classifier -> signal_rule_engine 使用 toInputKey=features、fromPath=$；signal_rule_engine -> trade_signal_batch 使用 toInputKey=decision、fromPath=$。
-9. outputNodeId 必须指向 execution.trade_signal_batch 节点；outputContract.type 必须是 trade_signal_batch，publishable 必须是 true。
-10. 对 node_registry.json 中含 integrationGuide 的节点，必须按 upstreamSteps 连接上游，并按匹配的 downstreamIntegrations 填写下游版本、alias、targetConfigPatch 和 defaultRuleGroup；默认规则是用户后续修改的起点，不得生成已连接但没有启用规则的 feature-set 分组。
-11. 如输出 simulationSpec，只能使用 enabled、可选 targets.targetSignalsPerDay、可选 runtime.mode/thresholds/degrade；不得生成 profiles/profileId/defaultProfileId/executionModel/Runtime Links。历史/反事实阶段、行情、手续费、滑点和 Runtime Specs 由 Run Simulation 请求决定。
-12. JSON 必须能被 JSON.parse 直接解析；JSON 字段名使用结构性双引号，但 key 名称和字符串 value 的内容避免双引号，必要时改用单引号或改写文本；字符串保持单行。
+附件说明：
+{{attachment_context_hint}}
+
+执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     backtest_evaluation_template = """
 You diagnose an Algo Trader Intelligence Strategy backtest after deterministic Report and optional Monte Carlo analysis. Return exactly one JSON object; do not use Markdown.
@@ -536,7 +519,7 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             name="Strategy Studio V2 Workflow Generation Default",
             template=workflow_generation_template,
             description="Generate a Strategy Studio V2 workflow with canonical runtime contracts.",
-            output_schema_hint="JSON object containing workflow.",
+            output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-revision-default",
@@ -545,7 +528,7 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             name="Strategy Studio V2 Workflow Revision Default",
             template=workflow_revision_template,
             description="Revise a Strategy Studio V2 workflow using attachment-governed patch semantics.",
-            output_schema_hint="JSON object containing workflowPatch or workflow.",
+            output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-repair-default",
@@ -554,7 +537,7 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             name="Strategy Studio V2 Workflow Validation Repair Default",
             template=workflow_repair_template,
             description="Repair a validator-rejected Workflow without regenerating its strategy.",
-            output_schema_hint="Complete corrected Workflow JSON object.",
+            output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
             id="strategy-research-evaluation-default",
@@ -572,7 +555,7 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             name="Strategy Research Workflow Default",
             template=research_workflow_template,
             description="Default Strategy Studio SPEC V2 workflow generation prompt.",
-            output_schema_hint="JSON object with workflow containing a publishable vectorized SPEC V2 trade_signal_batch graph.",
+            output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
             id="strategy-backtest-evaluation-default",
@@ -1917,12 +1900,14 @@ def apply_module_output_guard(
     """Append non-negotiable output rules for modules with strict JSON responses.
 
     Prompt templates are database-managed and may be edited independently of the
-    running service. Keeping this guard at render time makes the JSON safety rule
-    effective for every active strict-JSON template, including older records.
+    running service. Workflow generation/revision/repair modules are intentionally
+    excluded because their single attached contract owns output and validation rules.
     """
 
     normalized_module = str(module or "").strip().lower()
     normalized_prompt = str(prompt or "").strip()
+    if normalized_module in _ATTACHMENT_GOVERNED_WORKFLOW_MODULES:
+        return prompt
     user_language = _resolve_prompt_language(variables)
     instructions: list[str] = []
     if normalized_module in _STRICT_JSON_OUTPUT_MODULES:
