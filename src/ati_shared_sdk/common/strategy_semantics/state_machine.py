@@ -49,6 +49,26 @@ def _reject_unknown_fields(
         )
 
 
+def _reject_bare_parameter_references(
+    expression: CompiledExpression,
+    parameter_names: frozenset[str],
+    *,
+    path: str,
+    machine_id: str | None = None,
+    transition_id: str | None = None,
+) -> None:
+    bare_parameters = sorted(expression.names & parameter_names)
+    if bare_parameters:
+        name = bare_parameters[0]
+        raise StateMachineError(
+            f"State-machine parameter '{name}' must be referenced as 'parameters.{name}'.",
+            code="state_machine_parameter_reference_invalid",
+            path=path,
+            machine_id=machine_id,
+            transition_id=transition_id,
+        )
+
+
 @dataclass(frozen=True)
 class CompiledTransition:
     transition_id: str
@@ -101,7 +121,14 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
     for key, expected in required.items():
         if evaluation.get(key, expected) != expected:
             raise StateMachineError(f"Unsupported evaluation policy for {key}.", code="state_machine_policy_invalid", path=f"config.evaluation.{key}")
+    parameter_names = frozenset(str(name) for name in dict(config.get("parameters") or {}))
     windows = compile_window_program(config.get("windows") or {})
+    for name, expression in windows.outputs.items():
+        _reject_bare_parameter_references(
+            expression,
+            parameter_names,
+            path=f"config.windows.{name}",
+        )
     machines: list[CompiledMachine] = []
     seen_machine_ids: set[str] = set()
     for machine_index, raw_machine in enumerate(config.get("machines") or []):
@@ -156,20 +183,67 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
                 str(name): compile_expression(str(expression), path=f"{transition_path}.set.{name}")
                 for name, expression in dict(raw_transition.get("set") or {}).items()
             }
+            condition = compile_expression(
+                str(raw_transition.get("when") or "False"),
+                path=f"{transition_path}.when",
+            )
+            _reject_bare_parameter_references(
+                condition,
+                parameter_names,
+                path=f"{transition_path}.when",
+                machine_id=machine_id,
+                transition_id=transition_id,
+            )
+            for name, expression in assignments.items():
+                _reject_bare_parameter_references(
+                    expression,
+                    parameter_names,
+                    path=f"{transition_path}.set.{name}",
+                    machine_id=machine_id,
+                    transition_id=transition_id,
+                )
             unknown = set(assignments) - set(variables)
             if unknown:
                 raise StateMachineError(f"Unknown variables: {', '.join(sorted(unknown))}", code="state_machine_unknown_variable", path=f"{transition_path}.set", machine_id=machine_id, transition_id=transition_id)
             transitions.append(CompiledTransition(
                 transition_id=transition_id, from_states=from_states, to_state=str(raw_transition.get("to") or ""),
                 priority=int(raw_transition.get("priority", 0)), declaration_index=transition_index,
-                when=compile_expression(str(raw_transition.get("when") or "False"), path=f"{transition_path}.when"), assignments=assignments,
-                store_ops=tuple(_compile_store_ops(raw_transition.get("storeOps") or [], stores, transition_path, machine_id, transition_id)),
+                when=condition, assignments=assignments,
+                store_ops=tuple(
+                    _compile_store_ops(
+                        raw_transition.get("storeOps") or [],
+                        stores,
+                        transition_path,
+                        machine_id,
+                        transition_id,
+                        parameter_names,
+                    )
+                ),
             ))
         machines.append(CompiledMachine(
             machine_id=machine_id, initial_state=str(raw_machine.get("initialState") or "IDLE"), variables=variables, stores=stores,
             transitions=tuple(sorted(transitions, key=lambda item: (-item.priority, item.declaration_index))),
         ))
     exports = {str(name): compile_expression(str(expression), path=f"config.exports.{name}") for name, expression in dict(config.get("exports") or {}).items()}
+    machine_variable_names = frozenset(
+        str(name)
+        for machine in machines
+        for name in machine.variables
+    )
+    for name, expression in exports.items():
+        path = f"config.exports.{name}"
+        _reject_bare_parameter_references(expression, parameter_names, path=path)
+        bare_machine_variables = sorted(expression.names & machine_variable_names)
+        if bare_machine_variables:
+            variable_name = bare_machine_variables[0]
+            raise StateMachineError(
+                (
+                    f"State-machine variable '{variable_name}' is not available at export scope; "
+                    "reference it through 'machine.<machineId>.variables'."
+                ),
+                code="state_machine_export_reference_invalid",
+                path=path,
+            )
     canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     lookback = max([windows.required_lookback, *(item.when.required_lookback for machine in machines for item in machine.transitions)], default=0)
     return CompiledStateMachineProgram(
@@ -269,7 +343,14 @@ def _machine_environment(state: Mapping[str, Mapping[str, Any]]) -> dict[str, An
     return {machine_id: {**dict(value), "variables": dict(value.get("variables") or {}), "stores": dict(value.get("stores") or {}), **dict(value.get("variables") or {})} for machine_id, value in state.items()}
 
 
-def _compile_store_ops(raw_ops: Any, stores: Mapping[str, Any], path: str, machine_id: str, transition_id: str) -> list[Mapping[str, Any]]:
+def _compile_store_ops(
+    raw_ops: Any,
+    stores: Mapping[str, Any],
+    path: str,
+    machine_id: str,
+    transition_id: str,
+    parameter_names: frozenset[str],
+) -> list[Mapping[str, Any]]:
     if not isinstance(raw_ops, Sequence) or isinstance(raw_ops, (str, bytes)):
         raise StateMachineError("storeOps must be an array.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps", machine_id=machine_id, transition_id=transition_id)
     compiled: list[Mapping[str, Any]] = []
@@ -288,8 +369,24 @@ def _compile_store_ops(raw_ops: Any, stores: Mapping[str, Any], path: str, machi
         if store_name not in stores or operation not in {"insert", "remove", "remove_where", "clear", "mark"}:
             raise StateMachineError("Unknown store or operation.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps[{index}]", machine_id=machine_id, transition_id=transition_id)
         item = dict(raw)
-        if "value" in item and isinstance(item["value"], str): item["value"] = compile_expression(item["value"], path=f"{path}.storeOps[{index}].value")
-        if "when" in item and isinstance(item["when"], str): item["when"] = compile_expression(item["when"], path=f"{path}.storeOps[{index}].when")
+        if "value" in item and isinstance(item["value"], str):
+            item["value"] = compile_expression(item["value"], path=f"{path}.storeOps[{index}].value")
+            _reject_bare_parameter_references(
+                item["value"],
+                parameter_names,
+                path=f"{path}.storeOps[{index}].value",
+                machine_id=machine_id,
+                transition_id=transition_id,
+            )
+        if "when" in item and isinstance(item["when"], str):
+            item["when"] = compile_expression(item["when"], path=f"{path}.storeOps[{index}].when")
+            _reject_bare_parameter_references(
+                item["when"],
+                parameter_names,
+                path=f"{path}.storeOps[{index}].when",
+                machine_id=machine_id,
+                transition_id=transition_id,
+            )
         compiled.append(item)
     return compiled
 

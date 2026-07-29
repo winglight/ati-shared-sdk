@@ -1,0 +1,248 @@
+"""Canonical attachment contract for Workflow-generating LLM tasks."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+
+WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-29.1"
+WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
+
+
+def build_workflow_llm_contract(
+    *,
+    operation: str,
+    target_workflow_id: str,
+    target_workflow_name: str,
+    workflow_schema: Mapping[str, Any] | None,
+    node_registry: Sequence[Mapping[str, Any]] | None,
+    input_attachment_roles: Mapping[str, str],
+    goal: str | None = None,
+    specialized_contracts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the single normative attachment used by every Workflow LLM path."""
+    normalized_operation = str(operation or "").strip().lower()
+    if normalized_operation not in {"generate", "revise", "repair", "research_generate"}:
+        raise ValueError(f"Unsupported Workflow LLM operation: {operation}")
+
+    output_contracts: dict[str, dict[str, Any]] = {
+        "generate": {
+            "shape": {
+                "workflow": "<complete generated Workflow core graph>",
+                "summary": "<single-line summary>",
+                "changeSummary": ["<single-line change>"],
+            },
+            "workflowMode": "new_core_graph",
+            "workflowId": target_workflow_id,
+            "workflowName": target_workflow_name,
+        },
+        "research_generate": {
+            "shape": {
+                "workflow": "<complete generated Workflow>",
+            },
+            "workflowMode": "new_research_workflow",
+            "workflowId": target_workflow_id,
+            "workflowName": target_workflow_name,
+        },
+        "revise": {
+            "shape": {
+                "patch": "<changed fields only>",
+                "summary": "<single-line summary>",
+                "changeSummary": ["<single-line change>"],
+                "migrationDiff": {
+                    "changedPaths": ["<JSON path>"],
+                    "warnings": ["<single-line warning>"],
+                    "requiresReview": True,
+                },
+            },
+            "workflowMode": "patch_existing",
+            "mergeSemantics": {
+                "objects": "recursive_merge",
+                "nodes": "merge_by_nodeId",
+                "edges": "merge_by_fromNodeId_toNodeId_toInputKey",
+                "delete": "set _delete=true",
+                "unchangedFields": "omit",
+            },
+        },
+        "repair": {
+            "shape": "<complete corrected Workflow JSON object>",
+            "workflowMode": "repair_validation_errors_only",
+            "preserve": [
+                "workflowId",
+                "name",
+                "strategy intent",
+                "unaffected business logic",
+            ],
+        },
+    }
+
+    return {
+        "contractId": WORKFLOW_LLM_CONTRACT_ID,
+        "contractVersion": WORKFLOW_LLM_CONTRACT_VERSION,
+        "authority": (
+            "This file is the single normative source for output format, Workflow schema, "
+            "node/edge contracts, DSL rules, runtime-spec ownership, and repair constraints. "
+            "Other attachments contain task facts only."
+        ),
+        "operation": normalized_operation,
+        "goal": goal,
+        "target": {
+            "workflowId": target_workflow_id,
+            "workflowName": target_workflow_name,
+        },
+        "inputAttachments": dict(input_attachment_roles),
+        "output": {
+            "serialization": "one JSON object parseable by JSON.parse",
+            "markdown": False,
+            "codeFence": False,
+            "naturalLanguageWrapper": False,
+            "strings": "single-line; escape JSON characters normally",
+            **output_contracts[normalized_operation],
+        },
+        "workflowSchema": dict(workflow_schema or {}),
+        "nodeRegistry": [dict(item) for item in (node_registry or [])],
+        "rules": _workflow_rules(),
+        "knownFailurePrevention": _known_failure_prevention(),
+        "specializedContracts": dict(specialized_contracts or {}),
+        "validationPolicy": {
+            "backendValidatorIsAuthoritative": True,
+            "unknownOrUnsupportedFields": "fail; never invent",
+            "missingRequiredSemantics": "fail; never silently approximate",
+            "validationRepair": "change only listed errors and necessary dependencies",
+        },
+    }
+
+
+def _workflow_rules() -> dict[str, Any]:
+    return {
+        "identityAndVersioning": [
+            "Preserve workflowId for revisions; one strategy identity uses one Workflow and Workflow versions.",
+            "riskSpecId, eeSpecId, orderSpecId, and simulationSpecId are server-owned opaque identities.",
+            "Never derive behavior from a SPEC ID and never replace an existing SPEC ID during a revision.",
+            "Internal Risk/EE ruleId values are stable readable semantic identifiers, never UUIDs.",
+        ],
+        "graph": [
+            "A backtestable graph starts at source.market_bars or input.market_bars and ends at execution.trade_signal_batch.",
+            "outputNodeId points to execution.trade_signal_batch; outputContract is trade_signal_batch and publishable=true.",
+            "Every edge declares fromNodeId, toNodeId, toInputKey, and a registry-supported fromPath.",
+            "Market bars normally use $.data.bars; a decision connects to trade_signal_batch through decision.",
+            "Only registry inputs marked for multiple connections may receive repeated edges; preserve stable toInputAlias.",
+            "Reuse one market-bars source through fan-out when subscription identity is the same.",
+        ],
+        "generationDefaults": [
+            "A new core-graph response may omit runtimeSpecs, orderSpec, simulationSpec, and workflowConfig.",
+            "When Risk is omitted or identity-only, the server materializes the minimal Risk template.",
+            "When EE is omitted or identity-only, the server materializes the ATR EE template.",
+            "Never generate an empty or identity-only Risk/EE object as business configuration.",
+            "runtimeSemanticsSpec is not server-inferred for enabled stateful nodes and must follow the registry contract.",
+        ],
+        "runtimeOwnership": [
+            "riskOwner=risk_management_spec requires an enabled complete Risk Spec after normalization.",
+            "exitOwner=exit_engine_spec requires an enabled complete EE Spec after normalization.",
+            "Do not enable graph Risk/Exit owners and Runtime Spec owners for the same responsibility.",
+            "Feature-only revisions preserve existing Risk/EE ownership and omit unrelated runtimeSpecs from the patch.",
+        ],
+        "indicatorExpressions": [
+            "derivedFeatures use only registry-supported causal expressions and declared row fields.",
+            "Allowed raw bar fields are symbol, timestamp, time, timeframe, open, high, low, close, and volume.",
+            "time is America/New_York HH:MM:SS; timestamp remains UTC.",
+            "timeframe is a market-bar interval such as 5m; DTE, expiry, and holding period are different domains and must never be compared to timeframe.",
+            "Never use Pine Script, prose, fabricated indicator functions, future references, or undeclared names.",
+        ],
+        "assetAndDataCapabilities": [
+            "Never translate an options or multi-leg strategy into a single underlying long/short signal merely to make the graph executable.",
+            "DTE, option delta, strike, premium, implied volatility, and multi-leg position rules require authoritative option-chain and option-position inputs.",
+            "If the requested strategy cannot be represented by the available node registry and backtest datasets, fail explicitly as unsupported instead of emitting a proxy Workflow.",
+        ],
+        "stateMachine": [
+            "Use the closed feature_state_machine.v1 schema from nodeRegistry; never invent states/actions/events or pseudo operations.",
+            "evaluation is bar_close, first_match, simultaneous, and nullConditionPolicy=false.",
+            "Config parameters are referenced only as parameters.<name> in windows, transitions, storeOps, and exports.",
+            "Machine variables are bare only inside that machine's transitions.",
+            "Exports reference variables as machine.<machineId>.variables.<name>; use subscript syntax for a non-identifier machine id.",
+            "Every transition has a unique id/from/to/when; assignments use set and bounded-store mutations use storeOps.",
+            "An enabled state machine requires the canonical runtimeSemanticsSpec.statefulFeatureRuntime contract.",
+        ],
+        "signalRuleEngine": [
+            "Use only DSL versions and operands supported by nodeRegistry.",
+            "Every enabled entry rule is machine-executable and references a feature produced by its matching upstream feature set.",
+            "Multiple feature inputs require unique aliases and the registry-required Signal DSL version and featureSets mapping.",
+            "Preserve existing user rules during migrations; default rule groups are used only when the target group is empty.",
+        ],
+        "riskExitOrderSimulation": [
+            "Risk and EE behavior comes from type plus params; params are local to each rule.",
+            "A standard Trail ATR owns trailingStop with activateAtRR=0, atrMultiple=1, and riskRatio=2.",
+            "Order Spec controls live-trading slippage only; backtests and simulations use task-level execution settings.",
+            "next_bar_open and historical fill models never belong to Order Spec or EE.",
+            "Workflow simulationSpec contains only enabled, optional targets.targetSignalsPerDay, and optional runtime mode/thresholds/degrade.",
+        ],
+        "revisionAndRepair": [
+            "Revision output contains only requested changed paths; the server preserves omitted fields.",
+            "Nodes merge by nodeId and edges by fromNodeId/toNodeId/toInputKey.",
+            "Repair preserves strategy intent and changes only validator-listed errors plus required dependencies.",
+            "Never replace a Workflow with a newly invented strategy during validation repair.",
+        ],
+    }
+
+
+def _known_failure_prevention() -> list[dict[str, str]]:
+    return [
+        {
+            "failure": "risk_or_ee_owner_conflict",
+            "prevention": "Omit missing specs for server defaults or provide complete enabled specs consistent with runtime ownership.",
+        },
+        {
+            "failure": "identity_only_spec_stub",
+            "prevention": "Never treat riskSpecId/eeSpecId alone as an enabled business spec.",
+        },
+        {
+            "failure": "empty_node_config_projection",
+            "prevention": "Revision facts come from current_workflow.json; never infer deletion from absent unrelated fields.",
+        },
+        {
+            "failure": "state_machine_bare_parameter",
+            "prevention": "Use parameters.<name>; a bare config parameter is invalid.",
+        },
+        {
+            "failure": "state_machine_bare_export_variable",
+            "prevention": "Use machine.<machineId>.variables.<name>; bare machine variables are unavailable at export scope.",
+        },
+        {
+            "failure": "state_machine_pseudo_dsl",
+            "prevention": "Use only the closed registry schema and registered expression/store operations.",
+        },
+        {
+            "failure": "signal_feature_ref_not_materialized",
+            "prevention": "Every rule feature ref must be declared and emitted by the matching upstream node.",
+        },
+        {
+            "failure": "dte_misused_as_bar_timeframe",
+            "prevention": "Use timeframe only for market-bar intervals such as 5m; DTE and expiry require option-domain fields.",
+        },
+        {
+            "failure": "unsupported_option_strategy_faked_as_underlying_signal",
+            "prevention": "Require option-chain, strike, expiry, delta, premium, and multi-leg capabilities or fail explicitly as unsupported.",
+        },
+        {
+            "failure": "graph_cannot_emit_orders",
+            "prevention": "End at execution.trade_signal_batch with the registry-supported decision edge.",
+        },
+        {
+            "failure": "edge_path_or_alias_mismatch",
+            "prevention": "Use nodeRegistry input/output contracts, fromPath, toInputKey, and stable aliases.",
+        },
+        {
+            "failure": "spec_id_rewritten_or_used_as_behavior",
+            "prevention": "Preserve server-owned IDs and derive runtime behavior only from semantic fields.",
+        },
+        {
+            "failure": "order_simulation_exit_semantics_mixed",
+            "prevention": "Keep live Order Spec, task execution models, EE, and simulation runtime fields in their owning contracts.",
+        },
+        {
+            "failure": "market_regime_lossy_v3_migration",
+            "prevention": "Apply the specialized marketRegime contract, preserve user rules, and map every aliased feature input.",
+        },
+    ]

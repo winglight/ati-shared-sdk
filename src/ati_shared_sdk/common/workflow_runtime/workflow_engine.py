@@ -31,6 +31,7 @@ from ati_shared_sdk.common.node_semantics_registry import (
 from ati_shared_sdk.market_data.storage import DataUnavailableError, HistoricalDataProvider
 from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_subscription_item_id
+from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token
 from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
 from ati_shared_sdk.common.strategy_semantics import (
     adx_series as _shared_adx_series,
@@ -972,6 +973,34 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
                         feature_name,
                         "Only declared bar.<field> attributes are supported in derived expressions.",
                     )
+            if isinstance(node, ast.Compare):
+                operands = [node.left, *node.comparators]
+                for left, right in zip(operands, operands[1:], strict=False):
+                    pairs = ((left, right), (right, left))
+                    for field_node, literal_node in pairs:
+                        is_timeframe_field = (
+                            isinstance(field_node, ast.Name)
+                            and field_node.id == "timeframe"
+                        ) or (
+                            isinstance(field_node, ast.Attribute)
+                            and isinstance(field_node.value, ast.Name)
+                            and field_node.value.id == "bar"
+                            and field_node.attr == "timeframe"
+                        )
+                        if (
+                            is_timeframe_field
+                            and isinstance(literal_node, ast.Constant)
+                            and isinstance(literal_node.value, str)
+                            and normalize_workflow_timeframe_token(literal_node.value) is None
+                        ):
+                            raise _DerivedFeatureCompilationError(
+                                feature_name,
+                                (
+                                    f"`{literal_node.value}` is not a market-bar timeframe. "
+                                    "Do not compare bar timeframe with DTE, expiry, holding period, or prose."
+                                ),
+                                code="derived_feature_timeframe_literal_invalid",
+                            )
         dependencies[feature_name] = frozenset(referenced_names & derived_names)
         trees[feature_name] = tree
 
