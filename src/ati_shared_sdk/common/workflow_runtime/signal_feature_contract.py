@@ -11,6 +11,7 @@ SUPPORTED_DECLARATIVE_INDICATORS = frozenset({
     "atr",
     "bullish_bearish_candle_volume_ratio",
     "ema",
+    "session_vwap",
     "weighted_quadratic_regression",
 })
 

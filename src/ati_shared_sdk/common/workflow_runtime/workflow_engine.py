@@ -687,6 +687,68 @@ def _sort_bars_chronologically(rows: list[dict[str, Any]]) -> list[dict[str, Any
     ]
 
 
+def _session_vwap_series(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    price_source: str,
+    session_timezone: str,
+    reset_time: str,
+) -> list[float | None]:
+    try:
+        timezone = ZoneInfo(session_timezone)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"Unknown sessionTimezone `{session_timezone}`.") from exc
+    if len(reset_time) != 8 or reset_time.count(":") != 2:
+        raise ValueError("resetTime must use `HH:MM:SS`.")
+    try:
+        parsed_reset_time = time.fromisoformat(reset_time)
+    except ValueError as exc:
+        raise ValueError("resetTime must use `HH:MM:SS`.") from exc
+    if parsed_reset_time.tzinfo is not None:
+        raise ValueError("resetTime must be a local wall-clock time without a UTC offset.")
+
+    result: list[float | None] = []
+    active_session: object | None = None
+    cumulative_price_volume = 0.0
+    cumulative_volume = 0.0
+    for row in rows:
+        timestamp = _parse_timestamp(
+            row.get("timestamp") or row.get("time") or row.get("end") or row.get("start")
+        )
+        if timestamp is None:
+            raise ValueError("session_vwap requires a valid timestamp on every market bar.")
+        local_timestamp = timestamp.astimezone(timezone)
+        session_date = local_timestamp.date()
+        if local_timestamp.time().replace(tzinfo=None) < parsed_reset_time:
+            session_date -= timedelta(days=1)
+        if session_date != active_session:
+            active_session = session_date
+            cumulative_price_volume = 0.0
+            cumulative_volume = 0.0
+
+        volume = _coerce_float(row.get("volume"))
+        if price_source == "close":
+            price = _coerce_float(row.get("close"))
+        else:
+            high = _coerce_float(row.get("high"))
+            low = _coerce_float(row.get("low"))
+            close = _coerce_float(row.get("close"))
+            price = (
+                (high + low + close) / 3.0
+                if high is not None and low is not None and close is not None
+                else None
+            )
+        if price is not None and volume is not None and volume > 0:
+            cumulative_price_volume += price * volume
+            cumulative_volume += volume
+        result.append(
+            cumulative_price_volume / cumulative_volume
+            if cumulative_volume > 0
+            else None
+        )
+    return result
+
+
 def _wma_series(values: Sequence[float | None], period: int) -> list[float | None]:
     result: list[float | None] = []
     weights = list(range(1, period + 1))
@@ -1780,7 +1842,20 @@ class StrategyStudioWorkflowEngine:
         incoming: dict[str, list[str]] = defaultdict(list)
         incoming_aliases: dict[tuple[str, str], list[str | None]] = defaultdict(list)
         outgoing: dict[str, list[str]] = defaultdict(list)
+        agent_strategy_workflow = (
+            workflow.origin.source_type == "agent_generated"
+            or workflow.metadata.get("generatedFromAgent") is True
+        )
 
+        if agent_strategy_workflow and not workflow.nodes:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="nodes",
+                    message="Workflow must contain at least one executable node; an empty Workflow is invalid.",
+                    code="workflow_graph_empty",
+                )
+            )
         if not workflow.universe_spec.symbols:
             issues.append(
                 StrategyStudioWorkflowValidationIssue(
@@ -1937,6 +2012,63 @@ class StrategyStudioWorkflowEngine:
                                     nodeId=node.node_id,
                                 )
                             )
+                        if indicator_name == "session_vwap":
+                            session_timezone = str(indicator.get("sessionTimezone") or "").strip()
+                            reset_time = str(indicator.get("resetTime") or "").strip()
+                            price_source = str(indicator.get("priceSource") or "hlc3").strip().lower()
+                            try:
+                                ZoneInfo(session_timezone)
+                            except (KeyError, ValueError):
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=(
+                                            f"nodes[{index}].config.indicators[{indicator_index}]"
+                                            ".sessionTimezone"
+                                        ),
+                                        message=(
+                                            "session_vwap requires a valid IANA `sessionTimezone`, "
+                                            "for example `America/New_York`."
+                                        ),
+                                        code="session_vwap_timezone_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
+                            try:
+                                parsed_reset_time = time.fromisoformat(reset_time)
+                                reset_time_valid = (
+                                    len(reset_time) == 8
+                                    and reset_time.count(":") == 2
+                                    and parsed_reset_time.tzinfo is None
+                                )
+                            except ValueError:
+                                reset_time_valid = False
+                            if not reset_time_valid:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=(
+                                            f"nodes[{index}].config.indicators[{indicator_index}]"
+                                            ".resetTime"
+                                        ),
+                                        message="session_vwap requires local `resetTime` in `HH:MM:SS` format.",
+                                        code="session_vwap_reset_time_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
+                            if price_source not in {"hlc3", "close"}:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=(
+                                            f"nodes[{index}].config.indicators[{indicator_index}]"
+                                            ".priceSource"
+                                        ),
+                                        message="session_vwap priceSource must be `hlc3` or `close`.",
+                                        code="session_vwap_price_source_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
             if node.type == "feature.state_machine":
                 try:
                     compile_state_machine_config(node.config)
@@ -2173,7 +2305,26 @@ class StrategyStudioWorkflowEngine:
                     message=f"Unknown output node `{workflow.output_node_id}`.",
                 )
             )
-        if workflow.output_contract.publishable or workflow.output_contract.type == "trade_signal_batch":
+        if agent_strategy_workflow and (
+            workflow.output_contract.publishable is not True
+            or workflow.output_contract.type != "trade_signal_batch"
+        ):
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="outputContract",
+                    message=(
+                        "Agent-generated strategy workflows must declare a publishable "
+                        "`trade_signal_batch` output contract."
+                    ),
+                    code="agent_workflow_not_publishable",
+                )
+            )
+        if (
+            workflow.output_contract.publishable
+            or workflow.output_contract.type == "trade_signal_batch"
+            or agent_strategy_workflow
+        ):
             output_node = nodes_by_id.get(workflow.output_node_id or "")
             if output_node is None:
                 issues.append(
@@ -3351,6 +3502,13 @@ class StrategyStudioWorkflowEngine:
                         closes,
                         period,
                         timestamps=timestamps,
+                    )
+                elif indicator_name == "session_vwap":
+                    declarative_features[output_names[0]] = _session_vwap_series(
+                        rows,
+                        price_source=str(indicator.get("priceSource") or "hlc3").strip().lower(),
+                        session_timezone=str(indicator.get("sessionTimezone") or "").strip(),
+                        reset_time=str(indicator.get("resetTime") or "").strip(),
                     )
                 elif indicator_name == "bullish_bearish_candle_volume_ratio":
                     lookback = max(_coerce_int(indicator.get("lookback"), default=10), 1)

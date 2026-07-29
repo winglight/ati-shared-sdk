@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-29.1"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-29.5"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -34,6 +34,13 @@ def build_workflow_llm_contract(
                 "summary": "<single-line summary>",
                 "changeSummary": ["<single-line change>"],
             },
+            "failureShape": {
+                "error": {
+                    "code": "workflow_platform_capability_unsupported",
+                    "message": "<explicit blocking capability reason>",
+                },
+                "summary": "<single-line summary>",
+            },
             "workflowMode": "new_core_graph",
             "workflowId": target_workflow_id,
             "workflowName": target_workflow_name,
@@ -41,6 +48,12 @@ def build_workflow_llm_contract(
         "research_generate": {
             "shape": {
                 "workflow": "<complete generated Workflow>",
+            },
+            "failureShape": {
+                "error": {
+                    "code": "workflow_platform_capability_unsupported",
+                    "message": "<explicit blocking capability reason>",
+                }
             },
             "workflowMode": "new_research_workflow",
             "workflowId": target_workflow_id,
@@ -124,6 +137,8 @@ def _workflow_rules() -> dict[str, Any]:
             "Internal Risk/EE ruleId values are stable readable semantic identifiers, never UUIDs.",
         ],
         "graph": [
+            "workflow must be a non-empty complete graph object; never return workflow={} as an error or refusal envelope.",
+            "On unsupported generation, use output.failureShape; never invent outputContract.type=unsupported or emit a partial boundary graph.",
             "A backtestable graph starts at source.market_bars or input.market_bars and ends at execution.trade_signal_batch.",
             "outputNodeId points to execution.trade_signal_batch; outputContract is trade_signal_batch and publishable=true.",
             "Every edge declares fromNodeId, toNodeId, toInputKey, and a registry-supported fromPath.",
@@ -144,9 +159,21 @@ def _workflow_rules() -> dict[str, Any]:
             "Do not enable graph Risk/Exit owners and Runtime Spec owners for the same responsibility.",
             "Feature-only revisions preserve existing Risk/EE ownership and omit unrelated runtimeSpecs from the patch.",
         ],
+        "runtimeSpecResponsibility": [
+            "Entry signal discovery belongs in the Workflow graph; order placement policy belongs in orderSpec; position exits belong in eeSpec; entry/account guardrails belong in riskSpec.",
+            "Do not force stop loss, take profit, break-even, trailing protection, or account loss halts into graph nodes when registered Runtime Spec semantics can represent them.",
+            "EE supports hard_stop.fixed_points, hard_stop.reference_price, take_profit.rr, break_even.after_rr, and trailing_stop.atr. A structure-based stop requires the entry signal to publish the authoritative reference stop price.",
+            "Risk supports account daily/period loss rules and feature_predicate_gate pre-entry rules when their required account or feature inputs are available.",
+            "Order Spec owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
+            "Assess platform capability against the union of graph nodes and registered Risk/EE/Order runtime semantics.",
+            "A runtime rule may be preserved in a publishable Workflow even when historical backtest or simulation has partial coverage. Record the coverage limitation; do not reject generation solely for that reason.",
+            "Fail generation only when a mandatory strategy requirement has neither a registered graph implementation nor a registered Runtime Spec implementation.",
+        ],
         "indicatorExpressions": [
             "derivedFeatures use only registry-supported causal expressions and declared row fields.",
             "Allowed raw bar fields are symbol, timestamp, time, timeframe, open, high, low, close, and volume.",
+            "Intraday VWAP is supported by feature.indicator_pack name=session_vwap; declare outputs, priceSource, sessionTimezone, and resetTime explicitly.",
+            "session_vwap is calculated causally from current-and-prior OHLCV bars and resets at the declared local session boundary.",
             "time is America/New_York HH:MM:SS; timestamp remains UTC.",
             "timeframe is a market-bar interval such as 5m; DTE, expiry, and holding period are different domains and must never be compared to timeframe.",
             "Never use Pine Script, prose, fabricated indicator functions, future references, or undeclared names.",
@@ -154,6 +181,9 @@ def _workflow_rules() -> dict[str, Any]:
         "assetAndDataCapabilities": [
             "Never translate an options or multi-leg strategy into a single underlying long/short signal merely to make the graph executable.",
             "DTE, option delta, strike, premium, implied volatility, and multi-leg position rules require authoritative option-chain and option-position inputs.",
+            "VWAP is available from OHLCV bars through the registered session_vwap indicator; never reject a strategy merely because it requires VWAP.",
+            "True trade CVD requires classified trade ticks and contemporaneous Bid/Ask data; DOM cumulative OFI and candle-direction volume are different features and must never be substituted or labeled CVD.",
+            "CVD, Bid/Ask ratios, order-flow/order-book history, and scheduled economic-event filters require registered historical inputs.",
             "If the requested strategy cannot be represented by the available node registry and backtest datasets, fail explicitly as unsupported instead of emitting a proxy Workflow.",
         ],
         "stateMachine": [
@@ -189,6 +219,22 @@ def _workflow_rules() -> dict[str, Any]:
 
 def _known_failure_prevention() -> list[dict[str, str]]:
     return [
+        {
+            "failure": "vwap_misclassified_as_unavailable",
+            "prevention": "Generate registered session_vwap from OHLCV with explicit priceSource, sessionTimezone, resetTime, and outputs.",
+        },
+        {
+            "failure": "cvd_proxy_semantic_substitution",
+            "prevention": "Never substitute candle-direction volume or DOM cumulative OFI for true aggressor-classified trade CVD.",
+        },
+        {
+            "failure": "runtime_spec_rule_rejected_as_graph_capability",
+            "prevention": "Evaluate Workflow graph plus Risk/EE/Order capabilities before rejecting; preserve supported runtime-only rules and disclose backtest coverage separately.",
+        },
+        {
+            "failure": "empty_workflow_refusal_accepted_as_graph",
+            "prevention": "Never return workflow={}; a refusal is an error result and must not be represented as a Workflow.",
+        },
         {
             "failure": "risk_or_ee_owner_conflict",
             "prevention": "Omit missing specs for server defaults or provide complete enabled specs consistent with runtime ownership.",
