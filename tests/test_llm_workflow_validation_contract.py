@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from ati_shared_sdk.llm.service import (
     _builtin_prompt_templates,
+    apply_attachment_governed_prompt,
     apply_module_output_guard,
 )
 from ati_shared_sdk.common.workflow_runtime.llm_contract import build_workflow_llm_contract
@@ -56,9 +57,27 @@ def test_workflow_repair_has_dedicated_non_regeneration_template() -> None:
         if item.module == "agents_strategy_studio_v2_workflow_repair"
     )
 
-    assert "{{target_workflow_id}}" in template.template
-    assert "{{target_workflow_name}}" in template.template
+    assert "{{target_workflow_id}}" not in template.template
+    assert "{{target_workflow_name}}" not in template.template
     assert "workflow_spec_contract.json" in template.template
+
+
+def test_attachment_governed_prompt_discards_database_template_rule_buildup() -> None:
+    prompt = apply_attachment_governed_prompt(
+        "Legacy rules that must not leak into the prompt.",
+        "agents_strategy_studio_v2_intent",
+        {
+            "latest_user_request": "Build an MNQ 5m workflow.",
+            "attachment_context_hint": "Read strategy_intent_spec_contract.json.",
+            "conversation": "A very long historical transcript.",
+        },
+    )
+
+    assert "Build an MNQ 5m workflow." in prompt
+    assert "Read strategy_intent_spec_contract.json." in prompt
+    assert "Legacy rules" not in prompt
+    assert "historical transcript" not in prompt
+    assert "output format" not in prompt
 
 
 def test_workflow_contract_covers_all_previously_observed_generation_failures() -> None:
