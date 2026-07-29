@@ -44,6 +44,7 @@ _DEFAULT_USER_AGENT = (
 _LLM_REQUEST_MAX_ATTEMPTS = 3
 _LLM_DEFAULT_TIMEOUT_SECONDS = 300
 _LLM_MIN_TIMEOUT_SECONDS = 300
+_WEB_AI_TRANSIENT_FAILURE_THRESHOLD = 3
 _LLM_REQUEST_RETRYABLE_STATUS_CODES = {502, 503, 504}
 _LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS = (
     "all connection attempts failed",
@@ -319,7 +320,8 @@ workflow 就必须同时输出 node_registry.json 中 requiredWorkflowRuntimeSem
 runtimeSemanticsSpec；校验和保存阶段不会添加或修复该字段。
 
 顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，不得改写或展示为业务配置。内部 ruleId 必须是稳定、可读的业务语义标识：Risk 规则使用 canonical type（例如 daily_trade_limit），EE 规则使用具体语义（例如 hard_stop.fixed_points、take_profit.rr）；禁止为内部规则生成 UUID。解析器和 Runner 仍以 type + params 决定行为，ruleId 用于人类识别、引用和追踪。
-simulationSpec 只配置实际执行字段：enabled、可选 targets.targetSignalsPerDay，以及可选 runtime.mode/thresholds/degrade 下单前保护。历史/反事实阶段、行情窗口、手续费、滑点及 Risk/EE/Order 是否参与由 Run Simulation 请求模板与阶段决定；禁止生成 profiles、profileId、defaultProfileId、executionModel 或 Runtime Links。
+Order Spec 仅用于真实交易环境中的滑点控制，Run Workflow、Backtest 和 Simulation 均不得读取或应用它。只允许三种模板语义：默认 order_template.market（市价单，优先成交）、order_template.marketable_limit（接近盘口的可成交限价单，在价格上限内追价）和 order_template.passive（被动挂单，不追价并允许不成交）。next_bar_open 等历史成交模型属于 Backtest/Simulation 任务请求，不属于 Order Spec，也不属于 Exit Engine。
+simulationSpec 只配置实际执行字段：enabled、可选 targets.targetSignalsPerDay，以及可选 runtime.mode/thresholds/degrade 下单前保护。历史/反事实阶段、行情窗口、手续费、滑点及 Risk/EE 由 Run Simulation 请求模板与阶段决定；禁止生成 profiles、profileId、defaultProfileId、executionModel 或 Runtime Links。
 
 如生成标准 Trail ATR EE，只启用 trailingStop，并设置 activateAtRR=0、atrMultiple=1、riskRatio=2，使其从开仓起立即计算动态 SL/TP。追踪 TP 以最新价格为基准更新。只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
 
@@ -337,7 +339,8 @@ node_registry.json 是节点功能、输出字段及上下游协同配置的权�
 {{revision_generation_hint}}
 
 顶层 riskSpecId/eeSpecId/orderSpecId/simulationSpecId 是服务端维护的不透明身份，修改时必须原样保留。内部 ruleId 必须保留或使用稳定、可读的业务语义标识：Risk 规则使用 canonical type，EE 规则使用具体语义；禁止把内部 ruleId 改成 UUID。解析器和 Runner 仍以 type + params 决定行为。
-修改 simulationSpec 时只使用实际执行字段 enabled、可选 targets.targetSignalsPerDay、可选 runtime.mode/thresholds/degrade。不得添加 profiles/profileId/defaultProfileId/executionModel/Runtime Links；批量 Simulation 的阶段、行情、费用、滑点和 Runtime Specs 由任务请求配置。
+Order Spec 仅用于真实交易环境中的滑点控制，Run Workflow、Backtest 和 Simulation 均不得读取或应用它。只允许三种模板语义：默认 order_template.market（市价单）、order_template.marketable_limit（有价格上限的可成交限价单）和 order_template.passive（不追价、允许不成交的被动挂单）。next_bar_open 等历史成交模型属于 Backtest/Simulation 任务请求，不属于 Order Spec 或 Exit Engine。
+修改 simulationSpec 时只使用实际执行字段 enabled、可选 targets.targetSignalsPerDay、可选 runtime.mode/thresholds/degrade。不得添加 profiles/profileId/defaultProfileId/executionModel/Runtime Links；批量 Simulation 的阶段、行情、费用、滑点和 Risk/EE 由任务请求配置。
 
 标准 Trail ATR 只启用 trailingStop，使用 activateAtRR=0、atrMultiple=1、riskRatio=2 并从开仓起立即计算动态 SL/TP；只有用户明确要求延迟激活时才增加独立 hardStop 并使用 initialR。追踪 TP 以最新价格为基准动态更新。所有 rule.params 均为局部作用域，不得从兄弟规则复制、回退或推导参数；仅允许声明式读取运行时 initialR。
 
@@ -1631,6 +1634,18 @@ class LlmService:
         state.last_failure_at = datetime.now(UTC).isoformat()
         state.failure_reason = decision.reason
         if not decision.failover:
+            return
+        if (
+            provider_id == "web-ai"
+            and state.status == "closed"
+            and not decision.immediate_open
+            and state.consecutive_failures < _WEB_AI_TRANSIENT_FAILURE_THRESHOLD
+        ):
+            # Browser-backed Web AI can fail sporadically while the provider is
+            # still healthy. Keep it eligible for a later user regeneration
+            # until several complete requests have failed consecutively.
+            state.cooldown_seconds = 0
+            state.open_until = None
             return
         if decision.reason == "quota_exhausted":
             cooldown = policy.quota_probe_seconds

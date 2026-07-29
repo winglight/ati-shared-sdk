@@ -532,6 +532,75 @@ async def test_web_ai_reuses_only_the_current_users_session(
 
 
 @pytest.mark.asyncio
+async def test_web_ai_remains_eligible_after_one_transient_request_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = LlmProviderConfig(
+        provider_id="web-ai",
+        provider="local_http",
+        url="http://web-ai.example/chat",
+    )
+    calls = 0
+
+    async def request(**_kwargs: object) -> tuple[str, dict[str, int] | None]:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise httpx.ReadTimeout("temporary Web AI timeout")
+        return '{"ok":true}', None
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    monkeypatch.setattr("ati_shared_sdk.llm.service.asyncio.sleep", _async_sleep_noop)
+    service = _test_llm_service(config)
+
+    first = await service.run(module="test_module", variables={})
+    status_after_failure = service.runtime_status()["providers"][0]
+    second = await service.run(module="test_module", variables={})
+
+    assert first.ok is False
+    assert status_after_failure["status"] == "closed"
+    assert status_after_failure["consecutiveFailures"] == 1
+    assert second.ok is True
+    assert calls == 3
+    assert service.runtime_status()["providers"][0]["consecutiveFailures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_web_ai_opens_circuit_after_three_transient_request_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = LlmProviderConfig(
+        provider_id="web-ai",
+        provider="local_http",
+        url="http://web-ai.example/chat",
+    )
+    calls = 0
+
+    async def request(**_kwargs: object) -> tuple[str, dict[str, int] | None]:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("temporary Web AI timeout")
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    monkeypatch.setattr("ati_shared_sdk.llm.service.asyncio.sleep", _async_sleep_noop)
+    service = _test_llm_service(config)
+
+    results = [
+        await service.run(module="test_module", variables={})
+        for _ in range(3)
+    ]
+    status_after_failures = service.runtime_status()["providers"][0]
+    skipped = await service.run(module="test_module", variables={})
+
+    assert all(result.ok is False for result in results)
+    assert status_after_failures["status"] == "open"
+    assert status_after_failures["consecutiveFailures"] == 3
+    assert skipped.ok is False
+    assert "LLM_ALL_PROVIDERS_UNAVAILABLE" in str(skipped.error)
+    assert calls == 6
+
+
+@pytest.mark.asyncio
 async def test_openai_continuation_requires_same_provider_and_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
