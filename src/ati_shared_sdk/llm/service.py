@@ -125,6 +125,12 @@ _ATTACHMENT_GOVERNED_WORKFLOW_MODULES = frozenset(
         "strategy_research_workflow",
     }
 )
+_ATTACHMENT_GOVERNED_INTENT_MODULES = frozenset(
+    {
+        "agents_strategy_studio_v2_intent",
+        "agents_strategy_studio_v2_intent_with_algorithm",
+    }
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -312,10 +318,6 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 用户输入：
 {{latest_user_request}}
 
-目标 Workflow：
-- workflowId: {{target_workflow_id}}
-- name: {{target_workflow_name}}
-
 附件说明：
 {{attachment_context_hint}}
 
@@ -325,9 +327,6 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 用户输入：
 {{latest_user_request}}
 
-目标 Workflow：
-- workflowId: {{target_workflow_id}}
-
 附件说明：
 {{attachment_context_hint}}
 
@@ -336,10 +335,6 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
     workflow_repair_template = """
 用户输入：
 {{latest_user_request}}
-
-目标 Workflow：
-- workflowId: {{target_workflow_id}}
-- name: {{target_workflow_name}}
 
 附件说明：
 {{attachment_context_hint}}
@@ -378,10 +373,6 @@ JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含
     research_workflow_template = """
 用户输入：
 {{latest_user_request}}
-
-目标 Workflow：
-- workflowId: {{target_workflow_id}}
-- name: {{target_workflow_name}}
 
 附件说明：
 {{attachment_context_hint}}
@@ -1325,6 +1316,7 @@ class LlmService:
         if rendered_files is not None:
             rendered_variables["files"] = rendered_files
         prompt = render_prompt(template.template, rendered_variables)
+        prompt = apply_attachment_governed_prompt(prompt, module, rendered_variables)
         prompt = apply_module_output_guard(prompt, module, rendered_variables)
         prompt = apply_prompt_language_instruction(prompt, rendered_variables)
         prompt = prompt.strip() or (
@@ -1890,6 +1882,35 @@ def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any])
     if not normalized_prompt:
         return instruction
     return f"{instruction}\n\n{normalized_prompt}"
+
+
+def apply_attachment_governed_prompt(
+    prompt: str,
+    module: str,
+    variables: Mapping[str, Any] | None = None,
+) -> str:
+    """Keep generation prompts small while their attached contract owns all rules."""
+
+    normalized_module = str(module or "").strip().lower()
+    if normalized_module not in (
+        _ATTACHMENT_GOVERNED_WORKFLOW_MODULES
+        | _ATTACHMENT_GOVERNED_INTENT_MODULES
+    ):
+        return prompt
+    values = variables or {}
+    user_input = str(values.get("latest_user_request") or "").strip()
+    attachment_hint = str(values.get("attachment_context_hint") or "").strip()
+    contract_name = (
+        "strategy_intent_spec_contract.json"
+        if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES
+        else "workflow_spec_contract.json"
+    )
+    return (
+        f"用户输入：\n{user_input}\n\n"
+        f"附件说明：\n{attachment_hint}\n\n"
+        f"执行 `{contract_name}`。该附件是生成规则、约束和输出格式的唯一权威来源；"
+        "其他附件只提供任务事实。"
+    )
 
 
 def apply_module_output_guard(
@@ -3161,6 +3182,7 @@ __all__ = [
     "LlmLogStore",
     "LlmService",
     "render_prompt",
+    "apply_attachment_governed_prompt",
     "extract_json_payload",
     "resolve_llm_provider_config_path",
     "resolve_llm_prompt_templates_path",

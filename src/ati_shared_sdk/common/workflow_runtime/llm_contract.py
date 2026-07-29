@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-29.5"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-29.6"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -37,7 +37,7 @@ def build_workflow_llm_contract(
             "failureShape": {
                 "error": {
                     "code": "workflow_platform_capability_unsupported",
-                    "message": "<explicit blocking capability reason>",
+                    "message": "<why no Studio-supported symbol/timeframe pair can be used>",
                 },
                 "summary": "<single-line summary>",
             },
@@ -48,11 +48,12 @@ def build_workflow_llm_contract(
         "research_generate": {
             "shape": {
                 "workflow": "<complete generated Workflow>",
+                "summary": "<single-line support and substitution summary>",
             },
             "failureShape": {
                 "error": {
                     "code": "workflow_platform_capability_unsupported",
-                    "message": "<explicit blocking capability reason>",
+                    "message": "<why no Studio-supported symbol/timeframe pair can be used>",
                 }
             },
             "workflowMode": "new_research_workflow",
@@ -122,7 +123,10 @@ def build_workflow_llm_contract(
         "validationPolicy": {
             "backendValidatorIsAuthoritative": True,
             "unknownOrUnsupportedFields": "fail; never invent",
-            "missingRequiredSemantics": "fail; never silently approximate",
+            "missingRequiredSemantics": (
+                "Only an unusable selected symbol/timeframe pair blocks generation. "
+                "Preserve other unavailable semantics as optional and disclose coverage in summary."
+            ),
             "validationRepair": "change only listed errors and necessary dependencies",
         },
     }
@@ -138,7 +142,7 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "graph": [
             "workflow must be a non-empty complete graph object; never return workflow={} as an error or refusal envelope.",
-            "On unsupported generation, use output.failureShape; never invent outputContract.type=unsupported or emit a partial boundary graph.",
+            "Use output.failureShape only when no Studio-supported symbol/timeframe pair can be used; never return workflow={} or a partial boundary graph.",
             "A backtestable graph starts at source.market_bars or input.market_bars and ends at execution.trade_signal_batch.",
             "outputNodeId points to execution.trade_signal_batch; outputContract is trade_signal_batch and publishable=true.",
             "Every edge declares fromNodeId, toNodeId, toInputKey, and a registry-supported fromPath.",
@@ -167,10 +171,11 @@ def _workflow_rules() -> dict[str, Any]:
             "Order Spec owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
             "Assess platform capability against the union of graph nodes and registered Risk/EE/Order runtime semantics.",
             "A runtime rule may be preserved in a publishable Workflow even when historical backtest or simulation has partial coverage. Record the coverage limitation; do not reject generation solely for that reason.",
-            "Fail generation only when a mandatory strategy requirement has neither a registered graph implementation nor a registered Runtime Spec implementation.",
+            "A non-market requirement without an executable implementation is optional: omit it from active semantics and disclose it in summary; do not refuse the Workflow.",
         ],
         "indicatorExpressions": [
-            "derivedFeatures use only registry-supported causal expressions and declared row fields.",
+            "Every indicator causally derivable from current-and-prior OHLCV is supported, including indicators without a dedicated named registry entry.",
+            "Implement OHLCV-derived indicators through a registered declarative or coded feature path using only declared inputs and causal history.",
             "Allowed raw bar fields are symbol, timestamp, time, timeframe, open, high, low, close, and volume.",
             "Intraday VWAP is supported by feature.indicator_pack name=session_vwap; declare outputs, priceSource, sessionTimezone, and resetTime explicitly.",
             "session_vwap is calculated causally from current-and-prior OHLCV bars and resets at the declared local session boundary.",
@@ -179,12 +184,16 @@ def _workflow_rules() -> dict[str, Any]:
             "Never use Pine Script, prose, fabricated indicator functions, future references, or undeclared names.",
         ],
         "assetAndDataCapabilities": [
-            "Never translate an options or multi-leg strategy into a single underlying long/short signal merely to make the graph executable.",
+            "Only the selected market-bars symbol/timeframe pair is a blocking capability requirement.",
+            "Use the symbol/timeframe selected by Strategy Intent, which has already been normalized against the Studio market catalog.",
+            "When the original asset or symbol was substituted, preserve the selected same-class Studio instrument and disclose the substitution in summary.",
+            "Do not invent equivalent semantics for unavailable option, multi-leg, external-data, or microstructure conditions.",
             "DTE, option delta, strike, premium, implied volatility, and multi-leg position rules require authoritative option-chain and option-position inputs.",
             "VWAP is available from OHLCV bars through the registered session_vwap indicator; never reject a strategy merely because it requires VWAP.",
             "True trade CVD requires classified trade ticks and contemporaneous Bid/Ask data; DOM cumulative OFI and candle-direction volume are different features and must never be substituted or labeled CVD.",
             "CVD, Bid/Ask ratios, order-flow/order-book history, and scheduled economic-event filters require registered historical inputs.",
-            "If the requested strategy cannot be represented by the available node registry and backtest datasets, fail explicitly as unsupported instead of emitting a proxy Workflow.",
+            "If a non-market condition is unavailable or has environment-specific coverage, omit it from active execution semantics and state exactly what is unsupported or limited in summary.",
+            "The summary is mandatory and must enumerate symbol/timeframe substitutions plus unsupported or limited conditions, including distinctions such as paper/live support versus backtest/simulation support.",
         ],
         "stateMachine": [
             "Use the closed feature_state_machine.v1 schema from nodeRegistry; never invent states/actions/events or pseudo operations.",
@@ -269,7 +278,15 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         },
         {
             "failure": "unsupported_option_strategy_faked_as_underlying_signal",
-            "prevention": "Require option-chain, strike, expiry, delta, premium, and multi-leg capabilities or fail explicitly as unsupported.",
+            "prevention": "Use the Strategy Intent's supported same-class market selection, omit unavailable option semantics from active execution, and disclose the limitation in summary.",
+        },
+        {
+            "failure": "optional_capability_rejected_as_whole_workflow",
+            "prevention": "Only symbol/timeframe may block generation; preserve all other requirements as supported, limited, or unsupported summary items.",
+        },
+        {
+            "failure": "ohlcv_indicator_misclassified_as_unsupported",
+            "prevention": "Treat every causal OHLCV-derived indicator as supported and implement it through a registered declarative or coded feature path.",
         },
         {
             "failure": "graph_cannot_emit_orders",
