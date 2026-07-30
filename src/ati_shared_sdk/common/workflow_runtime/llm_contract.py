@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-29.6"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-30.2"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -136,6 +136,7 @@ def _workflow_rules() -> dict[str, Any]:
     return {
         "identityAndVersioning": [
             "Preserve workflowId for revisions; one strategy identity uses one Workflow and Workflow versions.",
+            "Use a concise descriptive noun phrase for the Workflow title, typically 3 to 10 words, combining the primary market or symbol, timeframe context, and strategy concept.",
             "riskSpecId, eeSpecId, orderSpecId, and simulationSpecId are server-owned opaque identities.",
             "Never derive behavior from a SPEC ID and never replace an existing SPEC ID during a revision.",
             "Internal Risk/EE ruleId values are stable readable semantic identifiers, never UUIDs.",
@@ -208,7 +209,16 @@ def _workflow_rules() -> dict[str, Any]:
             "Use only DSL versions and operands supported by nodeRegistry.",
             "Every enabled entry rule is machine-executable and references a feature produced by its matching upstream feature set.",
             "Multiple feature inputs require unique aliases and the registry-required Signal DSL version and featureSets mapping.",
+            "A feature ref is an exact case-sensitive materialized name, not a semantic label. Never add or replace a namespace unless that exact name is declared by the upstream node.",
+            "For a direct feature.asof_join input, every custom Signal Rule feature ref must exactly match one of that ASOF node's config.outputFeatures values.",
+            "feature.asof_join context prefixes come from actual row timeframe values when prefixByTimeframe=true (for example 1d.); edge toInputAlias values such as daily are routing aliases and never feature namespaces.",
             "Preserve existing user rules during migrations; default rule groups are used only when the target group is empty.",
+        ],
+        "asofJoin": [
+            "Use feature_asof_join.v1 with leftTime=end, rightTime=end, direction=backward, requireClosed=true, and a non-empty partitionBy such as [symbol].",
+            "Set prefixByTimeframe=true for multi-timeframe joins and declare outputFeatures as the exact downstream-visible names.",
+            "Primary custom features remain unprefixed; context features use their actual timeframe prefix, for example 1d.close, 1d.ema50, and 1d.bullish_regime.",
+            "When repairing an unknown Signal Rule ref, select an exact declared outputFeatures value or update the upstream producer and outputFeatures together; never guess a prefix.",
         ],
         "riskExitOrderSimulation": [
             "Risk and EE behavior comes from type plus params; params are local to each rule.",
@@ -270,7 +280,15 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         },
         {
             "failure": "signal_feature_ref_not_materialized",
-            "prevention": "Every rule feature ref must be declared and emitted by the matching upstream node.",
+            "prevention": "Every rule feature ref must exactly match a name declared and emitted by the matching upstream node; for ASOF joins it must be an exact config.outputFeatures value.",
+        },
+        {
+            "failure": "asof_required_config_omitted",
+            "prevention": "Copy the feature.asof_join registry constants exactly: version=feature_asof_join.v1, leftTime=end, rightTime=end, direction=backward, requireClosed=true, and non-empty partitionBy.",
+        },
+        {
+            "failure": "asof_edge_alias_used_as_feature_namespace",
+            "prevention": "Never use toInputAlias as a feature prefix. With prefixByTimeframe=true, use the actual context timeframe token such as 1d. and declare the exact names in outputFeatures.",
         },
         {
             "failure": "dte_misused_as_bar_timeframe",

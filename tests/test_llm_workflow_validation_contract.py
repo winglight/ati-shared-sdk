@@ -106,6 +106,8 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "state_machine_bare_export_variable",
         "state_machine_pseudo_dsl",
         "signal_feature_ref_not_materialized",
+        "asof_required_config_omitted",
+        "asof_edge_alias_used_as_feature_namespace",
         "dte_misused_as_bar_timeframe",
         "unsupported_option_strategy_faked_as_underlying_signal",
         "graph_cannot_emit_orders",
@@ -119,6 +121,15 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "state_machine_bare_export_variable"
     ]
     assert contract["output"]["shape"]["workflow"]
+    identity_rules = " ".join(contract["rules"]["identityAndVersioning"])
+    assert "concise descriptive noun phrase" in identity_rules
+    assert "primary market or symbol, timeframe context, and strategy concept" in identity_rules
+    signal_rules = " ".join(contract["rules"]["signalRuleEngine"])
+    asof_rules = " ".join(contract["rules"]["asofJoin"])
+    assert "config.outputFeatures values" in signal_rules
+    assert "toInputAlias values such as daily" in signal_rules
+    assert "leftTime=end" in asof_rules
+    assert "never guess a prefix" in asof_rules
     assert (
         contract["output"]["failureShape"]["error"]["code"]
         == "workflow_platform_capability_unsupported"
