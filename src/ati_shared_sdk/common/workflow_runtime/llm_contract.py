@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-30.2"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-30.3"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -265,6 +265,14 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         {
             "failure": "empty_node_config_projection",
             "prevention": "Revision facts come from current_workflow.json; never infer deletion from absent unrelated fields.",
+        },
+        {
+            "failure": "indicator_collection_discriminator_confused",
+            "prevention": (
+                "In feature.indicator_pack, config.indicators items require `name` and forbid `type`; "
+                "config.features items require `type` and forbid `name`. Copy a matching "
+                "builtInIndicatorRegistry.defaultConfig instead of translating between shapes."
+            ),
         },
         {
             "failure": "state_machine_bare_parameter",
