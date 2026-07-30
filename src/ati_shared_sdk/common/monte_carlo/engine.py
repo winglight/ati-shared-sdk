@@ -11,10 +11,10 @@ from zoneinfo import ZoneInfo
 
 from .inputs import stable_input_hash
 from .metrics import max_drawdown_pct_from_pnls, percentile_rank, profit_factor, quantile, sharpe_from_returns
-from .recommendations import classify_verdict, position_sizing_recommendation
+from .recommendations import position_sizing_recommendation
 from .schemas import MonteCarloAnalysisConfig, MonteCarloInputSet, MonteCarloReport
 
-ALGORITHM_VERSION = "mc.v1"
+ALGORITHM_VERSION = "mc.v2"
 
 
 def run_monte_carlo(
@@ -48,7 +48,6 @@ def run_monte_carlo(
             source=_source(input_set, input_hash),
             config=_config(config),
             verdict="blocked",
-            reliabilityScore=0.0,
             sampleQuality={
                 "status": "insufficient_sample",
                 "tradeCount": trade_count,
@@ -78,7 +77,6 @@ def run_monte_carlo(
     bootstrap_total_pnls: list[float] = []
     ruin_by_quantity: dict[float, float] = {}
 
-    returns = [pnl / initial_cash for pnl in pnls]
     for _ in range(iterations):
         shuffled = list(pnls)
         rng.shuffle(shuffled)
@@ -124,19 +122,7 @@ def run_monte_carlo(
     recommended_ruin = ruin_by_quantity.get(recommended_quantity, 1.0)
 
     p95_dd = quantile(shuffled_drawdowns, 0.95)
-    reliability_score = _reliability_score(
-        trade_count=trade_count,
-        expectancy_low=quantile(bootstrap_expectancy, 0.05),
-        p95_drawdown=p95_dd,
-        ruin_probability=current_ruin,
-    )
-    if market_regime_stress.get("status") == "fragile":
-        reliability_score = max(0.0, reliability_score - 0.2)
-    verdict = classify_verdict(
-        reliability_score=reliability_score,
-        ruin_probability=current_ruin,
-        p95_drawdown_pct=p95_dd,
-    )
+    expectancy_low = quantile(bootstrap_expectancy, 0.05)
     recommendations: list[dict[str, Any]] = []
     sizing = position_sizing_recommendation(
         current_quantity=current_quantity,
@@ -148,6 +134,15 @@ def run_monte_carlo(
         recommendations.append(sizing)
 
     cost_stress = _cost_stress(input_set, config, pnls, initial_cash)
+    verdict = _backtest_verdict(
+        trade_count=trade_count,
+        expectancy_low=expectancy_low,
+        p95_drawdown=p95_dd,
+        ruin_probability=current_ruin,
+        cost_stress=cost_stress,
+        market_regime_stress=market_regime_stress,
+        config=config,
+    )
     intraday_stop_rules = _intraday_stop_rules(input_set)
     if intraday_stop_rules.get("candidates"):
         recommendations.append(
@@ -165,12 +160,12 @@ def run_monte_carlo(
     compare_metrics = {
         "status": "completed",
         "analysisId": analysis_id,
-        "reliabilityScore": reliability_score,
+        "verdict": verdict,
         "sampleStatus": "usable" if trade_count >= 30 else "small_sample",
         "tradeCount": trade_count,
         "originalPnlPercentile": percentile_rank(bootstrap_total_pnls, observed_pnl),
         "originalMaxDrawdownPercentile": percentile_rank(shuffled_drawdowns, observed_dd),
-        "expectancyCiLow": quantile(bootstrap_expectancy, 0.05),
+        "expectancyCiLow": expectancy_low,
         "expectancyCiHigh": quantile(bootstrap_expectancy, 0.95),
         "sharpeCiLow": quantile(bootstrap_sharpe, 0.05),
         "sharpeCiHigh": quantile(bootstrap_sharpe, 0.95),
@@ -183,6 +178,8 @@ def run_monte_carlo(
         "currentRuinProbability": current_ruin,
         "costStressBreakEvenSlippageTicks": cost_stress.get("breakEvenSlippageTicks"),
         "costStressWorstPnlPct": cost_stress.get("worstPnlPct"),
+        "costStressStatus": cost_stress.get("status"),
+        "marketRegimeStatus": market_regime_stress.get("status"),
         "overfitRisk": "unknown",
     }
     return MonteCarloReport(
@@ -190,7 +187,6 @@ def run_monte_carlo(
         source=_source(input_set, input_hash),
         config=_config(config),
         verdict=verdict,
-        reliabilityScore=reliability_score,
         sampleQuality={
             "status": compare_metrics["sampleStatus"],
             "tradeCount": trade_count,
@@ -326,7 +322,6 @@ def _run_backtest_batch_overfit(
             source=_source(input_set, input_hash),
             config=_config(config),
             verdict="blocked",
-            reliabilityScore=0.0,
             sampleQuality={
                 "status": "insufficient_batch",
                 "runCount": len(runs),
@@ -341,19 +336,22 @@ def _run_backtest_batch_overfit(
     best = ranked[0]
     returns = [_batch_metric(item, "annualizedReturn") for item in runs]
     sharpes = [_batch_metric(item, "sharpeRatio") for item in runs]
-    drawdowns = [_batch_metric(item, "maxDrawdownPct") for item in runs]
     plateau = _batch_parameter_plateau(ranked)
     window = _batch_window_stability(runs)
     combined = _combined_deployment_evidence(input_set.metadata.get("componentEvidence") if isinstance(input_set.metadata, dict) else {})
     overfit_risk = _classify_overfit_risk(plateau, window, combined)
-    reliability_score = _batch_reliability_score(
-        run_count=len(runs),
-        plateau=plateau,
-        window=window,
-        combined=combined,
-        max_drawdown=_batch_metric(best, "maxDrawdownPct"),
-    )
-    verdict = "not_ready" if overfit_risk == "high" or reliability_score < 0.45 else "watch" if overfit_risk == "medium" or reliability_score < 0.7 else "ready"
+    if overfit_risk == "high":
+        verdict = "failed"
+    elif (
+        len(runs) < 5
+        or overfit_risk == "medium"
+        or plateau.get("status") == "not_evaluated"
+        or window.get("status") == "not_evaluated"
+        or (combined.get("status") == "evaluated" and combined.get("verdict") != "passed")
+    ):
+        verdict = "insufficient_evidence"
+    else:
+        verdict = "passed"
     recommendations = []
     if overfit_risk in {"high", "medium"}:
         recommendations.append(
@@ -378,6 +376,7 @@ def _run_backtest_batch_overfit(
     compare_metrics = {
         "status": "completed",
         "analysisId": analysis_id,
+        "verdict": verdict,
         "sampleStatus": "usable" if len(runs) >= 5 else "small_batch",
         "runCount": len(runs),
         "bestRunId": best.get("runId"),
@@ -395,7 +394,6 @@ def _run_backtest_batch_overfit(
         source=_source(input_set, input_hash),
         config=_config(config),
         verdict=verdict,
-        reliabilityScore=reliability_score,
         sampleQuality={
             "status": compare_metrics["sampleStatus"],
             "runCount": len(runs),
@@ -509,43 +507,26 @@ def _combined_deployment_evidence(component_evidence: Any) -> dict[str, Any]:
                     "sourceRunId": report.get("sourceRunId"),
                     "analysisId": report.get("analysisId"),
                     "verdict": report.get("verdict"),
-                    "reliabilityScore": report.get("reliabilityScore"),
                 }
             )
     if not items:
         return {"status": "not_evaluated", "verdict": "unknown", "items": []}
     verdicts = {str(item.get("verdict") or "unknown") for item in items}
-    if "not_ready" in verdicts or "blocked" in verdicts:
-        verdict = "not_ready"
-    elif "watch" in verdicts or "unknown" in verdicts:
-        verdict = "watch"
+    if verdicts & {"failed", "not_ready", "blocked"}:
+        verdict = "failed"
+    elif verdicts & {"insufficient_evidence", "watch", "unknown"}:
+        verdict = "insufficient_evidence"
     else:
-        verdict = "ready"
+        verdict = "passed"
     return {"status": "evaluated", "verdict": verdict, "items": items}
 
 
 def _classify_overfit_risk(plateau: dict[str, Any], window: dict[str, Any], combined: dict[str, Any]) -> str:
     if plateau.get("status") == "fragile" and window.get("status") == "fragile":
         return "high"
-    if plateau.get("status") == "fragile" or window.get("status") == "fragile" or combined.get("verdict") == "not_ready":
+    if plateau.get("status") == "fragile" or window.get("status") == "fragile" or combined.get("verdict") == "failed":
         return "medium"
     return "low"
-
-
-def _batch_reliability_score(
-    *,
-    run_count: int,
-    plateau: dict[str, Any],
-    window: dict[str, Any],
-    combined: dict[str, Any],
-    max_drawdown: float,
-) -> float:
-    score = min(run_count / 12.0, 1.0) * 0.35
-    score += 0.25 if plateau.get("status") == "stable" else 0.1 if plateau.get("status") == "not_evaluated" else 0.0
-    score += 0.25 if window.get("status") == "stable" else 0.1 if window.get("status") == "not_evaluated" else 0.0
-    score += 0.1 if combined.get("verdict") == "ready" else 0.05 if combined.get("verdict") in {"watch", "unknown"} else 0.0
-    score += max(0.0, 0.05 * (1.0 - min(max_drawdown / 0.25, 1.0)))
-    return round(min(max(score, 0.0), 1.0), 4)
 
 
 def _run_simulation_stress(
@@ -565,7 +546,6 @@ def _run_simulation_stress(
             source=_source(input_set, input_hash),
             config=_config(config),
             verdict="blocked",
-            reliabilityScore=0.0,
             sampleQuality={
                 "status": "missing_order_events",
                 "orderEventCount": 0,
@@ -595,15 +575,12 @@ def _run_simulation_stress(
     worst_scenario = execution_stress.get("worstScenario") if isinstance(execution_stress.get("worstScenario"), dict) else {}
     worst_fill = float(worst_scenario.get("fillProbability") or baseline["avgFillProbability"])
     worst_slippage = float(worst_scenario.get("expectedSlippage") or baseline["avgExpectedSlippage"])
-    rejected_ratio = baseline["rejectedOrderEvents"] / max(baseline["orderEvents"], 1)
-    reliability_score = _simulation_reliability_score(
-        avg_fill_probability=baseline["avgFillProbability"],
-        rejected_ratio=rejected_ratio,
-        worst_fill_probability=worst_fill,
-        worst_expected_slippage=worst_slippage,
-        fragile=parameter_fragility.get("status") == "fragile",
-    )
-    verdict = "not_ready" if reliability_score < 0.45 else "watch" if reliability_score < 0.7 else "ready"
+    if execution_stress.get("status") == "fragile" or parameter_fragility.get("status") == "fragile":
+        verdict = "failed"
+    elif parameter_fragility.get("status") != "stable":
+        verdict = "insufficient_evidence"
+    else:
+        verdict = "passed"
     recommendations: list[dict[str, Any]] = []
     if baseline["avgFillProbability"] < 0.75 or worst_fill < 0.65:
         recommendations.append(
@@ -640,6 +617,7 @@ def _run_simulation_stress(
     compare_metrics = {
         "status": "completed",
         "analysisId": analysis_id,
+        "verdict": verdict,
         "sampleStatus": "usable",
         "orderEventCount": baseline["orderEvents"],
         "simulatedOrderEventCount": baseline["simulatedOrderEvents"],
@@ -657,7 +635,6 @@ def _run_simulation_stress(
         source=_source(input_set, input_hash),
         config=_config(config),
         verdict=verdict,
-        reliabilityScore=reliability_score,
         sampleQuality={
             "status": "usable",
             "orderEventCount": baseline["orderEvents"],
@@ -666,7 +643,6 @@ def _run_simulation_stress(
             "warnings": [] if baseline["simulatedOrderEvents"] else ["No asset-level simulated order summaries were available."],
         },
         reliability={
-            "executionReadinessScore": reliability_score,
             "baseline": baseline,
             "worstScenario": worst_scenario,
         },
@@ -950,23 +926,6 @@ def _simulation_event_fragility_metrics(
     }
 
 
-def _simulation_reliability_score(
-    *,
-    avg_fill_probability: float,
-    rejected_ratio: float,
-    worst_fill_probability: float,
-    worst_expected_slippage: float,
-    fragile: bool,
-) -> float:
-    score = 0.25 + max(0.0, min(avg_fill_probability, 1.0)) * 0.3
-    score += max(0.0, min(worst_fill_probability, 1.0)) * 0.25
-    score += max(0.0, 0.1 * (1.0 - min(rejected_ratio / 0.2, 1.0)))
-    score += max(0.0, 0.1 * (1.0 - min(worst_expected_slippage / 6.0, 1.0)))
-    if fragile:
-        score -= 0.15
-    return round(min(max(score, 0.0), 1.0), 4)
-
-
 def _event_payload(event: dict[str, Any]) -> dict[str, Any]:
     payload = event.get("payload")
     return payload if isinstance(payload, dict) else event
@@ -1027,18 +986,29 @@ def _nearest_quantity_value(values: dict[float, float], quantity: float) -> floa
     return values[nearest]
 
 
-def _reliability_score(
+def _backtest_verdict(
     *,
     trade_count: int,
     expectancy_low: float,
     p95_drawdown: float,
     ruin_probability: float,
-) -> float:
-    score = min(trade_count / 100.0, 1.0) * 0.35
-    score += (0.25 if expectancy_low > 0 else 0.1 if expectancy_low > -10 else 0.0)
-    score += max(0.0, 0.25 * (1.0 - min(p95_drawdown / 0.35, 1.0)))
-    score += max(0.0, 0.15 * (1.0 - min(ruin_probability / 0.1, 1.0)))
-    return round(min(max(score, 0.0), 1.0), 4)
+    cost_stress: dict[str, Any],
+    market_regime_stress: dict[str, Any],
+    config: MonteCarloAnalysisConfig,
+) -> str:
+    max_drawdown = float(config.constraints.get("maxP95DrawdownPct") or 0.25)
+    max_ruin = float(config.constraints.get("maxRuinProbability") or 0.03)
+    if (
+        expectancy_low <= 0
+        or p95_drawdown > max_drawdown
+        or ruin_probability > max_ruin
+        or cost_stress.get("status") == "sensitive"
+        or market_regime_stress.get("status") == "fragile"
+    ):
+        return "failed"
+    if trade_count < 30 or market_regime_stress.get("status") != "resilient":
+        return "insufficient_evidence"
+    return "passed"
 
 
 def _luck_assessment(percentile: float) -> str:

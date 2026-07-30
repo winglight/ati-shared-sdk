@@ -66,3 +66,43 @@ def test_daily_block_bootstrap_obeys_methods_selection() -> None:
     )
 
     assert report.model_dump(mode="json", by_alias=True)["marketRegimeStress"]["status"] == "not_evaluated"
+
+
+def test_report_uses_actual_gate_verdict_without_composite_reliability_score() -> None:
+    report = run_monte_carlo(
+        analysis_id="mc_gate",
+        input_set=_input_set(),
+        config=MonteCarloAnalysisConfig(
+            iterationCount=500,
+            methods=["trade_bootstrap", "daily_block_bootstrap"],
+            stress={
+                "slippageTicks": [0],
+                "commissionMultipliers": [1],
+                "fillFailureRates": [0],
+                "latencySeconds": [0],
+            },
+        ),
+    )
+    payload = report.model_dump(mode="json", by_alias=True)
+
+    assert "reliabilityScore" not in payload
+    assert "reliabilityScore" not in payload["compareMetrics"]
+    assert report.verdict in {"passed", "failed", "insufficient_evidence"}
+
+
+def test_negative_expectancy_lower_bound_fails_even_when_drawdown_and_ruin_are_low() -> None:
+    input_set = _input_set()
+    for trade in input_set.trades:
+        trade.pnl = -abs(trade.pnl)
+
+    report = run_monte_carlo(
+        analysis_id="mc_negative",
+        input_set=input_set,
+        config=MonteCarloAnalysisConfig(
+            iterationCount=500,
+            methods=["trade_bootstrap", "daily_block_bootstrap"],
+        ),
+    )
+
+    assert report.verdict == "failed"
+    assert report.compare_metrics["expectancyCiLow"] < 0
