@@ -439,6 +439,8 @@ def _license_onboarding_reason(state: Mapping[str, Any]) -> str | None:
 
     if not bool(state.get("activation_required")):
         return None
+    if state.get("cloud_unbound_at"):
+        return ONBOARDING_REASON_CLOUD_MEMBERSHIP_UNBOUND
 
     subscription = state.get("subscription")
     subscription_payload = subscription if isinstance(subscription, Mapping) else {}
@@ -476,6 +478,9 @@ def _refresh_expiration_state_with_anchor(
 ) -> dict[str, Any]:
     lease = state.get("runtime_lease")
     if not isinstance(lease, Mapping):
+        if state.get("cloud_unbound_at"):
+            state["activation_required"] = True
+            return state
         if str(state.get("license_state") or "unbound") == "active":
             state["activation_required"] = False
             return state
@@ -1114,6 +1119,7 @@ class LocalLicenseManager:
         mutable["allowed_services"] = allowed_services
         mutable["license_state"] = "active"
         mutable["activation_required"] = False
+        mutable.pop("cloud_unbound_at", None)
         mutable["last_online_at"] = _utc_now().isoformat()
         mutable["cloud_authorization"] = {
             "enabled": True,
@@ -1144,16 +1150,32 @@ class LocalLicenseManager:
         reason: str,
     ) -> dict[str, Any]:
         mutable = dict(state)
-        cloud_authorization = dict(mutable.get("cloud_authorization") or {})
-        mutable["license_state"] = "revoked"
+        now = _utc_now().isoformat()
+        mutable["license_state"] = "unbound"
         mutable["activation_required"] = True
+        mutable["cloud_unbound_at"] = now
+        mutable["environment_id"] = None
         mutable["allowed_services"] = []
         mutable["runtime_lease"] = None
-        cloud_authorization["last_error"] = reason
-        cloud_authorization["last_revalidated_at"] = _utc_now().isoformat()
-        mutable["cloud_authorization"] = cloud_authorization
+        mutable["cloud_authorization"] = {
+            "enabled": False,
+            "last_error": reason,
+            "last_revalidated_at": now,
+        }
         self.save_state(mutable)
         return self.snapshot()
+
+    @staticmethod
+    def _is_explicit_cloud_unbind_error(error: PermissionError) -> bool:
+        detail = str(error)
+        return any(
+            marker in detail
+            for marker in (
+                "lease_inactive",
+                "environment_inactive",
+                "Lease not found",
+            )
+        )
 
     def snapshot(self) -> dict[str, Any]:
         state = self.load_state()
@@ -1668,18 +1690,28 @@ class LocalLicenseManager:
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
             auth_kwargs = (
-                {"runtime_access_token": runtime_access_token}
+                {}
+                if resolved_token
+                else {"runtime_access_token": runtime_access_token}
                 if runtime_access_token
                 else {}
             )
-            response = self._cloud_request(
-                "POST",
-                f"/cloud/license/runtime-lease/{cloud_lease_id}/renew",
-                base_url=resolved_base_url,
-                session_token=resolved_token,
-                json_payload={},
-                **auth_kwargs,
-            )
+            try:
+                response = self._cloud_request(
+                    "POST",
+                    f"/cloud/license/runtime-lease/{cloud_lease_id}/renew",
+                    base_url=resolved_base_url,
+                    session_token=resolved_token,
+                    json_payload={},
+                    **auth_kwargs,
+                )
+            except PermissionError as exc:
+                if not self._is_explicit_cloud_unbind_error(exc):
+                    raise
+                return self._mark_cloud_binding_inactive(
+                    state,
+                    reason="cloud_environment_unbound",
+                )
             lease = response.get("lease")
             if not isinstance(lease, Mapping):
                 raise ValueError("cloud_lease_missing")
@@ -1737,18 +1769,28 @@ class LocalLicenseManager:
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
             auth_kwargs = (
-                {"runtime_access_token": runtime_access_token}
+                {}
+                if resolved_token
+                else {"runtime_access_token": runtime_access_token}
                 if runtime_access_token
                 else {}
             )
-            response = self._cloud_request(
-                "POST",
-                f"/cloud/license/runtime-lease/{cloud_lease_id}/heartbeat",
-                base_url=resolved_base_url,
-                session_token=resolved_token,
-                json_payload={},
-                **auth_kwargs,
-            )
+            try:
+                response = self._cloud_request(
+                    "POST",
+                    f"/cloud/license/runtime-lease/{cloud_lease_id}/heartbeat",
+                    base_url=resolved_base_url,
+                    session_token=resolved_token,
+                    json_payload={},
+                    **auth_kwargs,
+                )
+            except PermissionError as exc:
+                if not self._is_explicit_cloud_unbind_error(exc):
+                    raise
+                return self._mark_cloud_binding_inactive(
+                    state,
+                    reason="cloud_environment_unbound",
+                )
             lease = response.get("lease")
             if not isinstance(lease, Mapping):
                 raise ValueError("cloud_lease_missing")
