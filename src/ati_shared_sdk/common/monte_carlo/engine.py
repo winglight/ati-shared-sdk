@@ -1185,9 +1185,9 @@ def _evaluate_intraday_stop_rule(
         "maxTradesPerDay": "P90 daily trade count",
     }
     path_by_rule = {
-        "maxDailyLossAmount": "riskSpec.rules.intraday.maxDailyLossAmount",
-        "maxConsecutiveLosses": "riskSpec.rules.intraday.maxConsecutiveLosses",
-        "maxTradesPerDay": "riskSpec.rules.intraday.maxTradesPerDay",
+        "maxDailyLossAmount": "runtimeSpecs.riskSpec.rules.account[daily_max_loss].params.maxDailyLoss",
+        "maxConsecutiveLosses": "runtimeSpecs.riskSpec.rules.preEntry[loss_streak_gate].params.maxConsecutiveLosses",
+        "maxTradesPerDay": "runtimeSpecs.riskSpec.rules.preEntry[daily_trade_limit].params.maxTradesPerDay",
     }
     original_total = sum(float(item["pnl"]) for item in trades)
     original_daily_tail_loss = _daily_tail_loss(trades)
