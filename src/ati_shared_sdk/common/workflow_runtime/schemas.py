@@ -1270,7 +1270,7 @@ class StrategyStudioNodeRegistryItem(BaseModel):
     config_schema: dict[str, Any] = Field(default_factory=dict, alias="configSchema")
     config_ui_schema: dict[str, Any] = Field(default_factory=dict, alias="configUiSchema")
     default_config_template_id: str | None = Field(default=None, alias="defaultConfigTemplateId")
-    config_templates: list[dict[str, Any]] = Field(default_factory=list, alias="configTemplates")
+    config_templates: list[dict[str, Any]] | None = Field(default=None, alias="configTemplates")
     config_help_version: str | None = Field(default=None, alias="configHelpVersion")
     input_contracts: dict[str, dict[str, Any]] = Field(default_factory=dict, alias="inputContracts")
     output_contract: dict[str, Any] = Field(default_factory=dict, alias="outputContract")

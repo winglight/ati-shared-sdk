@@ -5,10 +5,16 @@ from ati_shared_sdk.common.workflow_runtime.feature_config_registry import (
     get_formula_feature_dsl_contract,
     list_feature_node_config_template_summaries,
     list_indicator_definitions,
+    validate_all_feature_config_templates,
+)
+from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
+    _DerivedFeatureCompilationError,
+    analyze_derived_feature_formula,
 )
 
 
 def test_every_feature_node_has_a_non_empty_default_config_template() -> None:
+    validate_all_feature_config_templates()
     for node_type in (
         "feature.indicator_pack",
         "feature.market_regime_classifier",
@@ -26,10 +32,12 @@ def test_indicator_catalog_covers_both_declarative_collections() -> None:
     definitions = list_indicator_definitions()
     names = {item["name"] for item in definitions}
 
-    assert len(definitions) == 14
+    assert len(definitions) == 16
     assert {"ema", "atr", "session_vwap", "weighted_quadratic_regression"} <= names
-    assert {"rsi", "adx", "lorentzian_classification", "liquidity_sweep"} <= names
+    assert {"rsi", "adx", "lorentzian_classification", "ATR", "pivot_high_low", "liquidity_sweep"} <= names
     assert all(item["defaultOutputs"] for item in definitions)
+    assert all(item["defaultConfig"] for item in definitions)
+    assert {item["configCollection"] for item in definitions} == {"indicators", "features"}
 
 
 def test_config_help_returns_one_level_at_a_time() -> None:
@@ -66,3 +74,35 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
         "highest",
         "lowest",
     }
+
+
+def test_formula_analysis_reports_dependencies_warmup_and_output_type() -> None:
+    analysis = analyze_derived_feature_formula(
+        {"derivedFeatures": {"range": "high - low"}},
+        "breakout",
+        "close[-1] >= highest(high, 20) and range > 0",
+    )
+
+    assert analysis == {
+        "featureName": "breakout",
+        "expression": "close[-1] >= highest(high, 20) and range > 0",
+        "dependencies": ["close", "high", "range"],
+        "derivedDependencies": ["range"],
+        "minimumWarmupBars": 19,
+        "requiredBars": 20,
+        "outputType": "boolean",
+    }
+
+
+def test_formula_analysis_rejects_noncausal_or_unsupported_syntax() -> None:
+    for expression, expected_code in (
+        ("close[1]", "derived_feature_history_offset_invalid"),
+        ("sum(close)", "derived_feature_expression_invalid"),
+        ("close ** 2", "derived_feature_expression_invalid"),
+    ):
+        try:
+            analyze_derived_feature_formula({}, "invalid", expression)
+        except _DerivedFeatureCompilationError as exc:
+            assert exc.code == expected_code
+        else:
+            raise AssertionError(f"{expression} should be rejected")

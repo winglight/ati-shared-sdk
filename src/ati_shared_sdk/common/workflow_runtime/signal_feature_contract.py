@@ -15,6 +15,28 @@ SUPPORTED_DECLARATIVE_INDICATORS = frozenset({
     "weighted_quadratic_regression",
 })
 
+SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
+    "rsi",
+    "cci",
+    "adx",
+    "wavetrend",
+    "lorentzian_classification",
+    "atr",
+    "pivot_high_low",
+    "confirmed_pivot_pools",
+    "liquidity_sweep",
+    "online_draw_on_liquidity_feature_set",
+    "ucb_threshold_by_trend_strength_regime",
+})
+
+CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = frozenset({
+    "rsi",
+    "cci",
+    "adx",
+    "wavetrend",
+    "lorentzian_classification",
+})
+
 
 def available_signal_rule_features(workflow: Any, signal_node_id: str | None = None) -> set[str]:
     """Return features produced by a signal node's direct indicator-pack inputs.

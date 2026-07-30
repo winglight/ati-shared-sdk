@@ -240,6 +240,23 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                             "weightStrength": {"type": "number"},
                             "period": {"type": "integer", "minimum": 1},
                             "zeroVolumeFallback": {"type": "number"},
+                            "params": {
+                                "type": "object",
+                                "description": (
+                                    "Legacy parameter object accepted for migration. "
+                                    "New configs should use the typed top-level fields."
+                                ),
+                                "properties": {
+                                    "length": {"type": "integer", "minimum": 1},
+                                    "period": {"type": "integer", "minimum": 1},
+                                    "source": {"type": "string"},
+                                    "lookback": {"type": "integer", "minimum": 1},
+                                    "forecastHorizon": {"type": "integer", "minimum": 1},
+                                    "weighting": {"type": "string"},
+                                    "weightStrength": {"type": "number"},
+                                    "zeroVolumeFallback": {"type": "number"},
+                                },
+                            },
                             "outputs": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -262,6 +279,8 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "adx",
                                     "wavetrend",
                                     "lorentzian_classification",
+                                    "ATR",
+                                    "pivot_high_low",
                                     "confirmed_pivot_pools",
                                     "liquidity_sweep",
                                     "online_draw_on_liquidity_feature_set",
