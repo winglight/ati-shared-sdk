@@ -40,6 +40,18 @@ def test_indicator_catalog_covers_both_declarative_collections() -> None:
     assert {item["configCollection"] for item in definitions} == {"indicators", "features"}
 
 
+def test_indicator_pack_schema_uses_distinct_collection_discriminators() -> None:
+    schema = FeatureIndicatorPackNode.DEFINITION.config_schema
+    indicator_item = schema["properties"]["indicators"]["items"]
+    configured_feature_item = schema["properties"]["features"]["items"]
+
+    assert indicator_item["required"] == ["name", "outputs"]
+    assert indicator_item["not"] == {"required": ["type"]}
+    assert indicator_item["properties"]["outputs"]["minItems"] == 1
+    assert configured_feature_item["required"] == ["type"]
+    assert configured_feature_item["not"] == {"required": ["name"]}
+
+
 def test_config_help_returns_one_level_at_a_time() -> None:
     schema = FeatureIndicatorPackNode.DEFINITION.config_schema
     root = build_node_config_help("feature.indicator_pack", schema, [])

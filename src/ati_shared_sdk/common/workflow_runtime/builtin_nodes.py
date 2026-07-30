@@ -197,6 +197,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
         description="计算 HMA / RSI / ATR / ADX 等技术特征，输出 feature_set。",
         inputKeys=["bars"],
         configSchema={
+            "type": "object",
             "required": [],
             "properties": {
                 "hmaLen": {"type": "integer", "minimum": 1},
@@ -208,10 +209,16 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                     "type": "array",
                     "items": {
                         "type": "object",
+                        "required": ["name", "outputs"],
+                        "not": {"required": ["type"]},
                         "properties": {
                             "id": {"type": "string"},
                             "name": {
                                 "type": "string",
+                                "description": (
+                                    "Declarative indicator discriminator. Use `name` only in "
+                                    "config.indicators; never use `type` here."
+                                ),
                                 "enum": [
                                     "atr",
                                     "bullish_bearish_candle_volume_ratio",
@@ -259,6 +266,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                             },
                             "outputs": {
                                 "type": "array",
+                                "minItems": 1,
                                 "items": {"type": "string"},
                                 "description": "Feature names produced by this indicator and valid for decision.signal_rule_engine feature refs.",
                             },
@@ -269,10 +277,16 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                     "type": "array",
                     "items": {
                         "type": "object",
+                        "required": ["type"],
+                        "not": {"required": ["name"]},
                         "properties": {
                             "id": {"type": "string"},
                             "type": {
                                 "type": "string",
+                                "description": (
+                                    "Configured feature discriminator. Use `type` only in "
+                                    "config.features; never use indicator-style `name` here."
+                                ),
                                 "enum": [
                                     "rsi",
                                     "cci",
