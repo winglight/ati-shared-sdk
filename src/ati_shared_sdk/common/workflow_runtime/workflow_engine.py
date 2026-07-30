@@ -81,7 +81,12 @@ from .builtin_nodes import (
     SourceOptionChainNode,
     SourceRealtimeSubscriptionNode,
 )
-from .signal_feature_contract import SUPPORTED_DECLARATIVE_INDICATORS, available_signal_rule_features
+from .signal_feature_contract import (
+    CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS,
+    SUPPORTED_CONFIGURED_FEATURE_TYPES,
+    SUPPORTED_DECLARATIVE_INDICATORS,
+    available_signal_rule_features,
+)
 from .node_framework import NodeContext as RuntimeNodeContext
 from .schemas import (
     StrategyStudioNodeDefinition,
@@ -871,6 +876,27 @@ class _DerivedFeatureCompilationError(ValueError):
         self.code = code
 
 
+@dataclass(frozen=True)
+class DerivedFeatureFormulaAnalysis:
+    feature_name: str
+    expression: str
+    dependencies: tuple[str, ...]
+    derived_dependencies: tuple[str, ...]
+    minimum_warmup_bars: int
+    output_type: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "featureName": self.feature_name,
+            "expression": self.expression,
+            "dependencies": list(self.dependencies),
+            "derivedDependencies": list(self.derived_dependencies),
+            "minimumWarmupBars": self.minimum_warmup_bars,
+            "requiredBars": self.minimum_warmup_bars + 1,
+            "outputType": self.output_type,
+        }
+
+
 def _derived_expression_market_time(value: Any) -> str | None:
     timestamp = _parse_timestamp(value)
     return timestamp.astimezone(_DERIVED_EXPRESSION_MARKET_TZ).strftime("%H:%M:%S") if timestamp else None
@@ -898,6 +924,170 @@ def _derived_expression_base_names(config: Mapping[str, Any]) -> set[str]:
             if isinstance(indicator, Mapping):
                 add_outputs(indicator.get("outputs"))
     return names
+
+
+def _derived_history_offset(node: ast.AST) -> int | None:
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+        and node.operand.value > 0
+    ):
+        return node.operand.value
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+        and node.value == 0
+    ):
+        return 0
+    return None
+
+
+def _analyze_derived_feature_tree(
+    feature_name: str,
+    expression: str,
+    tree: ast.Expression,
+    *,
+    allowed_names: set[str],
+    derived_names: set[str],
+) -> DerivedFeatureFormulaAnalysis:
+    dependencies: set[str] = set()
+    minimum_warmup_bars = 0
+
+    def fail(message: str, code: str = "derived_feature_expression_invalid") -> None:
+        raise _DerivedFeatureCompilationError(feature_name, message, code=code)
+
+    def visit(node: ast.AST, *, function_position: bool = False) -> None:
+        nonlocal minimum_warmup_bars
+        if isinstance(node, ast.Expression):
+            visit(node.body)
+            return
+        if isinstance(node, ast.Constant):
+            if not isinstance(node.value, (bool, int, float, str)):
+                fail("Only boolean, number, and string literals are supported.")
+            return
+        if isinstance(node, ast.Name):
+            if node.id not in allowed_names:
+                fail(f"Unknown feature `{node.id}` in derived expression.")
+            if not function_position and node.id not in _DERIVED_EXPRESSION_FUNCTIONS and node.id != "bar":
+                dependencies.add(node.id)
+            return
+        if isinstance(node, ast.Attribute):
+            if not (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "bar"
+                and node.attr in _DERIVED_EXPRESSION_RAW_BAR_FIELDS
+            ):
+                fail("Only declared bar.<field> attributes are supported in derived expressions.")
+            dependencies.add(node.attr)
+            return
+        if isinstance(node, ast.Subscript):
+            offset = _derived_history_offset(node.slice)
+            if offset is None:
+                fail(
+                    "History references must use a causal literal offset such as feature[-1]; "
+                    "positive, dynamic, and future offsets are not supported.",
+                    code="derived_feature_history_offset_invalid",
+                )
+            minimum_warmup_bars = max(minimum_warmup_bars, offset)
+            visit(node.value)
+            return
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                fail("Only +, -, *, and / arithmetic operators are supported.")
+            visit(node.left)
+            visit(node.right)
+            return
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
+                fail("Only unary +, -, and not operators are supported.")
+            visit(node.operand)
+            return
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, (ast.And, ast.Or)):
+                fail("Only and/or boolean operators are supported.")
+            for value in node.values:
+                visit(value)
+            return
+        if isinstance(node, ast.Compare):
+            if any(not isinstance(operator, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for operator in node.ops):
+                fail("Only <, <=, >, >=, ==, and != comparisons are supported.")
+            visit(node.left)
+            for comparator in node.comparators:
+                visit(comparator)
+            operands = [node.left, *node.comparators]
+            for left, right in zip(operands, operands[1:], strict=False):
+                for field_node, literal_node in ((left, right), (right, left)):
+                    timeframe_field = (
+                        isinstance(field_node, ast.Name)
+                        and field_node.id == "timeframe"
+                    ) or (
+                        isinstance(field_node, ast.Attribute)
+                        and isinstance(field_node.value, ast.Name)
+                        and field_node.value.id == "bar"
+                        and field_node.attr == "timeframe"
+                    )
+                    if (
+                        timeframe_field
+                        and isinstance(literal_node, ast.Constant)
+                        and isinstance(literal_node.value, str)
+                        and normalize_workflow_timeframe_token(literal_node.value) is None
+                    ):
+                        fail(
+                            f"`{literal_node.value}` is not a market-bar timeframe. "
+                            "Do not compare bar timeframe with DTE, expiry, holding period, or prose.",
+                            code="derived_feature_timeframe_literal_invalid",
+                        )
+            return
+        if isinstance(node, ast.Call):
+            if node.keywords or not isinstance(node.func, ast.Name):
+                fail("Derived feature functions do not accept keyword arguments or attribute calls.")
+            function_name = node.func.id
+            if function_name not in _DERIVED_EXPRESSION_FUNCTIONS:
+                fail(f"Unknown function `{function_name}` in derived expression.")
+            expected_arity = {"abs": 1, "clamp": 3, "highest": 2, "lowest": 2}
+            if function_name in expected_arity and len(node.args) != expected_arity[function_name]:
+                fail(f"{function_name} requires exactly {expected_arity[function_name]} arguments.")
+            if function_name in {"min", "max"} and not node.args:
+                fail(f"{function_name} requires at least one argument.")
+            if function_name in {"highest", "lowest"}:
+                source = node.args[0]
+                valid_source = isinstance(source, ast.Name) or (
+                    isinstance(source, ast.Attribute)
+                    and isinstance(source.value, ast.Name)
+                    and source.value.id == "bar"
+                )
+                lookback = node.args[1]
+                if (
+                    not valid_source
+                    or not isinstance(lookback, ast.Constant)
+                    or not isinstance(lookback.value, int)
+                    or isinstance(lookback.value, bool)
+                    or lookback.value < 1
+                ):
+                    fail(f"{function_name} requires a feature name and a positive integer literal lookback.")
+                minimum_warmup_bars = max(minimum_warmup_bars, lookback.value - 1)
+            visit(node.func, function_position=True)
+            for argument in node.args:
+                visit(argument)
+            return
+        fail(f"Unsupported syntax `{type(node).__name__}` in derived feature expression.")
+
+    visit(tree)
+    output_type = "boolean" if isinstance(tree.body, (ast.BoolOp, ast.Compare)) or (
+        isinstance(tree.body, ast.UnaryOp) and isinstance(tree.body.op, ast.Not)
+    ) else "number"
+    return DerivedFeatureFormulaAnalysis(
+        feature_name=feature_name,
+        expression=expression,
+        dependencies=tuple(sorted(dependencies)),
+        derived_dependencies=tuple(sorted(dependencies & derived_names)),
+        minimum_warmup_bars=minimum_warmup_bars,
+        output_type=output_type,
+    )
 
 
 def _compile_derived_arithmetic_expression(tree: ast.Expression) -> CodeType | None:
@@ -1007,63 +1197,14 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
             tree = ast.parse(expression, mode="eval")
         except SyntaxError as exc:
             raise _DerivedFeatureCompilationError(feature_name, str(exc)) from exc
-        referenced_names: set[str] = set()
-        called_function_nodes = {
-            id(node.func)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in _DERIVED_EXPRESSION_FUNCTIONS
-        }
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                if node.id not in allowed_names:
-                    raise _DerivedFeatureCompilationError(
-                        feature_name,
-                        f"Unknown feature `{node.id}` in derived expression.",
-                    )
-                if id(node) not in called_function_nodes:
-                    referenced_names.add(node.id)
-            if isinstance(node, ast.Attribute):
-                valid_bar_attribute = (
-                    isinstance(node.value, ast.Name)
-                    and node.value.id == "bar"
-                    and node.attr in _DERIVED_EXPRESSION_RAW_BAR_FIELDS
-                )
-                if not valid_bar_attribute:
-                    raise _DerivedFeatureCompilationError(
-                        feature_name,
-                        "Only declared bar.<field> attributes are supported in derived expressions.",
-                    )
-            if isinstance(node, ast.Compare):
-                operands = [node.left, *node.comparators]
-                for left, right in zip(operands, operands[1:], strict=False):
-                    pairs = ((left, right), (right, left))
-                    for field_node, literal_node in pairs:
-                        is_timeframe_field = (
-                            isinstance(field_node, ast.Name)
-                            and field_node.id == "timeframe"
-                        ) or (
-                            isinstance(field_node, ast.Attribute)
-                            and isinstance(field_node.value, ast.Name)
-                            and field_node.value.id == "bar"
-                            and field_node.attr == "timeframe"
-                        )
-                        if (
-                            is_timeframe_field
-                            and isinstance(literal_node, ast.Constant)
-                            and isinstance(literal_node.value, str)
-                            and normalize_workflow_timeframe_token(literal_node.value) is None
-                        ):
-                            raise _DerivedFeatureCompilationError(
-                                feature_name,
-                                (
-                                    f"`{literal_node.value}` is not a market-bar timeframe. "
-                                    "Do not compare bar timeframe with DTE, expiry, holding period, or prose."
-                                ),
-                                code="derived_feature_timeframe_literal_invalid",
-                            )
-        dependencies[feature_name] = frozenset(referenced_names & derived_names)
+        analysis = _analyze_derived_feature_tree(
+            feature_name,
+            expression,
+            tree,
+            allowed_names=allowed_names,
+            derived_names=derived_names,
+        )
+        dependencies[feature_name] = frozenset(analysis.derived_dependencies)
         trees[feature_name] = tree
 
     ordered_names: list[str] = []
@@ -1107,6 +1248,45 @@ def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDeriv
         )
         for name in ordered_names
     )
+
+
+def analyze_derived_feature_formula(
+    config: Mapping[str, Any],
+    feature_name: str,
+    expression: str,
+) -> dict[str, Any]:
+    normalized_name = str(feature_name).strip()
+    normalized_expression = str(expression).strip()
+    if not normalized_name:
+        raise _DerivedFeatureCompilationError("", "Feature name is required.", code="derived_feature_name_required")
+    if not normalized_expression:
+        raise _DerivedFeatureCompilationError(
+            normalized_name,
+            "Formula expression is required.",
+            code="derived_feature_expression_required",
+        )
+    next_config = dict(config)
+    existing = next_config.get("derivedFeatures")
+    next_derived = dict(existing) if isinstance(existing, Mapping) else {}
+    next_derived[normalized_name] = normalized_expression
+    next_config["derivedFeatures"] = next_derived
+    compiled = _compile_derived_features(next_config)
+    selected = next(item for item in compiled if item.name == normalized_name)
+    allowed_names = (
+        _derived_expression_base_names(next_config)
+        | set(next_derived)
+        | set(_DERIVED_EXPRESSION_RAW_BAR_FIELDS)
+        | set(_DERIVED_EXPRESSION_FUNCTIONS)
+        | {"bar"}
+    )
+    analysis = _analyze_derived_feature_tree(
+        selected.name,
+        selected.expression,
+        selected.tree,
+        allowed_names=allowed_names,
+        derived_names=set(next_derived),
+    )
+    return analysis.as_dict()
 
 
 def _evaluate_derived_feature_expression(
@@ -1984,11 +2164,20 @@ class StrategyStudioWorkflowEngine:
                 if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
                     for indicator_index, indicator in enumerate(indicators):
                         if not isinstance(indicator, Mapping):
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.indicators[{indicator_index}]",
+                                    message="Indicator Pack indicator definitions must be objects.",
+                                    code="indicator_pack_indicator_definition_invalid",
+                                    nodeId=node.node_id,
+                                )
+                            )
                             continue
                         outputs = indicator.get("outputs")
                         has_outputs = isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes)) and bool(outputs)
                         indicator_name = str(indicator.get("name") or "").strip().lower()
-                        if has_outputs and indicator_name not in SUPPORTED_DECLARATIVE_INDICATORS:
+                        if indicator_name not in SUPPORTED_DECLARATIVE_INDICATORS:
                             issues.append(
                                 StrategyStudioWorkflowValidationIssue(
                                     severity="error",
@@ -1998,10 +2187,34 @@ class StrategyStudioWorkflowEngine:
                                     nodeId=node.node_id,
                                 )
                             )
+                        elif not has_outputs:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.indicators[{indicator_index}].outputs",
+                                    message=f"Indicator `{indicator_name}` requires at least one declared output.",
+                                    code="indicator_pack_indicator_outputs_required",
+                                    nodeId=node.node_id,
+                                )
+                            )
                         if indicator_name == "session_vwap":
-                            session_timezone = str(indicator.get("sessionTimezone") or "").strip()
-                            reset_time = str(indicator.get("resetTime") or "").strip()
-                            price_source = str(indicator.get("priceSource") or "hlc3").strip().lower()
+                            legacy_params = indicator.get("params") if isinstance(indicator.get("params"), Mapping) else {}
+                            session_timezone = str(
+                                indicator.get("sessionTimezone")
+                                or legacy_params.get("sessionTimezone")
+                                or ""
+                            ).strip()
+                            reset_time = str(
+                                indicator.get("resetTime")
+                                or legacy_params.get("resetTime")
+                                or ""
+                            ).strip()
+                            price_source = str(
+                                indicator.get("priceSource")
+                                or legacy_params.get("priceSource")
+                                or legacy_params.get("source")
+                                or "hlc3"
+                            ).strip().lower()
                             try:
                                 ZoneInfo(session_timezone)
                             except (KeyError, ValueError):
@@ -2052,6 +2265,93 @@ class StrategyStudioWorkflowEngine:
                                         ),
                                         message="session_vwap priceSource must be `hlc3` or `close`.",
                                         code="session_vwap_price_source_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
+                configured_features = node.config.get("features")
+                if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
+                    declared_outputs: set[str] = set()
+                    for feature_index, definition in enumerate(configured_features):
+                        if not isinstance(definition, Mapping):
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}]",
+                                    message="Indicator Pack feature definitions must be objects.",
+                                    code="indicator_pack_feature_definition_invalid",
+                                    nodeId=node.node_id,
+                                )
+                            )
+                            continue
+                        feature_type = str(definition.get("type") or "").strip().lower()
+                        if feature_type not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}].type",
+                                    message=f"Unsupported indicator_pack feature type `{feature_type or '-'}`.",
+                                    code="indicator_pack_unsupported_feature_type",
+                                    nodeId=node.node_id,
+                                )
+                            )
+                            continue
+                        outputs = definition.get("outputs")
+                        output_names = [
+                            str(output).strip()
+                            for output in outputs
+                            if isinstance(output, str) and output.strip()
+                        ] if isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes)) else []
+                        if feature_type in CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS and not output_names:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}].outputs",
+                                    message=f"Feature type `{feature_type}` requires at least one declared output.",
+                                    code="indicator_pack_feature_outputs_required",
+                                    nodeId=node.node_id,
+                                )
+                            )
+                        duplicate_outputs = declared_outputs.intersection(output_names)
+                        if duplicate_outputs:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}].outputs",
+                                    message=f"Duplicate feature output(s): {', '.join(sorted(duplicate_outputs))}.",
+                                    code="indicator_pack_feature_output_duplicate",
+                                    nodeId=node.node_id,
+                                )
+                            )
+                        declared_outputs.update(output_names)
+                        if feature_type == "lorentzian_classification":
+                            inputs = definition.get("inputs")
+                            references = inputs.get("featureRefs") if isinstance(inputs, Mapping) else None
+                            feature_refs = [
+                                str(reference).strip()
+                                for reference in references
+                                if isinstance(reference, str) and reference.strip()
+                            ] if isinstance(references, Sequence) and not isinstance(references, (str, bytes)) else []
+                            if not feature_refs:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.featureRefs",
+                                        message="lorentzian_classification requires at least one featureRefs entry.",
+                                        code="lorentzian_feature_refs_required",
+                                        nodeId=node.node_id,
+                                    )
+                                )
+                            missing_refs = sorted(set(feature_refs) - declared_outputs)
+                            if missing_refs:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.featureRefs",
+                                        message=(
+                                            "lorentzian_classification featureRefs must reference outputs "
+                                            f"declared by earlier feature items: {', '.join(missing_refs)}."
+                                        ),
+                                        code="lorentzian_feature_ref_unknown",
                                         nodeId=node.node_id,
                                     )
                                 )
@@ -3457,6 +3757,17 @@ class StrategyStudioWorkflowEngine:
                 if not isinstance(indicator, Mapping):
                     continue
                 indicator_name = str(indicator.get("name") or "").strip().lower()
+                legacy_params = indicator.get("params") if isinstance(indicator.get("params"), Mapping) else {}
+
+                def indicator_param(name: str, *legacy_names: str) -> Any:
+                    direct = indicator.get(name)
+                    if direct is not None:
+                        return direct
+                    for legacy_name in (name, *legacy_names):
+                        if legacy_params.get(legacy_name) is not None:
+                            return legacy_params.get(legacy_name)
+                    return None
+
                 output_names = [
                     str(output).strip()
                     for output in indicator.get("outputs", [])
@@ -3465,10 +3776,10 @@ class StrategyStudioWorkflowEngine:
                 if not output_names:
                     continue
                 if indicator_name == "weighted_quadratic_regression":
-                    lookback = max(_coerce_int(indicator.get("lookback"), default=50), 3)
-                    horizon = max(_coerce_int(indicator.get("forecastHorizon"), default=20), 1)
-                    weighting = str(indicator.get("weighting") or "").strip().lower()
-                    weight_strength = _coerce_float(indicator.get("weightStrength"))
+                    lookback = max(_coerce_int(indicator_param("lookback", "length"), default=50), 3)
+                    horizon = max(_coerce_int(indicator_param("forecastHorizon"), default=20), 1)
+                    weighting = str(indicator_param("weighting") or "").strip().lower()
+                    weight_strength = _coerce_float(indicator_param("weightStrength"))
                     if weight_strength is None:
                         weight_strength = 1.0 if weighting == "recent_linear" else 0.0
                     projection_rows = [
@@ -3478,10 +3789,10 @@ class StrategyStudioWorkflowEngine:
                     for output_index, output_name in enumerate(output_names[:3]):
                         declarative_features[output_name] = [values[output_index] for values in projection_rows]
                 elif indicator_name == "ema":
-                    period = max(_coerce_int(indicator.get("period"), default=50), 1)
+                    period = max(_coerce_int(indicator_param("period", "length"), default=50), 1)
                     declarative_features[output_names[0]] = _ema_series(closes, period)
                 elif indicator_name == "atr":
-                    period = max(_coerce_int(indicator.get("period"), default=14), 1)
+                    period = max(_coerce_int(indicator_param("period", "length"), default=14), 1)
                     declarative_features[output_names[0]] = _atr_series(
                         highs,
                         lows,
@@ -3492,13 +3803,13 @@ class StrategyStudioWorkflowEngine:
                 elif indicator_name == "session_vwap":
                     declarative_features[output_names[0]] = _session_vwap_series(
                         rows,
-                        price_source=str(indicator.get("priceSource") or "hlc3").strip().lower(),
-                        session_timezone=str(indicator.get("sessionTimezone") or "").strip(),
-                        reset_time=str(indicator.get("resetTime") or "").strip(),
+                        price_source=str(indicator_param("priceSource", "source") or "hlc3").strip().lower(),
+                        session_timezone=str(indicator_param("sessionTimezone") or "").strip(),
+                        reset_time=str(indicator_param("resetTime") or "").strip(),
                     )
                 elif indicator_name == "bullish_bearish_candle_volume_ratio":
-                    lookback = max(_coerce_int(indicator.get("lookback"), default=10), 1)
-                    zero_volume_fallback = _coerce_float(indicator.get("zeroVolumeFallback"))
+                    lookback = max(_coerce_int(indicator_param("lookback", "length"), default=10), 1)
+                    zero_volume_fallback = _coerce_float(indicator_param("zeroVolumeFallback"))
                     fallback = 0.5 if zero_volume_fallback is None else zero_volume_fallback
                     ratios: list[float] = []
                     for index in range(len(rows)):
