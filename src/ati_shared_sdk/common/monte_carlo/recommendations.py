@@ -1,15 +1,6 @@
-"""Pure recommendation classification for Monte Carlo reports."""
+"""Pure recommendations derived from Monte Carlo reports."""
 
 from __future__ import annotations
-
-
-def classify_verdict(*, reliability_score: float, ruin_probability: float, p95_drawdown_pct: float) -> str:
-    if reliability_score < 0.35 or ruin_probability > 0.1:
-        return "stop_and_refactor"
-    if reliability_score < 0.6 or ruin_probability > 0.03 or p95_drawdown_pct > 0.25:
-        return "paper_only"
-    return "continue_observation"
-
 
 def position_sizing_recommendation(
     *,

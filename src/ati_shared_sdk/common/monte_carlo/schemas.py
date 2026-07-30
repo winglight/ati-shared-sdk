@@ -67,7 +67,6 @@ class MonteCarloReport(BaseModel):
     source: dict[str, Any]
     config: dict[str, Any]
     verdict: str
-    reliability_score: float = Field(alias="reliabilityScore")
     sample_quality: dict[str, Any] = Field(alias="sampleQuality")
     reliability: dict[str, Any] = Field(default_factory=dict)
     drawdown: dict[str, Any] = Field(default_factory=dict)
