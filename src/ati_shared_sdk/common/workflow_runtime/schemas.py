@@ -1224,6 +1224,7 @@ class StrategyStudioWorkflowDesignerPatchRequest(BaseModel):
     operation: Literal["add_node", "delete_node", "set_node_positions", "add_edge", "delete_edge"]
     node_id: str | None = Field(default=None, alias="nodeId")
     node_type: str | None = Field(default=None, alias="nodeType")
+    config_template_id: str | None = Field(default=None, alias="configTemplateId")
     position: dict[str, float] | None = None
     positions: dict[str, dict[str, float]] | None = None
     from_node_id: str | None = Field(default=None, alias="fromNodeId")
@@ -1268,6 +1269,9 @@ class StrategyStudioNodeRegistryItem(BaseModel):
     optional_input_keys: list[str] = Field(default_factory=list, alias="optionalInputKeys")
     config_schema: dict[str, Any] = Field(default_factory=dict, alias="configSchema")
     config_ui_schema: dict[str, Any] = Field(default_factory=dict, alias="configUiSchema")
+    default_config_template_id: str | None = Field(default=None, alias="defaultConfigTemplateId")
+    config_templates: list[dict[str, Any]] = Field(default_factory=list, alias="configTemplates")
+    config_help_version: str | None = Field(default=None, alias="configHelpVersion")
     input_contracts: dict[str, dict[str, Any]] = Field(default_factory=dict, alias="inputContracts")
     output_contract: dict[str, Any] = Field(default_factory=dict, alias="outputContract")
 

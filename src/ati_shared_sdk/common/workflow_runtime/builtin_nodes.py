@@ -199,6 +199,11 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
         configSchema={
             "required": [],
             "properties": {
+                "hmaLen": {"type": "integer", "minimum": 1},
+                "rsiLen": {"type": "integer", "minimum": 1},
+                "adxLen": {"type": "integer", "minimum": 1},
+                "adxSmooth": {"type": "integer", "minimum": 1},
+                "timeframe": {"type": "string"},
                 "indicators": {
                     "type": "array",
                     "items": {
@@ -229,6 +234,12 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                 "pattern": "^\\d{2}:\\d{2}:\\d{2}$",
                                 "description": "Local HH:MM:SS at which session_vwap cumulative state resets.",
                             },
+                            "lookback": {"type": "integer", "minimum": 1},
+                            "forecastHorizon": {"type": "integer", "minimum": 1},
+                            "weighting": {"type": "string", "enum": ["recent_linear"]},
+                            "weightStrength": {"type": "number"},
+                            "period": {"type": "integer", "minimum": 1},
+                            "zeroVolumeFallback": {"type": "number"},
                             "outputs": {
                                 "type": "array",
                                 "items": {"type": "string"},
