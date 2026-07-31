@@ -331,7 +331,12 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "expectedObjectTypes": ["feature_set"],
             "preferredFromPaths": ["$"],
             "acceptedFromPaths": ["$", "$.data"],
-            "summary": "Feature inputs should normally use the full feature envelope.",
+            "allowMultiple": True,
+            "maxConnections": 8,
+            "summary": (
+                "Each edge carries one feature_set envelope. Multiple edges use this same input key; "
+                "the runtime groups them and identifies the primary timeframe internally."
+            ),
         },
         "trendFeatures": {
             "expectedObjectTypes": ["feature_set"],
@@ -346,6 +351,30 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "acceptedFromPaths": ["$", "$.data"],
             "allowMultiple": True,
             "summary": "Explicit list input for higher-timeframe feature bundles.",
+        },
+        "market": {
+            "expectedObjectTypes": ["market_snapshot"],
+            "preferredFromPaths": ["$.data"],
+            "acceptedFromPaths": ["$.data", "$"],
+            "summary": "Optional live market-quality metrics must come from a market snapshot source.",
+        },
+        "execution": {
+            "expectedObjectTypes": ["execution_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Optional execution-quality context must come from a typed execution context source.",
+        },
+        "context": {
+            "expectedObjectTypes": ["runtime_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Optional runtime context must come from a typed runtime context source.",
+        },
+        "account": {
+            "expectedObjectTypes": ["market_snapshot"],
+            "preferredFromPaths": ["$.data"],
+            "acceptedFromPaths": ["$.data", "$"],
+            "summary": "Optional account metrics must come from an account snapshot source.",
         },
     },
     "risk.runtime_rule": {
@@ -913,6 +942,7 @@ class StrategyStudioWorkflowValidationIssue(BaseModel):
     rule_id: str | None = Field(default=None, alias="ruleId")
     machine_id: str | None = Field(default=None, alias="machineId")
     transition_id: str | None = Field(default=None, alias="transitionId")
+    suggestion: str | None = None
 
 
 class StrategyStudioWorkflowNodeRun(BaseModel):
