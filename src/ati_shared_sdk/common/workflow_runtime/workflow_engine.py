@@ -83,8 +83,10 @@ from .builtin_nodes import (
 )
 from .signal_feature_contract import (
     CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS,
+    INDICATOR_PACK_CONFIG_VERSION,
+    REQUIRED_FEATURE_INPUTS,
+    REQUIRED_FEATURE_PARAMS,
     SUPPORTED_CONFIGURED_FEATURE_TYPES,
-    SUPPORTED_DECLARATIVE_INDICATORS,
     available_signal_rule_features,
 )
 from .node_framework import NodeContext as RuntimeNodeContext
@@ -918,11 +920,6 @@ def _derived_expression_base_names(config: Mapping[str, Any]) -> set[str]:
 
     for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
         add_outputs(config.get(key))
-    indicators = config.get("indicators")
-    if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
-        for indicator in indicators:
-            if isinstance(indicator, Mapping):
-                add_outputs(indicator.get("outputs"))
     return names
 
 
@@ -2166,6 +2163,26 @@ class StrategyStudioWorkflowEngine:
                         )
                     )
             if node.type == "feature.indicator_pack":
+                if node.config.get("version") != INDICATOR_PACK_CONFIG_VERSION:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.version",
+                            message=f"Indicator Pack config.version must be `{INDICATOR_PACK_CONFIG_VERSION}`.",
+                            code="indicator_pack_version_invalid",
+                            nodeId=node.node_id,
+                        )
+                    )
+                if "indicators" in node.config:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.indicators",
+                            message="Indicator Pack config.indicators is retired; use config.features.",
+                            code="indicator_pack_indicators_retired",
+                            nodeId=node.node_id,
+                        )
+                    )
                 derived_features = node.config.get("derivedFeatures")
                 if isinstance(derived_features, Mapping):
                     try:
@@ -2180,114 +2197,6 @@ class StrategyStudioWorkflowEngine:
                                 nodeId=node.node_id,
                             )
                         )
-                indicators = node.config.get("indicators")
-                if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
-                    for indicator_index, indicator in enumerate(indicators):
-                        if not isinstance(indicator, Mapping):
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.indicators[{indicator_index}]",
-                                    message="Indicator Pack indicator definitions must be objects.",
-                                    code="indicator_pack_indicator_definition_invalid",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                            continue
-                        outputs = indicator.get("outputs")
-                        has_outputs = isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes)) and bool(outputs)
-                        indicator_name = str(indicator.get("name") or "").strip().lower()
-                        if indicator_name not in SUPPORTED_DECLARATIVE_INDICATORS:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.indicators[{indicator_index}].name",
-                                    message=f"Unsupported indicator_pack indicator `{indicator_name or '-'}`.",
-                                    code="indicator_pack_unsupported_indicator",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        elif not has_outputs:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.indicators[{indicator_index}].outputs",
-                                    message=f"Indicator `{indicator_name}` requires at least one declared output.",
-                                    code="indicator_pack_indicator_outputs_required",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        if indicator_name == "session_vwap":
-                            legacy_params = indicator.get("params") if isinstance(indicator.get("params"), Mapping) else {}
-                            session_timezone = str(
-                                indicator.get("sessionTimezone")
-                                or legacy_params.get("sessionTimezone")
-                                or ""
-                            ).strip()
-                            reset_time = str(
-                                indicator.get("resetTime")
-                                or legacy_params.get("resetTime")
-                                or ""
-                            ).strip()
-                            price_source = str(
-                                indicator.get("priceSource")
-                                or legacy_params.get("priceSource")
-                                or legacy_params.get("source")
-                                or "hlc3"
-                            ).strip().lower()
-                            try:
-                                ZoneInfo(session_timezone)
-                            except (KeyError, ValueError):
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
-                                        severity="error",
-                                        path=(
-                                            f"nodes[{index}].config.indicators[{indicator_index}]"
-                                            ".sessionTimezone"
-                                        ),
-                                        message=(
-                                            "session_vwap requires a valid IANA `sessionTimezone`, "
-                                            "for example `America/New_York`."
-                                        ),
-                                        code="session_vwap_timezone_invalid",
-                                        nodeId=node.node_id,
-                                    )
-                                )
-                            try:
-                                parsed_reset_time = time.fromisoformat(reset_time)
-                                reset_time_valid = (
-                                    len(reset_time) == 8
-                                    and reset_time.count(":") == 2
-                                    and parsed_reset_time.tzinfo is None
-                                )
-                            except ValueError:
-                                reset_time_valid = False
-                            if not reset_time_valid:
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
-                                        severity="error",
-                                        path=(
-                                            f"nodes[{index}].config.indicators[{indicator_index}]"
-                                            ".resetTime"
-                                        ),
-                                        message="session_vwap requires local `resetTime` in `HH:MM:SS` format.",
-                                        code="session_vwap_reset_time_invalid",
-                                        nodeId=node.node_id,
-                                    )
-                                )
-                            if price_source not in {"hlc3", "close"}:
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
-                                        severity="error",
-                                        path=(
-                                            f"nodes[{index}].config.indicators[{indicator_index}]"
-                                            ".priceSource"
-                                        ),
-                                        message="session_vwap priceSource must be `hlc3` or `close`.",
-                                        code="session_vwap_price_source_invalid",
-                                        nodeId=node.node_id,
-                                    )
-                                )
                 configured_features = node.config.get("features")
                 if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
                     declared_outputs: set[str] = set()
@@ -2331,6 +2240,30 @@ class StrategyStudioWorkflowEngine:
                                     nodeId=node.node_id,
                                 )
                             )
+                        params = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
+                        missing_params = sorted(REQUIRED_FEATURE_PARAMS.get(feature_type, frozenset()) - set(params))
+                        if missing_params:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}].params",
+                                    message=f"Feature type `{feature_type}` requires params: {', '.join(missing_params)}.",
+                                    code="indicator_pack_feature_params_required",
+                                    nodeId=node.node_id,
+                                )
+                            )
+                        inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
+                        missing_inputs = sorted(REQUIRED_FEATURE_INPUTS.get(feature_type, frozenset()) - set(inputs))
+                        if missing_inputs:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}].inputs",
+                                    message=f"Feature type `{feature_type}` requires inputs: {', '.join(missing_inputs)}.",
+                                    code="indicator_pack_feature_inputs_required",
+                                    nodeId=node.node_id,
+                                )
+                            )
                         duplicate_outputs = declared_outputs.intersection(output_names)
                         if duplicate_outputs:
                             issues.append(
@@ -2343,6 +2276,49 @@ class StrategyStudioWorkflowEngine:
                                 )
                             )
                         declared_outputs.update(output_names)
+                        if feature_type == "session_vwap":
+                            params = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
+                            inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
+                            session_timezone = str(params.get("sessionTimezone") or "").strip()
+                            reset_time = str(params.get("resetTime") or "").strip()
+                            price_source = str(inputs.get("source") or "").strip().lower()
+                            try:
+                                ZoneInfo(session_timezone)
+                            except (KeyError, ValueError):
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=f"nodes[{index}].config.features[{feature_index}].params.sessionTimezone",
+                                        message="session_vwap requires a valid IANA sessionTimezone.",
+                                        code="session_vwap_timezone_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
+                            try:
+                                parsed_reset_time = time.fromisoformat(reset_time)
+                                reset_time_valid = len(reset_time) == 8 and reset_time.count(":") == 2 and parsed_reset_time.tzinfo is None
+                            except ValueError:
+                                reset_time_valid = False
+                            if not reset_time_valid:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=f"nodes[{index}].config.features[{feature_index}].params.resetTime",
+                                        message="session_vwap requires local resetTime in HH:MM:SS format.",
+                                        code="session_vwap_reset_time_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
+                            if price_source not in {"hlc3", "close"}:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.source",
+                                        message="session_vwap inputs.source must be `hlc3` or `close`.",
+                                        code="session_vwap_price_source_invalid",
+                                        nodeId=node.node_id,
+                                    )
+                                )
                         if feature_type == "lorentzian_classification":
                             inputs = definition.get("inputs")
                             references = inputs.get("featureRefs") if isinstance(inputs, Mapping) else None
@@ -3786,37 +3762,32 @@ class StrategyStudioWorkflowEngine:
                 }
             )
         declarative_features: dict[str, list[Any]] = {}
-        indicators = node.config.get("indicators")
-        if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
+        configured_features = node.config.get("features")
+        if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
             volumes = [_coerce_float(bar.get("volume")) or 0.0 for bar in rows]
             opens = [_coerce_float(bar.get("open")) for bar in rows]
-            for indicator in indicators:
-                if not isinstance(indicator, Mapping):
+            for definition in configured_features:
+                if not isinstance(definition, Mapping):
                     continue
-                indicator_name = str(indicator.get("name") or "").strip().lower()
-                legacy_params = indicator.get("params") if isinstance(indicator.get("params"), Mapping) else {}
+                feature_type = str(definition.get("type") or "").strip().lower()
+                parameters = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
+                inputs_config = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
 
-                def indicator_param(name: str, *legacy_names: str) -> Any:
-                    direct = indicator.get(name)
-                    if direct is not None:
-                        return direct
-                    for legacy_name in (name, *legacy_names):
-                        if legacy_params.get(legacy_name) is not None:
-                            return legacy_params.get(legacy_name)
-                    return None
+                def feature_param(name: str) -> Any:
+                    return parameters.get(name)
 
                 output_names = [
                     str(output).strip()
-                    for output in indicator.get("outputs", [])
+                    for output in definition.get("outputs", [])
                     if isinstance(output, str) and output.strip()
-                ] if isinstance(indicator.get("outputs"), Sequence) and not isinstance(indicator.get("outputs"), (str, bytes)) else []
+                ] if isinstance(definition.get("outputs"), Sequence) and not isinstance(definition.get("outputs"), (str, bytes)) else []
                 if not output_names:
                     continue
-                if indicator_name == "weighted_quadratic_regression":
-                    lookback = max(_coerce_int(indicator_param("lookback", "length"), default=50), 3)
-                    horizon = max(_coerce_int(indicator_param("forecastHorizon"), default=20), 1)
-                    weighting = str(indicator_param("weighting") or "").strip().lower()
-                    weight_strength = _coerce_float(indicator_param("weightStrength"))
+                if feature_type == "weighted_quadratic_regression":
+                    lookback = max(_coerce_int(feature_param("lookback"), default=50), 3)
+                    horizon = max(_coerce_int(feature_param("forecastHorizon"), default=20), 1)
+                    weighting = str(feature_param("weighting") or "").strip().lower()
+                    weight_strength = _coerce_float(feature_param("weightStrength"))
                     if weight_strength is None:
                         weight_strength = 1.0 if weighting == "recent_linear" else 0.0
                     projection_rows = [
@@ -3825,11 +3796,11 @@ class StrategyStudioWorkflowEngine:
                     ]
                     for output_index, output_name in enumerate(output_names[:3]):
                         declarative_features[output_name] = [values[output_index] for values in projection_rows]
-                elif indicator_name == "ema":
-                    period = max(_coerce_int(indicator_param("period", "length"), default=50), 1)
+                elif feature_type == "ema":
+                    period = max(_coerce_int(feature_param("length"), default=50), 1)
                     declarative_features[output_names[0]] = _ema_series(closes, period)
-                elif indicator_name == "atr":
-                    period = max(_coerce_int(indicator_param("period", "length"), default=14), 1)
+                elif feature_type == "atr":
+                    period = max(_coerce_int(feature_param("length"), default=14), 1)
                     declarative_features[output_names[0]] = _atr_series(
                         highs,
                         lows,
@@ -3837,16 +3808,16 @@ class StrategyStudioWorkflowEngine:
                         period,
                         timestamps=timestamps,
                     )
-                elif indicator_name == "session_vwap":
+                elif feature_type == "session_vwap":
                     declarative_features[output_names[0]] = _session_vwap_series(
                         rows,
-                        price_source=str(indicator_param("priceSource", "source") or "hlc3").strip().lower(),
-                        session_timezone=str(indicator_param("sessionTimezone") or "").strip(),
-                        reset_time=str(indicator_param("resetTime") or "").strip(),
+                        price_source=str(inputs_config.get("source") or "").strip().lower(),
+                        session_timezone=str(feature_param("sessionTimezone") or "").strip(),
+                        reset_time=str(feature_param("resetTime") or "").strip(),
                     )
-                elif indicator_name == "bullish_bearish_candle_volume_ratio":
-                    lookback = max(_coerce_int(indicator_param("lookback", "length"), default=10), 1)
-                    zero_volume_fallback = _coerce_float(indicator_param("zeroVolumeFallback"))
+                elif feature_type == "bullish_bearish_candle_volume_ratio":
+                    lookback = max(_coerce_int(feature_param("lookback"), default=10), 1)
+                    zero_volume_fallback = _coerce_float(feature_param("zeroVolumeFallback"))
                     fallback = 0.5 if zero_volume_fallback is None else zero_volume_fallback
                     ratios: list[float] = []
                     for index in range(len(rows)):
@@ -3870,7 +3841,6 @@ class StrategyStudioWorkflowEngine:
         # A feature declaration is not an output value.  Materialize every configured
         # Lorentzian input and classifier output so DSL validation and execution use
         # the same feature contract.
-        configured_features = node.config.get("features")
         computed_features: dict[str, list[float | int | None]] = {}
         if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
             hlc3 = [None if high is None or low is None or close is None else (high + low + close) / 3.0 for high, low, close in zip(highs, lows, closes, strict=False)]
@@ -3890,7 +3860,13 @@ class StrategyStudioWorkflowEngine:
                 elif definition_type == "cci":
                     values = _cci_series(highs, lows, closes, max(_coerce_int(parameters.get("length"), default=20), 1))
                 elif definition_type == "adx":
-                    values = adx
+                    _, _, values = _adx_series(
+                        highs,
+                        lows,
+                        closes,
+                        _coerce_int(parameters.get("length"), default=14),
+                        _coerce_int(parameters.get("length"), default=14),
+                    )
                 elif definition_type == "wavetrend":
                     values = _wavetrend_series(
                         source,

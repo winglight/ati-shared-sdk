@@ -682,6 +682,14 @@ class StrategyStudioWorkflowNode(BaseModel):
     enabled: bool = True
     config: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _migrate_indicator_pack_config(self) -> "StrategyStudioWorkflowNode":
+        if self.type == "feature.indicator_pack":
+            from .signal_feature_contract import migrate_indicator_pack_config_v1_to_v2
+
+            self.config = migrate_indicator_pack_config_v1_to_v2(self.config)
+        return self
+
 
 class StrategyStudioWorkflowDefinition(BaseModel):
     model_config = ConfigDict(populate_by_name=True)

@@ -66,7 +66,7 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
             "description": "HMA, RSI, ATR, and ADX with conventional periods.",
             "descriptionZh": "使用常见周期计算 HMA、RSI、ATR 和 ADX。",
             "recommended": True,
-            "config": {"hmaLen": 30, "rsiLen": 14, "adxLen": 14, "adxSmooth": 14},
+            "config": {"version": "indicator_pack.v2", "hmaLen": 30, "rsiLen": 14, "adxLen": 14, "adxSmooth": 14},
         },
         {
             "templateId": "indicator_pack.trend",
@@ -76,10 +76,11 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
             "descriptionZh": "EMA 20/50 与 ATR 14，并显式声明可复用输出。",
             "recommended": False,
             "config": {
-                "indicators": [
-                    {"id": "ema_fast", "name": "ema", "period": 20, "outputs": ["ema20"]},
-                    {"id": "ema_slow", "name": "ema", "period": 50, "outputs": ["ema50"]},
-                    {"id": "atr_14", "name": "atr", "period": 14, "outputs": ["atr14"]},
+                "version": "indicator_pack.v2",
+                "features": [
+                    {"id": "ema_fast", "type": "ema", "params": {"length": 20}, "outputs": ["ema20"]},
+                    {"id": "ema_slow", "type": "ema", "params": {"length": 50}, "outputs": ["ema50"]},
+                    {"id": "atr_14", "type": "atr", "params": {"length": 14}, "outputs": ["atr14"]},
                 ]
             },
         },
@@ -91,6 +92,7 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
             "descriptionZh": "可检查、可扩展的因果 OHLC 公式示例。",
             "recommended": False,
             "config": {
+                "version": "indicator_pack.v2",
                 "derivedFeatures": {
                     "typicalPrice": "(high + low + close) / 3",
                     "candleRange": "high - low",
@@ -359,17 +361,17 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "title": "Average True Range",
         "category": "volatility",
         "aliases": ["average_true_range"],
-        "configCollection": "indicators",
+        "configCollection": "features",
         "params": {"period": {"type": "integer", "minimum": 1, "default": 14}},
         "defaultOutputs": ["atr14"],
-        "defaultConfig": {"id": "atr_14", "name": "atr", "period": 14, "outputs": ["atr14"]},
+        "defaultConfig": {"id": "atr_14", "type": "atr", "params": {"length": 14}, "outputs": ["atr14"]},
     },
     {
         "name": "bullish_bearish_candle_volume_ratio",
         "title": "Bullish/Bearish Candle Volume Ratio",
         "category": "volume",
         "aliases": ["candle_volume_ratio"],
-        "configCollection": "indicators",
+        "configCollection": "features",
         "params": {
             "lookback": {"type": "integer", "minimum": 1, "default": 10},
             "zeroVolumeFallback": {"type": "number", "default": 0.5},
@@ -377,9 +379,8 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "defaultOutputs": ["bullishVolumeRatio"],
         "defaultConfig": {
             "id": "bullish_volume_ratio_10",
-            "name": "bullish_bearish_candle_volume_ratio",
-            "lookback": 10,
-            "zeroVolumeFallback": 0.5,
+            "type": "bullish_bearish_candle_volume_ratio",
+            "params": {"lookback": 10, "zeroVolumeFallback": 0.5},
             "outputs": ["bullishVolumeRatio"],
         },
     },
@@ -388,17 +389,17 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "title": "Exponential Moving Average",
         "category": "trend",
         "aliases": ["exponential_moving_average"],
-        "configCollection": "indicators",
+        "configCollection": "features",
         "params": {"period": {"type": "integer", "minimum": 1, "default": 20}},
         "defaultOutputs": ["ema20"],
-        "defaultConfig": {"id": "ema_20", "name": "ema", "period": 20, "outputs": ["ema20"]},
+        "defaultConfig": {"id": "ema_20", "type": "ema", "params": {"length": 20}, "outputs": ["ema20"]},
     },
     {
         "name": "session_vwap",
         "title": "Session VWAP",
         "category": "volume",
         "aliases": ["vwap", "session_volume_weighted_average_price"],
-        "configCollection": "indicators",
+        "configCollection": "features",
         "params": {
             "priceSource": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"},
             "sessionTimezone": {"type": "string", "default": "America/New_York"},
@@ -407,10 +408,9 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "defaultOutputs": ["vwap"],
         "defaultConfig": {
             "id": "session_vwap",
-            "name": "session_vwap",
-            "priceSource": "hlc3",
-            "sessionTimezone": "America/New_York",
-            "resetTime": "09:30:00",
+            "type": "session_vwap",
+            "inputs": {"source": "hlc3"},
+            "params": {"sessionTimezone": "America/New_York", "resetTime": "09:30:00"},
             "outputs": ["vwap"],
         },
     },
@@ -419,7 +419,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "title": "Weighted Quadratic Regression",
         "category": "statistics",
         "aliases": ["quadratic_projection"],
-        "configCollection": "indicators",
+        "configCollection": "features",
         "params": {
             "lookback": {"type": "integer", "minimum": 3, "default": 50},
             "forecastHorizon": {"type": "integer", "minimum": 1, "default": 20},
@@ -429,11 +429,13 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "defaultOutputs": ["projectedFinal", "projectionSlope", "regressionRSquared"],
         "defaultConfig": {
             "id": "weighted_quadratic_regression_50",
-            "name": "weighted_quadratic_regression",
-            "lookback": 50,
-            "forecastHorizon": 20,
-            "weighting": "recent_linear",
-            "weightStrength": 1,
+            "type": "weighted_quadratic_regression",
+            "params": {
+                "lookback": 50,
+                "forecastHorizon": 20,
+                "weighting": "recent_linear",
+                "weightStrength": 1,
+            },
             "outputs": ["projectedFinal", "projectionSlope", "regressionRSquared"],
         },
     },
@@ -530,16 +532,6 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "ATR",
-        "title": "AE-SMF Average True Range Input",
-        "category": "liquidity_bundle",
-        "aliases": ["ae_smf_atr"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 14}},
-        "defaultOutputs": ["atr"],
-        "defaultConfig": {"type": "ATR", "length": 14},
-    },
-    {
         "name": "pivot_high_low",
         "title": "AE-SMF Pivot High/Low Input",
         "category": "liquidity_bundle",
@@ -547,7 +539,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "configCollection": "features",
         "params": {"pivLen": {"type": "integer", "minimum": 1, "default": 4}},
         "defaultOutputs": ["pivotHigh", "pivotLow"],
-        "defaultConfig": {"type": "pivot_high_low", "pivLen": 4},
+        "defaultConfig": {"id": "pivot_high_low_4", "type": "pivot_high_low", "params": {"pivLen": 4}, "outputs": ["pivotHigh", "pivotLow"]},
     },
     {
         "name": "confirmed_pivot_pools",
@@ -561,9 +553,10 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
         "defaultOutputs": ["confirmedPivotPools"],
         "defaultConfig": {
+            "id": "confirmed_pivot_pools",
             "type": "confirmed_pivot_pools",
-            "maxPools": 8,
-            "removeTakenPools": False,
+            "params": {"maxPools": 8, "removeTakenPools": False},
+            "outputs": ["confirmedPivotPools"],
         },
     },
     {
@@ -574,7 +567,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "configCollection": "features",
         "params": {},
         "defaultOutputs": ["liquiditySweep"],
-        "defaultConfig": {"type": "liquidity_sweep"},
+        "defaultConfig": {"id": "liquidity_sweep", "type": "liquidity_sweep", "params": {}, "outputs": ["liquiditySweep"]},
     },
     {
         "name": "online_draw_on_liquidity_feature_set",
@@ -584,7 +577,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "configCollection": "features",
         "params": {"warmupBars": {"type": "integer", "minimum": 0, "default": 10}},
         "defaultOutputs": ["drawOnLiquidity"],
-        "defaultConfig": {"type": "online_draw_on_liquidity_feature_set", "warmupBars": 10},
+        "defaultConfig": {"id": "online_draw_on_liquidity", "type": "online_draw_on_liquidity_feature_set", "params": {"warmupBars": 10}, "outputs": ["drawOnLiquidity"]},
     },
     {
         "name": "ucb_threshold_by_trend_strength_regime",
@@ -599,10 +592,10 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
         "defaultOutputs": ["ucbThreshold"],
         "defaultConfig": {
+            "id": "ucb_threshold_by_trend_strength_regime",
             "type": "ucb_threshold_by_trend_strength_regime",
-            "thrBase": 0.55,
-            "thrStep": 0.04,
-            "thresholdArms": 5,
+            "params": {"thrBase": 0.55, "thrStep": 0.04, "thresholdArms": 5},
+            "outputs": ["ucbThreshold"],
         },
     },
 )
@@ -615,11 +608,11 @@ _HELP_OVERRIDES: dict[tuple[str, str], dict[str, str]] = {
         "description": "Add registered built-in indicators or causal formula-derived features.",
         "descriptionZh": "添加已注册的内建指标，或使用因果公式推导特征。",
     },
-    ("feature.indicator_pack", "indicators"): {
-        "title": "Built-in indicators",
-        "titleZh": "内建指标",
-        "description": "Each item selects a deterministic registered implementation and declares its outputs.",
-        "descriptionZh": "每一项选择一个确定性的注册实现，并显式声明输出。",
+    ("feature.indicator_pack", "features"): {
+        "title": "Built-in features",
+        "titleZh": "内建特征",
+        "description": "Every indicator and composite feature uses the canonical type/inputs/params/outputs shape.",
+        "descriptionZh": "所有指标和组合特征统一使用 type/inputs/params/outputs 结构。",
     },
     ("feature.indicator_pack", "derivedFeatures"): {
         "title": "Formula-derived features",
@@ -690,30 +683,26 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
     if not isinstance(config, Mapping) or not config:
         raise ValueError(f"{node_type} template config must be a non-empty object.")
     if node_type == "feature.indicator_pack":
-        from .signal_feature_contract import SUPPORTED_DECLARATIVE_INDICATORS
+        from .signal_feature_contract import (
+            INDICATOR_PACK_CONFIG_VERSION,
+            SUPPORTED_CONFIGURED_FEATURE_TYPES,
+        )
         from .workflow_engine import _compile_derived_features
 
         _compile_derived_features(config)
-        supported_features = {
-            str(item.get("defaultConfig", {}).get("type") or item["name"]).lower()
-            for item in _INDICATOR_DEFINITIONS
-            if item.get("configCollection") == "features"
-        }
-        for index, item in enumerate(config.get("indicators", ())):
-            if not isinstance(item, Mapping):
-                raise ValueError(f"indicators[{index}] must be an object.")
-            name = str(item.get("name") or "").strip()
-            if name not in SUPPORTED_DECLARATIVE_INDICATORS:
-                raise ValueError(f"Unsupported indicators[{index}].name `{name}`.")
-            outputs = item.get("outputs")
-            if not isinstance(outputs, Sequence) or isinstance(outputs, (str, bytes)) or not outputs:
-                raise ValueError(f"indicators[{index}].outputs must not be empty.")
+        if config.get("version") != INDICATOR_PACK_CONFIG_VERSION:
+            raise ValueError(f"feature.indicator_pack config.version must be {INDICATOR_PACK_CONFIG_VERSION!r}.")
+        if "indicators" in config:
+            raise ValueError("feature.indicator_pack config.indicators is retired; use config.features.")
         for index, item in enumerate(config.get("features", ())):
             if not isinstance(item, Mapping):
                 raise ValueError(f"features[{index}] must be an object.")
             feature_type = str(item.get("type") or "").strip().lower()
-            if feature_type not in supported_features:
+            if feature_type not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
                 raise ValueError(f"Unsupported features[{index}].type `{feature_type}`.")
+            outputs = item.get("outputs")
+            if not isinstance(outputs, Sequence) or isinstance(outputs, (str, bytes)) or not outputs:
+                raise ValueError(f"features[{index}].outputs must not be empty.")
         return
     if node_type == "feature.market_regime_classifier":
         from ati_shared_sdk.common.strategy_semantics import compile_market_regime_config

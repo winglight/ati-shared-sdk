@@ -411,3 +411,355 @@ def run_prop_compliance_monte_carlo(
             })
         result["scenarioResults"] = scenario_results
     return result
+
+
+def run_prop_program_lifecycle_monte_carlo(
+    *,
+    equity_path: Sequence[Mapping[str, Any]],
+    initial_balance: float,
+    program_config: Mapping[str, Any],
+    iteration_count: int = 10_000,
+    seed: int = 20260801,
+    timezone_name: str = "America/Chicago",
+    session_reopen_time: str = "17:00",
+) -> dict[str, Any]:
+    """Simulate Combine -> funded account -> payouts using a versioned program snapshot."""
+
+    blocks = _day_blocks(
+        equity_path,
+        initial_balance=initial_balance,
+        timezone_name=timezone_name,
+        session_reopen_time=session_reopen_time,
+    )
+    if not blocks:
+        return {"status": "blocked", "reason": "intraday day blocks are required"}
+    if str(program_config.get("schemaVersion") or "") != "topstep.lifecycle.v1":
+        return {"status": "blocked", "reason": "a supported Topstep lifecycle program snapshot is required"}
+
+    combine = program_config.get("combine") if isinstance(program_config.get("combine"), Mapping) else {}
+    funded = program_config.get("expressFunded") if isinstance(program_config.get("expressFunded"), Mapping) else {}
+    paths = funded.get("paths") if isinstance(funded.get("paths"), Mapping) else {}
+    plans = program_config.get("purchasePlans") if isinstance(program_config.get("purchasePlans"), Mapping) else {}
+    horizon = max(int(program_config.get("horizonSessions") or 252), 1)
+    sessions_per_month = max(int(program_config.get("sessionsPerMonth") or 21), 1)
+    iterations = max(int(iteration_count), 1)
+    rng = random.Random(seed)
+    combine_target = float(combine.get("profitTarget") or 3000)
+    combine_consistency = float(combine.get("consistencyLimit") or 0.5)
+    combine_mll = float(combine.get("maximumLossLimit") or 2000)
+    funded_mll = float(funded.get("maximumLossLimit") or 2000)
+    split = float(funded.get("profitSplit") or 0.9)
+    minimum_payout = float(funded.get("minimumPayout") or 125)
+    max_balance_fraction = float(funded.get("maximumBalanceFractionPerPayout") or 0.5)
+    api_monthly = float(program_config.get("projectXApiMonthly") or 0)
+
+    modes = {
+        "base": {"dailyLossLimit": None, "doublePayoutCaps": False},
+        "responsible": {"dailyLossLimit": 1000.0, "doublePayoutCaps": True},
+    }
+    mode_results: dict[str, dict[str, Any]] = {
+        key: {
+            "combinePassDays": [], "combineTerminalDays": [], "combineBreaches": 0,
+            "paths": {
+                path_key: {
+                    "firstPayoutDays": [], "firstPayoutXfaDays": [], "payouts": [],
+                    "breaches": 0, "activeDays": [], "activeDaysAll": [], "payoutEventsAll": [],
+                }
+                for path_key in ("standard", "consistency")
+            },
+        }
+        for key in modes
+    }
+
+    def day_outcome(block: Sequence[float], daily_limit: float | None) -> tuple[list[float], float]:
+        if not daily_limit:
+            return list(block), float(block[-1])
+        for index, delta in enumerate(block):
+            if float(delta) <= -abs(daily_limit):
+                clipped = list(block[: index + 1])
+                return clipped, float(clipped[-1])
+        return list(block), float(block[-1])
+
+    def simulate_combine(sample: Sequence[Sequence[float]], daily_limit: float | None) -> tuple[str, int, float]:
+        balance_profit = 0.0
+        floor = -combine_mll
+        daily_profits: list[float] = []
+        for day_index, block in enumerate(sample, start=1):
+            intraday, pnl = day_outcome(block, daily_limit)
+            if min(balance_profit + value for value in intraday) <= floor:
+                return "breached", day_index, balance_profit
+            balance_profit += pnl
+            daily_profits.append(pnl)
+            floor = min(max(floor, balance_profit - combine_mll), 0.0)
+            best_day = max((value for value in daily_profits if value > 0), default=0.0)
+            ratio = best_day / balance_profit if balance_profit > 0 else float("inf")
+            if balance_profit >= combine_target and ratio <= combine_consistency:
+                return "passed", day_index, balance_profit
+        return "incomplete", horizon, balance_profit
+
+    def simulate_funded(
+        sample: Sequence[Sequence[float]],
+        *,
+        start_index: int,
+        path_key: str,
+        daily_limit: float | None,
+        doubled_caps: bool,
+    ) -> dict[str, Any]:
+        path = paths.get(path_key) if isinstance(paths.get(path_key), Mapping) else {}
+        cap_key = "responsiblePayoutCap" if doubled_caps else "basePayoutCap"
+        payout_cap = float(path.get(cap_key) or 0)
+        balance = 0.0
+        floor = -funded_mll
+        cycle_days: list[float] = []
+        first_payout_day: int | None = None
+        trader_payout = 0.0
+        payout_events: list[tuple[int, float]] = []
+        last_day = start_index
+        for absolute_index in range(start_index, len(sample)):
+            last_day = absolute_index + 1
+            intraday, pnl = day_outcome(sample[absolute_index], daily_limit)
+            if min(balance + value for value in intraday) <= floor:
+                return {"firstPayoutDay": first_payout_day, "traderPayout": trader_payout, "payoutEvents": payout_events, "breached": True, "activeDays": last_day}
+            balance += pnl
+            cycle_days.append(pnl)
+            floor = min(max(floor, balance - funded_mll), 0.0)
+            if path_key == "standard":
+                eligible = sum(1 for value in cycle_days if value >= float(path.get("winningDayMinimum") or 150)) >= int(path.get("winningDayCount") or 5)
+            else:
+                cycle_profit = sum(cycle_days)
+                best_day = max((value for value in cycle_days if value > 0), default=0.0)
+                eligible = (
+                    len(cycle_days) >= int(path.get("minimumTradingDays") or 3)
+                    and cycle_profit > 0
+                    and best_day / cycle_profit <= float(path.get("consistencyLimit") or 0.4)
+                )
+            gross = min(max(balance, 0.0) * max_balance_fraction, payout_cap)
+            if eligible and gross >= minimum_payout:
+                net_payout = gross * split
+                trader_payout += net_payout
+                payout_events.append((last_day, net_payout))
+                balance -= gross
+                floor = 0.0
+                cycle_days = []
+                if first_payout_day is None:
+                    first_payout_day = last_day
+        return {"firstPayoutDay": first_payout_day, "traderPayout": trader_payout, "payoutEvents": payout_events, "breached": False, "activeDays": last_day}
+
+    for _ in range(iterations):
+        sampled = [blocks[rng.randrange(len(blocks))] for _day in range(horizon)]
+        for mode_key, mode in modes.items():
+            status, combine_day, _profit = simulate_combine(sampled, mode["dailyLossLimit"])
+            result = mode_results[mode_key]
+            result["combineTerminalDays"].append(combine_day)
+            if status == "breached":
+                result["combineBreaches"] += 1
+            if status != "passed":
+                for path_key in ("standard", "consistency"):
+                    result["paths"][path_key]["activeDaysAll"].append(combine_day)
+                    result["paths"][path_key]["payoutEventsAll"].append([])
+                continue
+            result["combinePassDays"].append(combine_day)
+            for path_key in ("standard", "consistency"):
+                path_result = simulate_funded(
+                    sampled,
+                    start_index=combine_day,
+                    path_key=path_key,
+                    daily_limit=mode["dailyLossLimit"],
+                    doubled_caps=bool(mode["doublePayoutCaps"]),
+                )
+                bucket = result["paths"][path_key]
+                if path_result["firstPayoutDay"] is not None:
+                    bucket["firstPayoutDays"].append(path_result["firstPayoutDay"])
+                    bucket["firstPayoutXfaDays"].append(path_result["firstPayoutDay"] - combine_day)
+                bucket["payouts"].append(float(path_result["traderPayout"]))
+                bucket["breaches"] += int(path_result["breached"])
+                bucket["activeDays"].append(int(path_result["activeDays"]))
+                bucket["activeDaysAll"].append(int(path_result["activeDays"]))
+                bucket["payoutEventsAll"].append(list(path_result["payoutEvents"]))
+
+    def quantile(values: Sequence[float | int], fraction: float) -> float | None:
+        if not values:
+            return None
+        ordered = sorted(float(value) for value in values)
+        return ordered[min(int((len(ordered) - 1) * fraction), len(ordered) - 1)]
+
+    def probability_within(values: Sequence[int], days: int) -> float:
+        return sum(1 for value in values if value <= days) / iterations
+
+    summaries: dict[str, Any] = {}
+    for mode_key, result in mode_results.items():
+        pass_days = result["combinePassDays"]
+        combine_summary = {
+            "passProbability": len(pass_days) / iterations,
+            "breachProbability": result["combineBreaches"] / iterations,
+            "p50SessionsToPassConditional": quantile(pass_days, 0.5),
+            "p90SessionsToPassConditional": quantile(pass_days, 0.9),
+            "passProbabilityWithin30Sessions": probability_within(pass_days, 30),
+            "passProbabilityWithin60Sessions": probability_within(pass_days, 60),
+            "passProbabilityWithin90Sessions": probability_within(pass_days, 90),
+            "passProbabilityWithinHorizon": len(pass_days) / iterations,
+        }
+        path_summaries: dict[str, Any] = {}
+        for path_key, bucket in result["paths"].items():
+            first_days = bucket["firstPayoutDays"]
+            payouts = bucket["payouts"]
+            pass_count = len(pass_days)
+            path_summaries[path_key] = {
+                "firstPayoutProbabilityEndToEnd": len(first_days) / iterations,
+                "firstPayoutProbabilityConditionalOnCombine": len(first_days) / pass_count if pass_count else 0.0,
+                "p50SessionsFromPurchaseToFirstPayoutConditional": quantile(first_days, 0.5),
+                "p90SessionsFromPurchaseToFirstPayoutConditional": quantile(first_days, 0.9),
+                "p50SessionsFromXfaToFirstPayoutConditional": quantile(bucket["firstPayoutXfaDays"], 0.5),
+                "p90SessionsFromXfaToFirstPayoutConditional": quantile(bucket["firstPayoutXfaDays"], 0.9),
+                "expectedTraderNetPayoutHorizon": sum(payouts) / iterations,
+                "averageMonthlyTraderNetPayout": (sum(payouts) / iterations) / (horizon / sessions_per_month),
+                "fundedBreachProbabilityConditionalOnCombine": bucket["breaches"] / pass_count if pass_count else 0.0,
+            }
+        summaries[mode_key] = {"combine": combine_summary, "payoutPaths": path_summaries}
+
+    economics: dict[str, Any] = {}
+    time_bucket_months = [1, 2, 4, 5, 6, 9, 12]
+    time_buckets: list[dict[str, Any]] = []
+    for month in time_bucket_months:
+        cutoff = min(month * sessions_per_month, horizon)
+        base_summary = summaries["base"]
+        time_buckets.append(
+            {
+                "months": month,
+                "tradingSessions": cutoff,
+                "combinePassProbability": probability_within(mode_results["base"]["combinePassDays"], cutoff),
+                "payoutPaths": {
+                    path_key: {
+                        "firstPayoutProbabilityEndToEnd": probability_within(
+                            mode_results["base"]["paths"][path_key]["firstPayoutDays"], cutoff
+                        ),
+                        "expectedTraderNetPayoutToDate": sum(
+                            amount
+                            for events in mode_results["base"]["paths"][path_key]["payoutEventsAll"]
+                            for event_day, amount in events
+                            if event_day <= cutoff
+                        ) / iterations,
+                    }
+                    for path_key in base_summary["payoutPaths"]
+                },
+                "plans": {},
+            }
+        )
+    for plan_key, plan_value in plans.items():
+        if not isinstance(plan_value, Mapping):
+            continue
+        mode_key = "responsible" if plan_value.get("dailyLossLimit") else "base"
+        result = mode_results[mode_key]
+        pass_days = result["combinePassDays"]
+        terminal_months = [max(1, (int(day) + sessions_per_month - 1) // sessions_per_month) for day in result["combineTerminalDays"]]
+        expected_combine_months = sum(terminal_months) / iterations
+        monthly_fee = float(plan_value.get("monthlyFee") or 0)
+        activation_fee = float(plan_value.get("activationFee") or 0)
+        expected_base_cost = expected_combine_months * monthly_fee + (len(pass_days) / iterations) * activation_fee
+        path_economics: dict[str, Any] = {}
+        for path_key, bucket in result["paths"].items():
+            expected_payout = sum(bucket["payouts"]) / iterations
+            active_months_total = sum(
+                max(1, (day + sessions_per_month - 1) // sessions_per_month)
+                for day in bucket["activeDaysAll"]
+            )
+            expected_api_months = active_months_total / iterations
+            expected_cost = expected_base_cost + expected_api_months * api_monthly
+            net_profit = expected_payout - expected_cost
+            path_economics[path_key] = {
+                "expectedProgramCost": expected_cost,
+                "expectedCombineSubscriptionMonths": expected_combine_months,
+                "expectedApiSubscriptionMonths": expected_api_months,
+                "projectXApiMonthly": api_monthly,
+                "expectedTraderNetPayout": expected_payout,
+                "expectedNetProfit": net_profit,
+                "roi": net_profit / expected_cost if expected_cost > 0 else None,
+            }
+        economics[plan_key] = {"mode": mode_key, "paths": path_economics}
+        for bucket_summary in time_buckets:
+            month = int(bucket_summary["months"])
+            cutoff = int(bucket_summary["tradingSessions"])
+            subscription_if_pass = month * monthly_fee
+            activation_if_pass = activation_fee
+            api_if_pass = month * api_monthly
+            bucket_plan_paths: dict[str, Any] = {}
+            for path_key, bucket in result["paths"].items():
+                expected_subscription = sum(
+                    min(max(1, (int(day) + sessions_per_month - 1) // sessions_per_month), month) * monthly_fee
+                    for day in result["combineTerminalDays"]
+                ) / iterations
+                expected_activation = sum(1 for day in pass_days if day <= cutoff) * activation_fee / iterations
+                expected_api = sum(
+                    min(max(1, (int(day) + sessions_per_month - 1) // sessions_per_month), month) * api_monthly
+                    for day in bucket["activeDaysAll"]
+                ) / iterations
+                expected_payout = sum(
+                    amount
+                    for events in bucket["payoutEventsAll"]
+                    for event_day, amount in events
+                    if event_day <= cutoff
+                ) / iterations
+                expected_cost = expected_subscription + expected_activation + expected_api
+                bucket_plan_paths[path_key] = {
+                    "expectedCostToDate": expected_cost,
+                    "expectedCostStructure": {
+                        "combineSubscriptions": expected_subscription,
+                        "activationFees": expected_activation,
+                        "projectXApi": expected_api,
+                    },
+                    "expectedTraderNetPayoutToDate": expected_payout,
+                    "expectedNetProfitToDate": expected_payout - expected_cost,
+                    "roiToDate": (expected_payout - expected_cost) / expected_cost if expected_cost > 0 else None,
+                }
+            bucket_summary["plans"][plan_key] = {
+                "costIfCombinePassesInThisMonth": {
+                    "combineSubscriptions": subscription_if_pass,
+                    "activationFee": activation_if_pass,
+                    "projectXApi": api_if_pass,
+                    "total": subscription_if_pass + activation_if_pass + api_if_pass,
+                },
+                "paths": bucket_plan_paths,
+            }
+
+    candidates = [
+        (float(values.get("expectedNetProfit") or 0), plan_key, path_key)
+        for plan_key, plan in economics.items()
+        for path_key, values in (plan.get("paths") or {}).items()
+    ]
+    best_net, preferred_plan, preferred_path = max(candidates, default=(0.0, "none", "none"))
+    preferred_mode = str(economics.get(preferred_plan, {}).get("mode") or "base")
+    return {
+        "status": "completed",
+        "schemaVersion": "topstep.lifecycle.result.v1",
+        "method": "trading_session_block_bootstrap_with_intraday_first_passage_and_payout_cycles",
+        "seed": seed,
+        "iterationCount": iterations,
+        "horizonSessions": horizon,
+        "horizonMonths": horizon / sessions_per_month,
+        "sampledSessionCount": len(blocks),
+        "profileSnapshot": dict(program_config),
+        "combine": summaries[preferred_mode]["combine"],
+        "payoutPaths": summaries[preferred_mode]["payoutPaths"],
+        "scenarioResults": summaries,
+        "economics": economics,
+        "timeBuckets": time_buckets,
+        "recommendation": {
+            "worthIt": best_net > 0,
+            "preferredPurchasePlan": preferred_plan,
+            "preferredPayoutPath": preferred_path,
+            "expectedNetProfit": best_net,
+            "basis": "highest expected net profit over the modeled horizon after trader split and all modeled program/API costs",
+        },
+        "definitions": {
+            "roi": "(expected trader-net payouts - expected program and ProjectX API costs) / expected costs",
+            "probabilityScope": "one purchase attempt, no paid resets, within the configured horizon",
+            "payoutTiming": "payout requested at first eligibility and after each eligibility reset",
+            "session": "one Topstep trading session/day, grouped in America/Chicago with the session reopening at 17:00",
+            "month": f"{sessions_per_month} trading sessions for Monte Carlo time buckets; billing costs use one monthly charge per bucket month",
+        },
+        "limitations": [
+            "Historical session blocks are sampled with replacement and do not predict future market regimes.",
+            "Taxes, resets, slippage beyond the source backtest, account stacking, Live Funded transition, and provider discretion are excluded.",
+            "A Daily Loss Limit is modeled as a same-session lock at the first observed path point at or below the limit.",
+        ],
+    }

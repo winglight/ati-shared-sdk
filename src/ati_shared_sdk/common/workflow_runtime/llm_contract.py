@@ -186,7 +186,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Every indicator causally derivable from current-and-prior OHLCV is supported, including indicators without a dedicated named registry entry.",
             "Implement OHLCV-derived indicators through a registered declarative or coded feature path using only declared inputs and causal history.",
             "Allowed raw bar fields are symbol, timestamp, time, timeframe, open, high, low, close, and volume.",
-            "Intraday VWAP is supported by feature.indicator_pack name=session_vwap; declare outputs, priceSource, sessionTimezone, and resetTime explicitly.",
+            "Intraday VWAP is supported by feature.indicator_pack config.features type=session_vwap; declare inputs.source, params.sessionTimezone, params.resetTime, and outputs explicitly.",
             "session_vwap is calculated causally from current-and-prior OHLCV bars and resets at the declared local session boundary.",
             "time is America/New_York HH:MM:SS; timestamp remains UTC.",
             "timeframe is a market-bar interval such as 5m; DTE, expiry, and holding period are different domains and must never be compared to timeframe.",
@@ -281,9 +281,9 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         {
             "failure": "indicator_collection_discriminator_confused",
             "prevention": (
-                "In feature.indicator_pack, config.indicators items require `name` and forbid `type`; "
-                "config.features items require `type` and forbid `name`. Copy a matching "
-                "builtInIndicatorRegistry.defaultConfig instead of translating between shapes."
+                "feature.indicator_pack uses only config.features with type, inputs, params, and outputs. "
+                "config.indicators and the name discriminator are retired; copy the matching "
+                "builtInIndicatorRegistry.defaultConfig exactly."
             ),
         },
         {

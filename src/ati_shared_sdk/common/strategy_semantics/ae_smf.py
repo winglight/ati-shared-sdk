@@ -68,14 +68,24 @@ def _feature_config(config: Mapping[str, Any], feature_type: str) -> Mapping[str
     features = config.get("features")
     if not isinstance(features, Sequence) or isinstance(features, (str, bytes)):
         return {}
+    normalized = feature_type.strip().lower()
     for item in features:
-        if isinstance(item, Mapping) and str(item.get("type") or "") == feature_type:
-            return item
+        if isinstance(item, Mapping) and str(item.get("type") or "").strip().lower() == normalized:
+            params = item.get("params")
+            return params if isinstance(params, Mapping) else {}
     return {}
 
 
 def _has_feature(config: Mapping[str, Any], feature_type: str) -> bool:
-    return bool(_feature_config(config, feature_type))
+    features = config.get("features")
+    if not isinstance(features, Sequence) or isinstance(features, (str, bytes)):
+        return False
+    normalized = feature_type.strip().lower()
+    return any(
+        isinstance(item, Mapping)
+        and str(item.get("type") or "").strip().lower() == normalized
+        for item in features
+    )
 
 
 def supports_ae_smf_semantics(indicator_config: Mapping[str, Any], signal_config: Mapping[str, Any]) -> bool:
@@ -103,7 +113,7 @@ def evaluate_ae_smf_liquidity_sweep(
     highs = [_to_float(row.get("high")) or close for row, close in zip(rows, closes, strict=False)]
     lows = [_to_float(row.get("low")) or close for row, close in zip(rows, closes, strict=False)]
     timestamps = [row.get("timestamp") or row.get("time") or row.get("end") or row.get("start") for row in rows]
-    atr_cfg = _feature_config(indicator_config, "ATR")
+    atr_cfg = _feature_config(indicator_config, "atr")
     atr_len = max(_to_int(atr_cfg.get("length"), 14), 1)
     atr_values = atr_series(highs, lows, closes, atr_len, timestamps=timestamps)
     ema21 = _ema(closes, 21)

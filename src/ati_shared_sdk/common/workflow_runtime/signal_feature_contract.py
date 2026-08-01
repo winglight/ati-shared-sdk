@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from typing import Any
 
 from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import DEFAULT_SIGNAL_RULE_FEATURES
 
-SUPPORTED_DECLARATIVE_INDICATORS = frozenset({
-    "atr",
-    "bullish_bearish_candle_volume_ratio",
-    "ema",
-    "session_vwap",
-    "weighted_quadratic_regression",
-})
+INDICATOR_PACK_CONFIG_VERSION = "indicator_pack.v2"
 
 SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "rsi",
@@ -27,15 +22,159 @@ SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "liquidity_sweep",
     "online_draw_on_liquidity_feature_set",
     "ucb_threshold_by_trend_strength_regime",
+    "bullish_bearish_candle_volume_ratio",
+    "ema",
+    "session_vwap",
+    "weighted_quadratic_regression",
 })
 
-CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = frozenset({
-    "rsi",
-    "cci",
-    "adx",
-    "wavetrend",
-    "lorentzian_classification",
+CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = SUPPORTED_CONFIGURED_FEATURE_TYPES
+
+
+_LEGACY_INDICATOR_PARAM_KEYS: dict[str, tuple[str, ...]] = {
+    "atr": ("period", "length"),
+    "ema": ("period", "length"),
+    "bullish_bearish_candle_volume_ratio": ("lookback", "zeroVolumeFallback"),
+    "session_vwap": ("sessionTimezone", "resetTime"),
+    "weighted_quadratic_regression": (
+        "lookback",
+        "forecastHorizon",
+        "weighting",
+        "weightStrength",
+    ),
+}
+
+_LEGACY_FEATURE_PARAM_KEYS = frozenset({
+    "length",
+    "pivLen",
+    "maxPools",
+    "removeTakenPools",
+    "warmupBars",
+    "thrBase",
+    "thrStep",
+    "thresholdArms",
 })
+
+_DEFAULT_OUTPUTS_BY_FEATURE_TYPE: dict[str, list[str]] = {
+    "atr": ["atr14"],
+    "rsi": ["rsi"],
+    "cci": ["cci"],
+    "adx": ["adx"],
+    "wavetrend": ["wavetrend"],
+    "lorentzian_classification": ["lorentzian_prediction", "lorentzian_signal"],
+    "pivot_high_low": ["pivotHigh", "pivotLow"],
+    "confirmed_pivot_pools": ["confirmedPivotPools"],
+    "liquidity_sweep": ["liquiditySweep"],
+    "online_draw_on_liquidity_feature_set": ["drawOnLiquidity"],
+    "ucb_threshold_by_trend_strength_regime": ["ucbThreshold"],
+}
+
+REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
+    "atr": frozenset({"length"}),
+    "ema": frozenset({"length"}),
+    "bullish_bearish_candle_volume_ratio": frozenset({"lookback", "zeroVolumeFallback"}),
+    "session_vwap": frozenset({"sessionTimezone", "resetTime"}),
+    "weighted_quadratic_regression": frozenset({"lookback", "forecastHorizon", "weighting", "weightStrength"}),
+    "rsi": frozenset({"length"}),
+    "cci": frozenset({"length"}),
+    "adx": frozenset({"length"}),
+    "wavetrend": frozenset({"channelLength", "averageLength"}),
+    "lorentzian_classification": frozenset({"neighborsCount", "maxBarsBack", "predictionHorizonBars", "chronologicalSpacingBars"}),
+    "pivot_high_low": frozenset({"pivLen"}),
+    "confirmed_pivot_pools": frozenset({"maxPools", "removeTakenPools"}),
+    "online_draw_on_liquidity_feature_set": frozenset({"warmupBars"}),
+    "ucb_threshold_by_trend_strength_regime": frozenset({"thrBase", "thrStep", "thresholdArms"}),
+}
+
+REQUIRED_FEATURE_INPUTS: dict[str, frozenset[str]] = {
+    "session_vwap": frozenset({"source"}),
+    "rsi": frozenset({"source"}),
+    "cci": frozenset({"source"}),
+    "wavetrend": frozenset({"source"}),
+    "lorentzian_classification": frozenset({"featureRefs"}),
+}
+
+
+def _legacy_indicator_to_feature(item: Mapping[str, Any], index: int) -> dict[str, Any]:
+    feature_type = str(item.get("name") or "").strip().lower()
+    if feature_type not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
+        raise ValueError(f"Unsupported legacy indicators[{index}].name `{feature_type or '-'}`.")
+    legacy_params = item.get("params") if isinstance(item.get("params"), Mapping) else {}
+    params: dict[str, Any] = {}
+    for key in _LEGACY_INDICATOR_PARAM_KEYS.get(feature_type, ()):
+        source_keys = (key, "period", "length") if key in {"period", "length"} else (key,)
+        value = next((item.get(name) for name in source_keys if item.get(name) is not None), None)
+        if value is None:
+            value = next((legacy_params.get(name) for name in source_keys if legacy_params.get(name) is not None), None)
+        if value is not None:
+            params["length" if key == "period" else key] = value
+    feature: dict[str, Any] = {
+        "type": feature_type,
+        "params": params,
+        "outputs": deepcopy(item.get("outputs")),
+    }
+    if item.get("id") is not None:
+        feature["id"] = item["id"]
+    if feature_type == "session_vwap":
+        price_source = (
+            item.get("priceSource")
+            or legacy_params.get("priceSource")
+            or legacy_params.get("source")
+        )
+        if price_source is not None:
+            feature["inputs"] = {"source": price_source}
+    return feature
+
+
+def _normalize_legacy_feature(item: Mapping[str, Any]) -> dict[str, Any]:
+    feature = deepcopy(dict(item))
+    if not str(feature.get("type") or "").strip() and str(feature.get("name") or "").strip():
+        raise ValueError("Legacy config.features items require `type`; `name` is retired and is not guessed.")
+    feature_type = str(feature.get("type") or "").strip()
+    if feature_type == "ATR":
+        feature_type = "atr"
+    feature["type"] = feature_type.lower()
+    params = dict(feature.get("params")) if isinstance(feature.get("params"), Mapping) else {}
+    for key in _LEGACY_FEATURE_PARAM_KEYS:
+        if feature.get(key) is not None:
+            params[key] = feature.pop(key)
+    if params:
+        feature["params"] = params
+    if not feature.get("outputs") and feature["type"] in _DEFAULT_OUTPUTS_BY_FEATURE_TYPE:
+        feature["outputs"] = deepcopy(_DEFAULT_OUTPUTS_BY_FEATURE_TYPE[feature["type"]])
+    return feature
+
+
+def migrate_indicator_pack_config_v1_to_v2(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically migrate the retired dual-collection config to v2.
+
+    This is the only compatibility boundary. Validators and runtimes consume
+    the returned v2 shape and never interpret ``config.indicators`` directly.
+    """
+
+    migrated = deepcopy(dict(config))
+    version = str(migrated.get("version") or "").strip()
+    if version and version != INDICATOR_PACK_CONFIG_VERSION:
+        raise ValueError(f"Unsupported feature.indicator_pack config version `{version}`.")
+    if version == INDICATOR_PACK_CONFIG_VERSION and "indicators" in migrated:
+        raise ValueError("indicator_pack.v2 forbids config.indicators; use config.features only.")
+    if version == INDICATOR_PACK_CONFIG_VERSION:
+        return migrated
+    features = [
+        _normalize_legacy_feature(item)
+        for item in migrated.get("features", ())
+        if isinstance(item, Mapping)
+    ]
+    indicators = migrated.pop("indicators", ())
+    if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
+        for index, item in enumerate(indicators):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"Legacy indicators[{index}] must be an object.")
+            features.append(_legacy_indicator_to_feature(item, index))
+    migrated["version"] = INDICATOR_PACK_CONFIG_VERSION
+    if features or "features" in migrated:
+        migrated["features"] = features
+    return migrated
 
 
 def available_signal_rule_features(workflow: Any, signal_node_id: str | None = None) -> set[str]:
@@ -106,14 +245,6 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
             continue
         if getattr(node, "type", None) != "feature.indicator_pack":
             continue
-        indicators = config.get("indicators")
-        if isinstance(indicators, Sequence) and not isinstance(indicators, (str, bytes)):
-            for indicator in indicators:
-                if not isinstance(indicator, Mapping):
-                    continue
-                name = str(indicator.get("name") or "").strip().lower()
-                if name in SUPPORTED_DECLARATIVE_INDICATORS:
-                    add_output_names(indicator.get("outputs"))
         for key in ("features", "customFeatures", "featureSpecs"):
             add_output_names(config.get(key))
         derived = config.get("derivedFeatures")

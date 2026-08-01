@@ -147,6 +147,16 @@ class StageGraphNodeSpec(BaseModel):
     output_object_type: str = Field(default="GenericObject", alias="outputObjectType")
     config: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _migrate_indicator_pack_config(self) -> "StageGraphNodeSpec":
+        if self.type == "feature.indicator_pack":
+            from ati_shared_sdk.common.workflow_runtime.signal_feature_contract import (
+                migrate_indicator_pack_config_v1_to_v2,
+            )
+
+            self.config = migrate_indicator_pack_config_v1_to_v2(self.config)
+        return self
+
 
 class StageGraphEdgeSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")

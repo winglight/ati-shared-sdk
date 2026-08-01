@@ -210,97 +210,27 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
         inputKeys=["bars"],
         configSchema={
             "type": "object",
-            "required": [],
+            "required": ["version"],
             "properties": {
+                "version": {"type": "string", "const": "indicator_pack.v2"},
                 "hmaLen": {"type": "integer", "minimum": 1},
                 "rsiLen": {"type": "integer", "minimum": 1},
                 "adxLen": {"type": "integer", "minimum": 1},
                 "adxSmooth": {"type": "integer", "minimum": 1},
                 "timeframe": {"type": "string"},
-                "indicators": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["name", "outputs"],
-                        "not": {"required": ["type"]},
-                        "properties": {
-                            "id": {"type": "string"},
-                            "name": {
-                                "type": "string",
-                                "description": (
-                                    "Declarative indicator discriminator. Use `name` only in "
-                                    "config.indicators; never use `type` here."
-                                ),
-                                "enum": [
-                                    "atr",
-                                    "bullish_bearish_candle_volume_ratio",
-                                    "ema",
-                                    "session_vwap",
-                                    "weighted_quadratic_regression",
-                                ],
-                            },
-                            "priceSource": {
-                                "type": "string",
-                                "enum": ["hlc3", "close"],
-                                "description": "Price source for session_vwap.",
-                            },
-                            "sessionTimezone": {
-                                "type": "string",
-                                "description": "IANA timezone used to determine session_vwap reset boundaries.",
-                            },
-                            "resetTime": {
-                                "type": "string",
-                                "pattern": "^\\d{2}:\\d{2}:\\d{2}$",
-                                "description": "Local HH:MM:SS at which session_vwap cumulative state resets.",
-                            },
-                            "lookback": {"type": "integer", "minimum": 1},
-                            "forecastHorizon": {"type": "integer", "minimum": 1},
-                            "weighting": {"type": "string", "enum": ["recent_linear"]},
-                            "weightStrength": {"type": "number"},
-                            "period": {"type": "integer", "minimum": 1},
-                            "zeroVolumeFallback": {"type": "number"},
-                            "params": {
-                                "type": "object",
-                                "description": (
-                                    "Legacy parameter object accepted for migration. "
-                                    "New configs should use the typed top-level fields."
-                                ),
-                                "properties": {
-                                    "length": {"type": "integer", "minimum": 1},
-                                    "period": {"type": "integer", "minimum": 1},
-                                    "source": {"type": "string", "enum": ["hlc3", "close"]},
-                                    "priceSource": {"type": "string", "enum": ["hlc3", "close"]},
-                                    "sessionTimezone": {"type": "string"},
-                                    "resetTime": {"type": "string", "pattern": "^\\d{2}:\\d{2}:\\d{2}$"},
-                                    "lookback": {"type": "integer", "minimum": 1},
-                                    "forecastHorizon": {"type": "integer", "minimum": 1},
-                                    "weighting": {"type": "string"},
-                                    "weightStrength": {"type": "number"},
-                                    "zeroVolumeFallback": {"type": "number"},
-                                },
-                            },
-                            "outputs": {
-                                "type": "array",
-                                "minItems": 1,
-                                "items": {"type": "string"},
-                                "description": "Feature names produced by this indicator and valid for decision.signal_rule_engine feature refs.",
-                            },
-                        },
-                    },
-                },
                 "features": {
                     "type": "array",
                     "items": {
                         "type": "object",
-                        "required": ["type"],
+                        "required": ["type", "outputs"],
                         "not": {"required": ["name"]},
                         "properties": {
                             "id": {"type": "string"},
                             "type": {
                                 "type": "string",
                                 "description": (
-                                    "Configured feature discriminator. Use `type` only in "
-                                    "config.features; never use indicator-style `name` here."
+                                    "Built-in feature discriminator. Every registered indicator "
+                                    "and composite feature is declared in config.features."
                                 ),
                                 "enum": [
                                     "rsi",
@@ -308,12 +238,16 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "adx",
                                     "wavetrend",
                                     "lorentzian_classification",
-                                    "ATR",
+                                    "atr",
                                     "pivot_high_low",
                                     "confirmed_pivot_pools",
                                     "liquidity_sweep",
                                     "online_draw_on_liquidity_feature_set",
                                     "ucb_threshold_by_trend_strength_regime",
+                                    "bullish_bearish_candle_volume_ratio",
+                                    "ema",
+                                    "session_vwap",
+                                    "weighted_quadratic_regression",
                                 ],
                             },
                             "inputs": {
@@ -333,17 +267,23 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "maxBarsBack": {"type": "integer", "minimum": 1},
                                     "predictionHorizonBars": {"type": "integer", "minimum": 1},
                                     "chronologicalSpacingBars": {"type": "integer", "minimum": 1},
+                                    "lookback": {"type": "integer", "minimum": 1},
+                                    "forecastHorizon": {"type": "integer", "minimum": 1},
+                                    "weighting": {"type": "string", "enum": ["recent_linear"]},
+                                    "weightStrength": {"type": "number"},
+                                    "zeroVolumeFallback": {"type": "number"},
+                                    "sessionTimezone": {"type": "string"},
+                                    "resetTime": {"type": "string", "pattern": "^\\d{2}:\\d{2}:\\d{2}$"},
+                                    "pivLen": {"type": "integer", "minimum": 1},
+                                    "maxPools": {"type": "integer", "minimum": 1},
+                                    "removeTakenPools": {"type": "boolean"},
+                                    "warmupBars": {"type": "integer", "minimum": 0},
+                                    "thrBase": {"type": "number"},
+                                    "thrStep": {"type": "number"},
+                                    "thresholdArms": {"type": "integer", "minimum": 1},
                                 },
                             },
-                            "length": {"type": "integer", "minimum": 1},
-                            "pivLen": {"type": "integer", "minimum": 1},
-                            "maxPools": {"type": "integer", "minimum": 1},
-                            "removeTakenPools": {"type": "boolean"},
-                            "warmupBars": {"type": "integer", "minimum": 0},
-                            "thrBase": {"type": "number"},
-                            "thrStep": {"type": "number"},
-                            "thresholdArms": {"type": "integer", "minimum": 1},
-                            "outputs": {"type": "array", "items": {"type": "string"}},
+                            "outputs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                         },
                     },
                 },
@@ -360,16 +300,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
             {"name": "adxLen", "component": "number"},
             {"name": "adxSmooth", "component": "number"},
             {
-                "name": "indicators.sessionTimezone",
-                "component": "combobox",
-                "options": [
-                    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
-                    "Europe/London", "Europe/Berlin", "Asia/Shanghai", "Asia/Hong_Kong",
-                    "Asia/Tokyo", "UTC", "Australia/Sydney",
-                ],
-            },
-            {
-                "name": "indicators.params.sessionTimezone",
+                "name": "features.params.sessionTimezone",
                 "component": "combobox",
                 "options": [
                     "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",

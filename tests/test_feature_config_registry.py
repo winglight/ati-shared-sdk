@@ -14,6 +14,10 @@ from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     _DerivedFeatureCompilationError,
     analyze_derived_feature_formula,
 )
+from ati_shared_sdk.common.workflow_runtime.signal_feature_contract import (
+    migrate_indicator_pack_config_v1_to_v2,
+)
+import pytest
 
 
 def test_every_configurable_recommended_node_has_a_non_empty_default_config_template() -> None:
@@ -34,49 +38,79 @@ def test_every_configurable_recommended_node_has_a_non_empty_default_config_temp
         assert list_node_config_template_summaries(node_type)
 
 
-def test_indicator_catalog_covers_both_declarative_collections() -> None:
+def test_indicator_catalog_uses_one_canonical_feature_collection() -> None:
     definitions = list_indicator_definitions()
     names = {item["name"] for item in definitions}
 
-    assert len(definitions) == 16
+    assert len(definitions) == 15
     assert {"ema", "atr", "session_vwap", "weighted_quadratic_regression"} <= names
-    assert {"rsi", "adx", "lorentzian_classification", "ATR", "pivot_high_low", "liquidity_sweep"} <= names
+    assert {"rsi", "adx", "lorentzian_classification", "pivot_high_low", "liquidity_sweep"} <= names
     assert all(item["defaultOutputs"] for item in definitions)
     assert all(item["defaultConfig"] for item in definitions)
-    assert {item["configCollection"] for item in definitions} == {"indicators", "features"}
+    assert {item["configCollection"] for item in definitions} == {"features"}
+    assert all(item["defaultConfig"].get("type") == item["name"] for item in definitions)
+    assert all(item["defaultConfig"].get("outputs") for item in definitions)
 
 
-def test_indicator_pack_schema_uses_distinct_collection_discriminators() -> None:
+def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
     schema = FeatureIndicatorPackNode.DEFINITION.config_schema
-    indicator_item = schema["properties"]["indicators"]["items"]
     configured_feature_item = schema["properties"]["features"]["items"]
 
-    assert indicator_item["required"] == ["name", "outputs"]
-    assert indicator_item["not"] == {"required": ["type"]}
-    assert indicator_item["properties"]["outputs"]["minItems"] == 1
-    assert indicator_item["properties"]["priceSource"]["enum"] == ["hlc3", "close"]
-    assert indicator_item["properties"]["params"]["properties"]["source"]["enum"] == ["hlc3", "close"]
-    assert configured_feature_item["required"] == ["type"]
+    assert "indicators" not in schema["properties"]
+    assert schema["required"] == ["version"]
+    assert schema["properties"]["version"]["const"] == "indicator_pack.v2"
+    assert configured_feature_item["required"] == ["type", "outputs"]
     assert configured_feature_item["not"] == {"required": ["name"]}
     feature_properties = configured_feature_item["properties"]
     assert feature_properties["inputs"]["properties"]["source"]["enum"] == ["close", "hlc3"]
     assert feature_properties["params"]["properties"]["length"]["type"] == "integer"
-    assert feature_properties["removeTakenPools"]["type"] == "boolean"
-    assert feature_properties["thrBase"]["type"] == "number"
+    assert feature_properties["params"]["properties"]["removeTakenPools"]["type"] == "boolean"
+    assert feature_properties["params"]["properties"]["thrBase"]["type"] == "number"
     session_timezone = next(
         field
         for field in FeatureIndicatorPackNode.DEFINITION.ui_schema["fields"]
-        if field["name"] == "indicators.sessionTimezone"
+        if field["name"] == "features.params.sessionTimezone"
     )
     assert session_timezone["component"] == "combobox"
     assert len(session_timezone["options"]) > 10
-    legacy_session_timezone = next(
-        field
-        for field in FeatureIndicatorPackNode.DEFINITION.ui_schema["fields"]
-        if field["name"] == "indicators.params.sessionTimezone"
-    )
-    assert legacy_session_timezone["component"] == "combobox"
-    assert len(legacy_session_timezone["options"]) > 10
+
+
+def test_indicator_pack_v1_migration_is_explicit_and_canonical() -> None:
+    migrated = migrate_indicator_pack_config_v1_to_v2({
+        "indicators": [
+            {
+                "id": "session_vwap",
+                "name": "session_vwap",
+                "priceSource": "hlc3",
+                "sessionTimezone": "America/New_York",
+                "resetTime": "09:30:00",
+                "outputs": ["vwap"],
+            }
+        ],
+        "features": [{"type": "ATR", "length": 14, "outputs": ["atr"]}],
+    })
+
+    assert migrated["version"] == "indicator_pack.v2"
+    assert "indicators" not in migrated
+    assert migrated["features"] == [
+        {"type": "atr", "outputs": ["atr"], "params": {"length": 14}},
+        {
+            "id": "session_vwap",
+            "type": "session_vwap",
+            "inputs": {"source": "hlc3"},
+            "params": {"sessionTimezone": "America/New_York", "resetTime": "09:30:00"},
+            "outputs": ["vwap"],
+        },
+    ]
+
+
+def test_indicator_pack_v2_never_falls_back_to_retired_fields() -> None:
+    with pytest.raises(ValueError, match="forbids config.indicators"):
+        migrate_indicator_pack_config_v1_to_v2({
+            "version": "indicator_pack.v2",
+            "indicators": [],
+            "features": [],
+        })
 
 
 def test_signal_rule_leaf_editor_contract_is_fully_typed() -> None:
@@ -115,10 +149,11 @@ def test_feature_and_signal_rule_schemas_have_no_untyped_editable_leaves() -> No
 def test_config_help_returns_one_level_at_a_time() -> None:
     schema = FeatureIndicatorPackNode.DEFINITION.config_schema
     root = build_node_config_help("feature.indicator_pack", schema, [])
-    indicator_array = build_node_config_help("feature.indicator_pack", schema, ["indicators"])
-    indicator_item = build_node_config_help("feature.indicator_pack", schema, ["indicators", 0])
+    indicator_array = build_node_config_help("feature.indicator_pack", schema, ["features"])
+    indicator_item = build_node_config_help("feature.indicator_pack", schema, ["features", 0])
 
-    assert "indicators" in {item["key"] for item in root["children"]}
+    assert "features" in {item["key"] for item in root["children"]}
+    assert "indicators" not in {item["key"] for item in root["children"]}
     assert indicator_array["children"] == [
         {
             "key": "<item>",
@@ -128,7 +163,7 @@ def test_config_help_returns_one_level_at_a_time() -> None:
             "hasChildren": True,
         }
     ]
-    assert {"id", "name", "outputs"} <= {item["key"] for item in indicator_item["children"]}
+    assert {"id", "type", "inputs", "params", "outputs"} <= {item["key"] for item in indicator_item["children"]}
     assert not any("children" in item for item in indicator_item["children"])
 
 
