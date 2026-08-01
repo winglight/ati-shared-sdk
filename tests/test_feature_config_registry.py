@@ -1,11 +1,11 @@
 from ati_shared_sdk.common.workflow_runtime.builtin_nodes import FeatureIndicatorPackNode
 from ati_shared_sdk.common.workflow_runtime.feature_config_registry import (
     build_node_config_help,
-    get_default_feature_node_config_template,
+    get_default_node_config_template,
     get_formula_feature_dsl_contract,
-    list_feature_node_config_template_summaries,
+    list_node_config_template_summaries,
     list_indicator_definitions,
-    validate_all_feature_config_templates,
+    validate_all_node_config_templates,
 )
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     _DerivedFeatureCompilationError,
@@ -13,19 +13,22 @@ from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
 )
 
 
-def test_every_feature_node_has_a_non_empty_default_config_template() -> None:
-    validate_all_feature_config_templates()
+def test_every_configurable_recommended_node_has_a_non_empty_default_config_template() -> None:
+    validate_all_node_config_templates()
     for node_type in (
         "feature.indicator_pack",
         "feature.market_regime_classifier",
         "feature.asof_join",
         "feature.state_machine",
+        "decision.signal_rule_engine",
+        "risk.trend_guardrails",
+        "risk.volatility_range_gate",
     ):
-        template = get_default_feature_node_config_template(node_type)
+        template = get_default_node_config_template(node_type)
         assert template is not None
         assert template["recommended"] is True
         assert template["config"]
-        assert list_feature_node_config_template_summaries(node_type)
+        assert list_node_config_template_summaries(node_type)
 
 
 def test_indicator_catalog_covers_both_declarative_collections() -> None:

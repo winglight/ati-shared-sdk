@@ -51,23 +51,21 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
         "titleZh": "Trend Guardrails 节点连接方法",
         "summary": (
             "Trend Guardrails requires a decision input and one or more feature_set inputs. Each graph edge "
-            "carries one feature_set through the shared features port; runtime groups repeated edges and identifies "
-            "the primary timeframe internally."
+            "carries one higher-timeframe confirmation set through the shared features port. The decision input "
+            "already owns the primary trading signal context."
         ),
         "summaryZh": (
             "Trend Guardrails 必须连接 decision 与一个或多个 feature_set。每条图边通过统一的 features 端口"
-            "传递一个 feature_set；运行时聚合同名多条边，并在内部识别主周期。"
+            "传递一组高周期确认特征；主周期交易信号上下文由 decision 输入负责。"
         ),
         "upstreamSteps": [
             "Connect the strategy decision output to decision using the full decision envelope ($).",
-            "Connect the primary-timeframe feature_set producer to features using the full feature envelope ($).",
             "Connect genuinely different higher-timeframe feature_set producers to the same multi-connection features input.",
             "Do not model an edge as feature_set[]; array aggregation is a runtime concern expressed by allowMultiple.",
             "Inputs are graph edges. They are not fields under config and are not restored by a config template.",
         ],
         "upstreamStepsZh": [
             "将策略决策输出通过完整 decision envelope（$）连接到 decision。",
-            "将主周期 feature_set 输出节点通过完整 feature envelope（$）连接到 features。",
             "需要多周期确认时，将确实不同的高周期 feature_set 输出也连接到同一个可多连 features 输入。",
             "不要将单条边定义成 feature_set[]；数组聚合是由 allowMultiple 表达的运行时行为。",
             "这些输入是图连线，不是 config 下的字段，也不能通过 config 模板恢复。",

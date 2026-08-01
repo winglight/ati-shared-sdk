@@ -382,7 +382,7 @@ class FeatureMarketRegimeClassifierNode(_RunnerBackedNode):
     DEFINITION = StrategyStudioNodeDefinition(
         nodeType="feature.market_regime_classifier",
         title="Market Regime Classifier",
-        category="feature",
+        category="risk",
         description=(
             "Extract required indicators from primary and optional higher-timeframe market bars, "
             "then classify the market into trend/range and high/low-volatility regimes."

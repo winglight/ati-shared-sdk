@@ -1,4 +1,4 @@
-"""Canonical designer metadata for feature-node configuration.
+"""Canonical designer metadata for configurable Strategy Studio nodes.
 
 Runtime semantics remain owned by the node implementations and validators.  This
 module exposes complete, executable starting configs plus path-scoped help so
@@ -11,7 +11,8 @@ from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
 
-FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION = "feature_config_template.v1"
+NODE_CONFIG_TEMPLATE_SCHEMA_VERSION = "feature_config_template.v1"
+FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION = NODE_CONFIG_TEMPLATE_SCHEMA_VERSION
 NODE_CONFIG_HELP_SCHEMA_VERSION = "node_config_help.v1"
 FORMULA_FEATURE_DSL_VERSION = "formula_feature_expression.v1"
 
@@ -56,7 +57,7 @@ def _market_regime_config(
     }
 
 
-_FEATURE_NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
+_NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
     "feature.indicator_pack": (
         {
             "templateId": "indicator_pack.basic",
@@ -211,6 +212,141 @@ _FEATURE_NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
                     }
                 ],
                 "exports": {"is_long": "machine.position.state == 'LONG'"},
+            },
+        },
+    ),
+    "decision.signal_rule_engine": (
+        {
+            "templateId": "signal_rule_engine.long_short_candle",
+            "name": "Long/short candle direction",
+            "nameZh": "多空 K 线方向",
+            "description": "A runnable long/short starter using causal close-versus-open rules.",
+            "descriptionZh": "使用因果收盘价与开盘价比较的可运行多空起始规则。",
+            "recommended": True,
+            "config": {
+                "version": "signal_rule_engine.dsl.v1",
+                "direction": "long_short",
+                "combine": "all",
+                "entryRules": [
+                    {
+                        "id": "bullish_candle_long",
+                        "side": "long",
+                        "left": {"type": "bar", "field": "close"},
+                        "operator": "gt",
+                        "right": {"type": "bar", "field": "open"},
+                    },
+                    {
+                        "id": "bearish_candle_short",
+                        "side": "short",
+                        "left": {"type": "bar", "field": "close"},
+                        "operator": "lt",
+                        "right": {"type": "bar", "field": "open"},
+                    },
+                ],
+                "exitRules": [],
+                "unknownPolicy": "no_signal",
+            },
+        },
+        {
+            "templateId": "signal_rule_engine.long_only_candle",
+            "name": "Long-only bullish candle",
+            "nameZh": "仅做多阳线",
+            "description": "A minimal long-only starter that can be replaced with strategy-specific rules.",
+            "descriptionZh": "可替换为具体策略条件的最小仅做多起始规则。",
+            "recommended": False,
+            "config": {
+                "version": "signal_rule_engine.dsl.v1",
+                "direction": "long_only",
+                "combine": "all",
+                "entryRules": [
+                    {
+                        "id": "bullish_candle_long",
+                        "side": "long",
+                        "left": {"type": "bar", "field": "close"},
+                        "operator": "gt",
+                        "right": {"type": "bar", "field": "open"},
+                    }
+                ],
+                "exitRules": [],
+                "unknownPolicy": "no_signal",
+            },
+        },
+    ),
+    "risk.trend_guardrails": (
+        {
+            "templateId": "trend_guardrails.balanced",
+            "name": "Balanced trend guardrails",
+            "nameZh": "均衡趋势风控",
+            "description": "Require higher-timeframe alignment with balanced entry and execution thresholds.",
+            "descriptionZh": "要求高周期趋势一致，并使用均衡的入场与执行质量阈值。",
+            "recommended": True,
+            "config": {
+                "requireMtfAlignment": True,
+                "blockOnMtfMisalignment": True,
+                "blockOnMissingHtf": False,
+                "minAdx": 18,
+                "maxDistanceToVwapAtr": 1.5,
+                "maxSpreadTicks": 2,
+                "maxEstimatedSlippageTicks": 2,
+                "allowThreshold": 0.7,
+                "degradeThreshold": 0.5,
+                "degradePositionMultiplier": 0.5,
+                "degradeRequireLimitOrder": True,
+                "degradeTtlSeconds": 20,
+            },
+        },
+        {
+            "templateId": "trend_guardrails.strict",
+            "name": "Strict trend guardrails",
+            "nameZh": "严格趋势风控",
+            "description": "Tighter trend, location, spread, and slippage requirements for selective entries.",
+            "descriptionZh": "使用更严格的趋势、位置、点差与滑点要求筛选入场。",
+            "recommended": False,
+            "config": {
+                "requireMtfAlignment": True,
+                "blockOnMtfMisalignment": True,
+                "blockOnMissingHtf": True,
+                "minAdx": 22,
+                "maxDistanceToVwapAtr": 1,
+                "maxSpreadTicks": 1,
+                "maxEstimatedSlippageTicks": 1,
+                "allowThreshold": 0.8,
+                "degradeThreshold": 0.6,
+                "degradePositionMultiplier": 0.35,
+                "degradeRequireLimitOrder": True,
+                "degradeTtlSeconds": 15,
+            },
+        },
+    ),
+    "risk.volatility_range_gate": (
+        {
+            "templateId": "volatility_range_gate.balanced",
+            "name": "Balanced compression gate",
+            "nameZh": "均衡压缩过滤",
+            "description": "Filter weak range expansion using ATR-relative, candle-body, and efficiency thresholds.",
+            "descriptionZh": "使用 ATR 相对振幅、K 线实体与方向效率阈值过滤弱扩张行情。",
+            "recommended": True,
+            "config": {
+                "atrLen": 14,
+                "rangeLookback": 12,
+                "minRangeAtr": 2,
+                "minBodyAtrRatio": 0.25,
+                "minDirectionalEfficiency": 0.15,
+            },
+        },
+        {
+            "templateId": "volatility_range_gate.strict",
+            "name": "Strict compression gate",
+            "nameZh": "严格压缩过滤",
+            "description": "Require stronger range expansion and directional efficiency before entry.",
+            "descriptionZh": "入场前要求更强的振幅扩张与方向效率。",
+            "recommended": False,
+            "config": {
+                "atrLen": 14,
+                "rangeLookback": 20,
+                "minRangeAtr": 3,
+                "minBodyAtrRatio": 0.35,
+                "minDirectionalEfficiency": 0.25,
             },
         },
     ),
@@ -494,25 +630,32 @@ _HELP_OVERRIDES: dict[tuple[str, str], dict[str, str]] = {
 }
 
 
-def list_feature_node_config_template_summaries(node_type: str) -> list[dict[str, Any]]:
+def list_node_config_template_summaries(node_type: str) -> list[dict[str, Any]]:
     return [
         {key: deepcopy(value) for key, value in item.items() if key != "config"}
-        | {"schemaVersion": FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION}
-        for item in _FEATURE_NODE_CONFIG_TEMPLATES.get(node_type, ())
+        | {"schemaVersion": NODE_CONFIG_TEMPLATE_SCHEMA_VERSION}
+        for item in _NODE_CONFIG_TEMPLATES.get(node_type, ())
     ]
 
 
-def get_feature_node_config_template(node_type: str, template_id: str) -> dict[str, Any] | None:
-    for item in _FEATURE_NODE_CONFIG_TEMPLATES.get(node_type, ()):
+def get_node_config_template(node_type: str, template_id: str) -> dict[str, Any] | None:
+    for item in _NODE_CONFIG_TEMPLATES.get(node_type, ()):
         if item["templateId"] == template_id:
-            return deepcopy(item) | {"schemaVersion": FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION}
+            return deepcopy(item) | {"schemaVersion": NODE_CONFIG_TEMPLATE_SCHEMA_VERSION}
     return None
 
 
-def get_default_feature_node_config_template(node_type: str) -> dict[str, Any] | None:
-    templates = _FEATURE_NODE_CONFIG_TEMPLATES.get(node_type, ())
+def get_default_node_config_template(node_type: str) -> dict[str, Any] | None:
+    templates = _NODE_CONFIG_TEMPLATES.get(node_type, ())
     selected = next((item for item in templates if item.get("recommended") is True), None)
-    return (deepcopy(selected) | {"schemaVersion": FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION}) if selected else None
+    return (deepcopy(selected) | {"schemaVersion": NODE_CONFIG_TEMPLATE_SCHEMA_VERSION}) if selected else None
+
+
+# Backwards-compatible aliases for SDK consumers that adopted the original
+# feature-only API before starter templates were expanded to other node types.
+list_feature_node_config_template_summaries = list_node_config_template_summaries
+get_feature_node_config_template = get_node_config_template
+get_default_feature_node_config_template = get_default_node_config_template
 
 
 def list_indicator_definitions() -> list[dict[str, Any]]:
@@ -541,7 +684,7 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
     }
 
 
-def validate_feature_node_config_template(node_type: str, config: Mapping[str, Any]) -> None:
+def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> None:
     """Validate template config against the executable runtime contract."""
 
     if not isinstance(config, Mapping) or not config:
@@ -597,18 +740,37 @@ def validate_feature_node_config_template(node_type: str, config: Mapping[str, A
         if not isinstance(partition_by, Sequence) or isinstance(partition_by, (str, bytes)) or not partition_by:
             raise ValueError("feature.asof_join config.partitionBy must not be empty.")
         return
-    raise ValueError(f"Unsupported feature node type `{node_type}`.")
+    if node_type == "decision.signal_rule_engine":
+        from ati_shared_sdk.common.strategy_semantics import compile_signal_rule_engine_config
+
+        compile_signal_rule_engine_config(config, available_features=set())
+        return
+    if node_type == "risk.trend_guardrails":
+        if not isinstance(config.get("requireMtfAlignment"), bool):
+            raise ValueError("risk.trend_guardrails config.requireMtfAlignment must be boolean.")
+        if float(config.get("allowThreshold", 0)) <= float(config.get("degradeThreshold", 0)):
+            raise ValueError("risk.trend_guardrails allowThreshold must exceed degradeThreshold.")
+        return
+    if node_type == "risk.volatility_range_gate":
+        if int(config.get("atrLen", 0)) < 1 or int(config.get("rangeLookback", 0)) < 2:
+            raise ValueError("risk.volatility_range_gate lookbacks are invalid.")
+        return
+    raise ValueError(f"Unsupported configurable node type `{node_type}`.")
 
 
-def validate_all_feature_config_templates() -> None:
-    for node_type, templates in _FEATURE_NODE_CONFIG_TEMPLATES.items():
+def validate_all_node_config_templates() -> None:
+    for node_type, templates in _NODE_CONFIG_TEMPLATES.items():
         if not templates:
             raise ValueError(f"{node_type} has no config templates.")
         recommended = [item for item in templates if item.get("recommended") is True]
         if len(recommended) != 1:
             raise ValueError(f"{node_type} must have exactly one recommended config template.")
         for item in templates:
-            validate_feature_node_config_template(node_type, item["config"])
+            validate_node_config_template(node_type, item["config"])
+
+
+validate_feature_node_config_template = validate_node_config_template
+validate_all_feature_config_templates = validate_all_node_config_templates
 
 
 def _schema_for_path(schema: Mapping[str, Any], path: Sequence[str | int]) -> Mapping[str, Any]:
@@ -700,12 +862,18 @@ __all__ = [
     "FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION",
     "FORMULA_FEATURE_DSL_VERSION",
     "NODE_CONFIG_HELP_SCHEMA_VERSION",
+    "NODE_CONFIG_TEMPLATE_SCHEMA_VERSION",
     "build_node_config_help",
     "get_default_feature_node_config_template",
+    "get_default_node_config_template",
     "get_feature_node_config_template",
+    "get_node_config_template",
     "get_formula_feature_dsl_contract",
     "list_feature_node_config_template_summaries",
+    "list_node_config_template_summaries",
     "list_indicator_definitions",
     "validate_all_feature_config_templates",
+    "validate_all_node_config_templates",
     "validate_feature_node_config_template",
+    "validate_node_config_template",
 ]
