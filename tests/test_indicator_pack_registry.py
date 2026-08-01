@@ -14,13 +14,13 @@ def test_indicator_pack_registry_exposes_runtime_supported_config() -> None:
         "adxLen",
         "adxSmooth",
         "timeframe",
-        "indicators",
+        "version",
         "features",
         "derivedFeatures",
     } <= set(properties)
-    indicator_properties = properties["indicators"]["items"]["properties"]
-    assert len(indicator_properties) > 10
-    assert set(indicator_properties["name"]["enum"]) == {
+    assert "indicators" not in properties
+    feature_properties = properties["features"]["items"]["properties"]
+    assert set(feature_properties["type"]["enum"]) >= {
         "atr",
         "bullish_bearish_candle_volume_ratio",
         "ema",

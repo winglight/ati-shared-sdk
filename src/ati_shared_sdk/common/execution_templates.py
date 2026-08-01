@@ -104,6 +104,7 @@ class TaskTemplate(BaseModel):
     execution_defaults: dict[str, Any] = Field(default_factory=dict, alias="executionDefaults")
     instrument_policy: InstrumentPolicy = Field(default_factory=InstrumentPolicy, alias="instrumentPolicy")
     monte_carlo_defaults: dict[str, Any] = Field(default_factory=dict, alias="monteCarloDefaults")
+    program_analysis_defaults: dict[str, Any] = Field(default_factory=dict, alias="programAnalysisDefaults")
     report_profile_ref: dict[str, Any] = Field(default_factory=dict, alias="reportProfileRef")
     optimization_defaults: dict[str, Any] = Field(default_factory=dict, alias="optimizationDefaults")
     template_hash: str | None = Field(default=None, alias="templateHash")
@@ -551,6 +552,37 @@ RUN_TEMPLATE_TOPSTEP_50K = TaskTemplate(
     executionDefaults={"initialCash": 50000, "defaultQuantity": 1, "currency": "USD", "feeProfileId": FEE_PROFILE_TOPSTEP_MNQ.fee_profile_id, "fillModel": "next_bar_open", "slippageTicks": [0, 1, 2, 4], "flattenAtEnd": True},
     instrumentPolicy={"assetClasses": ["FUT"], "allowedRoots": ["MNQ"], "activeContractsOnly": True, "allowOptions": False, "allowStocks": False, "allowFutures": True},
     monteCarloDefaults={"enabled": True, "profile": "prop_firm_compliance", "iterationCount": 10000, "horizonMonths": 12, "methods": ["observed_replay", "day_block_bootstrap", "execution_stress"]},
+    programAnalysisDefaults={
+        "schemaVersion": "topstep.lifecycle.v1",
+        "provider": "topstep",
+        "program": "trading_combine_50k",
+        "horizonSessions": 252,
+        "sessionsPerMonth": 21,
+        "combine": {"initialBalance": 50000, "profitTarget": 3000, "consistencyLimit": 0.50, "maximumLossLimit": 2000},
+        "expressFunded": {
+            "maximumLossLimit": 2000,
+            "profitSplit": 0.90,
+            "minimumPayout": 125,
+            "maximumBalanceFractionPerPayout": 0.50,
+            "paths": {
+                "standard": {"winningDayMinimum": 150, "winningDayCount": 5, "basePayoutCap": 2000, "responsiblePayoutCap": 4000},
+                "consistency": {"minimumTradingDays": 3, "consistencyLimit": 0.40, "basePayoutCap": 3000, "responsiblePayoutCap": 6000},
+            },
+        },
+        "purchasePlans": {
+            "standard": {"monthlyFee": 49, "activationFee": 149, "resetFee": 49, "dailyLossLimit": None, "doublePayoutCaps": False},
+            "noActivationFee": {"monthlyFee": 95, "activationFee": 0, "resetFee": 95, "dailyLossLimit": None, "doublePayoutCaps": False},
+            "noActivationFeeResponsible": {"monthlyFee": 85, "activationFee": 0, "resetFee": 85, "dailyLossLimit": 1000, "doublePayoutCaps": True},
+        },
+        "projectXApiMonthly": 14.50,
+        "assumptions": {"resetAttempts": 0, "taxesIncluded": False, "payoutRequestedAtFirstEligibility": True},
+        "sourceRefs": [
+            {"label": "Topstep pricing and payment questions", "url": "https://help.topstep.com/en/articles/14289835-topstep-pricing-and-payment-questions", "verifiedAt": "2026-08-01"},
+            {"label": "Express Funded Account parameters", "url": "https://help.topstep.com/en/articles/8284215-express-funded-account-parameters", "verifiedAt": "2026-08-01"},
+            {"label": "Topstep payout policy", "url": "https://help.topstep.com/en/articles/8284233-topstep-payout-policy", "verifiedAt": "2026-08-01"},
+            {"label": "TopstepX API access", "url": "https://help.topstep.com/en/articles/11187768-topstepx-api-access", "verifiedAt": "2026-08-01"},
+        ],
+    },
     reportProfileRef={"profileId": "report_profile.prop_firm_evaluation.v1"},
     optimizationDefaults={"objective": "maximize_prop_monthly_target_success_probability"},
 )

@@ -146,7 +146,7 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     indicator_rules = " ".join(contract["rules"]["indicatorExpressions"])
     assert "VWAP is available from OHLCV bars" in capability_rules
     assert "DOM cumulative OFI" in capability_rules
-    assert "name=session_vwap" in indicator_rules
+    assert "config.features type=session_vwap" in indicator_rules
     runtime_rules = " ".join(contract["rules"]["runtimeSpecResponsibility"])
     assert "union of graph nodes" in runtime_rules
     assert "partial coverage" in runtime_rules

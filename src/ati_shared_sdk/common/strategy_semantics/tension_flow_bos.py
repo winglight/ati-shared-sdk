@@ -81,13 +81,14 @@ def _sort_bars(bars: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _indicator_by_name(config: Mapping[str, Any], name: str) -> Mapping[str, Any]:
-    indicators = config.get("indicators")
-    if not isinstance(indicators, Sequence) or isinstance(indicators, (str, bytes)):
+    features = config.get("features")
+    if not isinstance(features, Sequence) or isinstance(features, (str, bytes)):
         return {}
     normalized = name.strip().lower()
-    for item in indicators:
-        if isinstance(item, Mapping) and str(item.get("name") or "").strip().lower() == normalized:
-            return item
+    for item in features:
+        if isinstance(item, Mapping) and str(item.get("type") or "").strip().lower() == normalized:
+            params = item.get("params")
+            return params if isinstance(params, Mapping) else item
     return {}
 
 

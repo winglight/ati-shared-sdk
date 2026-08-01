@@ -146,11 +146,6 @@ def _declared_indicator_features(config: Mapping[str, Any]) -> set[str]:
 
     for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
         add_outputs(config.get(key))
-    indicators = config.get("indicators")
-    if isinstance(indicators, Collection) and not isinstance(indicators, (str, bytes, Mapping)):
-        for indicator in indicators:
-            if isinstance(indicator, Mapping):
-                add_outputs(indicator.get("outputs"))
     derived = config.get("derivedFeatures")
     if isinstance(derived, Mapping):
         features.update(str(name).strip() for name in derived if str(name).strip())
