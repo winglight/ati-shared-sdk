@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from ati_shared_sdk.common.ee_engine import SUPPORTED_EE_RULE_SEMANTICS
+from ati_shared_sdk.common.risk_runtime import SUPPORTED_RUNTIME_RISK_RULE_TYPES
+
 
 SemanticBacking = Literal["workflow_node", "spec_rule"]
 
@@ -376,6 +379,36 @@ EE_RULE_SEMANTICS: dict[str, RuleSemanticCoverage] = {
     "trend_invalidation.close_confirmed": RuleSemanticCoverage("trend_invalidation.close_confirmed", "exit_engine", "workflow_node", "exit.ee_rule", "src/common/ee_engine.py"),
     "emergency_exit.engine_or_order_error": RuleSemanticCoverage("emergency_exit.engine_or_order_error", "exit_engine", "workflow_node", "exit.ee_rule", "src/common/ee_engine.py"),
 }
+
+# Runtime evaluators are the authoritative executable registries. Keep the
+# semantic coverage map synchronized by construction so adding a supported
+# rule cannot leave validators, prompts, or node coverage checks behind.
+RISK_RULE_SEMANTICS.update(
+    {
+        rule_id: RuleSemanticCoverage(
+            rule_id,
+            "risk",
+            "workflow_node",
+            "risk.runtime_rule",
+            "src/common/risk_runtime.py",
+        )
+        for rule_id in sorted(SUPPORTED_RUNTIME_RISK_RULE_TYPES)
+        if rule_id not in RISK_RULE_SEMANTICS
+    }
+)
+EE_RULE_SEMANTICS.update(
+    {
+        rule_id: RuleSemanticCoverage(
+            rule_id,
+            "exit_engine",
+            "workflow_node",
+            "exit.ee_rule",
+            "src/common/ee_engine.py",
+        )
+        for rule_id in sorted(SUPPORTED_EE_RULE_SEMANTICS)
+        if rule_id not in EE_RULE_SEMANTICS
+    }
+)
 
 
 def workflow_node_backed_rules() -> dict[str, RuleSemanticCoverage]:
