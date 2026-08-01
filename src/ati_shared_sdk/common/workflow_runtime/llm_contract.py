@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-01.1"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-01.2"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -221,6 +221,9 @@ def _workflow_rules() -> dict[str, Any]:
             "For a direct feature.asof_join input, every custom Signal Rule feature ref must exactly match one of that ASOF node's config.outputFeatures values.",
             "feature.asof_join context prefixes come from actual row timeframe values when prefixByTimeframe=true (for example 1d.); edge toInputAlias values such as daily are routing aliases and never feature namespaces.",
             "Preserve existing user rules during migrations; default rule groups are used only when the target group is empty.",
+            "For DSL v1/v2, combine=n_of_all requires integer minimumMatches>=1 and may declare unique must rule ids. Every enabled side-applicable rule counts toward minimumMatches; every applicable must rule must also pass and counts toward the threshold.",
+            "minimumMatches and must are invalid with combine=all/any. must ids must resolve to enabled entryRules or exitRules, and minimumMatches must not exceed the applicable enabled rule count for either evaluated phase/side.",
+            "DSL v3 does not use top-level combine/minimumMatches/must; configure entryCombine/entryMinimumMatches/entryMust and exitCombine/exitMinimumMatches/exitMust inside each featureSets item, using the same n_of_all counting and must semantics, and never emit inert top-level aggregation fields.",
         ],
         "asofJoin": [
             "Use feature_asof_join.v1 with leftTime=end, rightTime=end, direction=backward, requireClosed=true, and a non-empty partitionBy such as [symbol].",

@@ -11,6 +11,7 @@ DSL_VERSION = "signal_rule_engine.dsl.v1"
 DSL_V2_VERSION = "signal_rule_engine.dsl.v2"
 DSL_V3_VERSION = "signal_rule_engine.dsl.v3"
 SUPPORTED_DSL_VERSIONS = frozenset({DSL_VERSION, DSL_V2_VERSION, DSL_V3_VERSION})
+SIGNAL_RULE_COMBINE_MODES = frozenset({"all", "any", "n_of_all"})
 DEFAULT_BAR_FIELDS = frozenset({"open", "high", "low", "close", "volume", "timestamp", "time", "end", "start"})
 DEFAULT_SIGNAL_RULE_FEATURES = frozenset({
     "symbol", "timestamp", "timeframe", "open", "high", "low", "close", "volume",
@@ -58,6 +59,8 @@ class CompiledSignalRuleEngine:
     exit_rules: tuple[Mapping[str, Any], ...]
     direction: str
     combine: str
+    minimum_matches: int | None
+    must_rule_ids: tuple[str, ...]
     version: str
     signal_template: Mapping[str, Any]
 
@@ -103,9 +106,9 @@ def compile_signal_rule_engine_config(
             node_id=node_id,
         )
     combine = str(config.get("combine") or "all").strip().lower()
-    if combine not in {"all", "any"}:
+    if combine not in SIGNAL_RULE_COMBINE_MODES:
         _fail(
-            "decision.signal_rule_engine.config.combine must be all or any.",
+            "decision.signal_rule_engine.config.combine must be all, any, or n_of_all.",
             code="signal_rule_dsl_invalid_combine",
             path="config.combine",
             node_id=node_id,
@@ -166,6 +169,16 @@ def compile_signal_rule_engine_config(
                     available_features=available_features,
                     available_bar_fields=available_bar_fields,
                 )
+    minimum_matches, must_rule_ids = _compile_match_policy(
+        config,
+        combine=combine,
+        rule_collections=(
+            ("config.entryRules", entry_rules),
+            ("config.exitRules", exit_rules),
+        ),
+        direction=direction,
+        node_id=node_id,
+    )
     signal_template = config.get("signalTemplate") or {}
     if version == DSL_V2_VERSION:
         if not isinstance(signal_template, Mapping):
@@ -187,9 +200,110 @@ def compile_signal_rule_engine_config(
         exit_rules=tuple(exit_rules),
         direction=direction,
         combine=combine,
+        minimum_matches=minimum_matches,
+        must_rule_ids=must_rule_ids,
         version=version,
         signal_template=dict(signal_template),
     )
+
+
+def _compile_match_policy(
+    config: Mapping[str, Any],
+    *,
+    combine: str,
+    rule_collections: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
+    direction: str,
+    node_id: str | None,
+    minimum_key: str = "minimumMatches",
+    must_key: str = "must",
+    config_path: str = "config",
+) -> tuple[int | None, tuple[str, ...]]:
+    if combine != "n_of_all":
+        for key in (minimum_key, must_key):
+            if key in config:
+                _fail(
+                    f"{config_path}.{key} is only allowed when its combine mode is n_of_all.",
+                    code="signal_rule_dsl_match_policy_field_forbidden",
+                    path=f"{config_path}.{key}",
+                    node_id=node_id,
+                )
+        return None, ()
+
+    raw_minimum = config.get(minimum_key)
+    if isinstance(raw_minimum, bool) or not isinstance(raw_minimum, int) or raw_minimum < 1:
+        _fail(
+            f"{config_path}.{minimum_key} must be an integer greater than or equal to 1 when combine is n_of_all.",
+            code="signal_rule_dsl_invalid_minimum_matches",
+            path=f"{config_path}.{minimum_key}",
+            node_id=node_id,
+        )
+    raw_must = config.get(must_key, [])
+    if not isinstance(raw_must, Sequence) or isinstance(raw_must, (str, bytes)):
+        _fail(
+            f"{config_path}.{must_key} must be an array of rule ids when combine is n_of_all.",
+            code="signal_rule_dsl_invalid_must",
+            path=f"{config_path}.{must_key}",
+            node_id=node_id,
+        )
+    must_rule_ids = tuple(str(value).strip() for value in raw_must)
+    if any(not rule_id for rule_id in must_rule_ids) or len(set(must_rule_ids)) != len(must_rule_ids):
+        _fail(
+            f"{config_path}.{must_key} rule ids must be non-empty and unique.",
+            code="signal_rule_dsl_invalid_must",
+            path=f"{config_path}.{must_key}",
+            node_id=node_id,
+        )
+
+    all_rules = [rule for _, rules in rule_collections for rule in rules]
+    enabled_by_id = {
+        str(rule.get("id") or "").strip(): rule
+        for rule in all_rules
+        if rule.get("enabled", True) is not False
+    }
+    unknown_must = [rule_id for rule_id in must_rule_ids if rule_id not in enabled_by_id]
+    if unknown_must:
+        _fail(
+            f"{config_path}.{must_key} contains unknown or disabled rule ids: {', '.join(unknown_must)}.",
+            code="signal_rule_dsl_invalid_must",
+            path=f"{config_path}.{must_key}",
+            node_id=node_id,
+        )
+
+    default_side = _default_entry_side(direction)
+    sides = ("long", "short") if default_side == "both" else (default_side,)
+    for rules_path, rules in rule_collections:
+        enabled_rules = [rule for rule in rules if rule.get("enabled", True) is not False]
+        if not enabled_rules:
+            continue
+        for side in sides:
+            applicable_ids = {
+                str(rule.get("id") or "").strip()
+                for rule in enabled_rules
+                if _rule_applies_to_side(rule, side=side, default_side=default_side)
+            }
+            if not applicable_ids:
+                continue
+            if raw_minimum > len(applicable_ids):
+                _fail(
+                    f"{config_path}.{minimum_key}={raw_minimum} exceeds the {len(applicable_ids)} enabled {side} rule(s) in {rules_path}.",
+                    code="signal_rule_dsl_invalid_minimum_matches",
+                    path=f"{config_path}.{minimum_key}",
+                    node_id=node_id,
+                )
+            applicable_must_count = sum(1 for rule_id in must_rule_ids if rule_id in applicable_ids)
+            if raw_minimum < applicable_must_count:
+                _fail(
+                    f"{config_path}.{minimum_key} cannot be smaller than the number of applicable {config_path}.{must_key} rules.",
+                    code="signal_rule_dsl_invalid_minimum_matches",
+                    path=f"{config_path}.{minimum_key}",
+                    node_id=node_id,
+                )
+    return raw_minimum, must_rule_ids
+
+
+def _rule_applies_to_side(rule: Mapping[str, Any], *, side: str, default_side: str) -> bool:
+    rule_side = str(rule.get("side") or default_side).strip().lower()
+    return rule_side in {"both", side}
 
 
 def _compile_signal_rule_engine_v3(
@@ -199,6 +313,14 @@ def _compile_signal_rule_engine_v3(
     available_bar_fields: Collection[str],
     node_id: str | None,
 ) -> CompiledSignalRuleEngine:
+    for key in ("combine", "minimumMatches", "must"):
+        if key in config:
+            _fail(
+                f"config.{key} is not used by signal_rule_engine.dsl.v3; configure entryCombine/exitCombine inside each featureSets item.",
+                code="signal_rule_v3_top_level_combine_forbidden",
+                path=f"config.{key}",
+                node_id=node_id,
+            )
     anchor_input = str(config.get("anchorInput") or "").strip()
     feature_sets = config.get("featureSets")
     if not anchor_input:
@@ -213,6 +335,14 @@ def _compile_signal_rule_engine_v3(
             "signal_rule_engine.dsl.v3 requires non-empty featureSets.",
             code="signal_rule_v3_feature_sets_required",
             path="config.featureSets",
+            node_id=node_id,
+        )
+    direction = str(config.get("direction") or "long_short").strip().lower()
+    if direction not in {"long_only", "short_only", "long_short"}:
+        _fail(
+            "direction must be long_only, short_only, or long_short.",
+            code="signal_rule_dsl_invalid_direction",
+            path="config.direction",
             node_id=node_id,
         )
     aliases: set[str] = set()
@@ -243,9 +373,9 @@ def _compile_signal_rule_engine_v3(
                 require_enabled=False,
             )
             combine = str(group.get(f"{phase}Combine") or ("all" if phase == "entry" else "any")).strip().lower()
-            if combine not in {"all", "any"}:
+            if combine not in SIGNAL_RULE_COMBINE_MODES:
                 _fail(
-                    f"{phase}Combine must be all or any.",
+                    f"{phase}Combine must be all, any, or n_of_all.",
                     code="signal_rule_v3_combine_invalid",
                     path=f"config.featureSets[{index}].{phase}Combine",
                     node_id=node_id,
@@ -258,6 +388,16 @@ def _compile_signal_rule_engine_v3(
                 node_id=node_id,
             )
             enabled_rules = [rule for rule in rules if rule.get("enabled", True) is not False]
+            _compile_match_policy(
+                group,
+                combine=combine,
+                rule_collections=((f"config.featureSets[{index}].{phase}Rules", rules),),
+                direction=direction,
+                node_id=node_id,
+                minimum_key=f"{phase}MinimumMatches",
+                must_key=f"{phase}Must",
+                config_path=f"config.featureSets[{index}]",
+            )
             enabled_group_rule_count += len(enabled_rules)
             if phase == "entry":
                 entry_rule_count += len(enabled_rules)
@@ -320,14 +460,6 @@ def _compile_signal_rule_engine_v3(
                 path=f"config.featureSetCombine.{phase}",
                 node_id=node_id,
             )
-    direction = str(config.get("direction") or "long_short").strip().lower()
-    if direction not in {"long_only", "short_only", "long_short"}:
-        _fail(
-            "direction must be long_only, short_only, or long_short.",
-            code="signal_rule_dsl_invalid_direction",
-            path="config.direction",
-            node_id=node_id,
-        )
     signal_template = config.get("signalTemplate") or {}
     if not isinstance(signal_template, Mapping):
         _fail(
@@ -351,6 +483,8 @@ def _compile_signal_rule_engine_v3(
         exit_rules=(),
         direction=direction,
         combine="all",
+        minimum_matches=None,
+        must_rule_ids=(),
         version=DSL_V3_VERSION,
         signal_template=dict(signal_template),
     )
@@ -448,6 +582,8 @@ def evaluate_signal_rule_engine_vectorized(
             bars=bar_rows,
             parameters=params,
             combine=compiled.combine,
+            minimum_matches=compiled.minimum_matches,
+            must_rule_ids=compiled.must_rule_ids,
             default_side=_default_entry_side(compiled.direction),
             node_id=node_id,
             trace_rules=trace_rules,
@@ -491,6 +627,8 @@ def evaluate_signal_rule_engine_vectorized(
             bars=bar_rows,
             parameters=params,
             combine=compiled.combine,
+            minimum_matches=compiled.minimum_matches,
+            must_rule_ids=compiled.must_rule_ids,
             default_side=_default_entry_side(compiled.direction),
             node_id=node_id,
             trace_rules=trace_rules,
@@ -524,7 +662,13 @@ def evaluate_signal_rule_engine_vectorized(
         runtime_signals=runtime_signals,
         latest_signal=latest_signal,
         feature_rows=rows,
-        rule_traces={"dslVersion": compiled.version, "ruleResults": trace_rules},
+        rule_traces={
+            "dslVersion": compiled.version,
+            "combine": compiled.combine,
+            "minimumMatches": compiled.minimum_matches,
+            "must": list(compiled.must_rule_ids),
+            "ruleResults": trace_rules,
+        },
         stats={"bars": len(bar_rows), "signals": len(signals), "rules": len(compiled.entry_rules) + len(compiled.exit_rules)},
     )
 
@@ -667,6 +811,16 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                     bars=bar_rows,
                     parameters=params,
                     combine=str(group.get(f"{phase}Combine") or ("all" if phase == "entry" else "any")).strip().lower(),
+                    minimum_matches=(
+                        int(group[f"{phase}MinimumMatches"])
+                        if str(group.get(f"{phase}Combine") or "").strip().lower() == "n_of_all"
+                        else None
+                    ),
+                    must_rule_ids=(
+                        tuple(str(rule_id) for rule_id in group.get(f"{phase}Must", []))
+                        if str(group.get(f"{phase}Combine") or "").strip().lower() == "n_of_all"
+                        else ()
+                    ),
                     default_side=direction_side,
                     node_id=node_id,
                     trace_rules=trace_rules,
@@ -863,6 +1017,8 @@ def _evaluate_rules(
     bars: Sequence[Mapping[str, Any]],
     parameters: Mapping[str, Any],
     combine: str,
+    minimum_matches: int | None,
+    must_rule_ids: Sequence[str],
     default_side: str,
     node_id: str | None,
     trace_rules: dict[str, Any],
@@ -875,6 +1031,7 @@ def _evaluate_rules(
         optional_results: list[bool] = []
         matched_ids: list[str] = []
         failed_optional_ids: list[str] = []
+        applicable_results: dict[str, bool] = {}
         for rule_index, rule in enumerate(rules):
             if rule.get("enabled", True) is False:
                 continue
@@ -888,6 +1045,7 @@ def _evaluate_rules(
             passed = _eval_rule(rule, rule_path=rule_path, index=index, rows=rows, bars=bars, parameters=parameters, node_id=node_id)
             trace_rules.setdefault(rule_id, {"passes": 0, "fails": 0})
             trace_rules[rule_id]["passes" if passed else "fails"] += 1
+            applicable_results[rule_id] = passed
             if rule.get("required", True) is False:
                 optional_results.append(passed)
                 if passed:
@@ -898,8 +1056,23 @@ def _evaluate_rules(
                 required_results.append(passed)
                 if passed:
                     matched_ids.append(rule_id)
-        required_passed = all(required_results) if combine == "all" else any(required_results)
-        if required_results and required_passed:
+        if combine == "n_of_all":
+            applicable_must = [rule_id for rule_id in must_rule_ids if rule_id in applicable_results]
+            passed_count = sum(1 for passed in applicable_results.values() if passed)
+            required_passed = (
+                bool(applicable_results)
+                and minimum_matches is not None
+                and passed_count >= minimum_matches
+                and all(applicable_results[rule_id] for rule_id in applicable_must)
+            )
+            failed_optional_ids = [
+                rule_id
+                for rule_id, passed in applicable_results.items()
+                if not passed and rule_id not in applicable_must
+            ]
+        else:
+            required_passed = all(required_results) if combine == "all" else any(required_results)
+        if (applicable_results if combine == "n_of_all" else required_results) and required_passed:
             matches.append((side, matched_ids))
         failed_optional[side] = failed_optional_ids
     return matches, failed_optional

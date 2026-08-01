@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import pytest
+
+from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import (
+    DSL_V3_VERSION,
+    DSL_VERSION,
+    SignalRuleEngineDslError,
+    compile_signal_rule_engine_config,
+    evaluate_signal_rule_engine_feature_sets_vectorized,
+    evaluate_signal_rule_engine_vectorized,
+)
+
+
+def _rule(rule_id: str, ref: str, **extra: object) -> dict[str, object]:
+    return {
+        "id": rule_id,
+        "left": {"type": "feature", "ref": ref},
+        "operator": "is_true",
+        **extra,
+    }
+
+
+def _bars(count: int) -> list[dict[str, object]]:
+    return [
+        {
+            "timestamp": f"2026-08-01T00:0{index}:00+00:00",
+            "symbol": "MNQ",
+            "timeframe": "1m",
+            "close": 100 + index,
+        }
+        for index in range(count)
+    ]
+
+
+def test_n_of_all_counts_every_enabled_rule_and_requires_must_rules() -> None:
+    bars = _bars(3)
+    rows = [
+        {**bars[0], "a": True, "b": True, "c": False},
+        {**bars[1], "a": False, "b": True, "c": True},
+        {**bars[2], "a": True, "b": False, "c": True},
+    ]
+    config = {
+        "version": DSL_VERSION,
+        "direction": "long_only",
+        "combine": "n_of_all",
+        "minimumMatches": 2,
+        "must": ["a"],
+        "entryRules": [
+            _rule("a", "a", required=False),
+            _rule("b", "b"),
+            _rule("c", "c"),
+        ],
+        "exitRules": [],
+    }
+
+    result = evaluate_signal_rule_engine_vectorized(
+        bars,
+        rows,
+        config,
+        symbol="MNQ",
+        timeframe="1m",
+    )
+
+    assert [signal["barIndex"] for signal in result.signals] == [0, 2]
+    assert result.signals[0]["matchedRuleIds"] == ["a", "b"]
+    assert result.rule_traces["combine"] == "n_of_all"
+    assert result.rule_traces["minimumMatches"] == 2
+    assert result.rule_traces["must"] == ["a"]
+
+
+@pytest.mark.parametrize(
+    ("patch", "code", "path"),
+    [
+        ({"combine": "n_of_all"}, "signal_rule_dsl_invalid_minimum_matches", "config.minimumMatches"),
+        ({"combine": "n_of_all", "minimumMatches": 4}, "signal_rule_dsl_invalid_minimum_matches", "config.minimumMatches"),
+        ({"combine": "n_of_all", "minimumMatches": 1, "must": ["missing"]}, "signal_rule_dsl_invalid_must", "config.must"),
+        ({"combine": "all", "minimumMatches": 1}, "signal_rule_dsl_match_policy_field_forbidden", "config.minimumMatches"),
+        ({"combine": "any", "must": []}, "signal_rule_dsl_match_policy_field_forbidden", "config.must"),
+    ],
+)
+def test_n_of_all_rejects_ambiguous_or_inert_config(
+    patch: dict[str, object],
+    code: str,
+    path: str,
+) -> None:
+    config = {
+        "version": DSL_VERSION,
+        "direction": "long_only",
+        "combine": "all",
+        "entryRules": [_rule("a", "a"), _rule("b", "b"), _rule("c", "c")],
+        "exitRules": [],
+        **patch,
+    }
+
+    with pytest.raises(SignalRuleEngineDslError) as error:
+        compile_signal_rule_engine_config(config, available_features={"a", "b", "c"})
+
+    assert error.value.code == code
+    assert error.value.path == path
+
+
+def test_v3_feature_set_n_of_all_uses_the_same_threshold_and_must_semantics() -> None:
+    bars = _bars(2)
+    entry_rows = [
+        {**bars[0], "a": True, "b": True, "c": False},
+        {**bars[1], "a": False, "b": True, "c": True},
+    ]
+    config = {
+        "version": DSL_V3_VERSION,
+        "direction": "long_only",
+        "anchorInput": "entry",
+        "alignment": {"mode": "exact", "onMissing": "unknown"},
+        "unknownPolicy": "no_signal",
+        "featureSets": [
+            {
+                "inputAlias": "entry",
+                "entryCombine": "n_of_all",
+                "entryMinimumMatches": 2,
+                "entryMust": ["a"],
+                "entryRules": [_rule("a", "a"), _rule("b", "b"), _rule("c", "c")],
+                "exitCombine": "any",
+                "exitRules": [],
+            }
+        ],
+        "featureSetCombine": {"entry": "all", "exit": "any"},
+    }
+
+    result = evaluate_signal_rule_engine_feature_sets_vectorized(
+        {"entry": entry_rows},
+        bars,
+        config,
+        symbol="MNQ",
+        timeframe="1m",
+    )
+
+    assert [signal["barIndex"] for signal in result.signals] == [0]
+
+
+def test_v3_rejects_inert_top_level_n_of_all_fields() -> None:
+    config = {
+        "version": DSL_V3_VERSION,
+        "combine": "n_of_all",
+        "minimumMatches": 1,
+        "must": [],
+        "anchorInput": "entry",
+        "featureSets": [],
+    }
+
+    with pytest.raises(SignalRuleEngineDslError) as error:
+        compile_signal_rule_engine_config(config, available_features=set())
+
+    assert error.value.code == "signal_rule_v3_top_level_combine_forbidden"
+    assert error.value.path == "config.combine"

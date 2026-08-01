@@ -532,6 +532,54 @@ async def test_web_ai_reuses_only_the_current_users_session(
 
 
 @pytest.mark.asyncio
+async def test_web_ai_attachment_retry_starts_clean_instead_of_uploading_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[bool, int]] = []
+    config = LlmProviderConfig(
+        provider_id="web-ai",
+        provider="local_http",
+        url="http://web-ai.example/chat",
+    )
+
+    async def request(**kwargs: object) -> tuple[str, dict[str, int] | None]:
+        attachments = kwargs.get("attachments")
+        attachment_count = len(attachments) if isinstance(attachments, list) else 0
+        calls.append((bool(kwargs["reuse_session"]), attachment_count))
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("temporary Web AI timeout after upload")
+        return '{"ok":true}', None
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    monkeypatch.setattr("ati_shared_sdk.llm.service.asyncio.sleep", _async_sleep_noop)
+    service = _test_llm_service(config)
+    variables = {
+        "files": [
+            {
+                "name": "strategy_intent.json",
+                "content": '{"summary":"manual"}',
+                "mime_type": "application/json",
+            }
+        ]
+    }
+
+    first = await service.run(
+        module="test_module",
+        variables=variables,
+        continuation_key="tenant:user:session",
+    )
+    second = await service.run(
+        module="test_module",
+        variables=variables,
+        continuation=first.continuation,
+        continuation_key="tenant:user:session",
+    )
+
+    assert first.ok and second.ok
+    assert calls == [(False, 1), (True, 1), (False, 1)]
+
+
+@pytest.mark.asyncio
 async def test_web_ai_remains_eligible_after_one_transient_request_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
