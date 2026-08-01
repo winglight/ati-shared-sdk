@@ -48,6 +48,8 @@ def test_preset_runtime_guard_requires_complex_node_integration_contract() -> No
         assert "node_registry.json item contains integrationGuide" in prompt
         assert "defaultRuleGroup" in prompt
         assert "connected feature-set group with no enabled entry or exit rule is invalid" in prompt
+        assert "combine=n_of_all requires minimumMatches>=1" in prompt
+        assert "entryCombine/entryMinimumMatches/entryMust" in prompt
 
 
 def test_workflow_repair_has_dedicated_non_regeneration_template() -> None:
@@ -94,6 +96,9 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         item["failure"]: item["prevention"]
         for item in contract["knownFailurePrevention"]
     }
+    signal_rules = contract["rules"]["signalRuleEngine"]
+    assert any("combine=n_of_all" in rule for rule in signal_rules)
+    assert any("entryCombine/entryMinimumMatches/entryMust" in rule for rule in signal_rules)
     assert {
         "vwap_misclassified_as_unavailable",
         "cvd_proxy_semantic_substitution",

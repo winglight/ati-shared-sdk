@@ -91,7 +91,8 @@ Workflow validator contract (mandatory):
 2. If runtimeSemanticsSpec is present, runtimeSpecs.riskSpec.enabled and runtimeSpecs.eeSpec.enabled must both be true, and the graph must not contain enabled risk.* or exit.* nodes. Risk and exit ownership must use exactly one mechanism.
 3. decision.signal_rule_engine DSL v1/v2 accepts exactly one incoming features edge. Multiple features edges require signal_rule_engine.dsl.v3, a unique non-empty toInputAlias on every features edge, config.anchorInput matching the primary alias, and one config.featureSets item per alias.
 4. For every selected node whose node_registry.json item contains integrationGuide, follow its upstreamSteps and matching downstreamIntegrations entry. Apply requiredTargetConfigVersion, targetConfigPatch, suggestedInputAlias, and defaultRuleGroup when adding that connection. A connected feature-set group with no enabled entry or exit rule is invalid and must never be emitted. Preserve existing user rules instead of replacing them with defaults.
-Before returning JSON, audit the complete workflow against these four rules and correct every violation.
+5. For decision.signal_rule_engine DSL v1/v2, combine=n_of_all requires minimumMatches>=1 and may use unique must rule ids. All enabled applicable rules count toward N; applicable must rules must pass and count toward N. Never emit minimumMatches or must with all/any. DSL v3 uses the same semantics through featureSets[].entryCombine/entryMinimumMatches/entryMust and exitCombine/exitMinimumMatches/exitMust; never emit top-level combine/minimumMatches/must for v3.
+Before returning JSON, audit the complete workflow against these five rules and correct every violation.
 """.strip(),
     "zh": """
 Workflow 校验契约（必须遵守）：
@@ -99,7 +100,8 @@ Workflow 校验契约（必须遵守）：
 2. 只要存在 runtimeSemanticsSpec，runtimeSpecs.riskSpec.enabled 与 runtimeSpecs.eeSpec.enabled 必须同时为 true，并且图中不能有启用的 risk.* 或 exit.* 节点；Risk 与 Exit ownership 必须严格二选一。
 3. decision.signal_rule_engine DSL v1/v2 只能有一条 features 入边。多条 features 入边必须使用 signal_rule_engine.dsl.v3，每条边都要有唯一且非空的 toInputAlias，config.anchorInput 必须匹配主 alias，并且每个 alias 都要有对应的 config.featureSets 项。
 4. 对每个 node_registry.json 中含 integrationGuide 的已选节点，必须遵循其 upstreamSteps 和匹配的 downstreamIntegrations 项；新增连接时应用 requiredTargetConfigVersion、targetConfigPatch、suggestedInputAlias 和 defaultRuleGroup。已连接的 feature-set 分组如果没有任何启用的入场或出场规则，则属于无效 Workflow，绝不能输出。已有用户规则必须保留，不得用默认规则覆盖。
-返回 JSON 前必须按这四条检查完整 Workflow 并修正所有冲突。
+5. decision.signal_rule_engine DSL v1/v2 使用 combine=n_of_all 时必须设置 minimumMatches>=1，并可设置唯一的 must 规则 ID；所有启用且适用于当前方向的规则都计入 N，适用的 must 规则必须通过且也计入 N。all/any 禁止携带 minimumMatches 或 must。DSL v3 通过 featureSets[].entryCombine/entryMinimumMatches/entryMust 与 exitCombine/exitMinimumMatches/exitMust 使用相同语义，禁止生成无效的顶层 combine/minimumMatches/must。
+返回 JSON 前必须按这五条检查完整 Workflow 并修正所有冲突。
 """.strip(),
 }
 _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
@@ -1382,6 +1384,11 @@ class LlmService:
                         )
                         if not _is_openai_compatible_provider(selected_config.provider) and not reuse_session:
                             self._web_ai_continuation_key = None
+                        attempt_reuse_session = reuse_session and (
+                            attempt == 1
+                            or _is_openai_compatible_provider(selected_config.provider)
+                            or not attachments
+                        )
                         completion = await _request_chat_completion(
                             config=selected_config,
                             prompt=prompt,
@@ -1389,7 +1396,12 @@ class LlmService:
                             max_attempts=1,
                             continuation=continuation,
                             continuation_key=continuation_key,
-                            reuse_session=reuse_session,
+                            # A failed Web AI attempt may leave uploaded files in
+                            # the browser composer. Retrying in that same page
+                            # would append the same attachments again. Native
+                            # continuation IDs do not have this browser-state
+                            # hazard, so only Web AI retries start clean.
+                            reuse_session=attempt_reuse_session,
                         )
                         if isinstance(completion, tuple):
                             response_text, upstream_token_usage = completion
