@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-07-30.3"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-01.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -173,6 +173,14 @@ def _workflow_rules() -> dict[str, Any]:
             "Assess platform capability against the union of graph nodes and registered Risk/EE/Order runtime semantics.",
             "A runtime rule may be preserved in a publishable Workflow even when historical backtest or simulation has partial coverage. Record the coverage limitation; do not reject generation solely for that reason.",
             "A non-market requirement without an executable implementation is optional: omit it from active semantics and disclose it in summary; do not refuse the Workflow.",
+        ],
+        "graphRiskNodes": [
+            "For every new or research-generated graph, explicitly evaluate the applicable registered graph Risk nodes; do not omit them merely because a minimal account-level Risk Spec will be materialized.",
+            "Graph Risk nodes own strategy-specific pre-entry signal gating, while Risk Spec owns account, portfolio, and deployment guardrails. These are distinct responsibilities when runtimeSemanticsSpec is absent.",
+            "Use risk.trend_guardrails when the strategy requires higher-timeframe trend, regime, entry-location, or execution-quality confirmation. Connect the strategy decision_result to decision, connect each genuine higher-timeframe feature_set to the shared multi-connection features input, and route its decision_result downstream.",
+            "Use risk.volatility_range_gate when the strategy should reject low-volatility compression or insufficient range expansion. Connect the incoming decision_result to decision, source.market_bars $.data.bars to bars, and route its decision_result downstream.",
+            "Chain every selected graph Risk node between the strategy decision node and execution.trade_signal_batch. Include only nodes supported by the strategy intent and available inputs; never add a decorative or disconnected Risk node.",
+            "When runtimeSemanticsSpec is present, preserve its declared Risk/EE ownership and do not add conflicting enabled risk.* or exit.* graph nodes.",
         ],
         "indicatorExpressions": [
             "Every indicator causally derivable from current-and-prior OHLCV is supported, including indicators without a dedicated named registry entry.",

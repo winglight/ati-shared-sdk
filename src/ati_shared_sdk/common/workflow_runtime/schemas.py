@@ -335,7 +335,7 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "maxConnections": 8,
             "summary": (
                 "Each edge carries one feature_set envelope. Multiple edges use this same input key; "
-                "the runtime groups them and identifies the primary timeframe internally."
+                "the runtime groups them as higher-timeframe confirmations for the decision input."
             ),
         },
         "trendFeatures": {

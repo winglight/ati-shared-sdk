@@ -91,7 +91,6 @@ from .node_framework import NodeContext as RuntimeNodeContext
 from .schemas import (
     StrategyStudioNodeDefinition,
     StrategyStudioWorkflowDefinition,
-    StrategyStudioWorkflowEdge,
     StrategyStudioWorkflowNode,
     StrategyStudioWorkflowNodeRun,
     StrategyStudioWorkflowRunState,
@@ -1489,35 +1488,6 @@ class WorkflowExecutionContext:
     event_emitter: Callable[[dict[str, Any]], None] | None = None
 
 
-def _workflow_node_effective_timeframe(
-    workflow: StrategyStudioWorkflowDefinition,
-    node_id: str,
-    visited: set[str] | None = None,
-) -> str:
-    """Resolve a node's timeframe through its canonical upstream data edge."""
-
-    seen = set(visited or ())
-    if node_id in seen:
-        return ""
-    seen.add(node_id)
-    node = next((item for item in workflow.nodes if item.node_id == node_id), None)
-    if node is None:
-        return ""
-    configured = str(node.config.get("timeframe") or node.config.get("interval") or "").strip().lower()
-    if configured:
-        return configured
-    input_priority = {"primary": 0, "bars": 1, "features": 2}
-    incoming_edges = sorted(
-        (edge for edge in workflow.edges if edge.to_node_id == node_id),
-        key=lambda edge: input_priority.get(edge.to_input_key, 10),
-    )
-    for edge in incoming_edges:
-        upstream = _workflow_node_effective_timeframe(workflow, edge.from_node_id, seen)
-        if upstream:
-            return upstream
-    return ""
-
-
 WorkflowExecutor = Callable[[StrategyStudioWorkflowNode, dict[str, Any], WorkflowExecutionContext], Awaitable[Any]]
 
 
@@ -2817,39 +2787,6 @@ class StrategyStudioWorkflowEngine:
                         ),
                     )
                 )
-            if node.type == "risk.trend_guardrails" and incoming_counts.get("features", 0) > 0:
-                primary_timeframe = str(
-                    workflow.execution_profile.timeframe
-                    or workflow.universe_spec.primary_timeframe
-                    or ""
-                ).strip().lower()
-                feature_source_timeframes = {
-                    _workflow_node_effective_timeframe(workflow, edge.from_node_id)
-                    for edge in workflow.edges
-                    if edge.to_node_id == node.node_id and edge.to_input_key == "features"
-                    if _workflow_node_effective_timeframe(workflow, edge.from_node_id)
-                }
-                if (
-                    primary_timeframe
-                    and feature_source_timeframes
-                    and primary_timeframe not in feature_source_timeframes
-                ):
-                    issues.append(
-                        StrategyStudioWorkflowValidationIssue(
-                            severity="error",
-                            path=f"nodes[{index}].inputs.features",
-                            message=(
-                                f"Node `{node.node_id}` features inputs do not include the Strategy primary "
-                                f"timeframe `{primary_timeframe}`."
-                            ),
-                            code="trend_guardrails_primary_features_missing",
-                            nodeId=node.node_id,
-                            suggestion=(
-                                f"Connect a `{primary_timeframe}` feature_set producer to `{node.node_id}.features`. "
-                                "Higher-timeframe feature sets may remain connected to the same multi-input port."
-                            ),
-                        )
-                    )
             required_config = definition.config_schema.get("required", [])
             for key in required_config:
                 if key not in node.config:
@@ -4687,7 +4624,7 @@ class StrategyStudioWorkflowEngine:
         self,
         node: StrategyStudioWorkflowNode,
         inputs: dict[str, Any],
-        context: WorkflowExecutionContext,
+        _: WorkflowExecutionContext,
     ) -> dict[str, Any]:
         decision = inputs.get("decision")
         decision_data = _unwrap_node_output_data(decision)
@@ -4705,37 +4642,25 @@ class StrategyStudioWorkflowEngine:
             feature_values = [single_features] if single_features is not None else []
         else:
             feature_values = list(feature_values)
-        feature_edges = [
-            edge
-            for edge in context.workflow.edges
-            if edge.to_node_id == node.node_id and edge.to_input_key == "features"
-        ]
-        primary_timeframe = str(
-            context.workflow.execution_profile.timeframe
-            or context.workflow.universe_spec.primary_timeframe
-            or ""
-        ).strip().lower()
-
-        def edge_source_timeframe(edge: StrategyStudioWorkflowEdge) -> str:
-            return _workflow_node_effective_timeframe(context.workflow, edge.from_node_id)
-
-        primary_index = next(
-            (
-                index
-                for index, edge in enumerate(feature_edges)
-                if edge_source_timeframe(edge) == primary_timeframe
-            ),
-            0,
-        )
-        primary_features = feature_values[primary_index] if feature_values else None
-        higher_timeframe_features = [
-            value for index, value in enumerate(feature_values) if index != primary_index
-        ]
+        higher_timeframe_features = list(feature_values)
         legacy_trend_features = inputs.get("trendFeaturesList") or inputs.get("trendFeatures")
         if isinstance(legacy_trend_features, Sequence) and not isinstance(legacy_trend_features, (str, bytes)):
             higher_timeframe_features.extend(legacy_trend_features)
         elif legacy_trend_features is not None:
             higher_timeframe_features.append(legacy_trend_features)
+        decision_features = {
+            "type": "feature_set",
+            "data": {
+                "latest": {
+                    **signal_data,
+                    "direction": (
+                        signal_data.get("direction")
+                        or signal_data.get("side")
+                        or signal_data.get("action")
+                    ),
+                }
+            },
+        }
 
         result = evaluate_pre_entry_trend_risk(
             decision={
@@ -4748,7 +4673,7 @@ class StrategyStudioWorkflowEngine:
                 "intendedQty": signal_data.get("quantity") or signal_data.get("targetQuantity") or 1.0,
                 "timestamp": signal_data.get("timestamp"),
             },
-            features=primary_features,
+            features=decision_features,
             trend_features=higher_timeframe_features,
             market=inputs.get("market"),
             execution=inputs.get("execution"),

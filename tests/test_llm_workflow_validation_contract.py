@@ -145,3 +145,8 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     runtime_rules = " ".join(contract["rules"]["runtimeSpecResponsibility"])
     assert "union of graph nodes" in runtime_rules
     assert "partial coverage" in runtime_rules
+    graph_risk_rules = " ".join(contract["rules"]["graphRiskNodes"])
+    assert "risk.trend_guardrails" in graph_risk_rules
+    assert "risk.volatility_range_gate" in graph_risk_rules
+    assert "shared multi-connection features input" in graph_risk_rules
+    assert "execution.trade_signal_batch" in graph_risk_rules

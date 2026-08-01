@@ -52,7 +52,7 @@ def test_trend_guardrails_guide_uses_scalar_edges_with_multi_connection_cardinal
     assert any("not fields under config" in step for step in guide["upstreamSteps"])
 
 
-def test_trend_guardrails_requires_primary_timeframe_among_repeated_features() -> None:
+def test_trend_guardrails_accepts_higher_timeframe_features_without_primary_feature_edge() -> None:
     feature_nodes = [
         StrategyStudioWorkflowNode(
             nodeId=f"features_{timeframe}",
@@ -84,53 +84,4 @@ def test_trend_guardrails_requires_primary_timeframe_among_repeated_features() -
     )
 
     issues = StrategyStudioWorkflowEngine().validate(workflow)
-    issue = next(item for item in issues if item.code == "trend_guardrails_primary_features_missing")
-
-    assert issue.node_id == guardrails.node_id
-    assert "primary timeframe `5m`" in issue.message
-    assert issue.suggestion is not None
-    assert "`5m` feature_set producer" in issue.suggestion
-
-
-def test_trend_guardrails_resolves_primary_timeframe_through_upstream_feature_nodes() -> None:
-    nodes = [
-        StrategyStudioWorkflowNode(
-            nodeId="bars_5m",
-            type="source.market_bars",
-            title="5m Bars",
-            config={"timeframe": "5m"},
-        ),
-        StrategyStudioWorkflowNode(
-            nodeId="features_5m",
-            type="feature.indicator_pack",
-            title="5m Features",
-            config={},
-        ),
-        StrategyStudioWorkflowNode(
-            nodeId="regime",
-            type="feature.market_regime_classifier",
-            title="Regime",
-            config={},
-        ),
-        StrategyStudioWorkflowNode(
-            nodeId="trend_guardrails",
-            type="risk.trend_guardrails",
-            title="Trend Guardrails",
-            config={},
-        ),
-    ]
-    workflow = StrategyStudioWorkflowDefinition(
-        workflowId="wf-indirect-primary-timeframe",
-        name="Indirect primary timeframe",
-        executionProfile=StrategyStudioWorkflowExecutionProfile(timeframe="5m"),
-        nodes=nodes,
-        edges=[
-            StrategyStudioWorkflowEdge(fromNodeId="bars_5m", toNodeId="features_5m", toInputKey="bars"),
-            StrategyStudioWorkflowEdge(fromNodeId="features_5m", toNodeId="regime", toInputKey="primary"),
-            StrategyStudioWorkflowEdge(fromNodeId="regime", toNodeId="trend_guardrails", toInputKey="features"),
-        ],
-    )
-
-    issues = StrategyStudioWorkflowEngine().validate(workflow)
-
     assert not any(item.code == "trend_guardrails_primary_features_missing" for item in issues)
