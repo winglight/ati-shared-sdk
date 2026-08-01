@@ -128,14 +128,23 @@ def normalize_workflow_payload_timeframes(
     *,
     default: str = DEFAULT_WORKFLOW_TIMEFRAME,
 ) -> str:
-    """Sync workflow primary timeframe from market data subscriptions.
+    """Sync workflow primary timeframe from authoritative market data inputs.
 
-    The primary timeframe is the smallest valid timeframe among market bars nodes,
-    dataSubscriptionSpec subscriptions, executionProfile subscriptionTargets,
-    universeSpec.primaryTimeframe, and executionProfile.timeframe.
+    Explicit market-bars nodes are authoritative when present. Otherwise legacy
+    subscription/profile declarations remain the source. The primary timeframe
+    is the smallest valid timeframe within the authoritative set.
     """
 
-    values = list(_workflow_timeframe_candidates(workflow))
+    explicit_node_timeframes = {
+        normalized
+        for value in _workflow_market_node_timeframe_candidates(workflow)
+        if (normalized := normalize_workflow_timeframe_token(value)) is not None
+    }
+    values = (
+        list(explicit_node_timeframes)
+        if explicit_node_timeframes
+        else list(_workflow_legacy_timeframe_candidates(workflow))
+    )
     primary = select_smallest_workflow_timeframe(values, default=default)
 
     execution_profile = _ensure_mapping(workflow, "executionProfile")
@@ -153,17 +162,25 @@ def normalize_workflow_payload_timeframes(
         normalized = normalize_workflow_timeframe_token(config.get("timeframe") or config.get("interval"))
         config["timeframe"] = normalized or primary
 
-    _normalize_subscription_timeframes(execution_profile.get("subscriptionTargets"), primary)
+    _normalize_subscription_timeframes(
+        execution_profile.get("subscriptionTargets"),
+        primary,
+        allowed_timeframes=explicit_node_timeframes or None,
+    )
     data_subscription_spec = _ensure_mapping(workflow, "dataSubscriptionSpec")
     subscriptions = data_subscription_spec.get("subscriptions")
     if not isinstance(subscriptions, list):
         subscriptions = []
         data_subscription_spec["subscriptions"] = subscriptions
-    _normalize_subscription_timeframes(subscriptions, primary)
+    _normalize_subscription_timeframes(
+        subscriptions,
+        primary,
+        allowed_timeframes=explicit_node_timeframes or None,
+    )
     return primary
 
 
-def _workflow_timeframe_candidates(workflow: Mapping[str, Any]) -> Iterable[Any]:
+def _workflow_market_node_timeframe_candidates(workflow: Mapping[str, Any]) -> Iterable[Any]:
     nodes = workflow.get("nodes")
     if isinstance(nodes, list):
         for node in nodes:
@@ -174,6 +191,8 @@ def _workflow_timeframe_candidates(workflow: Mapping[str, Any]) -> Iterable[Any]
                 yield config.get("timeframe")
                 yield config.get("interval")
 
+
+def _workflow_legacy_timeframe_candidates(workflow: Mapping[str, Any]) -> Iterable[Any]:
     data_subscription_spec = workflow.get("dataSubscriptionSpec")
     if isinstance(data_subscription_spec, Mapping):
         subscriptions = data_subscription_spec.get("subscriptions")
@@ -196,13 +215,23 @@ def _workflow_timeframe_candidates(workflow: Mapping[str, Any]) -> Iterable[Any]
         yield universe_spec.get("primaryTimeframe")
 
 
-def _normalize_subscription_timeframes(items: Any, primary: str) -> None:
+def _normalize_subscription_timeframes(
+    items: Any,
+    primary: str,
+    *,
+    allowed_timeframes: set[str] | None = None,
+) -> None:
     if not isinstance(items, list):
         return
     for item in items:
         if not isinstance(item, dict) or str(item.get("stream") or "bars") != "bars":
             continue
-        item["timeframe"] = normalize_workflow_timeframe_token(item.get("timeframe")) or primary
+        normalized = normalize_workflow_timeframe_token(item.get("timeframe"))
+        item["timeframe"] = (
+            normalized
+            if normalized and (allowed_timeframes is None or normalized in allowed_timeframes)
+            else primary
+        )
         symbol = str(item.get("symbol") or "").strip().upper()
         if symbol and item.get("subscriptionId"):
             item["subscriptionId"] = f"bars:{symbol}:{item['timeframe']}"
