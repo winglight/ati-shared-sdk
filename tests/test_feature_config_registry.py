@@ -1,4 +1,7 @@
-from ati_shared_sdk.common.workflow_runtime.builtin_nodes import FeatureIndicatorPackNode
+from ati_shared_sdk.common.workflow_runtime.builtin_nodes import (
+    DecisionSignalRuleEngineNode,
+    FeatureIndicatorPackNode,
+)
 from ati_shared_sdk.common.workflow_runtime.feature_config_registry import (
     build_node_config_help,
     get_default_node_config_template,
@@ -51,8 +54,62 @@ def test_indicator_pack_schema_uses_distinct_collection_discriminators() -> None
     assert indicator_item["required"] == ["name", "outputs"]
     assert indicator_item["not"] == {"required": ["type"]}
     assert indicator_item["properties"]["outputs"]["minItems"] == 1
+    assert indicator_item["properties"]["priceSource"]["enum"] == ["hlc3", "close"]
+    assert indicator_item["properties"]["params"]["properties"]["source"]["enum"] == ["hlc3", "close"]
     assert configured_feature_item["required"] == ["type"]
     assert configured_feature_item["not"] == {"required": ["name"]}
+    feature_properties = configured_feature_item["properties"]
+    assert feature_properties["inputs"]["properties"]["source"]["enum"] == ["close", "hlc3"]
+    assert feature_properties["params"]["properties"]["length"]["type"] == "integer"
+    assert feature_properties["removeTakenPools"]["type"] == "boolean"
+    assert feature_properties["thrBase"]["type"] == "number"
+    session_timezone = next(
+        field
+        for field in FeatureIndicatorPackNode.DEFINITION.ui_schema["fields"]
+        if field["name"] == "indicators.sessionTimezone"
+    )
+    assert session_timezone["component"] == "combobox"
+    assert len(session_timezone["options"]) > 10
+    legacy_session_timezone = next(
+        field
+        for field in FeatureIndicatorPackNode.DEFINITION.ui_schema["fields"]
+        if field["name"] == "indicators.params.sessionTimezone"
+    )
+    assert legacy_session_timezone["component"] == "combobox"
+    assert len(legacy_session_timezone["options"]) > 10
+
+
+def test_signal_rule_leaf_editor_contract_is_fully_typed() -> None:
+    rule = DecisionSignalRuleEngineNode.DEFINITION.config_schema["properties"]["entryRules"]["items"]
+    operand = rule["properties"]["left"]
+
+    assert operand["properties"]["type"]["enum"] == ["feature", "bar", "constant", "parameter"]
+    assert operand["properties"]["field"]["enum"] == [
+        "open", "high", "low", "close", "volume", "timestamp", "time", "end", "start"
+    ]
+    assert operand["properties"]["value"]["type"] == ["number", "string", "boolean", "null"]
+    assert rule["properties"]["operator"]["enum"]
+    assert rule["properties"]["lookback"]["type"] == "integer"
+    assert rule["properties"]["weight"]["type"] == "number"
+
+
+def test_feature_and_signal_rule_schemas_have_no_untyped_editable_leaves() -> None:
+    def untyped_leaves(schema: object, path: str) -> list[str]:
+        if not isinstance(schema, dict):
+            return []
+        children: list[tuple[str, object]] = []
+        if isinstance(schema.get("properties"), dict):
+            children.extend((f"{path}.{key}", value) for key, value in schema["properties"].items())
+        if isinstance(schema.get("items"), dict):
+            children.append((f"{path}[]", schema["items"]))
+        if isinstance(schema.get("additionalProperties"), dict):
+            children.append((f"{path}.*", schema["additionalProperties"]))
+        if children:
+            return [leaf for child_path, child in children for leaf in untyped_leaves(child, child_path)]
+        return [] if {"type", "enum", "const", "oneOf", "anyOf"}.intersection(schema) else [path]
+
+    for node in (FeatureIndicatorPackNode, DecisionSignalRuleEngineNode):
+        assert untyped_leaves(node.DEFINITION.config_schema, "config") == []
 
 
 def test_config_help_returns_one_level_at_a_time() -> None:

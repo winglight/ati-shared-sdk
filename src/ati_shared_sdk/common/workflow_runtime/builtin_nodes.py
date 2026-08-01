@@ -18,8 +18,15 @@ def _signal_rule_operand_schema() -> dict[str, Any]:
         "properties": {
             "type": {"type": "string", "enum": ["feature", "bar", "constant", "parameter"]},
             "ref": {"type": "string", "description": "Required for feature and parameter operands. Use ref, not key/name."},
-            "field": {"type": "string", "description": "Required for bar operands only."},
-            "value": {"description": "Required for constant operands only."},
+            "field": {
+                "type": "string",
+                "enum": ["open", "high", "low", "close", "volume", "timestamp", "time", "end", "start"],
+                "description": "Required for bar operands only.",
+            },
+            "value": {
+                "type": ["number", "string", "boolean", "null"],
+                "description": "Required for constant operands only. Numeric thresholds remain JSON numbers; enum/state comparisons remain strings.",
+            },
         },
         "allOf": [
             {"if": {"properties": {"type": {"const": "feature"}}}, "then": {"required": ["ref"]}},
@@ -39,6 +46,7 @@ def _signal_rule_dsl_rule_schema() -> dict[str, Any]:
         "properties": {
             "id": {"type": "string", "minLength": 1},
             "enabled": {"type": "boolean", "description": "Defaults to true. enabled=false rules are ignored."},
+            "required": {"type": "boolean", "description": "Legacy all/any participation flag; defaults to true."},
             "side": {"type": "string", "enum": ["long", "short", "both"]},
             "left": operand_schema,
             "operator": {
@@ -46,6 +54,10 @@ def _signal_rule_dsl_rule_schema() -> dict[str, Any]:
                 "enum": ["gt", "gte", "lt", "lte", "eq", "neq", "crosses_above", "crosses_below", "rising", "falling", "is_true", "is_false"],
             },
             "right": operand_schema,
+            "lookback": {"type": "integer", "minimum": 1, "default": 1},
+            "window": {"type": "integer", "minimum": 1},
+            "weight": {"type": "number", "default": 1},
+            "reason": {"type": "string"},
         },
         "description": "Feature operand example: {\"type\":\"feature\",\"ref\":\"starRating\"}. Do not use key/name.",
     }
@@ -256,7 +268,10 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                 "properties": {
                                     "length": {"type": "integer", "minimum": 1},
                                     "period": {"type": "integer", "minimum": 1},
-                                    "source": {"type": "string"},
+                                    "source": {"type": "string", "enum": ["hlc3", "close"]},
+                                    "priceSource": {"type": "string", "enum": ["hlc3", "close"]},
+                                    "sessionTimezone": {"type": "string"},
+                                    "resetTime": {"type": "string", "pattern": "^\\d{2}:\\d{2}:\\d{2}$"},
                                     "lookback": {"type": "integer", "minimum": 1},
                                     "forecastHorizon": {"type": "integer", "minimum": 1},
                                     "weighting": {"type": "string"},
@@ -301,8 +316,33 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "ucb_threshold_by_trend_strength_regime",
                                 ],
                             },
-                            "inputs": {"type": "object"},
-                            "params": {"type": "object"},
+                            "inputs": {
+                                "type": "object",
+                                "properties": {
+                                    "source": {"type": "string", "enum": ["close", "hlc3"]},
+                                    "featureRefs": {"type": "array", "items": {"type": "string"}},
+                                },
+                            },
+                            "params": {
+                                "type": "object",
+                                "properties": {
+                                    "length": {"type": "integer", "minimum": 1},
+                                    "channelLength": {"type": "integer", "minimum": 1},
+                                    "averageLength": {"type": "integer", "minimum": 1},
+                                    "neighborsCount": {"type": "integer", "minimum": 1},
+                                    "maxBarsBack": {"type": "integer", "minimum": 1},
+                                    "predictionHorizonBars": {"type": "integer", "minimum": 1},
+                                    "chronologicalSpacingBars": {"type": "integer", "minimum": 1},
+                                },
+                            },
+                            "length": {"type": "integer", "minimum": 1},
+                            "pivLen": {"type": "integer", "minimum": 1},
+                            "maxPools": {"type": "integer", "minimum": 1},
+                            "removeTakenPools": {"type": "boolean"},
+                            "warmupBars": {"type": "integer", "minimum": 0},
+                            "thrBase": {"type": "number"},
+                            "thrStep": {"type": "number"},
+                            "thresholdArms": {"type": "integer", "minimum": 1},
                             "outputs": {"type": "array", "items": {"type": "string"}},
                         },
                     },
@@ -319,6 +359,24 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
             {"name": "rsiLen", "component": "number"},
             {"name": "adxLen", "component": "number"},
             {"name": "adxSmooth", "component": "number"},
+            {
+                "name": "indicators.sessionTimezone",
+                "component": "combobox",
+                "options": [
+                    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+                    "Europe/London", "Europe/Berlin", "Asia/Shanghai", "Asia/Hong_Kong",
+                    "Asia/Tokyo", "UTC", "Australia/Sydney",
+                ],
+            },
+            {
+                "name": "indicators.params.sessionTimezone",
+                "component": "combobox",
+                "options": [
+                    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+                    "Europe/London", "Europe/Berlin", "Asia/Shanghai", "Asia/Hong_Kong",
+                    "Asia/Tokyo", "UTC", "Australia/Sydney",
+                ],
+            },
         ]},
         outputSchema={"type": "object", "required": ["type", "data"]},
     )
