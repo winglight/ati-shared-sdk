@@ -218,6 +218,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Every enabled entry rule is machine-executable and references a feature produced by its matching upstream feature set.",
             "Multiple feature inputs require unique aliases and the registry-required Signal DSL version and featureSets mapping.",
             "A feature ref is an exact case-sensitive materialized name, not a semantic label. Never add or replace a namespace unless that exact name is declared by the upstream node.",
+            "Operand type, bar field, side, direction, combine, and operator are closed node-registry enums. A constant operand value is a declared JSON scalar: emit numeric thresholds as JSON numbers (never quoted strings), string states as strings, and booleans as booleans.",
             "For a direct feature.asof_join input, every custom Signal Rule feature ref must exactly match one of that ASOF node's config.outputFeatures values.",
             "feature.asof_join context prefixes come from actual row timeframe values when prefixByTimeframe=true (for example 1d.); edge toInputAlias values such as daily are routing aliases and never feature namespaces.",
             "Preserve existing user rules during migrations; default rule groups are used only when the target group is empty.",
