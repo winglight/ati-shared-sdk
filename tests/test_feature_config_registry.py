@@ -42,14 +42,22 @@ def test_indicator_catalog_uses_one_canonical_feature_collection() -> None:
     definitions = list_indicator_definitions()
     names = {item["name"] for item in definitions}
 
-    assert len(definitions) == 15
+    assert len(definitions) == 21
     assert {"ema", "atr", "session_vwap", "weighted_quadratic_regression"} <= names
-    assert {"rsi", "adx", "lorentzian_classification", "pivot_high_low", "liquidity_sweep"} <= names
+    assert {"rsi", "adx", "dmi", "lorentzian_classification", "pivot_high_low", "liquidity_sweep"} <= names
+    assert {"sma", "macd", "bollinger_bands", "keltner_channels", "relative_volume"} <= names
     assert all(item["defaultOutputs"] for item in definitions)
     assert all(item["defaultConfig"] for item in definitions)
     assert {item["configCollection"] for item in definitions} == {"features"}
     assert all(item["defaultConfig"].get("type") == item["name"] for item in definitions)
     assert all(item["defaultConfig"].get("outputs") for item in definitions)
+
+    dmi = next(item for item in definitions if item["name"] == "dmi")
+    assert dmi["params"] == {
+        "length": {"type": "integer", "minimum": 1, "default": 14},
+        "smoothing": {"type": "integer", "minimum": 1, "default": 14},
+    }
+    assert dmi["defaultOutputs"] == ["plusDi", "minusDi", "adx"]
 
 
 def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
@@ -65,6 +73,9 @@ def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
     assert feature_properties["inputs"]["properties"]["source"]["enum"] == ["close", "hlc3"]
     assert feature_properties["params"]["properties"]["length"]["type"] == "integer"
     assert "dmi" in feature_properties["type"]["enum"]
+    assert "bollinger_bands" in feature_properties["type"]["enum"]
+    assert "keltner_channels" in feature_properties["type"]["enum"]
+    assert "relative_volume" in feature_properties["type"]["enum"]
     assert feature_properties["params"]["properties"]["smoothing"]["type"] == "integer"
     assert feature_properties["params"]["properties"]["removeTakenPools"]["type"] == "boolean"
     assert feature_properties["params"]["properties"]["thrBase"]["type"] == "number"

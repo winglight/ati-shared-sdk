@@ -51,6 +51,7 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "source.option_greeks",
         "source.realtime_subscription",
         "source.account_positions",
+        "source.position_context",
         "content.news_fetch",
         "analysis.news_sentiment",
         "analysis.market_regime",
@@ -62,6 +63,9 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "feature.synthetic_spread",
         "feature.rolling_statistics",
         "decision.position_group_state_machine",
+        "control.conditional_router",
+        "decision.route_merge",
+        "control.position_ownership_gate",
         "feature.market_regime_classifier",
         "decision.signal_rule_engine",
         "decision.coded_signal",
@@ -141,6 +145,15 @@ UNIMPLEMENTED_SIMULATION_SPEC_SETTINGS: frozenset[str] = frozenset(
 
 
 BUSINESS_NODE_SEMANTICS: dict[str, WorkflowNodeSemanticCoverage] = {
+    "control.conditional_router": WorkflowNodeSemanticCoverage(
+        "control.conditional_router", "signal", "src/common/workflow_runtime/workflow_engine.py"
+    ),
+    "decision.route_merge": WorkflowNodeSemanticCoverage(
+        "decision.route_merge", "signal", "src/common/workflow_runtime/workflow_engine.py"
+    ),
+    "control.position_ownership_gate": WorkflowNodeSemanticCoverage(
+        "control.position_ownership_gate", "execution", "src/common/workflow_runtime/workflow_engine.py"
+    ),
     "feature.state_machine": WorkflowNodeSemanticCoverage(
         "feature.state_machine", "signal", "ati_shared_sdk.common.strategy_semantics.state_machine"
     ),

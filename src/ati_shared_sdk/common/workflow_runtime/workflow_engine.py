@@ -68,7 +68,10 @@ from .builtin_nodes import (
     AnalysisMarketRegimeNode,
     AnalysisNewsSentimentNode,
     ContentNewsFetchNode,
+    ControlConditionalRouterNode,
+    ControlPositionOwnershipGateNode,
     DecisionCodedSignalNode,
+    DecisionRouteMergeNode,
     DecisionSignalRuleEngineNode,
     DecisionEESignalEngineNode,
     DecisionPositionGroupStateMachineNode,
@@ -87,6 +90,7 @@ from .builtin_nodes import (
     RiskVolatilityRangeGateNode,
     SelectorSymbolRankerNode,
     SourceAccountPositionsNode,
+    SourcePositionContextNode,
     SourceMarketBarsNode,
     SourceMarketQuoteNode,
     SourceOptionChainNode,
@@ -604,6 +608,66 @@ def _json_path_get(payload: Any, path: str) -> Any:
     return current
 
 
+def _compare_condition_value(actual: Any, operator: str, expected: Any) -> bool:
+    normalized = str(operator or "equals").strip().lower()
+    if normalized == "exists":
+        return actual is not None
+    if normalized == "equals":
+        return actual == expected
+    if normalized == "not_equals":
+        return actual != expected
+    if normalized == "in":
+        return isinstance(expected, Sequence) and not isinstance(expected, (str, bytes)) and actual in expected
+    if normalized in {"gt", "gte", "lt", "lte"}:
+        if actual is None or expected is None:
+            return False
+        try:
+            left = float(actual)
+            right = float(expected)
+        except (TypeError, ValueError):
+            return False
+        if normalized == "gt":
+            return left > right
+        if normalized == "gte":
+            return left >= right
+        if normalized == "lt":
+            return left < right
+        return left <= right
+    raise ValueError(f"Unsupported condition operator `{operator}`.")
+
+
+def _condition_matches(payload: Any, condition: Any) -> bool:
+    if not isinstance(condition, Mapping):
+        raise ValueError("Condition must be an object.")
+    if "all" in condition:
+        items = condition.get("all")
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or not items:
+            raise ValueError("Condition `all` must be a non-empty array.")
+        return all(_condition_matches(payload, item) for item in items)
+    if "any" in condition:
+        items = condition.get("any")
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or not items:
+            raise ValueError("Condition `any` must be a non-empty array.")
+        return any(_condition_matches(payload, item) for item in items)
+    if "not" in condition:
+        return not _condition_matches(payload, condition.get("not"))
+    path = str(condition.get("path") or "$").strip()
+    operator = str(condition.get("operator") or "equals").strip().lower()
+    expected = (
+        _json_path_get(payload, str(condition.get("valuePath") or "$").strip())
+        if condition.get("valuePath") is not None
+        else condition.get("value")
+    )
+    return _compare_condition_value(_json_path_get(payload, path), operator, expected)
+
+
+def _workflow_edge_condition_matches(payload: Any, condition: Any) -> bool:
+    if condition is None:
+        return True
+    condition_payload = condition.model_dump(by_alias=True) if hasattr(condition, "model_dump") else condition
+    return _condition_matches(payload, condition_payload)
+
+
 def _unwrap_node_output_data(payload: Any) -> Mapping[str, Any] | None:
     if not isinstance(payload, Mapping):
         return None
@@ -837,6 +901,86 @@ def _ema_series(values: Sequence[float | None], period: int) -> list[float | Non
         previous = float(value) if previous is None else alpha * float(value) + (1.0 - alpha) * previous
         result.append(previous)
     return result
+
+
+def _sma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    period = max(int(period), 1)
+    result: list[float | None] = []
+    for index in range(len(values)):
+        window = values[max(0, index - period + 1) : index + 1]
+        if len(window) < period or any(value is None for value in window):
+            result.append(None)
+        else:
+            result.append(sum(float(value) for value in window) / period)
+    return result
+
+
+def _rolling_std_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    means = _sma_series(values, period)
+    result: list[float | None] = []
+    for index, mean in enumerate(means):
+        window = values[max(0, index - period + 1) : index + 1]
+        if mean is None or len(window) < period or any(value is None for value in window):
+            result.append(None)
+        else:
+            variance = sum((float(value) - mean) ** 2 for value in window) / period
+            result.append(math.sqrt(variance))
+    return result
+
+
+def _macd_series(
+    values: Sequence[float | None],
+    fast_length: int,
+    slow_length: int,
+    signal_length: int,
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    fast = _ema_series(values, fast_length)
+    slow = _ema_series(values, slow_length)
+    macd = [
+        None if fast_value is None or slow_value is None else fast_value - slow_value
+        for fast_value, slow_value in zip(fast, slow, strict=False)
+    ]
+    signal = _ema_series(macd, signal_length)
+    histogram = [
+        None if macd_value is None or signal_value is None else macd_value - signal_value
+        for macd_value, signal_value in zip(macd, signal, strict=False)
+    ]
+    return macd, signal, histogram
+
+
+def _bollinger_band_series(
+    values: Sequence[float | None],
+    period: int,
+    multiplier: float,
+) -> tuple[list[float | None], list[float | None], list[float | None], list[float | None]]:
+    middle = _sma_series(values, period)
+    deviation = _rolling_std_series(values, period)
+    upper: list[float | None] = []
+    lower: list[float | None] = []
+    bandwidth: list[float | None] = []
+    for baseline, spread in zip(middle, deviation, strict=False):
+        if baseline is None or spread is None:
+            upper.append(None)
+            lower.append(None)
+            bandwidth.append(None)
+            continue
+        upper_value = baseline + multiplier * spread
+        lower_value = baseline - multiplier * spread
+        upper.append(upper_value)
+        lower.append(lower_value)
+        bandwidth.append(None if baseline == 0 else (upper_value - lower_value) / abs(baseline))
+    return middle, upper, lower, bandwidth
+
+
+def _relative_volume_series(
+    volumes: Sequence[float | None], period: int
+) -> tuple[list[float | None], list[float | None]]:
+    average = _sma_series(volumes, period)
+    relative = [
+        None if value is None or baseline in (None, 0) else float(value) / float(baseline)
+        for value, baseline in zip(volumes, average, strict=False)
+    ]
+    return relative, average
 
 
 def _cci_series(highs: Sequence[float | None], lows: Sequence[float | None], closes: Sequence[float | None], period: int) -> list[float | None]:
@@ -1744,6 +1888,9 @@ class StrategyStudioWorkflowEngine:
                 ]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
+            "control.conditional_router": ControlConditionalRouterNode.DEFINITION,
+            "decision.route_merge": DecisionRouteMergeNode.DEFINITION,
+            "control.position_ownership_gate": ControlPositionOwnershipGateNode.DEFINITION,
             "decision.ee_signal_engine": StrategyStudioNodeDefinition(
                 nodeType="decision.ee_signal_engine",
                 title="EE Signal Engine",
@@ -1863,6 +2010,7 @@ class StrategyStudioWorkflowEngine:
                 configSchema={"required": []},
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
+            "source.position_context": SourcePositionContextNode.DEFINITION,
             "strategy.trend_tracker": StrategyStudioNodeDefinition(
                 nodeType="strategy.trend_tracker",
                 title="TrendTracker Strategy",
@@ -1921,6 +2069,9 @@ class StrategyStudioWorkflowEngine:
             "feature.market_regime_classifier": self._execute_market_regime_classifier,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
             "decision.coded_signal": self._execute_coded_signal,
+            "control.conditional_router": self._execute_conditional_router,
+            "decision.route_merge": self._execute_route_merge,
+            "control.position_ownership_gate": self._execute_position_ownership_gate,
             "decision.ee_signal_engine": self._execute_ee_signal_engine,
             "exit.ee_rule": self._execute_exit_ee_rule,
             "risk.signal_guardrails": self._execute_signal_guardrails,
@@ -1929,6 +2080,7 @@ class StrategyStudioWorkflowEngine:
             "risk.volatility_range_gate": self._execute_volatility_range_gate,
             "execution.trade_signal_batch": self._execute_trade_signal_batch,
             "source.account_positions": self._execute_account_positions,
+            "source.position_context": self._execute_position_context,
             "strategy.trend_tracker": self._execute_trend_tracker,
             "signal.trade_plan": self._execute_trade_plan,
             "workflow.subflow": self._execute_subflow,
@@ -2023,6 +2175,15 @@ class StrategyStudioWorkflowEngine:
         self._framework_nodes["decision.coded_signal"] = DecisionCodedSignalNode(
             lambda node_ctx, inputs: self._run_framework_node("decision.coded_signal", node_ctx, inputs)
         )
+        self._framework_nodes["control.conditional_router"] = ControlConditionalRouterNode(
+            lambda node_ctx, inputs: self._run_framework_node("control.conditional_router", node_ctx, inputs)
+        )
+        self._framework_nodes["decision.route_merge"] = DecisionRouteMergeNode(
+            lambda node_ctx, inputs: self._run_framework_node("decision.route_merge", node_ctx, inputs)
+        )
+        self._framework_nodes["control.position_ownership_gate"] = ControlPositionOwnershipGateNode(
+            lambda node_ctx, inputs: self._run_framework_node("control.position_ownership_gate", node_ctx, inputs)
+        )
         self._framework_nodes["decision.ee_signal_engine"] = DecisionEESignalEngineNode(
             lambda node_ctx, inputs: self._run_framework_node("decision.ee_signal_engine", node_ctx, inputs)
         )
@@ -2046,6 +2207,9 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["source.account_positions"] = SourceAccountPositionsNode(
             lambda node_ctx, inputs: self._run_framework_node("source.account_positions", node_ctx, inputs)
+        )
+        self._framework_nodes["source.position_context"] = SourcePositionContextNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.position_context", node_ctx, inputs)
         )
 
     async def _run_framework_node(
@@ -2245,6 +2409,68 @@ class StrategyStudioWorkflowEngine:
                         message=f"Unsupported node type `{node.type}`.",
                     )
                 )
+            if node.type == "control.conditional_router":
+                routes = node.config.get("routes")
+                if node.config.get("version") != "conditional_router.v1":
+                    issues.append(StrategyStudioWorkflowValidationIssue(
+                        severity="error", path=f"nodes[{index}].config.version",
+                        message="Conditional Router config.version must be `conditional_router.v1`.",
+                        code="conditional_router_config_invalid", nodeId=node.node_id,
+                    ))
+                if node.config.get("selectionMode") != "single_select":
+                    issues.append(StrategyStudioWorkflowValidationIssue(
+                        severity="error", path=f"nodes[{index}].config.selectionMode",
+                        message="Conditional Router selectionMode must be `single_select`.",
+                        code="conditional_router_config_invalid", nodeId=node.node_id,
+                    ))
+                route_items = (
+                    [item for item in routes if isinstance(item, Mapping)]
+                    if isinstance(routes, Sequence) and not isinstance(routes, (str, bytes))
+                    else []
+                )
+                if not route_items:
+                    issues.append(StrategyStudioWorkflowValidationIssue(
+                        severity="error", path=f"nodes[{index}].config.routes",
+                        message="Conditional Router requires at least one route.",
+                        code="conditional_router_config_invalid", nodeId=node.node_id,
+                    ))
+                route_keys = [str(item.get("routeKey") or "").strip() for item in route_items]
+                if any(not key for key in route_keys) or len(set(route_keys)) != len(route_keys):
+                    issues.append(StrategyStudioWorkflowValidationIssue(
+                        severity="error", path=f"nodes[{index}].config.routes",
+                        message="Conditional Router routeKey values must be non-empty and unique.",
+                        code="conditional_router_route_key_invalid", nodeId=node.node_id,
+                    ))
+                for route_index, route in enumerate(route_items):
+                    try:
+                        _condition_matches({}, route.get("when"))
+                    except ValueError as exc:
+                        issues.append(StrategyStudioWorkflowValidationIssue(
+                            severity="error", path=f"nodes[{index}].config.routes[{route_index}].when",
+                            message=str(exc), code="conditional_router_condition_invalid", nodeId=node.node_id,
+                        ))
+                position_routing = node.config.get("positionRouting") if isinstance(node.config.get("positionRouting"), Mapping) else {}
+                if position_routing.get("ownership") == "entry_fill_route" and (
+                    workflow.workflow_config.stateful is not True
+                    or workflow.workflow_config.evaluation_mode != "stateful_bar"
+                ):
+                    issues.append(StrategyStudioWorkflowValidationIssue(
+                        severity="error", path="workflowConfig.evaluationMode",
+                        message="entry_fill_route ownership requires workflowConfig.stateful=true and evaluationMode=stateful_bar.",
+                        code="conditional_router_stateful_runtime_required", nodeId=node.node_id,
+                    ))
+            if node.type == "decision.route_merge" and node.config.get("version") != "route_merge.v1":
+                issues.append(StrategyStudioWorkflowValidationIssue(
+                    severity="error", path=f"nodes[{index}].config.version",
+                    message="Route Merge config.version must be `route_merge.v1`.",
+                    code="route_merge_config_invalid", nodeId=node.node_id,
+                ))
+            if node.type == "control.position_ownership_gate" and node.config.get("version") != "position_ownership_gate.v1":
+                issues.append(StrategyStudioWorkflowValidationIssue(
+                    severity="error", path=f"nodes[{index}].config.version",
+                    message="Position Ownership Gate config.version must be `position_ownership_gate.v1`.",
+                    code="position_ownership_gate_config_invalid", nodeId=node.node_id,
+                ))
             if node.type in {"source.market_bars", "input.market_bars"}:
                 node_symbol = str(node.config.get("symbol") or "").strip().upper()
                 if node_symbol and universe_symbols and node_symbol not in universe_symbols:
@@ -2734,11 +2960,16 @@ class StrategyStudioWorkflowEngine:
                     source_object_type = str(
                         strategy_studio_node_output_contract(source_node.type).get("objectType") or ""
                     ).strip()
+                    routed_context_passthrough = (
+                        source_node.type == "control.conditional_router"
+                        and str(edge.from_path or "$").strip() == "$.data.context"
+                    )
                     if (
                         expected_object_types
                         and "generic_object" not in expected_object_types
                         and source_object_type
                         and source_object_type not in expected_object_types
+                        and not routed_context_passthrough
                     ):
                         issues.append(
                             StrategyStudioWorkflowValidationIssue(
@@ -2763,6 +2994,87 @@ class StrategyStudioWorkflowEngine:
                             f"Edge from `{edge.from_node_id}` (`{source_node.type}`) uses unsupported fromPath "
                             f"`{edge.from_path}`. Preferred path is `{preferred_path}`; allowed paths: {', '.join(compatible_paths)}."
                         ),
+                    )
+                )
+
+        conditional_edges = [edge for edge in workflow.edges if edge.when is not None]
+        if conditional_edges and workflow.workflow_config.conditional_routing_enabled is not True:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="error",
+                    path="workflowConfig.conditionalRoutingEnabled",
+                    message="Workflow edges with `when` require conditionalRoutingEnabled=true.",
+                    code="conditional_routing_not_enabled",
+                )
+            )
+        if workflow.workflow_config.conditional_routing_enabled is True and not conditional_edges:
+            issues.append(
+                StrategyStudioWorkflowValidationIssue(
+                    severity="warning",
+                    path="edges",
+                    message="conditionalRoutingEnabled=true but the Workflow has no conditional edges.",
+                    code="conditional_routing_edges_missing",
+                )
+            )
+
+        ownership_routers = [
+            node
+            for node in workflow.nodes
+            if node.type == "control.conditional_router"
+            and isinstance(node.config.get("positionRouting"), Mapping)
+            and node.config["positionRouting"].get("ownership") == "entry_fill_route"
+        ]
+        for router in ownership_routers:
+            router_position_edges = [
+                edge
+                for edge in workflow.edges
+                if edge.to_node_id == router.node_id
+                and edge.to_input_key == "position"
+                and nodes_by_id.get(edge.from_node_id) is not None
+                and nodes_by_id[edge.from_node_id].type == "source.position_context"
+            ]
+            if not router_position_edges:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=(
+                            f"Conditional Router `{router.node_id}` with entry_fill_route ownership must "
+                            "receive its `position` input from source.position_context."
+                        ),
+                        code="conditional_router_position_context_missing",
+                        nodeId=router.node_id,
+                    )
+                )
+                continue
+
+            position_node_ids = {edge.from_node_id for edge in router_position_edges}
+            matching_gates = []
+            for gate in workflow.nodes:
+                if gate.type != "control.position_ownership_gate":
+                    continue
+                gate_edges = [edge for edge in workflow.edges if edge.to_node_id == gate.node_id]
+                has_route_context = any(
+                    edge.from_node_id == router.node_id and edge.to_input_key == "routeContext"
+                    for edge in gate_edges
+                )
+                has_position_context = any(
+                    edge.from_node_id in position_node_ids and edge.to_input_key == "position"
+                    for edge in gate_edges
+                )
+                if has_route_context and has_position_context:
+                    matching_gates.append(gate)
+            if not matching_gates:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=(
+                            f"Conditional Router `{router.node_id}` with entry_fill_route ownership must "
+                            "share its routeContext and position source with a control.position_ownership_gate."
+                        ),
+                        code="conditional_router_ownership_gate_missing",
+                        nodeId=router.node_id,
                     )
                 )
 
@@ -2921,6 +3233,7 @@ class StrategyStudioWorkflowEngine:
                     len(source_instruments) > 1
                     or (node.type == "feature.multi_asset_align" and key == "frames")
                     or (node.type == "feature.market_regime_classifier" and key == "contextFeatures")
+                    or (node.type == "decision.route_merge" and key == "decisions")
                     or (
                         node.type == "decision.signal_rule_engine"
                         and key == "features"
@@ -3225,12 +3538,14 @@ class StrategyStudioWorkflowEngine:
 
         order = self._topological_order(workflow) or []
         nodes_by_id = {node.node_id: node for node in workflow.nodes}
+        skipped_node_ids: set[str] = set()
         workflow_error: str | None = None
         status = "completed"
         self._emit_event(context, {"runId": run_id, "workflowId": workflow.workflow_id, "kind": "run_started", "status": "running"})
         for node_id in order:
             node = nodes_by_id[node_id]
             if not node.enabled:
+                skipped_node_ids.add(node.node_id)
                 skipped_time = datetime.now(UTC).isoformat()
                 self._emit_event(
                     context,
@@ -3243,15 +3558,69 @@ class StrategyStudioWorkflowEngine:
                         status="skipped",
                         inputs={},
                         output=None,
-                        metrics={"streamEvents": 1, "cacheHit": False},
+                        metrics={"streamEvents": 1, "cacheHit": False, "skipReason": "node_disabled"},
                         startedAt=skipped_time,
                         finishedAt=skipped_time,
                     )
                 )
                 continue
             executor = self._executors[node.type]
+            incoming_edges = edges_by_target.get(node.node_id, [])
+            conditional_edges = [edge for edge in incoming_edges if edge.when is not None]
+            active_edges: list[Any] = []
+            active_conditional_edges = 0
+            for edge in incoming_edges:
+                if edge.from_node_id in skipped_node_ids:
+                    continue
+                if edge.when is not None:
+                    if not _workflow_edge_condition_matches(outputs.get(edge.from_node_id), edge.when):
+                        continue
+                    active_conditional_edges += 1
+                active_edges.append(edge)
+            skip_reason: str | None = None
+            if conditional_edges and active_conditional_edges == 0:
+                skip_reason = "route_not_selected"
+            else:
+                definition = self._definitions[node.type]
+                required_keys = set(definition.input_keys) - set(definition.optional_input_keys)
+                incoming_by_key = {
+                    key: [edge for edge in incoming_edges if edge.to_input_key == key]
+                    for key in required_keys
+                }
+                active_keys = {edge.to_input_key for edge in active_edges}
+                if any(edges and key not in active_keys for key, edges in incoming_by_key.items()):
+                    skip_reason = "required_upstream_skipped"
+            if skip_reason is not None:
+                skipped_node_ids.add(node.node_id)
+                skipped_time = datetime.now(UTC).isoformat()
+                self._emit_event(
+                    context,
+                    {
+                        "runId": run_id,
+                        "workflowId": workflow.workflow_id,
+                        "nodeId": node.node_id,
+                        "nodeType": node.type,
+                        "kind": "node_skipped",
+                        "status": "skipped",
+                        "timestamp": skipped_time,
+                        "reason": skip_reason,
+                    },
+                )
+                node_runs.append(
+                    StrategyStudioWorkflowNodeRun(
+                        nodeId=node.node_id,
+                        nodeType=node.type,
+                        status="skipped",
+                        inputs={},
+                        output=None,
+                        metrics={"streamEvents": 1, "cacheHit": False, "skipReason": skip_reason},
+                        startedAt=skipped_time,
+                        finishedAt=skipped_time,
+                    )
+                )
+                continue
             resolved_inputs: dict[str, Any] = {}
-            for edge in edges_by_target.get(node.node_id, []):
+            for edge in active_edges:
                 input_value = _json_path_get(outputs.get(edge.from_node_id), edge.from_path)
                 input_alias = str(edge.to_input_alias or "").strip()
                 if input_alias:
@@ -3259,6 +3628,10 @@ class StrategyStudioWorkflowEngine:
                     alias_values = resolved_inputs.setdefault(alias_key, {})
                     if isinstance(alias_values, dict):
                         alias_values[input_alias] = input_value
+                    source_alias_key = f"{edge.to_input_key}SourceNodeByAlias"
+                    source_alias_values = resolved_inputs.setdefault(source_alias_key, {})
+                    if isinstance(source_alias_values, dict):
+                        source_alias_values[input_alias] = edge.from_node_id
                 if edge.to_input_key in resolved_inputs:
                     list_key = f"{edge.to_input_key}List"
                     if list_key not in resolved_inputs:
@@ -4137,14 +4510,63 @@ class StrategyStudioWorkflowEngine:
                             default=_coerce_int(parameters.get("length"), default=14),
                         ),
                     )
-                    dmi_outputs = {
-                        "plusDi": plus_di,
-                        "minusDi": minus_di,
-                        "adx": adx,
-                    }
-                    for output_name in output_names:
-                        if output_name in dmi_outputs:
-                            computed_features[output_name] = dmi_outputs[output_name]
+                    for output_name, values in zip(
+                        output_names[:3],
+                        (plus_di, minus_di, adx),
+                        strict=False,
+                    ):
+                        computed_features[output_name] = values
+                    continue
+                elif definition_type == "sma":
+                    values = _sma_series(
+                        source,
+                        max(_coerce_int(parameters.get("length"), default=20), 1),
+                    )
+                elif definition_type == "macd":
+                    values_by_output = _macd_series(
+                        source,
+                        max(_coerce_int(parameters.get("fastLength"), default=12), 1),
+                        max(_coerce_int(parameters.get("slowLength"), default=26), 1),
+                        max(_coerce_int(parameters.get("signalLength"), default=9), 1),
+                    )
+                    for output_name, values in zip(output_names[:3], values_by_output, strict=False):
+                        computed_features[output_name] = values
+                    continue
+                elif definition_type == "bollinger_bands":
+                    multiplier = _coerce_float(parameters.get("stdDevMultiplier"))
+                    values_by_output = _bollinger_band_series(
+                        source,
+                        max(_coerce_int(parameters.get("length"), default=20), 1),
+                        multiplier if multiplier is not None and multiplier > 0 else 2.0,
+                    )
+                    for output_name, values in zip(output_names[:4], values_by_output, strict=False):
+                        computed_features[output_name] = values
+                    continue
+                elif definition_type == "keltner_channels":
+                    length = max(_coerce_int(parameters.get("length"), default=20), 1)
+                    atr_length = max(_coerce_int(parameters.get("atrLength"), default=10), 1)
+                    multiplier = _coerce_float(parameters.get("atrMultiplier"))
+                    multiplier = multiplier if multiplier is not None and multiplier > 0 else 2.0
+                    middle = _ema_series(source, length)
+                    atr = _atr_series(highs, lows, closes, atr_length, timestamps=timestamps)
+                    upper = [
+                        None if baseline is None or spread is None else baseline + multiplier * spread
+                        for baseline, spread in zip(middle, atr, strict=False)
+                    ]
+                    lower = [
+                        None if baseline is None or spread is None else baseline - multiplier * spread
+                        for baseline, spread in zip(middle, atr, strict=False)
+                    ]
+                    for output_name, values in zip(output_names[:3], (middle, upper, lower), strict=False):
+                        computed_features[output_name] = values
+                    continue
+                elif definition_type == "relative_volume":
+                    values_by_output = _relative_volume_series(
+                        volumes,
+                        max(_coerce_int(parameters.get("lookback"), default=20), 1),
+                    )
+                    for output_name, values in zip(output_names[:2], values_by_output, strict=False):
+                        computed_features[output_name] = values
                     continue
                 elif definition_type == "wavetrend":
                     values = _wavetrend_series(
@@ -4937,6 +5359,8 @@ class StrategyStudioWorkflowEngine:
                 entryPrice=entry_price,
                 currentPrice=price,
                 entryTime=position_payload.get("entryTime") or position_payload.get("entryTimestamp"),
+                ownerRouteKey=position_payload.get("ownerRouteKey") or position_payload.get("routeKey"),
+                entryRouteEpisodeId=position_payload.get("entryRouteEpisodeId") or position_payload.get("routeEpisodeId"),
             ),
             risk=EERiskState(
                 initialStopPrice=_coerce_float(risk_payload.get("initialStopPrice")),
@@ -4972,6 +5396,8 @@ class StrategyStudioWorkflowEngine:
             dataAgeSeconds=_coerce_float(market_payload.get("dataAgeSeconds")),
             signalAction=signal_action,  # type: ignore[arg-type]
             signalSide=signal_side,  # type: ignore[arg-type]
+            signalRouteKey=signal_payload.get("routeKey"),
+            signalRouteEpisodeId=signal_payload.get("routeEpisodeId"),
         )
         decision = evaluate_ee(spec, context, market)
         payload = decision.model_dump(mode="json", by_alias=True)
@@ -5342,6 +5768,267 @@ class StrategyStudioWorkflowEngine:
             "stats": {"allow": 0 if reasons else 1, "block": 1 if reasons else 0},
         }
 
+    async def _execute_conditional_router(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        config = dict(node.config or {})
+        if config.get("version") != "conditional_router.v1":
+            raise RuntimeError("control.conditional_router requires config.version `conditional_router.v1`.")
+        if config.get("selectionMode") != "single_select":
+            raise RuntimeError("control.conditional_router currently requires selectionMode `single_select`.")
+        route_definitions = config.get("routes")
+        if not isinstance(route_definitions, Sequence) or isinstance(route_definitions, (str, bytes)) or not route_definitions:
+            raise RuntimeError("control.conditional_router requires at least one configured route.")
+
+        routed_context = inputs.get("context")
+        position_payload = inputs.get("position")
+        position = _unwrap_node_output_data(position_payload) or {}
+        candidates: list[tuple[int, int, str, Mapping[str, Any]]] = []
+        for index, raw_route in enumerate(route_definitions):
+            if not isinstance(raw_route, Mapping) or raw_route.get("enabled", True) is False:
+                continue
+            route_key = str(raw_route.get("routeKey") or "").strip()
+            if not route_key:
+                raise RuntimeError(f"control.conditional_router routes[{index}] requires routeKey.")
+            condition = raw_route.get("when")
+            if _condition_matches(routed_context, condition):
+                candidates.append((_coerce_int(raw_route.get("priority"), default=0), -index, route_key, raw_route))
+        candidates.sort(reverse=True, key=lambda item: (item[0], item[1]))
+        default_route_key = str(config.get("defaultRouteKey") or "NO_ROUTE").strip() or "NO_ROUTE"
+        candidate_route_key = candidates[0][2] if candidates else default_route_key
+
+        quantity = _coerce_float(
+            position.get("quantity")
+            or position.get("netQuantity")
+            or position.get("position")
+        )
+        is_flat = bool(position.get("isFlat")) if "isFlat" in position else not quantity
+        owner_route_key = str(position.get("ownerRouteKey") or "").strip() or None
+        position_routing = config.get("positionRouting") if isinstance(config.get("positionRouting"), Mapping) else {}
+        pin_owner = (
+            position_routing.get("ownership") == "entry_fill_route"
+            and position_routing.get("whileOpen", "pin_owner") == "pin_owner"
+        )
+        if not is_flat and pin_owner:
+            if not owner_route_key:
+                raise RuntimeError("Open position is missing ownerRouteKey required by entry_fill_route ownership.")
+            effective_route_key = owner_route_key
+            mode = "MANAGE_POSITION"
+        else:
+            effective_route_key = candidate_route_key
+            mode = "NO_ROUTE" if candidate_route_key == default_route_key else "ENTRY_SCAN"
+
+        context_data = _unwrap_node_output_data(routed_context) or {}
+        timestamp = (
+            context_data.get("timestamp")
+            or (_unwrap_node_output_data(context_data.get("latest")) or {}).get("timestamp")
+            or context.variables.get("timestamp")
+        )
+        existing_episode = str(position.get("entryRouteEpisodeId") or "").strip() or None
+        route_episode_id = existing_episode or "route-" + hashlib.sha256(
+            f"{context.workflow.workflow_id}|{effective_route_key}|{timestamp or ''}".encode("utf-8")
+        ).hexdigest()[:16]
+        data = {
+            "timestamp": timestamp,
+            "mode": mode,
+            "candidateRouteKey": candidate_route_key,
+            "effectiveRouteKey": effective_route_key,
+            "positionOwnerRouteKey": owner_route_key,
+            "routeChanged": bool(owner_route_key and candidate_route_key != owner_route_key),
+            "routeEpisodeId": route_episode_id,
+            "entryAllowed": is_flat and mode == "ENTRY_SCAN",
+            "managePosition": not is_flat,
+            "context": routed_context,
+        }
+        return {
+            "type": "route_context",
+            "data": data,
+            "meta": {"selectionMode": "single_select", "routeCount": len(route_definitions)},
+            "trace": {
+                "matchedRouteKeys": [item[2] for item in candidates],
+                "candidateRouteKey": candidate_route_key,
+                "effectiveRouteKey": effective_route_key,
+            },
+            "artifacts": {},
+            "stats": {"matchedRoutes": len(candidates), "activeRoutes": 0 if mode == "NO_ROUTE" else 1},
+        }
+
+    @staticmethod
+    def _decision_with_route_provenance(
+        decision: Mapping[str, Any],
+        *,
+        route_key: str,
+        route_episode_id: str | None,
+        producer_node_id: str | None,
+    ) -> dict[str, Any]:
+        result = dict(decision)
+        data = dict(_unwrap_node_output_data(decision) or {})
+        provenance = {
+            "routeKey": route_key,
+            "routeEpisodeId": route_episode_id,
+            "producerNodeId": producer_node_id,
+        }
+        data.update({key: value for key, value in provenance.items() if value is not None})
+        result["data"] = data
+        for container in (result, data):
+            for key in ("signals", "runtimeSignals"):
+                rows = container.get(key)
+                if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+                    container[key] = [
+                        {**dict(row), **{field: value for field, value in provenance.items() if value is not None}}
+                        for row in rows
+                        if isinstance(row, Mapping)
+                    ]
+            latest = container.get("latestSignal")
+            if isinstance(latest, Mapping):
+                container["latestSignal"] = {
+                    **dict(latest),
+                    **{field: value for field, value in provenance.items() if value is not None},
+                }
+        return result
+
+    async def _execute_route_merge(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        if node.config.get("version") != "route_merge.v1":
+            raise RuntimeError("decision.route_merge requires config.version `route_merge.v1`.")
+        route_context = _unwrap_node_output_data(inputs.get("routeContext"))
+        if not isinstance(route_context, Mapping):
+            raise RuntimeError("decision.route_merge requires routeContext.")
+        effective_route_key = str(route_context.get("effectiveRouteKey") or "").strip()
+        route_episode_id = str(route_context.get("routeEpisodeId") or "").strip() or None
+
+        aliases = inputs.get("decisionsByAlias")
+        aliased_decisions = {
+            str(key): value
+            for key, value in aliases.items()
+            if isinstance(aliases, Mapping) and isinstance(value, Mapping)
+        } if isinstance(aliases, Mapping) else {}
+        if effective_route_key in aliased_decisions:
+            active: list[tuple[str | None, Mapping[str, Any]]] = [(effective_route_key, aliased_decisions[effective_route_key])]
+        elif aliased_decisions:
+            active = list(aliased_decisions.items())
+        else:
+            raw_list = inputs.get("decisionsList")
+            candidates = raw_list if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)) else [inputs.get("decisions")]
+            active = [(None, item) for item in candidates if isinstance(item, Mapping)]
+
+        if len(active) > 1:
+            raise RuntimeError("decision.route_merge received more than one active route decision.")
+        if not active:
+            return {
+                "type": "decision_result",
+                "data": {
+                    "action": "HOLD",
+                    "side": "HOLD",
+                    "reason": "no_active_route_decision",
+                    "routeKey": effective_route_key or None,
+                    "routeEpisodeId": route_episode_id,
+                },
+                "meta": {"routeMerge": True, "activeRoutes": 0},
+                "trace": {"routeContext": dict(route_context)},
+                "artifacts": {},
+                "signals": [],
+                "runtimeSignals": [],
+                "latestSignal": None,
+                "stats": {"activeRoutes": 0},
+            }
+        alias, decision = active[0]
+        route_key = alias or effective_route_key
+        if not route_key:
+            raise RuntimeError("decision.route_merge cannot determine routeKey for active decision.")
+        source_nodes_by_alias = inputs.get("decisionsSourceNodeByAlias")
+        source_node_id = (
+            str(source_nodes_by_alias.get(alias) or "").strip()
+            if alias and isinstance(source_nodes_by_alias, Mapping)
+            else ""
+        )
+        return self._decision_with_route_provenance(
+            decision,
+            route_key=route_key,
+            route_episode_id=route_episode_id,
+            producer_node_id=(
+                str((_unwrap_node_output_data(decision) or {}).get("producerNodeId") or "").strip()
+                or source_node_id
+                or alias
+                or None
+            ),
+        )
+
+    async def _execute_position_ownership_gate(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        if node.config.get("version") != "position_ownership_gate.v1":
+            raise RuntimeError("control.position_ownership_gate requires config.version `position_ownership_gate.v1`.")
+        decision = inputs.get("decision")
+        decision_data = _unwrap_node_output_data(decision)
+        position = _unwrap_node_output_data(inputs.get("position"))
+        route_context = _unwrap_node_output_data(inputs.get("routeContext"))
+        if not isinstance(decision, Mapping) or not isinstance(decision_data, Mapping):
+            raise RuntimeError("Position ownership gate requires decision_result input.")
+        if not isinstance(position, Mapping) or not isinstance(route_context, Mapping):
+            raise RuntimeError("Position ownership gate requires position and routeContext inputs.")
+
+        data = dict(decision_data)
+        action = str(data.get("action") or data.get("side") or "HOLD").upper()
+        intent = str(data.get("intent") or action).upper()
+        signal_role = str(data.get("signalRole") or "").upper()
+        route_key = str(data.get("routeKey") or "").strip()
+        quantity = _coerce_float(position.get("quantity") or position.get("netQuantity") or position.get("position"))
+        is_flat = bool(position.get("isFlat")) if "isFlat" in position else not quantity
+        owner_route_key = str(position.get("ownerRouteKey") or "").strip()
+        effective_route_key = str(route_context.get("effectiveRouteKey") or "").strip()
+        position_side = str(position.get("side") or "").strip().lower()
+        signal_side = "long" if action in {"BUY", "LONG", "EXIT_SHORT"} else "short" if action in {"SELL", "SHORT", "EXIT_LONG"} else ""
+        is_exit = (
+            signal_role in {"EXIT", "REDUCE"}
+            or intent in {"CLOSE", "EXIT", "EXIT_LONG", "EXIT_SHORT", "REVERSE"}
+            or (not is_flat and signal_side and position_side and signal_side != position_side)
+        )
+
+        allowed = action == "HOLD"
+        reason = "hold"
+        if action != "HOLD" and is_flat:
+            allowed = not is_exit and bool(route_key) and route_key == effective_route_key
+            reason = "entry_route_match" if allowed else "entry_route_mismatch"
+        elif action != "HOLD":
+            allowed = is_exit and bool(route_key) and bool(owner_route_key) and route_key == owner_route_key
+            reason = "exit_owner_match" if allowed else "exit_owner_mismatch"
+
+        data["ownershipGate"] = {
+            "decision": "allow" if allowed else "block",
+            "reason": reason,
+            "signalRouteKey": route_key or None,
+            "effectiveRouteKey": effective_route_key or None,
+            "ownerRouteKey": owner_route_key or None,
+        }
+        if allowed:
+            result = dict(decision)
+            result["data"] = data
+            result["meta"] = {**dict(result.get("meta") or {}), "positionOwnershipGate": "allow"}
+            return result
+        data["blockedAction"] = action
+        data["action"] = "HOLD"
+        data["side"] = "HOLD"
+        data["reason"] = reason
+        result = dict(decision)
+        result["data"] = data
+        result["meta"] = {**dict(result.get("meta") or {}), "positionOwnershipGate": "block"}
+        for container in (result, data):
+            container["signals"] = []
+            container["runtimeSignals"] = []
+            container["latestSignal"] = None
+        return result
+
     async def _execute_trade_signal_batch(
         self,
         node: StrategyStudioWorkflowNode,
@@ -5413,6 +6100,12 @@ class StrategyStudioWorkflowEngine:
                 "confidence": data.get("confidence"),
             }
             for key in (
+                "signalId",
+                "routeKey",
+                "routeEpisodeId",
+                "producerNodeId",
+                "signalRole",
+                "intent",
                 "contract",
                 "direction",
                 "secType",
@@ -5475,6 +6168,63 @@ class StrategyStudioWorkflowEngine:
             "trace": {},
             "artifacts": {},
             "stats": {"positions": len(positions)},
+        }
+
+    async def _execute_position_context(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        raw = (
+            context.inputs.get(node.node_id)
+            or context.inputs.get("positionContext")
+            or context.inputs.get("position")
+            or node.config.get("position")
+        )
+        if isinstance(raw, Mapping) and isinstance(raw.get("data"), Mapping):
+            raw = raw.get("data")
+        symbol = str(
+            node.config.get("symbol")
+            or context.variables.get("symbol")
+            or context.workflow.execution_profile.symbol
+            or ""
+        ).strip().upper()
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            positions = [item for item in raw if isinstance(item, Mapping)]
+            raw = next(
+                (
+                    item
+                    for item in positions
+                    if not symbol or str(item.get("symbol") or "").strip().upper() == symbol
+                ),
+                None,
+            )
+        position = dict(raw) if isinstance(raw, Mapping) else {}
+        quantity = _coerce_float(
+            position.get("quantity")
+            or position.get("netQuantity")
+            or position.get("position")
+        )
+        is_flat = bool(position.get("isFlat")) if "isFlat" in position else not quantity
+        data = {
+            **position,
+            "symbol": str(position.get("symbol") or symbol).strip().upper(),
+            "isFlat": is_flat,
+            "side": None if is_flat else str(position.get("side") or "").strip().lower() or None,
+            "quantity": 0.0 if is_flat else abs(float(quantity or 0.0)),
+            "ownerRouteKey": None if is_flat else str(position.get("ownerRouteKey") or "").strip() or None,
+            "entryRouteEpisodeId": None if is_flat else str(position.get("entryRouteEpisodeId") or "").strip() or None,
+            "entryProducerNodeId": None if is_flat else str(position.get("entryProducerNodeId") or "").strip() or None,
+            "ownerResolved": is_flat or bool(str(position.get("ownerRouteKey") or "").strip()),
+        }
+        return {
+            "type": "position_context",
+            "data": data,
+            "meta": {"snapshotType": "position_context"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"positions": 0 if is_flat else 1, "ownerResolved": bool(data["ownerResolved"])},
         }
 
     def _extract_bars_rows(self, payload: Any) -> list[dict[str, Any]]:

@@ -58,6 +58,62 @@ def _market_regime_config(
 
 
 _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
+    "control.conditional_router": (
+        {
+            "templateId": "conditional_router.single_select_owned",
+            "name": "Single-select owned routes",
+            "nameZh": "单选持仓归属路由",
+            "description": "Select one route and pin it while the route owns an open position.",
+            "descriptionZh": "每次只选择一个分支，并在该分支持仓期间锁定 owner。",
+            "recommended": True,
+            "config": {
+                "version": "conditional_router.v1",
+                "selectionMode": "single_select",
+                "defaultRouteKey": "NO_ROUTE",
+                "routes": [
+                    {
+                        "routeKey": "route_a",
+                        "enabled": True,
+                        "priority": 100,
+                        "when": {"path": "$.data.latest.routeA", "operator": "equals", "value": True},
+                    },
+                    {
+                        "routeKey": "route_b",
+                        "enabled": True,
+                        "priority": 50,
+                        "when": {"path": "$.data.latest.routeB", "operator": "equals", "value": True},
+                    },
+                ],
+                "positionRouting": {
+                    "ownership": "entry_fill_route",
+                    "whileOpen": "pin_owner",
+                    "onCandidateRouteChange": "notify_owner",
+                },
+            },
+        },
+    ),
+    "decision.route_merge": (
+        {
+            "templateId": "route_merge.v1",
+            "name": "Route decision merge",
+            "nameZh": "路由决策合并",
+            "description": "Merge the one active branch decision.",
+            "descriptionZh": "合并唯一激活分支的交易决策。",
+            "recommended": True,
+            "config": {"version": "route_merge.v1"},
+        },
+    ),
+    "control.position_ownership_gate": (
+        {
+            "templateId": "position_ownership_gate.v1",
+            "name": "Position ownership gate",
+            "nameZh": "持仓归属门",
+            "description": "Reject non-owner route exits and mismatched entries.",
+            "descriptionZh": "拒绝非 owner 分支退出与不匹配的入场。",
+            "recommended": True,
+            "config": {"version": "position_ownership_gate.v1"},
+        },
+    ),
     "feature.indicator_pack": (
         {
             "templateId": "indicator_pack.basic",
@@ -487,6 +543,114 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "dmi",
+        "title": "Directional Movement Index",
+        "category": "trend",
+        "aliases": ["directional_movement_index", "directional_indicator"],
+        "configCollection": "features",
+        "params": {
+            "length": {"type": "integer", "minimum": 1, "default": 14},
+            "smoothing": {"type": "integer", "minimum": 1, "default": 14},
+        },
+        "defaultOutputs": ["plusDi", "minusDi", "adx"],
+        "defaultConfig": {
+            "id": "dmi_14_14",
+            "type": "dmi",
+            "params": {"length": 14, "smoothing": 14},
+            "outputs": ["plusDi", "minusDi", "adx"],
+        },
+    },
+    {
+        "name": "sma",
+        "title": "Simple Moving Average",
+        "category": "trend",
+        "aliases": ["simple_moving_average"],
+        "configCollection": "features",
+        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
+        "defaultOutputs": ["sma"],
+        "defaultConfig": {
+            "id": "sma_20",
+            "type": "sma",
+            "inputs": {"source": "close"},
+            "params": {"length": 20},
+            "outputs": ["sma"],
+        },
+    },
+    {
+        "name": "macd",
+        "title": "Moving Average Convergence Divergence",
+        "category": "momentum",
+        "aliases": ["moving_average_convergence_divergence"],
+        "configCollection": "features",
+        "params": {
+            "fastLength": {"type": "integer", "minimum": 1, "default": 12},
+            "slowLength": {"type": "integer", "minimum": 1, "default": 26},
+            "signalLength": {"type": "integer", "minimum": 1, "default": 9},
+        },
+        "defaultOutputs": ["macd", "macdSignal", "macdHistogram"],
+        "defaultConfig": {
+            "id": "macd_12_26_9",
+            "type": "macd",
+            "inputs": {"source": "close"},
+            "params": {"fastLength": 12, "slowLength": 26, "signalLength": 9},
+            "outputs": ["macd", "macdSignal", "macdHistogram"],
+        },
+    },
+    {
+        "name": "bollinger_bands",
+        "title": "Bollinger Bands",
+        "category": "volatility",
+        "aliases": ["bbands", "bollinger"],
+        "configCollection": "features",
+        "params": {
+            "length": {"type": "integer", "minimum": 1, "default": 20},
+            "stdDevMultiplier": {"type": "number", "exclusiveMinimum": 0, "default": 2.0},
+        },
+        "defaultOutputs": ["bollingerMiddle", "bollingerUpper", "bollingerLower", "bollingerBandwidth"],
+        "defaultConfig": {
+            "id": "bollinger_20_2",
+            "type": "bollinger_bands",
+            "inputs": {"source": "close"},
+            "params": {"length": 20, "stdDevMultiplier": 2.0},
+            "outputs": ["bollingerMiddle", "bollingerUpper", "bollingerLower", "bollingerBandwidth"],
+        },
+    },
+    {
+        "name": "keltner_channels",
+        "title": "Keltner Channels",
+        "category": "volatility",
+        "aliases": ["keltner", "kc"],
+        "configCollection": "features",
+        "params": {
+            "length": {"type": "integer", "minimum": 1, "default": 20},
+            "atrLength": {"type": "integer", "minimum": 1, "default": 10},
+            "atrMultiplier": {"type": "number", "exclusiveMinimum": 0, "default": 2.0},
+        },
+        "defaultOutputs": ["keltnerMiddle", "keltnerUpper", "keltnerLower"],
+        "defaultConfig": {
+            "id": "keltner_20_10_2",
+            "type": "keltner_channels",
+            "inputs": {"source": "close"},
+            "params": {"length": 20, "atrLength": 10, "atrMultiplier": 2.0},
+            "outputs": ["keltnerMiddle", "keltnerUpper", "keltnerLower"],
+        },
+    },
+    {
+        "name": "relative_volume",
+        "title": "Relative Volume",
+        "category": "volume",
+        "aliases": ["rvol", "relative_volume_ratio"],
+        "configCollection": "features",
+        "params": {"lookback": {"type": "integer", "minimum": 1, "default": 20}},
+        "defaultOutputs": ["relativeVolume", "averageVolume"],
+        "defaultConfig": {
+            "id": "relative_volume_20",
+            "type": "relative_volume",
+            "params": {"lookback": 20},
+            "outputs": ["relativeVolume", "averageVolume"],
+        },
+    },
+    {
         "name": "wavetrend",
         "title": "WaveTrend Oscillator",
         "category": "momentum",
@@ -743,6 +907,21 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
     if node_type == "risk.volatility_range_gate":
         if int(config.get("atrLen", 0)) < 1 or int(config.get("rangeLookback", 0)) < 2:
             raise ValueError("risk.volatility_range_gate lookbacks are invalid.")
+        return
+    if node_type == "control.conditional_router":
+        if config.get("version") != "conditional_router.v1" or config.get("selectionMode") != "single_select":
+            raise ValueError("control.conditional_router template version or selectionMode is invalid.")
+        routes = config.get("routes")
+        if not isinstance(routes, Sequence) or isinstance(routes, (str, bytes)) or not routes:
+            raise ValueError("control.conditional_router template routes must not be empty.")
+        return
+    if node_type == "decision.route_merge":
+        if config.get("version") != "route_merge.v1":
+            raise ValueError("decision.route_merge template version is invalid.")
+        return
+    if node_type == "control.position_ownership_gate":
+        if config.get("version") != "position_ownership_gate.v1":
+            raise ValueError("control.position_ownership_gate template version is invalid.")
         return
     raise ValueError(f"Unsupported configurable node type `{node_type}`.")
 
