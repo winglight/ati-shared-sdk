@@ -59,6 +59,20 @@ _NODE_OUTPUT_CONTRACT_LIBRARY: dict[str, dict[str, Any]] = {
         "compatibleFromPaths": ["$.data", "$"],
         "summary": "Snapshot-style source nodes should usually connect via `$.data`.",
     },
+    "position_context": {
+        "objectType": "position_context",
+        "envelopePath": "$",
+        "primaryFromPath": "$",
+        "compatibleFromPaths": ["$", "$.data"],
+        "summary": "Canonical execution-ledger position state including optional route ownership metadata.",
+    },
+    "route_context": {
+        "objectType": "route_context",
+        "envelopePath": "$",
+        "primaryFromPath": "$",
+        "compatibleFromPaths": ["$", "$.data", "$.data.context"],
+        "summary": "Conditional router output containing candidate/effective route keys and routed context.",
+    },
     "content_bundle": {
         "objectType": "content_bundle",
         "envelopePath": "$",
@@ -135,6 +149,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "source.option_greeks": "market_snapshot",
     "source.realtime_subscription": "market_snapshot",
     "source.account_positions": "market_snapshot",
+    "source.position_context": "position_context",
     "content.news_fetch": "content_bundle",
     "analysis.news_sentiment": "analysis_result",
     "analysis.market_regime": "analysis_result",
@@ -149,6 +164,9 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "feature.market_regime_classifier": "feature_set",
     "decision.signal_rule_engine": "decision_result",
     "decision.coded_signal": "decision_result",
+    "control.conditional_router": "route_context",
+    "decision.route_merge": "decision_result",
+    "control.position_ownership_gate": "decision_result",
     "decision.ee_signal_engine": "decision_result",
     "exit.ee_rule": "exit_decision",
     "risk.signal_guardrails": "decision_result",
@@ -162,6 +180,56 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
 }
 
 _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
+    "control.conditional_router": {
+        "context": {
+            "expectedObjectTypes": ["feature_set", "analysis_result", "generic_object", "market_snapshot"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Generic causal context evaluated by configured route conditions.",
+        },
+        "position": {
+            "expectedObjectTypes": ["position_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Optional authoritative position state used to pin the effective route to its owner.",
+        },
+    },
+    "decision.route_merge": {
+        "decisions": {
+            "expectedObjectTypes": ["decision_result"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "allowMultiple": True,
+            "maxConnections": 64,
+            "summary": "Aliased decision outputs from conditionally selected routes.",
+        },
+        "routeContext": {
+            "expectedObjectTypes": ["route_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Router output selecting the single effective route.",
+        },
+    },
+    "control.position_ownership_gate": {
+        "decision": {
+            "expectedObjectTypes": ["decision_result"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Merged route decision to validate before publication.",
+        },
+        "position": {
+            "expectedObjectTypes": ["position_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Authoritative position and owner route state.",
+        },
+        "routeContext": {
+            "expectedObjectTypes": ["route_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Candidate and effective route state used for entry validation.",
+        },
+    },
     "analysis.news_sentiment": {
         "content": {
             "expectedObjectTypes": ["content_bundle"],
@@ -652,6 +720,8 @@ class StrategyStudioWorkflowConfigSpec(BaseModel):
     )
     timezone: str | None = None
     stateful: bool | None = None
+    evaluation_mode: Literal["vectorized", "stateful_bar"] | None = Field(default=None, alias="evaluationMode")
+    conditional_routing_enabled: bool | None = Field(default=None, alias="conditionalRoutingEnabled")
     position_scope: str | None = Field(default=None, alias="positionScope")
     preview_supported: bool | None = Field(default=None, alias="previewSupported")
     simulation_supported: bool | None = Field(default=None, alias="simulationSupported")
@@ -710,6 +780,23 @@ class StrategyStudioPackageBinding(BaseModel):
     version_label: str | None = Field(default=None, alias="versionLabel")
 
 
+class StrategyStudioWorkflowEdgeCondition(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    path: str = "$"
+    operator: Literal["equals", "not_equals", "in", "exists"] = "equals"
+    value: Any = None
+
+    @model_validator(mode="after")
+    def _validate_condition(self) -> "StrategyStudioWorkflowEdgeCondition":
+        self.path = normalize_workflow_edge_from_path(self.path)
+        if self.operator == "in" and not isinstance(self.value, (list, tuple, set, frozenset)):
+            raise ValueError("Workflow edge when.operator `in` requires an array value.")
+        if self.operator == "exists" and self.value is not None:
+            raise ValueError("Workflow edge when.operator `exists` does not accept value.")
+        return self
+
+
 class StrategyStudioWorkflowEdge(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -719,6 +806,7 @@ class StrategyStudioWorkflowEdge(BaseModel):
     to_input_alias: str | None = Field(default=None, alias="toInputAlias")
     to_input_handle: str | None = Field(default=None, alias="toInputHandle")
     from_path: str = Field(default="$", alias="fromPath")
+    when: StrategyStudioWorkflowEdgeCondition | None = None
 
     @model_validator(mode="after")
     def _normalize_from_path(self) -> "StrategyStudioWorkflowEdge":
@@ -779,6 +867,10 @@ class StrategyStudioWorkflowDefinition(BaseModel):
     runtime_specs: StrategyStudioRuntimeSpecs = Field(
         default_factory=StrategyStudioRuntimeSpecs,
         alias="runtimeSpecs",
+    )
+    spec_layering_mode: Literal["legacy_v2", "strategy_v3"] = Field(
+        default="legacy_v2",
+        alias="specLayeringMode",
     )
     runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(default=None, alias="runtimeSemanticsSpec")
     simulation_spec: dict[str, Any] = Field(default_factory=dict, alias="simulationSpec")

@@ -590,13 +590,12 @@ RUN_TEMPLATE_DEFAULT = TaskTemplate(
 
 RUN_TEMPLATE_TOPSTEP_50K = TaskTemplate(
     templateId="run_template.topstep_50k_combine",
-    templateVersion="2026.08.02.1",
+    templateVersion="2026.08.03.1",
     name="Topstep 50K Combine",
     category="prop_firm",
     appliesTo=["backtest", "simulation"],
     adapterProfileId="projectx_topstep",
     riskTemplateRef=RISK_TOPSTEP_50K.ref(),
-    eeTemplateRef=EE_TOPSTEP_50K.ref(),
     executionDefaults={"initialCash": 50000, "defaultQuantity": 1, "currency": "USD", "feeProfileId": FEE_PROFILE_TOPSTEP_FUTURES.fee_profile_id, "fillModel": "next_bar_open", "slippageTicks": [0, 1, 2, 4], "flattenAtEnd": True},
     instrumentPolicy={"assetClasses": ["FUT"], "allowedRoots": list(TOPSTEP_SUPPORTED_FUTURE_ROOTS), "allowedSymbolsSource": "topstep_permitted_products_intersect_runtime_support", "activeContractsOnly": True, "allowOptions": False, "allowStocks": False, "allowFutures": True},
     monteCarloDefaults={"enabled": True, "profile": "prop_firm_compliance", "iterationCount": 10000, "horizonMonths": 12, "methods": ["observed_replay", "day_block_bootstrap", "execution_stress"]},

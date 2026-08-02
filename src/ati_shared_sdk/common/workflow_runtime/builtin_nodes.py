@@ -210,7 +210,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
         nodeType="feature.indicator_pack",
         title="Indicator Pack",
         category="feature",
-        description="Compute HMA / RSI / ATR / ADX technical features and output feature_set.",
+        description="Compute registered trend, momentum, volatility, and volume features and output feature_set.",
         inputKeys=["bars"],
         configSchema={
             "type": "object",
@@ -241,6 +241,11 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "cci",
                                     "adx",
                                     "dmi",
+                                    "sma",
+                                    "macd",
+                                    "bollinger_bands",
+                                    "keltner_channels",
+                                    "relative_volume",
                                     "wavetrend",
                                     "lorentzian_classification",
                                     "atr",
@@ -267,6 +272,12 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                 "properties": {
                                     "length": {"type": "integer", "minimum": 1},
                                     "smoothing": {"type": "integer", "minimum": 1},
+                                    "fastLength": {"type": "integer", "minimum": 1},
+                                    "slowLength": {"type": "integer", "minimum": 1},
+                                    "signalLength": {"type": "integer", "minimum": 1},
+                                    "stdDevMultiplier": {"type": "number", "exclusiveMinimum": 0},
+                                    "atrLength": {"type": "integer", "minimum": 1},
+                                    "atrMultiplier": {"type": "number", "exclusiveMinimum": 0},
                                     "channelLength": {"type": "integer", "minimum": 1},
                                     "averageLength": {"type": "integer", "minimum": 1},
                                     "neighborsCount": {"type": "integer", "minimum": 1},
@@ -789,6 +800,90 @@ class RiskVolatilityRangeGateNode(_RunnerBackedNode):
     )
 
 
+class ControlConditionalRouterNode(_RunnerBackedNode):
+    output_type = "route_context"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="control.conditional_router",
+        title="Conditional Router",
+        category="control",
+        description="Select one configured route before executing downstream branch logic.",
+        inputKeys=["context"],
+        optionalInputKeys=["position"],
+        configSchema={
+            "type": "object",
+            "required": ["version", "selectionMode", "routes"],
+            "properties": {
+                "version": {"type": "string", "const": "conditional_router.v1"},
+                "selectionMode": {"type": "string", "const": "single_select"},
+                "defaultRouteKey": {"type": "string", "default": "NO_ROUTE"},
+                "routes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["routeKey", "when"],
+                        "properties": {
+                            "routeKey": {"type": "string", "minLength": 1},
+                            "enabled": {"type": "boolean", "default": True},
+                            "priority": {"type": "integer", "default": 0},
+                            "when": {
+                                "type": "object",
+                                "description": "Leaf path/operator/value condition or nested all/any/not condition group.",
+                            },
+                        },
+                    },
+                },
+                "positionRouting": {
+                    "type": "object",
+                    "properties": {
+                        "ownership": {"type": "string", "enum": ["none", "entry_fill_route"]},
+                        "whileOpen": {"type": "string", "enum": ["pin_owner"]},
+                        "onCandidateRouteChange": {"type": "string", "enum": ["notify_owner", "exit_then_reclassify"]},
+                    },
+                },
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "version", "component": "text"},
+            {"name": "selectionMode", "component": "select"},
+            {"name": "defaultRouteKey", "component": "text"},
+            {"name": "routes", "component": "json"},
+            {"name": "positionRouting", "component": "json"},
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class DecisionRouteMergeNode(_RunnerBackedNode):
+    output_type = "decision_result"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="decision.route_merge",
+        title="Route Merge",
+        category="decision",
+        description="Merge the single active route decision and preserve route provenance.",
+        inputKeys=["decisions", "routeContext"],
+        optionalInputKeys=["decisions"],
+        configSchema={"type": "object", "required": ["version"], "properties": {"version": {"type": "string", "const": "route_merge.v1"}}},
+        uiSchema={"fields": [{"name": "version", "component": "text"}]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class ControlPositionOwnershipGateNode(_RunnerBackedNode):
+    output_type = "decision_result"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="control.position_ownership_gate",
+        title="Position Ownership Gate",
+        category="control",
+        description="Allow entries and exits only when their route provenance matches the effective or owner route.",
+        inputKeys=["decision", "position", "routeContext"],
+        optionalInputKeys=[],
+        configSchema={"type": "object", "required": ["version"], "properties": {"version": {"type": "string", "const": "position_ownership_gate.v1"}}},
+        uiSchema={"fields": [{"name": "version", "component": "text"}]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
 class ExecutionTradeSignalBatchNode(_RunnerBackedNode):
     output_type = "trade_signal_batch"
     DEFINITION = StrategyStudioNodeDefinition(
@@ -820,5 +915,19 @@ class SourceAccountPositionsNode(_RunnerBackedNode):
         inputKeys=[],
         configSchema={"required": []},
         uiSchema={"fields": [{"name": "accountId", "component": "text"}]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class SourcePositionContextNode(_RunnerBackedNode):
+    output_type = "position_context"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="source.position_context",
+        title="Position Context",
+        category="source",
+        description="Read authoritative execution-ledger position state and route ownership metadata.",
+        inputKeys=[],
+        configSchema={"type": "object", "required": []},
+        uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
         outputSchema={"type": "object", "required": ["type", "data"]},
     )

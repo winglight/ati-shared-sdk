@@ -15,6 +15,11 @@ SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "cci",
     "adx",
     "dmi",
+    "sma",
+    "macd",
+    "bollinger_bands",
+    "keltner_channels",
+    "relative_volume",
     "wavetrend",
     "lorentzian_classification",
     "atr",
@@ -63,6 +68,11 @@ _DEFAULT_OUTPUTS_BY_FEATURE_TYPE: dict[str, list[str]] = {
     "cci": ["cci"],
     "adx": ["adx"],
     "dmi": ["plusDi", "minusDi", "adx"],
+    "sma": ["sma"],
+    "macd": ["macd", "macdSignal", "macdHistogram"],
+    "bollinger_bands": ["bollingerMiddle", "bollingerUpper", "bollingerLower", "bollingerBandwidth"],
+    "keltner_channels": ["keltnerMiddle", "keltnerUpper", "keltnerLower"],
+    "relative_volume": ["relativeVolume", "averageVolume"],
     "wavetrend": ["wavetrend"],
     "lorentzian_classification": ["lorentzian_prediction", "lorentzian_signal"],
     "pivot_high_low": ["pivotHigh", "pivotLow"],
@@ -82,6 +92,11 @@ REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
     "cci": frozenset({"length"}),
     "adx": frozenset({"length"}),
     "dmi": frozenset({"length"}),
+    "sma": frozenset({"length"}),
+    "macd": frozenset({"fastLength", "slowLength", "signalLength"}),
+    "bollinger_bands": frozenset({"length", "stdDevMultiplier"}),
+    "keltner_channels": frozenset({"length", "atrLength", "atrMultiplier"}),
+    "relative_volume": frozenset({"lookback"}),
     "wavetrend": frozenset({"channelLength", "averageLength"}),
     "lorentzian_classification": frozenset({"neighborsCount", "maxBarsBack", "predictionHorizonBars", "chronologicalSpacingBars"}),
     "pivot_high_low": frozenset({"pivLen"}),
@@ -95,6 +110,10 @@ REQUIRED_FEATURE_INPUTS: dict[str, frozenset[str]] = {
     "rsi": frozenset({"source"}),
     "cci": frozenset({"source"}),
     "wavetrend": frozenset({"source"}),
+    "sma": frozenset({"source"}),
+    "macd": frozenset({"source"}),
+    "bollinger_bands": frozenset({"source"}),
+    "keltner_channels": frozenset({"source"}),
     "lorentzian_classification": frozenset({"featureRefs"}),
 }
 
@@ -199,6 +218,18 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         if getattr(edge, "to_node_id", None) in {getattr(node, "node_id", None) for node in signal_nodes}
         and getattr(edge, "to_input_key", None) == "features"
     }
+    router_ids = {
+        getattr(node, "node_id", None)
+        for node in nodes
+        if getattr(node, "type", None) == "control.conditional_router"
+    }
+    routed_upstream_ids = {
+        getattr(edge, "from_node_id", None)
+        for edge in (getattr(workflow, "edges", ()) or ())
+        if getattr(edge, "to_node_id", None) in (upstream_ids & router_ids)
+        and getattr(edge, "to_input_key", None) == "context"
+    }
+    upstream_ids.update(routed_upstream_ids)
 
     def add_name(value: Any) -> None:
         if isinstance(value, str) and value.strip():

@@ -57,6 +57,8 @@ class EEPosition(BaseModel):
     entry_price: float = Field(alias="entryPrice")
     current_price: float | None = Field(default=None, alias="currentPrice")
     entry_time: str | None = Field(default=None, alias="entryTime")
+    owner_route_key: str | None = Field(default=None, alias="ownerRouteKey")
+    entry_route_episode_id: str | None = Field(default=None, alias="entryRouteEpisodeId")
 
 
 class EERiskState(BaseModel):
@@ -114,6 +116,8 @@ class EEMarketSnapshot(BaseModel):
     data_age_seconds: float | None = Field(default=None, alias="dataAgeSeconds")
     signal_action: Literal["BUY", "SELL", "HOLD"] | None = Field(default=None, alias="signalAction")
     signal_side: Literal["long", "short"] | None = Field(default=None, alias="signalSide")
+    signal_route_key: str | None = Field(default=None, alias="signalRouteKey")
+    signal_route_episode_id: str | None = Field(default=None, alias="signalRouteEpisodeId")
 
 
 def ee_signal_context_from_action(action: Any = None, side: Any = None) -> tuple[Literal["BUY", "SELL", "HOLD"] | None, Literal["long", "short"] | None]:
@@ -579,6 +583,14 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
     signal_side = market.signal_side or ee_signal_context_from_action(market.signal_action)[1]
     if signal_side is None or signal_side == context.position.side:
         return None
+    ownership_scope = str(rule.params.get("ownershipScope") or "any_route").strip().lower()
+    if ownership_scope == "entry_route_only":
+        owner_route_key = str(context.position.owner_route_key or "").strip()
+        signal_route_key = str(market.signal_route_key or "").strip()
+        if not owner_route_key or not signal_route_key or signal_route_key != owner_route_key:
+            return None
+    elif ownership_scope != "any_route":
+        return None
     policy = str(rule.params.get("policy") or "reduce_then_close").strip().lower()
     if policy == "ignore":
         return None
@@ -598,6 +610,9 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
                 "signalAction": market.signal_action,
                 "signalSide": signal_side,
                 "positionSide": context.position.side,
+                "ownershipScope": ownership_scope,
+                "ownerRouteKey": context.position.owner_route_key,
+                "signalRouteKey": market.signal_route_key,
             },
         )
     if policy not in {"reduce_then_close", "close_immediately", "close_only"}:
@@ -616,6 +631,9 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
             "signalAction": market.signal_action,
             "signalSide": signal_side,
             "positionSide": context.position.side,
+            "ownershipScope": ownership_scope,
+            "ownerRouteKey": context.position.owner_route_key,
+            "signalRouteKey": market.signal_route_key,
         },
     )
 
