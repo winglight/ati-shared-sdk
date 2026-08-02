@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Mapping
+import math
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal, Mapping, Sequence
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .effective_runtime_plan import EffectiveRuntimePlanV1, RuntimeEnvironment
+from .runtime_profiles import RuntimeModelProfileSnapshotV1
 from .schemas.unified_runtime import (
     RunManifestV1,
     UnifiedRuntimeContractError,
     UnifiedRuntimeModel,
     _require_identifier,
     _require_sha256,
+    canonical_decimal_string,
     canonical_utc_timestamp,
     compute_runtime_contract_hash,
 )
+from .schemas.unified_runtime_state import OrderIntentV2
 
 ParityLayer = Literal[
     "features",
@@ -43,6 +49,580 @@ REQUIRED_PARITY_LAYERS: tuple[ParityLayer, ...] = (
     "positions",
     "pnl",
 )
+RUNNER_ONLY_SIGNAL_FIELDS = frozenset({"experimentId", "replaySource"})
+SIGNAL_TIMESTAMP_FIELDS = frozenset(
+    {"timestamp", "eventTime", "availableAt", "observedAt"}
+)
+SIGNAL_DECIMAL_FIELDS = frozenset(
+    {
+        "quantity",
+        "targetQuantity",
+        "riskAdjustedQuantity",
+        "price",
+        "entryPrice",
+        "stopPrice",
+        "confidence",
+        "score",
+    }
+)
+RUNNER_ONLY_RISK_METRIC_FIELDS = frozenset(
+    {
+        "workflowId",
+        "strategyId",
+        "specHash",
+        "decisionTraceId",
+        "sourcePackageKey",
+        "shadowedAssetRules",
+        "side",
+    }
+)
+
+
+def canonicalize_runtime_decimal_value(value: Any) -> str:
+    """Canonicalize a runner numeric at a schema-declared Decimal field."""
+
+    if isinstance(value, bool):
+        raise UnifiedRuntimeContractError("runner parity decimal values must not be bool")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise UnifiedRuntimeContractError("runner parity decimal values must be finite")
+        return canonical_decimal_string(Decimal(str(value)))
+    return canonical_decimal_string(value)
+
+
+def canonicalize_runtime_parity_value(value: Any) -> Any:
+    """Convert runner-native values into deterministic contract primitives."""
+
+    if isinstance(value, BaseModel):
+        return canonicalize_runtime_parity_value(
+            value.model_dump(mode="json", by_alias=True, exclude_none=True)
+        )
+    if isinstance(value, Mapping):
+        return {
+            str(key): canonicalize_runtime_parity_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [canonicalize_runtime_parity_value(item) for item in value]
+    if isinstance(value, datetime):
+        return canonical_utc_timestamp(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise UnifiedRuntimeContractError("runner parity values must be finite")
+        return canonical_decimal_string(Decimal(str(value)))
+    if isinstance(value, Decimal):
+        return canonical_decimal_string(value)
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    raise UnifiedRuntimeContractError(
+        f"unsupported runner parity value: {type(value).__name__}"
+    )
+
+
+def canonicalize_runtime_feature_trace(
+    observations: Sequence[Any],
+) -> list[dict[str, Any]]:
+    """Canonicalize feature outputs and merge chunked feature-set rows."""
+
+    grouped_outputs: dict[tuple[str, str], list[Any]] = {}
+    for raw_observation in observations:
+        observation = _runtime_parity_mapping(
+            raw_observation,
+            label="runtime feature observation",
+        )
+        node_id = str(observation.get("nodeId") or "").strip()
+        node_type = str(observation.get("nodeType") or "").strip()
+        if not node_id or not node_type.startswith("feature."):
+            raise UnifiedRuntimeContractError(
+                "runtime feature observations require nodeId and feature.* nodeType"
+            )
+        identity = (node_id, node_type)
+        if "output" not in observation:
+            raise UnifiedRuntimeContractError(
+                "runtime feature observations require explicit output"
+            )
+        grouped_outputs.setdefault(identity, []).append(observation["output"])
+
+    trace: list[dict[str, Any]] = []
+    for (node_id, node_type), raw_outputs in grouped_outputs.items():
+        outputs = [canonicalize_runtime_parity_value(output) for output in raw_outputs]
+        feature_sets: list[tuple[list[Any], Any]] = []
+        for output in outputs:
+            if not isinstance(output, Mapping) or output.get("type") != "feature_set":
+                continue
+            data = output.get("data")
+            rows = data.get("featureRows") if isinstance(data, Mapping) else None
+            if not isinstance(rows, list):
+                continue
+            feature_sets.append((rows, output.get("meta") or {}))
+        if feature_sets:
+            if len(feature_sets) != len(outputs):
+                raise UnifiedRuntimeContractError(
+                    "chunked runtime feature observations must use one output contract"
+                )
+            expected_meta = feature_sets[0][1]
+            if any(meta != expected_meta for _, meta in feature_sets[1:]):
+                raise UnifiedRuntimeContractError(
+                    "chunked runtime feature observation metadata is inconsistent"
+                )
+            rows_by_identity: dict[tuple[str, str, str, str], Any] = {}
+            anonymous_rows: dict[str, Any] = {}
+            for rows, _ in feature_sets:
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        raise UnifiedRuntimeContractError(
+                            "runtime feature-set rows must be mappings"
+                        )
+                    canonical_row = canonicalize_runtime_parity_value(row)
+                    row_identity = (
+                        str(canonical_row.get("timestamp") or canonical_row.get("time") or ""),
+                        str(canonical_row.get("end") or ""),
+                        str(canonical_row.get("symbol") or ""),
+                        str(canonical_row.get("timeframe") or ""),
+                    )
+                    if any(row_identity):
+                        existing = rows_by_identity.get(row_identity)
+                        if existing is not None and existing != canonical_row:
+                            raise UnifiedRuntimeContractError(
+                                "chunked runtime feature rows conflict at the same semantic identity"
+                            )
+                        rows_by_identity[row_identity] = canonical_row
+                    else:
+                        row_hash = compute_runtime_contract_hash(canonical_row)
+                        anonymous_rows[row_hash] = canonical_row
+            merged_rows = [
+                rows_by_identity[key] for key in sorted(rows_by_identity)
+            ] + [anonymous_rows[key] for key in sorted(anonymous_rows)]
+            canonical_output: Any = {
+                "type": "feature_set",
+                "data": {"featureRows": merged_rows},
+                "meta": expected_meta,
+            }
+        else:
+            if len(outputs) != 1:
+                raise UnifiedRuntimeContractError(
+                    "runtime feature observation node identity must be unique"
+                )
+            canonical_output = outputs[0]
+        trace.append(
+            {
+                "nodeId": node_id,
+                "nodeType": node_type,
+                "output": canonical_output,
+            }
+        )
+    return sorted(trace, key=lambda item: (item["nodeId"], item["nodeType"]))
+
+
+def canonicalize_runtime_signal_trace(signals: Sequence[Any]) -> list[dict[str, Any]]:
+    """Canonicalize complete emitted signals across runner-only wrappers."""
+
+    trace: list[dict[str, Any]] = []
+    for raw_signal in signals:
+        if isinstance(raw_signal, BaseModel):
+            signal = raw_signal.model_dump(mode="json", by_alias=True, exclude_none=True)
+        elif isinstance(raw_signal, Mapping):
+            signal = raw_signal
+        else:
+            raise UnifiedRuntimeContractError(
+                f"runtime signal trace rows must be mappings, got {type(raw_signal).__name__}"
+            )
+        trace.append(
+            {
+                str(key): (
+                    canonical_utc_timestamp(value)
+                    if str(key) in SIGNAL_TIMESTAMP_FIELDS and value is not None
+                    else canonicalize_runtime_decimal_value(value)
+                    if str(key) in SIGNAL_DECIMAL_FIELDS and value is not None
+                    else canonicalize_runtime_parity_value(value)
+                )
+                for key, value in sorted(signal.items(), key=lambda item: str(item[0]))
+                if str(key) not in RUNNER_ONLY_SIGNAL_FIELDS
+                and not str(key).startswith("_")
+            }
+        )
+    return trace
+
+
+def canonicalize_runtime_order_trace(events: Sequence[Any]) -> list[dict[str, Any]]:
+    """Canonicalize explicitly attributed V2 order lifecycle evidence."""
+
+    trace: list[dict[str, Any]] = []
+    seen_identities: set[tuple[str, str]] = set()
+    for raw_event in events:
+        event = _runtime_parity_mapping(raw_event, label="runtime order event")
+        required_ids = {
+            key: str(event.get(key) or "").strip()
+            for key in (
+                "intentId",
+                "commandId",
+                "clientOrderId",
+                "strategyIntentId",
+                "instrumentId",
+            )
+        }
+        if any(not value for value in required_ids.values()):
+            raise UnifiedRuntimeContractError(
+                "runtime order events require complete V2 logical identity"
+            )
+        identity = (required_ids["commandId"], required_ids["clientOrderId"])
+        if identity in seen_identities:
+            raise UnifiedRuntimeContractError(
+                "runtime order command/client identity must be unique"
+            )
+        seen_identities.add(identity)
+        raw_status = str(event.get("status") or "").strip().lower().replace(" ", "_")
+        if raw_status.startswith("reject"):
+            status = "REJECTED"
+        elif raw_status in {"cancelled", "canceled"}:
+            status = "CANCELLED"
+        elif raw_status in {
+            "simulated",
+            "submitted",
+            "accepted",
+            "partiallyfilled",
+            "partially_filled",
+            "filled",
+        }:
+            status = "ACCEPTED"
+        else:
+            raise UnifiedRuntimeContractError(
+                f"unsupported runtime order status: {raw_status or '<missing>'}"
+            )
+        side = str(event.get("side") or "").strip().upper()
+        if side not in {"BUY", "SELL"}:
+            raise UnifiedRuntimeContractError("runtime order events require BUY/SELL side")
+        if "reduceOnly" not in event or not isinstance(event.get("reduceOnly"), bool):
+            raise UnifiedRuntimeContractError(
+                "runtime order events require explicit reduceOnly bool"
+            )
+        quantity = event.get("quantityDecimal", event.get("quantity"))
+        if quantity is None:
+            raise UnifiedRuntimeContractError(
+                "runtime order events require quantityDecimal"
+            )
+        event_time = (
+            event.get("eventTime")
+            or event.get("availableAt")
+            or event.get("timestamp")
+            or event.get("orderTimestamp")
+            or event.get("executedAt")
+        )
+        if event_time is None:
+            raise UnifiedRuntimeContractError("runtime order events require eventTime")
+        item: dict[str, Any] = {
+            **required_ids,
+            "side": side,
+            "quantityDecimal": canonicalize_runtime_decimal_value(quantity),
+            "reduceOnly": event["reduceOnly"],
+            "status": status,
+            "eventTime": canonical_utc_timestamp(event_time),
+        }
+        rejection_reason = str(event.get("rejectionReason") or event.get("reason") or "").strip()
+        if status == "REJECTED" and rejection_reason:
+            item["rejectionReason"] = rejection_reason
+        trace.append(item)
+    return sorted(
+        trace,
+        key=lambda item: (
+            item["eventTime"],
+            item["commandId"],
+            item["clientOrderId"],
+        ),
+    )
+
+
+def _runtime_parity_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
+    if isinstance(value, BaseModel):
+        payload = value.model_dump(mode="json", by_alias=True, exclude_none=True)
+        if isinstance(payload, Mapping):
+            return payload
+    if isinstance(value, Mapping):
+        return value
+    raise UnifiedRuntimeContractError(
+        f"{label} rows must be mappings, got {type(value).__name__}"
+    )
+
+
+def _canonical_risk_decision(value: Any) -> str:
+    normalized = str(value or "").strip().upper()
+    aliases = {
+        "ALLOWED": "ALLOW",
+        "PASSED": "ALLOW",
+        "PASS": "ALLOW",
+        "REJECT": "BLOCK",
+        "REJECTED": "BLOCK",
+        "BLOCKED": "BLOCK",
+        "DEGRADED": "DEGRADE",
+        "REDUCE": "DEGRADE",
+        "NOT_EVALUATED": "NOT_EVALUATED",
+    }
+    normalized = aliases.get(normalized, normalized)
+    if normalized not in {"ALLOW", "BLOCK", "DEGRADE", "SKIP", "ERROR", "NOT_EVALUATED"}:
+        raise UnifiedRuntimeContractError(
+            f"unsupported runtime risk decision: {value!r}"
+        )
+    return normalized
+
+
+def _canonical_risk_rule_results(
+    raw_rules: Any,
+    *,
+    fallback_decision: str,
+) -> list[dict[str, Any]]:
+    if raw_rules is None:
+        return []
+    if not isinstance(raw_rules, Sequence) or isinstance(raw_rules, (str, bytes, bytearray)):
+        raise UnifiedRuntimeContractError("runtime risk rule results must be a sequence")
+    results: list[dict[str, Any]] = []
+    for raw_rule in raw_rules:
+        rule = _runtime_parity_mapping(raw_rule, label="runtime risk rule result")
+        rule_id = str(rule.get("ruleId") or rule.get("id") or "").strip()
+        if not rule_id:
+            raise UnifiedRuntimeContractError("runtime risk rule result requires ruleId")
+        reasons = rule.get("reasons")
+        reason = rule.get("reason") or rule.get("message")
+        if reason is None and isinstance(reasons, Sequence) and not isinstance(
+            reasons, (str, bytes, bytearray)
+        ):
+            reason = "; ".join(str(item) for item in reasons if str(item).strip())
+        item: dict[str, Any] = {
+            "ruleId": rule_id,
+            "decision": _canonical_risk_decision(
+                rule.get("decision") or fallback_decision
+            ),
+        }
+        if item["decision"] == "ALLOW":
+            continue
+        if reason is not None and str(reason).strip():
+            item["reason"] = str(reason).strip()
+        if rule.get("metrics") is not None:
+            metrics = _runtime_parity_mapping(
+                rule["metrics"],
+                label="runtime risk rule metrics",
+            )
+            item["metrics"] = canonicalize_runtime_parity_value(
+                {
+                    str(key): value
+                    for key, value in metrics.items()
+                    if str(key) not in RUNNER_ONLY_RISK_METRIC_FIELDS
+                }
+            )
+        results.append(item)
+    return sorted(results, key=lambda item: (item["ruleId"], repr(item)))
+
+
+def canonicalize_runtime_risk_decision_trace(
+    events: Sequence[Any],
+) -> list[dict[str, Any]]:
+    """Canonicalize Simulation/Paper risk decisions by behavior, not envelope."""
+
+    trace: list[dict[str, Any]] = []
+    for raw_event in events:
+        event = _runtime_parity_mapping(raw_event, label="runtime risk decision")
+        payload = event.get("payload")
+        decision_payload = payload if isinstance(payload, Mapping) else event
+        signal = event.get("signal")
+        signal_payload = signal if isinstance(signal, Mapping) else {}
+        raw_decision = (
+            decision_payload.get("riskDecision")
+            or decision_payload.get("decision")
+            or event.get("decision")
+            or decision_payload.get("status")
+        )
+        decision = _canonical_risk_decision(raw_decision)
+        timestamp = (
+            decision_payload.get("eventTime")
+            or decision_payload.get("timestamp")
+            or signal_payload.get("eventTime")
+            or signal_payload.get("timestamp")
+            or event.get("eventTime")
+            or event.get("timestamp")
+            or event.get("occurredAt")
+            or event.get("occurred_at")
+        )
+        item: dict[str, Any] = {"decision": decision}
+        if timestamp is not None:
+            item["timestamp"] = canonical_utc_timestamp(timestamp)
+        symbol = decision_payload.get("symbol") or event.get("symbol") or signal_payload.get("symbol")
+        if symbol is not None and str(symbol).strip():
+            item["symbol"] = str(symbol).strip().upper()
+        side = decision_payload.get("side") or event.get("side") or signal_payload.get("side") or signal_payload.get("action")
+        if side is not None and str(side).strip():
+            item["side"] = str(side).strip().upper()
+        quantity = decision_payload.get("quantity")
+        if quantity is None:
+            quantity = signal_payload.get("quantity")
+        if quantity is None:
+            quantity = signal_payload.get("riskAdjustedQuantity")
+        if quantity is not None:
+            item["quantity"] = canonicalize_runtime_decimal_value(quantity)
+        raw_reasons = decision_payload.get("reasons", event.get("reasons"))
+        if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes, bytearray)):
+            reasons = [str(reason).strip() for reason in raw_reasons if str(reason).strip()]
+        else:
+            reason = decision_payload.get("reason") or event.get("reason")
+            reasons = [str(reason).strip()] if reason is not None and str(reason).strip() else []
+        item["reasons"] = reasons
+        raw_rules = (
+            decision_payload.get("ruleResults")
+            or decision_payload.get("events")
+            or event.get("ruleResults")
+        )
+        rules = _canonical_risk_rule_results(
+            raw_rules,
+            fallback_decision=decision,
+        )
+        top_rule_id = str(decision_payload.get("ruleId") or "").strip()
+        if (
+            decision != "ALLOW"
+            and top_rule_id
+            and not any(rule["ruleId"] == top_rule_id for rule in rules)
+        ):
+            rules.append({"ruleId": top_rule_id, "decision": decision})
+            rules.sort(key=lambda rule: (rule["ruleId"], repr(rule)))
+        item["ruleResults"] = rules
+        adjustments = event.get("adjustments") or decision_payload.get("adjustments")
+        if isinstance(adjustments, Mapping) and adjustments:
+            item["adjustments"] = canonicalize_runtime_parity_value(adjustments)
+        trace.append(item)
+    return sorted(
+        trace,
+        key=lambda item: (
+            str(item.get("timestamp") or ""),
+            str(item.get("symbol") or ""),
+            str(item.get("side") or ""),
+            repr(item),
+        ),
+    )
+
+
+class RuntimeFeatureNodeIdentityV1(UnifiedRuntimeModel):
+    node_id: str = Field(alias="nodeId")
+    node_type: str = Field(alias="nodeType")
+
+    @field_validator("node_id")
+    @classmethod
+    def _validate_node_id(cls, value: str) -> str:
+        return _require_identifier(value, "nodeId")
+
+    @field_validator("node_type")
+    @classmethod
+    def _validate_node_type(cls, value: str) -> str:
+        normalized = str(value or "").strip()
+        if not normalized.startswith("feature."):
+            raise UnifiedRuntimeContractError(
+                "expected feature node type must use the feature.* namespace"
+            )
+        return normalized
+
+
+class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
+    """Explicit, non-authoritative manifest/plan pair supplied to a runner."""
+
+    schema_version: Literal["unified-runtime-shadow-input.v1"] = Field(alias="schemaVersion")
+    run_manifest: RunManifestV1 = Field(alias="runManifest")
+    effective_runtime_plan: EffectiveRuntimePlanV1 = Field(alias="effectiveRuntimePlan")
+    order_intents: list[OrderIntentV2] = Field(default_factory=list, alias="orderIntents")
+    profile_snapshots: list[RuntimeModelProfileSnapshotV1] = Field(
+        default_factory=list,
+        alias="profileSnapshots",
+    )
+    expected_feature_nodes: list[RuntimeFeatureNodeIdentityV1] = Field(
+        default_factory=list,
+        alias="expectedFeatureNodes",
+    )
+
+    @model_validator(mode="after")
+    def _validate_identity(self) -> "RuntimeParityShadowInputV1":
+        manifest = self.run_manifest
+        plan = self.effective_runtime_plan
+        if manifest.manifest_hash is None or not manifest.verify_manifest_hash():
+            raise UnifiedRuntimeContractError("shadow input requires verified RunManifest hash")
+        if plan.plan_hash is None or not plan.verify_plan_hash():
+            raise UnifiedRuntimeContractError("shadow input requires verified EffectiveRuntimePlan hash")
+        if manifest.effective_runtime_plan_id != plan.plan_id:
+            raise UnifiedRuntimeContractError("shadow input manifest and plan IDs do not match")
+        if manifest.effective_runtime_plan_hash != plan.plan_hash:
+            raise UnifiedRuntimeContractError("shadow input manifest and plan hashes do not match")
+        if manifest.environment != plan.environment:
+            raise UnifiedRuntimeContractError("shadow input manifest and plan environments do not match")
+        if manifest.workflow_id != plan.workflow_id:
+            raise UnifiedRuntimeContractError("shadow input manifest and plan workflow IDs do not match")
+        if manifest.workflow_version != plan.workflow_version:
+            raise UnifiedRuntimeContractError("shadow input manifest and plan workflow versions do not match")
+        if manifest.strategy_spec_hash != plan.strategy_spec_hash:
+            raise UnifiedRuntimeContractError("shadow input manifest and plan strategy hashes do not match")
+        profiles = {profile.kind: profile for profile in plan.profile_refs}
+        manifest_profile_ids = {
+            "fee": manifest.fee_profile_ref,
+            "cost": manifest.cost_model_version,
+            "fill": manifest.fill_model_version,
+            "execution": manifest.execution_model_version,
+        }
+        for kind, manifest_profile_id in manifest_profile_ids.items():
+            profile = profiles.get(kind)
+            if profile is None or profile.profile_id != manifest_profile_id:
+                raise UnifiedRuntimeContractError(
+                    f"shadow input RunManifest {kind} profile does not match EffectiveRuntimePlan"
+                )
+        if self.profile_snapshots:
+            snapshots = {snapshot.kind: snapshot for snapshot in self.profile_snapshots}
+            if len(snapshots) != len(self.profile_snapshots):
+                raise UnifiedRuntimeContractError(
+                    "shadow input profileSnapshots must be unique by kind"
+                )
+            if set(snapshots) != {"fee", "cost", "fill", "execution"}:
+                raise UnifiedRuntimeContractError(
+                    "shadow input profileSnapshots must contain fee, cost, fill, and execution"
+                )
+            for kind, snapshot in snapshots.items():
+                profile = profiles[kind]
+                if (
+                    snapshot.profile_id != profile.profile_id
+                    or snapshot.version != profile.version
+                    or snapshot.content_hash != profile.content_hash
+                ):
+                    raise UnifiedRuntimeContractError(
+                        f"shadow input {kind} profileSnapshot does not match EffectiveRuntimePlan ref"
+                    )
+        expected_features = [
+            (node.node_id, node.node_type) for node in self.expected_feature_nodes
+        ]
+        if len(expected_features) != len(set(expected_features)):
+            raise UnifiedRuntimeContractError(
+                "shadow input expectedFeatureNodes must be unique by nodeId/nodeType"
+            )
+        intent_ids = [intent.intent_id for intent in self.order_intents]
+        command_ids = [intent.command_id for intent in self.order_intents]
+        client_order_ids = [intent.client_order_id for intent in self.order_intents]
+        strategy_intent_ids = [intent.strategy_intent_id for intent in self.order_intents]
+        if any(
+            len(values) != len(set(values))
+            for values in (
+                intent_ids,
+                command_ids,
+                client_order_ids,
+                strategy_intent_ids,
+            )
+        ):
+            raise UnifiedRuntimeContractError(
+                "shadow input OrderIntentV2 identities must be unique"
+            )
+        plan_targets = {
+            (binding.instrument_id, binding.execution_target_id)
+            for binding in plan.instrument_bindings
+        }
+        for intent in self.order_intents:
+            if intent.effective_runtime_plan_hash != plan.plan_hash:
+                raise UnifiedRuntimeContractError(
+                    "shadow OrderIntentV2 effectiveRuntimePlanHash does not match plan"
+                )
+            if (intent.instrument_id, intent.execution_target_id) not in plan_targets:
+                raise UnifiedRuntimeContractError(
+                    "shadow OrderIntentV2 target is absent from EffectiveRuntimePlan bindings"
+                )
+        return self
 
 
 class RuntimeParityLayerEvidenceV1(UnifiedRuntimeModel):

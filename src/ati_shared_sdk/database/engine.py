@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from .settings import DatabaseSettings
 
+LOGGER = logging.getLogger(__name__)
+
 # SQLAlchemy imports (required for MariaDB/MySQL)
 try:
     from sqlalchemy.ext.asyncio import AsyncEngine as SQLAlchemyAsyncEngine
@@ -203,11 +205,37 @@ def create_async_engine(settings: DatabaseSettings) -> AsyncEngine:
 				sqlalchemy_dsn,
 				**settings.engine_options(),
 		)
+		_install_safe_aiomysql_termination(sqlalchemy_engine)
 		_set_mysql_session_timezone(sqlalchemy_engine)
 
 		return AsyncEngine(sqlalchemy_engine)
 
 	raise ValueError(f"Unsupported DSN: {dsn}")
+
+
+def _install_safe_aiomysql_termination(sqlalchemy_engine: SQLAlchemyAsyncEngine) -> None:
+    """Ignore aiomysql's redundant close on an already closed uvloop transport.
+
+    SQLAlchemy invalidates stale pooled connections before opening a healthy
+    replacement.  aiomysql's graceful termination can itself raise when the
+    peer has already closed the TCP transport, turning routine stale-connection
+    recovery into a noisy pool ERROR.  Only that exact cleanup condition is
+    suppressed; all other termination errors still propagate.
+    """
+
+    dialect = sqlalchemy_engine.sync_engine.dialect
+    terminate = dialect.do_terminate
+
+    def _safe_terminate(connection):  # noqa: ANN001
+        try:
+            terminate(connection)
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if "handler is closed" not in message and "tcptransport closed=true" not in message:
+                raise
+            LOGGER.debug("Ignored redundant aiomysql close for an already closed transport")
+
+    dialect.do_terminate = _safe_terminate
 
 
 def _set_mysql_session_timezone(sqlalchemy_engine: SQLAlchemyAsyncEngine) -> None:
