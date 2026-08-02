@@ -114,6 +114,160 @@ def test_shadow_input_requires_one_verified_matching_manifest_and_plan() -> None
     assert parsed.effective_runtime_plan.plan_hash == plan.plan_hash
 
 
+def test_shadow_input_binds_u2a_observations_without_expanding_execution() -> None:
+    request_payload = effective_plan_request_payload()
+    primary = request_payload["instruments"][0]
+    request_payload["instruments"].append(
+        {
+            **primary,
+            "instrumentId": "future:MES:202609:CME",
+            "displaySymbol": "MESU6",
+            "rootSymbol": "MES",
+            "contractMultiplier": "5",
+        }
+    )
+    primary_binding = request_payload["bindingSnapshots"][0]
+    request_payload["bindingSnapshots"].append(
+        {
+            **primary_binding,
+            "bindingId": "binding:mes:simulation:v1",
+            "instrumentId": "future:MES:202609:CME",
+            "brokerSymbol": "MESU6",
+        }
+    )
+    request = EffectiveRuntimePlanCompileRequestV1.model_validate(request_payload)
+    plan = compile_effective_runtime_plan_shadow(request)
+    _, base_manifest = _plan_and_manifest()
+    manifest = base_manifest.model_copy(
+        update={
+            "effective_runtime_plan_id": plan.plan_id,
+            "effective_runtime_plan_hash": plan.plan_hash,
+            "instrument_metadata_versions": {
+                "future:MNQ:202609:CME": 4,
+                "future:MES:202609:CME": 4,
+            },
+        }
+    )
+    manifest = manifest.model_copy(update={"manifest_hash": manifest.compute_manifest_hash()})
+    subscriptions = [
+        {
+            "schemaVersion": "market-data-subscription.v2",
+            "subscriptionId": "bars:mnq:5m",
+            "instrumentId": "future:MNQ:202609:CME",
+            "role": "primary",
+            "dataType": "bars",
+            "timeframe": "5m",
+            "priceField": "trade",
+            "calendarId": "CME_EQUITY_INDEX",
+            "realtimeRequired": True,
+            "freshnessLimit": "10m",
+            "alignmentPolicy": "primary_clock",
+        },
+        {
+            "schemaVersion": "market-data-subscription.v2",
+            "subscriptionId": "bars:mes:1h",
+            "instrumentId": "future:MES:202609:CME",
+            "role": "reference",
+            "dataType": "bars",
+            "timeframe": "1h",
+            "priceField": "trade",
+            "calendarId": "CME_EQUITY_INDEX",
+            "realtimeRequired": True,
+            "freshnessLimit": "2h",
+            "alignmentPolicy": "last_closed_bar",
+        },
+    ]
+    payload = {
+        "schemaVersion": "unified-runtime-shadow-input.v1",
+        "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "instrumentRefs": [
+            item.model_dump(mode="json", by_alias=True, exclude_none=True)
+            for item in request.instruments
+        ],
+        "multiAssetDataPlan": {
+            "schemaVersion": "multi-asset-data-plan.v2",
+            "universe": {
+                "schemaVersion": "strategy-universe.v2",
+                "observationUniverse": ["future:MNQ:202609:CME", "future:MES:202609:CME"],
+                "decisionUniverse": ["future:MNQ:202609:CME"],
+                "executionUniverse": ["future:MNQ:202609:CME"],
+            },
+            "subscriptions": subscriptions,
+        },
+    }
+
+    parsed = RuntimeParityShadowInputV1.model_validate(payload)
+    assert parsed.multi_asset_data_plan is not None
+    assert parsed.multi_asset_data_plan.universe.execution_universe == ["future:MNQ:202609:CME"]
+    artifact = build_runtime_parity_artifact(
+        artifact_id="parity:simulation:u2a",
+        run_manifest=manifest,
+        effective_plan=plan,
+        runner_environment="simulation",
+        layer_payloads=_layer_payloads(),
+        evidence_levels={layer: "exact" for layer in REQUIRED_PARITY_LAYERS},
+        captured_at="2026-08-02T00:00:00Z",
+        multi_asset_data_plan=parsed.multi_asset_data_plan,
+    )
+    assert artifact.multi_asset_data_plan_hash is not None
+    legacy_identity_artifact = build_runtime_parity_artifact(
+        artifact_id="parity:simulation:u2a-legacy-identity",
+        run_manifest=manifest,
+        effective_plan=plan,
+        runner_environment="simulation",
+        layer_payloads=_layer_payloads(),
+        evidence_levels={layer: "exact" for layer in REQUIRED_PARITY_LAYERS},
+        captured_at="2026-08-02T00:00:00Z",
+    )
+    assert artifact.parity_input_hash != legacy_identity_artifact.parity_input_hash
+
+    reference_order = deepcopy(payload)
+    reference_order["orderIntents"] = [
+        {
+            "schemaVersion": "order-intent.v2",
+            "intentId": "order-intent:mes:entry",
+            "commandId": "command:mes:entry",
+            "clientOrderId": "client-order:mes:entry",
+            "strategyIntentId": "strategy-intent:mes:entry",
+            "positionGroupId": "position-group:mes",
+            "instrumentId": "future:MES:202609:CME",
+            "executionTargetId": "execution-target:simulation:001",
+            "side": "BUY",
+            "quantityDecimal": "1",
+            "orderType": "MARKET",
+            "timeInForce": "DAY",
+            "reduceOnly": False,
+            "riskDecisionId": "risk-decision:mes:entry",
+            "executionPolicyId": "execution-policy:simulation:001",
+            "effectiveRuntimePlanHash": plan.plan_hash,
+            "eventTime": "2026-08-02T00:00:01Z",
+            "availableAt": "2026-08-02T00:00:01Z",
+        }
+    ]
+    with pytest.raises(ValueError, match="outside executionUniverse"):
+        RuntimeParityShadowInputV1.model_validate(reference_order)
+
+    missing_refs = deepcopy(payload)
+    missing_refs["instrumentRefs"] = missing_refs["instrumentRefs"][:1]
+    with pytest.raises(ValueError, match="missing InstrumentRef.*MES"):
+        RuntimeParityShadowInputV1.model_validate(missing_refs)
+
+    missing_manifest_metadata = deepcopy(payload)
+    missing_manifest_metadata["runManifest"]["instrumentMetadataVersions"].pop(
+        "future:MES:202609:CME"
+    )
+    missing_manifest_metadata["runManifest"].pop("manifestHash")
+    changed_manifest = RunManifestV1.model_validate(
+        missing_manifest_metadata["runManifest"]
+    ).with_computed_hash()
+    missing_manifest_metadata["runManifest"] = changed_manifest.model_dump(
+        mode="json", by_alias=True, exclude_none=True
+    )
+    with pytest.raises(ValueError, match="absent or drifted in RunManifest metadata"):
+        RuntimeParityShadowInputV1.model_validate(missing_manifest_metadata)
+
+
 def test_shadow_input_binds_mark_to_manifest_snapshot_and_instrument() -> None:
     plan, manifest = _plan_and_manifest()
     payload = {

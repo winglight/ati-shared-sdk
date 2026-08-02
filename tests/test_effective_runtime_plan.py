@@ -9,8 +9,13 @@ from ati_shared_sdk.common.effective_runtime_plan import (
     EffectiveRuntimePlanCompileRequestV1,
     EffectiveRuntimePlanV1,
     compile_effective_runtime_plan_shadow,
+    validate_u2a_multi_asset_data_plan,
 )
-from ati_shared_sdk.common.schemas import UnifiedRuntimeContractError
+from ati_shared_sdk.common.schemas import (
+    InstrumentRefV1,
+    MultiAssetDataPlanV2,
+    UnifiedRuntimeContractError,
+)
 from unified_runtime_fixtures import HASH_A, effective_plan_request_payload
 
 
@@ -96,3 +101,106 @@ def test_effective_plan_rejects_incorrect_declared_hash() -> None:
 
     with pytest.raises(ValidationError, match="planHash does not match"):
         EffectiveRuntimePlanV1.model_validate(payload)
+
+
+def _u2a_compile_payload() -> dict[str, object]:
+    payload = _request_payload()
+    primary = payload["instruments"][0]
+    reference = {
+        **primary,
+        "instrumentId": "future:MES:202609:CME",
+        "displaySymbol": "MESU6",
+        "rootSymbol": "MES",
+        "contractMultiplier": "5",
+    }
+    payload["instruments"].append(reference)
+    binding = payload["bindingSnapshots"][0]
+    payload["bindingSnapshots"].append(
+        {
+            **binding,
+            "bindingId": "binding:mes:simulation:v1",
+            "instrumentId": "future:MES:202609:CME",
+            "brokerSymbol": "MESU6",
+        }
+    )
+    return payload
+
+
+def _u2a_data_plan() -> MultiAssetDataPlanV2:
+    common = {
+        "schemaVersion": "market-data-subscription.v2",
+        "dataType": "bars",
+        "priceField": "trade",
+        "calendarId": "CME_EQUITY_INDEX",
+        "realtimeRequired": True,
+        "freshnessLimit": "10m",
+        "alignmentPolicy": "last_closed_bar",
+    }
+    return MultiAssetDataPlanV2.model_validate(
+        {
+            "schemaVersion": "multi-asset-data-plan.v2",
+            "universe": {
+                "schemaVersion": "strategy-universe.v2",
+                "observationUniverse": ["future:MNQ:202609:CME", "future:MES:202609:CME"],
+                "decisionUniverse": ["future:MNQ:202609:CME"],
+                "executionUniverse": ["future:MNQ:202609:CME"],
+            },
+            "subscriptions": [
+                {
+                    **common,
+                    "subscriptionId": "bars:mnq:5m",
+                    "instrumentId": "future:MNQ:202609:CME",
+                    "role": "primary",
+                    "timeframe": "5m",
+                },
+                {
+                    **common,
+                    "subscriptionId": "bars:mes:1h",
+                    "instrumentId": "future:MES:202609:CME",
+                    "role": "reference",
+                    "timeframe": "1h",
+                },
+            ],
+        }
+    )
+
+
+def test_u2a_data_plan_is_bound_to_instrument_metadata_and_runtime_targets() -> None:
+    request = EffectiveRuntimePlanCompileRequestV1.model_validate(_u2a_compile_payload())
+    effective_plan = compile_effective_runtime_plan_shadow(request)
+
+    assert validate_u2a_multi_asset_data_plan(
+        _u2a_data_plan(),
+        effective_plan,
+        request.instruments,
+    ) is not None
+
+
+def test_u2a_data_plan_fails_closed_when_observation_instrument_ref_is_missing() -> None:
+    request = EffectiveRuntimePlanCompileRequestV1.model_validate(_u2a_compile_payload())
+    effective_plan = compile_effective_runtime_plan_shadow(request)
+
+    with pytest.raises(UnifiedRuntimeContractError, match="missing InstrumentRef.*MES"):
+        validate_u2a_multi_asset_data_plan(
+            _u2a_data_plan(),
+            effective_plan,
+            [request.instruments[0]],
+        )
+
+
+def test_u2a_data_plan_fails_closed_when_instrument_metadata_drifts() -> None:
+    request = EffectiveRuntimePlanCompileRequestV1.model_validate(_u2a_compile_payload())
+    effective_plan = compile_effective_runtime_plan_shadow(request)
+    changed_reference = InstrumentRefV1.model_validate(
+        {
+            **request.instruments[1].model_dump(by_alias=True, mode="json"),
+            "contractMultiplier": "10",
+        }
+    )
+
+    with pytest.raises(UnifiedRuntimeContractError, match="hash does not match.*MES"):
+        validate_u2a_multi_asset_data_plan(
+            _u2a_data_plan(),
+            effective_plan,
+            [request.instruments[0], changed_reference],
+        )

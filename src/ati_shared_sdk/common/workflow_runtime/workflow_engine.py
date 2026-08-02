@@ -2117,15 +2117,21 @@ class StrategyStudioWorkflowEngine:
         for index, subscription in enumerate(workflow.data_subscription_spec.subscriptions):
             subscription_symbol = str(subscription.symbol or "").strip().upper()
             subscription_timeframe = str(subscription.timeframe or "").strip()
-            if workflow_symbol and subscription.stream == "bars" and subscription_symbol and subscription_symbol != workflow_symbol:
+            if (
+                subscription.stream == "bars"
+                and subscription_symbol
+                and universe_symbols
+                and subscription_symbol not in universe_symbols
+            ):
                 issues.append(
                     StrategyStudioWorkflowValidationIssue(
                         severity="error",
                         path=f"dataSubscriptionSpec.subscriptions[{index}].symbol",
                         message=(
-                            f"Bar subscription symbol `{subscription_symbol}` must match executionProfile.symbol "
-                            f"`{workflow_symbol}`."
+                            f"Bar subscription symbol `{subscription_symbol}` must be included in "
+                            "universeSpec.symbols. A data subscription does not grant execution authority."
                         ),
+                        code="workflow_observation_symbol_outside_universe",
                     )
                 )
 
@@ -2151,15 +2157,17 @@ class StrategyStudioWorkflowEngine:
             if node.type in {"source.market_bars", "input.market_bars"}:
                 node_symbol = str(node.config.get("symbol") or "").strip().upper()
                 node_timeframe = str(node.config.get("timeframe") or node.config.get("interval") or "").strip()
-                if workflow_symbol and node_symbol and node_symbol != workflow_symbol:
+                if node_symbol and universe_symbols and node_symbol not in universe_symbols:
                     issues.append(
                         StrategyStudioWorkflowValidationIssue(
                             severity="error",
                             path=f"nodes[{index}].config.symbol",
                             message=(
-                                f"Market bars node symbol `{node_symbol}` must match executionProfile.symbol "
-                                f"`{workflow_symbol}`."
+                                f"Market bars node symbol `{node_symbol}` must be included in "
+                                "universeSpec.symbols. Observation assets do not expand execution authority."
                             ),
+                            code="workflow_observation_symbol_outside_universe",
+                            nodeId=node.node_id,
                         )
                     )
             if node.type == "feature.indicator_pack":
@@ -2701,8 +2709,28 @@ class StrategyStudioWorkflowEngine:
                     continue
                 aliases = incoming_aliases.get((node.node_id, key), [])
                 normalized_aliases = [str(alias or "").strip() for alias in aliases]
+                repeated_edges = [
+                    edge
+                    for edge in workflow.edges
+                    if edge.to_node_id == node.node_id and edge.to_input_key == key
+                ]
+                source_instruments = {
+                    str(
+                        nodes_by_id[edge.from_node_id].config.get("instrumentId")
+                        or nodes_by_id[edge.from_node_id].config.get("symbol")
+                        or ""
+                    ).strip().upper()
+                    for edge in repeated_edges
+                    if edge.from_node_id in nodes_by_id
+                    and str(
+                        nodes_by_id[edge.from_node_id].config.get("instrumentId")
+                        or nodes_by_id[edge.from_node_id].config.get("symbol")
+                        or ""
+                    ).strip()
+                }
                 aliases_required = (
-                    (node.type == "feature.market_regime_classifier" and key == "contextFeatures")
+                    len(source_instruments) > 1
+                    or (node.type == "feature.market_regime_classifier" and key == "contextFeatures")
                     or (
                         node.type == "decision.signal_rule_engine"
                         and key == "features"

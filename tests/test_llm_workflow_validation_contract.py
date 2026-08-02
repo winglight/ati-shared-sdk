@@ -110,6 +110,7 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "state_machine_bare_parameter",
         "state_machine_bare_export_variable",
         "state_machine_pseudo_dsl",
+        "state_machine_quoted_scalar_assignment",
         "signal_feature_ref_not_materialized",
         "asof_required_config_omitted",
         "asof_edge_alias_used_as_feature_namespace",
@@ -125,6 +126,10 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     assert "machine.<machineId>.variables.<name>" in failures[
         "state_machine_bare_export_variable"
     ]
+    assert any(
+        "native JSON true/false" in rule
+        for rule in contract["rules"]["stateMachine"]
+    )
     assert contract["output"]["shape"]["workflow"]
     assert contract["output"]["shape"]["workflow"]["workflowId"] == "wf-test"
     assert contract["output"]["shape"]["workflow"]["name"] == "Test"

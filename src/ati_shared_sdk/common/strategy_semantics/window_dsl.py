@@ -124,7 +124,18 @@ def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: M
     row = rows[index] if 0 <= index < len(rows) else {}
     if isinstance(node, ast.Constant): return node.value
     if isinstance(node, ast.Name):
-        if node.id in {"True", "False", "None"}: return {"True": True, "False": False, "None": None}[node.id]
+        literals = {
+            "True": True,
+            "False": False,
+            "None": None,
+            # State-machine configs are JSON documents and agent-generated
+            # expressions commonly use JSON-style literal spelling.
+            "true": True,
+            "false": False,
+            "null": None,
+        }
+        if node.id in literals:
+            return literals[node.id]
         return extra.get(node.id, row.get(node.id))
     if isinstance(node, ast.Attribute):
         base = _eval(node.value, rows, index, extra)

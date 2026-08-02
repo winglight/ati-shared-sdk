@@ -85,3 +85,74 @@ def test_trend_guardrails_accepts_higher_timeframe_features_without_primary_feat
 
     issues = StrategyStudioWorkflowEngine().validate(workflow)
     assert not any(item.code == "trend_guardrails_primary_features_missing" for item in issues)
+
+
+def test_repeated_multi_asset_inputs_require_unique_stable_aliases() -> None:
+    feature_nodes = [
+        StrategyStudioWorkflowNode(
+            nodeId=f"features_{symbol.lower()}",
+            type="feature.indicator_pack",
+            title=f"Features {symbol}",
+            config={"symbol": symbol, "timeframe": "5m"},
+        )
+        for symbol in ("MNQ", "MES")
+    ]
+    guardrails = StrategyStudioWorkflowNode(
+        nodeId="trend_guardrails",
+        type="risk.trend_guardrails",
+        title="Trend Guardrails",
+        config={},
+    )
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="wf-u2a-stable-alias",
+        name="U2A stable asset aliases",
+        nodes=[*feature_nodes, guardrails],
+        edges=[
+            StrategyStudioWorkflowEdge(
+                fromNodeId=source.node_id,
+                toNodeId=guardrails.node_id,
+                toInputKey="features",
+                toInputAlias=alias,
+            )
+            for source, alias in zip(feature_nodes, ("mnq_primary", None), strict=True)
+        ],
+    )
+
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+    assert any(item.code == "workflow_input_alias_required" for item in issues)
+
+    workflow.edges[1].to_input_alias = "mes_reference"
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+    assert not any(item.code in {"workflow_input_alias_required", "workflow_input_alias_duplicate"} for item in issues)
+
+
+def test_reference_market_node_must_belong_to_universe_not_equal_primary_symbol() -> None:
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="wf-u2a-observation-universe",
+        name="U2A observation universe",
+        executionProfile={"symbol": "MNQ", "timeframe": "5m"},
+        universeSpec={"symbols": ["MNQ", "MES"], "primaryTimeframe": "5m"},
+        nodes=[
+            StrategyStudioWorkflowNode(
+                nodeId="bars_mnq",
+                type="source.market_bars",
+                title="MNQ Bars",
+                config={"symbol": "MNQ", "timeframe": "5m"},
+            ),
+            StrategyStudioWorkflowNode(
+                nodeId="bars_mes",
+                type="source.market_bars",
+                title="MES Bars",
+                config={"symbol": "MES", "timeframe": "5m"},
+            ),
+        ],
+    )
+
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+    assert not any(item.code == "workflow_observation_symbol_outside_universe" for item in issues)
+
+    workflow.universe_spec.symbols = ["MNQ"]
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+    outside = [item for item in issues if item.code == "workflow_observation_symbol_outside_universe"]
+    assert len(outside) == 1
+    assert outside[0].node_id == "bars_mes"
