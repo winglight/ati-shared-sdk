@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from pydantic import Field, field_validator, model_validator
 
@@ -14,6 +14,7 @@ from .schemas.unified_runtime import (
     canonical_decimal_string,
     canonical_utc_timestamp,
     compute_runtime_contract_hash,
+    parse_utc_datetime,
 )
 from .schemas.unified_runtime_state import (
     AllocationV1,
@@ -96,6 +97,7 @@ class SingleAssetOmsEventV1(UnifiedRuntimeModel):
     fill_quantity_decimal: str | None = Field(default=None, alias="fillQuantityDecimal")
     fill_price_decimal: str | None = Field(default=None, alias="fillPriceDecimal")
     fee_decimal: str = Field(default="0", alias="feeDecimal")
+    price_multiplier_decimal: str = Field(default="1", alias="priceMultiplierDecimal")
     reason: str | None = None
     event_time: str = Field(alias="eventTime")
     available_at: str = Field(alias="availableAt")
@@ -114,7 +116,13 @@ class SingleAssetOmsEventV1(UnifiedRuntimeModel):
             return None
         return _require_identifier(value, info.field_name)
 
-    @field_validator("fill_quantity_decimal", "fill_price_decimal", "fee_decimal", mode="before")
+    @field_validator(
+        "fill_quantity_decimal",
+        "fill_price_decimal",
+        "fee_decimal",
+        "price_multiplier_decimal",
+        mode="before",
+    )
     @classmethod
     def _normalize_decimals(cls, value: Any) -> str | None:
         return None if value is None else canonical_decimal_string(value)
@@ -126,10 +134,12 @@ class SingleAssetOmsEventV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_event(self) -> "SingleAssetOmsEventV1":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         if Decimal(self.fee_decimal) < 0:
             raise UnifiedRuntimeContractError("feeDecimal must not be negative")
+        if Decimal(self.price_multiplier_decimal) <= 0:
+            raise UnifiedRuntimeContractError("priceMultiplierDecimal must be greater than zero")
         fill_fields = (self.fill_id, self.fill_quantity_decimal, self.fill_price_decimal)
         if self.event_type == "FILL":
             if any(value is None for value in fill_fields):
@@ -140,7 +150,11 @@ class SingleAssetOmsEventV1(UnifiedRuntimeModel):
                 raise UnifiedRuntimeContractError("fillQuantityDecimal must be greater than zero")
             if Decimal(self.fill_price_decimal or "0") <= 0:
                 raise UnifiedRuntimeContractError("fillPriceDecimal must be greater than zero")
-        elif any(value is not None for value in fill_fields) or Decimal(self.fee_decimal) != 0:
+        elif (
+            any(value is not None for value in fill_fields)
+            or Decimal(self.fee_decimal) != 0
+            or Decimal(self.price_multiplier_decimal) != 1
+        ):
             raise UnifiedRuntimeContractError("non-FILL events must not contain fill fields or fees")
         return self
 
@@ -205,7 +219,7 @@ class SingleAssetPortfolioStateV1(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError("open position requires positive averagePriceDecimal")
         if Decimal(self.fees_decimal) < 0:
             raise UnifiedRuntimeContractError("feesDecimal must not be negative")
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         return self
 
@@ -263,7 +277,7 @@ def register_order_intent_v2(
         raise UnifiedRuntimeContractError("OrderIntentV2 instrumentId does not match state")
     if intent.execution_target_id != state.execution_target_id:
         raise UnifiedRuntimeContractError("OrderIntentV2 executionTargetId does not match state")
-    if intent.available_at < state.available_at:
+    if parse_utc_datetime(intent.available_at) < parse_utc_datetime(state.available_at):
         raise UnifiedRuntimeContractError("order intent availableAt is earlier than current state")
 
     intent_hash = compute_runtime_contract_hash(intent)
@@ -325,6 +339,7 @@ def _apply_position_fill(
     fill_quantity: Decimal,
     fill_price: Decimal,
     realized_pnl: Decimal,
+    price_multiplier: Decimal,
 ) -> tuple[Decimal, Decimal | None, Decimal]:
     signed_fill = fill_quantity if side == "BUY" else -fill_quantity
     new_quantity = old_quantity + signed_fill
@@ -341,7 +356,7 @@ def _apply_position_fill(
         if old_quantity > 0
         else (old_average - fill_price) * closing_quantity
     )
-    next_realized = realized_pnl + price_pnl
+    next_realized = realized_pnl + price_pnl * price_multiplier
     if new_quantity == 0:
         return new_quantity, None, next_realized
     if old_quantity * new_quantity > 0:
@@ -361,7 +376,7 @@ def apply_single_asset_oms_event(
         return state
     if event.instrument_id != state.instrument_id or event.execution_target_id != state.execution_target_id:
         raise UnifiedRuntimeContractError("OMS event target does not match state")
-    if event.available_at < state.available_at:
+    if parse_utc_datetime(event.available_at) < parse_utc_datetime(state.available_at):
         raise UnifiedRuntimeContractError("OMS event availableAt is earlier than current state")
 
     fill_hash: str | None = None
@@ -376,6 +391,7 @@ def apply_single_asset_oms_event(
                 "fillQuantityDecimal": event.fill_quantity_decimal,
                 "fillPriceDecimal": event.fill_price_decimal,
                 "feeDecimal": event.fee_decimal,
+                "priceMultiplierDecimal": event.price_multiplier_decimal,
                 "eventTime": event.event_time,
                 "availableAt": event.available_at,
             }
@@ -443,6 +459,7 @@ def apply_single_asset_oms_event(
             fill_quantity=fill_quantity,
             fill_price=fill_price,
             realized_pnl=realized,
+            price_multiplier=Decimal(event.price_multiplier_decimal),
         )
         fees += Decimal(event.fee_decimal)
         order_status = "FILLED" if next_filled == Decimal(order.quantity_decimal) else "PARTIALLY_FILLED"
@@ -477,6 +494,39 @@ def apply_single_asset_oms_event(
         event_time=event.event_time,
         available_at=event.available_at,
     )
+
+
+def replay_single_asset_oms_lifecycle(
+    state: SingleAssetPortfolioStateV1,
+    *,
+    intents: Sequence[OrderIntentV2],
+    events: Sequence[SingleAssetOmsEventV1],
+) -> SingleAssetPortfolioStateV1:
+    """Replay intents and OMS events in one deterministic event-clock order."""
+
+    operations: list[tuple[str, int, int, OrderIntentV2 | SingleAssetOmsEventV1]] = []
+    operations.extend(
+        (intent.available_at, 0, index, intent)
+        for index, intent in enumerate(intents)
+    )
+    operations.extend(
+        (event.available_at, 1, index, event)
+        for index, event in enumerate(events)
+    )
+    next_state = state
+    for _available_at, operation_type, _index, payload in sorted(
+        operations,
+        key=lambda item: (parse_utc_datetime(item[0]), item[1], item[2]),
+    ):
+        if operation_type == 0:
+            if not isinstance(payload, OrderIntentV2):
+                raise UnifiedRuntimeContractError("OMS replay intent operation is invalid")
+            next_state = register_order_intent_v2(next_state, payload)
+        else:
+            if not isinstance(payload, SingleAssetOmsEventV1):
+                raise UnifiedRuntimeContractError("OMS replay event operation is invalid")
+            next_state = apply_single_asset_oms_event(next_state, payload)
+    return next_state
 
 
 def project_single_asset_portfolio_dtos(
@@ -530,3 +580,70 @@ def project_single_asset_portfolio_dtos(
         availableAt=state.available_at,
     )
     return position, allocation, group
+
+
+def project_single_asset_oms_parity_state(
+    state: SingleAssetPortfolioStateV1,
+) -> dict[str, Any]:
+    """Project runner-neutral OMS behavior and logical command identity."""
+
+    orders = [
+        {
+            "intentId": order.intent_id,
+            "commandId": order.command_id,
+            "clientOrderId": order.client_order_id,
+            "side": order.side,
+            "quantityDecimal": order.quantity_decimal,
+            "filledQuantityDecimal": order.filled_quantity_decimal,
+            "averageFillPriceDecimal": order.average_fill_price_decimal,
+            "reduceOnly": order.reduce_only,
+            "status": order.status,
+        }
+        for order in state.orders.values()
+    ]
+    orders.sort(key=lambda order: (order["commandId"], order["clientOrderId"]))
+    return {
+        "instrumentId": state.instrument_id,
+        "status": state.status,
+        "quantityDecimal": state.quantity_decimal,
+        "averagePriceDecimal": state.average_price_decimal,
+        "realizedPnlDecimal": state.realized_pnl_decimal,
+        "feesDecimal": state.fees_decimal,
+        "orders": orders,
+        "processedCommandIds": sorted(state.command_hashes),
+        # Broker/simulator event and execution IDs are deliberately not compared
+        # across environments. Their counts still prove replay de-duplication;
+        # conflicting reuse remains fail-closed inside the reducer.
+        "processedEventCount": len(state.processed_event_hashes),
+        "processedFillCount": len(state.processed_fill_hashes),
+        "stateVersion": state.state_version,
+    }
+
+
+def project_single_asset_oms_pnl_parity(
+    state_projection: dict[str, Any],
+) -> dict[str, str]:
+    """Project realized PnL and fee semantics shared by every runner."""
+
+    instrument_id = str(state_projection.get("instrumentId") or "").strip()
+    if not instrument_id:
+        raise UnifiedRuntimeContractError(
+            "OMS PnL parity projection requires instrumentId"
+        )
+    try:
+        gross_realized = Decimal(str(state_projection["realizedPnlDecimal"]))
+        fees = Decimal(str(state_projection["feesDecimal"]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise UnifiedRuntimeContractError(
+            "OMS PnL parity projection requires realizedPnlDecimal and feesDecimal"
+        ) from exc
+    if not gross_realized.is_finite() or not fees.is_finite() or fees < 0:
+        raise UnifiedRuntimeContractError(
+            "OMS PnL parity projection requires finite realized PnL and non-negative fees"
+        )
+    return {
+        "instrumentId": instrument_id,
+        "grossRealizedPnlDecimal": canonical_decimal_string(gross_realized),
+        "feesDecimal": canonical_decimal_string(fees),
+        "netRealizedPnlDecimal": canonical_decimal_string(gross_realized - fees),
+    }

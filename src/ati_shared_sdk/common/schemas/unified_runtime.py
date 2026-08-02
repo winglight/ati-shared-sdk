@@ -69,8 +69,8 @@ def canonical_decimal_string(value: Any) -> str:
     return rendered
 
 
-def canonical_utc_timestamp(value: Any) -> str:
-    """Normalize an aware ISO timestamp to a stable UTC representation."""
+def parse_utc_datetime(value: Any) -> datetime:
+    """Parse an aware ISO timestamp and normalize it to UTC."""
 
     if isinstance(value, datetime):
         parsed = value
@@ -84,7 +84,13 @@ def canonical_utc_timestamp(value: Any) -> str:
         raise UnifiedRuntimeContractError("timestamp must be an ISO string or datetime")
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise UnifiedRuntimeContractError("timestamp must include a UTC offset")
-    normalized = parsed.astimezone(UTC)
+    return parsed.astimezone(UTC)
+
+
+def canonical_utc_timestamp(value: Any) -> str:
+    """Normalize an aware ISO timestamp to a stable UTC representation."""
+
+    normalized = parse_utc_datetime(value)
     timespec = "microseconds" if normalized.microsecond else "seconds"
     return normalized.isoformat(timespec=timespec).replace("+00:00", "Z")
 
@@ -337,13 +343,17 @@ class DataSnapshotManifestV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_window(self) -> "DataSnapshotManifestV1":
-        if self.event_time_end_exclusive <= self.event_time_start:
+        event_start = parse_utc_datetime(self.event_time_start)
+        event_end = parse_utc_datetime(self.event_time_end_exclusive)
+        available_start = parse_utc_datetime(self.available_at_start)
+        available_end = parse_utc_datetime(self.available_at_end)
+        if event_end <= event_start:
             raise UnifiedRuntimeContractError("eventTimeEndExclusive must be later than eventTimeStart")
-        if self.available_at_end < self.available_at_start:
+        if available_end < available_start:
             raise UnifiedRuntimeContractError("availableAtEnd must not be earlier than availableAtStart")
-        if self.available_at_start < self.event_time_start:
+        if available_start < event_start:
             raise UnifiedRuntimeContractError("availableAtStart must not be earlier than eventTimeStart")
-        if self.available_at_end < self.event_time_end_exclusive:
+        if available_end < event_end:
             raise UnifiedRuntimeContractError(
                 "availableAtEnd must not be earlier than eventTimeEndExclusive"
             )

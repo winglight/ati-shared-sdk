@@ -14,6 +14,7 @@ from ati_shared_sdk.common.schemas import (
     TradeSignal,
     compute_runtime_contract_hash,
     project_legacy_trade_signal_to_strategy_intent_v2,
+    project_runtime_exit_order_intent,
 )
 
 HASH_A = "a" * 64
@@ -40,6 +41,32 @@ def test_event_clock_enforces_causal_available_and_observed_times() -> None:
                 "eventTime": "2026-08-02T00:00:01Z",
                 "availableAt": "2026-08-02T00:00:00Z",
                 "sequence": 0,
+            }
+        )
+
+
+def test_event_clock_compares_fractional_timestamps_chronologically() -> None:
+    clock = EventClockV1.model_validate(
+        {
+            "schemaVersion": "event-clock.v1",
+            "clockMode": "event_time",
+            "eventTime": "2026-08-02T00:00:01Z",
+            "availableAt": "2026-08-02T00:00:01.500000Z",
+            "observedAt": "2026-08-02T00:00:01.750000Z",
+            "sequence": 1,
+        }
+    )
+
+    assert clock.available_at == "2026-08-02T00:00:01.500000Z"
+
+    with pytest.raises(ValidationError, match="availableAt must not be earlier"):
+        EventClockV1.model_validate(
+            {
+                "schemaVersion": "event-clock.v1",
+                "clockMode": "event_time",
+                "eventTime": "2026-08-02T00:00:01.500000Z",
+                "availableAt": "2026-08-02T00:00:01Z",
+                "sequence": 2,
             }
         )
 
@@ -124,6 +151,81 @@ def test_order_intent_v2_is_decimal_and_broker_neutral() -> None:
     assert intent.quantity_decimal == "2"
     assert intent.limit_price_decimal == "20100.25"
     assert "nativeParams" not in intent.model_json_schema()["properties"]
+
+
+def test_runtime_exit_intent_is_deterministic_reduce_only_and_entry_scoped() -> None:
+    entry = OrderIntentV2.model_validate(
+        {
+            "schemaVersion": "order-intent.v2",
+            "intentId": "order-intent:entry:001",
+            "commandId": "command:entry:001",
+            "clientOrderId": "client-order:entry:001",
+            "strategyIntentId": "strategy-intent:entry:001",
+            "positionGroupId": "position-group:001",
+            "instrumentId": "future:MNQ:202609:CME",
+            "executionTargetId": "execution-target:simulation:001",
+            "side": "BUY",
+            "quantityDecimal": "2",
+            "orderType": "MARKET",
+            "timeInForce": "DAY",
+            "reduceOnly": False,
+            "riskDecisionId": "risk-decision:entry:001",
+            "executionPolicyId": "execution-policy:001",
+            "effectiveRuntimePlanHash": HASH_A,
+            "eventTime": "2026-08-02T00:00:00Z",
+            "availableAt": "2026-08-02T00:00:00Z",
+        }
+    )
+    first = project_runtime_exit_order_intent(
+        entry,
+        quantity="2.0",
+        trigger_type="exit_engine",
+        trigger_id="hard-stop:fixed-points",
+        event_time="2026-08-02T00:05:00Z",
+    )
+    second = project_runtime_exit_order_intent(
+        entry,
+        quantity=2,
+        trigger_type="exit_engine",
+        trigger_id="hard-stop:fixed-points",
+        event_time="2026-08-02T00:05:00+00:00",
+    )
+
+    assert first == second
+    assert first.side == "SELL"
+    assert first.reduce_only is True
+    assert first.instrument_id == entry.instrument_id
+    assert first.execution_target_id == entry.execution_target_id
+    assert first.position_group_id == entry.position_group_id
+    assert first.effective_runtime_plan_hash == entry.effective_runtime_plan_hash
+    assert first.risk_reservation_id is None
+
+    changed_trigger = project_runtime_exit_order_intent(
+        entry,
+        quantity=2,
+        trigger_type="end_of_window",
+        trigger_id="simulation-window-end",
+        event_time="2026-08-02T00:05:00Z",
+    )
+    assert changed_trigger.command_id != first.command_id
+
+    with pytest.raises(ValueError, match="greater than zero"):
+        project_runtime_exit_order_intent(
+            entry,
+            quantity=0,
+            trigger_type="exit_engine",
+            trigger_id="hard-stop:fixed-points",
+            event_time="2026-08-02T00:05:00Z",
+        )
+
+    with pytest.raises(ValueError, match="must not exceed"):
+        project_runtime_exit_order_intent(
+            entry,
+            quantity=3,
+            trigger_type="exit_engine",
+            trigger_id="hard-stop:fixed-points",
+            event_time="2026-08-02T00:05:00Z",
+        )
 
 
 def test_single_asset_position_group_rejects_multiple_instruments() -> None:

@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-01.2"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-02.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -30,7 +30,17 @@ def build_workflow_llm_contract(
     output_contracts: dict[str, dict[str, Any]] = {
         "generate": {
             "shape": {
-                "workflow": "<complete generated Workflow core graph>",
+                "workflow": {
+                    "workflowId": target_workflow_id,
+                    "name": target_workflow_name,
+                    "nodes": "<complete generated Workflow core graph nodes>",
+                    "edges": "<complete generated Workflow core graph edges>",
+                    "outputNodeId": "<execution.trade_signal_batch nodeId>",
+                    "outputContract": {
+                        "type": "trade_signal_batch",
+                        "publishable": True,
+                    },
+                },
                 "summary": "<single-line summary>",
                 "changeSummary": ["<single-line change>"],
             },
@@ -42,12 +52,20 @@ def build_workflow_llm_contract(
                 "summary": "<single-line summary>",
             },
             "workflowMode": "new_core_graph",
-            "workflowId": target_workflow_id,
-            "workflowName": target_workflow_name,
         },
         "research_generate": {
             "shape": {
-                "workflow": "<complete generated Workflow>",
+                "workflow": {
+                    "workflowId": target_workflow_id,
+                    "name": target_workflow_name,
+                    "nodes": "<complete generated Workflow nodes>",
+                    "edges": "<complete generated Workflow edges>",
+                    "outputNodeId": "<execution.trade_signal_batch nodeId>",
+                    "outputContract": {
+                        "type": "trade_signal_batch",
+                        "publishable": True,
+                    },
+                },
                 "summary": "<single-line support and substitution summary>",
             },
             "failureShape": {
@@ -57,8 +75,6 @@ def build_workflow_llm_contract(
                 }
             },
             "workflowMode": "new_research_workflow",
-            "workflowId": target_workflow_id,
-            "workflowName": target_workflow_name,
         },
         "revise": {
             "shape": {
@@ -136,6 +152,7 @@ def _workflow_rules() -> dict[str, Any]:
     return {
         "identityAndVersioning": [
             "Preserve workflowId for revisions; one strategy identity uses one Workflow and Workflow versions.",
+            "A generated workflow object must include workflowId and name exactly as declared in target; workflowName is context-only and must never appear inside the returned workflow object.",
             "Use a concise descriptive noun phrase for the Workflow title, typically 3 to 10 words, combining the primary market or symbol, timeframe context, and strategy concept.",
             "riskSpecId, eeSpecId, orderSpecId, and simulationSpecId are server-owned opaque identities.",
             "Never derive behavior from a SPEC ID and never replace an existing SPEC ID during a revision.",

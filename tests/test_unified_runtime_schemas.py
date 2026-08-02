@@ -175,6 +175,32 @@ def test_data_snapshot_manifest_freezes_boundary_and_available_time() -> None:
     assert manifest.boundary_semantics == "left_closed_right_open"
 
 
+def test_data_snapshot_manifest_compares_fractional_window_times_chronologically() -> None:
+    payload = {
+        "schemaVersion": "data-snapshot-manifest.v1",
+        "snapshotId": "snapshot:mnq:fractional:v1",
+        "datasetId": "bars:future:MNQ:tick",
+        "datasetVersion": "2026-08-02",
+        "instrumentId": "future:MNQ:202609:CME",
+        "role": "primary",
+        "dataType": "trade",
+        "priceField": "trade",
+        "calendarId": "CME_EQUITY_INDEX",
+        "boundarySemantics": "left_closed_right_open",
+        "eventTimeStart": "2026-08-02T00:00:01Z",
+        "eventTimeEndExclusive": "2026-08-02T00:00:01.500000Z",
+        "availableAtStart": "2026-08-02T00:00:01.250000Z",
+        "availableAtEnd": "2026-08-02T00:00:01.750000Z",
+        "rowCount": 2,
+        "contentHash": HASH_A,
+        "adjustmentPolicy": "raw_contract",
+        "metadataVersion": 1,
+    }
+
+    manifest = DataSnapshotManifestV1.model_validate(payload)
+    assert manifest.event_time_end_exclusive.endswith(".500000Z")
+
+
 def test_run_manifest_hash_is_deterministic_and_excludes_creation_time() -> None:
     first = RunManifestV1.model_validate(_run_manifest_payload())
     second_payload = deepcopy(_run_manifest_payload())

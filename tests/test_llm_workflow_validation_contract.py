@@ -126,7 +126,12 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "state_machine_bare_export_variable"
     ]
     assert contract["output"]["shape"]["workflow"]
+    assert contract["output"]["shape"]["workflow"]["workflowId"] == "wf-test"
+    assert contract["output"]["shape"]["workflow"]["name"] == "Test"
+    assert "workflowName" not in contract["output"]
     identity_rules = " ".join(contract["rules"]["identityAndVersioning"])
+    assert "workflowId and name" in identity_rules
+    assert "workflowName is context-only" in identity_rules
     assert "concise descriptive noun phrase" in identity_rules
     assert "primary market or symbol, timeframe context, and strategy concept" in identity_rules
     signal_rules = " ".join(contract["rules"]["signalRuleEngine"])

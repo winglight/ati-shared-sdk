@@ -16,6 +16,8 @@ from .unified_runtime import (
     _require_text,
     canonical_decimal_string,
     canonical_utc_timestamp,
+    compute_runtime_contract_hash,
+    parse_utc_datetime,
 )
 
 
@@ -44,9 +46,11 @@ class EventClockV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_causal_order(self) -> "EventClockV1":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
-        if self.observed_at is not None and self.observed_at < self.available_at:
+        if self.observed_at is not None and parse_utc_datetime(
+            self.observed_at
+        ) < parse_utc_datetime(self.available_at):
             raise UnifiedRuntimeContractError("observedAt must not be earlier than availableAt")
         return self
 
@@ -159,7 +163,7 @@ class StrategyIntentV2(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_intent(self) -> "StrategyIntentV2":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         if self.operation == "HOLD" and self.targets:
             raise UnifiedRuntimeContractError("HOLD intents must not contain targets")
@@ -238,13 +242,79 @@ class OrderIntentV2(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_order_shape(self) -> "OrderIntentV2":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         if self.order_type in {"LIMIT", "STOP_LIMIT"} and self.limit_price_decimal is None:
             raise UnifiedRuntimeContractError(f"{self.order_type} orders require limitPriceDecimal")
         if self.order_type in {"STOP", "STOP_LIMIT"} and self.stop_price_decimal is None:
             raise UnifiedRuntimeContractError(f"{self.order_type} orders require stopPriceDecimal")
         return self
+
+
+def project_runtime_exit_order_intent(
+    entry_intent: OrderIntentV2,
+    *,
+    quantity: Any,
+    trigger_type: str,
+    trigger_id: str,
+    event_time: Any,
+    available_at: Any | None = None,
+) -> OrderIntentV2:
+    """Project an authoritative runtime exit trigger into a deterministic intent."""
+
+    normalized_quantity = canonical_decimal_string(quantity)
+    if Decimal(normalized_quantity) <= 0:
+        raise UnifiedRuntimeContractError("runtime exit quantity must be greater than zero")
+    if entry_intent.reduce_only:
+        raise UnifiedRuntimeContractError(
+            "runtime exit projection requires a non-reduce-only entry intent"
+        )
+    if Decimal(normalized_quantity) > Decimal(entry_intent.quantity_decimal):
+        raise UnifiedRuntimeContractError(
+            "runtime exit quantity must not exceed its entry intent quantity"
+        )
+    normalized_trigger_type = _require_identifier(trigger_type, "triggerType")
+    normalized_trigger_id = _require_identifier(trigger_id, "triggerId")
+    normalized_event_time = canonical_utc_timestamp(event_time)
+    normalized_available_at = canonical_utc_timestamp(
+        available_at if available_at is not None else event_time
+    )
+    identity_hash = compute_runtime_contract_hash(
+        {
+            "entryIntentId": entry_intent.intent_id,
+            "positionGroupId": entry_intent.position_group_id,
+            "instrumentId": entry_intent.instrument_id,
+            "executionTargetId": entry_intent.execution_target_id,
+            "quantityDecimal": normalized_quantity,
+            "triggerType": normalized_trigger_type,
+            "triggerId": normalized_trigger_id,
+            "eventTime": normalized_event_time,
+            "availableAt": normalized_available_at,
+            "effectiveRuntimePlanHash": entry_intent.effective_runtime_plan_hash,
+        }
+    )
+    identity_suffix = identity_hash[:32]
+    return OrderIntentV2(
+        schemaVersion="order-intent.v2",
+        intentId=f"order-intent:runtime-exit:{identity_suffix}",
+        commandId=f"command:runtime-exit:{identity_suffix}",
+        clientOrderId=f"client-order:runtime-exit:{identity_suffix}",
+        strategyIntentId=f"strategy-intent:runtime-exit:{identity_suffix}",
+        positionGroupId=entry_intent.position_group_id,
+        legId=entry_intent.leg_id,
+        instrumentId=entry_intent.instrument_id,
+        executionTargetId=entry_intent.execution_target_id,
+        side="SELL" if entry_intent.side == "BUY" else "BUY",
+        quantityDecimal=normalized_quantity,
+        orderType="MARKET",
+        timeInForce=entry_intent.time_in_force,
+        reduceOnly=True,
+        riskDecisionId=f"risk-decision:runtime-exit:{identity_suffix}",
+        executionPolicyId=entry_intent.execution_policy_id,
+        effectiveRuntimePlanHash=entry_intent.effective_runtime_plan_hash,
+        eventTime=normalized_event_time,
+        availableAt=normalized_available_at,
+    )
 
 
 class PositionV2(UnifiedRuntimeModel):
@@ -295,7 +365,7 @@ class PositionV2(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_clock(self) -> "PositionV2":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         return self
 
@@ -336,7 +406,7 @@ class AllocationV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_clock(self) -> "AllocationV1":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         return self
 
@@ -383,7 +453,7 @@ class PositionGroupV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_group(self) -> "PositionGroupV1":
-        if self.available_at < self.event_time:
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         if self.group_type == "single_asset" and len(self.instrument_ids) != 1:
             raise UnifiedRuntimeContractError("single_asset groups require exactly one instrumentId")

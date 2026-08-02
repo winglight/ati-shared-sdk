@@ -76,6 +76,7 @@ from .unified_runtime_state import (
     StrategyIntentV2,
     StrategyTargetV2,
     project_legacy_trade_signal_to_strategy_intent_v2,
+    project_runtime_exit_order_intent,
 )
 
 __all__ = [
@@ -146,4 +147,5 @@ __all__ = [
     "compute_runtime_contract_hash",
     "is_opaque_strategy_spec_identity",
     "project_legacy_trade_signal_to_strategy_intent_v2",
+    "project_runtime_exit_order_intent",
 ]

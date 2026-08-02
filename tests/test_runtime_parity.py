@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import pytest
 
 from ati_shared_sdk.common.effective_runtime_plan import (
     EffectiveRuntimePlanCompileRequestV1,
@@ -8,9 +12,16 @@ from ati_shared_sdk.common.effective_runtime_plan import (
 )
 from ati_shared_sdk.common.runtime_parity import (
     REQUIRED_PARITY_LAYERS,
+    RuntimeParityShadowInputV1,
     build_runtime_parity_artifact,
+    canonicalize_runtime_feature_trace,
+    canonicalize_runtime_order_trace,
+    canonicalize_runtime_parity_value,
+    canonicalize_runtime_risk_decision_trace,
+    canonicalize_runtime_signal_trace,
     compare_runtime_parity_artifacts,
 )
+from ati_shared_sdk.common.runtime_profiles import build_runtime_model_profile_snapshot
 from ati_shared_sdk.common.schemas import RunManifestV1
 from unified_runtime_fixtures import HASH_A, effective_plan_request_payload
 
@@ -37,9 +48,9 @@ def _plan_and_manifest():
             "portfolioModelVersion": "portfolio.single-asset.v1",
             "riskModelVersion": "risk.legacy-shadow.v1",
             "feeProfileRef": "fee:ibkr:v1",
-            "costModelVersion": "cost.default.v1",
-            "fillModelVersion": "fill.next-bar.v1",
-            "executionModelVersion": "execution.sim.v1",
+            "costModelVersion": "cost:default:v1",
+            "fillModelVersion": "fill:next-bar:v1",
+            "executionModelVersion": "execution:sim:v1",
             "instrumentMetadataVersions": {"future:MNQ:202609:CME": 4},
             "codeCommits": {"cloud": "1" * 40, "ati-shared-sdk": "2" * 40},
             "sharedSdkProtocolFingerprint": HASH_A,
@@ -85,6 +96,166 @@ def test_parity_artifact_freezes_all_layers_and_is_deterministic() -> None:
 
     assert first.artifact_hash == second.artifact_hash
     assert [item.layer for item in first.layers] == list(REQUIRED_PARITY_LAYERS)
+
+
+def test_shadow_input_requires_one_verified_matching_manifest_and_plan() -> None:
+    plan, manifest = _plan_and_manifest()
+    parsed = RuntimeParityShadowInputV1.model_validate(
+        {
+            "schemaVersion": "unified-runtime-shadow-input.v1",
+            "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+            "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
+        }
+    )
+
+    assert parsed.run_manifest.run_id == manifest.run_id
+    assert parsed.effective_runtime_plan.plan_hash == plan.plan_hash
+
+
+def test_shadow_input_validates_optional_order_intents_against_effective_plan() -> None:
+    plan, manifest = _plan_and_manifest()
+    intent = {
+        "schemaVersion": "order-intent.v2",
+        "intentId": "order-intent:entry",
+        "commandId": "command:entry",
+        "clientOrderId": "client-order:entry",
+        "strategyIntentId": "strategy-intent:entry",
+        "positionGroupId": "position-group:mnq",
+        "instrumentId": "future:MNQ:202609:CME",
+        "executionTargetId": "execution-target:simulation:001",
+        "side": "BUY",
+        "quantityDecimal": "1",
+        "orderType": "MARKET",
+        "timeInForce": "DAY",
+        "reduceOnly": False,
+        "riskDecisionId": "risk-decision:entry",
+        "executionPolicyId": "execution-policy:simulation:001",
+        "effectiveRuntimePlanHash": plan.plan_hash,
+        "eventTime": "2026-08-02T00:00:01Z",
+        "availableAt": "2026-08-02T00:00:01Z",
+    }
+    payload = {
+        "schemaVersion": "unified-runtime-shadow-input.v1",
+        "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "orderIntents": [intent],
+    }
+
+    parsed = RuntimeParityShadowInputV1.model_validate(payload)
+    assert parsed.order_intents[0].command_id == "command:entry"
+
+    payload["orderIntents"] = [
+        intent,
+        {
+            **intent,
+            "intentId": "order-intent:second",
+            "commandId": "command:second",
+            "clientOrderId": "client-order:second",
+        },
+    ]
+    with pytest.raises(ValueError, match="identities must be unique"):
+        RuntimeParityShadowInputV1.model_validate(payload)
+
+    payload["orderIntents"] = [{**intent, "executionTargetId": "execution-target:other"}]
+    with pytest.raises(ValueError, match="absent from EffectiveRuntimePlan"):
+        RuntimeParityShadowInputV1.model_validate(payload)
+
+
+def test_shadow_input_rejects_manifest_profile_drift_from_effective_plan() -> None:
+    plan, manifest = _plan_and_manifest()
+    drifted = manifest.model_copy(update={"fill_model_version": "fill:other:v1"})
+    drifted = drifted.model_copy(
+        update={"manifest_hash": drifted.compute_manifest_hash()}
+    )
+
+    with pytest.raises(ValueError, match="fill profile does not match"):
+        RuntimeParityShadowInputV1.model_validate(
+            {
+                "schemaVersion": "unified-runtime-shadow-input.v1",
+                "runManifest": drifted.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                ),
+                "effectiveRuntimePlan": plan.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                ),
+            }
+        )
+
+
+def test_shadow_input_verifies_all_profile_snapshot_content_against_plan_refs() -> None:
+    snapshots = [
+        build_runtime_model_profile_snapshot(
+            kind=kind,
+            profile_id=profile_id,
+            version="1",
+            config=config,
+        )
+        for kind, profile_id, config in (
+            ("fee", "fee:ibkr:v1", {"commissionModel": "IBKR_DEFAULT"}),
+            ("cost", "cost:default:v1", {"slippageTicks": [0, 1, 2]}),
+            ("fill", "fill:next-bar:v1", {"fillModel": "next_bar_open"}),
+            ("execution", "execution:sim:v1", {"defaultQuantity": 1}),
+        )
+    ]
+    request_payload = effective_plan_request_payload()
+    request_payload["profileRefs"] = [
+        snapshot.to_ref().model_dump(mode="json", by_alias=True)
+        for snapshot in snapshots
+    ]
+    plan = compile_effective_runtime_plan_shadow(
+        EffectiveRuntimePlanCompileRequestV1.model_validate(request_payload)
+    )
+    _, manifest = _plan_and_manifest()
+    manifest = manifest.model_copy(
+        update={"effective_runtime_plan_hash": plan.plan_hash}
+    )
+    manifest = manifest.model_copy(
+        update={"manifest_hash": manifest.compute_manifest_hash()}
+    )
+    payload = {
+        "schemaVersion": "unified-runtime-shadow-input.v1",
+        "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "profileSnapshots": [
+            snapshot.model_dump(mode="json", by_alias=True, exclude_none=True)
+            for snapshot in snapshots
+        ],
+    }
+
+    parsed = RuntimeParityShadowInputV1.model_validate(payload)
+    assert {snapshot.kind for snapshot in parsed.profile_snapshots} == {
+        "fee",
+        "cost",
+        "fill",
+        "execution",
+    }
+
+    payload["profileSnapshots"] = payload["profileSnapshots"][:-1]
+    with pytest.raises(ValueError, match="must contain fee, cost, fill, and execution"):
+        RuntimeParityShadowInputV1.model_validate(payload)
+
+
+def test_shadow_input_rejects_unknown_fields_and_cross_environment_pair() -> None:
+    plan, manifest = _plan_and_manifest()
+    payload = {
+        "schemaVersion": "unified-runtime-shadow-input.v1",
+        "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "fallback": True,
+    }
+    with pytest.raises(ValueError, match="extra_forbidden"):
+        RuntimeParityShadowInputV1.model_validate(payload)
+
+    mismatched_manifest = manifest.model_copy(update={"environment": "backtest"})
+    mismatched_manifest = mismatched_manifest.model_copy(
+        update={"manifest_hash": mismatched_manifest.compute_manifest_hash()}
+    )
+    payload.pop("fallback")
+    payload["runManifest"] = mismatched_manifest.model_dump(
+        mode="json", by_alias=True, exclude_none=True
+    )
+    with pytest.raises(ValueError, match="environments do not match"):
+        RuntimeParityShadowInputV1.model_validate(payload)
 
 
 def test_parity_comparison_separates_behavior_diff_from_evidence_gap() -> None:
@@ -142,3 +313,291 @@ def test_projection_or_aggregate_evidence_never_claims_exact_parity() -> None:
     assert comparison.comparable is False
     assert comparison.behavior_matches is False
     assert all(item.status == "EVIDENCE_GAP" for item in comparison.layer_diffs)
+
+
+def test_runner_parity_value_canonicalizes_decimal_float_time_and_key_order() -> None:
+    first = canonicalize_runtime_parity_value(
+        {
+            "z": 1.2500,
+            "at": datetime(2026, 8, 2, 8, 30, tzinfo=UTC),
+            "nested": {"quantity": Decimal("1.000"), "active": True},
+        }
+    )
+    second = canonicalize_runtime_parity_value(
+        {
+            "nested": {"active": True, "quantity": Decimal("1")},
+            "at": "2026-08-02T08:30:00Z",
+            "z": Decimal("1.25"),
+        }
+    )
+
+    assert first == second
+    assert list(first) == ["at", "nested", "z"]
+
+
+def test_runtime_feature_trace_keeps_mtf_outputs_but_removes_run_timing() -> None:
+    first = canonicalize_runtime_feature_trace(
+        [
+            {
+                "nodeId": "features_1h",
+                "nodeType": "feature.indicator_pack",
+                "output": {
+                    "timeframe": "1h",
+                    "data": [{"timestamp": "2026-08-02T00:00:00Z", "rsi": 55.0}],
+                },
+                "durationMs": 99,
+                "cacheHit": False,
+            },
+            {
+                "nodeId": "features_5m",
+                "nodeType": "feature.indicator_pack",
+                "output": {"timeframe": "5m", "data": [{"rsi": Decimal("50")}]},
+            },
+        ]
+    )
+    second = canonicalize_runtime_feature_trace(
+        [
+            {
+                "nodeId": "features_5m",
+                "nodeType": "feature.indicator_pack",
+                "output": {"data": [{"rsi": 50.0}], "timeframe": "5m"},
+            },
+            {
+                "nodeId": "features_1h",
+                "nodeType": "feature.indicator_pack",
+                "output": {
+                    "data": [{"rsi": Decimal("55"), "timestamp": "2026-08-02T00:00:00Z"}],
+                    "timeframe": "1h",
+                },
+            },
+        ]
+    )
+
+    assert first == second
+    assert [item["nodeId"] for item in first] == ["features_1h", "features_5m"]
+
+    with pytest.raises(ValueError, match="node identity must be unique"):
+        canonicalize_runtime_feature_trace([first[0], first[0]])
+
+
+def test_runtime_feature_trace_merges_chunk_rows_and_rejects_conflicts() -> None:
+    def observation(rows: list[dict]) -> dict:
+        return {
+            "nodeId": "features_1h",
+            "nodeType": "feature.indicator_pack",
+            "output": {
+                "type": "feature_set",
+                "data": {
+                    "featureRows": rows,
+                    "latest": rows[-1],
+                    "rows": len(rows),
+                },
+                "meta": {"featureNames": ["rsi"], "indicatorConfig": {"timeframe": "1h"}},
+                "artifacts": {"bars": [{"ignoredByFeatureParity": True}]},
+                "stats": {"rows": len(rows)},
+            },
+        }
+
+    first_row = {
+        "timestamp": "2026-08-02T00:00:00Z",
+        "symbol": "MNQ",
+        "timeframe": "1h",
+        "rsi": 50.0,
+    }
+    second_row = {
+        "timestamp": "2026-08-02T01:00:00Z",
+        "symbol": "MNQ",
+        "timeframe": "1h",
+        "rsi": Decimal("55"),
+    }
+    full = canonicalize_runtime_feature_trace(
+        [observation([first_row, second_row])]
+    )
+    chunked = canonicalize_runtime_feature_trace(
+        [observation([second_row]), observation([first_row, second_row])]
+    )
+
+    assert full == chunked
+    assert full[0]["output"]["data"]["featureRows"] == [
+        {**first_row, "rsi": "50"},
+        {**second_row, "rsi": "55"},
+    ]
+    assert "artifacts" not in full[0]["output"]
+
+    conflicting = {**second_row, "rsi": 60}
+    with pytest.raises(ValueError, match="conflict at the same semantic identity"):
+        canonicalize_runtime_feature_trace(
+            [observation([second_row]), observation([conflicting])]
+        )
+
+
+def test_runtime_order_trace_normalizes_simulation_and_paper_envelopes() -> None:
+    identity = {
+        "intentId": "order-intent:entry",
+        "commandId": "command:entry",
+        "clientOrderId": "client-order:entry",
+        "strategyIntentId": "strategy-intent:entry",
+        "instrumentId": "future:MNQ:202609:CME",
+        "side": "BUY",
+        "quantityDecimal": "1",
+        "reduceOnly": False,
+    }
+    simulation = canonicalize_runtime_order_trace(
+        [
+            {
+                **identity,
+                "eventId": "simulation-order:123",
+                "executionTargetId": "execution-target:simulation:001",
+                "status": "simulated",
+                "timestamp": "2026-08-02T00:00:01.500000Z",
+            }
+        ]
+    )
+    paper = canonicalize_runtime_order_trace(
+        [
+            {
+                **identity,
+                "adapterOrderId": "ibkr-order:456",
+                "executionTargetId": "execution-target:paper:001",
+                "status": "Filled",
+                "orderTimestamp": "2026-08-02T00:00:01.500000+00:00",
+            }
+        ]
+    )
+
+    assert simulation == paper
+    assert simulation[0]["status"] == "ACCEPTED"
+    assert "eventId" not in simulation[0]
+    assert "executionTargetId" not in simulation[0]
+
+    with pytest.raises(ValueError, match="command/client identity must be unique"):
+        canonicalize_runtime_order_trace([simulation[0], simulation[0]])
+
+
+def test_shadow_input_expected_feature_nodes_are_strict_and_unique() -> None:
+    plan, manifest = _plan_and_manifest()
+    payload = {
+        "schemaVersion": "unified-runtime-shadow-input.v1",
+        "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "effectiveRuntimePlan": plan.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        ),
+    }
+    payload["expectedFeatureNodes"] = [
+        {"nodeId": "feature:fast", "nodeType": "feature.indicator_pack"}
+    ]
+
+    parsed = RuntimeParityShadowInputV1.model_validate(payload)
+
+    assert parsed.expected_feature_nodes[0].node_id == "feature:fast"
+
+    payload["expectedFeatureNodes"].append(dict(payload["expectedFeatureNodes"][0]))
+    with pytest.raises(ValueError, match="must be unique"):
+        RuntimeParityShadowInputV1.model_validate(payload)
+
+    payload["expectedFeatureNodes"] = [
+        {"nodeId": "decision:entry", "nodeType": "decision.signal_rule"}
+    ]
+    with pytest.raises(ValueError, match=r"feature\.\*"):
+        RuntimeParityShadowInputV1.model_validate(payload)
+
+
+def test_runtime_signal_trace_removes_only_runner_identity_and_preserves_mtf() -> None:
+    backtest = canonicalize_runtime_signal_trace(
+        [
+            {
+                "timestamp": "2026-08-01T14:30:00Z",
+                "symbol": "MNQ",
+                "timeframe": "1h",
+                "action": "BUY",
+                "score": 0.75,
+                "quantity": 1,
+            }
+        ]
+    )
+    simulation = canonicalize_runtime_signal_trace(
+        [
+            {
+                "replaySource": "optimized_strategy_replay",
+                "experimentId": "baseline",
+                "action": "BUY",
+                "score": Decimal("0.75"),
+                "quantity": 1.0,
+                "symbol": "MNQ",
+                "timeframe": "1h",
+                "timestamp": "2026-08-01T14:30:00Z",
+                "_runnerInternal": "ignored",
+            }
+        ]
+    )
+
+    assert backtest == simulation
+    assert backtest[0]["timeframe"] == "1h"
+    assert backtest[0]["timestamp"] == "2026-08-01T14:30:00Z"
+    assert backtest[0]["quantity"] == "1"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), object()])
+def test_runner_parity_value_rejects_noncanonical_values(value: object) -> None:
+    with pytest.raises(ValueError, match="finite|unsupported"):
+        canonicalize_runtime_parity_value(value)
+
+
+def test_runner_parity_value_rejects_naive_datetime() -> None:
+    with pytest.raises(ValueError, match="UTC offset"):
+        canonicalize_runtime_parity_value(datetime(2026, 8, 2, 8, 30))
+
+
+def test_simulation_and_paper_risk_envelopes_have_same_canonical_trace() -> None:
+    simulation = canonicalize_runtime_risk_decision_trace(
+        [
+            {
+                "experimentId": "baseline",
+                "timestamp": "2026-08-01T14:30:00Z",
+                "symbol": "MNQ",
+                "side": "BUY",
+                "decision": "block",
+                "reasons": ["daily trade limit reached"],
+                "ruleResults": [
+                    {
+                        "ruleId": "max_daily_trades",
+                        "decision": "block",
+                        "reasons": ["daily trade limit reached"],
+                        "metrics": {"currentTrades": 3, "maxTradesPerDay": 3},
+                    }
+                ],
+                "signal": {"quantity": 1.0},
+            }
+        ]
+    )
+    paper = canonicalize_runtime_risk_decision_trace(
+        [
+            {
+                "event_name": "risk.checked",
+                "occurred_at": "2026-08-01T14:30:01Z",
+                "payload": {
+                    "timestamp": "2026-08-01T14:30:00+00:00",
+                    "symbol": "mnq",
+                    "side": "buy",
+                    "quantity": Decimal("1"),
+                    "riskDecision": "BLOCK",
+                    "reason": "daily trade limit reached",
+                    "events": [
+                        {
+                            "id": "max_daily_trades",
+                            "message": "daily trade limit reached",
+                            "metrics": {
+                                "maxTradesPerDay": 3,
+                                "currentTrades": 3,
+                                "workflowId": "paper-runner-only",
+                                "decisionTraceId": "trace:paper:001",
+                            },
+                        }
+                    ],
+                },
+            }
+        ]
+    )
+
+    assert simulation == paper
+    assert simulation[0]["timestamp"] == "2026-08-01T14:30:00Z"
