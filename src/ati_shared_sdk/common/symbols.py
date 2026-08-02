@@ -8,7 +8,9 @@ from typing import Iterable
 __all__ = [
     "normalize_symbol_token",
     "extract_symbol_root",
+    "extract_known_symbol_root",
     "build_symbol_aliases",
+    "symbol_matches_allowed_roots",
     "symbols_match",
 ]
 
@@ -49,6 +51,43 @@ def extract_symbol_root(value: str | None) -> str | None:
         if month_code in _FUTURE_MONTH_CODES and len(letters) > 1:
             return letters[:-1]
     return letters or token
+
+
+def extract_known_symbol_root(
+    value: str | None,
+    known_roots: Iterable[str],
+) -> str | None:
+    """Resolve a root from an explicit product catalog.
+
+    Explicit roots are required for futures such as ``M2K`` whose root itself
+    contains a digit.  A match must either be exact or be followed by a valid
+    futures month/year suffix, so roots such as ``MES`` do not accidentally
+    match unrelated symbols.
+    """
+
+    token = normalize_symbol_token(value)
+    if not token:
+        return None
+    roots = sorted(
+        {str(item).strip().upper() for item in known_roots if str(item).strip()},
+        key=len,
+        reverse=True,
+    )
+    for root in roots:
+        if token == root:
+            return root
+        suffix = token[len(root):] if token.startswith(root) else ""
+        if (
+            len(suffix) >= 2
+            and suffix[0] in _FUTURE_MONTH_CODES
+            and suffix[1:].isdigit()
+        ):
+            return root
+    return None
+
+
+def symbol_matches_allowed_roots(value: str | None, allowed_roots: Iterable[str]) -> bool:
+    return extract_known_symbol_root(value, allowed_roots) is not None
 
 
 def build_symbol_aliases(value: str | None) -> tuple[str, ...]:

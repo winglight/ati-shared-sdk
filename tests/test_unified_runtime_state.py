@@ -18,6 +18,7 @@ from ati_shared_sdk.common.schemas import (
 )
 
 HASH_A = "a" * 64
+HASH_B = "b" * 64
 
 
 def test_event_clock_enforces_causal_available_and_observed_times() -> None:
@@ -199,6 +200,24 @@ def test_runtime_exit_intent_is_deterministic_reduce_only_and_entry_scoped() -> 
     assert first.position_group_id == entry.position_group_id
     assert first.effective_runtime_plan_hash == entry.effective_runtime_plan_hash
     assert first.risk_reservation_id is None
+
+    paper_entry = entry.model_copy(
+        update={
+            "execution_target_id": "execution-target:paper:001",
+            "effective_runtime_plan_hash": HASH_B,
+        }
+    )
+    paper_exit = project_runtime_exit_order_intent(
+        paper_entry,
+        quantity=2,
+        trigger_type="exit_engine",
+        trigger_id="hard-stop:fixed-points",
+        event_time="2026-08-02T00:05:00Z",
+    )
+    assert paper_exit.command_id == first.command_id
+    assert paper_exit.client_order_id == first.client_order_id
+    assert paper_exit.execution_target_id == "execution-target:paper:001"
+    assert paper_exit.effective_runtime_plan_hash == HASH_B
 
     changed_trigger = project_runtime_exit_order_intent(
         entry,

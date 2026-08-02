@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, time, timedelta
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .symbols import extract_known_symbol_root
+from .workflow_timeframes import workflow_timeframe_seconds
 
 
 SUPPORTED_RUNTIME_RISK_RULE_SCOPES: dict[str, frozenset[str]] = {
@@ -234,6 +238,47 @@ def market_close_protection_state(
             "forceCloseBeforeCloseMinutes": force_close_minutes,
             "forceClosePosition": force_close_position,
         },
+    }
+
+
+def historical_market_close_protection_exit(
+    bar: Mapping[str, Any],
+    timeframe: str,
+    params: Mapping[str, Any],
+    *,
+    symbol: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a causal pre-close liquidation for a historical OHLC bar.
+
+    If a bar spans the configured force-close cutoff, waiting for its close
+    would record a liquidation at or after the provider deadline. The only
+    causally available price before the cutoff is that bar's opening price.
+    """
+
+    timestamp = parse_dt(bar.get("timestamp") or bar.get("time"))
+    if timestamp is None:
+        return None
+    explicit_end = parse_dt(bar.get("end")) if bar.get("end") is not None else None
+    seconds = workflow_timeframe_seconds(timeframe)
+    observation_end = explicit_end or (
+        timestamp + timedelta(seconds=seconds)
+        if seconds is not None and seconds > 0
+        else timestamp
+    )
+    state = market_close_protection_state(observation_end, params, symbol=symbol)
+    if not bool(state.get("evaluated") and state.get("forceCloseDue")):
+        return None
+    try:
+        price = float(bar.get("open"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return {
+        "timestamp": timestamp,
+        "price": price,
+        "protectionEvaluatedAt": observation_end,
+        "state": state,
     }
 
 
@@ -834,14 +879,15 @@ def evaluate_position_limit(rule_id: str, rule_type: str, scope: str, context: M
     quantity = order_quantity(signal, default_quantity=default_quantity)
     current = _first_context_float(context, "position.miniEquivalent", "account.currentMiniEquivalent") or 0.0
     multipliers = params.get("productMultipliers") if isinstance(params.get("productMultipliers"), Mapping) else {}
-    multiplier = coerce_float(multipliers.get(product), coerce_float(params.get("defaultMultiplier")))
+    product_root = extract_known_symbol_root(product, multipliers) or product
+    multiplier = coerce_float(multipliers.get(product_root), coerce_float(params.get("defaultMultiplier")))
     maximum = coerce_float(params.get("maxMiniEquivalent"))
     classification = _classification(params)
     if multiplier is None or maximum is None or maximum <= 0:
-        return _not_evaluated_decision(rule_id, rule_type, scope, reason="position limit requires a product multiplier and positive limit", metrics={"classification": classification, "product": product, "multiplier": multiplier, "maxMiniEquivalent": maximum})
+        return _not_evaluated_decision(rule_id, rule_type, scope, reason="position limit requires a product multiplier and positive limit", metrics={"classification": classification, "product": product_root, "multiplier": multiplier, "maxMiniEquivalent": maximum})
     proposed = current + quantity * multiplier
     breached = proposed > maximum
-    return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action="BLOCK_ORDER" if breached else "ALLOW", reason="position limit exceeded" if breached else "position limit passed", metrics={"classification": classification, "product": product, "quantity": quantity, "multiplier": multiplier, "currentMiniEquivalent": current, "proposedMiniEquivalent": proposed, "maxMiniEquivalent": maximum})
+    return _runtime_decision(rule_id, rule_type, scope, allowed=not breached, action="BLOCK_ORDER" if breached else "ALLOW", reason="position limit exceeded" if breached else "position limit passed", metrics={"classification": classification, "product": product_root, "quantity": quantity, "multiplier": multiplier, "currentMiniEquivalent": current, "proposedMiniEquivalent": proposed, "maxMiniEquivalent": maximum})
 
 
 def evaluate_event_exposure_limit(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:

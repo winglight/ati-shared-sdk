@@ -6,6 +6,7 @@ import pytest
 
 from ati_shared_sdk.common.schemas import (
     OrderIntentV2,
+    RuntimeMarkObservationV1,
     UnifiedRuntimeContractError,
     compute_runtime_contract_hash,
 )
@@ -271,6 +272,89 @@ def test_futures_fill_applies_price_multiplier_to_realized_pnl() -> None:
 
     assert state.quantity_decimal == "0"
     assert state.realized_pnl_decimal == "10"
+
+
+def test_snapshot_bound_mark_applies_multiplier_to_unrealized_pnl() -> None:
+    intent = _intent(suffix="entry", side="BUY", quantity="1")
+    state = register_order_intent_v2(_state(), intent)
+    state = apply_single_asset_oms_event(
+        state,
+        _event(
+            suffix="accepted",
+            order_suffix="entry",
+            event_type="ORDER_ACCEPTED",
+            available_at="2026-08-02T00:00:02Z",
+        ),
+    )
+    state = apply_single_asset_oms_event(
+        state,
+        _event(
+            suffix="fill",
+            order_suffix="entry",
+            event_type="FILL",
+            available_at="2026-08-02T00:00:03Z",
+            quantity="1",
+            price="100",
+            fee="0.25",
+            price_multiplier="2",
+        ),
+    )
+    parity_state = project_single_asset_oms_parity_state(state)
+    mark = RuntimeMarkObservationV1(
+        schemaVersion="runtime-mark-observation.v1",
+        instrumentId=state.instrument_id,
+        datasetSnapshotId="dataset:mnq:5m:20260802",
+        markPriceDecimal="103",
+        priceMultiplierDecimal="2",
+        eventTime="2026-08-02T00:05:00Z",
+        availableAt="2026-08-02T00:05:01Z",
+    )
+
+    pnl = project_single_asset_oms_pnl_parity(
+        parity_state,
+        mark_observation=mark,
+        allowed_dataset_snapshot_ids=["dataset:mnq:5m:20260802"],
+    )
+    position, _allocation, _group = project_single_asset_portfolio_dtos(
+        state,
+        settlement_currency="USD",
+        mark_price_decimal="103",
+        price_multiplier_decimal="2",
+    )
+
+    assert position.unrealized_pnl_decimal == "6"
+    assert pnl == {
+        "instrumentId": state.instrument_id,
+        "grossRealizedPnlDecimal": "0",
+        "feesDecimal": "0.25",
+        "netRealizedPnlDecimal": "-0.25",
+        "datasetSnapshotId": "dataset:mnq:5m:20260802",
+        "markPriceDecimal": "103",
+        "priceMultiplierDecimal": "2",
+        "markEventTime": "2026-08-02T00:05:00Z",
+        "grossUnrealizedPnlDecimal": "6",
+        "grossTotalPnlDecimal": "6",
+        "netTotalPnlDecimal": "5.75",
+    }
+
+
+def test_mark_to_market_rejects_snapshot_outside_manifest() -> None:
+    mark = {
+        "schemaVersion": "runtime-mark-observation.v1",
+        "instrumentId": _state().instrument_id,
+        "datasetSnapshotId": "dataset:other",
+        "markPriceDecimal": "103",
+        "priceMultiplierDecimal": "2",
+        "eventTime": "2026-08-02T00:05:00Z",
+        "availableAt": "2026-08-02T00:05:01Z",
+    }
+
+    with pytest.raises(UnifiedRuntimeContractError, match="outside the RunManifest"):
+        project_single_asset_oms_pnl_parity(
+            project_single_asset_oms_parity_state(_state()),
+            mark_observation=mark,
+            allowed_dataset_snapshot_ids=["dataset:mnq:5m:20260802"],
+        )
 
 
 def test_replay_is_deterministic_and_projects_portfolio_dtos() -> None:

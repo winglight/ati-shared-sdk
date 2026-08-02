@@ -21,6 +21,7 @@ from .schemas.unified_runtime_state import (
     OrderIntentV2,
     PositionGroupV1,
     PositionV2,
+    RuntimeMarkObservationV1,
 )
 
 
@@ -534,13 +535,17 @@ def project_single_asset_portfolio_dtos(
     *,
     settlement_currency: str,
     mark_price_decimal: str | None = None,
+    price_multiplier_decimal: str = "1",
 ) -> tuple[PositionV2, AllocationV1, PositionGroupV1]:
     quantity = Decimal(state.quantity_decimal)
     average = Decimal(state.average_price_decimal) if state.average_price_decimal is not None else None
     mark = Decimal(canonical_decimal_string(mark_price_decimal)) if mark_price_decimal is not None else None
+    price_multiplier = Decimal(canonical_decimal_string(price_multiplier_decimal))
+    if price_multiplier <= 0:
+        raise UnifiedRuntimeContractError("priceMultiplierDecimal must be greater than zero")
     unrealized = Decimal("0")
     if quantity != 0 and average is not None and mark is not None:
-        unrealized = (mark - average) * quantity
+        unrealized = (mark - average) * quantity * price_multiplier
     allocation_id = f"allocation:{state.deployment_id}:{state.instrument_id}"
     position = PositionV2(
         schemaVersion="position.v2",
@@ -622,6 +627,9 @@ def project_single_asset_oms_parity_state(
 
 def project_single_asset_oms_pnl_parity(
     state_projection: dict[str, Any],
+    *,
+    mark_observation: RuntimeMarkObservationV1 | dict[str, Any] | None = None,
+    allowed_dataset_snapshot_ids: Sequence[str] | None = None,
 ) -> dict[str, str]:
     """Project realized PnL and fee semantics shared by every runner."""
 
@@ -641,9 +649,68 @@ def project_single_asset_oms_pnl_parity(
         raise UnifiedRuntimeContractError(
             "OMS PnL parity projection requires finite realized PnL and non-negative fees"
         )
-    return {
+    projection = {
         "instrumentId": instrument_id,
         "grossRealizedPnlDecimal": canonical_decimal_string(gross_realized),
         "feesDecimal": canonical_decimal_string(fees),
         "netRealizedPnlDecimal": canonical_decimal_string(gross_realized - fees),
     }
+    if mark_observation is None:
+        return projection
+    mark = RuntimeMarkObservationV1.model_validate(mark_observation)
+    allowed_snapshots = {
+        str(snapshot_id).strip()
+        for snapshot_id in (allowed_dataset_snapshot_ids or ())
+        if str(snapshot_id).strip()
+    }
+    if not allowed_snapshots:
+        raise UnifiedRuntimeContractError(
+            "mark-to-market parity requires manifest datasetSnapshotIds"
+        )
+    if mark.dataset_snapshot_id not in allowed_snapshots:
+        raise UnifiedRuntimeContractError(
+            "mark observation datasetSnapshotId is outside the RunManifest"
+        )
+    if mark.instrument_id != instrument_id:
+        raise UnifiedRuntimeContractError(
+            "mark observation instrumentId does not match OMS state"
+        )
+    try:
+        quantity = Decimal(str(state_projection["quantityDecimal"]))
+        raw_average = state_projection.get("averagePriceDecimal")
+        average = Decimal(str(raw_average)) if raw_average is not None else None
+    except (KeyError, ValueError, TypeError) as exc:
+        raise UnifiedRuntimeContractError(
+            "mark-to-market parity requires quantityDecimal and averagePriceDecimal"
+        ) from exc
+    if not quantity.is_finite() or (average is not None and not average.is_finite()):
+        raise UnifiedRuntimeContractError(
+            "mark-to-market parity requires finite position values"
+        )
+    if quantity != 0 and average is None:
+        raise UnifiedRuntimeContractError(
+            "open position mark-to-market requires averagePriceDecimal"
+        )
+    mark_price = Decimal(mark.mark_price_decimal)
+    multiplier = Decimal(mark.price_multiplier_decimal)
+    gross_unrealized = (
+        (mark_price - average) * quantity * multiplier
+        if quantity != 0 and average is not None
+        else Decimal("0")
+    )
+    projection.update(
+        {
+            "datasetSnapshotId": mark.dataset_snapshot_id,
+            "markPriceDecimal": mark.mark_price_decimal,
+            "priceMultiplierDecimal": mark.price_multiplier_decimal,
+            "markEventTime": mark.event_time,
+            "grossUnrealizedPnlDecimal": canonical_decimal_string(gross_unrealized),
+            "grossTotalPnlDecimal": canonical_decimal_string(
+                gross_realized + gross_unrealized
+            ),
+            "netTotalPnlDecimal": canonical_decimal_string(
+                gross_realized + gross_unrealized - fees
+            ),
+        }
+    )
+    return projection

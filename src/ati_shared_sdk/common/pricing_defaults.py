@@ -24,7 +24,7 @@ _INDEX_FUTURE_POINT_VALUES: Mapping[str, float] = {
     "MES": 5.0,
     "MYM": 0.5,
     "YM": 5.0,
-    "RTY": 5.0,
+    "RTY": 50.0,
     "M2K": 5.0,
     "NKD": 5.0,
     "NIY": 5.0,

@@ -15,6 +15,8 @@ from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .symbols import extract_known_symbol_root
+
 
 class TemplateRef(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
@@ -251,7 +253,8 @@ def calculate_fill_fees(profile: FeeProfile, fill: FeeFill) -> FeeCalculation:
             continue
         amount = Decimal("0")
         if component.type == "product_round_turn":
-            rate = component.product_rates.get(product)
+            fee_product = extract_known_symbol_root(product, component.product_rates) or product
+            rate = component.product_rates.get(fee_product)
             if rate is None:
                 continue
             applicable_trade_component = True
@@ -324,11 +327,38 @@ def calculate_fill_fees(profile: FeeProfile, fill: FeeFill) -> FeeCalculation:
     )
 
 
-_VERIFIED_AT = datetime(2026, 7, 21, tzinfo=UTC)
+_LEGACY_VERIFIED_AT = datetime(2026, 7, 21, tzinfo=UTC)
+_VERIFIED_AT = datetime(2026, 8, 2, tzinfo=UTC)
+
+TOPSTEP_SUPPORTED_FUTURE_ROOTS = (
+    "ES", "MES", "NQ", "MNQ", "RTY", "M2K", "YM", "MYM",
+)
+TOPSTEP_PRODUCT_MULTIPLIERS = {
+    "ES": 1.0,
+    "MES": 0.1,
+    "NQ": 1.0,
+    "MNQ": 0.1,
+    "RTY": 1.0,
+    "M2K": 0.1,
+    "YM": 1.0,
+    "MYM": 0.1,
+}
+TOPSTEP_ROUND_TURN_RATES = {
+    "ES": Decimal("3.78"),
+    "MES": Decimal("1.22"),
+    "NQ": Decimal("3.78"),
+    "MNQ": Decimal("1.22"),
+    "RTY": Decimal("3.78"),
+    "M2K": Decimal("1.22"),
+    "YM": Decimal("3.78"),
+    "MYM": Decimal("1.22"),
+}
 
 TOPSTEP_RULE_SOURCES = [
     SourceRef(label="Trading Combine Parameters", url="https://help.topstep.com/en/articles/8284197-trading-combine-parameters", verifiedAt=_VERIFIED_AT),
+    SourceRef(label="Permitted Products", url="https://help.topstep.com/en/articles/8284206-when-and-what-products-can-i-trade", verifiedAt=_VERIFIED_AT),
     SourceRef(label="Maximum Loss Limit", url="https://help.topstep.com/en/articles/8284204-what-is-the-maximum-loss-limit", verifiedAt=_VERIFIED_AT),
+    SourceRef(label="Daily Loss Limit", url="https://help.topstep.com/en/articles/10490293-daily-loss-limit-in-the-trading-combine-and-express-funded-account", verifiedAt=_VERIFIED_AT),
     SourceRef(label="Consistency", url="https://help.topstep.com/en/articles/8284208-consistency-at-topstep", verifiedAt=_VERIFIED_AT),
 ]
 
@@ -340,7 +370,7 @@ def _topstep_risk_spec() -> dict[str, Any]:
         "enabled": True,
         "mode": "strategy_first",
         "scope": "strategy",
-        "target": {"symbols": ["MNQ"], "assetClass": "FUT"},
+        "target": {"symbols": list(TOPSTEP_SUPPORTED_FUTURE_ROOTS), "assetClass": "FUT"},
         "rules": {
             "preEntry": [{
                 "ruleId": "market_close_protection",
@@ -352,14 +382,14 @@ def _topstep_risk_spec() -> dict[str, Any]:
                 "ruleId": "position_limit",
                 "type": "position_limit",
                 "enabled": True,
-                "params": {"classification": "compliance_breach", "maxMiniEquivalent": 5, "productMultipliers": {"MNQ": 0.1}},
+                "params": {"classification": "compliance_breach", "maxMiniEquivalent": 5, "productMultipliers": TOPSTEP_PRODUCT_MULTIPLIERS},
             }],
             "position": [],
             "account": [
                 {"ruleId": "equity_floor.trailing_eod_balance", "type": "equity_floor", "enabled": True, "params": {"classification": "hard_breach", "metric": "realtime_equity_after_fees", "thresholdMode": "trailing_eod_balance", "initialBalance": 50000, "amount": 2000, "upperLock": 50000, "operator": "lte", "warningBufferAmount": 300, "liquidationBufferAmount": 150, "includeEstimatedExitCost": True}},
                 {"ruleId": "period_profit_objective.evaluation_phase", "type": "period_profit_objective", "enabled": True, "params": {"classification": "objective", "window": "evaluation_phase", "amount": 3000}},
                 {"ruleId": "best_period_ratio.trading_session", "type": "best_period_ratio", "enabled": True, "params": {"classification": "objective", "numeratorPeriod": "trading_session", "denominator": "total_net_profit", "maxRatio": 0.5}},
-                {"ruleId": "period_loss_limit.trading_session", "type": "period_loss_limit", "enabled": False, "params": {"classification": "session_lock", "window": "trading_session", "amount": 1000, "action": "flatten_and_lock_session"}},
+                {"ruleId": "period_loss_limit.trading_session", "type": "period_loss_limit", "enabled": True, "params": {"classification": "session_lock", "window": "trading_session", "amount": 1000, "maximumLossLimitRatio": 0.5, "timezone": "America/Chicago", "sessionReopenTime": "17:00", "action": "flatten_and_lock_session"}},
                 {"ruleId": "period_profit_objective.calendar_month", "type": "period_profit_objective", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
                 {"ruleId": "period_loss_limit.calendar_month", "type": "period_loss_limit", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
                 {"ruleId": "period_profit_cap.calendar_month", "type": "period_profit_cap", "enabled": False, "params": {"classification": "local_guard", "window": "calendar_month", "amount": 0}},
@@ -379,7 +409,7 @@ def _topstep_ee_spec() -> dict[str, Any]:
         "strategyEESpec": {
             "templateId": "ee_template.topstep_50k_combine",
             "scope": "strategy_position",
-            "target": {"symbols": ["MNQ"], "positionScope": "strategy_symbol_position"},
+            "target": {"symbols": list(TOPSTEP_SUPPORTED_FUTURE_ROOTS), "positionScope": "strategy_symbol_position"},
             "runtime": {"evaluationFrequency": "on_price_update", "timeframe": "1m", "priceSource": "last", "allowIntrabarRiskExit": True, "allowIntrabarProfitUpdate": False},
             "layers": {
                 "risk": [{
@@ -429,7 +459,7 @@ def _topstep_ee_spec() -> dict[str, Any]:
 
 RISK_TOPSTEP_50K = SpecTemplate(
     templateId="risk_template.topstep_50k_combine",
-    templateVersion="2026.07.21",
+    templateVersion="2026.08.02.1",
     kind="risk",
     name="Topstep 50K Combine",
     category="prop_firm",
@@ -454,7 +484,7 @@ RISK_TOPSTEP_50K = SpecTemplate.model_validate(
 
 EE_TOPSTEP_50K = SpecTemplate(
     templateId="ee_template.topstep_50k_combine",
-    templateVersion="2026.07.21",
+    templateVersion="2026.08.02.1",
     kind="ee",
     name="Topstep 50K Execution Protection",
     category="prop_firm",
@@ -485,6 +515,24 @@ FEE_PROFILE_TOPSTEP_MNQ = FeeProfile(
     currency="USD",
     effectiveFrom=datetime(2026, 7, 20, tzinfo=UTC),
     components=[FeeComponent(type="product_round_turn", label="MNQ all-in round turn", productRates={"MNQ": Decimal("1.22")}, assetClasses=["FUT"], chargeTiming="per_side_fill", allocateToSides="half_each_side")],
+    economics={"apiSubscriptionMonthly": 14.50, "includeSubscriptionInTradingPnl": False, "includeSubscriptionInNetEconomics": True},
+    sourceRefs=[SourceRef(label="TopstepX Commissions and Fees", url="https://help.topstep.com/en/articles/8284213-topstepx-commissions-and-fees", verifiedAt=_LEGACY_VERIFIED_AT)],
+)
+
+FEE_PROFILE_TOPSTEP_FUTURES = FeeProfile(
+    feeProfileId="fee_profile.topstepx_index_futures.2026_08_02",
+    version="2026.08.02",
+    name="TopstepX Index Futures — 2026-08-02",
+    currency="USD",
+    effectiveFrom=datetime(2026, 8, 2, tzinfo=UTC),
+    components=[FeeComponent(
+        type="product_round_turn",
+        label="TopstepX all-in round turn",
+        productRates=TOPSTEP_ROUND_TURN_RATES,
+        assetClasses=["FUT"],
+        chargeTiming="per_side_fill",
+        allocateToSides="half_each_side",
+    )],
     economics={"apiSubscriptionMonthly": 14.50, "includeSubscriptionInTradingPnl": False, "includeSubscriptionInNetEconomics": True},
     sourceRefs=[SourceRef(label="TopstepX Commissions and Fees", url="https://help.topstep.com/en/articles/8284213-topstepx-commissions-and-fees", verifiedAt=_VERIFIED_AT)],
 )
@@ -525,7 +573,7 @@ SPEC_TEMPLATE_REGISTRY: dict[str, SpecTemplate] = {
 
 FEE_PROFILE_REGISTRY: dict[str, FeeProfile] = {
     profile.fee_profile_id: profile
-    for profile in (FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ, FEE_PROFILE_ALPACA_US_EQUITY_PAPER)
+    for profile in (FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ, FEE_PROFILE_TOPSTEP_FUTURES, FEE_PROFILE_ALPACA_US_EQUITY_PAPER)
 }
 
 RUN_TEMPLATE_DEFAULT = TaskTemplate(
@@ -542,15 +590,15 @@ RUN_TEMPLATE_DEFAULT = TaskTemplate(
 
 RUN_TEMPLATE_TOPSTEP_50K = TaskTemplate(
     templateId="run_template.topstep_50k_combine",
-    templateVersion="2026.07.21",
+    templateVersion="2026.08.02.1",
     name="Topstep 50K Combine",
     category="prop_firm",
     appliesTo=["backtest", "simulation"],
     adapterProfileId="projectx_topstep",
     riskTemplateRef=RISK_TOPSTEP_50K.ref(),
     eeTemplateRef=EE_TOPSTEP_50K.ref(),
-    executionDefaults={"initialCash": 50000, "defaultQuantity": 1, "currency": "USD", "feeProfileId": FEE_PROFILE_TOPSTEP_MNQ.fee_profile_id, "fillModel": "next_bar_open", "slippageTicks": [0, 1, 2, 4], "flattenAtEnd": True},
-    instrumentPolicy={"assetClasses": ["FUT"], "allowedRoots": ["MNQ"], "activeContractsOnly": True, "allowOptions": False, "allowStocks": False, "allowFutures": True},
+    executionDefaults={"initialCash": 50000, "defaultQuantity": 1, "currency": "USD", "feeProfileId": FEE_PROFILE_TOPSTEP_FUTURES.fee_profile_id, "fillModel": "next_bar_open", "slippageTicks": [0, 1, 2, 4], "flattenAtEnd": True},
+    instrumentPolicy={"assetClasses": ["FUT"], "allowedRoots": list(TOPSTEP_SUPPORTED_FUTURE_ROOTS), "allowedSymbolsSource": "topstep_permitted_products_intersect_runtime_support", "activeContractsOnly": True, "allowOptions": False, "allowStocks": False, "allowFutures": True},
     monteCarloDefaults={"enabled": True, "profile": "prop_firm_compliance", "iterationCount": 10000, "horizonMonths": 12, "methods": ["observed_replay", "day_block_bootstrap", "execution_stress"]},
     programAnalysisDefaults={
         "schemaVersion": "topstep.lifecycle.v1",
@@ -605,7 +653,7 @@ TASK_TEMPLATE_REGISTRY: dict[str, TaskTemplate] = {
 
 TOPSTEP_50K_SPEC_BUNDLE = SpecTemplateBundle(
     bundleId="spec_bundle.topstep_50k_combine",
-    bundleVersion="2026.07.21",
+    bundleVersion="2026.08.02.1",
     riskTemplateRef=RISK_TOPSTEP_50K.ref(),
     eeTemplateRef=EE_TOPSTEP_50K.ref(),
 )

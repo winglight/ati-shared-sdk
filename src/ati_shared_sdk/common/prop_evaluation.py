@@ -89,6 +89,58 @@ class AccountRuleState:
         )
 
 
+def historical_position_equity_observation(
+    *,
+    cash: float,
+    entry_price: float,
+    side: str,
+    quantity: float,
+    point_value: float,
+    bar: Mapping[str, Any],
+) -> tuple[float, float]:
+    """Return close equity and adverse intrabar equity for an open position.
+
+    Historical account limits must observe the bar extreme, not only its close;
+    otherwise a 5-minute bar can cross a realtime prop-account limit unnoticed.
+    """
+
+    direction = 1.0 if str(side).upper() == "LONG" else -1.0
+    close_price = float(bar.get("close"))
+    adverse_key = "low" if direction > 0 else "high"
+    adverse_price = float(bar.get(adverse_key, close_price))
+    scale = float(quantity) * float(point_value) * direction
+    close_equity = float(cash) + (close_price - float(entry_price)) * scale
+    adverse_equity = float(cash) + (adverse_price - float(entry_price)) * scale
+    return close_equity, min(close_equity, adverse_equity)
+
+
+def historical_account_limit_fill_price(
+    *,
+    cash: float,
+    entry_price: float,
+    side: str,
+    quantity: float,
+    point_value: float,
+    trigger_equity: float,
+    bar: Mapping[str, Any],
+) -> float:
+    """Estimate a causal stop-style fill when an account limit is crossed."""
+
+    direction = 1.0 if str(side).upper() == "LONG" else -1.0
+    scale = float(quantity) * float(point_value) * direction
+    if scale == 0:
+        return float(bar.get("close"))
+    trigger_price = float(entry_price) + (float(trigger_equity) - float(cash)) / scale
+    open_price = float(bar.get("open", trigger_price))
+    if direction > 0:
+        fill_price = open_price if open_price <= trigger_price else trigger_price
+    else:
+        fill_price = open_price if open_price >= trigger_price else trigger_price
+    low = float(bar.get("low", fill_price))
+    high = float(bar.get("high", fill_price))
+    return min(max(fill_price, low), high)
+
+
 def _parse_timestamp(value: Any) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=UTC)
@@ -459,7 +511,7 @@ def run_prop_program_lifecycle_monte_carlo(
     }
     mode_results: dict[str, dict[str, Any]] = {
         key: {
-            "combinePassDays": [], "combineTerminalDays": [], "combineBreaches": 0,
+            "combinePassDays": [], "combineTerminalDays": [], "combinePassedAll": [], "combineBreaches": 0,
             "paths": {
                 path_key: {
                     "firstPayoutDays": [], "firstPayoutXfaDays": [], "payouts": [],
@@ -477,6 +529,9 @@ def run_prop_program_lifecycle_monte_carlo(
         for index, delta in enumerate(block):
             if float(delta) <= -abs(daily_limit):
                 clipped = list(block[: index + 1])
+                # The lifecycle model has equity points rather than tick data,
+                # so model the configured realtime DLL as a stop at its limit.
+                clipped[-1] = -abs(float(daily_limit))
                 return clipped, float(clipped[-1])
         return list(block), float(block[-1])
 
@@ -551,6 +606,7 @@ def run_prop_program_lifecycle_monte_carlo(
             status, combine_day, _profit = simulate_combine(sampled, mode["dailyLossLimit"])
             result = mode_results[mode_key]
             result["combineTerminalDays"].append(combine_day)
+            result["combinePassedAll"].append(status == "passed")
             if status == "breached":
                 result["combineBreaches"] += 1
             if status != "passed":
@@ -586,6 +642,13 @@ def run_prop_program_lifecycle_monte_carlo(
     def probability_within(values: Sequence[int], days: int) -> float:
         return sum(1 for value in values if value <= days) / iterations
 
+    def end_to_end_quantile(success_days: Sequence[int], fraction: float) -> float | None:
+        """Quantile across every initial purchaser, treating misses as past horizon."""
+
+        ordered_successes = sorted(float(value) for value in success_days)
+        all_path_rank = min(int((iterations - 1) * fraction), iterations - 1)
+        return ordered_successes[all_path_rank] if all_path_rank < len(ordered_successes) else None
+
     summaries: dict[str, Any] = {}
     for mode_key, result in mode_results.items():
         pass_days = result["combinePassDays"]
@@ -594,6 +657,8 @@ def run_prop_program_lifecycle_monte_carlo(
             "breachProbability": result["combineBreaches"] / iterations,
             "p50SessionsToPassConditional": quantile(pass_days, 0.5),
             "p90SessionsToPassConditional": quantile(pass_days, 0.9),
+            "p50SessionsToPassEndToEnd": end_to_end_quantile(pass_days, 0.5),
+            "p90SessionsToPassEndToEnd": end_to_end_quantile(pass_days, 0.9),
             "passProbabilityWithin30Sessions": probability_within(pass_days, 30),
             "passProbabilityWithin60Sessions": probability_within(pass_days, 60),
             "passProbabilityWithin90Sessions": probability_within(pass_days, 90),
@@ -609,6 +674,8 @@ def run_prop_program_lifecycle_monte_carlo(
                 "firstPayoutProbabilityConditionalOnCombine": len(first_days) / pass_count if pass_count else 0.0,
                 "p50SessionsFromPurchaseToFirstPayoutConditional": quantile(first_days, 0.5),
                 "p90SessionsFromPurchaseToFirstPayoutConditional": quantile(first_days, 0.9),
+                "p50SessionsFromPurchaseToFirstPayoutEndToEnd": end_to_end_quantile(first_days, 0.5),
+                "p90SessionsFromPurchaseToFirstPayoutEndToEnd": end_to_end_quantile(first_days, 0.9),
                 "p50SessionsFromXfaToFirstPayoutConditional": quantile(bucket["firstPayoutXfaDays"], 0.5),
                 "p90SessionsFromXfaToFirstPayoutConditional": quantile(bucket["firstPayoutXfaDays"], 0.9),
                 "expectedTraderNetPayoutHorizon": sum(payouts) / iterations,
@@ -651,6 +718,7 @@ def run_prop_program_lifecycle_monte_carlo(
         mode_key = "responsible" if plan_value.get("dailyLossLimit") else "base"
         result = mode_results[mode_key]
         pass_days = result["combinePassDays"]
+        combine_passed_all = result["combinePassedAll"]
         terminal_months = [max(1, (int(day) + sessions_per_month - 1) // sessions_per_month) for day in result["combineTerminalDays"]]
         expected_combine_months = sum(terminal_months) / iterations
         monthly_fee = float(plan_value.get("monthlyFee") or 0)
@@ -658,7 +726,11 @@ def run_prop_program_lifecycle_monte_carlo(
         expected_base_cost = expected_combine_months * monthly_fee + (len(pass_days) / iterations) * activation_fee
         path_economics: dict[str, Any] = {}
         for path_key, bucket in result["paths"].items():
-            expected_payout = sum(bucket["payouts"]) / iterations
+            payout_totals_all = [
+                sum(float(amount) for _event_day, amount in events)
+                for events in bucket["payoutEventsAll"]
+            ]
+            expected_payout = sum(payout_totals_all) / iterations
             active_months_total = sum(
                 max(1, (day + sessions_per_month - 1) // sessions_per_month)
                 for day in bucket["activeDaysAll"]
@@ -666,6 +738,20 @@ def run_prop_program_lifecycle_monte_carlo(
             expected_api_months = active_months_total / iterations
             expected_cost = expected_base_cost + expected_api_months * api_monthly
             net_profit = expected_payout - expected_cost
+            individual_costs = [
+                max(1, (int(terminal_day) + sessions_per_month - 1) // sessions_per_month) * monthly_fee
+                + (activation_fee if bool(passed) else 0.0)
+                + max(1, (int(active_day) + sessions_per_month - 1) // sessions_per_month) * api_monthly
+                for terminal_day, passed, active_day in zip(
+                    result["combineTerminalDays"],
+                    combine_passed_all,
+                    bucket["activeDaysAll"],
+                )
+            ]
+            net_cash_outcomes = [
+                payout - cost
+                for payout, cost in zip(payout_totals_all, individual_costs)
+            ]
             path_economics[path_key] = {
                 "expectedProgramCost": expected_cost,
                 "expectedCombineSubscriptionMonths": expected_combine_months,
@@ -673,6 +759,10 @@ def run_prop_program_lifecycle_monte_carlo(
                 "projectXApiMonthly": api_monthly,
                 "expectedTraderNetPayout": expected_payout,
                 "expectedNetProfit": net_profit,
+                "medianInitialPurchaserNetCashOutcome": quantile(net_cash_outcomes, 0.5),
+                "probabilityOfPositiveNetCashOutcome": sum(1 for value in net_cash_outcomes if value > 0) / iterations,
+                "expectedNetReturnOnModeledFees": net_profit / expected_cost if expected_cost > 0 else None,
+                "expectedPayoutToModeledFeesMultiple": expected_payout / expected_cost if expected_cost > 0 else None,
                 "roi": net_profit / expected_cost if expected_cost > 0 else None,
             }
         economics[plan_key] = {"mode": mode_key, "paths": path_economics}
@@ -709,6 +799,7 @@ def run_prop_program_lifecycle_monte_carlo(
                     },
                     "expectedTraderNetPayoutToDate": expected_payout,
                     "expectedNetProfitToDate": expected_payout - expected_cost,
+                    "expectedNetReturnOnModeledFeesToDate": (expected_payout - expected_cost) / expected_cost if expected_cost > 0 else None,
                     "roiToDate": (expected_payout - expected_cost) / expected_cost if expected_cost > 0 else None,
                 }
             bucket_summary["plans"][plan_key] = {
@@ -722,11 +813,19 @@ def run_prop_program_lifecycle_monte_carlo(
             }
 
     candidates = [
-        (float(values.get("expectedNetProfit") or 0), plan_key, path_key)
+        (
+            float(values.get("expectedNetProfit") or 0),
+            float(values.get("medianInitialPurchaserNetCashOutcome") or 0),
+            plan_key,
+            path_key,
+        )
         for plan_key, plan in economics.items()
         for path_key, values in (plan.get("paths") or {}).items()
     ]
-    best_net, preferred_plan, preferred_path = max(candidates, default=(0.0, "none", "none"))
+    best_net, preferred_median_net_cash, preferred_plan, preferred_path = max(
+        candidates,
+        default=(0.0, 0.0, "none", "none"),
+    )
     preferred_mode = str(economics.get(preferred_plan, {}).get("mode") or "base")
     return {
         "status": "completed",
@@ -744,14 +843,19 @@ def run_prop_program_lifecycle_monte_carlo(
         "economics": economics,
         "timeBuckets": time_buckets,
         "recommendation": {
-            "worthIt": best_net > 0,
+            "worthIt": best_net > 0 and preferred_median_net_cash > 0,
             "preferredPurchasePlan": preferred_plan,
             "preferredPayoutPath": preferred_path,
             "expectedNetProfit": best_net,
-            "basis": "highest expected net profit over the modeled horizon after trader split and all modeled program/API costs",
+            "medianInitialPurchaserNetCashOutcome": preferred_median_net_cash,
+            "basis": "highest expected net profit candidate, with a positive median all-purchaser net cash outcome required for a positive investment conclusion",
         },
         "definitions": {
-            "roi": "(expected trader-net payouts - expected program and ProjectX API costs) / expected costs",
+            "roi": "legacy alias of expectedNetReturnOnModeledFees; this is not return on trading capital",
+            "expectedNetReturnOnModeledFees": "(expected trader-net payouts - expected program and ProjectX API costs) / expected modeled fees",
+            "medianInitialPurchaserNetCashOutcome": "median of payout minus modeled fees across every initial purchase path, including paths with no payout",
+            "conditionalTiming": "fields ending in Conditional use only paths that reached the named milestone",
+            "endToEndTiming": "fields ending in EndToEnd include every initial purchase; null means the percentile did not reach the milestone within the horizon",
             "probabilityScope": "one purchase attempt, no paid resets, within the configured horizon",
             "payoutTiming": "payout requested at first eligibility and after each eligibility reset",
             "session": "one Topstep trading session/day, grouped in America/Chicago with the session reopening at 17:00",
