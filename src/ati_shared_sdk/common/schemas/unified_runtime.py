@@ -1,4 +1,4 @@
-"""Optional U1 unified-runtime identity and manifest contracts.
+"""Optional unified-runtime identity, data, and manifest contracts.
 
 These DTOs are shadow-only.  They do not replace the legacy workflow, intent,
 order, or broker schemas and deliberately contain no broker credentials or
@@ -286,6 +286,115 @@ class InstrumentBindingSnapshotV1(UnifiedRuntimeModel):
             )
         if self.expires_at and self.expires_at <= self.resolved_at:
             raise UnifiedRuntimeContractError("expiresAt must be later than resolvedAt")
+        return self
+
+
+class MarketDataSubscriptionV2(UnifiedRuntimeModel):
+    """A single, explicit instrument/data-type observation request."""
+
+    schema_version: Literal["market-data-subscription.v2"] = Field(alias="schemaVersion")
+    subscription_id: str = Field(alias="subscriptionId")
+    instrument_id: str = Field(alias="instrumentId")
+    role: Literal["primary", "reference", "context", "tradable"]
+    data_type: Literal["bars", "quote", "trade", "mark", "index", "funding", "option_chain", "greeks"] = Field(
+        alias="dataType"
+    )
+    timeframe: str | None = None
+    price_field: str = Field(alias="priceField")
+    calendar_id: str = Field(alias="calendarId")
+    history_lookback: str | None = Field(default=None, alias="historyLookback")
+    realtime_required: bool = Field(alias="realtimeRequired")
+    freshness_limit: str = Field(alias="freshnessLimit")
+    alignment_policy: str = Field(alias="alignmentPolicy")
+
+    @field_validator("subscription_id", "instrument_id")
+    @classmethod
+    def _validate_identifiers(cls, value: str, info: Any) -> str:
+        return _require_identifier(value, info.field_name)
+
+    @field_validator("price_field", "calendar_id", "freshness_limit", "alignment_policy")
+    @classmethod
+    def _validate_required_text(cls, value: str, info: Any) -> str:
+        return _require_text(value, info.field_name)
+
+    @field_validator("timeframe", "history_lookback")
+    @classmethod
+    def _normalize_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_text(value, "optional subscription text")
+
+    @model_validator(mode="after")
+    def _validate_timeframe(self) -> "MarketDataSubscriptionV2":
+        if self.data_type == "bars" and self.timeframe is None:
+            raise UnifiedRuntimeContractError("bars subscriptions require timeframe")
+        return self
+
+
+class StrategyUniverseV2(UnifiedRuntimeModel):
+    """Separates readable, decision, and executable instruments."""
+
+    schema_version: Literal["strategy-universe.v2"] = Field(alias="schemaVersion")
+    observation_universe: list[str] = Field(alias="observationUniverse", min_length=1)
+    decision_universe: list[str] = Field(alias="decisionUniverse", min_length=1)
+    execution_universe: list[str] = Field(alias="executionUniverse", min_length=1)
+
+    @field_validator("observation_universe", "decision_universe", "execution_universe")
+    @classmethod
+    def _validate_universe(cls, value: list[str], info: Any) -> list[str]:
+        normalized = [_require_identifier(item, info.field_name) for item in value]
+        if len(set(normalized)) != len(normalized):
+            raise UnifiedRuntimeContractError(f"{info.field_name} must contain unique instrumentIds")
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_boundaries(self) -> "StrategyUniverseV2":
+        observation = set(self.observation_universe)
+        decision = set(self.decision_universe)
+        execution = set(self.execution_universe)
+        if not decision.issubset(observation):
+            raise UnifiedRuntimeContractError("decisionUniverse must be a subset of observationUniverse")
+        if not execution.issubset(decision):
+            raise UnifiedRuntimeContractError("executionUniverse must be a subset of decisionUniverse")
+        if len(execution) != 1:
+            raise UnifiedRuntimeContractError("U2A requires exactly one executionUniverse instrument")
+        return self
+
+
+class MultiAssetDataPlanV2(UnifiedRuntimeModel):
+    """U2A multi-asset observation plan with a single executable instrument."""
+
+    schema_version: Literal["multi-asset-data-plan.v2"] = Field(alias="schemaVersion")
+    universe: StrategyUniverseV2
+    subscriptions: list[MarketDataSubscriptionV2] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_subscriptions(self) -> "MultiAssetDataPlanV2":
+        subscription_ids = [item.subscription_id for item in self.subscriptions]
+        if len(set(subscription_ids)) != len(subscription_ids):
+            raise UnifiedRuntimeContractError("subscriptionId must be unique")
+        identities = [
+            (item.instrument_id, item.data_type, item.timeframe, item.price_field)
+            for item in self.subscriptions
+        ]
+        if len(set(identities)) != len(identities):
+            raise UnifiedRuntimeContractError(
+                "subscriptions must be unique by instrumentId, dataType, timeframe, and priceField"
+            )
+        subscribed_instruments = {item.instrument_id for item in self.subscriptions}
+        observation = set(self.universe.observation_universe)
+        if subscribed_instruments != observation:
+            raise UnifiedRuntimeContractError(
+                "subscription instruments must exactly match observationUniverse"
+            )
+        primary = [item for item in self.subscriptions if item.role == "primary"]
+        if len(primary) != 1:
+            raise UnifiedRuntimeContractError("U2A requires exactly one primary subscription")
+        execution_instrument = self.universe.execution_universe[0]
+        if primary[0].instrument_id != execution_instrument:
+            raise UnifiedRuntimeContractError(
+                "U2A primary subscription instrument must match executionUniverse"
+            )
         return self
 
 

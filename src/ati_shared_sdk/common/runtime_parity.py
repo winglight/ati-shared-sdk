@@ -9,9 +9,15 @@ from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .effective_runtime_plan import EffectiveRuntimePlanV1, RuntimeEnvironment
+from .effective_runtime_plan import (
+    EffectiveRuntimePlanV1,
+    RuntimeEnvironment,
+    validate_u2a_multi_asset_data_plan,
+)
 from .runtime_profiles import RuntimeModelProfileSnapshotV1
 from .schemas.unified_runtime import (
+    InstrumentRefV1,
+    MultiAssetDataPlanV2,
     RunManifestV1,
     UnifiedRuntimeContractError,
     UnifiedRuntimeModel,
@@ -717,6 +723,14 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
         default_factory=list,
         alias="fillCostObservations",
     )
+    multi_asset_data_plan: MultiAssetDataPlanV2 | None = Field(
+        default=None,
+        alias="multiAssetDataPlan",
+    )
+    instrument_refs: list[InstrumentRefV1] = Field(
+        default_factory=list,
+        alias="instrumentRefs",
+    )
 
     @model_validator(mode="after")
     def _validate_identity(self) -> "RuntimeParityShadowInputV1":
@@ -738,6 +752,23 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError("shadow input manifest and plan workflow versions do not match")
         if manifest.strategy_spec_hash != plan.strategy_spec_hash:
             raise UnifiedRuntimeContractError("shadow input manifest and plan strategy hashes do not match")
+        if (self.multi_asset_data_plan is None) != (not self.instrument_refs):
+            raise UnifiedRuntimeContractError(
+                "shadow input multiAssetDataPlan and instrumentRefs must be supplied together"
+            )
+        if self.multi_asset_data_plan is not None:
+            validate_u2a_multi_asset_data_plan(
+                self.multi_asset_data_plan,
+                plan,
+                self.instrument_refs,
+            )
+            refs = {item.instrument_id: item for item in self.instrument_refs}
+            for instrument_id in self.multi_asset_data_plan.universe.observation_universe:
+                instrument = refs[instrument_id]
+                if manifest.instrument_metadata_versions.get(instrument_id) != instrument.metadata_version:
+                    raise UnifiedRuntimeContractError(
+                        f"U2A observation instrument {instrument_id} is absent or drifted in RunManifest metadata"
+                    )
         if self.mark_observation is not None:
             if self.mark_observation.dataset_snapshot_id not in manifest.dataset_snapshot_ids:
                 raise UnifiedRuntimeContractError(
@@ -857,6 +888,14 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
                 raise UnifiedRuntimeContractError(
                     "shadow OrderIntentV2 target is absent from EffectiveRuntimePlan bindings"
                 )
+            if (
+                self.multi_asset_data_plan is not None
+                and intent.instrument_id
+                not in self.multi_asset_data_plan.universe.execution_universe
+            ):
+                raise UnifiedRuntimeContractError(
+                    "U2A OrderIntentV2 instrumentId is outside executionUniverse"
+                )
         return self
 
 
@@ -892,6 +931,10 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
     effective_runtime_plan_id: str = Field(alias="effectiveRuntimePlanId")
     effective_runtime_plan_hash: str = Field(alias="effectiveRuntimePlanHash")
     parity_input_hash: str | None = Field(default=None, alias="parityInputHash")
+    multi_asset_data_plan_hash: str | None = Field(
+        default=None,
+        alias="multiAssetDataPlanHash",
+    )
     runner_environment: RuntimeEnvironment = Field(alias="runnerEnvironment")
     layers: list[RuntimeParityLayerEvidenceV1] = Field(min_length=7, max_length=7)
     captured_at: str = Field(alias="capturedAt")
@@ -906,6 +949,7 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
         "run_manifest_hash",
         "effective_runtime_plan_hash",
         "parity_input_hash",
+        "multi_asset_data_plan_hash",
         "artifact_hash",
         mode="before",
     )
@@ -959,6 +1003,7 @@ class RuntimeParityComparisonV1(UnifiedRuntimeModel):
 def compute_runtime_parity_input_hash(
     run_manifest: RunManifestV1,
     effective_plan: EffectiveRuntimePlanV1,
+    multi_asset_data_plan: MultiAssetDataPlanV2 | None = None,
 ) -> str:
     """Hash replay semantics while excluding runner/deployment routing identity."""
 
@@ -995,8 +1040,7 @@ def compute_runtime_parity_input_hash(
         ),
         key=lambda item: item["kind"],
     )
-    return compute_runtime_contract_hash(
-        {
+    payload = {
             "workflowId": run_manifest.workflow_id,
             "workflowVersion": run_manifest.workflow_version,
             "strategySpecHash": run_manifest.strategy_spec_hash,
@@ -1016,7 +1060,11 @@ def compute_runtime_parity_input_hash(
             "policyRefs": policies,
             "profileRefs": profiles,
         }
-    )
+    if multi_asset_data_plan is not None:
+        payload["multiAssetDataPlanHash"] = compute_runtime_contract_hash(
+            multi_asset_data_plan
+        )
+    return compute_runtime_contract_hash(payload)
 
 
 def build_runtime_parity_artifact(
@@ -1029,6 +1077,7 @@ def build_runtime_parity_artifact(
     evidence_levels: Mapping[ParityLayer, EvidenceLevel],
     captured_at: str,
     notes: Mapping[ParityLayer, str] | None = None,
+    multi_asset_data_plan: MultiAssetDataPlanV2 | None = None,
 ) -> RuntimeParityArtifactV1:
     if run_manifest.manifest_hash is None or not run_manifest.verify_manifest_hash():
         raise UnifiedRuntimeContractError("parity artifact requires verified RunManifest hash")
@@ -1079,6 +1128,12 @@ def build_runtime_parity_artifact(
         parityInputHash=compute_runtime_parity_input_hash(
             run_manifest,
             effective_plan,
+            multi_asset_data_plan,
+        ),
+        multiAssetDataPlanHash=(
+            compute_runtime_contract_hash(multi_asset_data_plan)
+            if multi_asset_data_plan is not None
+            else None
         ),
         runnerEnvironment=runner_environment,
         layers=layers,

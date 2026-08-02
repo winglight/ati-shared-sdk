@@ -14,6 +14,7 @@ from pydantic import Field, field_validator, model_validator
 from .schemas.unified_runtime import (
     InstrumentBindingSnapshotV1,
     InstrumentRefV1,
+    MultiAssetDataPlanV2,
     UnifiedRuntimeContractError,
     UnifiedRuntimeModel,
     _require_identifier,
@@ -239,6 +240,58 @@ class EffectiveRuntimePlanV1(UnifiedRuntimeModel):
 
     def verify_plan_hash(self) -> bool:
         return self.plan_hash is not None and self.plan_hash == self.compute_plan_hash()
+
+
+def validate_u2a_multi_asset_data_plan(
+    data_plan: MultiAssetDataPlanV2,
+    effective_plan: EffectiveRuntimePlanV1,
+    instruments: list[InstrumentRefV1],
+) -> MultiAssetDataPlanV2:
+    """Fail closed unless a U2A data plan is fully bound by the effective plan."""
+
+    instrument_refs: dict[str, InstrumentRefV1] = {}
+    for instrument in instruments:
+        if instrument.instrument_id in instrument_refs:
+            raise UnifiedRuntimeContractError(
+                f"duplicate InstrumentRef for instrumentId: {instrument.instrument_id}"
+            )
+        instrument_refs[instrument.instrument_id] = instrument
+
+    bindings = {item.instrument_id: item for item in effective_plan.instrument_bindings}
+    observation = set(data_plan.universe.observation_universe)
+    missing_refs = sorted(observation - set(instrument_refs))
+    if missing_refs:
+        raise UnifiedRuntimeContractError(
+            f"missing InstrumentRef for observation instrumentIds: {', '.join(missing_refs)}"
+        )
+    missing_bindings = sorted(observation - set(bindings))
+    if missing_bindings:
+        raise UnifiedRuntimeContractError(
+            f"missing EffectiveRuntimePlan bindings for observation instrumentIds: {', '.join(missing_bindings)}"
+        )
+
+    for instrument_id in sorted(observation):
+        instrument = instrument_refs[instrument_id]
+        binding = bindings[instrument_id]
+        if binding.instrument_ref_hash != compute_runtime_contract_hash(instrument):
+            raise UnifiedRuntimeContractError(
+                f"InstrumentRef hash does not match EffectiveRuntimePlan for {instrument_id}"
+            )
+        if binding.metadata_version != instrument.metadata_version:
+            raise UnifiedRuntimeContractError(
+                f"metadataVersion does not match EffectiveRuntimePlan for {instrument_id}"
+            )
+        if not binding.market_data_target_id:
+            raise UnifiedRuntimeContractError(
+                f"observation instrument {instrument_id} requires marketDataTargetId"
+            )
+
+    execution_instrument = data_plan.universe.execution_universe[0]
+    if not bindings[execution_instrument].execution_target_id:
+        raise UnifiedRuntimeContractError(
+            f"execution instrument {execution_instrument} requires executionTargetId"
+        )
+    return data_plan
 
 
 def compile_effective_runtime_plan_shadow(

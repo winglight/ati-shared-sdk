@@ -9,6 +9,7 @@ from ati_shared_sdk.common.schemas import (
     DataSnapshotManifestV1,
     InstrumentBindingSnapshotV1,
     InstrumentRefV1,
+    MultiAssetDataPlanV2,
     RunManifestV1,
     UnifiedRuntimeContractError,
     canonical_decimal_string,
@@ -173,6 +174,115 @@ def test_data_snapshot_manifest_freezes_boundary_and_available_time() -> None:
 
     assert manifest.timeframe == "5m"
     assert manifest.boundary_semantics == "left_closed_right_open"
+
+
+def _u2a_data_plan_payload() -> dict[str, object]:
+    return {
+        "schemaVersion": "multi-asset-data-plan.v2",
+        "universe": {
+            "schemaVersion": "strategy-universe.v2",
+            "observationUniverse": [
+                "future:MNQ:202609:CME",
+                "future:MES:202609:CME",
+            ],
+            "decisionUniverse": ["future:MNQ:202609:CME"],
+            "executionUniverse": ["future:MNQ:202609:CME"],
+        },
+        "subscriptions": [
+            {
+                "schemaVersion": "market-data-subscription.v2",
+                "subscriptionId": "bars:mnq:5m",
+                "instrumentId": "future:MNQ:202609:CME",
+                "role": "primary",
+                "dataType": "bars",
+                "timeframe": "5m",
+                "priceField": "trade",
+                "calendarId": "CME_EQUITY_INDEX",
+                "historyLookback": "500 bars",
+                "realtimeRequired": True,
+                "freshnessLimit": "10m",
+                "alignmentPolicy": "primary_clock",
+            },
+            {
+                "schemaVersion": "market-data-subscription.v2",
+                "subscriptionId": "bars:mnq:1h",
+                "instrumentId": "future:MNQ:202609:CME",
+                "role": "context",
+                "dataType": "bars",
+                "timeframe": "1h",
+                "priceField": "trade",
+                "calendarId": "CME_EQUITY_INDEX",
+                "historyLookback": "120 bars",
+                "realtimeRequired": True,
+                "freshnessLimit": "2h",
+                "alignmentPolicy": "last_closed_bar",
+            },
+            {
+                "schemaVersion": "market-data-subscription.v2",
+                "subscriptionId": "bars:mes:1d",
+                "instrumentId": "future:MES:202609:CME",
+                "role": "reference",
+                "dataType": "bars",
+                "timeframe": "1d",
+                "priceField": "trade",
+                "calendarId": "CME_EQUITY_INDEX",
+                "historyLookback": "90 bars",
+                "realtimeRequired": False,
+                "freshnessLimit": "2d",
+                "alignmentPolicy": "last_closed_bar",
+            },
+        ],
+    }
+
+
+def test_u2a_data_plan_preserves_multi_asset_and_multi_timeframe_observations() -> None:
+    plan = MultiAssetDataPlanV2.model_validate(_u2a_data_plan_payload())
+
+    assert plan.universe.execution_universe == ["future:MNQ:202609:CME"]
+    assert {(item.instrument_id, item.timeframe) for item in plan.subscriptions} == {
+        ("future:MNQ:202609:CME", "5m"),
+        ("future:MNQ:202609:CME", "1h"),
+        ("future:MES:202609:CME", "1d"),
+    }
+
+
+def test_u2a_data_plan_does_not_treat_a_subscription_as_execution_authority() -> None:
+    payload = _u2a_data_plan_payload()
+    payload["universe"]["decisionUniverse"] = [
+        "future:MNQ:202609:CME",
+        "future:MES:202609:CME",
+    ]
+    payload["universe"]["executionUniverse"] = [
+        "future:MNQ:202609:CME",
+        "future:MES:202609:CME",
+    ]
+
+    with pytest.raises(ValidationError, match="exactly one executionUniverse"):
+        MultiAssetDataPlanV2.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda payload: payload["subscriptions"][0].pop("timeframe"), "bars subscriptions require timeframe"),
+        (
+            lambda payload: payload["universe"].update(
+                {"decisionUniverse": ["future:MES:202609:CME"]}
+            ),
+            "executionUniverse must be a subset",
+        ),
+        (
+            lambda payload: payload["subscriptions"].pop(),
+            "exactly match observationUniverse",
+        ),
+    ],
+)
+def test_u2a_data_plan_fails_closed_on_incomplete_boundaries(mutate: object, message: str) -> None:
+    payload = _u2a_data_plan_payload()
+    mutate(payload)
+
+    with pytest.raises(ValidationError, match=message):
+        MultiAssetDataPlanV2.model_validate(payload)
 
 
 def test_data_snapshot_manifest_compares_fractional_window_times_chronologically() -> None:
