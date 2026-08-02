@@ -25,6 +25,7 @@ from ati_shared_sdk.common.runtime_parity import (
     project_runtime_portfolio_risk_shadow,
     project_runtime_fill_cost_attribution,
 )
+from ati_shared_sdk.common.spec_layering import compile_spec_ownership_migration_preview
 from ati_shared_sdk.common.portfolio_projection import project_worst_case_portfolio
 from ati_shared_sdk.common.portfolio_risk import (
     RiskSubjectRefV1,
@@ -183,6 +184,50 @@ def test_parity_artifact_freezes_all_layers_and_is_deterministic() -> None:
 
     assert first.artifact_hash == second.artifact_hash
     assert [item.layer for item in first.layers] == list(REQUIRED_PARITY_LAYERS)
+
+
+def test_parity_artifact_exposes_bound_spec_ownership_preview_hash() -> None:
+    request_payload = effective_plan_request_payload()
+    preview = compile_spec_ownership_migration_preview(
+        {
+            "schemaVersion": "workflow-spec-layering-input.v1",
+            "workflowId": request_payload["workflowId"],
+            "workflowVersion": request_payload["workflowVersion"],
+            "layeringMode": "legacy_v2",
+            "riskSpec": {},
+            "eeSpec": {},
+            "orderSpec": {},
+            "simulationSpec": {},
+        }
+    )
+    request_payload["specOwnershipPreview"] = preview.model_dump(
+        by_alias=True, mode="json"
+    )
+    plan = compile_effective_runtime_plan_shadow(
+        EffectiveRuntimePlanCompileRequestV1.model_validate(request_payload)
+    )
+    _, manifest = _plan_and_manifest()
+    manifest = manifest.model_copy(
+        update={
+            "effective_runtime_plan_id": plan.plan_id,
+            "effective_runtime_plan_hash": plan.plan_hash,
+        }
+    )
+    manifest = manifest.model_copy(
+        update={"manifest_hash": manifest.compute_manifest_hash()}
+    )
+
+    artifact = build_runtime_parity_artifact(
+        artifact_id="parity:simulation:u4",
+        run_manifest=manifest,
+        effective_plan=plan,
+        runner_environment="simulation",
+        layer_payloads=_layer_payloads(),
+        evidence_levels={layer: "exact" for layer in REQUIRED_PARITY_LAYERS},
+        captured_at="2026-08-02T00:00:00Z",
+    )
+
+    assert artifact.spec_ownership_preview_hash == preview.preview_hash
 
 
 def test_shadow_input_requires_one_verified_matching_manifest_and_plan() -> None:

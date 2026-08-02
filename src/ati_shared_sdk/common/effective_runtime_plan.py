@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from .spec_layering import SpecOwnershipMigrationPreviewV1
 from .schemas.unified_runtime import (
     InstrumentBindingSnapshotV1,
     InstrumentRefV1,
@@ -100,6 +101,7 @@ class EffectiveRuntimeSourceTraceV1(UnifiedRuntimeModel):
         "instrument_binding",
         "policy_registry",
         "profile_registry",
+        "workflow_spec_migration",
     ] = Field(alias="sourceType")
     source_id: str = Field(alias="sourceId")
     version: str
@@ -170,6 +172,9 @@ class EffectiveRuntimePlanCompileRequestV1(UnifiedRuntimeModel):
     binding_snapshots: list[InstrumentBindingSnapshotV1] = Field(alias="bindingSnapshots", min_length=1)
     policy_refs: list[VersionedPolicyRefV1] = Field(alias="policyRefs", min_length=1)
     profile_refs: list[RuntimeModelProfileRefV1] = Field(alias="profileRefs", min_length=4)
+    spec_ownership_preview: SpecOwnershipMigrationPreviewV1 | None = Field(
+        default=None, alias="specOwnershipPreview"
+    )
     compiled_at: str = Field(alias="compiledAt")
 
     @field_validator("plan_id", "workflow_id", "deployment_id", "account_id")
@@ -187,6 +192,26 @@ class EffectiveRuntimePlanCompileRequestV1(UnifiedRuntimeModel):
     def _normalize_compiled_at(cls, value: Any) -> str:
         return canonical_utc_timestamp(value)
 
+    @model_validator(mode="after")
+    def _validate_spec_ownership_preview(self) -> "EffectiveRuntimePlanCompileRequestV1":
+        preview = self.spec_ownership_preview
+        if preview is None:
+            return self
+        if preview.status != "READY":
+            raise UnifiedRuntimeContractError(
+                "specOwnershipPreview must be READY before effective-plan compilation"
+            )
+        if not preview.verify_preview_hash():
+            raise UnifiedRuntimeContractError("specOwnershipPreview hash is invalid")
+        if (preview.workflow_id, preview.workflow_version) != (
+            self.workflow_id,
+            self.workflow_version,
+        ):
+            raise UnifiedRuntimeContractError(
+                "specOwnershipPreview workflow identity must match compiler request"
+            )
+        return self
+
 
 class EffectiveRuntimePlanV1(UnifiedRuntimeModel):
     schema_version: Literal["effective-runtime-plan.v1"] = Field(alias="schemaVersion")
@@ -202,6 +227,9 @@ class EffectiveRuntimePlanV1(UnifiedRuntimeModel):
     instrument_bindings: list[EffectiveInstrumentBindingV1] = Field(alias="instrumentBindings", min_length=1)
     policy_refs: list[VersionedPolicyRefV1] = Field(alias="policyRefs", min_length=1)
     profile_refs: list[RuntimeModelProfileRefV1] = Field(alias="profileRefs", min_length=4)
+    spec_ownership_preview: SpecOwnershipMigrationPreviewV1 | None = Field(
+        default=None, alias="specOwnershipPreview"
+    )
     source_trace: list[EffectiveRuntimeSourceTraceV1] = Field(alias="sourceTrace", min_length=1)
     compiled_at: str = Field(alias="compiledAt")
     plan_hash: str | None = Field(default=None, alias="planHash")
@@ -225,6 +253,19 @@ class EffectiveRuntimePlanV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _verify_declared_plan_hash(self) -> "EffectiveRuntimePlanV1":
+        if self.spec_ownership_preview is not None:
+            preview = self.spec_ownership_preview
+            if preview.status != "READY" or not preview.verify_preview_hash():
+                raise UnifiedRuntimeContractError(
+                    "effective plan requires a READY, hash-valid specOwnershipPreview"
+                )
+            if (preview.workflow_id, preview.workflow_version) != (
+                self.workflow_id,
+                self.workflow_version,
+            ):
+                raise UnifiedRuntimeContractError(
+                    "specOwnershipPreview workflow identity must match effective plan"
+                )
         if self.plan_hash is not None and self.plan_hash != self.compute_plan_hash():
             raise UnifiedRuntimeContractError("planHash does not match canonical effective plan content")
         return self
@@ -339,6 +380,16 @@ def compile_effective_runtime_plan_shadow(
         raise UnifiedRuntimeContractError(
             f"missing required runtime policy refs: {', '.join(missing_policy_types)}"
         )
+    if request.spec_ownership_preview is not None:
+        preview_policy_types = set(request.spec_ownership_preview.required_policy_types)
+        missing_preview_policies = sorted(
+            preview_policy_types - {item.policy_type for item in request.policy_refs}
+        )
+        if missing_preview_policies:
+            raise UnifiedRuntimeContractError(
+                "missing policy refs required by spec ownership preview: "
+                f"{', '.join(missing_preview_policies)}"
+            )
 
     profiles = {item.kind: item for item in request.profile_refs}
     required_profile_kinds = {"fee", "cost", "fill", "execution"}
@@ -367,6 +418,17 @@ def compile_effective_runtime_plan_shadow(
             contentHash=request.deployment_binding_hash,
         ),
     ]
+    if request.spec_ownership_preview is not None:
+        assert request.spec_ownership_preview.preview_hash is not None
+        source_trace.append(
+            EffectiveRuntimeSourceTraceV1(
+                path="specOwnershipPreview",
+                sourceType="workflow_spec_migration",
+                sourceId=request.spec_ownership_preview.preview_id,
+                version="1",
+                contentHash=request.spec_ownership_preview.preview_hash,
+            )
+        )
     for instrument_id in sorted(instruments):
         instrument = instruments[instrument_id]
         binding = bindings[instrument_id]
@@ -443,6 +505,7 @@ def compile_effective_runtime_plan_shadow(
         instrumentBindings=effective_bindings,
         policyRefs=policy_refs,
         profileRefs=profile_refs,
+        specOwnershipPreview=request.spec_ownership_preview,
         sourceTrace=source_trace,
         compiledAt=request.compiled_at,
     )

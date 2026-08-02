@@ -11,6 +11,7 @@ from ati_shared_sdk.common.effective_runtime_plan import (
     compile_effective_runtime_plan_shadow,
     validate_u2a_multi_asset_data_plan,
 )
+from ati_shared_sdk.common.spec_layering import compile_spec_ownership_migration_preview
 from ati_shared_sdk.common.schemas import (
     InstrumentRefV1,
     MultiAssetDataPlanV2,
@@ -61,6 +62,46 @@ def test_shadow_plan_hash_is_order_independent_and_excludes_compiled_time() -> N
     )
 
     assert first.plan_hash == second.plan_hash
+
+
+def _spec_ownership_preview(*, blocked: bool = False) -> dict[str, object]:
+    request = _request_payload()
+    preview = compile_spec_ownership_migration_preview(
+        {
+            "schemaVersion": "workflow-spec-layering-input.v1",
+            "workflowId": request["workflowId"],
+            "workflowVersion": request["workflowVersion"],
+            "layeringMode": "legacy_v2",
+            "riskSpec": {},
+            "eeSpec": {},
+            "orderSpec": {"unknownField": True} if blocked else {},
+            "simulationSpec": {},
+        }
+    )
+    return preview.model_dump(by_alias=True, mode="json")
+
+
+def test_shadow_plan_binds_ready_spec_ownership_preview_with_source_trace() -> None:
+    payload = _request_payload()
+    payload["specOwnershipPreview"] = _spec_ownership_preview()
+
+    plan = compile_effective_runtime_plan_shadow(
+        EffectiveRuntimePlanCompileRequestV1.model_validate(payload)
+    )
+
+    assert plan.spec_ownership_preview is not None
+    assert plan.spec_ownership_preview.status == "READY"
+    trace = next(item for item in plan.source_trace if item.path == "specOwnershipPreview")
+    assert trace.source_type == "workflow_spec_migration"
+    assert trace.content_hash == plan.spec_ownership_preview.preview_hash
+
+
+def test_effective_plan_rejects_blocked_spec_ownership_preview() -> None:
+    payload = _request_payload()
+    payload["specOwnershipPreview"] = _spec_ownership_preview(blocked=True)
+
+    with pytest.raises(ValidationError, match="must be READY"):
+        EffectiveRuntimePlanCompileRequestV1.model_validate(payload)
 
 
 @pytest.mark.parametrize("missing_field", ["executionTargetId", "marketDataTargetId"])

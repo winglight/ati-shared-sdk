@@ -1077,6 +1077,9 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
     run_manifest_hash: str = Field(alias="runManifestHash")
     effective_runtime_plan_id: str = Field(alias="effectiveRuntimePlanId")
     effective_runtime_plan_hash: str = Field(alias="effectiveRuntimePlanHash")
+    spec_ownership_preview_hash: str | None = Field(
+        default=None, alias="specOwnershipPreviewHash"
+    )
     parity_input_hash: str | None = Field(default=None, alias="parityInputHash")
     multi_asset_data_plan_hash: str | None = Field(
         default=None,
@@ -1098,6 +1101,7 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
     @field_validator(
         "run_manifest_hash",
         "effective_runtime_plan_hash",
+        "spec_ownership_preview_hash",
         "parity_input_hash",
         "multi_asset_data_plan_hash",
         "portfolio_risk_input_hash",
@@ -1282,6 +1286,11 @@ def build_runtime_parity_artifact(
         runManifestHash=run_manifest.manifest_hash,
         effectiveRuntimePlanId=effective_plan.plan_id,
         effectiveRuntimePlanHash=effective_plan.plan_hash,
+        specOwnershipPreviewHash=(
+            effective_plan.spec_ownership_preview.preview_hash
+            if effective_plan.spec_ownership_preview is not None
+            else None
+        ),
         parityInputHash=compute_runtime_parity_input_hash(
             run_manifest,
             effective_plan,

@@ -450,6 +450,14 @@ class StrategySpecDocument(BaseModel):
         default=None,
         alias="runtimeSemanticsSpec",
     )
+    spec_layering_mode: Literal["legacy_v2", "strategy_v3"] | None = Field(
+        default=None,
+        alias="specLayeringMode",
+    )
+    strategy_v3_projection: dict[str, Any] | None = Field(
+        default=None,
+        alias="strategyV3Projection",
+    )
     execution_wiring_spec: ExecutionWiringSpec = Field(
         default_factory=ExecutionWiringSpec,
         alias="executionWiringSpec",
@@ -500,4 +508,14 @@ class StrategySpecDocument(BaseModel):
             self.order_spec.order_spec_id = build_strategy_spec_identity(workflow_id, "order")
         if not is_opaque_strategy_spec_identity(self.simulation_spec.simulation_spec_id, "simulation"):
             self.simulation_spec.simulation_spec_id = build_strategy_spec_identity(workflow_id, "simulation")
+        if self.spec_layering_mode == "strategy_v3":
+            if self.strategy_v3_projection is None:
+                raise ValueError("strategy_v3 requires strategyV3Projection")
+            from ati_shared_sdk.common.spec_layering import StrategySpecV3ProjectionV1
+
+            self.strategy_v3_projection = StrategySpecV3ProjectionV1.model_validate(
+                self.strategy_v3_projection
+            ).model_dump(by_alias=True, mode="json")
+        elif self.strategy_v3_projection is not None:
+            raise ValueError("strategyV3Projection requires specLayeringMode=strategy_v3")
         return self
