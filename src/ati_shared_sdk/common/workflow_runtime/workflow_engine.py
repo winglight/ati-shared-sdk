@@ -2644,7 +2644,18 @@ class StrategyStudioWorkflowEngine:
                     )
                 )
         if semantics is not None:
-            if workflow.runtime_specs.risk_spec.get("enabled") is not True:
+            layering_mode = getattr(workflow, "spec_layering_mode", None)
+            risk_spec = workflow.runtime_specs.risk_spec
+            risk_owner_enabled = risk_spec.get("enabled") is True or (
+                layering_mode == "strategy_v3"
+                and risk_spec.get("schemaVersion") == "strategy-risk-overlay.v3"
+            )
+            exit_spec = workflow.runtime_specs.ee_spec
+            exit_owner_enabled = exit_spec.get("enabled") is True or (
+                layering_mode == "strategy_v3"
+                and exit_spec.get("schemaVersion") == "strategy-exit-lifecycle.v3"
+            )
+            if not risk_owner_enabled:
                 issues.append(
                     StrategyStudioWorkflowValidationIssue(
                         severity="error", path="runtimeSpecs.riskSpec.enabled",
@@ -2652,7 +2663,7 @@ class StrategyStudioWorkflowEngine:
                         code="workflow_semantic_owner_conflict",
                     )
                 )
-            if workflow.runtime_specs.ee_spec.get("enabled") is not True:
+            if not exit_owner_enabled:
                 issues.append(
                     StrategyStudioWorkflowValidationIssue(
                         severity="error", path="runtimeSpecs.eeSpec.enabled",
@@ -4115,6 +4126,26 @@ class StrategyStudioWorkflowEngine:
                         _coerce_int(parameters.get("length"), default=14),
                         _coerce_int(parameters.get("length"), default=14),
                     )
+                elif definition_type == "dmi":
+                    plus_di, minus_di, adx = _adx_series(
+                        highs,
+                        lows,
+                        closes,
+                        _coerce_int(parameters.get("length"), default=14),
+                        _coerce_int(
+                            parameters.get("smoothing"),
+                            default=_coerce_int(parameters.get("length"), default=14),
+                        ),
+                    )
+                    dmi_outputs = {
+                        "plusDi": plus_di,
+                        "minusDi": minus_di,
+                        "adx": adx,
+                    }
+                    for output_name in output_names:
+                        if output_name in dmi_outputs:
+                            computed_features[output_name] = dmi_outputs[output_name]
+                    continue
                 elif definition_type == "wavetrend":
                     values = _wavetrend_series(
                         source,

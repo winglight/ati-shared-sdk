@@ -240,6 +240,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "rsi",
                                     "cci",
                                     "adx",
+                                    "dmi",
                                     "wavetrend",
                                     "lorentzian_classification",
                                     "atr",
@@ -265,6 +266,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                 "type": "object",
                                 "properties": {
                                     "length": {"type": "integer", "minimum": 1},
+                                    "smoothing": {"type": "integer", "minimum": 1},
                                     "channelLength": {"type": "integer", "minimum": 1},
                                     "averageLength": {"type": "integer", "minimum": 1},
                                     "neighborsCount": {"type": "integer", "minimum": 1},

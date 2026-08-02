@@ -14,6 +14,7 @@ SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "rsi",
     "cci",
     "adx",
+    "dmi",
     "wavetrend",
     "lorentzian_classification",
     "atr",
@@ -46,6 +47,7 @@ _LEGACY_INDICATOR_PARAM_KEYS: dict[str, tuple[str, ...]] = {
 
 _LEGACY_FEATURE_PARAM_KEYS = frozenset({
     "length",
+    "smoothing",
     "pivLen",
     "maxPools",
     "removeTakenPools",
@@ -60,6 +62,7 @@ _DEFAULT_OUTPUTS_BY_FEATURE_TYPE: dict[str, list[str]] = {
     "rsi": ["rsi"],
     "cci": ["cci"],
     "adx": ["adx"],
+    "dmi": ["plusDi", "minusDi", "adx"],
     "wavetrend": ["wavetrend"],
     "lorentzian_classification": ["lorentzian_prediction", "lorentzian_signal"],
     "pivot_high_low": ["pivotHigh", "pivotLow"],
@@ -78,6 +81,7 @@ REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
     "rsi": frozenset({"length"}),
     "cci": frozenset({"length"}),
     "adx": frozenset({"length"}),
+    "dmi": frozenset({"length"}),
     "wavetrend": frozenset({"channelLength", "averageLength"}),
     "lorentzian_classification": frozenset({"neighborsCount", "maxBarsBack", "predictionHorizonBars", "chronologicalSpacingBars"}),
     "pivot_high_low": frozenset({"pivLen"}),

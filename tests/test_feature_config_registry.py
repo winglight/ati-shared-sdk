@@ -64,6 +64,8 @@ def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
     feature_properties = configured_feature_item["properties"]
     assert feature_properties["inputs"]["properties"]["source"]["enum"] == ["close", "hlc3"]
     assert feature_properties["params"]["properties"]["length"]["type"] == "integer"
+    assert "dmi" in feature_properties["type"]["enum"]
+    assert feature_properties["params"]["properties"]["smoothing"]["type"] == "integer"
     assert feature_properties["params"]["properties"]["removeTakenPools"]["type"] == "boolean"
     assert feature_properties["params"]["properties"]["thrBase"]["type"] == "number"
     session_timezone = next(

@@ -149,6 +149,80 @@ def test_unknown_legacy_field_blocks_promotion_without_guessing_owner() -> None:
     ).target_owner == "unresolved"
 
 
+def test_persisted_local_v2_field_families_have_deterministic_v3_owners() -> None:
+    payload = _legacy_input()
+    payload["riskSpec"] = {
+        "schemaVersion": "risk.v2",
+        "rules": {
+            "account": [
+                {
+                    "ruleId": "daily-loss",
+                    "type": "period_loss_budget",
+                    "params": {"period": "trading_day", "maxLoss": 600},
+                }
+            ],
+            "order": [
+                {
+                    "ruleId": "risk-budget",
+                    "type": "risk_budget_position_sizing",
+                    "params": {"riskBudget": 200},
+                }
+            ],
+            "position": [
+                {
+                    "ruleId": "max-symbol-position",
+                    "type": "max_symbol_position",
+                    "params": {"maxSymbolPosition": 10},
+                },
+                {
+                    "ruleId": "pyramiding-disabled",
+                    "type": "pyramiding_disabled",
+                    "params": {},
+                },
+            ],
+        },
+    }
+    payload["riskMigrationSelections"] = []
+    payload["orderSpec"] = {
+        "type": "NON_OPTION_ORDER_SPEC",
+        "defaults": {"requiresHumanReview": True},
+        "entry": {"limitFormula": "bid_ask_mid"},
+        "exit": {"limitFormula": "bid_ask_mid"},
+    }
+    payload["simulationSpec"] = {
+        "profiles": [
+            {
+                "name": "Default Historical Replay",
+                "exitModel": {"useEESpec": True},
+                "orderModel": {"useOrderSpec": True},
+                "riskModel": {"useRiskSpec": True},
+            }
+        ],
+        "targets": {"targetSignalsPerDay": 4},
+    }
+
+    preview = compile_spec_ownership_migration_preview(payload)
+    by_path = {item.source_path: item for item in preview.assignments}
+
+    assert preview.status == "READY"
+    assert by_path["orderSpec.defaults.requiresHumanReview"].target_owner == (
+        "account_execution_policy"
+    )
+    assert by_path["orderSpec.entry.limitFormula"].target_owner == (
+        "strategy_execution_preference"
+    )
+    assert by_path["simulationSpec.targets.targetSignalsPerDay"].target_owner == (
+        "strategy_validation_requirements"
+    )
+    projected = {item.rule_id: item for item in preview.strategy_projection.risk_overlay.rules}
+    assert projected["pyramiding-disabled"].subject_scope == "strategy_portfolio"
+    assert any(
+        issue.code == "STRATEGY_RISK_RUNTIME_SEMANTIC_REQUIRED"
+        and issue.severity == "warning"
+        for issue in preview.issues
+    )
+
+
 def test_preview_hash_is_stable_across_input_order_and_float_is_canonical() -> None:
     first = _legacy_input()
     second = deepcopy(first)
