@@ -69,6 +69,22 @@ _EE_EXECUTION_MECHANIC_TOKENS = {
     "stalequote",
 }
 
+# These mappings are narrow legacy-scope interpretations, not runtime defaults.
+# They make persisted v2 semantics explicit where the old scope already identifies
+# one U4 subject/phase pair. Unknown combinations remain fail-closed.
+_LEGACY_SCOPE_RISK_SELECTIONS: dict[
+    tuple[str, str], tuple[RiskSubjectScope, RiskEvaluationPhase]
+] = {
+    ("market_close_protection", "preEntry"): ("asset", "pre_trade"),
+    ("max_symbol_position", "position"): ("asset", "pre_trade"),
+    ("period_loss_budget", "account"): ("account_portfolio", "continuous"),
+    ("reference_stop_distance_band", "preEntry"): (
+        "strategy_portfolio",
+        "pre_trade",
+    ),
+    ("risk_budget_position_sizing", "order"): ("order_intent", "pre_trade"),
+}
+
 
 def canonicalize_legacy_spec_value(value: Any) -> Any:
     """Convert permissive v2 values into deterministic preview-only primitives."""
@@ -681,13 +697,66 @@ def _compile_risk_spec(
             assert isinstance(normalized_rule, dict)
             normalized_rule["scope"] = str(legacy_scope)
             selection = selections.get(path)
+            rule_type = str(
+                normalized_rule.get("type") or normalized_rule.get("ruleType") or ""
+            )
+            if rule_type == "pyramiding_disabled" and legacy_scope == "position":
+                assignments.append(
+                    _assignment(
+                        source_spec="riskSpec",
+                        source_path=path,
+                        field_family="strategy_risk_rule",
+                        value=normalized_rule,
+                        disposition="retain",
+                        owner="strategy_risk_overlay",
+                        behavior="PRESERVED",
+                        reason=(
+                            "legacy position pyramiding guard maps to strategy pre-trade risk; "
+                            "runtime promotion remains gated on semantic coverage"
+                        ),
+                    )
+                )
+                projected.append(
+                    StrategyRiskOverlayRuleV3(
+                        ruleId=normalized_rule.get("ruleId") or normalized_rule.get("id"),
+                        ruleType=rule_type,
+                        subjectScope="strategy_portfolio",
+                        phase="pre_trade",
+                        action=normalized_rule.get("action") or "block",
+                        hardConstraint=normalized_rule.get("hardConstraint", True),
+                        params=normalized_rule.get("params") or {},
+                    )
+                )
+                issues.append(
+                    SpecMigrationIssueV1(
+                        severity="warning",
+                        code="STRATEGY_RISK_RUNTIME_SEMANTIC_REQUIRED",
+                        sourcePath=path,
+                        message=(
+                            "pyramiding_disabled is preserved in strategy v3, but runtime "
+                            "promotion requires explicit semantic coverage."
+                        ),
+                    )
+                )
+                continue
+            inferred_selection = _LEGACY_SCOPE_RISK_SELECTIONS.get(
+                (rule_type, str(legacy_scope))
+            )
             try:
                 migration = migrate_legacy_runtime_risk_rule(
                     normalized_rule,
                     source_policy_id="u4-migration-preview",
                     source_policy_version="1",
-                    subject_scope=None if selection is None else selection.subject_scope,
-                    phase=None if selection is None else selection.phase,
+                    subject_scope=(
+                        selection.subject_scope
+                        if selection is not None
+                        else None if inferred_selection is None else inferred_selection[0]
+                    ),
+                    phase=(
+                        selection.phase
+                        if selection is not None
+                        else None if inferred_selection is None else inferred_selection[1]
+                    ),
                 )
             except (ValueError, UnifiedRuntimeContractError) as exc:
                 assignments.append(
@@ -1010,6 +1079,7 @@ def _order_leaf_owner(path: str) -> tuple[SpecOwner, str, SpecDisposition, SpecB
         for item in (
             "allowlive",
             "requirehuman",
+            "requireshuman",
             "manualreview",
             "channel",
             "capabilit",
@@ -1049,7 +1119,16 @@ def _order_leaf_owner(path: str) -> tuple[SpecOwner, str, SpecDisposition, SpecB
             None,
         )
     preference_type: str | None = None
-    if any(item in token for item in ("ordertype", "ordermode", ".entry.mode", ".exit.mode")):
+    if any(
+        item in token
+        for item in (
+            "ordertype",
+            "ordermode",
+            "limitformula",
+            ".entry.mode",
+            ".exit.mode",
+        )
+    ):
         preference_type = "order_style"
     elif "timeinforce" in token:
         preference_type = "time_in_force"
@@ -1075,6 +1154,7 @@ def _order_leaf_owner(path: str) -> tuple[SpecOwner, str, SpecDisposition, SpecB
         "orderspec.templateid",
         "orderspec.enabled",
         "orderspec.mode",
+        "orderspec.type",
     }:
         return "migration_metadata", "spec_metadata", "metadata", "PRESERVED", None
     return "unresolved", "unknown_order_field", "move", "UNSUPPORTED", None
@@ -1170,7 +1250,7 @@ def _simulation_leaf_owner(
             None,
         )
     requirement_type: str | None = None
-    if "profileid" in token:
+    if "profileid" in token or (".profiles[" in token and leaf == "name"):
         requirement_type = "profile"
     elif "window" in token or "duration" in token:
         requirement_type = "window"
@@ -1180,6 +1260,10 @@ def _simulation_leaf_owner(
         requirement_type = "monte_carlo"
     elif "promotion" in token or "threshold" in token:
         requirement_type = "promotion_threshold"
+    elif "targetsignals" in token:
+        requirement_type = "promotion_threshold"
+    elif leaf in {"useeespec", "useorderspec", "useriskspec"}:
+        requirement_type = "validation_mode"
     elif leaf in {"mode", "simulationtype", "target", "targets"}:
         requirement_type = "validation_mode"
     if requirement_type is not None:
