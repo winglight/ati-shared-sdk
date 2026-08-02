@@ -19,6 +19,18 @@ from .effective_runtime_plan import (
     RuntimeEnvironment,
     validate_u2a_multi_asset_data_plan,
 )
+from .portfolio_projection import ProjectedPortfolioV1
+from .portfolio_risk import (
+    PortfolioRiskPolicyV1,
+    RiskEvaluationPhase,
+    RiskSubjectRefV1,
+)
+from .portfolio_risk_evaluator import (
+    PortfolioRiskEvaluationV1,
+    PortfolioRiskModelInputsV1,
+    evaluate_portfolio_risk_shadow,
+)
+from .portfolio_state import PortfolioStateSnapshotV1
 from .runtime_profiles import RuntimeModelProfileSnapshotV1
 from .schemas.unified_runtime import (
     InstrumentRefV1,
@@ -745,6 +757,24 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
         default_factory=list,
         alias="instrumentRefs",
     )
+    portfolio_state_snapshot: PortfolioStateSnapshotV1 | None = Field(
+        default=None, alias="portfolioStateSnapshot"
+    )
+    projected_portfolio: ProjectedPortfolioV1 | None = Field(
+        default=None, alias="projectedPortfolio"
+    )
+    portfolio_risk_policy: PortfolioRiskPolicyV1 | None = Field(
+        default=None, alias="portfolioRiskPolicy"
+    )
+    portfolio_risk_subject: RiskSubjectRefV1 | None = Field(
+        default=None, alias="portfolioRiskSubject"
+    )
+    portfolio_risk_phase: RiskEvaluationPhase | None = Field(
+        default=None, alias="portfolioRiskPhase"
+    )
+    portfolio_risk_model_inputs: PortfolioRiskModelInputsV1 | None = Field(
+        default=None, alias="portfolioRiskModelInputs"
+    )
 
     @model_validator(mode="after")
     def _validate_identity(self) -> "RuntimeParityShadowInputV1":
@@ -946,7 +976,74 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
                 order_intents=self.order_intents,
             )
             replay_basket_oms_lifecycle(initial_basket, self.basket_oms_events)
+        portfolio_bundle = (
+            self.portfolio_state_snapshot,
+            self.projected_portfolio,
+            self.portfolio_risk_policy,
+            self.portfolio_risk_subject,
+            self.portfolio_risk_phase,
+        )
+        if any(item is not None for item in portfolio_bundle) and not all(
+            item is not None for item in portfolio_bundle
+        ):
+            raise UnifiedRuntimeContractError(
+                "portfolio risk shadow requires snapshot/projection/policy/subject/phase together"
+            )
+        if self.portfolio_state_snapshot is not None:
+            evaluate_runtime_portfolio_risk_shadow(self)
         return self
+
+
+def evaluate_runtime_portfolio_risk_shadow(
+    shadow_input: RuntimeParityShadowInputV1,
+) -> PortfolioRiskEvaluationV1 | None:
+    snapshot = shadow_input.portfolio_state_snapshot
+    projection = shadow_input.projected_portfolio
+    policy = shadow_input.portfolio_risk_policy
+    subject = shadow_input.portfolio_risk_subject
+    phase = shadow_input.portfolio_risk_phase
+    if snapshot is None:
+        return None
+    if projection is None or policy is None or subject is None or phase is None:
+        raise UnifiedRuntimeContractError("portfolio risk shadow bundle is incomplete")
+    return evaluate_portfolio_risk_shadow(
+        evaluation_id=f"{snapshot.snapshot_id}:portfolio-risk:{phase}",
+        snapshot=snapshot,
+        projection=projection,
+        policy=policy,
+        subject=subject,
+        phase=phase,
+        model_inputs=shadow_input.portfolio_risk_model_inputs,
+    )
+
+
+def compute_runtime_portfolio_risk_input_hash(
+    shadow_input: RuntimeParityShadowInputV1,
+) -> str | None:
+    evaluation = evaluate_runtime_portfolio_risk_shadow(shadow_input)
+    if evaluation is None:
+        return None
+    return compute_runtime_contract_hash(
+        {
+            "snapshotHash": evaluation.snapshot_hash,
+            "projectionHash": evaluation.projection_hash,
+            "policyHash": evaluation.policy_hash,
+            "modelInputsHash": evaluation.model_inputs_hash,
+            "subject": evaluation.subject,
+            "phase": evaluation.phase,
+        }
+    )
+
+
+def project_runtime_portfolio_risk_shadow(
+    shadow_input: RuntimeParityShadowInputV1,
+) -> list[dict[str, Any]] | None:
+    evaluation = evaluate_runtime_portfolio_risk_shadow(shadow_input)
+    if evaluation is None:
+        return None
+    return [
+        evaluation.model_dump(mode="json", by_alias=True, exclude_none=True)
+    ]
 
 
 class RuntimeParityLayerEvidenceV1(UnifiedRuntimeModel):
@@ -985,6 +1082,9 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
         default=None,
         alias="multiAssetDataPlanHash",
     )
+    portfolio_risk_input_hash: str | None = Field(
+        default=None, alias="portfolioRiskInputHash"
+    )
     runner_environment: RuntimeEnvironment = Field(alias="runnerEnvironment")
     layers: list[RuntimeParityLayerEvidenceV1] = Field(min_length=7, max_length=7)
     captured_at: str = Field(alias="capturedAt")
@@ -1000,6 +1100,7 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
         "effective_runtime_plan_hash",
         "parity_input_hash",
         "multi_asset_data_plan_hash",
+        "portfolio_risk_input_hash",
         "artifact_hash",
         mode="before",
     )
@@ -1054,6 +1155,7 @@ def compute_runtime_parity_input_hash(
     run_manifest: RunManifestV1,
     effective_plan: EffectiveRuntimePlanV1,
     multi_asset_data_plan: MultiAssetDataPlanV2 | None = None,
+    portfolio_risk_input_hash: str | None = None,
 ) -> str:
     """Hash replay semantics while excluding runner/deployment routing identity."""
 
@@ -1114,6 +1216,10 @@ def compute_runtime_parity_input_hash(
         payload["multiAssetDataPlanHash"] = compute_runtime_contract_hash(
             multi_asset_data_plan
         )
+    if portfolio_risk_input_hash is not None:
+        payload["portfolioRiskInputHash"] = _require_sha256(
+            portfolio_risk_input_hash, "portfolioRiskInputHash"
+        )
     return compute_runtime_contract_hash(payload)
 
 
@@ -1128,6 +1234,7 @@ def build_runtime_parity_artifact(
     captured_at: str,
     notes: Mapping[ParityLayer, str] | None = None,
     multi_asset_data_plan: MultiAssetDataPlanV2 | None = None,
+    portfolio_risk_input_hash: str | None = None,
 ) -> RuntimeParityArtifactV1:
     if run_manifest.manifest_hash is None or not run_manifest.verify_manifest_hash():
         raise UnifiedRuntimeContractError("parity artifact requires verified RunManifest hash")
@@ -1179,12 +1286,14 @@ def build_runtime_parity_artifact(
             run_manifest,
             effective_plan,
             multi_asset_data_plan,
+            portfolio_risk_input_hash,
         ),
         multiAssetDataPlanHash=(
             compute_runtime_contract_hash(multi_asset_data_plan)
             if multi_asset_data_plan is not None
             else None
         ),
+        portfolioRiskInputHash=portfolio_risk_input_hash,
         runnerEnvironment=runner_environment,
         layers=layers,
         capturedAt=captured_at,

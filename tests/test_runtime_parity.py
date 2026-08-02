@@ -21,8 +21,16 @@ from ati_shared_sdk.common.runtime_parity import (
     canonicalize_runtime_risk_decision_trace,
     canonicalize_runtime_signal_trace,
     compare_runtime_parity_artifacts,
+    compute_runtime_portfolio_risk_input_hash,
+    project_runtime_portfolio_risk_shadow,
     project_runtime_fill_cost_attribution,
 )
+from ati_shared_sdk.common.portfolio_projection import project_worst_case_portfolio
+from ati_shared_sdk.common.portfolio_risk import (
+    RiskSubjectRefV1,
+    build_portfolio_risk_policy,
+)
+from ati_shared_sdk.common.portfolio_state import build_portfolio_state_snapshot
 from ati_shared_sdk.common.runtime_profiles import build_runtime_model_profile_snapshot
 from ati_shared_sdk.common.schemas import RunManifestV1
 from unified_runtime_fixtures import HASH_A, effective_plan_request_payload
@@ -74,6 +82,83 @@ def _layer_payloads():
     }
 
 
+def _portfolio_risk_bundle() -> dict:
+    snapshot = build_portfolio_state_snapshot(
+        snapshot_id="portfolio-snapshot:parity:1",
+        state_version=1,
+        account_id="account:paper:parity",
+        base_currency="USD",
+        cash="100000",
+        equity="100000",
+        buying_power="200000",
+        margin_used="0",
+        physical_positions=[],
+        strategy_allocations=[],
+        position_groups=[],
+        as_of="2026-08-02T00:00:00Z",
+        available_at="2026-08-02T00:00:01Z",
+    )
+    projection = project_worst_case_portfolio(
+        projection_id="projection:parity:1",
+        snapshot=snapshot,
+        requested_exposures=[
+            {
+                "schemaVersion": "portfolio-requested-exposure.v1",
+                "requestId": "request:parity:1",
+                "strategyIntentId": "strategy-intent:parity:1",
+                "deploymentId": "deployment:parity:1",
+                "positionGroupId": "position-group:parity:1",
+                "instrumentId": "future:MNQ:202609:CME",
+                "side": "BUY",
+                "quantityDecimal": "1",
+                "worstCasePriceDecimal": "100",
+                "priceMultiplierDecimal": "1",
+                "marginRequirementDecimal": "10",
+                "reduceOnly": False,
+            }
+        ],
+    )
+    policy = build_portfolio_risk_policy(
+        policy_id="portfolio-risk:parity:1",
+        version="1",
+        rules=[
+            {
+                "schemaVersion": "portfolio-risk-rule.v1",
+                "ruleId": "rule:parity:gross",
+                "ruleType": "max_gross_exposure",
+                "subjectScope": "account_portfolio",
+                "phase": "pre_trade",
+                "action": "block",
+                "hardConstraint": True,
+                "params": {"limitDecimal": "50"},
+                "sourcePolicyId": "portfolio-risk:parity:1",
+                "sourcePolicyVersion": "1",
+            }
+        ],
+    )
+    subject = RiskSubjectRefV1(
+        schemaVersion="risk-subject-ref.v1",
+        subjectScope="account_portfolio",
+        subjectId="account-portfolio:parity:1",
+        accountId="account:paper:parity",
+    )
+    return {
+        "portfolioStateSnapshot": snapshot.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        ),
+        "projectedPortfolio": projection.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        ),
+        "portfolioRiskPolicy": policy.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        ),
+        "portfolioRiskSubject": subject.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        ),
+        "portfolioRiskPhase": "pre_trade",
+    }
+
+
 def test_parity_artifact_freezes_all_layers_and_is_deterministic() -> None:
     plan, manifest = _plan_and_manifest()
     levels = {layer: "exact" for layer in REQUIRED_PARITY_LAYERS}
@@ -112,6 +197,25 @@ def test_shadow_input_requires_one_verified_matching_manifest_and_plan() -> None
 
     assert parsed.run_manifest.run_id == manifest.run_id
     assert parsed.effective_runtime_plan.plan_hash == plan.plan_hash
+
+
+def test_shadow_input_evaluates_versioned_u3_portfolio_risk_bundle_exactly() -> None:
+    plan, manifest = _plan_and_manifest()
+    parsed = RuntimeParityShadowInputV1.model_validate(
+        {
+            "schemaVersion": "unified-runtime-shadow-input.v1",
+            "runManifest": manifest.model_dump(mode="json", by_alias=True),
+            "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True),
+            **_portfolio_risk_bundle(),
+        }
+    )
+
+    payload = project_runtime_portfolio_risk_shadow(parsed)
+    assert payload is not None
+    assert payload[0]["overallOutcome"] == "BLOCK"
+    assert payload[0]["shadow"] is True
+    assert payload[0]["enforced"] is False
+    assert compute_runtime_portfolio_risk_input_hash(parsed) is not None
 
 
 def test_shadow_input_binds_u2a_observations_without_expanding_execution() -> None:
