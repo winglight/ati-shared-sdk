@@ -366,6 +366,113 @@ class FeatureAsofJoinNode(_RunnerBackedNode):
     )
 
 
+class FeatureMultiAssetAlignNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.multi_asset_align",
+        title="Causal Multi-Asset Align",
+        category="feature",
+        description="按 eventTime/availableAt 双时钟将多资产输入严格向后对齐。",
+        inputKeys=["frames"],
+        configSchema={
+            "required": [
+                "version",
+                "anchorInput",
+                "direction",
+                "eventTimeField",
+                "availableAtField",
+                "onMissing",
+            ],
+            "properties": {
+                "version": {"type": "string", "const": "feature_multi_asset_align.v1"},
+                "anchorInput": {"type": "string", "minLength": 1},
+                "direction": {"type": "string", "const": "backward"},
+                "eventTimeField": {"type": "string", "const": "eventTime"},
+                "availableAtField": {"type": "string", "const": "availableAt"},
+                "freshnessLimitSeconds": {"type": "object"},
+                "onMissing": {"type": "string", "enum": ["error", "drop", "null"]},
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "anchorInput", "component": "text"},
+            {"name": "freshnessLimitSeconds", "component": "json"},
+            {"name": "onMissing", "component": "select"},
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class FeatureSyntheticSpreadNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.synthetic_spread",
+        title="Synthetic Spread",
+        category="feature",
+        description="从已对齐资产按显式 Decimal 权重计算合成价差。",
+        inputKeys=["aligned"],
+        configSchema={
+            "required": ["version", "legs"],
+            "properties": {
+                "version": {"type": "string", "const": "feature_synthetic_spread.v1"},
+                "legs": {"type": "array", "minItems": 2},
+                "onMissing": {"type": "string", "enum": ["error", "drop"]},
+            },
+        },
+        uiSchema={"fields": [{"name": "legs", "component": "json"}]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class FeatureRollingStatisticsNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.rolling_statistics",
+        title="Rolling Statistics",
+        category="feature",
+        description="对 Decimal 特征计算确定性滚动均值、标准差与 z-score。",
+        inputKeys=["features"],
+        configSchema={
+            "required": ["version", "valueField", "window", "minimumPeriods"],
+            "properties": {
+                "version": {"type": "string", "const": "feature_rolling_statistics.v1"},
+                "valueField": {"type": "string", "minLength": 1},
+                "window": {"type": "integer", "minimum": 2},
+                "minimumPeriods": {"type": "integer", "minimum": 2},
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "valueField", "component": "text"},
+            {"name": "window", "component": "number"},
+            {"name": "minimumPeriods", "component": "number"},
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class DecisionPositionGroupStateMachineNode(_RunnerBackedNode):
+    output_type = "position_group_state"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="decision.position_group_state_machine",
+        title="Position Group State Machine",
+        category="decision",
+        description="以协调 StrategyIntent、leg orders 和 OMS events 重放确定性 Basket 状态。",
+        inputKeys=["strategyIntent", "orderIntents", "events"],
+        configSchema={
+            "required": ["version", "stateId", "runId"],
+            "properties": {
+                "version": {"type": "string", "const": "position_group_state_machine.v1"},
+                "stateId": {"type": "string", "minLength": 1},
+                "runId": {"type": "string", "minLength": 1},
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "stateId", "component": "text"},
+            {"name": "runId", "component": "text"},
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
 class FeatureMarketRegimeClassifierNode(_RunnerBackedNode):
     output_type = "feature_set"
     DEFINITION = StrategyStudioNodeDefinition(

@@ -9,6 +9,11 @@ from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .basket_oms import (
+    BasketOmsEventV1,
+    create_basket_portfolio_state,
+    replay_basket_oms_lifecycle,
+)
 from .effective_runtime_plan import (
     EffectiveRuntimePlanV1,
     RuntimeEnvironment,
@@ -31,6 +36,7 @@ from .schemas.unified_runtime_state import (
     OrderIntentV2,
     RuntimeFillCostObservationV1,
     RuntimeMarkObservationV1,
+    StrategyIntentV2,
 )
 
 ParityLayer = Literal[
@@ -707,6 +713,14 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
     run_manifest: RunManifestV1 = Field(alias="runManifest")
     effective_runtime_plan: EffectiveRuntimePlanV1 = Field(alias="effectiveRuntimePlan")
     order_intents: list[OrderIntentV2] = Field(default_factory=list, alias="orderIntents")
+    basket_strategy_intent: StrategyIntentV2 | None = Field(
+        default=None,
+        alias="basketStrategyIntent",
+    )
+    basket_oms_events: list[BasketOmsEventV1] = Field(
+        default_factory=list,
+        alias="basketOmsEvents",
+    )
     profile_snapshots: list[RuntimeModelProfileSnapshotV1] = Field(
         default_factory=list,
         alias="profileSnapshots",
@@ -769,6 +783,22 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
                     raise UnifiedRuntimeContractError(
                         f"U2A observation instrument {instrument_id} is absent or drifted in RunManifest metadata"
                     )
+        if (self.basket_strategy_intent is None) != (not self.basket_oms_events):
+            raise UnifiedRuntimeContractError(
+                "shadow input basketStrategyIntent and basketOmsEvents must be supplied together"
+            )
+        if self.basket_strategy_intent is not None:
+            if (
+                self.multi_asset_data_plan is None
+                or self.multi_asset_data_plan.execution_mode != "basket"
+            ):
+                raise UnifiedRuntimeContractError(
+                    "basket lifecycle requires multiAssetDataPlan executionMode=basket"
+                )
+            if self.basket_strategy_intent.deployment_id != plan.deployment_id:
+                raise UnifiedRuntimeContractError(
+                    "basket StrategyIntentV2 deploymentId does not match EffectiveRuntimePlan"
+                )
         if self.mark_observation is not None:
             if self.mark_observation.dataset_snapshot_id not in manifest.dataset_snapshot_ids:
                 raise UnifiedRuntimeContractError(
@@ -869,8 +899,10 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
                 intent_ids,
                 command_ids,
                 client_order_ids,
-                strategy_intent_ids,
             )
+        ) or (
+            self.basket_strategy_intent is None
+            and len(strategy_intent_ids) != len(set(strategy_intent_ids))
         ):
             raise UnifiedRuntimeContractError(
                 "shadow input OrderIntentV2 identities must be unique"
@@ -896,6 +928,24 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
                 raise UnifiedRuntimeContractError(
                     "U2A OrderIntentV2 instrumentId is outside executionUniverse"
                 )
+        if self.basket_strategy_intent is not None:
+            basket_instruments = {
+                target.instrument_id for target in self.basket_strategy_intent.targets
+            }
+            execution_universe = set(
+                self.multi_asset_data_plan.universe.execution_universe  # type: ignore[union-attr]
+            )
+            if basket_instruments != execution_universe:
+                raise UnifiedRuntimeContractError(
+                    "basket StrategyIntentV2 targets must exactly match executionUniverse"
+                )
+            initial_basket = create_basket_portfolio_state(
+                state_id=f"{manifest.run_id}:basket-shadow",
+                run_id=manifest.run_id,
+                strategy_intent=self.basket_strategy_intent,
+                order_intents=self.order_intents,
+            )
+            replay_basket_oms_lifecycle(initial_basket, self.basket_oms_events)
         return self
 
 

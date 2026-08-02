@@ -286,11 +286,11 @@ def validate_u2a_multi_asset_data_plan(
                 f"observation instrument {instrument_id} requires marketDataTargetId"
             )
 
-    execution_instrument = data_plan.universe.execution_universe[0]
-    if not bindings[execution_instrument].execution_target_id:
-        raise UnifiedRuntimeContractError(
-            f"execution instrument {execution_instrument} requires executionTargetId"
-        )
+    for execution_instrument in data_plan.universe.execution_universe:
+        if not bindings[execution_instrument].execution_target_id:
+            raise UnifiedRuntimeContractError(
+                f"execution instrument {execution_instrument} requires executionTargetId"
+            )
     return data_plan
 
 

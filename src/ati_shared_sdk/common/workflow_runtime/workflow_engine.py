@@ -11,7 +11,6 @@ import hashlib
 import json
 import math
 import os
-from statistics import pstdev
 import traceback
 from types import CodeType
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -29,6 +28,11 @@ from ati_shared_sdk.common.node_semantics_registry import (
     UNIMPLEMENTED_WORKFLOW_NODE_TYPES,
 )
 from ati_shared_sdk.market_data.storage import DataUnavailableError, HistoricalDataProvider
+from ati_shared_sdk.common.basket_oms import (
+    create_basket_portfolio_state,
+    project_basket_position_group,
+    replay_basket_oms_lifecycle,
+)
 from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_subscription_item_id
 from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token
@@ -45,6 +49,9 @@ from ati_shared_sdk.common.strategy_semantics import (
     compile_state_machine_config,
     scan_state_machine,
     causal_asof_join,
+    causal_multi_asset_align,
+    compute_rolling_statistics,
+    compute_synthetic_spread,
     emit_trendtracker_state_machine_signals,
     evaluate_ae_smf_liquidity_sweep,
     evaluate_signal_rule_engine_vectorized,
@@ -64,12 +71,16 @@ from .builtin_nodes import (
     DecisionCodedSignalNode,
     DecisionSignalRuleEngineNode,
     DecisionEESignalEngineNode,
+    DecisionPositionGroupStateMachineNode,
     ExitEERuleNode,
     ExecutionTradeSignalBatchNode,
     FeatureIndicatorPackNode,
     FeatureMarketRegimeClassifierNode,
     FeatureStateMachineNode,
     FeatureAsofJoinNode,
+    FeatureMultiAssetAlignNode,
+    FeatureRollingStatisticsNode,
+    FeatureSyntheticSpreadNode,
     RiskSignalGuardrailsNode,
     RiskRuntimeRuleNode,
     RiskTrendGuardrailsNode,
@@ -89,7 +100,7 @@ from .signal_feature_contract import (
     SUPPORTED_CONFIGURED_FEATURE_TYPES,
     available_signal_rule_features,
 )
-from .node_framework import NodeContext as RuntimeNodeContext
+from .node_framework import FunctionNode, NodeContext as RuntimeNodeContext
 from .schemas import (
     StrategyStudioNodeDefinition,
     StrategyStudioWorkflowDefinition,
@@ -1607,6 +1618,10 @@ class StrategyStudioWorkflowEngine:
             "feature.indicator_pack": FeatureIndicatorPackNode.DEFINITION,
             "feature.state_machine": FeatureStateMachineNode.DEFINITION,
             "feature.asof_join": FeatureAsofJoinNode.DEFINITION,
+            "feature.multi_asset_align": FeatureMultiAssetAlignNode.DEFINITION,
+            "feature.synthetic_spread": FeatureSyntheticSpreadNode.DEFINITION,
+            "feature.rolling_statistics": FeatureRollingStatisticsNode.DEFINITION,
+            "decision.position_group_state_machine": DecisionPositionGroupStateMachineNode.DEFINITION,
             "feature.market_regime_classifier": FeatureMarketRegimeClassifierNode.DEFINITION,
             "decision.signal_rule_engine": StrategyStudioNodeDefinition(
                 nodeType="decision.signal_rule_engine",
@@ -1842,6 +1857,10 @@ class StrategyStudioWorkflowEngine:
             "feature.indicator_pack": self._execute_indicator_pack,
             "feature.state_machine": self._execute_feature_state_machine,
             "feature.asof_join": self._execute_feature_asof_join,
+            "feature.multi_asset_align": self._execute_feature_multi_asset_align,
+            "feature.synthetic_spread": self._execute_feature_synthetic_spread,
+            "feature.rolling_statistics": self._execute_feature_rolling_statistics,
+            "decision.position_group_state_machine": self._execute_position_group_state_machine,
             "feature.market_regime_classifier": self._execute_market_regime_classifier,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
             "decision.coded_signal": self._execute_coded_signal,
@@ -1921,6 +1940,22 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["feature.asof_join"] = FeatureAsofJoinNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.asof_join", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.multi_asset_align"] = FeatureMultiAssetAlignNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.multi_asset_align", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.synthetic_spread"] = FeatureSyntheticSpreadNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.synthetic_spread", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.rolling_statistics"] = FeatureRollingStatisticsNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.rolling_statistics", node_ctx, inputs)
+        )
+        self._framework_nodes[
+            "decision.position_group_state_machine"
+        ] = DecisionPositionGroupStateMachineNode(
+            lambda node_ctx, inputs: self._run_framework_node(
+                "decision.position_group_state_machine", node_ctx, inputs
+            )
         )
         self._framework_nodes["feature.market_regime_classifier"] = FeatureMarketRegimeClassifierNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.market_regime_classifier", node_ctx, inputs)
@@ -2116,7 +2151,6 @@ class StrategyStudioWorkflowEngine:
             )
         for index, subscription in enumerate(workflow.data_subscription_spec.subscriptions):
             subscription_symbol = str(subscription.symbol or "").strip().upper()
-            subscription_timeframe = str(subscription.timeframe or "").strip()
             if (
                 subscription.stream == "bars"
                 and subscription_symbol
@@ -2156,7 +2190,6 @@ class StrategyStudioWorkflowEngine:
                 )
             if node.type in {"source.market_bars", "input.market_bars"}:
                 node_symbol = str(node.config.get("symbol") or "").strip().upper()
-                node_timeframe = str(node.config.get("timeframe") or node.config.get("interval") or "").strip()
                 if node_symbol and universe_symbols and node_symbol not in universe_symbols:
                     issues.append(
                         StrategyStudioWorkflowValidationIssue(
@@ -2384,6 +2417,84 @@ class StrategyStudioWorkflowEngine:
                                 code="asof_config_invalid", nodeId=node.node_id,
                             )
                         )
+            if node.type == "feature.multi_asset_align":
+                expected = {
+                    "version": "feature_multi_asset_align.v1",
+                    "direction": "backward",
+                    "eventTimeField": "eventTime",
+                    "availableAtField": "availableAt",
+                }
+                for key, value in expected.items():
+                    if node.config.get(key) != value:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.{key}",
+                                message=f"feature.multi_asset_align config.{key} must be {value!r}.",
+                                code="multi_asset_align_config_invalid",
+                                nodeId=node.node_id,
+                            )
+                        )
+                if not str(node.config.get("anchorInput") or "").strip():
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.anchorInput",
+                            message="feature.multi_asset_align requires a stable anchorInput alias.",
+                            code="multi_asset_align_config_invalid",
+                            nodeId=node.node_id,
+                        )
+                    )
+            if node.type == "feature.synthetic_spread":
+                try:
+                    compute_synthetic_spread([], config=node.config)
+                except ValueError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config",
+                            message=str(exc),
+                            code=getattr(exc, "code", "synthetic_spread_config_invalid"),
+                            nodeId=node.node_id,
+                        )
+                    )
+            if node.type == "feature.rolling_statistics":
+                try:
+                    compute_rolling_statistics([], config=node.config)
+                except ValueError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config",
+                            message=str(exc),
+                            code=getattr(exc, "code", "rolling_statistics_config_invalid"),
+                            nodeId=node.node_id,
+                        )
+                    )
+            if node.type == "decision.position_group_state_machine":
+                expected = {"version": "position_group_state_machine.v1"}
+                for key in ("stateId", "runId"):
+                    if not str(node.config.get(key) or "").strip():
+                        expected[key] = None
+                for key, value in expected.items():
+                    if value is not None and node.config.get(key) == value:
+                        continue
+                    if value is None and str(node.config.get(key) or "").strip():
+                        continue
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.{key}",
+                            message=(
+                                f"decision.position_group_state_machine config.{key} "
+                                f"must be {value!r}."
+                                if value is not None
+                                else f"decision.position_group_state_machine requires config.{key}."
+                            ),
+                            code="position_group_state_machine_config_invalid",
+                            nodeId=node.node_id,
+                        )
+                    )
             if node.type == "feature.market_regime_classifier":
                 try:
                     compile_market_regime_config(node.config)
@@ -2679,6 +2790,16 @@ class StrategyStudioWorkflowEngine:
                     )
                 )
             for key, count in sorted(incoming_counts.items()):
+                if node.type == "feature.multi_asset_align" and key == "frames" and count < 2:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].inputs.frames",
+                            message="feature.multi_asset_align requires at least two aliased frame edges.",
+                            code="multi_asset_align_inputs_incomplete",
+                            nodeId=node.node_id,
+                        )
+                    )
                 if count <= 1:
                     continue
                 contract = input_contracts.get(key) or {}
@@ -2730,6 +2851,7 @@ class StrategyStudioWorkflowEngine:
                 }
                 aliases_required = (
                     len(source_instruments) > 1
+                    or (node.type == "feature.multi_asset_align" and key == "frames")
                     or (node.type == "feature.market_regime_classifier" and key == "contextFeatures")
                     or (
                         node.type == "decision.signal_rule_engine"
@@ -2758,6 +2880,18 @@ class StrategyStudioWorkflowEngine:
                             nodeId=node.node_id,
                         )
                     )
+                if node.type == "feature.multi_asset_align" and key == "frames":
+                    anchor_alias = str(node.config.get("anchorInput") or "").strip()
+                    if anchor_alias and anchor_alias not in nonempty_aliases:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.anchorInput",
+                                message="feature.multi_asset_align anchorInput must match a connected toInputAlias.",
+                                code="multi_asset_align_anchor_unconnected",
+                                nodeId=node.node_id,
+                            )
+                        )
             if (
                 node.type == "decision.signal_rule_engine"
                 and node.config.get("version") == DSL_V3_VERSION
@@ -4186,6 +4320,143 @@ class StrategyStudioWorkflowEngine:
             "data": {"latest": latest, "featureRows": joined, "rows": len(joined), "symbol": latest.get("symbol")},
             "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1"},
             "trace": {}, "artifacts": {"bars": bars}, "stats": {"rows": len(joined), "contextFrames": len(context_rows)},
+        }
+
+    async def _execute_feature_multi_asset_align(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        raw_frames = inputs.get("framesByAlias")
+        if not isinstance(raw_frames, Mapping) or len(raw_frames) < 2:
+            raise RuntimeError(
+                "feature.multi_asset_align requires at least two frames with stable toInputAlias values."
+            )
+        frames = {
+            str(alias): self._extract_feature_rows(value)
+            for alias, value in raw_frames.items()
+        }
+        if any(not rows for rows in frames.values()):
+            raise RuntimeError("feature.multi_asset_align requires non-empty feature rows for every alias.")
+        aligned = causal_multi_asset_align(frames, config=node.config)
+        latest = dict(aligned[-1]) if aligned else {}
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "featureRows": aligned,
+                "rows": len(aligned),
+            },
+            "meta": {
+                "featureNames": sorted(latest.keys()),
+                "multiAssetAlignVersion": "feature_multi_asset_align.v1",
+                "inputAliases": sorted(frames),
+                "anchorInput": node.config.get("anchorInput"),
+            },
+            "trace": {},
+            "artifacts": {},
+            "stats": {"rows": len(aligned), "inputFrames": len(frames)},
+        }
+
+    async def _execute_feature_synthetic_spread(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        aligned = self._extract_feature_rows(inputs.get("aligned"))
+        if not aligned:
+            raise RuntimeError("feature.synthetic_spread requires non-empty aligned feature rows.")
+        spread = compute_synthetic_spread(aligned, config=node.config)
+        latest = dict(spread[-1]) if spread else {}
+        return {
+            "type": "feature_set",
+            "data": {"latest": latest, "featureRows": spread, "rows": len(spread)},
+            "meta": {
+                "featureNames": sorted(latest.keys()),
+                "syntheticSpreadVersion": "feature_synthetic_spread.v1",
+            },
+            "trace": {},
+            "artifacts": {},
+            "stats": {"rows": len(spread), "legs": len(node.config.get("legs") or [])},
+        }
+
+    async def _execute_feature_rolling_statistics(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        features = self._extract_feature_rows(inputs.get("features"))
+        if not features:
+            raise RuntimeError("feature.rolling_statistics requires non-empty feature rows.")
+        rows = compute_rolling_statistics(features, config=node.config)
+        latest = dict(rows[-1]) if rows else {}
+        return {
+            "type": "feature_set",
+            "data": {"latest": latest, "featureRows": rows, "rows": len(rows)},
+            "meta": {
+                "featureNames": sorted(latest.keys()),
+                "rollingStatisticsVersion": "feature_rolling_statistics.v1",
+            },
+            "trace": {},
+            "artifacts": {},
+            "stats": {"rows": len(rows), "window": node.config.get("window")},
+        }
+
+    async def _execute_position_group_state_machine(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        def unwrap(value: Any) -> Any:
+            if (
+                isinstance(value, Mapping)
+                and "schemaVersion" not in value
+                and "data" in value
+            ):
+                return value["data"]
+            return value
+
+        strategy = unwrap(inputs.get("strategyIntent"))
+        order_intents = unwrap(inputs.get("orderIntents"))
+        events = unwrap(inputs.get("events"))
+        if not isinstance(strategy, Mapping):
+            raise RuntimeError(
+                "decision.position_group_state_machine requires StrategyIntentV2 input."
+            )
+        if not isinstance(order_intents, Sequence) or isinstance(
+            order_intents, (str, bytes)
+        ):
+            raise RuntimeError(
+                "decision.position_group_state_machine requires OrderIntentV2 list input."
+            )
+        if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+            raise RuntimeError(
+                "decision.position_group_state_machine requires BasketOmsEventV1 list input."
+            )
+        state = create_basket_portfolio_state(
+            state_id=str(node.config["stateId"]),
+            run_id=str(node.config["runId"]),
+            strategy_intent=strategy,
+            order_intents=order_intents,
+        )
+        state = replay_basket_oms_lifecycle(state, events)
+        group = project_basket_position_group(state)
+        return {
+            "type": "position_group_state",
+            "data": {
+                "state": state.model_dump(mode="json", by_alias=True, exclude_none=True),
+                "positionGroup": group.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                ),
+            },
+            "meta": {"version": "position_group_state_machine.v1"},
+            "trace": {},
+            "artifacts": {},
+            "stats": {"legs": len(state.legs), "stateVersion": state.state_version},
         }
 
     async def _execute_market_regime_classifier(

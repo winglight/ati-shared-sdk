@@ -138,6 +138,10 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "feature.indicator_pack": "feature_set",
     "feature.state_machine": "feature_set",
     "feature.asof_join": "feature_set",
+    "feature.multi_asset_align": "feature_set",
+    "feature.synthetic_spread": "feature_set",
+    "feature.rolling_statistics": "feature_set",
+    "decision.position_group_state_machine": "position_group_state",
     "feature.market_regime_classifier": "feature_set",
     "decision.signal_rule_engine": "decision_result",
     "decision.coded_signal": "decision_result",
@@ -220,6 +224,52 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "allowMultiple": True,
             "maxConnections": 10,
             "summary": "One or more closed higher-timeframe feature envelopes joined causally backward.",
+        },
+    },
+    "feature.multi_asset_align": {
+        "frames": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "allowMultiple": True,
+            "maxConnections": 16,
+            "summary": "Two or more asset feature frames, each routed by a stable toInputAlias.",
+        },
+    },
+    "feature.synthetic_spread": {
+        "aligned": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Causally aligned multi-asset rows.",
+        },
+    },
+    "feature.rolling_statistics": {
+        "features": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Feature rows containing a Decimal value field such as spreadDecimal.",
+        },
+    },
+    "decision.position_group_state_machine": {
+        "strategyIntent": {
+            "expectedObjectTypes": ["generic_object"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "A coordinated StrategyIntentV2 payload.",
+        },
+        "orderIntents": {
+            "expectedObjectTypes": ["generic_object"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "The complete stable-leg OrderIntentV2 list.",
+        },
+        "events": {
+            "expectedObjectTypes": ["generic_object"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Authoritative BasketOmsEventV1 lifecycle evidence.",
         },
     },
     "feature.market_regime_classifier": {
