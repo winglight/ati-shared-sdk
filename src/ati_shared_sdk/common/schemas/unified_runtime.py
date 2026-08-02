@@ -163,6 +163,8 @@ class InstrumentRefV1(UnifiedRuntimeModel):
     asset_class: AssetClass = Field(alias="assetClass")
     display_symbol: str = Field(alias="displaySymbol")
     root_symbol: str | None = Field(default=None, alias="rootSymbol")
+    contract_symbol: str | None = Field(default=None, alias="contractSymbol")
+    roll_policy_id: str | None = Field(default=None, alias="rollPolicyId")
     venue: str
     base_currency: str | None = Field(default=None, alias="baseCurrency")
     quote_currency: str = Field(alias="quoteCurrency")
@@ -172,6 +174,10 @@ class InstrumentRefV1(UnifiedRuntimeModel):
     strike: str | None = None
     option_right: Literal["CALL", "PUT"] | None = Field(default=None, alias="optionRight")
     option_style: Literal["AMERICAN", "EUROPEAN"] | None = Field(default=None, alias="optionStyle")
+    perpetual_contract_kind: Literal["LINEAR", "INVERSE"] | None = Field(
+        default=None,
+        alias="perpetualContractKind",
+    )
     contract_multiplier: str = Field(alias="contractMultiplier")
     tick_size: str = Field(alias="tickSize")
     quantity_step: str = Field(alias="quantityStep")
@@ -199,6 +205,11 @@ class InstrumentRefV1(UnifiedRuntimeModel):
     @classmethod
     def _validate_required_text(cls, value: str, info: Any) -> str:
         return _require_text(value, info.field_name)
+
+    @field_validator("contract_symbol", "roll_policy_id")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None, info: Any) -> str | None:
+        return None if value is None else _require_text(value, info.field_name)
 
     @field_validator(*_DECIMAL_FIELDS, mode="before", check_fields=False)
     @classmethod
@@ -232,6 +243,59 @@ class InstrumentRefV1(UnifiedRuntimeModel):
         if self.asset_class in {AssetClass.CRYPTO_SPOT, AssetClass.CRYPTO_PERPETUAL} and not self.base_currency:
             raise UnifiedRuntimeContractError("crypto instruments require baseCurrency")
         return self
+
+
+def validate_u5_instrument_identity(instrument: InstrumentRefV1) -> InstrumentRefV1:
+    """Apply U5 asset-specific identity requirements without changing legacy V1 reads."""
+
+    if instrument.asset_class == AssetClass.FUTURE:
+        if not instrument.contract_symbol or not instrument.roll_policy_id:
+            raise UnifiedRuntimeContractError(
+                "U5 FUTURE identity requires contractSymbol and rollPolicyId"
+            )
+        if instrument.perpetual_contract_kind is not None:
+            raise UnifiedRuntimeContractError(
+                "FUTURE identity must not declare perpetualContractKind"
+            )
+    elif instrument.asset_class == AssetClass.CRYPTO_SPOT:
+        if instrument.perpetual_contract_kind is not None:
+            raise UnifiedRuntimeContractError(
+                "CRYPTO_SPOT identity must not declare perpetualContractKind"
+            )
+        if instrument.contract_symbol or instrument.roll_policy_id:
+            raise UnifiedRuntimeContractError(
+                "CRYPTO_SPOT identity must not declare future contract or roll fields"
+            )
+    elif instrument.asset_class == AssetClass.CRYPTO_PERPETUAL:
+        if instrument.perpetual_contract_kind is None:
+            raise UnifiedRuntimeContractError(
+                "U5 CRYPTO_PERPETUAL identity requires perpetualContractKind"
+            )
+        if instrument.contract_symbol or instrument.roll_policy_id:
+            raise UnifiedRuntimeContractError(
+                "CRYPTO_PERPETUAL identity must not declare future contract or roll fields"
+            )
+    elif instrument.asset_class == AssetClass.OPTION:
+        if instrument.contract_symbol or instrument.roll_policy_id:
+            raise UnifiedRuntimeContractError(
+                "OPTION identity must not declare future contract or roll fields"
+            )
+        if instrument.perpetual_contract_kind is not None:
+            raise UnifiedRuntimeContractError(
+                "OPTION identity must not declare perpetualContractKind"
+            )
+    elif any(
+        value is not None
+        for value in (
+            instrument.contract_symbol,
+            instrument.roll_policy_id,
+            instrument.perpetual_contract_kind,
+        )
+    ):
+        raise UnifiedRuntimeContractError(
+            "EQUITY identity must not declare future or perpetual fields"
+        )
+    return instrument
 
 
 class InstrumentBindingSnapshotV1(UnifiedRuntimeModel):
@@ -299,6 +363,8 @@ class MarketDataSubscriptionV2(UnifiedRuntimeModel):
     data_type: Literal["bars", "quote", "trade", "mark", "index", "funding", "option_chain", "greeks"] = Field(
         alias="dataType"
     )
+    object_schema_version: str | None = Field(default=None, alias="objectSchemaVersion")
+    required_capability_id: str | None = Field(default=None, alias="requiredCapabilityId")
     timeframe: str | None = None
     price_field: str = Field(alias="priceField")
     calendar_id: str = Field(alias="calendarId")
@@ -317,7 +383,12 @@ class MarketDataSubscriptionV2(UnifiedRuntimeModel):
     def _validate_required_text(cls, value: str, info: Any) -> str:
         return _require_text(value, info.field_name)
 
-    @field_validator("timeframe", "history_lookback")
+    @field_validator(
+        "timeframe",
+        "history_lookback",
+        "object_schema_version",
+        "required_capability_id",
+    )
     @classmethod
     def _normalize_optional_text(cls, value: str | None) -> str | None:
         if value is None:

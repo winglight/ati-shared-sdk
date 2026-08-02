@@ -1533,6 +1533,7 @@ class StrategyStudioWorkflowEngine:
                     {"name": "lookbackBars", "component": "number"},
                 ]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredDataCapabilities=["market_data.bars.v1"],
             ),
             "source.market_bars": StrategyStudioNodeDefinition(
                 nodeType="source.market_bars",
@@ -1547,6 +1548,7 @@ class StrategyStudioWorkflowEngine:
                     {"name": "lookbackBars", "component": "number"},
                 ]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredDataCapabilities=["market_data.bars.v1"],
             ),
             "source.market_quote": StrategyStudioNodeDefinition(
                 nodeType="source.market_quote",
@@ -1557,6 +1559,7 @@ class StrategyStudioWorkflowEngine:
                 configSchema={"required": ["symbol"]},
                 uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredDataCapabilities=["market_data.quote.v1"],
             ),
             "source.option_chain": StrategyStudioNodeDefinition(
                 nodeType="source.option_chain",
@@ -1567,6 +1570,56 @@ class StrategyStudioWorkflowEngine:
                 configSchema={"required": ["symbol"]},
                 uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredAssetClasses=["EQUITY", "FUTURE", "OPTION"],
+                requiredDataCapabilities=["market_data.option_chain.v1"],
+            ),
+            "source.crypto_mark": StrategyStudioNodeDefinition(
+                nodeType="source.crypto_mark",
+                title="Crypto Mark Price",
+                category="source",
+                description="Read a versioned perpetual mark-price object. U5 exposes this contract without enabling execution.",
+                inputKeys=[],
+                configSchema={"required": ["instrumentId"]},
+                uiSchema={"fields": [{"name": "instrumentId", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredAssetClasses=["CRYPTO_PERPETUAL"],
+                requiredDataCapabilities=["market_data.mark.v1"],
+            ),
+            "source.crypto_index": StrategyStudioNodeDefinition(
+                nodeType="source.crypto_index",
+                title="Crypto Index Price",
+                category="source",
+                description="Read a versioned perpetual index-price object. U5 exposes this contract without enabling execution.",
+                inputKeys=[],
+                configSchema={"required": ["instrumentId"]},
+                uiSchema={"fields": [{"name": "instrumentId", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredAssetClasses=["CRYPTO_PERPETUAL"],
+                requiredDataCapabilities=["market_data.index.v1"],
+            ),
+            "source.crypto_funding": StrategyStudioNodeDefinition(
+                nodeType="source.crypto_funding",
+                title="Crypto Funding",
+                category="source",
+                description="Read a versioned perpetual funding object. U5 exposes this contract without enabling execution.",
+                inputKeys=[],
+                configSchema={"required": ["instrumentId"]},
+                uiSchema={"fields": [{"name": "instrumentId", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredAssetClasses=["CRYPTO_PERPETUAL"],
+                requiredDataCapabilities=["market_data.funding.v1"],
+            ),
+            "source.option_greeks": StrategyStudioNodeDefinition(
+                nodeType="source.option_greeks",
+                title="Option Greeks",
+                category="source",
+                description="Read a versioned option Greeks object. U5 exposes this contract without enabling execution.",
+                inputKeys=[],
+                configSchema={"required": ["instrumentId"]},
+                uiSchema={"fields": [{"name": "instrumentId", "component": "text"}]},
+                outputSchema={"type": "object", "required": ["type", "data"]},
+                requiredAssetClasses=["OPTION"],
+                requiredDataCapabilities=["market_data.greeks.v1"],
             ),
             "source.realtime_subscription": StrategyStudioNodeDefinition(
                 nodeType="source.realtime_subscription",
@@ -1849,6 +1902,10 @@ class StrategyStudioWorkflowEngine:
             "source.market_bars": self._execute_source_market_bars,
             "source.market_quote": self._execute_market_quote,
             "source.option_chain": self._execute_option_chain,
+            "source.crypto_mark": self._execute_u5_structural_unavailable,
+            "source.crypto_index": self._execute_u5_structural_unavailable,
+            "source.crypto_funding": self._execute_u5_structural_unavailable,
+            "source.option_greeks": self._execute_u5_structural_unavailable,
             "source.realtime_subscription": self._execute_realtime_subscription,
             "content.news_fetch": self._execute_news_fetch,
             "analysis.news_sentiment": self._execute_news_sentiment,
@@ -2955,6 +3012,24 @@ class StrategyStudioWorkflowEngine:
                             message=f"Node `{node.node_id}` is missing required config `{key}`.",
                         )
                     )
+            if node.type in {
+                "source.crypto_mark",
+                "source.crypto_index",
+                "source.crypto_funding",
+                "source.option_greeks",
+            }:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        code="u5_structural_node_execution_unavailable",
+                        path=f"nodes[{index}]",
+                        nodeId=node.node_id,
+                        message=(
+                            f"{node.type} is a U5 structural contract only; runtime "
+                            "execution is not enabled"
+                        ),
+                    )
+                )
             if node.type == "decision.coded_signal":
                 if self._coded_signal_execution_mode != "in_process":
                     issues.append(
@@ -3721,6 +3796,17 @@ class StrategyStudioWorkflowEngine:
             "artifacts": {},
             "stats": {"contracts": len(rows)},
         }
+
+    async def _execute_u5_structural_unavailable(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        del context
+        raise RuntimeError(
+            f"{node.type} is a U5 structural contract only; runtime execution is unavailable"
+        )
 
     async def _execute_realtime_subscription(
         self,
