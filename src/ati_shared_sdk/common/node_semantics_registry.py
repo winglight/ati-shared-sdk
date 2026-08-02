@@ -54,6 +54,10 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "feature.indicator_pack",
         "feature.state_machine",
         "feature.asof_join",
+        "feature.multi_asset_align",
+        "feature.synthetic_spread",
+        "feature.rolling_statistics",
+        "decision.position_group_state_machine",
         "feature.market_regime_classifier",
         "decision.signal_rule_engine",
         "decision.coded_signal",
@@ -134,6 +138,26 @@ BUSINESS_NODE_SEMANTICS: dict[str, WorkflowNodeSemanticCoverage] = {
     ),
     "feature.asof_join": WorkflowNodeSemanticCoverage(
         "feature.asof_join", "signal", "ati_shared_sdk.common.strategy_semantics.asof_join"
+    ),
+    "feature.multi_asset_align": WorkflowNodeSemanticCoverage(
+        "feature.multi_asset_align",
+        "signal",
+        "ati_shared_sdk.common.strategy_semantics.multi_asset.causal_multi_asset_align",
+    ),
+    "feature.synthetic_spread": WorkflowNodeSemanticCoverage(
+        "feature.synthetic_spread",
+        "signal",
+        "ati_shared_sdk.common.strategy_semantics.multi_asset.compute_synthetic_spread",
+    ),
+    "feature.rolling_statistics": WorkflowNodeSemanticCoverage(
+        "feature.rolling_statistics",
+        "signal",
+        "ati_shared_sdk.common.strategy_semantics.multi_asset.compute_rolling_statistics",
+    ),
+    "decision.position_group_state_machine": WorkflowNodeSemanticCoverage(
+        "decision.position_group_state_machine",
+        "signal",
+        "ati_shared_sdk.common.basket_oms.replay_basket_oms_lifecycle",
     ),
     "feature.market_regime_classifier": WorkflowNodeSemanticCoverage(
         "feature.market_regime_classifier",

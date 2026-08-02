@@ -64,6 +64,14 @@ from .signal_rule_engine_dsl import (
 )
 from .state_machine import compile_state_machine_config, scan_state_machine
 from .asof_join import causal_asof_join
+from .multi_asset import (
+    MULTI_ASSET_ALIGN_VERSION,
+    ROLLING_STATISTICS_VERSION,
+    SYNTHETIC_SPREAD_VERSION,
+    causal_multi_asset_align,
+    compute_rolling_statistics,
+    compute_synthetic_spread,
+)
 from .market_regime import (
     MARKET_REGIME_VALUES,
     MARKET_REGIME_VERSION,
@@ -105,6 +113,12 @@ __all__ = [
     "compile_state_machine_config",
     "scan_state_machine",
     "causal_asof_join",
+    "causal_multi_asset_align",
+    "compute_rolling_statistics",
+    "compute_synthetic_spread",
+    "MULTI_ASSET_ALIGN_VERSION",
+    "ROLLING_STATISTICS_VERSION",
+    "SYNTHETIC_SPREAD_VERSION",
     "MARKET_REGIME_VALUES",
     "MARKET_REGIME_VERSION",
     "TREND_DIRECTION_VALUES",

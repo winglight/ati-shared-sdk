@@ -356,20 +356,31 @@ class StrategyUniverseV2(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError("decisionUniverse must be a subset of observationUniverse")
         if not execution.issubset(decision):
             raise UnifiedRuntimeContractError("executionUniverse must be a subset of decisionUniverse")
-        if len(execution) != 1:
-            raise UnifiedRuntimeContractError("U2A requires exactly one executionUniverse instrument")
         return self
 
 
 class MultiAssetDataPlanV2(UnifiedRuntimeModel):
-    """U2A multi-asset observation plan with a single executable instrument."""
+    """Versioned multi-asset observation/execution plan for U2."""
 
     schema_version: Literal["multi-asset-data-plan.v2"] = Field(alias="schemaVersion")
+    execution_mode: Literal["single_asset", "basket"] = Field(
+        default="single_asset",
+        alias="executionMode",
+    )
     universe: StrategyUniverseV2
     subscriptions: list[MarketDataSubscriptionV2] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _validate_subscriptions(self) -> "MultiAssetDataPlanV2":
+        execution_count = len(self.universe.execution_universe)
+        if self.execution_mode == "single_asset" and execution_count != 1:
+            raise UnifiedRuntimeContractError(
+                "U2A requires exactly one executionUniverse instrument"
+            )
+        if self.execution_mode == "basket" and execution_count < 2:
+            raise UnifiedRuntimeContractError(
+                "basket executionMode requires at least two executionUniverse instruments"
+            )
         subscription_ids = [item.subscription_id for item in self.subscriptions]
         if len(set(subscription_ids)) != len(subscription_ids):
             raise UnifiedRuntimeContractError("subscriptionId must be unique")
@@ -390,10 +401,9 @@ class MultiAssetDataPlanV2(UnifiedRuntimeModel):
         primary = [item for item in self.subscriptions if item.role == "primary"]
         if len(primary) != 1:
             raise UnifiedRuntimeContractError("U2A requires exactly one primary subscription")
-        execution_instrument = self.universe.execution_universe[0]
-        if primary[0].instrument_id != execution_instrument:
+        if primary[0].instrument_id not in self.universe.execution_universe:
             raise UnifiedRuntimeContractError(
-                "U2A primary subscription instrument must match executionUniverse"
+                "primary subscription instrument must belong to executionUniverse"
             )
         return self
 
