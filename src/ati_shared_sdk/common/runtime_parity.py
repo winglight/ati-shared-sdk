@@ -21,7 +21,11 @@ from .schemas.unified_runtime import (
     canonical_utc_timestamp,
     compute_runtime_contract_hash,
 )
-from .schemas.unified_runtime_state import OrderIntentV2
+from .schemas.unified_runtime_state import (
+    OrderIntentV2,
+    RuntimeFillCostObservationV1,
+    RuntimeMarkObservationV1,
+)
 
 ParityLayer = Literal[
     "features",
@@ -332,6 +336,77 @@ def canonicalize_runtime_order_trace(events: Sequence[Any]) -> list[dict[str, An
     )
 
 
+def canonicalize_runtime_fill_trace(events: Sequence[Any]) -> list[dict[str, Any]]:
+    """Canonicalize authoritative fills through their V2 logical order identity."""
+
+    trace: list[dict[str, Any]] = []
+    for raw_event in events:
+        event = _runtime_parity_mapping(raw_event, label="runtime fill event")
+        required_ids = {
+            key: str(event.get(key) or "").strip()
+            for key in (
+                "intentId",
+                "commandId",
+                "clientOrderId",
+                "strategyIntentId",
+                "instrumentId",
+            )
+        }
+        if any(not value for value in required_ids.values()):
+            raise UnifiedRuntimeContractError(
+                "runtime fill events require complete V2 logical identity"
+            )
+        side = str(event.get("side") or "").strip().upper()
+        if side not in {"BUY", "SELL"}:
+            raise UnifiedRuntimeContractError("runtime fill events require BUY/SELL side")
+        if "reduceOnly" not in event or not isinstance(event.get("reduceOnly"), bool):
+            raise UnifiedRuntimeContractError(
+                "runtime fill events require explicit reduceOnly bool"
+            )
+        quantity = event.get("quantityDecimal", event.get("quantity"))
+        price = event.get("priceDecimal", event.get("price"))
+        if quantity is None or price is None:
+            raise UnifiedRuntimeContractError(
+                "runtime fill events require quantityDecimal and priceDecimal"
+            )
+        event_time = (
+            event.get("eventTime")
+            or event.get("availableAt")
+            or event.get("timestamp")
+        )
+        if event_time is None:
+            raise UnifiedRuntimeContractError("runtime fill events require eventTime")
+        fee = event.get("feeDecimal", event.get("commission", event.get("fee", 0)))
+        multiplier = event.get(
+            "priceMultiplierDecimal",
+            event.get("priceMultiplier", event.get("pointValue", 1)),
+        )
+        trace.append(
+            {
+                **required_ids,
+                "side": side,
+                "reduceOnly": event["reduceOnly"],
+                "quantityDecimal": canonicalize_runtime_decimal_value(quantity),
+                "priceDecimal": canonicalize_runtime_decimal_value(price),
+                "feeDecimal": canonicalize_runtime_decimal_value(fee),
+                "priceMultiplierDecimal": canonicalize_runtime_decimal_value(
+                    multiplier
+                ),
+                "eventTime": canonical_utc_timestamp(event_time),
+            }
+        )
+    return sorted(
+        trace,
+        key=lambda item: (
+            item["eventTime"],
+            item["commandId"],
+            item["clientOrderId"],
+            item["priceDecimal"],
+            item["quantityDecimal"],
+        ),
+    )
+
+
 def _runtime_parity_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
     if isinstance(value, BaseModel):
         payload = value.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -342,6 +417,108 @@ def _runtime_parity_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
     raise UnifiedRuntimeContractError(
         f"{label} rows must be mappings, got {type(value).__name__}"
     )
+
+
+def project_runtime_fill_cost_attribution(
+    observations: Sequence[RuntimeFillCostObservationV1 | Mapping[str, Any]],
+    *,
+    fills: Sequence[Any],
+) -> dict[str, Any]:
+    """Reconcile explicit benchmark evidence one-for-one with authoritative fills."""
+
+    canonical_fills = canonicalize_runtime_fill_trace(fills)
+    parsed = [
+        RuntimeFillCostObservationV1.model_validate(observation)
+        for observation in observations
+    ]
+    if not parsed:
+        raise UnifiedRuntimeContractError(
+            "fill cost attribution requires at least one explicit observation"
+        )
+    if len(parsed) != len(canonical_fills):
+        raise UnifiedRuntimeContractError(
+            "fill cost observations must cover every authoritative fill"
+        )
+    observation_by_identity = {
+        (item.command_id, item.client_order_id, item.fill_ordinal): item
+        for item in parsed
+    }
+    if len(observation_by_identity) != len(parsed):
+        raise UnifiedRuntimeContractError(
+            "fill cost observations must be unique by logical fill identity"
+        )
+    ordinals: dict[tuple[str, str], int] = {}
+    rows: list[dict[str, Any]] = []
+    total_slippage = Decimal("0")
+    all_market_impact = bool(parsed) and all(
+        item.market_impact_cost_decimal is not None for item in parsed
+    )
+    total_market_impact = Decimal("0")
+    for fill in canonical_fills:
+        order_identity = (fill["commandId"], fill["clientOrderId"])
+        ordinal = ordinals.get(order_identity, 0)
+        ordinals[order_identity] = ordinal + 1
+        observation = observation_by_identity.get((*order_identity, ordinal))
+        if observation is None:
+            raise UnifiedRuntimeContractError(
+                "fill cost observation is missing for authoritative fill"
+            )
+        expected = {
+            "instrumentId": observation.instrument_id,
+            "side": observation.side,
+            "quantityDecimal": observation.quantity_decimal,
+            "priceDecimal": observation.fill_price_decimal,
+            "priceMultiplierDecimal": observation.price_multiplier_decimal,
+            "eventTime": observation.event_time,
+        }
+        if any(fill.get(key) != value for key, value in expected.items()):
+            raise UnifiedRuntimeContractError(
+                "fill cost observation does not reconcile with authoritative fill"
+            )
+        fill_price = Decimal(observation.fill_price_decimal)
+        reference_price = Decimal(observation.reference_price_decimal)
+        adverse_price = (
+            fill_price - reference_price
+            if observation.side == "BUY"
+            else reference_price - fill_price
+        )
+        slippage_cost = (
+            adverse_price
+            * Decimal(observation.quantity_decimal)
+            * Decimal(observation.price_multiplier_decimal)
+        )
+        total_slippage += slippage_cost
+        row: dict[str, Any] = {
+            "commandId": observation.command_id,
+            "clientOrderId": observation.client_order_id,
+            "fillOrdinal": observation.fill_ordinal,
+            "instrumentId": observation.instrument_id,
+            "side": observation.side,
+            "quantityDecimal": observation.quantity_decimal,
+            "benchmarkType": observation.benchmark_type,
+            "referencePriceDecimal": observation.reference_price_decimal,
+            "fillPriceDecimal": observation.fill_price_decimal,
+            "priceMultiplierDecimal": observation.price_multiplier_decimal,
+            "adverseSlippagePriceDecimal": canonical_decimal_string(adverse_price),
+            "slippageCostDecimal": canonical_decimal_string(slippage_cost),
+            "eventTime": observation.event_time,
+        }
+        if all_market_impact:
+            market_impact = Decimal(observation.market_impact_cost_decimal or "0")
+            total_market_impact += market_impact
+            row["marketImpactCostDecimal"] = canonical_decimal_string(market_impact)
+        rows.append(row)
+    result: dict[str, Any] = {
+        "slippageEvidence": "native_trace",
+        "marketImpactEvidence": "native_trace" if all_market_impact else "missing",
+        "totalSlippageCostDecimal": canonical_decimal_string(total_slippage),
+        "fills": rows,
+    }
+    if all_market_impact:
+        result["totalMarketImpactCostDecimal"] = canonical_decimal_string(
+            total_market_impact
+        )
+    return result
 
 
 def _canonical_risk_decision(value: Any) -> str:
@@ -532,6 +709,14 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
         default_factory=list,
         alias="expectedFeatureNodes",
     )
+    mark_observation: RuntimeMarkObservationV1 | None = Field(
+        default=None,
+        alias="markObservation",
+    )
+    fill_cost_observations: list[RuntimeFillCostObservationV1] = Field(
+        default_factory=list,
+        alias="fillCostObservations",
+    )
 
     @model_validator(mode="after")
     def _validate_identity(self) -> "RuntimeParityShadowInputV1":
@@ -553,6 +738,15 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError("shadow input manifest and plan workflow versions do not match")
         if manifest.strategy_spec_hash != plan.strategy_spec_hash:
             raise UnifiedRuntimeContractError("shadow input manifest and plan strategy hashes do not match")
+        if self.mark_observation is not None:
+            if self.mark_observation.dataset_snapshot_id not in manifest.dataset_snapshot_ids:
+                raise UnifiedRuntimeContractError(
+                    "shadow input markObservation datasetSnapshotId is outside the RunManifest"
+                )
+            if self.mark_observation.instrument_id not in manifest.instrument_metadata_versions:
+                raise UnifiedRuntimeContractError(
+                    "shadow input markObservation instrumentId is outside RunManifest metadata"
+                )
         profiles = {profile.kind: profile for profile in plan.profile_refs}
         manifest_profile_ids = {
             "fee": manifest.fee_profile_ref,
@@ -565,6 +759,47 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
             if profile is None or profile.profile_id != manifest_profile_id:
                 raise UnifiedRuntimeContractError(
                     f"shadow input RunManifest {kind} profile does not match EffectiveRuntimePlan"
+                )
+        cost_profile = profiles["cost"]
+        intent_by_order_identity = {
+            (intent.command_id, intent.client_order_id): intent
+            for intent in self.order_intents
+        }
+        observed_fill_identities: set[tuple[str, str, int]] = set()
+        observed_quantity_by_order: dict[tuple[str, str], Decimal] = {}
+        for observation in self.fill_cost_observations:
+            order_identity = (observation.command_id, observation.client_order_id)
+            intent = intent_by_order_identity.get(order_identity)
+            if intent is None:
+                raise UnifiedRuntimeContractError(
+                    "fillCostObservations require matching explicit OrderIntentV2"
+                )
+            if observation.cost_profile_id != cost_profile.profile_id:
+                raise UnifiedRuntimeContractError(
+                    "fillCostObservation costProfileId does not match EffectiveRuntimePlan"
+                )
+            if (
+                observation.instrument_id != intent.instrument_id
+                or observation.side != intent.side
+            ):
+                raise UnifiedRuntimeContractError(
+                    "fillCostObservation instrument/side does not match OrderIntentV2"
+                )
+            fill_identity = (*order_identity, observation.fill_ordinal)
+            if fill_identity in observed_fill_identities:
+                raise UnifiedRuntimeContractError(
+                    "fillCostObservations must be unique by command/client/fillOrdinal"
+                )
+            observed_fill_identities.add(fill_identity)
+            observed_quantity_by_order[order_identity] = (
+                observed_quantity_by_order.get(order_identity, Decimal("0"))
+                + Decimal(observation.quantity_decimal)
+            )
+            if observed_quantity_by_order[order_identity] > Decimal(
+                intent.quantity_decimal
+            ):
+                raise UnifiedRuntimeContractError(
+                    "fillCostObservation quantity exceeds OrderIntentV2 quantity"
                 )
         if self.profile_snapshots:
             snapshots = {snapshot.kind: snapshot for snapshot in self.profile_snapshots}
@@ -656,6 +891,7 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
     run_manifest_hash: str = Field(alias="runManifestHash")
     effective_runtime_plan_id: str = Field(alias="effectiveRuntimePlanId")
     effective_runtime_plan_hash: str = Field(alias="effectiveRuntimePlanHash")
+    parity_input_hash: str | None = Field(default=None, alias="parityInputHash")
     runner_environment: RuntimeEnvironment = Field(alias="runnerEnvironment")
     layers: list[RuntimeParityLayerEvidenceV1] = Field(min_length=7, max_length=7)
     captured_at: str = Field(alias="capturedAt")
@@ -669,6 +905,7 @@ class RuntimeParityArtifactV1(UnifiedRuntimeModel):
     @field_validator(
         "run_manifest_hash",
         "effective_runtime_plan_hash",
+        "parity_input_hash",
         "artifact_hash",
         mode="before",
     )
@@ -717,6 +954,69 @@ class RuntimeParityComparisonV1(UnifiedRuntimeModel):
     comparable: bool
     behavior_matches: bool = Field(alias="behaviorMatches")
     layer_diffs: list[RuntimeParityLayerDiffV1] = Field(alias="layerDiffs")
+
+
+def compute_runtime_parity_input_hash(
+    run_manifest: RunManifestV1,
+    effective_plan: EffectiveRuntimePlanV1,
+) -> str:
+    """Hash replay semantics while excluding runner/deployment routing identity."""
+
+    bindings = sorted(
+        (
+            {
+                "instrumentId": binding.instrument_id,
+                "instrumentRefHash": binding.instrument_ref_hash,
+                "metadataVersion": binding.metadata_version,
+            }
+            for binding in effective_plan.instrument_bindings
+        ),
+        key=lambda item: item["instrumentId"],
+    )
+    policies = sorted(
+        (
+            {
+                "policyType": policy.policy_type,
+                "version": policy.version,
+                "contentHash": policy.content_hash,
+            }
+            for policy in effective_plan.policy_refs
+        ),
+        key=lambda item: item["policyType"],
+    )
+    profiles = sorted(
+        (
+            {
+                "kind": profile.kind,
+                "version": profile.version,
+                "contentHash": profile.content_hash,
+            }
+            for profile in effective_plan.profile_refs
+        ),
+        key=lambda item: item["kind"],
+    )
+    return compute_runtime_contract_hash(
+        {
+            "workflowId": run_manifest.workflow_id,
+            "workflowVersion": run_manifest.workflow_version,
+            "strategySpecHash": run_manifest.strategy_spec_hash,
+            "randomSeed": run_manifest.random_seed,
+            "workflowEngineVersion": run_manifest.workflow_engine_version,
+            "nodeRegistryVersion": run_manifest.node_registry_version,
+            "datasetSnapshotIds": sorted(run_manifest.dataset_snapshot_ids),
+            "portfolioModelVersion": run_manifest.portfolio_model_version,
+            "riskModelVersion": run_manifest.risk_model_version,
+            "instrumentMetadataVersions": dict(
+                sorted(run_manifest.instrument_metadata_versions.items())
+            ),
+            "sharedSdkProtocolFingerprint": (
+                run_manifest.shared_sdk_protocol_fingerprint
+            ),
+            "instrumentBindings": bindings,
+            "policyRefs": policies,
+            "profileRefs": profiles,
+        }
+    )
 
 
 def build_runtime_parity_artifact(
@@ -776,6 +1076,10 @@ def build_runtime_parity_artifact(
         runManifestHash=run_manifest.manifest_hash,
         effectiveRuntimePlanId=effective_plan.plan_id,
         effectiveRuntimePlanHash=effective_plan.plan_hash,
+        parityInputHash=compute_runtime_parity_input_hash(
+            run_manifest,
+            effective_plan,
+        ),
         runnerEnvironment=runner_environment,
         layers=layers,
         capturedAt=captured_at,
@@ -787,10 +1091,19 @@ def compare_runtime_parity_artifacts(
     reference: RuntimeParityArtifactV1,
     candidate: RuntimeParityArtifactV1,
 ) -> RuntimeParityComparisonV1:
-    identity_matches = (
-        reference.run_manifest_hash == candidate.run_manifest_hash
-        and reference.effective_runtime_plan_hash == candidate.effective_runtime_plan_hash
-    )
+    if (
+        reference.parity_input_hash is not None
+        and candidate.parity_input_hash is not None
+    ):
+        identity_matches = (
+            reference.parity_input_hash == candidate.parity_input_hash
+        )
+    else:
+        identity_matches = (
+            reference.run_manifest_hash == candidate.run_manifest_hash
+            and reference.effective_runtime_plan_hash
+            == candidate.effective_runtime_plan_hash
+        )
     reference_layers = {item.layer: item for item in reference.layers}
     candidate_layers = {item.layer: item for item in candidate.layers}
     diffs: list[RuntimeParityLayerDiffV1] = []

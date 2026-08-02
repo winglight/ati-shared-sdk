@@ -284,13 +284,11 @@ def project_runtime_exit_order_intent(
             "entryIntentId": entry_intent.intent_id,
             "positionGroupId": entry_intent.position_group_id,
             "instrumentId": entry_intent.instrument_id,
-            "executionTargetId": entry_intent.execution_target_id,
             "quantityDecimal": normalized_quantity,
             "triggerType": normalized_trigger_type,
             "triggerId": normalized_trigger_id,
             "eventTime": normalized_event_time,
             "availableAt": normalized_available_at,
-            "effectiveRuntimePlanHash": entry_intent.effective_runtime_plan_hash,
         }
     )
     identity_suffix = identity_hash[:32]
@@ -368,6 +366,123 @@ class PositionV2(UnifiedRuntimeModel):
         if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         return self
+
+
+class RuntimeMarkObservationV1(UnifiedRuntimeModel):
+    """Snapshot-bound mark used only for deterministic runtime parity."""
+
+    schema_version: Literal["runtime-mark-observation.v1"] = Field(alias="schemaVersion")
+    instrument_id: str = Field(alias="instrumentId")
+    dataset_snapshot_id: str = Field(alias="datasetSnapshotId")
+    mark_price_decimal: str = Field(alias="markPriceDecimal")
+    price_multiplier_decimal: str = Field(default="1", alias="priceMultiplierDecimal")
+    event_time: str = Field(alias="eventTime")
+    available_at: str = Field(alias="availableAt")
+
+    @field_validator("instrument_id", "dataset_snapshot_id")
+    @classmethod
+    def _validate_identifiers(cls, value: str, info: Any) -> str:
+        return _require_identifier(value, info.field_name)
+
+    @field_validator("mark_price_decimal", "price_multiplier_decimal", mode="before")
+    @classmethod
+    def _normalize_decimals(cls, value: Any) -> str:
+        return canonical_decimal_string(value)
+
+    @field_validator("mark_price_decimal", "price_multiplier_decimal")
+    @classmethod
+    def _validate_positive_decimals(cls, value: str, info: Any) -> str:
+        if Decimal(value) <= 0:
+            raise UnifiedRuntimeContractError(f"{info.field_name} must be greater than zero")
+        return value
+
+    @field_validator("event_time", "available_at", mode="before")
+    @classmethod
+    def _normalize_timestamps(cls, value: Any) -> str:
+        return canonical_utc_timestamp(value)
+
+    @model_validator(mode="after")
+    def _validate_clock(self) -> "RuntimeMarkObservationV1":
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
+            raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
+        return self
+
+
+class RuntimeFillCostObservationV1(UnifiedRuntimeModel):
+    """Explicit benchmark evidence for one logical runtime fill."""
+
+    schema_version: Literal["runtime-fill-cost-observation.v1"] = Field(
+        alias="schemaVersion"
+    )
+    command_id: str = Field(alias="commandId")
+    client_order_id: str = Field(alias="clientOrderId")
+    instrument_id: str = Field(alias="instrumentId")
+    cost_profile_id: str = Field(alias="costProfileId")
+    fill_ordinal: int = Field(alias="fillOrdinal", ge=0)
+    side: Literal["BUY", "SELL"]
+    quantity_decimal: str = Field(alias="quantityDecimal")
+    reference_price_decimal: str = Field(alias="referencePriceDecimal")
+    fill_price_decimal: str = Field(alias="fillPriceDecimal")
+    price_multiplier_decimal: str = Field(default="1", alias="priceMultiplierDecimal")
+    benchmark_type: Literal["decision_price", "arrival_mid", "model_reference"] = Field(
+        alias="benchmarkType"
+    )
+    market_impact_cost_decimal: str | None = Field(
+        default=None,
+        alias="marketImpactCostDecimal",
+    )
+    event_time: str = Field(alias="eventTime")
+    available_at: str = Field(alias="availableAt")
+
+    @field_validator(
+        "command_id",
+        "client_order_id",
+        "instrument_id",
+        "cost_profile_id",
+    )
+    @classmethod
+    def _validate_identifiers(cls, value: str, info: Any) -> str:
+        return _require_identifier(value, info.field_name)
+
+    @field_validator(
+        "quantity_decimal",
+        "reference_price_decimal",
+        "fill_price_decimal",
+        "price_multiplier_decimal",
+        "market_impact_cost_decimal",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_decimals(cls, value: Any) -> str | None:
+        return None if value is None else canonical_decimal_string(value)
+
+    @model_validator(mode="after")
+    def _validate_observation(self) -> "RuntimeFillCostObservationV1":
+        for field_name in (
+            "quantity_decimal",
+            "reference_price_decimal",
+            "fill_price_decimal",
+            "price_multiplier_decimal",
+        ):
+            if Decimal(getattr(self, field_name)) <= 0:
+                raise UnifiedRuntimeContractError(
+                    f"{field_name} must be greater than zero"
+                )
+        if (
+            self.market_impact_cost_decimal is not None
+            and Decimal(self.market_impact_cost_decimal) < 0
+        ):
+            raise UnifiedRuntimeContractError(
+                "marketImpactCostDecimal must not be negative"
+            )
+        if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
+            raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
+        return self
+
+    @field_validator("event_time", "available_at", mode="before")
+    @classmethod
+    def _normalize_timestamps(cls, value: Any) -> str:
+        return canonical_utc_timestamp(value)
 
 
 class AllocationV1(UnifiedRuntimeModel):

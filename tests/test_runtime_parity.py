@@ -15,11 +15,13 @@ from ati_shared_sdk.common.runtime_parity import (
     RuntimeParityShadowInputV1,
     build_runtime_parity_artifact,
     canonicalize_runtime_feature_trace,
+    canonicalize_runtime_fill_trace,
     canonicalize_runtime_order_trace,
     canonicalize_runtime_parity_value,
     canonicalize_runtime_risk_decision_trace,
     canonicalize_runtime_signal_trace,
     compare_runtime_parity_artifacts,
+    project_runtime_fill_cost_attribution,
 )
 from ati_shared_sdk.common.runtime_profiles import build_runtime_model_profile_snapshot
 from ati_shared_sdk.common.schemas import RunManifestV1
@@ -112,6 +114,38 @@ def test_shadow_input_requires_one_verified_matching_manifest_and_plan() -> None
     assert parsed.effective_runtime_plan.plan_hash == plan.plan_hash
 
 
+def test_shadow_input_binds_mark_to_manifest_snapshot_and_instrument() -> None:
+    plan, manifest = _plan_and_manifest()
+    payload = {
+        "schemaVersion": "unified-runtime-shadow-input.v1",
+        "runManifest": manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "effectiveRuntimePlan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "markObservation": {
+            "schemaVersion": "runtime-mark-observation.v1",
+            "instrumentId": "future:MNQ:202609:CME",
+            "datasetSnapshotId": "snapshot:mnq:5m:v1",
+            "markPriceDecimal": "103",
+            "priceMultiplierDecimal": "2",
+            "eventTime": "2026-08-02T00:05:00Z",
+            "availableAt": "2026-08-02T00:05:01Z",
+        },
+    }
+
+    parsed = RuntimeParityShadowInputV1.model_validate(payload)
+    assert parsed.mark_observation is not None
+    assert parsed.mark_observation.dataset_snapshot_id == "snapshot:mnq:5m:v1"
+
+    outside_snapshot = deepcopy(payload)
+    outside_snapshot["markObservation"]["datasetSnapshotId"] = "snapshot:mnq:1d:v1"
+    with pytest.raises(ValueError, match="outside the RunManifest"):
+        RuntimeParityShadowInputV1.model_validate(outside_snapshot)
+
+    outside_instrument = deepcopy(payload)
+    outside_instrument["markObservation"]["instrumentId"] = "future:ES:202609:CME"
+    with pytest.raises(ValueError, match="outside RunManifest metadata"):
+        RuntimeParityShadowInputV1.model_validate(outside_instrument)
+
+
 def test_shadow_input_validates_optional_order_intents_against_effective_plan() -> None:
     plan, manifest = _plan_and_manifest()
     intent = {
@@ -143,6 +177,32 @@ def test_shadow_input_validates_optional_order_intents_against_effective_plan() 
 
     parsed = RuntimeParityShadowInputV1.model_validate(payload)
     assert parsed.order_intents[0].command_id == "command:entry"
+
+    payload["fillCostObservations"] = [
+        {
+            "schemaVersion": "runtime-fill-cost-observation.v1",
+            "commandId": "command:entry",
+            "clientOrderId": "client-order:entry",
+            "instrumentId": "future:MNQ:202609:CME",
+            "costProfileId": "cost:default:v1",
+            "fillOrdinal": 0,
+            "side": "BUY",
+            "quantityDecimal": "1",
+            "referencePriceDecimal": "100",
+            "fillPriceDecimal": "100.25",
+            "priceMultiplierDecimal": "2",
+            "benchmarkType": "model_reference",
+            "eventTime": "2026-08-02T00:00:02Z",
+            "availableAt": "2026-08-02T00:00:02Z",
+        }
+    ]
+    parsed = RuntimeParityShadowInputV1.model_validate(payload)
+    assert parsed.fill_cost_observations[0].fill_ordinal == 0
+
+    drifted_cost = deepcopy(payload)
+    drifted_cost["fillCostObservations"][0]["costProfileId"] = "cost:other:v1"
+    with pytest.raises(ValueError, match="does not match EffectiveRuntimePlan"):
+        RuntimeParityShadowInputV1.model_validate(drifted_cost)
 
     payload["orderIntents"] = [
         intent,
@@ -293,6 +353,98 @@ def test_parity_comparison_separates_behavior_diff_from_evidence_gap() -> None:
     assert statuses["signals"] == "BEHAVIOR_DIFF"
     assert statuses["fills"] == "EVIDENCE_GAP"
     assert statuses["features"] == "MATCH"
+
+
+def test_parity_comparison_matches_runner_neutral_input_across_environments() -> None:
+    simulation_plan, simulation_manifest = _plan_and_manifest()
+    paper_request = deepcopy(effective_plan_request_payload())
+    paper_request.update(
+        {
+            "planId": "runtime-plan:paper:001",
+            "environment": "paper",
+            "deploymentId": "deployment:paper:001",
+            "accountId": "account:paper:001",
+        }
+    )
+    paper_request["bindingSnapshots"][0].update(
+        {
+            "bindingId": "binding:mnq:paper:v1",
+            "executionTargetId": "execution-target:paper:001",
+            "marketDataTargetId": "market-data-target:paper:001",
+            "adapterId": "adapter:paper:v1",
+        }
+    )
+    paper_profile_ids = {
+        "fee": "fee:paper:v1",
+        "cost": "cost:paper:v1",
+        "fill": "fill:paper:v1",
+        "execution": "execution:paper:v1",
+    }
+    for profile in paper_request["profileRefs"]:
+        profile["profileId"] = paper_profile_ids[profile["kind"]]
+    paper_plan = compile_effective_runtime_plan_shadow(
+        EffectiveRuntimePlanCompileRequestV1.model_validate(paper_request)
+    )
+    paper_manifest_payload = simulation_manifest.model_dump(
+        mode="json", by_alias=True, exclude_none=True
+    )
+    paper_manifest_payload.pop("manifestHash")
+    paper_manifest_payload.update(
+        {
+            "runId": "run:parity:paper:001",
+            "environment": "paper",
+            "clockMode": "wall_clock",
+            "effectiveRuntimePlanId": paper_plan.plan_id,
+            "effectiveRuntimePlanHash": paper_plan.plan_hash,
+            "feeProfileRef": paper_profile_ids["fee"],
+            "costModelVersion": paper_profile_ids["cost"],
+            "fillModelVersion": paper_profile_ids["fill"],
+            "executionModelVersion": paper_profile_ids["execution"],
+        }
+    )
+    paper_manifest = RunManifestV1.model_validate(
+        paper_manifest_payload
+    ).with_computed_hash()
+    levels = {layer: "native_trace" for layer in REQUIRED_PARITY_LAYERS}
+    simulation = build_runtime_parity_artifact(
+        artifact_id="parity:simulation:runner-neutral",
+        run_manifest=simulation_manifest,
+        effective_plan=simulation_plan,
+        runner_environment="simulation",
+        layer_payloads=_layer_payloads(),
+        evidence_levels=levels,
+        captured_at="2026-08-02T00:00:00Z",
+    )
+    paper = build_runtime_parity_artifact(
+        artifact_id="parity:paper:runner-neutral",
+        run_manifest=paper_manifest,
+        effective_plan=paper_plan,
+        runner_environment="paper",
+        layer_payloads=_layer_payloads(),
+        evidence_levels=levels,
+        captured_at="2026-08-02T00:00:00Z",
+    )
+
+    comparison = compare_runtime_parity_artifacts(simulation, paper)
+
+    assert simulation.run_manifest_hash != paper.run_manifest_hash
+    assert simulation.effective_runtime_plan_hash != paper.effective_runtime_plan_hash
+    assert simulation.parity_input_hash == paper.parity_input_hash
+    assert comparison.identity_matches is True
+    assert comparison.comparable is True
+    assert comparison.behavior_matches is True
+    assert all(item.status == "MATCH" for item in comparison.layer_diffs)
+
+    drifted_input = paper.model_copy(
+        update={"parity_input_hash": "f" * 64, "artifact_hash": None}
+    ).with_computed_hash()
+    drifted_comparison = compare_runtime_parity_artifacts(
+        simulation,
+        drifted_input,
+    )
+    assert drifted_comparison.identity_matches is False
+    assert drifted_comparison.comparable is False
+    assert drifted_comparison.behavior_matches is False
 
 
 def test_projection_or_aggregate_evidence_never_claims_exact_parity() -> None:
@@ -472,6 +624,111 @@ def test_runtime_order_trace_normalizes_simulation_and_paper_envelopes() -> None
 
     with pytest.raises(ValueError, match="command/client identity must be unique"):
         canonicalize_runtime_order_trace([simulation[0], simulation[0]])
+
+
+def test_runtime_fill_trace_normalizes_runner_execution_envelopes() -> None:
+    identity = {
+        "intentId": "order-intent:entry",
+        "commandId": "command:entry",
+        "clientOrderId": "client-order:entry",
+        "strategyIntentId": "strategy-intent:entry",
+        "instrumentId": "future:MNQ:202609:CME",
+        "side": "BUY",
+        "reduceOnly": False,
+    }
+    simulation = canonicalize_runtime_fill_trace(
+        [
+            {
+                **identity,
+                "fillId": "simulation-fill:123",
+                "tradeId": "simulation-trade:123",
+                "executionTargetId": "execution-target:simulation:001",
+                "quantity": 1.0,
+                "price": 100.0,
+                "commission": 0.62,
+                "pointValue": 2,
+                "timestamp": "2026-08-02T00:00:02Z",
+            }
+        ]
+    )
+    paper = canonicalize_runtime_fill_trace(
+        [
+            {
+                **identity,
+                "fillId": "ibkr-execution:456",
+                "orderId": 99,
+                "adapterId": "ibkr_paper",
+                "quantityDecimal": "1",
+                "priceDecimal": "100.00",
+                "feeDecimal": "0.620",
+                "priceMultiplierDecimal": "2.0",
+                "eventTime": "2026-08-02T00:00:02+00:00",
+            }
+        ]
+    )
+
+    assert simulation == paper
+    assert simulation[0]["priceDecimal"] == "100"
+    assert "fillId" not in simulation[0]
+    assert "executionTargetId" not in simulation[0]
+
+    with pytest.raises(ValueError, match="complete V2 logical identity"):
+        canonicalize_runtime_fill_trace(
+            [{key: value for key, value in simulation[0].items() if key != "commandId"}]
+        )
+
+
+def test_fill_cost_attribution_reconciles_explicit_benchmark_evidence() -> None:
+    fill = {
+        "intentId": "order-intent:entry",
+        "commandId": "command:entry",
+        "clientOrderId": "client-order:entry",
+        "strategyIntentId": "strategy-intent:entry",
+        "instrumentId": "future:MNQ:202609:CME",
+        "side": "BUY",
+        "reduceOnly": False,
+        "quantityDecimal": "1",
+        "priceDecimal": "100.25",
+        "feeDecimal": "0.62",
+        "priceMultiplierDecimal": "2",
+        "eventTime": "2026-08-02T00:00:02Z",
+    }
+    observation = {
+        "schemaVersion": "runtime-fill-cost-observation.v1",
+        "commandId": "command:entry",
+        "clientOrderId": "client-order:entry",
+        "instrumentId": "future:MNQ:202609:CME",
+        "costProfileId": "cost:default:v1",
+        "fillOrdinal": 0,
+        "side": "BUY",
+        "quantityDecimal": "1",
+        "referencePriceDecimal": "100",
+        "fillPriceDecimal": "100.25",
+        "priceMultiplierDecimal": "2",
+        "benchmarkType": "model_reference",
+        "eventTime": "2026-08-02T00:00:02Z",
+        "availableAt": "2026-08-02T00:00:02Z",
+    }
+
+    result = project_runtime_fill_cost_attribution([observation], fills=[fill])
+
+    assert result["slippageEvidence"] == "native_trace"
+    assert result["marketImpactEvidence"] == "missing"
+    assert result["totalSlippageCostDecimal"] == "0.5"
+    assert result["fills"][0]["adverseSlippagePriceDecimal"] == "0.25"
+
+    with_impact = project_runtime_fill_cost_attribution(
+        [{**observation, "marketImpactCostDecimal": "0"}],
+        fills=[fill],
+    )
+    assert with_impact["marketImpactEvidence"] == "native_trace"
+    assert with_impact["totalMarketImpactCostDecimal"] == "0"
+
+    drifted = {**observation, "fillPriceDecimal": "100.5"}
+    with pytest.raises(ValueError, match="does not reconcile"):
+        project_runtime_fill_cost_attribution([drifted], fills=[fill])
+    with pytest.raises(ValueError, match="at least one explicit observation"):
+        project_runtime_fill_cost_attribution([], fills=[])
 
 
 def test_shadow_input_expected_feature_nodes_are_strict_and_unique() -> None:
