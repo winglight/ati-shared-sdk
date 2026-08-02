@@ -129,6 +129,10 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "source.market_bars": "market_bars",
     "source.market_quote": "market_snapshot",
     "source.option_chain": "market_snapshot",
+    "source.crypto_mark": "market_snapshot",
+    "source.crypto_index": "market_snapshot",
+    "source.crypto_funding": "market_snapshot",
+    "source.option_greeks": "market_snapshot",
     "source.realtime_subscription": "market_snapshot",
     "source.account_positions": "market_snapshot",
     "content.news_fetch": "content_bundle",
@@ -1343,6 +1347,10 @@ class StrategyStudioNodeDefinition(BaseModel):
     output_schema: dict[str, Any] = Field(default_factory=dict, alias="outputSchema")
     input_contracts: dict[str, dict[str, Any]] = Field(default_factory=dict, alias="inputContracts")
     output_contract: dict[str, Any] = Field(default_factory=dict, alias="outputContract")
+    required_asset_classes: list[str] | None = Field(default=None, alias="requiredAssetClasses")
+    required_data_capabilities: list[str] | None = Field(default=None, alias="requiredDataCapabilities")
+    decision_capability_id: str | None = Field(default=None, alias="decisionCapabilityId")
+    execution_capability_id: str | None = Field(default=None, alias="executionCapabilityId")
 
 
 class StrategyStudioNodeRegistryItem(BaseModel):
@@ -1362,6 +1370,10 @@ class StrategyStudioNodeRegistryItem(BaseModel):
     config_help_version: str | None = Field(default=None, alias="configHelpVersion")
     input_contracts: dict[str, dict[str, Any]] = Field(default_factory=dict, alias="inputContracts")
     output_contract: dict[str, Any] = Field(default_factory=dict, alias="outputContract")
+    required_asset_classes: list[str] | None = Field(default=None, alias="requiredAssetClasses")
+    required_data_capabilities: list[str] | None = Field(default=None, alias="requiredDataCapabilities")
+    decision_capability_id: str | None = Field(default=None, alias="decisionCapabilityId")
+    execution_capability_id: str | None = Field(default=None, alias="executionCapabilityId")
 
 
 class StrategyStudioNodeRegistryResponse(BaseModel):

@@ -45,6 +45,10 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "input.market_bars",
         "source.market_quote",
         "source.option_chain",
+        "source.crypto_mark",
+        "source.crypto_index",
+        "source.crypto_funding",
+        "source.option_greeks",
         "source.realtime_subscription",
         "source.account_positions",
         "content.news_fetch",
@@ -74,7 +78,7 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
     }
 )
 
-UNIMPLEMENTED_STATUS = "未实现"
+UNIMPLEMENTED_STATUS = "unimplemented"
 DISABLED_STATUS = "disabled"
 NOT_RECOMMENDED_STATUS = "not_recommended"
 
@@ -82,6 +86,10 @@ UNIMPLEMENTED_WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
     {
         "source.market_quote",
         "source.option_chain",
+        "source.crypto_mark",
+        "source.crypto_index",
+        "source.crypto_funding",
+        "source.option_greeks",
         "source.realtime_subscription",
         "source.account_positions",
         "content.news_fetch",
