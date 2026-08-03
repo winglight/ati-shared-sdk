@@ -576,6 +576,14 @@ FEE_PROFILE_REGISTRY: dict[str, FeeProfile] = {
     for profile in (FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ, FEE_PROFILE_TOPSTEP_FUTURES, FEE_PROFILE_ALPACA_US_EQUITY_PAPER)
 }
 
+# The registry retains superseded profiles so persisted historical runs remain
+# reproducible.  Only current profiles belong in the selectable task catalog.
+FEE_PROFILE_CATALOG_IDS = (
+    FEE_PROFILE_IBKR_DEFAULT.fee_profile_id,
+    FEE_PROFILE_TOPSTEP_FUTURES.fee_profile_id,
+    FEE_PROFILE_ALPACA_US_EQUITY_PAPER.fee_profile_id,
+)
+
 RUN_TEMPLATE_DEFAULT = TaskTemplate(
     templateId="run_template.default",
     templateVersion="1",
@@ -667,7 +675,7 @@ def get_task_templates(run_type: Literal["backtest", "simulation"] | None = None
 
 
 def get_fee_profiles() -> list[FeeProfile]:
-    return [item.model_copy(deep=True) for item in FEE_PROFILE_REGISTRY.values()]
+    return [FEE_PROFILE_REGISTRY[profile_id].model_copy(deep=True) for profile_id in FEE_PROFILE_CATALOG_IDS]
 
 
 def resolve_spec_template(template_id: str, *, version: str | None = None) -> SpecTemplate:
