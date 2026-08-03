@@ -149,9 +149,7 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         contract["output"]["failureShape"]["error"]["code"]
         == "workflow_platform_capability_unsupported"
     )
-    assert contract["rules"]["generationDefaults"][1].endswith(
-        "minimal Risk template."
-    )
+    assert "strategy-risk-overlay.v3" in contract["rules"]["generationDefaults"][1]
     capability_rules = " ".join(contract["rules"]["assetAndDataCapabilities"])
     indicator_rules = " ".join(contract["rules"]["indicatorExpressions"])
     assert "VWAP is available from OHLCV bars" in capability_rules

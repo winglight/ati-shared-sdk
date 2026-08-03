@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-02.1"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-03.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -152,6 +152,7 @@ def _workflow_rules() -> dict[str, Any]:
     return {
         "identityAndVersioning": [
             "Preserve workflowId for revisions; one strategy identity uses one Workflow and Workflow versions.",
+            "Every new executable Workflow uses specLayeringMode=strategy_v3; never emit legacy_v2, risk.v2, ee.v2, order.v2, or simulation.v2.",
             "A generated workflow object must include workflowId and name exactly as declared in target; workflowName is context-only and must never appear inside the returned workflow object.",
             "Use a concise descriptive noun phrase for the Workflow title, typically 3 to 10 words, combining the primary market or symbol, timeframe context, and strategy concept.",
             "riskSpecId, eeSpecId, orderSpecId, and simulationSpecId are server-owned opaque identities.",
@@ -170,8 +171,9 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "generationDefaults": [
             "A new core-graph response may omit runtimeSpecs, orderSpec, simulationSpec, and workflowConfig.",
-            "When Risk is omitted or identity-only, the server materializes the minimal Risk template.",
-            "When EE is omitted or identity-only, the server materializes the ATR EE template.",
+            "When Risk is omitted, the server materializes a native strategy-risk-overlay.v3 template.",
+            "When EE is omitted, the server materializes a native strategy-exit-lifecycle.v3 ATR template.",
+            "Never emit identity-only or legacy-shaped Risk, EE, Order, or Simulation specs.",
             "Never generate an empty or identity-only Risk/EE object as business configuration.",
             "runtimeSemanticsSpec is not server-inferred for enabled stateful nodes and must follow the registry contract.",
         ],
