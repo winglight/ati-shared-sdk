@@ -318,6 +318,24 @@ class LlmPromptTemplate:
 
 
 def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
+    strategy_intent_template = """
+用户输入：
+{{latest_user_request}}
+
+附件说明：
+{{attachment_context_hint}}
+
+执行 `strategy_intent_spec_contract.json`。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+""".strip()
+    strategy_intent_with_algorithm_template = """
+用户输入：
+{{latest_user_request}}
+
+附件说明：
+{{attachment_context_hint}}
+
+执行 `strategy_intent_spec_contract.json`。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+""".strip()
     workflow_generation_template = """
 用户输入：
 {{latest_user_request}}
@@ -508,28 +526,46 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
 """.strip()
     return [
         LlmPromptTemplate(
+            id="agents-strategy-studio-v2-intent-default",
+            module="agents_strategy_studio_v2_intent",
+            group="agents",
+            name="Strategy Studio Intent Default",
+            template=strategy_intent_template,
+            description="Generate a Strategy Studio strategy intent from natural-language requirements.",
+            output_schema_hint="Defined by strategy_intent_spec_contract.json.",
+        ),
+        LlmPromptTemplate(
+            id="agents-strategy-studio-v2-intent-with-algorithm-default",
+            module="agents_strategy_studio_v2_intent_with_algorithm",
+            group="agents",
+            name="Strategy Studio Intent With Algorithm Default",
+            template=strategy_intent_with_algorithm_template,
+            description="Generate a Strategy Studio strategy intent while honoring the attached algorithm evidence.",
+            output_schema_hint="Defined by strategy_intent_spec_contract.json.",
+        ),
+        LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-generation-default",
             module="agents_strategy_studio_v2_workflow_generation",
             group="agents",
-            name="Strategy Studio V2 Workflow Generation Default",
+            name="Strategy Studio Workflow Generation Default",
             template=workflow_generation_template,
-            description="Generate a Strategy Studio V2 workflow with canonical runtime contracts.",
+            description="Generate a Strategy Studio workflow with canonical runtime contracts.",
             output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-revision-default",
             module="agents_strategy_studio_v2_workflow_revision",
             group="agents",
-            name="Strategy Studio V2 Workflow Revision Default",
+            name="Strategy Studio Workflow Revision Default",
             template=workflow_revision_template,
-            description="Revise a Strategy Studio V2 workflow using attachment-governed patch semantics.",
+            description="Revise a Strategy Studio workflow using attachment-governed patch semantics.",
             output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-repair-default",
             module="agents_strategy_studio_v2_workflow_repair",
             group="agents",
-            name="Strategy Studio V2 Workflow Validation Repair Default",
+            name="Strategy Studio Workflow Validation Repair Default",
             template=workflow_repair_template,
             description="Repair a validator-rejected Workflow without regenerating its strategy.",
             output_schema_hint="Defined by workflow_spec_contract.json.",

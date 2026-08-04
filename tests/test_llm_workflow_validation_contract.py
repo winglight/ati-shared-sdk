@@ -35,6 +35,24 @@ def test_workflow_templates_delegate_all_rules_and_output_format_to_one_attachme
         ) == item.template
 
 
+def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_attachment() -> None:
+    intent_modules = {
+        "agents_strategy_studio_v2_intent",
+        "agents_strategy_studio_v2_intent_with_algorithm",
+    }
+    templates = [
+        item for item in _builtin_prompt_templates() if item.module in intent_modules
+    ]
+
+    assert {item.module for item in templates} == intent_modules
+    for item in templates:
+        assert "strategy_intent_spec_contract.json" in item.template
+        assert "{{latest_user_request}}" in item.template
+        assert "{{attachment_context_hint}}" in item.template
+        assert len(item.template) < 500
+        assert item.output_schema_hint == "Defined by strategy_intent_spec_contract.json."
+
+
 def test_preset_runtime_guard_requires_complex_node_integration_contract() -> None:
     for module in (
         "agents_strategy_studio_v2_preset",
