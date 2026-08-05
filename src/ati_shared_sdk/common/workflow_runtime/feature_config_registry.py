@@ -230,6 +230,8 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
                 "requireClosed": True,
                 "partitionBy": ["symbol"],
                 "prefixByTimeframe": True,
+                "prefixLeading": "",
+                "prefixSeparator": ".",
                 "missingMatchPolicy": "null",
                 "outputFeatures": [],
             },

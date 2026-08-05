@@ -71,6 +71,15 @@ _NODE_OUTPUT_CONTRACT_LIBRARY: dict[str, dict[str, Any]] = {
         "envelopePath": "$",
         "primaryFromPath": "$",
         "compatibleFromPaths": ["$", "$.data", "$.data.context"],
+        "conditionPaths": {
+            "$.data.mode": "string",
+            "$.data.candidateRouteKey": "string",
+            "$.data.effectiveRouteKey": "string",
+            "$.data.positionOwnerRouteKey": "string_or_null",
+            "$.data.routeChanged": "boolean",
+            "$.data.entryAllowed": "boolean",
+            "$.data.managePosition": "boolean",
+        },
         "summary": "Conditional router output containing candidate/effective route keys and routed context.",
     },
     "content_bundle": {
@@ -790,6 +799,8 @@ class StrategyStudioWorkflowEdgeCondition(BaseModel):
     @model_validator(mode="after")
     def _validate_condition(self) -> "StrategyStudioWorkflowEdgeCondition":
         self.path = normalize_workflow_edge_from_path(self.path)
+        if self.path != "$" and not self.path.startswith("$."):
+            raise ValueError("Workflow edge when.path must be `$` or start with `$.`.")
         if self.operator == "in" and not isinstance(self.value, (list, tuple, set, frozenset)):
             raise ValueError("Workflow edge when.operator `in` requires an array value.")
         if self.operator == "exists" and self.value is not None:

@@ -122,6 +122,7 @@ _US_EASTERN = ZoneInfo("America/New_York")
 _OPTION_LATE_CLOSE_UNDERLYINGS = frozenset({"SPY", "QQQ", "IWM"})
 _CODED_SIGNAL_ALLOWED_IMPORTS = frozenset({"datetime", "math", "statistics", "zoneinfo"})
 _CODED_SIGNAL_ENTRY_ARG_COUNT = 3
+_OWNERSHIP_SAFETY_BYPASS_SOURCES = frozenset({"account_risk", "emergency_exit"})
 
 
 def _coded_signal_import(
@@ -3017,6 +3018,215 @@ class StrategyStudioWorkflowEngine:
                 )
             )
 
+        conditional_targets_by_controller: dict[str, set[str]] = defaultdict(set)
+        controlled_route_keys_by_router: dict[str, set[str]] = defaultdict(set)
+        for edge_index, edge in enumerate(workflow.edges):
+            if edge.when is None:
+                continue
+            source_node = nodes_by_id.get(edge.from_node_id)
+            if source_node is None:
+                continue
+            if source_node.type != "control.conditional_router":
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{edge_index}].fromNodeId",
+                        message="Conditional branch edges must be controlled by control.conditional_router.",
+                        code="conditional_edge_controller_invalid",
+                    )
+                )
+                continue
+            conditional_targets_by_controller[source_node.node_id].add(edge.to_node_id)
+            condition = edge.when.model_dump(by_alias=True)
+            condition_path = str(condition.get("path") or "$").strip()
+            condition_operator = str(condition.get("operator") or "equals").strip()
+            condition_contract = strategy_studio_node_output_contract(source_node.type).get("conditionPaths")
+            allowed_condition_paths = (
+                set(condition_contract)
+                if isinstance(condition_contract, Mapping)
+                else set()
+            )
+            if condition_path not in allowed_condition_paths:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{edge_index}].when.path",
+                        message=(
+                            f"Conditional edge path `{condition_path}` is not declared by "
+                            f"the `{source_node.type}` output contract."
+                        ),
+                        code="conditional_edge_path_invalid",
+                        nodeId=source_node.node_id,
+                    )
+                )
+            if condition_path != "$.data.effectiveRouteKey" or condition_operator != "equals":
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{edge_index}].when",
+                        message=(
+                            "A single-select Router branch edge must compare "
+                            "`$.data.effectiveRouteKey` with `equals`."
+                        ),
+                        code="conditional_router_branch_condition_invalid",
+                        nodeId=source_node.node_id,
+                    )
+                )
+                continue
+            route_key = str(condition.get("value") or "").strip()
+            configured_routes = source_node.config.get("routes")
+            configured_route_items = (
+                configured_routes
+                if isinstance(configured_routes, Sequence)
+                and not isinstance(configured_routes, (str, bytes))
+                else []
+            )
+            configured_route_keys = {
+                str(item.get("routeKey") or "").strip()
+                for item in configured_route_items
+                if isinstance(item, Mapping)
+                and item.get("enabled") is not False
+            }
+            if not route_key or route_key not in configured_route_keys:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"edges[{edge_index}].when.value",
+                        message=f"Conditional edge routeKey `{route_key or '<empty>'}` is not enabled on Router `{source_node.node_id}`.",
+                        code="conditional_router_edge_route_unknown",
+                        nodeId=source_node.node_id,
+                    )
+                )
+                continue
+            controlled_route_keys_by_router[source_node.node_id].add(route_key)
+
+        controllers_by_target: dict[str, set[str]] = defaultdict(set)
+        for controller_id, targets in conditional_targets_by_controller.items():
+            for target_id in targets:
+                controllers_by_target[target_id].add(controller_id)
+        for target_id, controller_ids in controllers_by_target.items():
+            if len(controller_ids) > 1:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=(
+                            f"Conditional branch node `{target_id}` has multiple controlling Routers: "
+                            f"{', '.join(sorted(controller_ids))}."
+                        ),
+                        code="conditional_branch_multiple_controllers",
+                        nodeId=target_id,
+                    )
+                )
+
+        def reachable_route_merges(start_node_id: str) -> set[str]:
+            found: set[str] = set()
+            pending = [start_node_id]
+            visited: set[str] = set()
+            while pending:
+                current_id = pending.pop()
+                if current_id in visited:
+                    continue
+                visited.add(current_id)
+                current_node = nodes_by_id.get(current_id)
+                if current_node is not None and current_node.type == "decision.route_merge":
+                    found.add(current_id)
+                    continue
+                pending.extend(outgoing.get(current_id, []))
+            return found
+
+        for router in (node for node in workflow.nodes if node.type == "control.conditional_router"):
+            routes = router.config.get("routes")
+            route_items = (
+                routes
+                if isinstance(routes, Sequence)
+                and not isinstance(routes, (str, bytes))
+                else []
+            )
+            enabled_route_keys = {
+                str(item.get("routeKey") or "").strip()
+                for item in route_items
+                if isinstance(item, Mapping)
+                and item.get("enabled") is not False
+                and str(item.get("routeKey") or "").strip()
+            }
+            branch_targets = conditional_targets_by_controller.get(router.node_id, set())
+            if not branch_targets:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=f"Conditional Router `{router.node_id}` must control at least one branch edge.",
+                        code="conditional_router_branches_missing",
+                        nodeId=router.node_id,
+                    )
+                )
+                continue
+            missing_route_edges = enabled_route_keys - controlled_route_keys_by_router.get(router.node_id, set())
+            if missing_route_edges:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=(
+                            f"Conditional Router `{router.node_id}` has enabled routes without branch edges: "
+                            f"{', '.join(sorted(missing_route_edges))}."
+                        ),
+                        code="conditional_router_route_edge_missing",
+                        nodeId=router.node_id,
+                    )
+                )
+            common_merges: set[str] | None = None
+            for target_id in branch_targets:
+                target_merges = reachable_route_merges(target_id)
+                common_merges = target_merges if common_merges is None else common_merges & target_merges
+            router_merge_ids = {
+                edge.to_node_id
+                for edge in workflow.edges
+                if edge.from_node_id == router.node_id
+                and edge.to_input_key == "routeContext"
+                and nodes_by_id.get(edge.to_node_id) is not None
+                and nodes_by_id[edge.to_node_id].type == "decision.route_merge"
+            }
+            matching_merge_ids = (common_merges or set()) & router_merge_ids
+            if len(matching_merge_ids) != 1:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=(
+                            f"All branches controlled by Router `{router.node_id}` must converge on exactly one "
+                            "decision.route_merge that also receives that Router's routeContext."
+                        ),
+                        code="conditional_router_merge_invalid",
+                        nodeId=router.node_id,
+                    )
+                )
+                continue
+            merge_id = next(iter(matching_merge_ids))
+            merge_aliases = {
+                str(edge.to_input_alias or "").strip()
+                for edge in workflow.edges
+                if edge.to_node_id == merge_id
+                and edge.to_input_key == "decisions"
+                and str(edge.to_input_alias or "").strip()
+            }
+            missing_aliases = controlled_route_keys_by_router.get(router.node_id, set()) - merge_aliases
+            unknown_aliases = merge_aliases - enabled_route_keys
+            if missing_aliases or unknown_aliases:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path="edges",
+                        message=(
+                            f"Route Merge `{merge_id}` aliases must match Router `{router.node_id}` routes; "
+                            f"missing={sorted(missing_aliases)}, unknown={sorted(unknown_aliases)}."
+                        ),
+                        code="conditional_router_merge_alias_invalid",
+                        nodeId=merge_id,
+                    )
+                )
+
         ownership_routers = [
             node
             for node in workflow.nodes
@@ -3900,6 +4110,21 @@ class StrategyStudioWorkflowEngine:
         if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
             normalized_bars = _sort_bars_chronologically([dict(item) for item in bars if isinstance(item, Mapping)])
             if not normalized_bars:
+                # During causal multi-timeframe replay, an explicitly supplied
+                # higher-timeframe subscription is legitimately empty until
+                # its first bar has closed.  Preserve that absence so an ASOF
+                # join can apply its missing-match policy instead of failing
+                # the entire workflow on the first primary bar.
+                if runtime_mode == "backtest" and runtime_payload is not None:
+                    return {
+                        "symbol": symbol,
+                        "timeframe": timeframe,
+                        "bars": [],
+                        "source": "inline",
+                        "requestedBars": configured_lookback,
+                        "effectiveBars": 0,
+                        "minimumRequiredBars": required_lookback,
+                    }
                 raise RuntimeError("Inline bars input is empty.")
             if runtime_mode == "backtest":
                 return {
@@ -4311,6 +4536,23 @@ class StrategyStudioWorkflowEngine:
         bars_payload = inputs.get("bars")
         rows = self._extract_bars_rows(bars_payload)
         if not rows:
+            if (
+                str(context.variables.get("runtimeMode") or "").strip().lower() == "backtest"
+                and "bars" in inputs
+            ):
+                return {
+                    "type": "feature_set",
+                    "data": {
+                        "latest": {},
+                        "rows": 0,
+                        "symbol": context.variables.get("symbol") or context.workflow.execution_profile.symbol,
+                        "featureRows": [],
+                    },
+                    "meta": {"featureNames": [], "indicatorConfig": dict(node.config)},
+                    "trace": {"reasons": ["awaiting_first_closed_source_bar"]},
+                    "artifacts": {"bars": []},
+                    "stats": {"rows": 0},
+                }
             raise RuntimeError("Indicator pack requires market_bars input.")
         closes = [_coerce_float(bar.get("close")) for bar in rows]
         highs = [_coerce_float(bar.get("high")) for bar in rows]
@@ -4849,8 +5091,8 @@ class StrategyStudioWorkflowEngine:
             single = inputs.get("contextFeatures")
             raw_contexts = [single] if single is not None else []
         context_rows = [self._extract_feature_rows(item) for item in raw_contexts]
-        if not primary_rows or not context_rows or any(not rows for rows in context_rows):
-            raise RuntimeError("feature.asof_join requires primary and non-empty context feature rows.")
+        if not primary_rows or not context_rows:
+            raise RuntimeError("feature.asof_join requires primary and context feature frames.")
         joined = causal_asof_join(primary_rows, context_rows, config=node.config)
         latest = dict(joined[-1]) if joined else {}
         bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
@@ -5814,9 +6056,11 @@ class StrategyStudioWorkflowEngine:
         )
         if not is_flat and pin_owner:
             if not owner_route_key:
-                raise RuntimeError("Open position is missing ownerRouteKey required by entry_fill_route ownership.")
-            effective_route_key = owner_route_key
-            mode = "MANAGE_POSITION"
+                effective_route_key = default_route_key
+                mode = "OWNER_UNRESOLVED"
+            else:
+                effective_route_key = owner_route_key
+                mode = "MANAGE_POSITION"
         else:
             effective_route_key = candidate_route_key
             mode = "NO_ROUTE" if candidate_route_key == default_route_key else "ENTRY_SCAN"
@@ -5828,9 +6072,13 @@ class StrategyStudioWorkflowEngine:
             or context.variables.get("timestamp")
         )
         existing_episode = str(position.get("entryRouteEpisodeId") or "").strip() or None
-        route_episode_id = existing_episode or "route-" + hashlib.sha256(
-            f"{context.workflow.workflow_id}|{effective_route_key}|{timestamp or ''}".encode("utf-8")
-        ).hexdigest()[:16]
+        route_episode_id = (
+            None
+            if mode == "OWNER_UNRESOLVED"
+            else existing_episode or "route-" + hashlib.sha256(
+                f"{context.workflow.workflow_id}|{effective_route_key}|{timestamp or ''}".encode("utf-8")
+            ).hexdigest()[:16]
+        )
         data = {
             "timestamp": timestamp,
             "mode": mode,
@@ -5841,6 +6089,8 @@ class StrategyStudioWorkflowEngine:
             "routeEpisodeId": route_episode_id,
             "entryAllowed": is_flat and mode == "ENTRY_SCAN",
             "managePosition": not is_flat,
+            "ownerResolved": is_flat or bool(owner_route_key),
+            "diagnostic": "position_owner_unresolved" if mode == "OWNER_UNRESOLVED" else None,
             "context": routed_context,
         }
         return {
@@ -5851,9 +6101,14 @@ class StrategyStudioWorkflowEngine:
                 "matchedRouteKeys": [item[2] for item in candidates],
                 "candidateRouteKey": candidate_route_key,
                 "effectiveRouteKey": effective_route_key,
+                "diagnostic": data["diagnostic"],
             },
             "artifacts": {},
-            "stats": {"matchedRoutes": len(candidates), "activeRoutes": 0 if mode == "NO_ROUTE" else 1},
+            "stats": {
+                "matchedRoutes": len(candidates),
+                "activeRoutes": 0 if mode in {"NO_ROUTE", "OWNER_UNRESOLVED"} else 1,
+                "ownerResolved": 1 if data["ownerResolved"] else 0,
+            },
         }
 
     @staticmethod
@@ -5983,6 +6238,10 @@ class StrategyStudioWorkflowEngine:
         intent = str(data.get("intent") or action).upper()
         signal_role = str(data.get("signalRole") or "").upper()
         route_key = str(data.get("routeKey") or "").strip()
+        producer_node_id = str(data.get("producerNodeId") or "").strip()
+        route_episode_id = str(data.get("routeEpisodeId") or "").strip()
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
+        signal_source = str(data.get("source") or metadata.get("source") or "").strip().lower()
         quantity = _coerce_float(position.get("quantity") or position.get("netQuantity") or position.get("position"))
         is_flat = bool(position.get("isFlat")) if "isFlat" in position else not quantity
         owner_route_key = str(position.get("ownerRouteKey") or "").strip()
@@ -5994,6 +6253,23 @@ class StrategyStudioWorkflowEngine:
             or intent in {"CLOSE", "EXIT", "EXIT_LONG", "EXIT_SHORT", "REVERSE"}
             or (not is_flat and signal_side and position_side and signal_side != position_side)
         )
+        safety_bypass = is_exit and signal_source in _OWNERSHIP_SAFETY_BYPASS_SOURCES
+        if action != "HOLD" and not safety_bypass:
+            missing_provenance = [
+                field
+                for field, value in (
+                    ("routeKey", route_key),
+                    ("producerNodeId", producer_node_id),
+                    ("routeEpisodeId", route_episode_id),
+                )
+                if not value
+            ]
+            if missing_provenance:
+                raise RuntimeError(
+                    "Position ownership requires non-HOLD route signals to include "
+                    + ", ".join(missing_provenance)
+                    + "."
+                )
 
         allowed = action == "HOLD"
         reason = "hold"
@@ -6001,8 +6277,12 @@ class StrategyStudioWorkflowEngine:
             allowed = not is_exit and bool(route_key) and route_key == effective_route_key
             reason = "entry_route_match" if allowed else "entry_route_mismatch"
         elif action != "HOLD":
-            allowed = is_exit and bool(route_key) and bool(owner_route_key) and route_key == owner_route_key
-            reason = "exit_owner_match" if allowed else "exit_owner_mismatch"
+            if safety_bypass:
+                allowed = True
+                reason = f"safety_bypass:{signal_source}"
+            else:
+                allowed = is_exit and bool(route_key) and bool(owner_route_key) and route_key == owner_route_key
+                reason = "exit_owner_match" if allowed else "exit_owner_mismatch"
 
         data["ownershipGate"] = {
             "decision": "allow" if allowed else "block",
@@ -6010,6 +6290,8 @@ class StrategyStudioWorkflowEngine:
             "signalRouteKey": route_key or None,
             "effectiveRouteKey": effective_route_key or None,
             "ownerRouteKey": owner_route_key or None,
+            "safetyBypass": safety_bypass,
+            "signalSource": signal_source or None,
         }
         if allowed:
             result = dict(decision)
@@ -6106,6 +6388,8 @@ class StrategyStudioWorkflowEngine:
                 "producerNodeId",
                 "signalRole",
                 "intent",
+                "source",
+                "ownershipBypassReason",
                 "contract",
                 "direction",
                 "secType",
@@ -6123,6 +6407,30 @@ class StrategyStudioWorkflowEngine:
                     signal[key] = data.get(key)
             signals = [] if action == "HOLD" else [signal]
         runtime_signals = list(signals)
+        ownership_enabled = any(
+            candidate.type == "control.conditional_router"
+            and isinstance(candidate.config.get("positionRouting"), Mapping)
+            and candidate.config["positionRouting"].get("ownership") == "entry_fill_route"
+            for candidate in context.workflow.nodes
+        )
+        if ownership_enabled:
+            for signal in signals:
+                source = str(
+                    signal.get("source")
+                    or ((signal.get("metadata") or {}).get("source") if isinstance(signal.get("metadata"), Mapping) else "")
+                    or ""
+                ).strip().lower()
+                if source in _OWNERSHIP_SAFETY_BYPASS_SOURCES:
+                    continue
+                missing = [
+                    key
+                    for key in ("routeKey", "producerNodeId", "routeEpisodeId")
+                    if not str(signal.get(key) or "").strip()
+                ]
+                if missing:
+                    raise RuntimeError(
+                        "Routed trade signal is missing required provenance: " + ", ".join(missing) + "."
+                    )
         latest_signal = signals[-1] if signals else None
         summary = {
             "symbol": data.get("symbol"),

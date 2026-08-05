@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from .feature_frame import FeatureFrameError, parse_utc_timestamp
@@ -30,6 +31,20 @@ def causal_asof_join(
     partition_by = tuple(config.get("partitionBy") or ["symbol"])
     allow_exact = bool(config.get("allowExactMatches", True))
     prefix = bool(config.get("prefixByTimeframe", True))
+    prefix_separator = str(config.get("prefixSeparator") or ".")
+    if prefix_separator not in {".", "_", "__"}:
+        raise FeatureFrameError(
+            "ASOF prefixSeparator must be one of '.', '_', or '__'.",
+            code="asof_prefix_separator_invalid",
+            path="config.prefixSeparator",
+        )
+    prefix_leading = str(config.get("prefixLeading") or "")
+    if prefix_leading and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix_leading) is None:
+        raise FeatureFrameError(
+            "ASOF prefixLeading must be an identifier prefix.",
+            code="asof_prefix_leading_invalid",
+            path="config.prefixLeading",
+        )
     indexes: list[dict[tuple[Any, ...], tuple[list[Any], list[dict[str, Any]]]]] = []
     for frame_index, frame in enumerate(context_frames):
         grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
@@ -58,7 +73,7 @@ def causal_asof_join(
             match = rows[position] if position >= 0 else None
             exemplar = match or (rows[0] if rows else {})
             timeframe = str(exemplar.get("timeframe") or exemplar.get("interval") or frame_index)
-            prefix_value = f"{timeframe}." if prefix else ""
+            prefix_value = f"{prefix_leading}{timeframe}{prefix_separator}" if prefix else ""
             if match is None:
                 for field in node_fields(rows, partition_by, right_time):
                     merged[f"{prefix_value}{field}"] = None

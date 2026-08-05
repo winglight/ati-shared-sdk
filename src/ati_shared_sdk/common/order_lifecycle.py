@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Mapping, Sequence
-from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -13,14 +14,14 @@ from .workflow_timeframes import workflow_timeframe_seconds
 
 OrderLifecycleState = Literal[
     "ENTRY_CANDIDATE", "RISK_ALLOWED", "PENDING_ORDER", "FILLED", "CANCELLED",
-    "EXPIRED", "REJECTED", "POSITION_OPEN", "POSITION_CLOSED",
+    "EXPIRED", "REJECTED", "PARTIALLY_FILLED", "POSITION_OPEN", "POSITION_CLOSED",
 ]
 
 
 class PendingEntryOrder(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    order_id: str = Field(default_factory=lambda: f"pending-{uuid4().hex[:12]}", alias="orderId")
+    order_id: str = Field(alias="orderId")
     state: OrderLifecycleState = "PENDING_ORDER"
     symbol: str
     side: Literal["BUY", "SELL"]
@@ -47,6 +48,33 @@ class OrderLifecycleEvent(BaseModel):
     trace: dict[str, Any] = Field(default_factory=dict)
 
 
+class PendingExitOrder(BaseModel):
+    """A reduce-only exit whose ownership remains attached until its fills flatten the position."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    order_id: str = Field(alias="orderId")
+    state: OrderLifecycleState = "PENDING_ORDER"
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    order_type: Literal["MKT", "LMT"] = Field(alias="orderType")
+    quantity: float = Field(gt=0)
+    filled_quantity: float = Field(default=0.0, ge=0, alias="filledQuantity")
+    limit_price: float | None = Field(default=None, alias="limitPrice")
+    created_at: str = Field(alias="createdAt")
+    created_bar_index: int = Field(alias="createdBarIndex")
+    max_age_bars: int | None = Field(default=None, alias="maxAgeBars")
+    max_age_seconds: int | None = Field(default=None, alias="maxAgeSeconds")
+    owner_route_key: str | None = Field(default=None, alias="ownerRouteKey")
+    entry_route_episode_id: str | None = Field(default=None, alias="entryRouteEpisodeId")
+    signal: dict[str, Any] = Field(default_factory=dict)
+    last_evaluated_timestamp: str | None = Field(default=None, alias="lastEvaluatedTimestamp")
+
+    @property
+    def remaining_quantity(self) -> float:
+        return max(self.quantity - self.filled_quantity, 0.0)
+
+
 def create_pending_entry_order(
     signal: Mapping[str, Any],
     *,
@@ -63,6 +91,7 @@ def create_pending_entry_order(
         raise ValueError("Limit entry orders require signal.entryPrice or signal.limitPrice.")
     created_at = _timestamp(timestamp)
     pending = PendingEntryOrder(
+        orderId=_stable_order_id("entry", signal, bar_index, created_at),
         symbol=str(signal.get("symbol") or "").strip().upper(), side=side, orderType=order_type,
         quantity=abs(_number(signal.get("effectiveQuantity") or signal.get("quantity") or defaults.get("defaultQuantity")) or 1.0),
         limitPrice=limit if order_type == "LMT" else None, createdAt=created_at, createdBarIndex=bar_index,
@@ -85,6 +114,24 @@ def advance_pending_entry_order(
     if pending.last_evaluated_timestamp == timestamp:
         return pending, None
     pending.last_evaluated_timestamp = timestamp
+    reject = next(
+        (
+            item
+            for item in risk_decisions
+            if str(item.get("action") or "").upper()
+            in {"REJECT", "REJECT_ORDER", "REJECT_PENDING_ORDER"}
+        ),
+        None,
+    )
+    if reject is not None:
+        pending.state = "REJECTED"
+        return pending, _event(
+            pending,
+            timestamp,
+            "risk.pending_order.rejected",
+            "REJECTED",
+            str(reject.get("reason") or "risk_rejected"),
+        )
     cancel = next((item for item in risk_decisions if str(item.get("action") or "").upper() == "CANCEL_PENDING_ORDER"), None)
     if cancel is not None:
         pending.state = "CANCELLED"
@@ -107,6 +154,165 @@ def advance_pending_entry_order(
         return pending, None
     pending.state = "FILLED"
     return pending, _event(pending, timestamp, "order.entry.filled", "FILLED", "entry_price_touched", price=fill_price, trace={"intrabarPolicy": "entry_stop_target"})
+
+
+def create_pending_exit_order(
+    position: Mapping[str, Any],
+    signal: Mapping[str, Any],
+    *,
+    order_spec: Mapping[str, Any],
+    bar_index: int,
+    timestamp: Any,
+    quantity: float | None = None,
+) -> tuple[PendingExitOrder, OrderLifecycleEvent]:
+    defaults = order_spec.get("defaults") if isinstance(order_spec.get("defaults"), Mapping) else order_spec
+    exit_defaults = order_spec.get("exit") if isinstance(order_spec.get("exit"), Mapping) else {}
+    order_type = str(
+        signal.get("orderType")
+        or exit_defaults.get("orderType")
+        or defaults.get("orderType")
+        or "MKT"
+    ).upper()
+    order_type = "LMT" if order_type in {"LIMIT", "LMT"} else "MKT"
+    position_side = str(position.get("side") or "").upper()
+    if position_side not in {"LONG", "SHORT"}:
+        raise ValueError("Pending exits require position.side LONG or SHORT.")
+    requested_quantity = abs(
+        quantity
+        or _number(signal.get("effectiveQuantity") or signal.get("quantity"))
+        or _number(position.get("quantity"))
+        or 0.0
+    )
+    position_quantity = abs(_number(position.get("quantity")) or 0.0)
+    if requested_quantity <= 0 or position_quantity <= 0:
+        raise ValueError("Pending exits require a positive position and exit quantity.")
+    requested_quantity = min(requested_quantity, position_quantity)
+    limit = _number(signal.get("exitPrice") or signal.get("limitPrice") or signal.get("price"))
+    if order_type == "LMT" and limit is None:
+        raise ValueError("Limit exit orders require signal.exitPrice or signal.limitPrice.")
+    created_at = _timestamp(timestamp)
+    pending = PendingExitOrder(
+        orderId=_stable_order_id("exit", signal, bar_index, created_at),
+        symbol=str(position.get("symbol") or signal.get("symbol") or "").strip().upper(),
+        side="SELL" if position_side == "LONG" else "BUY",
+        orderType=order_type,
+        quantity=requested_quantity,
+        limitPrice=limit if order_type == "LMT" else None,
+        createdAt=created_at,
+        createdBarIndex=bar_index,
+        maxAgeBars=_int(signal.get("maxAgeBars") or exit_defaults.get("maxAgeBars")),
+        maxAgeSeconds=_int(signal.get("maxAgeSeconds") or exit_defaults.get("maxAgeSeconds")),
+        ownerRouteKey=position.get("ownerRouteKey"),
+        entryRouteEpisodeId=position.get("entryRouteEpisodeId"),
+        signal=dict(signal),
+    )
+    return pending, OrderLifecycleEvent(
+        type="order.exit.pending.created",
+        state="PENDING_ORDER",
+        orderId=pending.order_id,
+        timestamp=created_at,
+        reason="exit_decision_confirmed",
+        trace={"quantity": requested_quantity},
+    )
+
+
+def advance_pending_exit_order(
+    pending: PendingExitOrder,
+    bar: Mapping[str, Any],
+    *,
+    bar_index: int,
+    risk_decisions: Sequence[Mapping[str, Any]] = (),
+    fill_quantity: float | None = None,
+) -> tuple[PendingExitOrder, OrderLifecycleEvent | None]:
+    timestamp = _timestamp(bar.get("timestamp") or bar.get("end"))
+    if pending.state not in {"PENDING_ORDER", "PARTIALLY_FILLED"}:
+        return pending, None
+    if pending.last_evaluated_timestamp == timestamp:
+        return pending, None
+    pending.last_evaluated_timestamp = timestamp
+    reject = next(
+        (
+            item
+            for item in risk_decisions
+            if str(item.get("action") or "").upper()
+            in {"REJECT", "REJECT_ORDER", "REJECT_PENDING_ORDER"}
+        ),
+        None,
+    )
+    if reject is not None and pending.filled_quantity <= 0:
+        pending.state = "REJECTED"
+        return pending, _event(
+            pending,
+            timestamp,
+            "order.exit.rejected",
+            "REJECTED",
+            str(reject.get("reason") or "exit_rejected"),
+        )
+    cancel = next(
+        (item for item in risk_decisions if str(item.get("action") or "").upper() == "CANCEL_PENDING_ORDER"),
+        None,
+    )
+    if cancel is not None:
+        pending.state = "CANCELLED"
+        return pending, _event(
+            pending,
+            timestamp,
+            "order.exit.cancelled",
+            "CANCELLED",
+            str(cancel.get("reason") or "exit_cancelled"),
+        )
+    age_bars = bar_index - pending.created_bar_index
+    age_seconds = (
+        datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        - datetime.fromisoformat(pending.created_at.replace("Z", "+00:00"))
+    ).total_seconds()
+    if (
+        pending.max_age_bars is not None
+        and age_bars >= pending.max_age_bars
+    ) or (
+        pending.max_age_seconds is not None
+        and age_seconds >= pending.max_age_seconds
+    ):
+        pending.state = "EXPIRED"
+        return pending, _event(
+            pending,
+            timestamp,
+            "order.exit.expired",
+            "EXPIRED",
+            "pending_exit_ttl_expired",
+            trace={"ageBars": age_bars, "ageSeconds": age_seconds},
+        )
+    fill_price: float | None = None
+    if pending.order_type == "MKT":
+        fill_price = _number(bar.get("open") or bar.get("close"))
+    elif pending.limit_price is not None:
+        low, high = _number(bar.get("low")), _number(bar.get("high"))
+        if pending.side == "SELL" and high is not None and high >= pending.limit_price:
+            fill_price = pending.limit_price
+        elif pending.side == "BUY" and low is not None and low <= pending.limit_price:
+            fill_price = pending.limit_price
+    if fill_price is None:
+        return pending, None
+    requested_fill = (
+        _number(fill_quantity)
+        or _number(bar.get("exitFillQuantity"))
+        or pending.remaining_quantity
+    )
+    actual_fill = min(max(requested_fill, 0.0), pending.remaining_quantity)
+    if actual_fill <= 0:
+        return pending, None
+    pending.filled_quantity += actual_fill
+    remaining = pending.remaining_quantity
+    pending.state = "FILLED" if remaining <= 1e-12 else "PARTIALLY_FILLED"
+    return pending, _event(
+        pending,
+        timestamp,
+        "order.exit.filled" if pending.state == "FILLED" else "order.exit.partially_filled",
+        pending.state,
+        "exit_fill_confirmed",
+        price=fill_price,
+        trace={"fillQuantity": actual_fill, "remainingQuantity": remaining},
+    )
 
 
 def historical_bar_close_time(bar: Mapping[str, Any], timeframe: str) -> datetime:
@@ -136,7 +342,7 @@ def historical_bar_close_time(bar: Mapping[str, Any], timeframe: str) -> datetim
     return close
 
 
-def _event(pending: PendingEntryOrder, timestamp: str, event_type: str, state: OrderLifecycleState, reason: str, *, price: float | None = None, trace: Mapping[str, Any] | None = None) -> OrderLifecycleEvent:
+def _event(pending: PendingEntryOrder | PendingExitOrder, timestamp: str, event_type: str, state: OrderLifecycleState, reason: str, *, price: float | None = None, trace: Mapping[str, Any] | None = None) -> OrderLifecycleEvent:
     return OrderLifecycleEvent(type=event_type, state=state, orderId=pending.order_id, timestamp=timestamp, price=price, reason=reason, trace=dict(trace or {}))
 
 
@@ -162,3 +368,29 @@ def _number(value: Any) -> float | None:
 def _int(value: Any) -> int | None:
     try: return int(value) if value is not None else None
     except (TypeError, ValueError): return None
+
+
+def _stable_order_id(kind: str, signal: Mapping[str, Any], bar_index: int, timestamp: str) -> str:
+    explicit = str(
+        signal.get("strategyIntentId")
+        or signal.get("intentId")
+        or signal.get("signalId")
+        or ""
+    ).strip()
+    if explicit:
+        token = explicit
+    else:
+        token = json.dumps(
+            {
+                "kind": kind,
+                "signal": dict(signal),
+                "barIndex": bar_index,
+                "timestamp": timestamp,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+        )
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    return f"pending-{kind}-{digest}"
