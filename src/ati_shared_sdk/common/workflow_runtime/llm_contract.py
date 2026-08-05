@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-05.1"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-05.2"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -98,7 +98,9 @@ def build_workflow_llm_contract(
             },
         },
         "repair": {
-            "shape": "<complete corrected Workflow JSON object>",
+            "shape": {
+                "workflow": "<complete corrected Workflow JSON object>",
+            },
             "workflowMode": "repair_validation_errors_only",
             "preserve": [
                 "workflowId",
@@ -164,6 +166,7 @@ def build_workflow_llm_contract(
 def _workflow_rules() -> dict[str, Any]:
     return {
         "identityAndVersioning": [
+            "The canonical protocol object and wrapper name is workflow. Strategy is a UI display label only; never return a top-level strategy property or rename workflow, workflowId, workflowConfig, or other protocol fields.",
             "Preserve workflowId for revisions; one strategy identity uses one Workflow and Workflow versions.",
             "Every new executable Workflow uses specLayeringMode=strategy_v3; never emit legacy_v2, risk.v2, ee.v2, order.v2, or simulation.v2.",
             "A generated workflow object must include workflowId and name exactly as declared in target; workflowName is context-only and must never appear inside the returned workflow object.",
