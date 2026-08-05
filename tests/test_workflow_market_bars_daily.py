@@ -6,7 +6,9 @@ from datetime import UTC, datetime, timedelta
 from ati_shared_sdk.common.market_data.api import MarketDataRangeResponse
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     StrategyStudioWorkflowEngine,
+    WorkflowExecutionContext,
 )
+from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 
 
 class _HistoricalClient:
@@ -90,3 +92,107 @@ def test_market_bars_output_carries_symbol_and_timeframe_on_each_row() -> None:
 
     assert output["data"]["bars"][0]["symbol"] == "MNQ"
     assert output["data"]["bars"][0]["timeframe"] == "5m"
+
+
+def test_backtest_allows_empty_explicit_higher_timeframe_subscription_before_first_close() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "causal-empty-higher-timeframe",
+            "name": "Causal empty higher timeframe",
+            "executionProfile": {"mode": "research", "symbol": "MES", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "bars-1d",
+                    "type": "source.market_bars",
+                    "title": "Daily bars",
+                    "config": {"symbol": "MES", "timeframe": "1d"},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    node = workflow.nodes[0]
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={"bars-1d": {"symbol": "MES", "timeframe": "1d", "bars": []}},
+        variables={"runtimeMode": "backtest", "symbol": "MES", "timeframe": "5m"},
+    )
+
+    output = asyncio.run(StrategyStudioWorkflowEngine()._execute_market_bars(node, {}, context))
+
+    assert output["bars"] == []
+    assert output["effectiveBars"] == 0
+    assert output["timeframe"] == "1d"
+
+
+def test_backtest_indicator_pack_propagates_empty_higher_timeframe_until_first_close() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "causal-empty-higher-timeframe-features",
+            "name": "Causal empty higher timeframe features",
+            "executionProfile": {"mode": "research", "symbol": "MES", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "features-1d",
+                    "type": "feature.indicator_pack",
+                    "title": "Daily features",
+                    "config": {"features": [{"type": "dmi", "params": {"length": 14}, "outputs": ["plusDi", "minusDi", "adx"]}]},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={},
+        variables={"runtimeMode": "backtest", "symbol": "MES", "timeframe": "5m"},
+    )
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_indicator_pack(
+            workflow.nodes[0], {"bars": []}, context
+        )
+    )
+
+    assert output["data"]["latest"] == {}
+    assert output["data"]["featureRows"] == []
+    assert output["trace"]["reasons"] == ["awaiting_first_closed_source_bar"]
+
+
+def test_asof_node_accepts_empty_context_frame_before_first_closed_bar() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "causal-empty-asof-context",
+            "name": "Causal empty ASOF context",
+            "executionProfile": {"mode": "research", "symbol": "MES", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "asof",
+                    "type": "feature.asof_join",
+                    "title": "ASOF",
+                    "config": {
+                        "version": "feature_asof_join.v1",
+                        "direction": "backward",
+                        "requireClosed": True,
+                        "missingMatchPolicy": "null",
+                    },
+                }
+            ],
+            "edges": [],
+        }
+    )
+    context = WorkflowExecutionContext(workflow=workflow, inputs={}, variables={"runtimeMode": "backtest"})
+    primary_row = {"symbol": "MES", "end": "2026-01-02T00:05:00Z", "close": 100.0}
+
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_feature_asof_join(
+            workflow.nodes[0],
+            {
+                "primary": {"data": {"featureRows": [primary_row]}},
+                "contextFeaturesList": [{"data": {"featureRows": []}}],
+            },
+            context,
+        )
+    )
+
+    assert output["data"]["featureRows"] == [primary_row]
+    assert output["stats"]["contextFrames"] == 1

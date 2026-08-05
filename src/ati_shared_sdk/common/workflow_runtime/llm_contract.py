@@ -256,7 +256,7 @@ def _workflow_rules() -> dict[str, Any]:
             "A feature ref is an exact case-sensitive materialized name, not a semantic label. Never add or replace a namespace unless that exact name is declared by the upstream node.",
             "Operand type, bar field, side, direction, combine, and operator are closed node-registry enums. A constant operand value is a declared JSON scalar: emit numeric thresholds as JSON numbers (never quoted strings), string states as strings, and booleans as booleans.",
             "For a direct feature.asof_join input, every custom Signal Rule feature ref must exactly match one of that ASOF node's config.outputFeatures values.",
-            "feature.asof_join context prefixes come from actual row timeframe values when prefixByTimeframe=true (for example 1d.); edge toInputAlias values such as daily are routing aliases and never feature namespaces.",
+            "feature.asof_join context prefixes come from actual row timeframe values when prefixByTimeframe=true (for example 1d. by default, or 1d__ when prefixSeparator='__'); edge toInputAlias values such as daily are routing aliases and never feature namespaces.",
             "Preserve existing user rules during migrations; default rule groups are used only when the target group is empty.",
             "For DSL v1/v2, combine=n_of_all requires integer minimumMatches>=1 and may declare unique must rule ids. Every enabled side-applicable rule counts toward minimumMatches; every applicable must rule must also pass and counts toward the threshold.",
             "minimumMatches and must are invalid with combine=all/any. must ids must resolve to enabled entryRules or exitRules, and minimumMatches must not exceed the applicable enabled rule count for either evaluated phase/side.",
@@ -264,7 +264,7 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "asofJoin": [
             "Use feature_asof_join.v1 with leftTime=end, rightTime=end, direction=backward, requireClosed=true, and a non-empty partitionBy such as [symbol].",
-            "Set prefixByTimeframe=true for multi-timeframe joins and declare outputFeatures as the exact downstream-visible names.",
+            "Set prefixByTimeframe=true for multi-timeframe joins; choose prefixLeading='tf_' and prefixSeparator='__' when downstream expressions require identifier-safe names, and declare outputFeatures as the exact downstream-visible names.",
             "Primary custom features remain unprefixed; context features use their actual timeframe prefix, for example 1d.close, 1d.ema50, and 1d.bullish_regime.",
             "When repairing an unknown Signal Rule ref, select an exact declared outputFeatures value or update the upstream producer and outputFeatures together; never guess a prefix.",
         ],
@@ -348,7 +348,7 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         },
         {
             "failure": "asof_edge_alias_used_as_feature_namespace",
-            "prevention": "Never use toInputAlias as a feature prefix. With prefixByTimeframe=true, use the actual context timeframe token such as 1d. and declare the exact names in outputFeatures.",
+            "prevention": "Never use toInputAlias as a feature prefix. With prefixByTimeframe=true, use the actual context timeframe token plus prefixSeparator, such as 1d. or 1d__, and declare the exact names in outputFeatures.",
         },
         {
             "failure": "dte_misused_as_bar_timeframe",
