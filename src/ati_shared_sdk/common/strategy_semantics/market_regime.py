@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right, insort
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from statistics import fmean, pstdev
@@ -689,14 +689,29 @@ def _bandwidth_series(values: Sequence[float | None], lookback: int) -> list[flo
 
 def _rolling_percentile_rank(values: Sequence[float | None], lookback: int) -> list[float | None]:
     output: list[float | None] = [None] * len(values)
-    for index in range(lookback - 1, len(values)):
-        window = values[index - lookback + 1 : index + 1]
-        if any(value is None for value in window):
+    if lookback <= 0:
+        return output
+    ordered: list[float] = []
+    missing = 0
+    for index, raw_value in enumerate(values):
+        if raw_value is None:
+            missing += 1
+        else:
+            insort(ordered, float(raw_value))
+        if index >= lookback:
+            expired = values[index - lookback]
+            if expired is None:
+                missing -= 1
+            else:
+                position = bisect_left(ordered, float(expired))
+                if position < len(ordered):
+                    ordered.pop(position)
+        if index < lookback - 1 or missing or raw_value is None:
             continue
-        current = float(window[-1])
-        lower = sum(1 for value in window if float(value) < current)
-        equal = sum(1 for value in window if float(value) == current)
-        output[index] = _clamp((lower + (0.5 * equal)) / len(window), 0.0, 1.0)
+        current = float(raw_value)
+        lower = bisect_left(ordered, current)
+        equal = bisect_right(ordered, current) - lower
+        output[index] = _clamp((lower + (0.5 * equal)) / lookback, 0.0, 1.0)
     return output
 
 
