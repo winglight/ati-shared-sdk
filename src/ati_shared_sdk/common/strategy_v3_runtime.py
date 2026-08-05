@@ -1,0 +1,156 @@
+"""Strict, shared compilation of authoritative Strategy v3 runtime specs."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any, Mapping
+
+from .schemas.strategy_spec import ExitEngineSpec
+
+
+_EE_TYPES_BY_SEMANTIC = {
+    "hard_stop.fixed_points": "hardStop",
+    "hard_stop.percent": "hardStop",
+    "hard_stop.atr_multiple": "hardStop",
+    "hard_stop.reference_price": "hardStop",
+    "max_unrealized_loss.points": "maxUnrealizedLoss",
+    "time_stop.not_profitable": "timeStop",
+    "time_stop.mfe_below_rr": "timeStop",
+    "time_stop.max_holding": "timeStop",
+    "take_profit.rr": "takeProfit",
+    "take_profit.percent": "takeProfit",
+    "partial_take_profit.rr_ladder": "partialTakeProfit",
+    "break_even.after_rr": "breakEven",
+    "trailing_stop.atr": "trailingStop",
+    "profit_giveback.percent": "profitGiveback",
+    "reverse_signal.reduce_then_close": "reverseSignal",
+    "trend_invalidation.close_confirmed": "trendInvalidation",
+}
+
+
+def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
+    if not raw:
+        return {
+            "schemaVersion": "strategy-risk-runtime.v3",
+            "enabled": True,
+            "rules": {"preEntry": [], "order": [], "position": [], "account": [], "global": []},
+        }
+    if raw.get("schemaVersion") != "strategy-risk-overlay.v3":
+        raise ValueError("Risk execution requires strategy-risk-overlay.v3.")
+    groups: dict[str, list[dict[str, Any]]] = {
+        "preEntry": [],
+        "order": [],
+        "position": [],
+        "account": [],
+        "global": [],
+    }
+    rows = raw.get("rules")
+    if not isinstance(rows, list):
+        raise ValueError("strategy-risk-overlay.v3 rules must be an array.")
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("strategy-risk-overlay.v3 contains a non-object rule.")
+        subject = str(row.get("subjectScope") or "")
+        phase = str(row.get("phase") or "")
+        if phase == "pre_trade" and subject == "order_intent":
+            scope = "order"
+        elif phase == "continuous" and subject == "position_group":
+            scope = "position"
+        elif subject == "strategy_portfolio":
+            scope = "preEntry" if phase == "pre_trade" else "position"
+        else:
+            raise ValueError(
+                "Unsupported Strategy v3 Risk execution binding: "
+                f"{subject or '<missing subjectScope>'}/{phase or '<missing phase>'}."
+            )
+        groups[scope].append(
+            {
+                "ruleId": row.get("ruleId"),
+                "type": row.get("ruleType"),
+                "enabled": True,
+                "action": row.get("action", "block"),
+                "hardConstraint": row.get("hardConstraint", True),
+                "params": copy.deepcopy(dict(row.get("params") or {})),
+            }
+        )
+    return {"schemaVersion": "strategy-risk-runtime.v3", "enabled": True, "rules": groups}
+
+
+def compile_strategy_v3_exit(raw: Mapping[str, Any], *, timeframe: str) -> ExitEngineSpec:
+    if not raw:
+        raw = {"schemaVersion": "strategy-exit-lifecycle.v3", "rules": []}
+    if raw.get("schemaVersion") != "strategy-exit-lifecycle.v3":
+        raise ValueError("Exit execution requires strategy-exit-lifecycle.v3.")
+    layers: dict[str, list[dict[str, Any]]] = {"risk": [], "profit": [], "state": []}
+    rows = raw.get("rules")
+    if not isinstance(rows, list):
+        raise ValueError("strategy-exit-lifecycle.v3 rules must be an array.")
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("strategy-exit-lifecycle.v3 contains a non-object rule.")
+        semantic = str(row.get("semantic") or "")
+        rule_type = _EE_TYPES_BY_SEMANTIC.get(semantic)
+        if rule_type is None:
+            raise ValueError(f"Unsupported Strategy v3 Exit semantic: {semantic or '<missing>'}.")
+        layer = str(row.get("layer") or "")
+        if layer not in layers:
+            raise ValueError(f"Unsupported Strategy v3 Exit layer: {layer or '<missing>'}.")
+        layers[layer].append(
+            {
+                "ruleId": row.get("ruleId"),
+                "layer": layer,
+                "type": rule_type,
+                "enabled": row.get("enabled", True),
+                "params": copy.deepcopy(dict(row.get("triggerParams") or {})),
+            }
+        )
+    return ExitEngineSpec.model_validate(
+        {
+            "schemaVersion": "ee.v2",
+            "enabled": True,
+            "mode": "strategy_first",
+            "strategyEESpec": {
+                "scope": "strategy_position",
+                "runtime": {
+                    "timeframe": timeframe,
+                    "evaluationFrequency": "on_bar_close",
+                    "priceSource": "last",
+                    "allowIntrabarRiskExit": True,
+                    "allowIntrabarProfitUpdate": False,
+                },
+                "layers": layers,
+                "arbitration": {
+                    "decisionPolicy": "highest_priority",
+                    "profitLayerMayOnlyTightenRisk": True,
+                    "oneCloseActionPerEvaluation": True,
+                },
+                "telemetry": {"emitDecisionTrace": True, "emitStateSnapshot": True},
+            },
+        }
+    )
+
+
+def compile_strategy_v3_order(raw: Mapping[str, Any]) -> dict[str, Any]:
+    if not raw:
+        return {"schemaVersion": "strategy-order-runtime.v3"}
+    if raw.get("schemaVersion") != "strategy-execution-preference.v3":
+        raise ValueError("Order execution requires strategy-execution-preference.v3.")
+    rows = raw.get("preferences")
+    if not isinstance(rows, list):
+        raise ValueError("strategy-execution-preference.v3 preferences must be an array.")
+    compiled: dict[str, Any] = {"schemaVersion": "strategy-order-runtime.v3"}
+    allowed_roots = {"defaults", "entry", "exit"}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("strategy-execution-preference.v3 contains a non-object preference.")
+        path = str(row.get("sourcePath") or "")
+        parts = path.split(".")
+        if len(parts) != 3 or parts[0] != "orderSpec" or parts[1] not in allowed_roots:
+            raise ValueError(f"Unsupported Strategy v3 Order preference path: {path or '<missing>'}.")
+        target = compiled.setdefault(parts[1], {})
+        if not isinstance(target, dict):
+            raise ValueError(f"Conflicting Strategy v3 Order preference path: {path}.")
+        if parts[2] in target:
+            raise ValueError(f"Duplicate Strategy v3 Order preference path: {path}.")
+        target[parts[2]] = copy.deepcopy(row.get("value"))
+    return compiled
