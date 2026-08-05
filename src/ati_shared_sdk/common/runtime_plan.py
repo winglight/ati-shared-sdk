@@ -57,10 +57,16 @@ def compile_strategy_runtime_plan(
             path="runtimeSemanticsSpec.statefulFeatureRuntime",
         )
     if semantics is not None:
-        if not normalized.risk_management_spec.enabled:
-            raise RuntimePlanCompilationError("Risk owner requires enabled riskManagementSpec.", code="workflow_semantic_owner_conflict", path="riskManagementSpec.enabled")
-        if normalized.exit_engine_spec is None or not normalized.exit_engine_spec.enabled:
-            raise RuntimePlanCompilationError("Exit owner requires enabled exitEngineSpec.", code="workflow_semantic_owner_conflict", path="exitEngineSpec.enabled")
+        # Strategy v3 carries its authoritative risk/exit ownership in
+        # strategyV3Projection.  riskManagementSpec/exitEngineSpec are legacy
+        # compiled shadows and are intentionally absent from Studio exports.
+        # Requiring those shadows here rejects an otherwise valid v3 workflow
+        # before the runner can resolve its effective runtime policy set.
+        if normalized.spec_layering_mode != "strategy_v3":
+            if not normalized.risk_management_spec.enabled:
+                raise RuntimePlanCompilationError("Risk owner requires enabled riskManagementSpec.", code="workflow_semantic_owner_conflict", path="riskManagementSpec.enabled")
+            if normalized.exit_engine_spec is None or not normalized.exit_engine_spec.enabled:
+                raise RuntimePlanCompilationError("Exit owner requires enabled exitEngineSpec.", code="workflow_semantic_owner_conflict", path="exitEngineSpec.enabled")
         for index, node in enumerate(enabled_nodes):
             if node.type.startswith("risk.") or node.type.startswith("exit."):
                 raise RuntimePlanCompilationError("Risk/exit nodes conflict with runtime Spec ownership.", code="workflow_semantic_owner_conflict", path=f"stageGraphSpec.nodes[{index}].type")
