@@ -172,6 +172,8 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     assert "why no executable Workflow" in contract["output"]["summaryContract"]["failure"]
     assert "workflowName" not in contract["output"]
     identity_rules = " ".join(contract["rules"]["identityAndVersioning"])
+    assert "Strategy is a UI display label only" in identity_rules
+    assert "top-level strategy property" in identity_rules
     assert "workflowId and name" in identity_rules
     assert "workflowName is context-only" in identity_rules
     assert "concise descriptive noun phrase" in identity_rules
