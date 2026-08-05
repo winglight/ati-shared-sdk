@@ -92,6 +92,8 @@ def test_market_bars_output_carries_symbol_and_timeframe_on_each_row() -> None:
 
     assert output["data"]["bars"][0]["symbol"] == "MNQ"
     assert output["data"]["bars"][0]["timeframe"] == "5m"
+    assert output["data"]["bars"][0]["end"] == "2026-07-28T04:05:00+00:00"
+    assert output["data"]["bars"][0]["is_closed"] is True
 
 
 def test_backtest_allows_empty_explicit_higher_timeframe_subscription_before_first_close() -> None:

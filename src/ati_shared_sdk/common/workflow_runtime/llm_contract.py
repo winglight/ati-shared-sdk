@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-05.2"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-05.3"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -42,8 +42,9 @@ def build_workflow_llm_contract(
                     },
                 },
                 "summary": "<single-line summary>",
-                "changeSummary": ["<single-line change>"],
             },
+            "requiredFields": ["workflow", "summary"],
+            "forbiddenFields": ["changeSummary", "patch"],
             "failureShape": {
                 "error": {
                     "code": "workflow_platform_capability_unsupported",
@@ -135,6 +136,12 @@ def build_workflow_llm_contract(
             "summaryContract": {
                 "required": normalized_operation in {"generate", "research_generate", "revise"},
                 "nonEmpty": True,
+                "field": "summary",
+                "acceptedAliases": [],
+                "aliasPolicy": (
+                    "Only the exact top-level string field summary satisfies this contract; "
+                    "changeSummary never substitutes for summary."
+                ),
                 "success": (
                     "Summarize what was generated and explicitly compare it with the original request: "
                     "state what was preserved, substituted, degraded, or omitted, and why."
@@ -214,6 +221,8 @@ def _workflow_rules() -> dict[str, Any]:
             "Graph Risk nodes own strategy-specific pre-entry signal gating, while Risk Spec owns account, portfolio, and deployment guardrails. These are distinct responsibilities when runtimeSemanticsSpec is absent.",
             "Use risk.trend_guardrails when the strategy requires higher-timeframe trend, regime, entry-location, or execution-quality confirmation. Connect the strategy decision_result to decision, connect each genuine higher-timeframe feature_set to the shared multi-connection features input, and route its decision_result downstream.",
             "Use risk.volatility_range_gate when the strategy should reject low-volatility compression or insufficient range expansion. Connect the incoming decision_result to decision, source.market_bars $.data.bars to bars, and route its decision_result downstream.",
+            "A matching feature_set object type is not sufficient for risk.trend_guardrails: every connected set must expose the node's canonical trend vocabulary. Do not connect arbitrary custom indicator packs or classifier outputs and assume their domain-specific names will be inferred.",
+            "Do not add a generic graph Risk node when regime-specific signal branches already enforce the same EMA, ADX, structure, regime, entry-location, or volatility condition. Redundant generic scoring changes the accepted strategy semantics and may turn a valid entry into HOLD.",
             "Chain every selected graph Risk node between the strategy decision node and execution.trade_signal_batch. Include only nodes supported by the strategy intent and available inputs; never add a decorative or disconnected Risk node.",
             "When runtimeSemanticsSpec is present, preserve its declared Risk/EE ownership and do not add conflicting enabled risk.* or exit.* graph nodes.",
         ],
@@ -264,6 +273,7 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "asofJoin": [
             "Use feature_asof_join.v1 with leftTime=end, rightTime=end, direction=backward, requireClosed=true, and a non-empty partitionBy such as [symbol].",
+            "Every upstream feature_set row entering this join must expose a non-null causal bar-close end field. source.market_bars, feature.indicator_pack, and feature.market_regime_classifier preserve this field; do not substitute timestamp for end or route an incompatible envelope.",
             "Set prefixByTimeframe=true for multi-timeframe joins; choose prefixLeading='tf_' and prefixSeparator='__' when downstream expressions require identifier-safe names, and declare outputFeatures as the exact downstream-visible names.",
             "Primary custom features remain unprefixed; context features use their actual timeframe prefix, for example 1d.close, 1d.ema50, and 1d.bullish_regime.",
             "When repairing an unknown Signal Rule ref, select an exact declared outputFeatures value or update the upstream producer and outputFeatures together; never guess a prefix.",
@@ -280,6 +290,16 @@ def _workflow_rules() -> dict[str, Any]:
             "Nodes merge by nodeId and edges by fromNodeId/toNodeId/toInputKey.",
             "Repair preserves strategy intent and changes only validator-listed errors plus required dependencies.",
             "Never replace a Workflow with a newly invented strategy during validation repair.",
+        ],
+        "strategyTimeframeCoverage": [
+            "Enumerate every timeframe explicitly required by the accepted Strategy Intent before constructing nodes.",
+            "Each required timeframe must have a source.market_bars subscription and a causal feature path to the consuming rule, join, classifier, or guardrail; never silently collapse a required 15m structure layer into 5m or 1h proxies.",
+            "A market-regime classifier has exactly one primary input; that is valid when it matches the intent's regime timeframe. Missing strategy timeframes are a graph-fidelity error, not a reason to add unrelated classifier inputs.",
+        ],
+        "conditionalRouting": [
+            "Any control.conditional_router requires workflowConfig.conditionalRoutingEnabled=true, stateful=true, and evaluationMode=stateful_bar so backtests and simulations select a route independently on every causal bar.",
+            "Connect the shared feature context into the Router, then connect Router $.data.context to each branch with a conditional edge on $.data.effectiveRouteKey.",
+            "Merge branch decisions with decision.route_merge and provide the same Router output as routeContext; do not invent route.signal_merge or compute branches unconditionally.",
         ],
     }
 

@@ -830,8 +830,24 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
             {"name": "max", "signature": "max(value, ...)"},
             {"name": "abs", "signature": "abs(value)"},
             {"name": "clamp", "signature": "clamp(value, minimum, maximum)"},
-            {"name": "highest", "signature": "highest(feature, lookback)"},
-            {"name": "lowest", "signature": "lowest(feature, lookback)"},
+            {
+                "name": "highest",
+                "signature": "highest(feature_name, positive_integer_literal)",
+                "arguments": (
+                    "The first argument must be an unindexed feature name such as high or bar.high; "
+                    "the second must be a positive integer literal. To exclude the current bar, offset "
+                    "the completed function result: highest(high, 5)[-1]. Never write highest(high[-1], 5)."
+                ),
+            },
+            {
+                "name": "lowest",
+                "signature": "lowest(feature_name, positive_integer_literal)",
+                "arguments": (
+                    "The first argument must be an unindexed feature name such as low or bar.low; "
+                    "the second must be a positive integer literal. To exclude the current bar, offset "
+                    "the completed function result: lowest(low, 5)[-1]. Never write lowest(low[-1], 5)."
+                ),
+            },
         ],
         "historySyntax": "feature[-N]",
         "causality": "Only current and prior values are allowed; positive/future offsets are not supported.",
@@ -839,6 +855,8 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
             {"name": "typicalPrice", "expression": "(high + low + close) / 3"},
             {"name": "candleRange", "expression": "high - low"},
             {"name": "breakout", "expression": "close >= highest(high, 20)"},
+            {"name": "priorSwingHigh", "expression": "highest(high, 5)[-1]"},
+            {"name": "priorSwingLow", "expression": "lowest(low, 5)[-1]"},
         ],
     }
 

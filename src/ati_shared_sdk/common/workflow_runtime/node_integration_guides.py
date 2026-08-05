@@ -61,12 +61,16 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
         "upstreamSteps": [
             "Connect the strategy decision output to decision using the full decision envelope ($).",
             "Connect genuinely different higher-timeframe feature_set producers to the same multi-connection features input.",
+            "Use this generic scorer only when every connected feature set exposes its canonical trend vocabulary (trend, trendBias, bias, direction, or the documented generic HMA/EMA fields). A custom indicator pack or market-regime classifier is not automatically compatible merely because it is a feature_set.",
+            "Do not add this node when the upstream signal rules already enforce the accepted higher-timeframe EMA, ADX, structure, regime, and entry-location conditions; a second generic scorer changes strategy semantics and can suppress valid entries.",
             "Do not model an edge as feature_set[]; array aggregation is a runtime concern expressed by allowMultiple.",
             "Inputs are graph edges. They are not fields under config and are not restored by a config template.",
         ],
         "upstreamStepsZh": [
             "将策略决策输出通过完整 decision envelope（$）连接到 decision。",
             "需要多周期确认时，将确实不同的高周期 feature_set 输出也连接到同一个可多连 features 输入。",
+            "只有每个输入特征集都提供该通用评分器支持的标准趋势字段时才使用本节点；自定义指标包或市场状态分类器并不会仅因类型是 feature_set 就自动兼容。",
+            "若上游信号规则已执行高周期 EMA、ADX、结构、市场状态与入场位置条件，不要再添加本通用评分器；重复评分会改变策略语义并可能吞掉有效信号。",
             "不要将单条边定义成 feature_set[]；数组聚合是由 allowMultiple 表达的运行时行为。",
             "这些输入是图连线，不是 config 下的字段，也不能通过 config 模板恢复。",
         ],
@@ -87,14 +91,18 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
             "下游决策节点还必须包含引用该输入 alias 的规则。"
         ),
         "upstreamSteps": [
-            "Fan out the existing primary market-bars source to the primary input; do not duplicate the subscription.",
+            "Choose primary from the timeframe that the accepted strategy intent assigns to regime classification, then fan out that existing market-bars source; one primary input is valid and required.",
             "Connect only genuinely different, closed higher-timeframe market-bars sources to contextFeatures.",
             "Use $.data.bars for every market-bars edge. The classifier computes ATR, ADX, efficiency and volatility internally.",
+            "Keep enough source history for both classifier warmup and a usable evaluation window; requiredWarmup bars alone produce no representative classified sample.",
+            "Every source.market_bars output must carry timestamp, causal bar-close end, timeframe, symbol, and closed state so classifier output can enter feature.asof_join without losing its clock.",
         ],
         "upstreamStepsZh": [
             "将现有主周期行情源同时连接到 primary，不要重复创建相同订阅。",
             "仅将确实不同且已收盘的高周期行情源连接到 contextFeatures。",
             "所有行情边使用 $.data.bars；ATR、ADX、效率和波动率由节点内部计算。",
+            "行情历史必须同时覆盖 classifier warmup 与可用评估窗口；只有 requiredWarmup 数量的 bars 不能形成有代表性的分类样本。",
+            "每个 source.market_bars 输出必须包含 timestamp、因果收盘时间 end、timeframe、symbol 与收盘状态，确保 classifier 输出可继续进入 feature.asof_join。",
         ],
         "outputFields": [
             {"name": "marketRegime", "type": "enum", "values": ["RANGE_LOW_VOL", "TREND_LOW_VOL", "RANGE_HIGH_VOL", "TREND_HIGH_VOL", "UNKNOWN"]},
