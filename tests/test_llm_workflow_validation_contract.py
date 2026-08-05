@@ -111,7 +111,8 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     )
 
     assert "summaryContract" in prompt
-    assert "非空顶层 summary" in prompt
+    assert "非空顶层字符串字段 summary" in prompt
+    assert "changeSummary 不能替代 summary" in prompt
     assert "保留、替代、降级或舍弃" in prompt
     assert "失败时说明阻塞原因" in prompt
 
@@ -167,7 +168,13 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     assert contract["output"]["shape"]["workflow"]
     assert contract["output"]["shape"]["workflow"]["workflowId"] == "wf-test"
     assert contract["output"]["shape"]["workflow"]["name"] == "Test"
+    assert contract["output"]["requiredFields"] == ["workflow", "summary"]
+    assert contract["output"]["forbiddenFields"] == ["changeSummary", "patch"]
+    assert "changeSummary" not in contract["output"]["shape"]
     assert contract["output"]["summaryContract"]["required"] is True
+    assert contract["output"]["summaryContract"]["field"] == "summary"
+    assert contract["output"]["summaryContract"]["acceptedAliases"] == []
+    assert "changeSummary never substitutes" in contract["output"]["summaryContract"]["aliasPolicy"]
     assert "original request" in contract["output"]["summaryContract"]["success"]
     assert "why no executable Workflow" in contract["output"]["summaryContract"]["failure"]
     assert "workflowName" not in contract["output"]

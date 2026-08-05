@@ -2450,14 +2450,17 @@ class StrategyStudioWorkflowEngine:
                             severity="error", path=f"nodes[{index}].config.routes[{route_index}].when",
                             message=str(exc), code="conditional_router_condition_invalid", nodeId=node.node_id,
                         ))
-                position_routing = node.config.get("positionRouting") if isinstance(node.config.get("positionRouting"), Mapping) else {}
-                if position_routing.get("ownership") == "entry_fill_route" and (
+                if (
                     workflow.workflow_config.stateful is not True
                     or workflow.workflow_config.evaluation_mode != "stateful_bar"
                 ):
                     issues.append(StrategyStudioWorkflowValidationIssue(
                         severity="error", path="workflowConfig.evaluationMode",
-                        message="entry_fill_route ownership requires workflowConfig.stateful=true and evaluationMode=stateful_bar.",
+                        message=(
+                            "Conditional Router requires workflowConfig.stateful=true and "
+                            "evaluationMode=stateful_bar so backtests and simulations route each causal bar "
+                            "instead of selecting one route for an entire vectorized batch."
+                        ),
                         code="conditional_router_stateful_runtime_required", nodeId=node.node_id,
                     ))
             if node.type == "decision.route_merge" and node.config.get("version") != "route_merge.v1":
@@ -4101,7 +4104,11 @@ class StrategyStudioWorkflowEngine:
         )
         configured_lookback = max(_coerce_int(config.get("lookbackBars"), default=720), 50)
         required_lookback = self._required_lookback_for_node(context.workflow, node.node_id)
-        lookback_bars = max(configured_lookback, required_lookback)
+        # ``lookbackBars`` is the usable evaluation window requested by the
+        # workflow.  Downstream indicators/classifiers additionally need their
+        # causal warmup history; treating the two values as interchangeable can
+        # leave a classifier with no post-warmup rows at all.
+        lookback_bars = configured_lookback + required_lookback
         end = datetime.now(UTC)
         interval_seconds = _interval_seconds(timeframe)
         runtime_mode = str(
@@ -4183,7 +4190,7 @@ class StrategyStudioWorkflowEngine:
                 interval_seconds=interval_seconds,
                 now=end,
             )
-            if api_current and len(api_result) >= required_lookback:
+            if api_current and len(api_result) >= lookback_bars:
                 return {
                     "symbol": symbol,
                     "timeframe": timeframe,
@@ -4209,7 +4216,7 @@ class StrategyStudioWorkflowEngine:
             interval_seconds=interval_seconds,
             now=end,
         )
-        if local_current and len(local_result) >= required_lookback:
+        if local_current and len(local_result) >= lookback_bars:
             return {
                 "symbol": symbol,
                 "timeframe": timeframe,
@@ -4227,7 +4234,7 @@ class StrategyStudioWorkflowEngine:
             timeframe=timeframe,
             start=start,
             end=end,
-            required_lookback=required_lookback,
+            required_lookback=lookback_bars,
             interval_seconds=interval_seconds,
             source="ib",
         )
@@ -4239,9 +4246,9 @@ class StrategyStudioWorkflowEngine:
             interval_seconds=interval_seconds,
             now=end,
         )
-        if len(api_result) < required_lookback or not api_current:
+        if len(api_result) < lookback_bars or not api_current:
             raise RuntimeError(
-                f"Market bars are insufficient for workflow execution: required {required_lookback}, got {len(api_result)}."
+                f"Market bars are insufficient for workflow execution: required {lookback_bars}, got {len(api_result)}."
             )
         return {
             "symbol": symbol,
@@ -4256,12 +4263,25 @@ class StrategyStudioWorkflowEngine:
     def _build_market_bars_output(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         symbol = payload.get("symbol")
         timeframe = payload.get("timeframe")
+        interval_seconds = _interval_seconds(str(timeframe or "5m"))
         bars = _sort_bars_chronologically(
             [
                 {
                     **dict(item),
                     **({"symbol": symbol} if symbol and not item.get("symbol") else {}),
                     **({"timeframe": timeframe} if timeframe and not item.get("timeframe") else {}),
+                    **(
+                        {"end": end_at.astimezone(UTC).isoformat()}
+                        if not item.get("end")
+                        and (
+                            start_at := _parse_timestamp(
+                                item.get("timestamp") or item.get("time") or item.get("start")
+                            )
+                        )
+                        and (end_at := start_at + timedelta(seconds=interval_seconds))
+                        else {}
+                    ),
+                    **({"is_closed": True} if "is_closed" not in item and "isClosed" not in item else {}),
                 }
                 for item in payload.get("bars", [])
                 if isinstance(item, Mapping)
