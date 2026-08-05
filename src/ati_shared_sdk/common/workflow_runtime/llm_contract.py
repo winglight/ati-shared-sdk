@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-03.1"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-05.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -49,7 +49,7 @@ def build_workflow_llm_contract(
                     "code": "workflow_platform_capability_unsupported",
                     "message": "<why no Studio-supported symbol/timeframe pair can be used>",
                 },
-                "summary": "<single-line summary>",
+                "summary": "<single-line explanation of why generation failed>",
             },
             "workflowMode": "new_core_graph",
         },
@@ -72,7 +72,8 @@ def build_workflow_llm_contract(
                 "error": {
                     "code": "workflow_platform_capability_unsupported",
                     "message": "<why no Studio-supported symbol/timeframe pair can be used>",
-                }
+                },
+                "summary": "<single-line explanation of why generation failed>",
             },
             "workflowMode": "new_research_workflow",
         },
@@ -129,6 +130,18 @@ def build_workflow_llm_contract(
             "codeFence": False,
             "naturalLanguageWrapper": False,
             "strings": "single-line; escape JSON characters normally",
+            "summaryContract": {
+                "required": normalized_operation in {"generate", "research_generate", "revise"},
+                "nonEmpty": True,
+                "success": (
+                    "Summarize what was generated and explicitly compare it with the original request: "
+                    "state what was preserved, substituted, degraded, or omitted, and why."
+                ),
+                "failure": (
+                    "Explain why no executable Workflow could be generated and identify the blocking "
+                    "original requirement or unavailable platform capability."
+                ),
+            },
             **output_contracts[normalized_operation],
         },
         "workflowSchema": dict(workflow_schema or {}),

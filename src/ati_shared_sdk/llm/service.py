@@ -344,6 +344,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 {{attachment_context_hint}}
 
 执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+无论成功或失败，都必须按附件的 summaryContract 输出非空顶层 summary；成功时说明生成结果及对原始要求的保留、替代、降级或舍弃，失败时说明阻塞原因。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -1960,6 +1961,15 @@ def apply_attachment_governed_prompt(
         f"附件说明：\n{attachment_hint}\n\n"
         f"执行 `{contract_name}`。该附件是生成规则、约束和输出格式的唯一权威来源；"
         "其他附件只提供任务事实。"
+        + (
+            "无论成功或失败，都必须按附件的 summaryContract 输出非空顶层 summary；"
+            "成功时说明生成结果及对原始要求的保留、替代、降级或舍弃，失败时说明阻塞原因。"
+            if normalized_module in {
+                "agents_strategy_studio_v2_workflow_generation",
+                "strategy_research_workflow",
+            }
+            else ""
+        )
     )
 
 
@@ -2666,8 +2676,10 @@ def _is_non_content_stream_event(event: Mapping[str, Any]) -> bool:
 
 def _is_openai_compatible_provider(provider: str | None) -> bool:
     return str(provider or "").strip().lower().replace("-", "_") in {
+        "deepseek",
         "openai",
         "openai_compatible",
+        "openrouter",
     }
 
 

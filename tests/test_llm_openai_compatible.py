@@ -36,6 +36,37 @@ def test_openai_compatible_base_url_resolves_standard_endpoints() -> None:
     )
 
 
+def test_deepseek_and_openrouter_use_openai_compatible_endpoints() -> None:
+    assert (
+        _resolve_upstream_chat_url(
+            "https://api.deepseek.com/v1",
+            provider="deepseek",
+        )
+        == "https://api.deepseek.com/v1/chat/completions"
+    )
+    assert (
+        _resolve_upstream_health_url(
+            "https://api.deepseek.com/v1",
+            provider="deepseek",
+        )
+        == "https://api.deepseek.com/v1/models"
+    )
+    assert (
+        _resolve_upstream_chat_url(
+            "https://openrouter.ai/api/v1",
+            provider="openrouter",
+        )
+        == "https://openrouter.ai/api/v1/chat/completions"
+    )
+    assert (
+        _resolve_upstream_health_url(
+            "https://openrouter.ai/api/v1",
+            provider="openrouter",
+        )
+        == "https://openrouter.ai/api/v1/models"
+    )
+
+
 def test_openai_compatible_full_chat_url_is_not_duplicated() -> None:
     assert (
         _resolve_upstream_chat_url(
