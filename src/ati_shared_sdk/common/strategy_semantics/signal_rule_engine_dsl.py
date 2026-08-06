@@ -548,6 +548,7 @@ def evaluate_signal_rule_engine_vectorized(
     parameters: Mapping[str, Any] | None = None,
     runtime_mode: str = "backtest",
     node_id: str | None = None,
+    compiled: CompiledSignalRuleEngine | None = None,
 ) -> SignalRuleEngineEvaluation:
     if config.get("version") == DSL_V3_VERSION:
         _fail(
@@ -568,7 +569,11 @@ def evaluate_signal_rule_engine_vectorized(
             node_id=node_id,
         )
     available_features = {key for row in rows for key in row.keys()}
-    compiled = compile_signal_rule_engine_config(config, available_features=available_features, node_id=node_id)
+    compiled = compiled or compile_signal_rule_engine_config(
+        config,
+        available_features=available_features,
+        node_id=node_id,
+    )
     params = parameters or {}
     signals: list[dict[str, Any]] = []
     trace_rules: dict[str, Any] = {}
@@ -683,6 +688,7 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
     parameters: Mapping[str, Any] | None = None,
     runtime_mode: str = "backtest",
     node_id: str | None = None,
+    compiled: CompiledSignalRuleEngine | None = None,
 ) -> SignalRuleEngineEvaluation:
     if config.get("version") != DSL_V3_VERSION:
         _fail(
@@ -696,7 +702,11 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
         for alias, rows in feature_sets.items()
     }
     available = {key for rows in rows_by_alias.values() for row in rows for key in row}
-    compiled = compile_signal_rule_engine_config(config, available_features=available, node_id=node_id)
+    compiled = compiled or compile_signal_rule_engine_config(
+        config,
+        available_features=available,
+        node_id=node_id,
+    )
     anchor_alias = str(config.get("anchorInput") or "").strip()
     anchor_rows = rows_by_alias.get(anchor_alias)
     if not anchor_rows:

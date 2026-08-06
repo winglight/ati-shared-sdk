@@ -1664,6 +1664,8 @@ class StrategyStudioWorkflowEngine:
             or "in_process"
         ).strip().lower()
         self._node_cache: dict[str, dict[str, Any]] = {}
+        self._compiled_state_machine_cache: dict[str, Any] = {}
+        self._compiled_signal_rule_cache: dict[str, Any] = {}
         self._definitions: dict[str, StrategyStudioNodeDefinition] = {
             "input.market_bars": StrategyStudioNodeDefinition(
                 nodeType="input.market_bars",
@@ -3727,10 +3729,15 @@ class StrategyStudioWorkflowEngine:
         inputs: Mapping[str, Any] | None = None,
         variables: Mapping[str, Any] | None = None,
         run_id: str | None = None,
+        validate_workflow: bool = True,
+        emit_events: bool = True,
+        precomputed_node_outputs: Mapping[str, Any] | None = None,
+        stop_before_node_types: frozenset[str] | None = None,
+        trusted_internal_replay: bool = False,
     ) -> StrategyStudioWorkflowRunState:
         run_id = run_id or f"workflow-run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}-{uuid4().hex[:6]}"
         started_at = datetime.now(UTC).isoformat()
-        issues = self.validate(workflow)
+        issues = self.validate(workflow) if validate_workflow else []
         hard_errors = [item for item in issues if item.severity == "error"]
         if hard_errors:
             return StrategyStudioWorkflowRunState(
@@ -3757,8 +3764,9 @@ class StrategyStudioWorkflowEngine:
             market_data_client=self._market_data_client,
             workflow_resolver=self._workflow_resolver,
             run_recorder=self._run_recorder,
-            event_emitter=self._event_emitter,
+            event_emitter=self._event_emitter if emit_events else None,
         )
+        runtime_precomputed_outputs = dict(precomputed_node_outputs or {})
         outputs: dict[str, Any] = {}
         node_runs: list[StrategyStudioWorkflowNodeRun] = []
         edges_by_target: dict[str, list[Any]] = defaultdict(list)
@@ -3773,6 +3781,8 @@ class StrategyStudioWorkflowEngine:
         self._emit_event(context, {"runId": run_id, "workflowId": workflow.workflow_id, "kind": "run_started", "status": "running"})
         for node_id in order:
             node = nodes_by_id[node_id]
+            if stop_before_node_types and node.type in stop_before_node_types:
+                break
             if not node.enabled:
                 skipped_node_ids.add(node.node_id)
                 skipped_time = datetime.now(UTC).isoformat()
@@ -3792,6 +3802,9 @@ class StrategyStudioWorkflowEngine:
                         finishedAt=skipped_time,
                     )
                 )
+                continue
+            if node.node_id in runtime_precomputed_outputs:
+                outputs[node.node_id] = runtime_precomputed_outputs[node.node_id]
                 continue
             executor = self._executors[node.type]
             incoming_edges = edges_by_target.get(node.node_id, [])
@@ -3886,7 +3899,7 @@ class StrategyStudioWorkflowEngine:
                         {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_cache_hit", "status": "running", "timestamp": datetime.now(UTC).isoformat()},
                     )
                 else:
-                    if node.type in self._framework_nodes:
+                    if node.type in self._framework_nodes and not trusted_internal_replay:
                         output = await self._framework_nodes[node.type].run(
                             self._build_node_context(
                                 run_id=run_id,
@@ -3911,8 +3924,9 @@ class StrategyStudioWorkflowEngine:
                     "cacheHit": cache_hit,
                     "streamEvents": stream_events,
                     "inputKeys": sorted(resolved_inputs.keys()),
-                    "explain": self._build_explain_summary(output),
                 }
+                if not trusted_internal_replay:
+                    metrics["explain"] = self._build_explain_summary(output)
                 self._emit_event(
                     context,
                     {"runId": run_id, "workflowId": workflow.workflow_id, "nodeId": node.node_id, "nodeType": node.type, "kind": "node_completed", "status": "completed", "timestamp": finished_at.isoformat(), "metrics": metrics},
@@ -5025,12 +5039,42 @@ class StrategyStudioWorkflowEngine:
             **(context.variables if isinstance(context.variables, Mapping) else {}),
             **(node.config.get("parameters") if isinstance(node.config.get("parameters"), Mapping) else {}),
         }
+        feature_sets = (
+            {
+                str(alias): self._extract_feature_rows(payload)
+                for alias, payload in features_by_alias.items()
+            }
+            if is_v3
+            else None
+        )
+        available_features = (
+            {key for rows in (feature_sets or {}).values() for row in rows for key in row}
+            if is_v3
+            else {key for row in feature_rows for key in row}
+        )
+        compile_key = hashlib.sha256(
+            json.dumps(
+                {
+                    "config": node.config,
+                    "availableFeatures": sorted(available_features),
+                    "nodeId": node.node_id,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        compiled_signal_rules = self._compiled_signal_rule_cache.get(compile_key)
+        if compiled_signal_rules is None:
+            compiled_signal_rules = compile_signal_rule_engine_config(
+                node.config,
+                available_features=available_features,
+                node_id=node.node_id,
+            )
+            self._compiled_signal_rule_cache[compile_key] = compiled_signal_rules
         if is_v3:
             evaluation = evaluate_signal_rule_engine_feature_sets_vectorized(
-                {
-                    str(alias): self._extract_feature_rows(payload)
-                    for alias, payload in features_by_alias.items()
-                },
+                feature_sets or {},
                 bars,
                 node.config,
                 symbol=str(latest.get("symbol") or ""),
@@ -5038,6 +5082,7 @@ class StrategyStudioWorkflowEngine:
                 parameters=parameters,
                 runtime_mode=runtime_mode,
                 node_id=node.node_id,
+                compiled=compiled_signal_rules,
             )
         else:
             evaluation = evaluate_signal_rule_engine_vectorized(
@@ -5049,6 +5094,7 @@ class StrategyStudioWorkflowEngine:
                 parameters=parameters,
                 runtime_mode=runtime_mode,
                 node_id=node.node_id,
+                compiled=compiled_signal_rules,
             )
         latest_feature = evaluation.feature_rows[-1] if evaluation.feature_rows else latest
         if contract_identity:
@@ -5093,15 +5139,33 @@ class StrategyStudioWorkflowEngine:
             raise RuntimeError("feature.state_machine requires non-empty featureRows.")
         checkpoints = context.variables.get("stateMachineCheckpoints")
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
-        result = scan_state_machine(feature_rows, node.config, checkpoints=checkpoint_for_node)
+        compile_key = hashlib.sha256(
+            json.dumps(node.config, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        compiled_program = self._compiled_state_machine_cache.get(compile_key)
+        if compiled_program is None:
+            compiled_program = compile_state_machine_config(node.config)
+            self._compiled_state_machine_cache[compile_key] = compiled_program
+        result = scan_state_machine(feature_rows, compiled_program, checkpoints=checkpoint_for_node)
         latest = dict(result.feature_rows[-1]) if result.feature_rows else {}
+        output_feature_rows = list(result.feature_rows)
+        if bool(context.variables.get("__statefulIncrementalReplay__")) and output_feature_rows:
+            previous_rows = context.variables.get("stateMachinePreviousRows")
+            previous_row = previous_rows.get(node.node_id) if isinstance(previous_rows, Mapping) else None
+            if isinstance(previous_row, Mapping):
+                # Incremental replay advances the machine with only the new bar.
+                # Preserve one prior emitted row for downstream crossover rules
+                # without feeding that row through the state machine twice.
+                output_feature_rows = [dict(previous_row), *output_feature_rows]
         bars = self._extract_bars_rows(features) or [dict(row) for row in feature_rows]
+        if len(output_feature_rows) != len(bars):
+            bars = [dict(row) for row in output_feature_rows]
         return {
             "type": "feature_set",
             "data": {
                 "latest": latest,
-                "featureRows": result.feature_rows,
-                "rows": len(result.feature_rows),
+                "featureRows": output_feature_rows,
+                "rows": len(output_feature_rows),
                 "symbol": latest.get("symbol"),
             },
             "meta": {
@@ -5111,7 +5175,11 @@ class StrategyStudioWorkflowEngine:
             },
             "trace": {"transitions": result.transition_trace},
             "artifacts": {"bars": bars, "stateMachineCheckpoints": result.checkpoints},
-            "stats": {"rows": len(result.feature_rows), "transitions": len(result.transition_trace)},
+            "stats": {
+                "rows": len(output_feature_rows),
+                "processedRows": len(result.feature_rows),
+                "transitions": len(result.transition_trace),
+            },
         }
 
     async def _execute_feature_asof_join(
