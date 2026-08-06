@@ -13,6 +13,7 @@ from .strategy_semantics.signal_rule_engine_dsl import (
 )
 from .strategy_semantics.state_machine import compile_state_machine_config
 from .strategy_semantics.market_regime import compile_market_regime_config
+from .workflow_runtime.signal_feature_contract import FIXED_SIGNAL_FEATURES_BY_NODE_TYPE
 
 
 CAPABILITY_BY_NODE_VERSION = {
@@ -74,7 +75,10 @@ def compile_strategy_runtime_plan(
     signal_rules: dict[str, Any] = {}
     feature_catalog = set(DEFAULT_SIGNAL_RULE_FEATURES)
     for node in enabled_nodes:
-        if node.type == "feature.indicator_pack":
+        fixed_features = FIXED_SIGNAL_FEATURES_BY_NODE_TYPE.get(node.type)
+        if fixed_features is not None:
+            feature_catalog.update(fixed_features)
+        elif node.type == "feature.indicator_pack":
             feature_catalog.update(_declared_indicator_features(node.config))
         elif node.type == "feature.state_machine":
             feature_catalog.update(str(key) for key in (node.config.get("exports") or {}))

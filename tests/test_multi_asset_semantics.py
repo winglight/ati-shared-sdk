@@ -7,6 +7,9 @@ from ati_shared_sdk.common.strategy_semantics import (
     compute_rolling_statistics,
     compute_synthetic_spread,
 )
+from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import (
+    evaluate_signal_rule_engine_vectorized,
+)
 
 
 def _row(event_time: str, available_at: str, close: str) -> dict[str, str]:
@@ -49,6 +52,8 @@ def test_multi_asset_alignment_obeys_event_and_available_clock() -> None:
     assert aligned[0]["inputs"]["mes"] is None
     assert aligned[0]["missingAliases"] == ["mes"]
     assert aligned[1]["inputs"]["mes"]["close"] == "51"
+    assert aligned[1]["close"] == "102"
+    assert aligned[1]["eventTime"] == "2026-08-02T00:10:00Z"
 
 
 def test_multi_asset_alignment_rejects_stale_or_forward_data() -> None:
@@ -120,3 +125,70 @@ def test_synthetic_spread_rejects_binary_float_inputs() -> None:
                 ],
             },
         )
+
+
+def test_spread_signal_preserves_anchor_clock_and_executable_price() -> None:
+    aligned = causal_multi_asset_align(
+        {
+            "mes": [
+                {
+                    **_row("2026-05-21T00:00:00Z", "2026-05-22T00:00:00Z", "7525"),
+                    "symbol": "MES",
+                    "timeframe": "1d",
+                }
+            ],
+            "vx": [_row("2026-05-21T00:00:00Z", "2026-05-22T00:00:00Z", "21.7")],
+        },
+        config=_align_config(
+            anchorInput="mes",
+            freshnessLimitSeconds={},
+            onMissing="error",
+        ),
+    )
+    spread = compute_synthetic_spread(
+        aligned,
+        config={
+            "version": "feature_synthetic_spread.v1",
+            "legs": [
+                {"inputAlias": "mes", "priceField": "close", "weightDecimal": "1"},
+                {"inputAlias": "vx", "priceField": "close", "weightDecimal": "1"},
+            ],
+        },
+    )
+    statistics = compute_rolling_statistics(
+        spread,
+        config={
+            "version": "feature_rolling_statistics.v1",
+            "valueField": "spreadDecimal",
+            "window": 2,
+            "minimumPeriods": 2,
+        },
+    )
+    statistics[0]["zScoreDecimal"] = "1.25"
+
+    evaluation = evaluate_signal_rule_engine_vectorized(
+        statistics,
+        statistics,
+        {
+            "version": "signal_rule_engine.dsl.v2",
+            "direction": "short_only",
+            "combine": "all",
+            "entryRules": [
+                {
+                    "id": "short_above_one",
+                    "left": {"type": "feature", "ref": "zScoreDecimal"},
+                    "operator": "gt",
+                    "right": {"type": "constant", "value": 1},
+                }
+            ],
+            "exitRules": [],
+        },
+        symbol="MES",
+        timeframe="1d",
+        runtime_mode="backtest",
+    )
+
+    assert evaluation.signals[0]["timestamp"] == "2026-05-21T00:00:00+00:00"
+    assert evaluation.signals[0]["symbol"] == "MES"
+    assert evaluation.signals[0]["timeframe"] == "1d"
+    assert evaluation.signals[0]["price"] == 7525.0

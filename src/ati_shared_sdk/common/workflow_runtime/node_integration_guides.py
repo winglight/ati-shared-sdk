@@ -142,12 +142,16 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
                 },
                 "customizationSteps": [
                     "Edit the regime featureSets group in Signal Rule Engine; do not place these refs in another input alias.",
+                    "Every DSL v3 feature set must have exactly the anchor row count, timestamps, and symbol. If regime uses a higher timeframe, causally ASOF-join or broadcast its fields onto the entry rows; never feed raw higher-timeframe classifier/router rows as a second feature set.",
+                    "When control.conditional_router plus decision.route_merge already selects the active branch, keep router output on routeContext/conditional edges and do not duplicate it as signal_rule_engine.features.",
                     "For a range strategy, replace directionalityState TREND with RANGE and remove directional UP/DOWN rules if they are not part of the strategy.",
                     "Use volatilityState or marketRegime to include or exclude high-volatility entries. UNKNOWN should normally remain blocked.",
                     "Keep at least one enabled entry or exit rule in every connected feature-set group.",
                 ],
                 "customizationStepsZh": [
                     "在 Signal Rule Engine 的 regime featureSets 分组中修改规则；不要在其他输入 alias 中引用这些字段。",
+                    "DSL v3 的每个 feature set 必须与 anchor 的行数、时间戳和 symbol 完全一致。若 regime 使用更高周期，必须先通过因果 ASOF join/broadcast 映射到入场行；禁止把原始高周期 classifier/router 行直接作为第二个 feature set。",
+                    "若 control.conditional_router 与 decision.route_merge 已负责选择有效分支，router 输出只能用于 routeContext/条件边，不要重复接入 signal_rule_engine.features。",
                     "震荡策略可将 directionalityState 的 TREND 改为 RANGE；若策略不要求方向则移除 UP/DOWN 条件。",
                     "使用 volatilityState 或 marketRegime 控制高波动入场；通常应继续阻止 UNKNOWN。",
                     "每个已连接的 feature-set 分组至少保留一条启用的入场或出场规则。",

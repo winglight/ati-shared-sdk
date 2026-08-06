@@ -383,7 +383,16 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "allowMultiple": True,
             "maxConnections": 8,
             "summary": "Signal rule engine should normally receive the full feature envelope.",
-        }
+        },
+        "routeContext": {
+            "expectedObjectTypes": ["route_context"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": (
+                "Optional conditional-router control input. It selects whether this branch runs "
+                "but is never evaluated as a row-aligned Signal Rule DSL feature set."
+            ),
+        },
     },
     "decision.ee_signal_engine": {
         "features": {

@@ -175,6 +175,11 @@ def causal_multi_asset_align(
             continue
         output.append(
             {
+                # This row is evaluated on the anchor observation's clock.
+                # Preserve its canonical bar fields at the top level so
+                # downstream decisions retain timestamp, symbol, timeframe,
+                # and executable price alongside the nested leg payloads.
+                **anchor_row,
                 "eventTime": anchor_row.get(event_field),
                 "availableAt": anchor_row.get(available_field),
                 "anchorAlias": anchor_alias,

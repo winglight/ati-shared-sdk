@@ -266,6 +266,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "ema",
                                     "session_vwap",
                                     "weighted_quadratic_regression",
+                                    "decimal_scale",
                                 ],
                             },
                             "inputs": {
@@ -306,6 +307,10 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "thrBase": {"type": "number"},
                                     "thrStep": {"type": "number"},
                                     "thresholdArms": {"type": "integer", "minimum": 1},
+                                    "multiplierDecimal": {
+                                        "type": "string",
+                                        "pattern": "^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)$",
+                                    },
                                 },
                             },
                             "outputs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
@@ -638,7 +643,8 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
         title="Signal Rule Engine",
         category="decision",
         description="Output decision_result and historical signal rows from feature_set using the Signal Rule DSL.",
-        inputKeys=["features"],
+        inputKeys=["features", "routeContext"],
+        optionalInputKeys=["routeContext"],
         configSchema={
             "required": ["version"],
             "properties": {
