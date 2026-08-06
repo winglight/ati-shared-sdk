@@ -12,6 +12,7 @@ import json
 import math
 import os
 import traceback
+from decimal import Decimal, InvalidOperation
 from types import CodeType
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
@@ -1844,7 +1845,8 @@ class StrategyStudioWorkflowEngine:
                 title="Signal Rule Engine",
                 category="decision",
                 description="Output decision_result from feature_set and rule configuration.",
-                inputKeys=["features"],
+                inputKeys=["features", "routeContext"],
+                optionalInputKeys=["routeContext"],
                 configSchema={
                     "required": ["version"],
                     "properties": {
@@ -3508,6 +3510,82 @@ class StrategyStudioWorkflowEngine:
                 node.type == "decision.signal_rule_engine"
                 and node.config.get("version") == DSL_V3_VERSION
             ):
+                feature_edges = [
+                    edge
+                    for edge in workflow.edges
+                    if edge.to_node_id == node.node_id
+                    and edge.to_input_key == "features"
+                ]
+
+                def row_clock(node_id: str, seen: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+                    if node_id in seen:
+                        return None
+                    source = nodes_by_id.get(node_id)
+                    if source is None:
+                        return None
+                    if source.type in {"source.market_bars", "input.market_bars"}:
+                        symbol = str(source.config.get("symbol") or "").strip().upper()
+                        timeframe = str(source.config.get("timeframe") or "").strip().lower()
+                        return (symbol, timeframe) if symbol and timeframe else None
+                    cardinality_input = {
+                        "feature.indicator_pack": "bars",
+                        "feature.market_regime_classifier": "primary",
+                        "feature.asof_join": "primary",
+                        "control.conditional_router": "context",
+                    }.get(source.type)
+                    if cardinality_input is None:
+                        return None
+                    upstream = next(
+                        (
+                            edge.from_node_id
+                            for edge in workflow.edges
+                            if edge.to_node_id == source.node_id
+                            and edge.to_input_key == cardinality_input
+                        ),
+                        None,
+                    )
+                    return (
+                        row_clock(upstream, seen | {node_id})
+                        if upstream is not None
+                        else None
+                    )
+
+                anchor_alias = str(node.config.get("anchorInput") or "").strip()
+                anchor_edge = next(
+                    (
+                        edge
+                        for edge in feature_edges
+                        if str(edge.to_input_alias or "").strip() == anchor_alias
+                    ),
+                    None,
+                )
+                anchor_clock = (
+                    row_clock(anchor_edge.from_node_id)
+                    if anchor_edge is not None
+                    else None
+                )
+                if anchor_clock is not None:
+                    for edge in feature_edges:
+                        alias = str(edge.to_input_alias or "").strip()
+                        feature_clock = row_clock(edge.from_node_id)
+                        if feature_clock is None or feature_clock == anchor_clock:
+                            continue
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].inputs.features.{alias or '?'}",
+                                message=(
+                                    f"Node `{node.node_id}` feature set `{alias}` uses row clock "
+                                    f"{feature_clock[0]} {feature_clock[1]}, but anchor `{anchor_alias}` "
+                                    f"uses {anchor_clock[0]} {anchor_clock[1]}. DSL v3 requires exact "
+                                    "row count and timestamps. Causally ASOF-join higher-timeframe "
+                                    "features onto the anchor rows before evaluation, or keep router "
+                                    "context only on routeContext/conditional branch edges."
+                                ),
+                                code="signal_rule_v3_row_clock_mismatch",
+                                nodeId=node.node_id,
+                            )
+                        )
                 connected_aliases = {
                     str(alias or "").strip()
                     for alias in incoming_aliases.get((node.node_id, "features"), [])
@@ -4278,7 +4356,10 @@ class StrategyStudioWorkflowEngine:
         )
         if len(api_result) < lookback_bars or not api_current:
             raise RuntimeError(
-                f"Market bars are insufficient for workflow execution: required {lookback_bars}, got {len(api_result)}."
+                "Market bars are insufficient for workflow execution: "
+                f"required {lookback_bars} "
+                f"({configured_lookback} evaluation + {required_lookback} downstream warmup), "
+                f"got {len(api_result)}."
             )
         return {
             "symbol": symbol,
@@ -4678,6 +4759,11 @@ class StrategyStudioWorkflowEngine:
                     "volume": _coerce_float(bar.get("volume")),
                     "timestamp": timestamp,
                     "end": end,
+                    # Canonical causal FeatureFrame clock fields consumed by
+                    # multi-asset alignment. A closed bar is observed at its
+                    # market timestamp and cannot be used before its end.
+                    "eventTime": timestamp,
+                    "availableAt": end,
                     "is_closed": True,
                     "time": _derived_expression_market_time(
                         bar.get("time") or bar.get("timestamp") or bar.get("end") or bar.get("start")
@@ -4720,6 +4806,25 @@ class StrategyStudioWorkflowEngine:
                     ]
                     for output_index, output_name in enumerate(output_names[:3]):
                         declarative_features[output_name] = [values[output_index] for values in projection_rows]
+                elif feature_type == "decimal_scale":
+                    source_name = str(inputs_config.get("source") or "close").strip()
+                    source_values = [row.get(source_name) for row in rows]
+                    multiplier_text = str(feature_param("multiplierDecimal") or "").strip()
+                    try:
+                        multiplier = Decimal(multiplier_text)
+                    except InvalidOperation as exc:
+                        raise RuntimeError("decimal_scale multiplierDecimal must be a decimal string.") from exc
+                    scaled_values: list[str | None] = []
+                    for value in source_values:
+                        if value is None:
+                            scaled_values.append(None)
+                            continue
+                        scaled = Decimal(str(value)) * multiplier
+                        rendered = format(scaled, "f")
+                        if "." in rendered:
+                            rendered = rendered.rstrip("0").rstrip(".")
+                        scaled_values.append("0" if rendered in {"", "-0"} else rendered)
+                    declarative_features[output_names[0]] = scaled_values
                 elif feature_type == "ema":
                     period = max(_coerce_int(feature_param("length"), default=50), 1)
                     declarative_features[output_names[0]] = _ema_series(closes, period)
@@ -5013,7 +5118,6 @@ class StrategyStudioWorkflowEngine:
             features = features_by_alias.get(anchor_alias)
         else:
             features = inputs.get("features")
-        bars = self._extract_bars_rows(features)
         latest = self._extract_feature_latest(features)
         latest = {
             **dict(latest),
@@ -5030,6 +5134,10 @@ class StrategyStudioWorkflowEngine:
         if contract_identity:
             latest = {**latest, **contract_identity}
         feature_rows = self._extract_feature_rows(features)
+        # Multi-asset and statistics nodes preserve the canonical bar fields in
+        # each FeatureFrame row but do not carry a separate bars artifact.
+        # Signal evaluation can use those rows as its causal bar clock.
+        bars = self._extract_bars_rows(features) or [dict(row) for row in feature_rows]
         runtime_mode = (
             str(context.variables.get("runtimeMode") or context.workflow.execution_profile.mode or "").strip().lower()
             if context is not None
@@ -6933,21 +7041,85 @@ class StrategyStudioWorkflowEngine:
             required = 0
             if target.type == "feature.indicator_pack":
                 config = dict(target.config)
-                hma_len = max(_coerce_int(config.get("hmaLen"), default=30), 1)
-                rsi_len = max(_coerce_int(config.get("rsiLen"), default=14), 1)
-                adx_len = max(_coerce_int(config.get("adxLen"), default=14), 1)
-                adx_smooth = max(_coerce_int(config.get("adxSmooth"), default=14), 1)
-                ema_periods = [
-                    _coerce_int(item, default=0)
-                    for item in config.get("emaPeriods", [])
-                    if item is not None
-                ]
+                configured_features = config.get("features")
+                if isinstance(configured_features, Sequence) and not isinstance(
+                    configured_features, (str, bytes)
+                ):
+                    # indicator_pack.v2 is declarative. An empty features list
+                    # must not inherit retired v1 HMA/RSI/ADX warmup defaults.
+                    for definition in configured_features:
+                        if not isinstance(definition, Mapping):
+                            continue
+                        params = definition.get("params")
+                        if not isinstance(params, Mapping):
+                            params = {}
+                        feature_type = str(definition.get("type") or "").strip().lower()
+                        if feature_type == "macd":
+                            required = max(
+                                required,
+                                _coerce_int(params.get("slowLength"), default=26)
+                                + _coerce_int(params.get("signalLength"), default=9),
+                            )
+                        elif feature_type == "dmi":
+                            length = _coerce_int(params.get("length"), default=14)
+                            required = max(
+                                required,
+                                length + _coerce_int(params.get("smoothing"), default=length),
+                            )
+                        elif feature_type == "keltner_channels":
+                            required = max(
+                                required,
+                                _coerce_int(params.get("length"), default=20),
+                                _coerce_int(params.get("atrLength"), default=10),
+                            )
+                        elif feature_type == "wavetrend":
+                            required = max(
+                                required,
+                                _coerce_int(params.get("channelLength"), default=10)
+                                + _coerce_int(params.get("averageLength"), default=11),
+                            )
+                        else:
+                            parameter_name, default = {
+                                "weighted_quadratic_regression": ("lookback", 50),
+                                "ema": ("length", 50),
+                                "atr": ("length", 14),
+                                "bullish_bearish_candle_volume_ratio": ("lookback", 10),
+                                "rsi": ("length", 14),
+                                "cci": ("length", 20),
+                                "adx": ("length", 14),
+                                "sma": ("length", 20),
+                                "bollinger_bands": ("length", 20),
+                                "relative_volume": ("lookback", 20),
+                            }.get(feature_type, ("warmupBars", 0))
+                            required = max(
+                                required,
+                                _coerce_int(params.get(parameter_name), default=default),
+                            )
+                else:
+                    # Preserve legacy behavior for workflows that predate the
+                    # declarative `features` field.
+                    hma_len = max(_coerce_int(config.get("hmaLen"), default=30), 1)
+                    rsi_len = max(_coerce_int(config.get("rsiLen"), default=14), 1)
+                    adx_len = max(_coerce_int(config.get("adxLen"), default=14), 1)
+                    adx_smooth = max(_coerce_int(config.get("adxSmooth"), default=14), 1)
+                    ema_periods = [
+                        _coerce_int(item, default=0)
+                        for item in config.get("emaPeriods", [])
+                        if item is not None
+                    ]
+                    required = max(
+                        required,
+                        hma_len * 3,
+                        rsi_len + 20,
+                        adx_len + adx_smooth + 20,
+                        max(ema_periods, default=0),
+                    )
+            if target.type == "feature.rolling_statistics":
+                config = dict(target.config)
                 required = max(
                     required,
-                    hma_len * 3,
-                    rsi_len + 20,
-                    adx_len + adx_smooth + 20,
-                    max(ema_periods, default=0),
+                    _coerce_int(config.get("window"), default=2),
+                    _coerce_int(config.get("minimumPeriods"), default=2),
                 )
             if target.type == "feature.market_regime_classifier":
                 try:

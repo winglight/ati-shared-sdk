@@ -38,3 +38,59 @@ def test_runtime_plan_accepts_strategy_v3_projection_without_legacy_exit_shadow(
 
     assert plan.normalized_spec.spec_layering_mode == "strategy_v3"
     assert plan.normalized_spec.exit_engine_spec is None
+
+
+def test_runtime_plan_registers_fixed_rolling_statistics_outputs() -> None:
+    spec = StrategySpecDocument.model_validate(
+        {
+            "metadata": {"workflowId": "wf-spread-runtime-plan", "name": "Spread runtime plan"},
+            "stageGraphSpec": {
+                "nodes": [
+                    {
+                        "nodeId": "spread",
+                        "type": "feature.synthetic_spread",
+                        "title": "Spread",
+                        "config": {"version": "feature_synthetic_spread.v1"},
+                    },
+                    {
+                        "nodeId": "stats",
+                        "type": "feature.rolling_statistics",
+                        "title": "Statistics",
+                        "config": {"version": "feature_rolling_statistics.v1"},
+                    },
+                    {
+                        "nodeId": "signal",
+                        "type": "decision.signal_rule_engine",
+                        "title": "Signal",
+                        "config": {
+                            "version": "signal_rule_engine.dsl.v2",
+                            "direction": "long_only",
+                            "combine": "all",
+                            "entryRules": [
+                                {
+                                    "id": "variance_positive",
+                                    "left": {"type": "feature", "ref": "rollingStdDevDecimal"},
+                                    "operator": "gt",
+                                    "right": {"type": "constant", "value": 0},
+                                },
+                                {
+                                    "id": "below_mean",
+                                    "left": {"type": "feature", "ref": "zScoreDecimal"},
+                                    "operator": "lt",
+                                    "right": {"type": "constant", "value": -1},
+                                },
+                            ],
+                            "exitRules": [],
+                        },
+                    },
+                ],
+                "edges": [],
+                "outputNodeId": "signal",
+            },
+        }
+    )
+
+    plan = compile_strategy_runtime_plan(spec)
+
+    assert {"spreadDecimal", "rollingStdDevDecimal", "zScoreDecimal"} <= plan.feature_catalog
+    assert set(plan.compiled_signal_rules) == {"signal"}

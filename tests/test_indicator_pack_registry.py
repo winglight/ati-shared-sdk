@@ -72,6 +72,8 @@ def test_indicator_pack_executes_dmi_with_distinct_smoothing() -> None:
     assert run.status == "completed"
     feature_rows = run.output["data"]["featureRows"]
     assert len(feature_rows) == len(bars)
+    assert feature_rows[-1]["eventTime"] == feature_rows[-1]["timestamp"]
+    assert feature_rows[-1]["availableAt"] == feature_rows[-1]["end"]
     assert feature_rows[-1]["plusDi3"] is not None
     assert feature_rows[-1]["minusDi3"] is not None
     assert feature_rows[-1]["adx3x2"] is not None
@@ -115,3 +117,38 @@ def test_indicator_pack_executes_common_trend_volatility_and_volume_indicators()
     assert latest["kcUpper"] > latest["kcMid"] > latest["kcLower"]
     assert latest["rvol5"] > 1.0
     assert latest["macd3x6"] is not None
+
+
+def test_indicator_pack_decimal_scale_emits_decimal_safe_strings() -> None:
+    bars = [
+        {
+            "timestamp": "2026-08-03T00:00:00Z",
+            "symbol": "MES",
+            "open": 1.0,
+            "high": 2.0,
+            "low": 0.5,
+            "close": 1.25,
+            "volume": 10.0,
+        }
+    ]
+    run = asyncio.run(
+        StrategyStudioWorkflowEngine().debug_node(
+            node_type="feature.indicator_pack",
+            config={
+                "version": "indicator_pack.v2",
+                "features": [
+                    {
+                        "id": "notional",
+                        "type": "decimal_scale",
+                        "inputs": {"source": "close"},
+                        "params": {"multiplierDecimal": "50"},
+                        "outputs": ["notionalDecimal"],
+                    }
+                ],
+            },
+            resolved_inputs={"bars": bars},
+        )
+    )
+
+    assert run.status == "completed"
+    assert run.output["data"]["featureRows"][0]["notionalDecimal"] == "62.5"

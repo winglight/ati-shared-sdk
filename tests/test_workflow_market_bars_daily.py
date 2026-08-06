@@ -160,6 +160,90 @@ def test_backtest_indicator_pack_propagates_empty_higher_timeframe_until_first_c
     assert output["trace"]["reasons"] == ["awaiting_first_closed_source_bar"]
 
 
+def test_source_lookback_uses_declarative_features_and_rolling_window() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "derived-spread-lookback",
+            "name": "Derived spread lookback",
+            "executionProfile": {"mode": "research", "symbol": "MES", "timeframe": "1d"},
+            "nodes": [
+                {
+                    "nodeId": "bars",
+                    "type": "source.market_bars",
+                    "title": "Bars",
+                    "config": {"symbol": "MES", "timeframe": "1d"},
+                },
+                {
+                    "nodeId": "derived",
+                    "type": "feature.indicator_pack",
+                    "title": "Derived close",
+                    "config": {
+                        "version": "indicator_pack.v2",
+                        "features": [],
+                        "derivedFeatures": {"signalValue": "close * 50"},
+                    },
+                },
+                {
+                    "nodeId": "stats",
+                    "type": "feature.rolling_statistics",
+                    "title": "Rolling stats",
+                    "config": {
+                        "version": "feature_rolling_statistics.v1",
+                        "valueField": "signalValue",
+                        "window": 50,
+                        "minimumPeriods": 50,
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "edgeId": "bars-derived",
+                    "fromNodeId": "bars",
+                    "toNodeId": "derived",
+                    "toInputKey": "bars",
+                },
+                {
+                    "edgeId": "derived-stats",
+                    "fromNodeId": "derived",
+                    "toNodeId": "stats",
+                    "toInputKey": "features",
+                },
+            ],
+        }
+    )
+
+    assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 50
+
+
+def test_source_lookback_preserves_legacy_indicator_pack_warmup() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "legacy-indicator-lookback",
+            "name": "Legacy indicator lookback",
+            "executionProfile": {"mode": "research", "symbol": "MES", "timeframe": "1d"},
+            "nodes": [
+                {"nodeId": "bars", "type": "source.market_bars", "title": "Bars"},
+                {
+                    "nodeId": "legacy",
+                    "type": "feature.indicator_pack",
+                    "title": "Legacy indicators",
+                    "config": {"hmaLen": 30, "rsiLen": 14, "adxLen": 14, "adxSmooth": 14},
+                },
+            ],
+            "edges": [
+                {
+                    "edgeId": "bars-legacy",
+                    "fromNodeId": "bars",
+                    "toNodeId": "legacy",
+                    "toInputKey": "bars",
+                }
+            ],
+        }
+    )
+
+    assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 90
+
+
 def test_asof_node_accepts_empty_context_frame_before_first_closed_bar() -> None:
     workflow = StrategyStudioWorkflowDefinition.model_validate(
         {

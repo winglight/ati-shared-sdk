@@ -1178,7 +1178,13 @@ def _default_entry_side(direction: str) -> str:
 
 
 def _timestamp(row: Mapping[str, Any]) -> str | None:
-    value = row.get("timestamp") or row.get("time") or row.get("end") or row.get("start")
+    value = (
+        row.get("timestamp")
+        or row.get("eventTime")
+        or row.get("time")
+        or row.get("end")
+        or row.get("start")
+    )
     if isinstance(value, datetime):
         return (value if value.tzinfo else value.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
     if value is None:

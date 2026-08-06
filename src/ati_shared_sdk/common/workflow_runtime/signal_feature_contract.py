@@ -32,9 +32,22 @@ SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "ema",
     "session_vwap",
     "weighted_quadratic_regression",
+    "decimal_scale",
 })
 
 CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = SUPPORTED_CONFIGURED_FEATURE_TYPES
+
+FIXED_SIGNAL_FEATURES_BY_NODE_TYPE: dict[str, frozenset[str]] = {
+    "feature.synthetic_spread": frozenset({"spreadDecimal", "spreadLegs"}),
+    "feature.rolling_statistics": frozenset(
+        {
+            "valueDecimal",
+            "rollingMeanDecimal",
+            "rollingStdDevDecimal",
+            "zScoreDecimal",
+        }
+    ),
+}
 
 
 _LEGACY_INDICATOR_PARAM_KEYS: dict[str, tuple[str, ...]] = {
@@ -88,6 +101,7 @@ REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
     "bullish_bearish_candle_volume_ratio": frozenset({"lookback", "zeroVolumeFallback"}),
     "session_vwap": frozenset({"sessionTimezone", "resetTime"}),
     "weighted_quadratic_regression": frozenset({"lookback", "forecastHorizon", "weighting", "weightStrength"}),
+    "decimal_scale": frozenset({"multiplierDecimal"}),
     "rsi": frozenset({"length"}),
     "cci": frozenset({"length"}),
     "adx": frozenset({"length"}),
@@ -115,6 +129,7 @@ REQUIRED_FEATURE_INPUTS: dict[str, frozenset[str]] = {
     "bollinger_bands": frozenset({"source"}),
     "keltner_channels": frozenset({"source"}),
     "lorentzian_classification": frozenset({"featureRefs"}),
+    "decimal_scale": frozenset({"source"}),
 }
 
 
@@ -278,18 +293,11 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
                 }
             )
             continue
-        if getattr(node, "type", None) == "feature.synthetic_spread":
-            features.update({"spreadDecimal", "spreadLegs"})
-            continue
-        if getattr(node, "type", None) == "feature.rolling_statistics":
-            features.update(
-                {
-                    "valueDecimal",
-                    "rollingMeanDecimal",
-                    "rollingStdDevDecimal",
-                    "zScoreDecimal",
-                }
-            )
+        fixed_features = FIXED_SIGNAL_FEATURES_BY_NODE_TYPE.get(
+            str(getattr(node, "type", None) or "")
+        )
+        if fixed_features is not None:
+            features.update(fixed_features)
             continue
         if getattr(node, "type", None) != "feature.indicator_pack":
             continue

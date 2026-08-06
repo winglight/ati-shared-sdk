@@ -498,6 +498,25 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "decimal_scale",
+        "title": "Decimal Scale",
+        "category": "statistics",
+        "aliases": ["decimal_projection"],
+        "configCollection": "features",
+        "params": {
+            "source": {"type": "string", "enum": ["open", "high", "low", "close", "volume"], "default": "close"},
+            "multiplierDecimal": {"type": "string", "default": "1"},
+        },
+        "defaultOutputs": ["scaledDecimal"],
+        "defaultConfig": {
+            "id": "decimal_scale_close",
+            "type": "decimal_scale",
+            "inputs": {"source": "close"},
+            "params": {"multiplierDecimal": "1"},
+            "outputs": ["scaledDecimal"],
+        },
+    },
+    {
         "name": "rsi",
         "title": "Relative Strength Index",
         "category": "momentum",
