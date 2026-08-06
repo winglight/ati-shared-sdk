@@ -278,6 +278,19 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
                 }
             )
             continue
+        if getattr(node, "type", None) == "feature.synthetic_spread":
+            features.update({"spreadDecimal", "spreadLegs"})
+            continue
+        if getattr(node, "type", None) == "feature.rolling_statistics":
+            features.update(
+                {
+                    "valueDecimal",
+                    "rollingMeanDecimal",
+                    "rollingStdDevDecimal",
+                    "zScoreDecimal",
+                }
+            )
+            continue
         if getattr(node, "type", None) != "feature.indicator_pack":
             continue
         for key in ("features", "customFeatures", "featureSpecs"):
