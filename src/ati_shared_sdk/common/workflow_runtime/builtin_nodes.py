@@ -90,10 +90,18 @@ class SourceMarketBarsNode(_RunnerBackedNode):
         nodeType="source.market_bars",
         title="Market Bars",
         category="source",
-        description="Read inline bars or fetch historical candles via market_data_service / Parquet.",
+        description="Read inline bars or fetch historical candles through the configured market-data provider.",
         requiredDataCapabilities=["market_data.bars.v1"],
         inputKeys=[],
-        configSchema={"required": ["symbol", "timeframe"]},
+        configSchema={
+            "type": "object",
+            "required": ["symbol", "timeframe"],
+            "properties": {
+                "symbol": {"type": "string"},
+                "timeframe": {"type": "string"},
+                "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+            },
+        },
         uiSchema={"fields": [
             {"name": "symbol", "component": "text"},
             {"name": "timeframe", "component": "select", "options": ["1m", "5m", "1h", "1d"]},

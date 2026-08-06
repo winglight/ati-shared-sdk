@@ -1690,7 +1690,7 @@ def default_workflow_definitions() -> list[StrategyStudioWorkflowDefinition]:
                     config={
                         "symbol": "MNQ",
                         "timeframe": "5m",
-                        "lookbackBars": 720,
+                        "lookbackBars": 500,
                         "cachePolicy": {"enabled": True, "scope": "session"},
                     },
                 ),
