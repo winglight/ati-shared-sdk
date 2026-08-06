@@ -1671,7 +1671,15 @@ class StrategyStudioWorkflowEngine:
                 category="input",
                 description="Read inline bars or fetch historical candles via market_data_service.",
                 inputKeys=[],
-                configSchema={"required": ["symbol", "timeframe"]},
+                configSchema={
+                    "type": "object",
+                    "required": ["symbol", "timeframe"],
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "timeframe": {"type": "string"},
+                        "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                    },
+                },
                 uiSchema={"fields": [
                     {"name": "symbol", "component": "text"},
                     {"name": "timeframe", "component": "select", "options": ["1m", "5m", "1h", "1d"]},
@@ -1684,9 +1692,17 @@ class StrategyStudioWorkflowEngine:
                 nodeType="source.market_bars",
                 title="Market Bars",
                 category="source",
-                description="Read inline bars or fetch historical candles via market_data_service / Parquet.",
+                description="Read inline bars or fetch historical candles through the configured market-data provider.",
                 inputKeys=[],
-                configSchema={"required": ["symbol", "timeframe"]},
+                configSchema={
+                    "type": "object",
+                    "required": ["symbol", "timeframe"],
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "timeframe": {"type": "string"},
+                        "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                    },
+                },
                 uiSchema={"fields": [
                     {"name": "symbol", "component": "text"},
                     {"name": "timeframe", "component": "select", "options": ["1m", "5m", "1h", "1d"]},
@@ -3611,7 +3627,7 @@ class StrategyStudioWorkflowEngine:
                 for source_node_id in source_nodes:
                     source_node = nodes_by_id.get(source_node_id)
                     if source_node and source_node.type == "input.market_bars":
-                        source_lookback = _coerce_int(source_node.config.get("lookbackBars"), default=720)
+                        source_lookback = _coerce_int(source_node.config.get("lookbackBars"), default=500)
                         break
                 if bars_requirement > 0 and source_lookback is not None and source_lookback < bars_requirement:
                     issues.append(
@@ -4102,7 +4118,7 @@ class StrategyStudioWorkflowEngine:
             )
             .strip()
         )
-        configured_lookback = max(_coerce_int(config.get("lookbackBars"), default=720), 50)
+        configured_lookback = max(_coerce_int(config.get("lookbackBars"), default=500), 50)
         required_lookback = self._required_lookback_for_node(context.workflow, node.node_id)
         # ``lookbackBars`` is the usable evaluation window requested by the
         # workflow.  Downstream indicators/classifiers additionally need their
