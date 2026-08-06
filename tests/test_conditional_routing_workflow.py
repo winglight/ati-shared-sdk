@@ -164,6 +164,38 @@ def test_conditional_router_executes_only_selected_route() -> None:
     assert run.output["latestSignal"]["producerNodeId"] == "branch-a"
 
 
+def test_internal_replay_uses_precomputed_prefix_without_events_or_revalidation() -> None:
+    events: list[dict[str, object]] = []
+    engine = StrategyStudioWorkflowEngine(
+        coded_signal_execution_mode="in_process",
+        event_emitter=events.append,
+    )
+    run = asyncio.run(
+        engine.run(
+            _workflow(selected_account="select-a"),
+            inputs={"positionContext": {"symbol": "TEST", "isFlat": True}},
+            validate_workflow=False,
+            emit_events=False,
+            trusted_internal_replay=True,
+            precomputed_node_outputs={
+                "route-input": {
+                    "type": "market_snapshot",
+                    "data": {"accountId": "select-b"},
+                    "meta": {},
+                    "trace": {},
+                    "artifacts": {},
+                    "stats": {},
+                }
+            },
+        )
+    )
+
+    assert run.status == "completed"
+    assert "route-input" not in {item.node_id for item in run.node_runs}
+    assert run.output["latestSignal"]["routeKey"] == "B"
+    assert events == []
+
+
 def test_generic_routing_golden_sequence_has_unique_router_and_branch_outcomes() -> None:
     fixture = generic_routing_lifecycle_fixture_v1()
     engine = StrategyStudioWorkflowEngine(coded_signal_execution_mode="in_process")
