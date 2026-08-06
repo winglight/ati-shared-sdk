@@ -403,6 +403,8 @@ class FeatureMultiAssetAlignNode(_RunnerBackedNode):
         description="Strictly backward-align multi-asset inputs using eventTime/availableAt dual clocks.",
         inputKeys=["frames"],
         configSchema={
+            "type": "object",
+            "additionalProperties": False,
             "required": [
                 "version",
                 "anchorInput",
@@ -417,7 +419,16 @@ class FeatureMultiAssetAlignNode(_RunnerBackedNode):
                 "direction": {"type": "string", "const": "backward"},
                 "eventTimeField": {"type": "string", "const": "eventTime"},
                 "availableAtField": {"type": "string", "const": "availableAt"},
-                "freshnessLimitSeconds": {"type": "object"},
+                "freshnessLimitSeconds": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "oneOf": [
+                            {"type": "string", "pattern": r"^[0-9]+(?:\.[0-9]+)?$"},
+                            {"type": "integer", "minimum": 1},
+                        ],
+                    },
+                    "description": "Optional Decimal-safe positive seconds keyed by the exact edge toInputAlias.",
+                },
                 "onMissing": {"type": "string", "enum": ["error", "drop", "null"]},
             },
         },
@@ -439,10 +450,37 @@ class FeatureSyntheticSpreadNode(_RunnerBackedNode):
         description="Compute a synthetic spread from aligned assets using explicit Decimal weights.",
         inputKeys=["aligned"],
         configSchema={
+            "type": "object",
+            "additionalProperties": False,
             "required": ["version", "legs"],
             "properties": {
                 "version": {"type": "string", "const": "feature_synthetic_spread.v1"},
-                "legs": {"type": "array", "minItems": 2},
+                "legs": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["inputAlias", "priceField", "weightDecimal"],
+                        "properties": {
+                            "inputAlias": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Must exactly match one upstream multi-asset edge toInputAlias.",
+                            },
+                            "priceField": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Exact field in that aligned input row, for example close or esNotional.",
+                            },
+                            "weightDecimal": {
+                                "type": "string",
+                                "pattern": r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$",
+                                "description": "Non-zero Decimal-safe string. Never emit a JSON float or coefficient/weight field.",
+                            },
+                        },
+                    },
+                },
                 "onMissing": {"type": "string", "enum": ["error", "drop"]},
             },
         },
@@ -460,6 +498,8 @@ class FeatureRollingStatisticsNode(_RunnerBackedNode):
         description="Compute deterministic rolling mean, standard deviation, and z-score for Decimal features.",
         inputKeys=["features"],
         configSchema={
+            "type": "object",
+            "additionalProperties": False,
             "required": ["version", "valueField", "window", "minimumPeriods"],
             "properties": {
                 "version": {"type": "string", "const": "feature_rolling_statistics.v1"},
@@ -467,6 +507,10 @@ class FeatureRollingStatisticsNode(_RunnerBackedNode):
                 "window": {"type": "integer", "minimum": 2},
                 "minimumPeriods": {"type": "integer", "minimum": 2},
             },
+            "description": (
+                "Emits fixed feature names spreadDecimal, rollingWindowCount, rollingMeanDecimal, "
+                "rollingStdDevDecimal, and zScoreDecimal. Output aliases/config.outputs are unsupported."
+            ),
         },
         uiSchema={"fields": [
             {"name": "valueField", "component": "text"},
