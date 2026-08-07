@@ -5026,6 +5026,32 @@ class StrategyStudioWorkflowEngine:
             )
             ae_smf_rows = ae_smf.feature_rows
             if ae_smf_rows:
+                canonical_outputs_by_type = {
+                    "pivot_high_low": ("pivotHigh", "pivotLow"),
+                    "confirmed_pivot_pools": ("confirmedPivotPools",),
+                    "liquidity_sweep": ("liquiditySweep",),
+                }
+                for definition in node.config.get("features", []):
+                    if not isinstance(definition, Mapping):
+                        continue
+                    canonical_outputs = canonical_outputs_by_type.get(
+                        str(definition.get("type") or "").strip().lower()
+                    )
+                    configured_outputs = definition.get("outputs")
+                    if canonical_outputs is None or not isinstance(configured_outputs, Sequence) or isinstance(configured_outputs, (str, bytes)):
+                        continue
+                    output_names = [
+                        str(output).strip()
+                        for output in configured_outputs
+                        if isinstance(output, str) and output.strip()
+                    ]
+                    for ae_smf_row in ae_smf_rows:
+                        for output_name, canonical_name in zip(
+                            output_names,
+                            canonical_outputs,
+                            strict=False,
+                        ):
+                            ae_smf_row[output_name] = ae_smf_row.get(canonical_name)
                 feature_rows = [{**base, **extra} for base, extra in zip(feature_rows, ae_smf_rows, strict=False)]
                 latest = {**latest, **ae_smf_rows[-1]}
         derived_features = node.config.get("derivedFeatures")
