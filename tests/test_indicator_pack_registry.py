@@ -152,3 +152,79 @@ def test_indicator_pack_decimal_scale_emits_decimal_safe_strings() -> None:
 
     assert run.status == "completed"
     assert run.output["data"]["featureRows"][0]["notionalDecimal"] == "62.5"
+
+
+def test_indicator_pack_materializes_declared_liquidity_sweep_for_signal_dsl() -> None:
+    bars = [
+        {"timestamp": "2026-08-03T00:00:00Z", "symbol": "MNQ", "open": 9.0, "high": 10.0, "low": 8.0, "close": 9.0, "volume": 1000},
+        {"timestamp": "2026-08-03T00:05:00Z", "symbol": "MNQ", "open": 10.0, "high": 12.0, "low": 9.0, "close": 11.0, "volume": 1000},
+        {"timestamp": "2026-08-03T00:10:00Z", "symbol": "MNQ", "open": 10.0, "high": 11.0, "low": 8.5, "close": 10.0, "volume": 1000},
+        {"timestamp": "2026-08-03T00:15:00Z", "symbol": "MNQ", "open": 12.0, "high": 13.0, "low": 10.0, "close": 11.0, "volume": 1000},
+    ]
+    engine = StrategyStudioWorkflowEngine()
+    feature_run = asyncio.run(
+        engine.debug_node(
+            node_type="feature.indicator_pack",
+            config={
+                "version": "indicator_pack.v2",
+                "features": [
+                    {"type": "pivot_high_low", "params": {"pivLen": 1}, "outputs": ["pivotHigh", "pivotLow"]},
+                    {"type": "confirmed_pivot_pools", "params": {"maxPools": 1, "removeTakenPools": False}, "outputs": ["confirmedPivotPools"]},
+                    {"type": "liquidity_sweep", "params": {}, "outputs": ["liquiditySweep"]},
+                ],
+            },
+            resolved_inputs={"bars": bars},
+        )
+    )
+
+    assert feature_run.status == "completed"
+    feature_rows = feature_run.output["data"]["featureRows"]
+    assert all("liquiditySweep" in row for row in feature_rows)
+    assert feature_rows[-1]["liquiditySweep"] == "bearish"
+
+    decision_run = asyncio.run(
+        engine.debug_node(
+            node_type="decision.signal_rule_engine",
+            config={
+                "version": "signal_rule_engine.dsl.v2",
+                "direction": "long_short",
+                "combine": "all",
+                "entryRules": [
+                    {
+                        "id": "bearish_liquidity_sweep",
+                        "enabled": True,
+                        "required": True,
+                        "side": "short",
+                        "left": {"type": "feature", "ref": "liquiditySweep"},
+                        "operator": "eq",
+                        "right": {"type": "constant", "value": "bearish"},
+                    }
+                ],
+            },
+            resolved_inputs={"features": feature_run.output},
+        )
+    )
+
+    assert decision_run.status == "completed"
+    assert decision_run.output["stats"]["signals"] == 1
+
+    aliased_feature_run = asyncio.run(
+        engine.debug_node(
+            node_type="feature.indicator_pack",
+            config={
+                "version": "indicator_pack.v2",
+                "features": [
+                    {"type": "pivot_high_low", "params": {"pivLen": 1}, "outputs": ["customPivotHigh", "customPivotLow"]},
+                    {"type": "confirmed_pivot_pools", "params": {"maxPools": 1, "removeTakenPools": False}, "outputs": ["customPools"]},
+                    {"type": "liquidity_sweep", "params": {}, "outputs": ["sweepDirection"]},
+                ],
+            },
+            resolved_inputs={"bars": bars},
+        )
+    )
+
+    aliased_latest = aliased_feature_run.output["data"]["featureRows"][-1]
+    assert aliased_latest["sweepDirection"] == "bearish"
+    assert aliased_latest["customPools"] == aliased_latest["confirmedPivotPools"]
+    assert "customPivotHigh" in aliased_latest
+    assert "customPivotLow" in aliased_latest

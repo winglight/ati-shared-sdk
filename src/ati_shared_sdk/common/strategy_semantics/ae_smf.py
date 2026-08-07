@@ -146,13 +146,17 @@ def evaluate_ae_smf_liquidity_sweep(
     def nearest(levels: list[dict[str, Any]], close: float, side: str) -> dict[str, Any]:
         if side == "buy":
             candidates = [item for item in levels if float(item["price"]) > close]
-            key = lambda item: float(item["price"]) - close
+
+            def distance(item: Mapping[str, Any]) -> float:
+                return float(item["price"]) - close
         else:
             candidates = [item for item in levels if float(item["price"]) < close]
-            key = lambda item: close - float(item["price"])
+
+            def distance(item: Mapping[str, Any]) -> float:
+                return close - float(item["price"])
         if not candidates:
             return {"exists": False}
-        chosen = min(candidates, key=key)
+        chosen = min(candidates, key=distance)
         return {**chosen, "exists": True}
 
     for index, row in enumerate(rows):
@@ -163,6 +167,8 @@ def evaluate_ae_smf_liquidity_sweep(
         if close is None or high is None or low is None:
             continue
 
+        confirmed_pivot_high = None
+        confirmed_pivot_low = None
         if index >= (piv_len * 2):
             pivot_index = index - piv_len
             high_window = [value for value in highs[pivot_index - piv_len : pivot_index + piv_len + 1] if value is not None]
@@ -170,9 +176,11 @@ def evaluate_ae_smf_liquidity_sweep(
             pivot_high = highs[pivot_index]
             pivot_low = lows[pivot_index]
             if pivot_high is not None and high_window and pivot_high >= max(high_window):
+                confirmed_pivot_high = pivot_high
                 buyside_pools.append({"price": pivot_high, "barIndex": pivot_index, "timestamp": _timestamp(timestamps[pivot_index])})
                 buyside_pools = buyside_pools[-max_pools:]
             if pivot_low is not None and low_window and pivot_low <= min(low_window):
+                confirmed_pivot_low = pivot_low
                 sellside_pools.append({"price": pivot_low, "barIndex": pivot_index, "timestamp": _timestamp(timestamps[pivot_index])})
                 sellside_pools = sellside_pools[-max_pools:]
 
@@ -213,6 +221,17 @@ def evaluate_ae_smf_liquidity_sweep(
         )
         p_buy = max(0.0, min(1.0, 1.0 / (1.0 + math.exp(-score))))
         structure_direction = "bullish" if (ema50[index] or close) >= (ema200[index] or close) else "bearish"
+        liquidity_sweep = (
+            "bullish"
+            if bullish_sweep and not bearish_sweep
+            else "bearish"
+            if bearish_sweep and not bullish_sweep
+            else None
+        )
+        confirmed_pivot_pools = {
+            "buyside": list(buyside_pools),
+            "sellside": list(sellside_pools),
+        }
         feature = {
             "symbol": symbol or row.get("symbol"),
             "barIndex": index,
@@ -225,9 +244,13 @@ def evaluate_ae_smf_liquidity_sweep(
             "ema21": ema21[index],
             "ema50": ema50[index],
             "ema200": ema200[index],
-            "liquidityPools": {"buyside": list(buyside_pools), "sellside": list(sellside_pools)},
+            "pivotHigh": confirmed_pivot_high,
+            "pivotLow": confirmed_pivot_low,
+            "confirmedPivotPools": confirmed_pivot_pools,
+            "liquidityPools": confirmed_pivot_pools,
             "nearestBuysidePool": nearest_buy,
             "nearestSellsidePool": nearest_sell,
+            "liquiditySweep": liquidity_sweep,
             "bullishSellsideSweep": bullish_sweep,
             "bearishBuysideSweep": bearish_sweep,
             "pdPos": pd_pos,
