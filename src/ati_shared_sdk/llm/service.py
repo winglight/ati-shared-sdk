@@ -75,6 +75,16 @@ JSON output integrity (mandatory): The final response must be exactly one JSON o
 JSON 输出完整性（必须遵守）：最终响应只能是一个可由 JSON.parse 直接解析的 JSON object，禁止 Markdown、代码围栏或解释文字。JSON 的结构性双引号只能用于 JSON 语法中的字段名和字符串边界；所有 key 名称及所有字符串 value 的文本内容不得包含双引号字符（\").如确实必须表达引用，改用中文引号、单引号或改写文本，绝不能在 value 内生成未转义的双引号。不要在字符串中拼接 JSON、对象字面量或示例 JSON。输出前逐字符检查逗号、花括号、方括号及字符串边界，确认整个结果可以被 JSON.parse 解析。
 """.strip(),
 }
+_EVALUATION_CONFIDENCE_MODULES = frozenset(
+    {
+        "strategy_backtest_evaluation",
+        "strategy_simulation_evaluation",
+    }
+)
+_EVALUATION_CONFIDENCE_INSTRUCTIONS = {
+    "en": "confidenceScore must be a JSON number between 0 and 1; never return a 0-100 percentage number.",
+    "zh": "confidenceScore 必须是 0 到 1 之间的 JSON number，禁止返回 0 到 100 的百分数值。",
+}
 _WORKFLOW_VALIDATION_CONTRACT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_preset",
@@ -449,6 +459,8 @@ Return:
   }
 }
 
+confidenceScore must be between 0 and 1.
+
 workflowPatch is optional and advisory. Include it only for a small supported change to an existing node. Never add/delete nodes, change symbols, timeframes, account settings, broker settings, credentials, or runtime mode. Never recommend Paper. Never instruct automatic deployment or trading. If the authoritative action is RUN_SIMULATION, preserve it. If it is OPTIMIZE_AND_REBACKTEST, specify the optimization scope and Backtest success criteria.
 """.strip()
     simulation_evaluation_template = """
@@ -488,6 +500,8 @@ Return:
     "operations": []
   }
 }
+
+confidenceScore must be between 0 and 1.
 
 Never recommend Paper. A passed Simulation MC may only recommend RUN_IN_LOCAL_TRADING_ENVIRONMENT. For TUNE_EXECUTION_AND_RESIMULATE, name the execution settings and Simulation MC success criteria. For OPTIMIZE_AND_REBACKTEST, identify strategy-level evidence and require Backtest before another Simulation. Do not invent performance or claim untested changes are verified.
 """.strip()
@@ -1994,6 +2008,8 @@ def apply_module_output_guard(
     instructions: list[str] = []
     if normalized_module in _STRICT_JSON_OUTPUT_MODULES:
         instructions.append(_STRICT_JSON_OUTPUT_INSTRUCTIONS[user_language])
+    if normalized_module in _EVALUATION_CONFIDENCE_MODULES:
+        instructions.append(_EVALUATION_CONFIDENCE_INSTRUCTIONS[user_language])
     if normalized_module in _WORKFLOW_VALIDATION_CONTRACT_MODULES:
         instructions.append(_WORKFLOW_VALIDATION_CONTRACT_INSTRUCTIONS[user_language])
     if normalized_module in _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES:
