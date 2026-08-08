@@ -318,6 +318,45 @@ async def test_health_falls_back_to_configured_endpoint_and_accepts_any_http_200
 
 
 @pytest.mark.asyncio
+async def test_provider_test_prompt_sends_real_minimal_generation_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[dict[str, object]] = []
+    config = LlmProviderConfig(
+        provider_id="provider-1",
+        provider="openai_compatible",
+        url="https://provider.example/v1",
+        model="test-model",
+        timeout_seconds=30,
+    )
+
+    async def request_completion(**kwargs: object) -> str:
+        requests.append(kwargs)
+        return "Hello!"
+
+    monkeypatch.setattr(
+        "ati_shared_sdk.llm.service._request_chat_completion",
+        request_completion,
+    )
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: config,
+        ),
+        template_store=SimpleNamespace(),
+        log_store=SimpleNamespace(),
+    )
+
+    result = await service.test_prompt(prompt="hi")
+
+    assert requests == [{"config": config, "prompt": "hi", "max_attempts": 1}]
+    assert result["ok"] is True
+    assert result["response"] == "Hello!"
+    assert result["model"] == "test-model"
+    assert result["url"] == "https://provider.example/v1/chat/completions"
+
+
+@pytest.mark.asyncio
 async def test_llm_service_notifies_once_for_upstream_5xx(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

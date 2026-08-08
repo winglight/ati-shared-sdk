@@ -1907,6 +1907,58 @@ class LlmService:
                 },
             }
 
+    async def test_prompt(
+        self,
+        *,
+        config_override: LlmProviderConfig | None = None,
+        prompt: str = "hi",
+    ) -> dict[str, Any]:
+        """Send a minimal real generation request to one configured provider."""
+        await self._config_store.refresh()
+        config = config_override or self._config_store.get_config()
+        if not config.url:
+            return {
+                "ok": False,
+                "status_code": None,
+                "url": None,
+                "message": "LLM URL is not configured",
+                "response": None,
+                "token_usage": None,
+            }
+
+        normalized_prompt = str(prompt or "").strip() or "hi"
+        timeout_seconds = max(1, min(int(config.timeout_seconds or 10), 600))
+        try:
+            completion = await asyncio.wait_for(
+                _request_chat_completion(
+                    config=config,
+                    prompt=normalized_prompt,
+                    max_attempts=1,
+                ),
+                timeout=float(timeout_seconds),
+            )
+            response_text = str(completion).strip()
+            return {
+                "ok": True,
+                "status_code": 200,
+                "url": _resolve_upstream_chat_url(config.url, provider=config.provider),
+                "message": "AI provider returned a response",
+                "response": response_text,
+                "token_usage": getattr(completion, "token_usage", None),
+                "model": config.model or None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            error_message = str(exc).strip() or exc.__class__.__name__
+            return {
+                "ok": False,
+                "status_code": _upstream_http_status_code(exc),
+                "url": _resolve_upstream_chat_url(config.url, provider=config.provider),
+                "message": error_message,
+                "response": None,
+                "token_usage": None,
+                "model": config.model or None,
+            }
+
 
 def render_prompt(template: str, variables: Mapping[str, Any]) -> str:
     rendered = str(template)
