@@ -222,6 +222,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
         inputKeys=["bars"],
         configSchema={
             "type": "object",
+            "additionalProperties": False,
             "required": ["version"],
             "properties": {
                 "version": {"type": "string", "const": "indicator_pack.v2"},
@@ -229,7 +230,6 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                 "rsiLen": {"type": "integer", "minimum": 1},
                 "adxLen": {"type": "integer", "minimum": 1},
                 "adxSmooth": {"type": "integer", "minimum": 1},
-                "timeframe": {"type": "string"},
                 "features": {
                     "type": "array",
                     "items": {

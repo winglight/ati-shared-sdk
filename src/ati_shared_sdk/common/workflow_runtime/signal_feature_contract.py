@@ -193,6 +193,10 @@ def migrate_indicator_pack_config_v1_to_v2(config: Mapping[str, Any]) -> dict[st
     """
 
     migrated = deepcopy(dict(config))
+    # The feature frame clock is owned by the connected market-bars input.
+    # Indicator packs never select or override a subscription timeframe.
+    migrated.pop("timeframe", None)
+    migrated.pop("interval", None)
     version = str(migrated.get("version") or "").strip()
     if version and version != INDICATOR_PACK_CONFIG_VERSION:
         raise ValueError(f"Unsupported feature.indicator_pack config version `{version}`.")

@@ -16,11 +16,11 @@ def test_indicator_pack_registry_exposes_runtime_supported_config() -> None:
         "rsiLen",
         "adxLen",
         "adxSmooth",
-        "timeframe",
         "version",
         "features",
         "derivedFeatures",
     } <= set(properties)
+    assert "timeframe" not in properties
     assert "indicators" not in properties
     feature_item_schema = properties["features"]["items"]
     assert feature_item_schema["additionalProperties"] is False
