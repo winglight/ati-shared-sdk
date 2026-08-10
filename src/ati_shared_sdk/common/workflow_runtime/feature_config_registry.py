@@ -420,7 +420,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "category": "volatility",
         "aliases": ["average_true_range"],
         "configCollection": "features",
-        "params": {"period": {"type": "integer", "minimum": 1, "default": 14}},
+        "params": {"length": {"type": "integer", "minimum": 1, "default": 14}},
         "defaultOutputs": ["atr14"],
         "defaultConfig": {"id": "atr_14", "type": "atr", "params": {"length": 14}, "outputs": ["atr14"]},
     },
@@ -448,7 +448,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "category": "trend",
         "aliases": ["exponential_moving_average"],
         "configCollection": "features",
-        "params": {"period": {"type": "integer", "minimum": 1, "default": 20}},
+        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
         "defaultOutputs": ["ema20"],
         "defaultConfig": {"id": "ema_20", "type": "ema", "params": {"length": 20}, "outputs": ["ema20"]},
     },
@@ -459,7 +459,6 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "aliases": ["vwap", "session_volume_weighted_average_price"],
         "configCollection": "features",
         "params": {
-            "priceSource": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"},
             "sessionTimezone": {"type": "string", "default": "America/New_York"},
             "resetTime": {"type": "string", "default": "09:30:00"},
         },
@@ -504,7 +503,6 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "aliases": ["decimal_projection"],
         "configCollection": "features",
         "params": {
-            "source": {"type": "string", "enum": ["open", "high", "low", "close", "volume"], "default": "close"},
             "multiplierDecimal": {"type": "string", "default": "1"},
         },
         "defaultOutputs": ["scaledDecimal"],
@@ -786,6 +784,34 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+_INDICATOR_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "session_vwap": {
+        "source": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"},
+    },
+    "decimal_scale": {
+        "source": {
+            "type": "string",
+            "enum": ["open", "high", "low", "close", "volume"],
+            "default": "close",
+        },
+    },
+    "rsi": {"source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"}},
+    "cci": {"source": {"type": "string", "enum": ["hlc3"], "default": "hlc3"}},
+    "sma": {"source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"}},
+    "macd": {"source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"}},
+    "bollinger_bands": {
+        "source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"},
+    },
+    "keltner_channels": {
+        "source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"},
+    },
+    "wavetrend": {"source": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"}},
+    "lorentzian_classification": {
+        "featureRefs": {"type": "array", "items": {"type": "string"}, "default": []},
+    },
+}
+
+
 _HELP_OVERRIDES: dict[tuple[str, str], dict[str, str]] = {
     ("feature.indicator_pack", ""): {
         "title": "Indicator Pack config",
@@ -837,7 +863,10 @@ get_default_feature_node_config_template = get_default_node_config_template
 
 
 def list_indicator_definitions() -> list[dict[str, Any]]:
-    return [deepcopy(item) for item in _INDICATOR_DEFINITIONS]
+    definitions = [deepcopy(item) for item in _INDICATOR_DEFINITIONS]
+    for item in definitions:
+        item["inputs"] = deepcopy(_INDICATOR_INPUT_SCHEMAS.get(str(item.get("name") or ""), {}))
+    return definitions
 
 
 def get_formula_feature_dsl_contract() -> dict[str, Any]:

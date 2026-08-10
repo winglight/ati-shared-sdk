@@ -51,6 +51,17 @@ def test_indicator_catalog_uses_one_canonical_feature_collection() -> None:
     assert {item["configCollection"] for item in definitions} == {"features"}
     assert all(item["defaultConfig"].get("type") == item["name"] for item in definitions)
     assert all(item["defaultConfig"].get("outputs") for item in definitions)
+    for item in definitions:
+        default_config = item["defaultConfig"]
+        assert set(item["params"]) == set(default_config.get("params") or {})
+        assert set(item["inputs"]) == set(default_config.get("inputs") or {})
+
+    ema = next(item for item in definitions if item["name"] == "ema")
+    atr = next(item for item in definitions if item["name"] == "atr")
+    decimal_scale = next(item for item in definitions if item["name"] == "decimal_scale")
+    assert set(ema["params"]) == {"length"}
+    assert set(atr["params"]) == {"length"}
+    assert decimal_scale["inputs"]["source"]["enum"] == ["open", "high", "low", "close", "volume"]
 
     dmi = next(item for item in definitions if item["name"] == "dmi")
     assert dmi["params"] == {
@@ -65,6 +76,8 @@ def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
     configured_feature_item = schema["properties"]["features"]["items"]
 
     assert "indicators" not in schema["properties"]
+    assert "timeframe" not in schema["properties"]
+    assert schema["additionalProperties"] is False
     assert schema["required"] == ["version"]
     assert schema["properties"]["version"]["const"] == "indicator_pack.v2"
     assert configured_feature_item["required"] == ["type", "outputs"]
@@ -124,6 +137,16 @@ def test_indicator_pack_v2_never_falls_back_to_retired_fields() -> None:
             "indicators": [],
             "features": [],
         })
+
+
+def test_indicator_pack_migration_removes_node_owned_timeframe_override() -> None:
+    migrated = migrate_indicator_pack_config_v1_to_v2({
+        "version": "indicator_pack.v2",
+        "timeframe": "1h",
+        "features": [],
+    })
+
+    assert migrated == {"version": "indicator_pack.v2", "features": []}
 
 
 def test_signal_rule_leaf_editor_contract_is_fully_typed() -> None:
