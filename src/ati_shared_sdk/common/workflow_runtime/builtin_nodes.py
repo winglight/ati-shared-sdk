@@ -234,6 +234,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                     "type": "array",
                     "items": {
                         "type": "object",
+                        "additionalProperties": False,
                         "required": ["type", "outputs"],
                         "not": {"required": ["name"]},
                         "properties": {

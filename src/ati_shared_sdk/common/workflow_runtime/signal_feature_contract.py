@@ -37,6 +37,8 @@ SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
 
 CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = SUPPORTED_CONFIGURED_FEATURE_TYPES
 
+CONFIGURED_FEATURE_FIELDS = frozenset({"id", "type", "inputs", "params", "outputs"})
+
 FIXED_SIGNAL_FEATURES_BY_NODE_TYPE: dict[str, frozenset[str]] = {
     "feature.synthetic_spread": frozenset({"spreadDecimal", "spreadLegs"}),
     "feature.rolling_statistics": frozenset(

@@ -102,6 +102,7 @@ from .signal_feature_contract import (
     INDICATOR_PACK_CONFIG_VERSION,
     REQUIRED_FEATURE_INPUTS,
     REQUIRED_FEATURE_PARAMS,
+    CONFIGURED_FEATURE_FIELDS,
     SUPPORTED_CONFIGURED_FEATURE_TYPES,
     available_signal_rule_features,
 )
@@ -2560,7 +2561,36 @@ class StrategyStudioWorkflowEngine:
                                 )
                             )
                             continue
-                        feature_type = str(definition.get("type") or "").strip().lower()
+                        raw_feature_type = str(definition.get("type") or "").strip()
+                        feature_type = raw_feature_type.lower()
+                        noncanonical_fields = sorted(set(definition) - CONFIGURED_FEATURE_FIELDS)
+                        if noncanonical_fields:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}]",
+                                    message=(
+                                        "indicator_pack.v2 feature definitions use only id, type, inputs, "
+                                        "params, and outputs; unsupported or retired field(s): "
+                                        + ", ".join(noncanonical_fields)
+                                    ),
+                                    code="indicator_pack_feature_fields_retired",
+                                    nodeId=node.node_id,
+                                )
+                            )
+                        if raw_feature_type != feature_type:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.features[{feature_index}].type",
+                                    message=(
+                                        "indicator_pack.v2 feature type discriminators must use the exact "
+                                        f"lowercase registry value `{feature_type}`."
+                                    ),
+                                    code="indicator_pack_feature_type_noncanonical",
+                                    nodeId=node.node_id,
+                                )
+                            )
                         if feature_type not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
                             issues.append(
                                 StrategyStudioWorkflowValidationIssue(
