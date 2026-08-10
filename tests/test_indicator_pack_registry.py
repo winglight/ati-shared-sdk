@@ -1,5 +1,6 @@
 import asyncio
 
+from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     StrategyStudioWorkflowEngine,
 )
@@ -21,7 +22,10 @@ def test_indicator_pack_registry_exposes_runtime_supported_config() -> None:
         "derivedFeatures",
     } <= set(properties)
     assert "indicators" not in properties
-    feature_properties = properties["features"]["items"]["properties"]
+    feature_item_schema = properties["features"]["items"]
+    assert feature_item_schema["additionalProperties"] is False
+    assert set(feature_item_schema["properties"]) == {"id", "type", "inputs", "params", "outputs"}
+    feature_properties = feature_item_schema["properties"]
     assert set(feature_properties["type"]["enum"]) >= {
         "atr",
         "bullish_bearish_candle_volume_ratio",
@@ -34,6 +38,57 @@ def test_indicator_pack_registry_exposes_runtime_supported_config() -> None:
         "relative_volume",
         "session_vwap",
         "weighted_quadratic_regression",
+    }
+
+
+def test_indicator_pack_v2_validation_rejects_retired_feature_fields() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "wf-retired-indicator-fields",
+            "name": "Retired indicator fields",
+            "nodes": [
+                {
+                    "nodeId": "bars",
+                    "type": "source.market_bars",
+                    "title": "Bars",
+                    "config": {"symbol": "MNQ", "timeframe": "5m"},
+                },
+                {
+                    "nodeId": "features",
+                    "type": "feature.indicator_pack",
+                    "title": "Features",
+                    "config": {
+                        "version": "indicator_pack.v2",
+                        "features": [
+                            {
+                                "name": "ema",
+                                "type": "EMA",
+                                "length": 20,
+                                "inventedField": True,
+                                "params": {"length": 20},
+                                "outputs": ["ema20"],
+                            }
+                        ],
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "fromNodeId": "bars",
+                    "toNodeId": "features",
+                    "toInputKey": "bars",
+                    "fromPath": "$.data.bars",
+                }
+            ],
+            "outputNodeId": "features",
+        }
+    )
+
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+
+    assert {issue.code for issue in issues} >= {
+        "indicator_pack_feature_fields_retired",
+        "indicator_pack_feature_type_noncanonical",
     }
 
 
