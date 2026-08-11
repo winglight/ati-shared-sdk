@@ -35,6 +35,44 @@ def test_workflow_templates_delegate_all_rules_and_output_format_to_one_attachme
         ) == item.template
 
 
+def test_backtest_optimization_has_an_isolated_template_and_strict_json_guard() -> None:
+    template = next(
+        item
+        for item in _builtin_prompt_templates()
+        if item.id == "strategy-backtest-optimization-v1"
+    )
+
+    assert template.module == "strategy_backtest_optimization"
+    assert "backtest_optimization_context.json" in template.template
+    assert "backtest_ai_optimization.v1" in template.template
+    assert "merge_node_config" in template.template
+    assert "merge_runtime_spec" in template.template
+    assert "Agent conversations" in template.template
+    assert "agents_strategy_studio_v2_workflow_revision" not in template.template
+    assert "{{latest_user_request}}" not in template.template
+    guarded = apply_module_output_guard(
+        template.template,
+        template.module,
+        variables={"user_language": "zh"},
+    )
+    assert "JSON 输出完整性" in guarded
+
+
+def test_simulation_optimization_keeps_structural_changes_advisory() -> None:
+    template = next(
+        item
+        for item in _builtin_prompt_templates()
+        if item.id == "strategy-simulation-optimization-v1"
+    )
+
+    assert template.module == "strategy_simulation_optimization"
+    assert "simulation_optimization_context.json" in template.template
+    assert "simulation_ai_optimization.v1" in template.template
+    assert "structuralSuggestions" in template.template
+    assert "advisory text only" in template.template
+    assert "Never add or delete nodes" in template.template
+
+
 def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_attachment() -> None:
     intent_modules = {
         "agents_strategy_studio_v2_intent",
