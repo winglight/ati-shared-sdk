@@ -216,15 +216,21 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
         "clamp",
         "highest",
         "lowest",
+        "mean_by_session_time",
     }
     highest = next(item for item in contract["functions"] if item["name"] == "highest")
     lowest = next(item for item in contract["functions"] if item["name"] == "lowest")
     assert highest["signature"] == "highest(feature_name, positive_integer_literal)"
     assert "highest(high[-1], 5)" in highest["arguments"]
     assert lowest["signature"] == "lowest(feature_name, positive_integer_literal)"
+    session_mean = next(item for item in contract["functions"] if item["name"] == "mean_by_session_time")
+    assert session_mean["key"] == "mean_by_session_time"
+    assert session_mean["resultType"] == "number"
+    assert session_mean["signature"] == "mean_by_session_time(feature_name, positive_integer_literal)"
     assert {item["expression"] for item in contract["examples"]} >= {
         "highest(high, 5)[-1]",
         "lowest(low, 5)[-1]",
+        "sessionCumVolume / mean_by_session_time(sessionCumVolume, 20)",
     }
 
 

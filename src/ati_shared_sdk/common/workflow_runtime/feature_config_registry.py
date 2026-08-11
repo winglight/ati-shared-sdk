@@ -10,11 +10,16 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
+from .formula_feature_engine import (
+    FORMULA_FEATURE_DSL_VERSION,
+    compile_formula_features,
+    get_formula_feature_dsl_contract as _get_formula_feature_dsl_contract,
+)
+
 
 NODE_CONFIG_TEMPLATE_SCHEMA_VERSION = "feature_config_template.v1"
 FEATURE_CONFIG_TEMPLATE_SCHEMA_VERSION = NODE_CONFIG_TEMPLATE_SCHEMA_VERSION
 NODE_CONFIG_HELP_SCHEMA_VERSION = "node_config_help.v1"
-FORMULA_FEATURE_DSL_VERSION = "formula_feature_expression.v1"
 
 
 def _market_regime_config(
@@ -870,43 +875,7 @@ def list_indicator_definitions() -> list[dict[str, Any]]:
 
 
 def get_formula_feature_dsl_contract() -> dict[str, Any]:
-    return {
-        "schemaVersion": FORMULA_FEATURE_DSL_VERSION,
-        "rawFields": ["symbol", "timestamp", "time", "timeframe", "open", "high", "low", "close", "volume"],
-        "functions": [
-            {"name": "min", "signature": "min(value, ...)"},
-            {"name": "max", "signature": "max(value, ...)"},
-            {"name": "abs", "signature": "abs(value)"},
-            {"name": "clamp", "signature": "clamp(value, minimum, maximum)"},
-            {
-                "name": "highest",
-                "signature": "highest(feature_name, positive_integer_literal)",
-                "arguments": (
-                    "The first argument must be an unindexed feature name such as high or bar.high; "
-                    "the second must be a positive integer literal. To exclude the current bar, offset "
-                    "the completed function result: highest(high, 5)[-1]. Never write highest(high[-1], 5)."
-                ),
-            },
-            {
-                "name": "lowest",
-                "signature": "lowest(feature_name, positive_integer_literal)",
-                "arguments": (
-                    "The first argument must be an unindexed feature name such as low or bar.low; "
-                    "the second must be a positive integer literal. To exclude the current bar, offset "
-                    "the completed function result: lowest(low, 5)[-1]. Never write lowest(low[-1], 5)."
-                ),
-            },
-        ],
-        "historySyntax": "feature[-N]",
-        "causality": "Only current and prior values are allowed; positive/future offsets are not supported.",
-        "examples": [
-            {"name": "typicalPrice", "expression": "(high + low + close) / 3"},
-            {"name": "candleRange", "expression": "high - low"},
-            {"name": "breakout", "expression": "close >= highest(high, 20)"},
-            {"name": "priorSwingHigh", "expression": "highest(high, 5)[-1]"},
-            {"name": "priorSwingLow", "expression": "lowest(low, 5)[-1]"},
-        ],
-    }
+    return _get_formula_feature_dsl_contract()
 
 
 def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> None:
@@ -919,9 +888,7 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
             INDICATOR_PACK_CONFIG_VERSION,
             SUPPORTED_CONFIGURED_FEATURE_TYPES,
         )
-        from .workflow_engine import _compile_derived_features
-
-        _compile_derived_features(config)
+        compile_formula_features(config)
         if config.get("version") != INDICATOR_PACK_CONFIG_VERSION:
             raise ValueError(f"feature.indicator_pack config.version must be {INDICATOR_PACK_CONFIG_VERSION!r}.")
         if "indicators" in config:
