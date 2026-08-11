@@ -16,6 +16,9 @@ _ASSET_ALIASES = {
     "OPTION": "OPT",
     "OPTIONS": "OPT",
     "IOPT": "OPT",
+    # Legacy symbol inference emits CRYPTO for USD/USDT spot pairs. The
+    # manifest vocabulary is explicit about spot versus perpetual products.
+    "CRYPTO": "CRYPTO_SPOT",
 }
 
 
