@@ -1590,6 +1590,20 @@ def _evaluate_derived_feature_expression(
     return evaluate(tree)
 
 
+# Formula features are owned by the shared consumer-neutral engine. These
+# aliases preserve the private names adopted by older Workflow consumers while
+# ensuring both Workflow and Screener execute one implementation.
+from .formula_feature_engine import (  # noqa: E402
+    CompiledFormulaFeature as _CompiledDerivedFeature,
+    FormulaFeatureCompilationError as _DerivedFeatureCompilationError,
+    _compile_derived_features,
+    _derived_expression_market_time,
+    _evaluate_derived_feature_expression,  # noqa: F401
+    analyze_derived_feature_formula,  # noqa: F401,F811
+    evaluate_formula_features,
+)
+
+
 def _lorentzian_classification_series(
     closes: Sequence[float | None],
     features: Sequence[Sequence[float | None]],
@@ -5087,33 +5101,13 @@ class StrategyStudioWorkflowEngine:
         derived_features = node.config.get("derivedFeatures")
         if isinstance(derived_features, Mapping):
             try:
-                compiled_derived_features = _compile_derived_features(node.config)
+                feature_rows = evaluate_formula_features(feature_rows, node.config)
             except _DerivedFeatureCompilationError as exc:
                 raise RuntimeError(
                     f"Invalid derived feature `{exc.feature_name}` expression: {exc}"
                 ) from exc
-            expression_series = {
-                key: [row.get(key) for row in feature_rows]
-                for key in {key for row in feature_rows for key in row}
-            }
-            for compiled_feature in compiled_derived_features:
-                feature_name = compiled_feature.name
-                computed_series: list[Any] = []
-                for index, feature_row in enumerate(feature_rows):
-                    try:
-                        value = _evaluate_derived_feature_expression(
-                            compiled_feature.arithmetic_code or compiled_feature.tree,
-                            feature_row,
-                            series=expression_series,
-                            index=index,
-                        )
-                        feature_row[feature_name] = value
-                        computed_series.append(value)
-                    except (SyntaxError, TypeError, ValueError, ZeroDivisionError) as exc:
-                        raise RuntimeError(
-                            f"Invalid derived feature `{feature_name}` expression: {exc}"
-                        ) from exc
-                expression_series[feature_name] = computed_series
+            except (SyntaxError, TypeError, ValueError, ZeroDivisionError) as exc:
+                raise RuntimeError(f"Invalid derived feature expression: {exc}") from exc
             if feature_rows:
                 latest = dict(feature_rows[-1])
         return {
