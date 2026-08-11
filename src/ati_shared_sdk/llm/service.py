@@ -62,6 +62,7 @@ _STRICT_JSON_OUTPUT_MODULES = frozenset(
         "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
         "strategy_backtest_evaluation",
+        "strategy_backtest_optimization",
         "strategy_spec_runtime_daily_report",
         "strategy_spec_runtime_periodic_report",
         "strategy_simulation_evaluation",
@@ -463,6 +464,28 @@ confidenceScore must be between 0 and 1.
 
 workflowPatch is optional and advisory. Include it only for a small supported change to an existing node. Never add/delete nodes, change symbols, timeframes, account settings, broker settings, credentials, or runtime mode. Never recommend Paper. Never instruct automatic deployment or trading. If the authoritative action is RUN_SIMULATION, preserve it. If it is OPTIMIZE_AND_REBACKTEST, specify the optimization scope and Backtest success criteria.
 """.strip()
+    backtest_optimization_template = """
+You generate one reviewable, unverified Workflow Patch for a completed Strategy Studio Backtest. Return exactly one JSON object and do not use Markdown.
+
+Use only backtest_optimization_context.json. The attachment contains final aggregate metrics, the deterministic final decision, the exact sanitized Workflow snapshot used by the Run, schemas only for node types in that Workflow, Risk/EE schemas, and the complete output contract. It does not contain trades, orders, curves, charts, logs, raw stress paths, Agent conversations, or the current browser draft. Do not ask for or infer any excluded data.
+
+The deterministic finalDecision.primaryAction remains authoritative. Do not weaken a blocked or failed gate, claim that a patch is verified, promise improvement, recommend automatic saving, or recommend deployment. Diagnose at most five evidence-supported problems. Every evidenceIds value must be an exact key from evidenceCatalog.
+
+When a concrete, minimal configuration change is supported, emit workflowPatch.applicable=true with at most ten operations. Allowed operation types are only merge_node_config for an existing nodeId and merge_runtime_spec for specKey riskSpec or eeSpec. Every configPatch field must be declared by the supplied schema. Never add, delete, replace, enable, or disable a node; never change edges, topology, orderSpec, simulationSpec, runtimeBindings, Workflow identity, symbols, timeframe, Backtest request, costs, or metadata.
+
+When evidence does not support a safe value, or the problem is data quality, a program defect, insufficient sample/OOS coverage, or an unsafe schema mismatch, emit workflowPatch.applicable=false, an empty operations array, and a specific noPatchReason. A diagnosis without a patch is a valid result. Follow outputContract exactly, including schemaVersion=backtest_ai_optimization.v1, diagnoses and nextActions limits, confidence range 0 to 1, validationTask, passCriteria, warnings, and the applicable/noPatchReason invariants.
+""".strip()
+    simulation_optimization_template = """
+You generate one reviewable, unverified Workflow Patch or a concrete advisory plan for a completed Strategy Studio Simulation. Return exactly one JSON object and do not use Markdown.
+
+Use only simulation_optimization_context.json. The attachment contains final aggregate evidence, the deterministic final decision, the exact sanitized Workflow snapshot used by the Run, relevant schemas, and the complete output contract. Do not ask for or infer trades, orders, curves, logs, raw stress paths, Agent conversations, or the current browser draft.
+
+The deterministic finalDecision.primaryAction remains authoritative. Do not weaken failed gates, claim that a patch is verified, promise improvement, recommend automatic saving, or recommend deployment. Every evidenceIds value must be an exact key from evidenceCatalog.
+
+For a concrete minimal configuration change, emit workflowPatch.applicable=true. Allowed operations are only merge_node_config for an existing nodeId and merge_runtime_spec for riskSpec or eeSpec. Every field must be declared by the supplied schema. Never add or delete nodes, change edges, topology, identity, symbols, timeframe, Simulation request, costs, metadata, or auto-save.
+
+If no safe value is supported, emit workflowPatch.applicable=false, operations=[], and a specific noPatchReason. Put concrete manual design ideas in structuralSuggestions; these may explicitly suggest adding, removing, or reconnecting nodes, but are advisory text only and must never appear as executable operations. Follow outputContract exactly, including schemaVersion=simulation_ai_optimization.v1 and all limits/invariants.
+""".strip()
     simulation_evaluation_template = """
 You diagnose an Algo Trader Intelligence Strategy simulation after deterministic Report and optional Monte Carlo execution stress. Return exactly one JSON object; do not use Markdown.
 
@@ -611,6 +634,24 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             template=backtest_evaluation_template,
             description="Backtest assessment with an optional constrained, human-reviewed Strategy patch.",
             output_schema_hint="JSON object with assessment fields and optional workflowPatch.operations using merge_node_config only.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-backtest-optimization-v1",
+            module="strategy_backtest_optimization",
+            group="strategy_evaluation",
+            name="Strategy Backtest Optimization V1",
+            template=backtest_optimization_template,
+            description="Generate a strict, evidence-bound Backtest Workflow Patch for human review.",
+            output_schema_hint="backtest_ai_optimization.v1 from the attached outputContract.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-simulation-optimization-v1",
+            module="strategy_simulation_optimization",
+            group="strategy_evaluation",
+            name="Strategy Simulation Optimization V1",
+            template=simulation_optimization_template,
+            description="Generate a strict Simulation Workflow Patch or concrete advisory plan for human review.",
+            output_schema_hint="simulation_ai_optimization.v1 from the attached outputContract.",
         ),
         LlmPromptTemplate(
             id="strategy-simulation-evaluation-default",
