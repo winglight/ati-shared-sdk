@@ -7,6 +7,7 @@ import logging
 from contextlib import suppress
 from datetime import datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
+from uuid import uuid4
 
 import httpx
 
@@ -17,6 +18,10 @@ from ati_shared_sdk.shared.service_config import ServiceConfigResolver
 
 from .dto import (
     AccountSummaryItem,
+    BrokerFundamentalReport,
+    BrokerHistoricalNewsItem,
+    BrokerHistoricalNewsRequest,
+    BrokerNewsProvider,
     FutureOrderRequest,
     HistoricalBar,
     HistoricalTickBidAsk,
@@ -25,6 +30,8 @@ from .dto import (
     OrderResult,
     PositionItem,
     RealTimePrice,
+    ScreenerDiscoveryRequest,
+    ScreenerSnapshot,
     StockOrderRequest,
     TickByTickBidAsk,
     TickByTickLast,
@@ -32,11 +39,13 @@ from .dto import (
     dataclass_from_payload,
     dataclass_to_payload,
     parse_datetime,
+    screener_snapshot_from_payload,
     trade_update_from_payload,
 )
 from .errors import (
     BrokerCapabilityError,
     BrokerConnectionError,
+    BrokerContractError,
     BrokerError,
     BrokerOrderError,
     options_trading_not_supported,
@@ -55,6 +64,8 @@ class _RemoteStream:
         req_id: int | None,
         listener: PubSubListener,
         item_cls: type[Any] | None,
+        owner_id: str | None = None,
+        heartbeat_timeout_seconds: float | None = None,
     ) -> None:
         self._client = client
         self._stream_id = stream_id
@@ -62,21 +73,102 @@ class _RemoteStream:
         self._item_cls = item_cls
         self.req_id = req_id
         self._closed = False
+        self.last_sequence: int | None = None
+        self.last_envelope: Mapping[str, Any] | None = None
+        self._owner_id = owner_id
+        self._heartbeat_interval = (
+            max(1.0, float(heartbeat_timeout_seconds) / 3.0)
+            if owner_id and heartbeat_timeout_seconds
+            else None
+        )
+        self._heartbeat_task = (
+            asyncio.create_task(self._heartbeat_loop())
+            if self._heartbeat_interval is not None
+            else None
+        )
 
     def __aiter__(self) -> "_RemoteStream":
         return self
 
     async def __anext__(self) -> Any:
-        message = await self._listener.__anext__()
-        payload = message.get("payload") if isinstance(message, Mapping) else message
-        if self._item_cls is not None and isinstance(payload, Mapping):
-            return dataclass_from_payload(self._item_cls, payload)
-        return payload
+        while True:
+            message = await self._listener.__anext__()
+            if isinstance(message, Mapping):
+                self._accept_envelope(message)
+            payload = message.get("payload") if isinstance(message, Mapping) else message
+            if isinstance(message, Mapping) and message.get("event_kind") == "status":
+                status = str(payload.get("status") or "") if isinstance(payload, Mapping) else ""
+                if status == "CANCELLED":
+                    raise StopAsyncIteration
+                if status == "RETRYING":
+                    continue
+                error = payload.get("error") if isinstance(payload, Mapping) else None
+                raise BrokerError(
+                    str(error.get("message") or "Broker stream failed") if isinstance(error, Mapping) else "Broker stream failed",
+                    code=str(error.get("code") or "broker_stream_error") if isinstance(error, Mapping) else "broker_stream_error",
+                    details=(error.get("details") if isinstance(error, Mapping) and isinstance(error.get("details"), Mapping) else {}),
+                )
+            if self._item_cls is not None and isinstance(payload, Mapping):
+                if self._item_cls is ScreenerSnapshot:
+                    return screener_snapshot_from_payload(payload)
+                return dataclass_from_payload(self._item_cls, payload)
+            return payload
+
+    def _accept_envelope(self, envelope: Mapping[str, Any]) -> None:
+        raw_sequence = envelope.get("sequence")
+        if raw_sequence is None:
+            return
+        try:
+            sequence = int(raw_sequence)
+        except (TypeError, ValueError) as exc:
+            raise BrokerError(
+                "Broker stream envelope sequence is invalid",
+                code="screeners_stream_sequence_invalid",
+            ) from exc
+        if sequence <= 0:
+            raise BrokerError(
+                "Broker stream envelope sequence is invalid",
+                code="screeners_stream_sequence_invalid",
+            )
+        if self.last_sequence is not None and sequence != self.last_sequence + 1:
+            raise BrokerError(
+                (
+                    "Broker stream sequence gap: expected "
+                    f"{self.last_sequence + 1}, got {sequence}"
+                ),
+                code="screeners_stream_sequence_gap",
+                details={
+                    "streamId": self._stream_id,
+                    "expected": self.last_sequence + 1,
+                    "actual": sequence,
+                },
+            )
+        self.last_sequence = sequence
+        self.last_envelope = envelope
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._closed and self._heartbeat_interval is not None:
+                await asyncio.sleep(self._heartbeat_interval)
+                if self._closed:
+                    return
+                await self._client._post(
+                    f"/broker/streams/{self._stream_id}/heartbeat",
+                    {"owner_id": self._owner_id},
+                )
+        except asyncio.CancelledError:
+            raise
 
     async def aclose(self) -> None:
         if self._closed:
             return
         self._closed = True
+        heartbeat_task = self._heartbeat_task
+        self._heartbeat_task = None
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
         with suppress(Exception):
             await self._listener.aclose()
         with suppress(Exception):
@@ -165,6 +257,13 @@ class BrokerRunnerClient:
 
     async def get_capabilities(self) -> Mapping[str, Any]:
         return await self._get("/broker/capabilities")
+
+    async def get_scanner_parameters(self) -> str:
+        payload = await self._get("/broker/scanner/parameters")
+        xml = payload.get("xml") if isinstance(payload, Mapping) else None
+        if not isinstance(xml, str) or not xml.strip():
+            raise BrokerContractError("Broker Runner returned no scanner parameter XML")
+        return xml
 
     def set_trade_update_handler(
         self, handler: Callable[[TradeUpdate], Awaitable[None]] | None
@@ -287,6 +386,79 @@ class BrokerRunnerClient:
                 "tag_filters": tag_filters,
                 "stream_seconds": stream_seconds,
             },
+        )
+
+    async def stream_scanner_data(
+        self,
+        request: ScreenerDiscoveryRequest,
+    ) -> AsyncIterator[ScreenerSnapshot]:
+        owner_id = f"broker-runner-client:{uuid4().hex}"
+        handle = await self._post(
+            "/broker/streams/scanner",
+            {
+                "owner_id": owner_id,
+                "heartbeat_timeout_seconds": 90.0,
+                "request": dataclass_to_payload(request),
+            },
+            timeout=self._market_data_timeout,
+        )
+        return await self._remote_stream(handle, ScreenerSnapshot)
+
+    async def request_news_providers(self) -> list[BrokerNewsProvider]:
+        payload = await self._get("/broker/news/providers")
+        return [
+            dataclass_from_payload(BrokerNewsProvider, item)
+            for item in payload.get("items", ())
+            if isinstance(item, Mapping)
+        ]
+
+    async def request_historical_news(
+        self,
+        request: BrokerHistoricalNewsRequest,
+    ) -> list[BrokerHistoricalNewsItem]:
+        payload = await self._post(
+            "/broker/news/historical",
+            dataclass_to_payload(request),
+            timeout=self._market_data_timeout,
+        )
+        result: list[BrokerHistoricalNewsItem] = []
+        for item in payload.get("items", ()):
+            if not isinstance(item, Mapping):
+                continue
+            published_at = parse_datetime(item.get("published_at"))
+            if published_at is None:
+                continue
+            result.append(
+                BrokerHistoricalNewsItem(
+                    article_id=str(item.get("article_id") or ""),
+                    provider_code=str(item.get("provider_code") or ""),
+                    published_at=published_at,
+                    headline=str(item.get("headline") or "").strip() or None,
+                )
+            )
+        return result
+
+    async def request_fundamental_report(
+        self,
+        contract: Mapping[str, Any] | Any,
+        *,
+        report_type: str,
+    ) -> BrokerFundamentalReport:
+        payload = await self._post(
+            "/broker/fundamentals/report",
+            {"contract": _contract_payload(contract), "report_type": report_type},
+            timeout=self._market_data_timeout,
+        )
+        received_at = parse_datetime(payload.get("received_at"))
+        if received_at is None:
+            raise BrokerError(
+                "Broker runner returned an invalid fundamental report timestamp",
+                code="screener_fundamental_payload_invalid",
+            )
+        return BrokerFundamentalReport(
+            report_type=str(payload.get("report_type") or ""),
+            content=str(payload.get("content") or ""),
+            received_at=received_at,
         )
 
     async def request_market_snapshot(
@@ -436,12 +608,27 @@ class BrokerRunnerClient:
         if self._pubsub is None:
             raise BrokerConnectionError("Redis pub/sub is required for broker runner streams")
         listener = await self._pubsub.listen(str(handle["channel"]))
+        owner_id = str(handle.get("owner_id") or "").strip() or None
+        if owner_id is not None and bool(handle.get("activation_required")):
+            try:
+                await self._post(
+                    f"/broker/streams/{handle['stream_id']}/heartbeat",
+                    {"owner_id": owner_id},
+                )
+            except Exception:
+                with suppress(Exception):
+                    await listener.aclose()
+                with suppress(Exception):
+                    await self._delete(f"/broker/streams/{handle['stream_id']}")
+                raise
         return _RemoteStream(
             client=self,
             stream_id=str(handle["stream_id"]),
             req_id=handle.get("req_id"),
             listener=listener,
             item_cls=item_cls,
+            owner_id=owner_id,
+            heartbeat_timeout_seconds=handle.get("heartbeat_timeout_seconds"),
         )
 
     def _ensure_event_tasks(self) -> None:
