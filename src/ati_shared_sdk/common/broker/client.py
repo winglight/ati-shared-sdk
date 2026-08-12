@@ -329,6 +329,22 @@ class BrokerRunnerClient:
             await self._post("/broker/orders/stock", dataclass_to_payload(request)),
         )
 
+    async def place_order_v2(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Submit a broker-neutral V2 order through the active Runner."""
+
+        result = await self._post("/broker/v2/orders", payload)
+        if not isinstance(result, Mapping):
+            raise BrokerContractError("Broker Runner returned an invalid V2 order update")
+        return dict(result)
+
+    async def cancel_order_v2(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Cancel a broker-neutral V2 order through the active Runner."""
+
+        result = await self._post("/broker/v2/orders/cancel", payload)
+        if not isinstance(result, Mapping):
+            raise BrokerContractError("Broker Runner returned an invalid V2 cancel update")
+        return dict(result)
+
     async def place_future_order(self, request: FutureOrderRequest) -> OrderResult:
         return dataclass_from_payload(
             OrderResult,
