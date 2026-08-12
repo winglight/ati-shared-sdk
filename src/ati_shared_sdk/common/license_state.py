@@ -1167,13 +1167,14 @@ class LocalLicenseManager:
 
     @staticmethod
     def _is_explicit_cloud_unbind_error(error: PermissionError) -> bool:
-        detail = str(error)
+        detail = str(error).casefold()
         return any(
             marker in detail
             for marker in (
                 "lease_inactive",
                 "environment_inactive",
-                "Lease not found",
+                "lease not found",
+                "environment not found",
             )
         )
 
