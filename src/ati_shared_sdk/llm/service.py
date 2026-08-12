@@ -375,34 +375,23 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 
 执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
-    research_evaluation_template = """
-你是 Strategy Studio 的策略研究评估器。请只返回一个 JSON object。
+    research_evaluation_markdown_en_template = """
+Analyze the strategy in the attachments, and evaluate its feasibility and potential performance.
 
-输入附件：
-- idea.json: 研究 idea 的标题、来源、描述、媒体和元信息。
-- pinescript.pine/subtitle.txt: 如存在，作为策略逻辑证据。
+Attachment overview:
+{{attachment_context_hint}}
 
-输出字段：
-{
-  "overallScore": 0-100,
-  "researchValueScore": 0-100,
-  "clarityScore": 0-100,
-  "implementabilityScore": 0-100,
-  "riskScore": 0-100,
-  "overfittingRiskScore": 0-100,
-  "sourceReliabilityScore": 0-100,
-  "studioCompatibilityScore": 0-100,
-  "recommendedAction": "reject" | "watch" | "review" | "high_priority_review",
-  "strategySummary": "简短中文总结",
-  "reasoningSummary": "为什么值得或不值得继续",
-  "keyLogic": ["可测试的入场/出场/过滤逻辑"],
-  "missingInformation": ["缺失信息"],
-  "riskWarnings": ["风险"]
-}
+Respond as Markdown text. The response has no fixed structure.
+Retain AI scoring, but present scores as part of the Markdown assessment without fixed fields or placement.
+""".strip()
+    research_evaluation_markdown_zh_template = """
+分析附件中的策略，并评估其可行性和可能的绩效。
 
-阈值参考：{{thresholds}}。
-如果规则不清晰、不可矢量化、无法形成可测试 workflow，recommendedAction 必须是 reject 或 watch。
-JSON 必须能被 JSON.parse 直接解析；任何字符串字段都不得包含未转义的真实换行，strategySummary/reasoningSummary 保持单行；字符串内部双引号必须写成 \"。
+附件内容简介：
+{{attachment_context_hint}}
+
+请使用 Markdown 文本回答，输出结构不固定。
+保留 AI 评分，但将评分作为 Markdown 评估内容的一部分展示，不限定字段或位置。
 """.strip()
     research_workflow_template = """
 用户输入：
@@ -613,9 +602,27 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             module="strategy_research_evaluation",
             group="research",
             name="Strategy Research Evaluation Default",
-            template=research_evaluation_template,
-            description="Default Strategy Studio research idea evaluation prompt.",
-            output_schema_hint="JSON object with scores, recommendedAction, summaries, keyLogic, missingInformation, riskWarnings.",
+            template=research_evaluation_markdown_en_template,
+            description="Legacy alias for the English Markdown research evaluation prompt.",
+            output_schema_hint="Markdown text with no fixed schema.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-research-evaluation-markdown-en",
+            module="strategy_research_evaluation",
+            group="research",
+            name="Strategy Research Evaluation Markdown (English)",
+            template=research_evaluation_markdown_en_template,
+            description="Analyze an attached strategy and assess feasibility and potential performance in English.",
+            output_schema_hint="Markdown text with no fixed schema.",
+        ),
+        LlmPromptTemplate(
+            id="strategy-research-evaluation-markdown-zh",
+            module="strategy_research_evaluation",
+            group="research",
+            name="Strategy Research Evaluation Markdown (Chinese)",
+            template=research_evaluation_markdown_zh_template,
+            description="Analyze an attached strategy and assess feasibility and potential performance in Chinese.",
+            output_schema_hint="Markdown text with no fixed schema.",
         ),
         LlmPromptTemplate(
             id="strategy-research-workflow-default",
