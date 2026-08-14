@@ -557,6 +557,46 @@ async def test_llm_service_retries_transient_5xx_once_before_failover(
 
 
 @pytest.mark.asyncio
+async def test_llm_service_max_attempts_one_disables_retry_and_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = LlmProviderConfig(provider_id="primary", url="https://primary.example/v1", priority=0)
+    backup = LlmProviderConfig(provider_id="backup", url="https://backup.example/v1", priority=10)
+    calls: list[str] = []
+
+    async def request(**kwargs: object) -> tuple[str, dict[str, int] | None]:
+        config = kwargs["config"]
+        calls.append(config.provider_id)  # type: ignore[union-attr]
+        raise httpx.ReadTimeout("single attempt failed")
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: primary,
+            get_active_provider_id=lambda: "primary",
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=True),
+            list_providers=lambda: [primary, backup],
+        ),
+        template_store=SimpleNamespace(
+            refresh=_async_noop,
+            find_template=lambda *_args: LlmPromptTemplate(
+                id="template-1",
+                module="test_module",
+                name="Test",
+                template="Hello",
+            ),
+        ),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+    )
+
+    result = await service.run(module="test_module", variables={}, max_attempts=1)
+
+    assert result.ok is False
+    assert calls == ["primary"]
+
+
+@pytest.mark.asyncio
 async def test_web_ai_reuses_only_the_current_users_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
