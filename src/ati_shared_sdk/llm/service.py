@@ -1375,6 +1375,8 @@ class LlmService:
         active_config = self._config_store.get_config()
         policy = self._failover_policy()
         candidates = self._eligible_provider_candidates(policy)
+        if max_attempts == 1:
+            candidates = candidates[:1]
         if timeout_seconds is not None:
             candidates = [
                 replace(item, timeout_seconds=max(int(timeout_seconds), _LLM_MIN_TIMEOUT_SECONDS))
@@ -1462,7 +1464,8 @@ class LlmService:
                 )
                 half_open_probe = state.status == "half_open"
                 provider_succeeded = False
-                attempt_limit = 1 if half_open_probe else 2
+                configured_attempt_limit = 2 if max_attempts is None else max(1, int(max_attempts))
+                attempt_limit = 1 if half_open_probe else configured_attempt_limit
                 for attempt in range(1, attempt_limit + 1):
                     try:
                         if not selected_config.url:
