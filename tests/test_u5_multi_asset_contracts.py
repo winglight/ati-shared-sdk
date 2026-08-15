@@ -138,6 +138,8 @@ def _envelope(
             "objectSchemaVersion": f"market-data.{data_type}.v1",
             "instrumentId": instrument.instrument_id,
             "relatedInstrumentId": related_instrument_id,
+            "marketDataTargetId": "market-data:mock:paper",
+            "sequence": 1,
             "eventTime": "2026-08-02T00:00:00Z",
             "availableAt": "2026-08-02T00:00:01Z",
             "observedAt": "2026-08-02T00:00:02Z",
