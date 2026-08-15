@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from datetime import timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -199,6 +201,8 @@ class MarketDataObjectEnvelopeV1(UnifiedRuntimeModel):
     event_time: str = Field(alias="eventTime")
     available_at: str = Field(alias="availableAt")
     observed_at: str = Field(alias="observedAt")
+    source: str | None = None
+    metadata_hash: str | None = Field(default=None, alias="metadataHash")
     payload: dict[str, Any]
     object_hash: str | None = Field(default=None, alias="objectHash")
 
@@ -213,6 +217,16 @@ class MarketDataObjectEnvelopeV1(UnifiedRuntimeModel):
     @classmethod
     def _validate_schema_version(cls, value: str) -> str:
         return _require_text(value, "objectSchemaVersion")
+
+    @field_validator("source")
+    @classmethod
+    def _validate_source(cls, value: str | None) -> str | None:
+        return None if value is None else _require_text(value, "source")
+
+    @field_validator("metadata_hash", mode="before")
+    @classmethod
+    def _validate_metadata_hash(cls, value: Any) -> str | None:
+        return None if value is None else _require_sha256(value, "metadataHash")
 
     @field_validator("event_time", "available_at", "observed_at", mode="before")
     @classmethod
@@ -233,6 +247,46 @@ class MarketDataObjectEnvelopeV1(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError(
                 "market data object clock must satisfy eventTime <= availableAt <= observedAt"
             )
+        if self.object_type in {"mark", "index", "funding"} and (
+            self.source is None or self.metadata_hash is None
+        ):
+            raise UnifiedRuntimeContractError(
+                "mark/index/funding objects require source and metadataHash"
+            )
+        perpetual_payload_fields = {
+            "mark": ("markPriceDecimal",),
+            "index": ("indexPriceDecimal",),
+            "funding": ("fundingRateDecimal", "nextFundingTime"),
+        }
+        required = perpetual_payload_fields.get(self.object_type, ())
+        missing = [name for name in required if name not in self.payload]
+        if missing:
+            raise UnifiedRuntimeContractError(
+                "market data object payload is missing required fields: "
+                + ", ".join(missing)
+            )
+        decimal_fields = {
+            "mark": ("markPriceDecimal",),
+            "index": ("indexPriceDecimal",),
+            "funding": ("fundingRateDecimal",),
+        }.get(self.object_type, ())
+        for field_name in decimal_fields:
+            value = self.payload[field_name]
+            canonical = canonical_decimal_string(value)
+            if not isinstance(value, str) or value != canonical:
+                raise UnifiedRuntimeContractError(
+                    f"market data payload field {field_name} must be a canonical Decimal string"
+                )
+            if self.object_type in {"mark", "index"} and Decimal(value) <= 0:
+                raise UnifiedRuntimeContractError(
+                    f"market data payload field {field_name} must be positive"
+                )
+        if self.object_type == "funding":
+            next_funding = parse_utc_datetime(self.payload["nextFundingTime"])
+            if not event_time < next_funding <= event_time + timedelta(hours=24):
+                raise UnifiedRuntimeContractError(
+                    "nextFundingTime must be after eventTime and within 24 hours"
+                )
         canonical_runtime_payload(self.payload)
         expected_hash = compute_runtime_contract_hash(
             self,
