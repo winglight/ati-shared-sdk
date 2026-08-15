@@ -345,6 +345,69 @@ class BrokerRunnerClient:
             raise BrokerContractError("Broker Runner returned an invalid V2 cancel update")
         return dict(result)
 
+    async def reconcile_v2(
+        self, execution_target_id: str | None = None
+    ) -> Mapping[str, Any]:
+        result = await self._get(
+            "/broker/v2/reconciliation",
+            params={"executionTargetId": execution_target_id},
+        )
+        if not isinstance(result, Mapping):
+            raise BrokerContractError("Broker Runner returned invalid V2 reconciliation")
+        return dict(result)
+
+    async def market_metadata_v2(
+        self, execution_target_id: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        result = await self._get(
+            "/broker/v2/market-metadata",
+            params={"executionTargetId": execution_target_id},
+        )
+        if not isinstance(result, list) or not all(
+            isinstance(item, Mapping) for item in result
+        ):
+            raise BrokerContractError("Broker Runner returned invalid V2 market metadata")
+        return [dict(item) for item in result]
+
+    async def market_data_objects_v1(
+        self, market_data_target_id: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        result = await self._get(
+            "/broker/v2/market-data-objects",
+            params={"marketDataTargetId": market_data_target_id},
+        )
+        if not isinstance(result, list) or not all(
+            isinstance(item, Mapping) for item in result
+        ):
+            raise BrokerContractError("Broker Runner returned invalid market-data objects")
+        return [dict(item) for item in result]
+
+    async def position_risk_v1(
+        self, execution_target_id: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        result = await self._get(
+            "/broker/v2/position-risk",
+            params={"executionTargetId": execution_target_id},
+        )
+        if not isinstance(result, list) or not all(
+            isinstance(item, Mapping) for item in result
+        ):
+            raise BrokerContractError("Broker Runner returned invalid position risk")
+        return [dict(item) for item in result]
+
+    async def funding_ledger_v1(
+        self, execution_target_id: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        result = await self._get(
+            "/broker/v2/funding-ledger",
+            params={"executionTargetId": execution_target_id},
+        )
+        if not isinstance(result, list) or not all(
+            isinstance(item, Mapping) for item in result
+        ):
+            raise BrokerContractError("Broker Runner returned invalid funding ledger")
+        return [dict(item) for item in result]
+
     async def place_future_order(self, request: FutureOrderRequest) -> OrderResult:
         return dataclass_from_payload(
             OrderResult,
