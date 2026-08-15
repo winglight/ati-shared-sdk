@@ -106,7 +106,7 @@ RISK_DOMAIN_REGISTRY: dict[str, RiskDomainDefinitionV1] = {
             valuationCurrencyPolicy="instrument_settlement_currency",
             marginModelId="crypto.perpetual.margin.v1",
             riskEvaluatorCapabilityId="risk.crypto_perpetual.v1",
-            requiredDataFreshnessSeconds={"mark": 5, "index": 10, "funding": 28800},
+            requiredDataFreshnessSeconds={"mark": 5, "index": 10, "funding": 60},
         ),
         RiskDomainDefinitionV1(
             schemaVersion="risk-domain-definition.v1",
@@ -205,4 +205,3 @@ def risk_domain_registry_payload() -> list[dict[str, Any]]:
         definition.model_dump(by_alias=True, mode="json")
         for _, definition in sorted(RISK_DOMAIN_REGISTRY.items())
     ]
-
