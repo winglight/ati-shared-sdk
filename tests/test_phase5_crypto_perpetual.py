@@ -188,6 +188,20 @@ def test_one_way_projection_blocks_reduce_only_crossing_or_reversal() -> None:
     )
     assert (projected, increasing, reducing) == ("-1", True, False)
 
+    projected, increasing, reducing = project_one_way_contracts(
+        current_contracts_decimal="-10",
+        side="BUY",
+        quantity_decimal="4",
+    )
+    assert (projected, increasing, reducing) == ("-6", False, True)
+
+    projected, increasing, reducing = project_one_way_contracts(
+        current_contracts_decimal="-10",
+        side="BUY",
+        quantity_decimal="11",
+    )
+    assert (projected, increasing, reducing) == ("1", True, False)
+
 
 def test_order_risk_allows_fresh_entry_and_strict_reduce_only() -> None:
     entry = evaluate_perpetual_order_risk(

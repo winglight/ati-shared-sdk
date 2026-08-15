@@ -143,6 +143,11 @@ def _envelope(
             "eventTime": "2026-08-02T00:00:00Z",
             "availableAt": "2026-08-02T00:00:01Z",
             "observedAt": "2026-08-02T00:00:02Z",
+            **(
+                {"source": "OKX", "metadataHash": "a" * 64}
+                if data_type in {"mark", "index", "funding"}
+                else {}
+            ),
             "payload": payload,
         }
     )
@@ -318,4 +323,18 @@ def test_market_data_object_envelope_rejects_unknown_fields() -> None:
     payload["executionAllowed"] = True
 
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        MarketDataObjectEnvelopeV1.model_validate(payload)
+
+
+@pytest.mark.parametrize("missing", ["source", "metadataHash"])
+def test_perpetual_price_objects_require_provenance(missing: str) -> None:
+    instrument = InstrumentRefV1.model_validate(_instrument_payload("CRYPTO_PERPETUAL"))
+    payload = _envelope(
+        instrument,
+        "mark",
+        {"markPriceDecimal": "65000"},
+    ).model_dump(by_alias=True, mode="json")
+    payload.pop(missing)
+
+    with pytest.raises(ValidationError, match="source and metadataHash"):
         MarketDataObjectEnvelopeV1.model_validate(payload)
