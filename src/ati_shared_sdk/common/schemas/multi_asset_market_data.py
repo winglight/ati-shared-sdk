@@ -194,13 +194,15 @@ class MarketDataObjectEnvelopeV1(UnifiedRuntimeModel):
     object_schema_version: str = Field(alias="objectSchemaVersion")
     instrument_id: str = Field(alias="instrumentId")
     related_instrument_id: str | None = Field(default=None, alias="relatedInstrumentId")
+    market_data_target_id: str | None = Field(default=None, alias="marketDataTargetId")
+    sequence: int | None = Field(default=None, ge=1)
     event_time: str = Field(alias="eventTime")
     available_at: str = Field(alias="availableAt")
     observed_at: str = Field(alias="observedAt")
     payload: dict[str, Any]
     object_hash: str | None = Field(default=None, alias="objectHash")
 
-    @field_validator("instrument_id", "related_instrument_id")
+    @field_validator("instrument_id", "related_instrument_id", "market_data_target_id")
     @classmethod
     def _validate_identifiers(cls, value: str | None, info: Any) -> str | None:
         if value is None:
@@ -286,6 +288,14 @@ def validate_market_data_object_contract(
     if envelope.object_schema_version != definition.object_schema_version:
         raise UnifiedRuntimeContractError(
             "market data object schema version does not match object registry"
+        )
+    if (
+        instrument.asset_class == AssetClass.CRYPTO_PERPETUAL
+        and envelope.object_type in {"mark", "index", "funding"}
+        and (envelope.market_data_target_id is None or envelope.sequence is None)
+    ):
+        raise UnifiedRuntimeContractError(
+            "perpetual mark/index/funding objects require marketDataTargetId and sequence"
         )
     missing = [
         field_name
