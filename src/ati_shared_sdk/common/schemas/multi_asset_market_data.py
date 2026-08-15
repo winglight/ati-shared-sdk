@@ -156,7 +156,7 @@ MARKET_DATA_OBJECT_REGISTRY: dict[str, MarketDataObjectDefinitionV1] = {
             "funding",
             allowed=[AssetClass.CRYPTO_PERPETUAL],
             required=["fundingRateDecimal", "nextFundingTime"],
-            freshness_seconds=28800,
+            freshness_seconds=60,
             decimals=["fundingRateDecimal"],
         ),
         _definition(

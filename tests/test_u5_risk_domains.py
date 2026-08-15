@@ -81,7 +81,7 @@ def test_perpetual_required_data_gate_blocks_stale_risk_increase() -> None:
         data_available_at={
             "mark": "2026-08-02T00:00:08Z",
             "index": "2026-08-02T00:00:05Z",
-            "funding": "2026-08-01T20:00:00Z",
+            "funding": "2026-08-01T23:59:30Z",
         },
         evaluated_at="2026-08-02T00:00:10Z",
         risk_increasing=True,
@@ -92,7 +92,7 @@ def test_perpetual_required_data_gate_blocks_stale_risk_increase() -> None:
         data_available_at={
             "mark": "2026-08-02T00:00:00Z",
             "index": "2026-08-02T00:00:05Z",
-            "funding": "2026-08-01T20:00:00Z",
+            "funding": "2026-08-01T23:59:30Z",
         },
         evaluated_at="2026-08-02T00:00:10Z",
         risk_increasing=True,
@@ -147,4 +147,3 @@ def test_risk_domain_rejects_asset_mismatch_and_future_dated_data() -> None:
             evaluated_at="2026-08-02T00:00:10Z",
             risk_increasing=True,
         )
-
