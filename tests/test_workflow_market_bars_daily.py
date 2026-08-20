@@ -215,7 +215,7 @@ def test_source_lookback_uses_declarative_features_and_rolling_window() -> None:
     assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 50
 
 
-def test_source_lookback_preserves_legacy_indicator_pack_warmup() -> None:
+def test_retired_indicator_fields_do_not_restore_v1_warmup() -> None:
     workflow = StrategyStudioWorkflowDefinition.model_validate(
         {
             "workflowId": "legacy-indicator-lookback",
@@ -241,7 +241,71 @@ def test_source_lookback_preserves_legacy_indicator_pack_warmup() -> None:
         }
     )
 
-    assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 90
+    assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 0
+
+
+def test_market_bars_lookback_is_total_budget_not_additive_warmup() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "total-lookback-budget",
+            "name": "Total lookback budget",
+            "executionProfile": {"mode": "research", "symbol": "BTC/USDT", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "bars",
+                    "type": "source.market_bars",
+                    "title": "Bars",
+                    "config": {
+                        "symbol": "BTC/USDT",
+                        "timeframe": "5m",
+                        "lookbackBars": 720,
+                    },
+                },
+                {
+                    "nodeId": "trend",
+                    "type": "strategy.trend_tracker",
+                    "title": "Trend",
+                    "config": {"hmaLen": 30, "rsiLen": 14, "autoLen": 600},
+                },
+            ],
+            "edges": [
+                {
+                    "edgeId": "bars-trend",
+                    "fromNodeId": "bars",
+                    "toNodeId": "trend",
+                    "toInputKey": "bars",
+                }
+            ],
+        }
+    )
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    bars = [
+        {
+            "timestamp": (start + timedelta(minutes=5 * index)).isoformat(),
+            "open": 100 + index,
+            "high": 101 + index,
+            "low": 99 + index,
+            "close": 100 + index,
+            "volume": 1,
+        }
+        for index in range(720)
+    ]
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={"bars": bars},
+        variables={"runtimeMode": "research"},
+    )
+
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_market_bars(
+            workflow.nodes[0], {}, context
+        )
+    )
+
+    assert output["requestedBars"] == 720
+    assert output["minimumRequiredBars"] == 620
+    assert output["effectiveBars"] == 720
+    assert len(output["bars"]) == 720
 
 
 def test_asof_node_accepts_empty_context_frame_before_first_closed_bar() -> None:

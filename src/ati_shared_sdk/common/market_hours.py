@@ -1,4 +1,4 @@
-"""Unified US market-hours helpers (NYSE/NASDAQ + CME index futures)."""
+"""Unified market-hours helpers (crypto, NYSE/NASDAQ, and CME futures)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ _US_EQUITY_HOLIDAY_CACHE: dict[int, set[date]] = {}
 
 _CME_FUTURE_EXCHANGES = {"CME", "CBOT", "NYMEX", "COMEX"}
 _US_EQUITY_EXCHANGES = {"NASDAQ", "NYSE", "ARCA", "BATS", "IEX", "SMART"}
+_CRYPTO_EXCHANGES = {"BINANCE", "BYBIT", "COINBASE", "KRAKEN", "OKX"}
+_CRYPTO_SEC_TYPES = {"CRYPTO", "CRYPTO_SPOT", "CRYPTO_PERPETUAL"}
 _INDEX_FUTURE_ROOTS = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"}
 
 
@@ -201,6 +203,8 @@ def _market_kind(
 ) -> str:
     exchange_token = _normalise_exchange(exchange)
     sec_type_token = _normalise_sec_type(sec_type)
+    if sec_type_token in _CRYPTO_SEC_TYPES or exchange_token in _CRYPTO_EXCHANGES:
+        return "crypto_24x7"
     if _is_index_future_symbol(symbol):
         return "cme_index_future"
     if sec_type_token == "FUT" and exchange_token in _CME_FUTURE_EXCHANGES:
@@ -223,6 +227,8 @@ def is_market_open(
 ) -> bool:
     local = _to_market_time(moment)
     kind = _market_kind(symbol=symbol, exchange=exchange, sec_type=sec_type)
+    if kind == "crypto_24x7":
+        return True
     if kind == "cme_index_future":
         return _is_cme_open(local)
     if kind == "us_equity":
@@ -239,6 +245,9 @@ def next_market_open(
 ) -> datetime:
     local = _to_market_time(moment)
     kind = _market_kind(symbol=symbol, exchange=exchange, sec_type=sec_type)
+
+    if kind == "crypto_24x7":
+        return local
 
     if kind == "cme_index_future":
         wd = local.weekday()
