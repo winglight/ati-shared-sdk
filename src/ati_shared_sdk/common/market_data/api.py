@@ -272,6 +272,25 @@ class MarketDataSymbolState(BaseModel):
     exchange: str | None = Field(None)
     currency: str | None = Field(None)
     local_symbol: str | None = Field(None)
+    instrument_id: str | None = Field(
+        None, validation_alias=AliasChoices("instrument_id", "instrumentId")
+    )
+    contract_id: int | str | None = Field(
+        None,
+        validation_alias=AliasChoices(
+            "contract_id", "contractId", "con_id", "conId"
+        ),
+    )
+    adapter_id: str | None = Field(
+        None, validation_alias=AliasChoices("adapter_id", "adapterId")
+    )
+    asset_class: str | None = Field(
+        None, validation_alias=AliasChoices("asset_class", "assetClass")
+    )
+    market_data_target_id: str | None = Field(
+        None,
+        validation_alias=AliasChoices("market_data_target_id", "marketDataTargetId"),
+    )
     simplified: str | None = Field(None)
 
 
@@ -290,6 +309,10 @@ class MarketDataSubscriptionResponse(BaseModel):
     status: str = Field(...)
     subscription_id: str | None = Field(None)
     symbol: str | None = Field(None)
+    sec_type: str | None = Field(None)
+    exchange: str | None = Field(None)
+    currency: str | None = Field(None)
+    local_symbol: str | None = Field(None)
     symbol_state: MarketDataSymbolState | None = Field(None)
     enable_dom: bool | None = Field(None)
     enable_ticker: bool | None = Field(None)
@@ -2951,7 +2974,11 @@ class MarketDataServiceClient:
                     _error_detail(exc),
                 )
                 raise MarketDataServiceUnavailable(
-                    f"Market data service request timed out: {_error_detail(exc)}",
+                    (
+                        "Market data request "
+                        f"{normalized_method} /{target_path} timed out "
+                        f"(the service may still be healthy): {_error_detail(exc)}"
+                    ),
                     retryable=True,
                 ) from exc
             except httpx.InvalidURL as exc:

@@ -4364,11 +4364,10 @@ class StrategyStudioWorkflowEngine:
         )
         configured_lookback = max(_coerce_int(config.get("lookbackBars"), default=500), 50)
         required_lookback = self._required_lookback_for_node(context.workflow, node.node_id)
-        # ``lookbackBars`` is the usable evaluation window requested by the
-        # workflow.  Downstream indicators/classifiers additionally need their
-        # causal warmup history; treating the two values as interchangeable can
-        # leave a classifier with no post-warmup rows at all.
-        lookback_bars = configured_lookback + required_lookback
+        # ``lookbackBars`` is the total source history budget.  A downstream
+        # node's warmup is a minimum requirement within that same history, not
+        # an additional window to append to it.
+        lookback_bars = max(configured_lookback, required_lookback)
         end = datetime.now(UTC)
         interval_seconds = _interval_seconds(timeframe)
         runtime_mode = str(
@@ -4510,7 +4509,7 @@ class StrategyStudioWorkflowEngine:
             raise RuntimeError(
                 "Market bars are insufficient for workflow execution: "
                 f"required {lookback_bars} "
-                f"({configured_lookback} evaluation + {required_lookback} downstream warmup), "
+                f"(configured {configured_lookback}, downstream minimum {required_lookback}), "
                 f"got {len(api_result)}."
             )
         return {
@@ -7303,6 +7302,12 @@ class StrategyStudioWorkflowEngine:
             if target.type == "feature.indicator_pack":
                 config = dict(target.config)
                 configured_features = config.get("features")
+                is_declarative_v2 = (
+                    str(config.get("version") or "").strip().lower()
+                    == "indicator_pack.v2"
+                )
+                if is_declarative_v2 and configured_features is None:
+                    configured_features = []
                 if isinstance(configured_features, Sequence) and not isinstance(
                     configured_features, (str, bytes)
                 ):
