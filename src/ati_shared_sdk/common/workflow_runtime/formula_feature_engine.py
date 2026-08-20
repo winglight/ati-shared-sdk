@@ -30,6 +30,8 @@ _FUNCTIONS = frozenset(
         "min",
         "max",
         "abs",
+        "floor",
+        "ceil",
         "clamp",
         "highest",
         "lowest",
@@ -133,6 +135,8 @@ _FUNCTION_DEFINITIONS = (
     FormulaFeatureFunctionDefinition("min", "min", "Minimum of all supplied numeric values.", "min(value, ...)", ("number", "...number"), "number"),
     FormulaFeatureFunctionDefinition("max", "max", "Maximum of all supplied numeric values.", "max(value, ...)", ("number", "...number"), "number"),
     FormulaFeatureFunctionDefinition("abs", "abs", "Absolute numeric value.", "abs(value)", ("number",), "number"),
+    FormulaFeatureFunctionDefinition("floor", "floor", "Greatest integer less than or equal to a numeric value.", "floor(value)", ("number",), "number"),
+    FormulaFeatureFunctionDefinition("ceil", "ceil", "Smallest integer greater than or equal to a numeric value.", "ceil(value)", ("number",), "number"),
     FormulaFeatureFunctionDefinition("clamp", "clamp", "Clamp a number to inclusive bounds.", "clamp(value, minimum, maximum)", ("number", "number", "number"), "number"),
     FormulaFeatureFunctionDefinition("highest", "highest", "Highest value in a causal bar window.", "highest(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
     FormulaFeatureFunctionDefinition("lowest", "lowest", "Lowest value in a causal bar window.", "lowest(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
@@ -302,6 +306,8 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
         "examples": [
             {"name": "typicalPrice", "expression": "(high + low + close) / 3"},
             {"name": "candleRange", "expression": "high - low"},
+            {"name": "lowerPsychologicalLevel100", "expression": "floor(close / 100) * 100"},
+            {"name": "upperPsychologicalLevel250", "expression": "ceil(close / 250) * 250"},
             {"name": "breakout", "expression": "close >= highest(high, 20)"},
             {"name": "priorSwingHigh", "expression": "highest(high, 5)[-1]"},
             {"name": "priorSwingLow", "expression": "lowest(low, 5)[-1]"},
@@ -465,7 +471,13 @@ def _analyze_tree(
                 "rolling_wma",
                 "mean_by_session_time",
             }
-            expected = {"abs": 1, "clamp": 3, **{name: 2 for name in window_functions}}
+            expected = {
+                "abs": 1,
+                "floor": 1,
+                "ceil": 1,
+                "clamp": 3,
+                **{name: 2 for name in window_functions},
+            }
             if function_name in expected and len(node.args) != expected[function_name]:
                 fail(f"{function_name} requires exactly {expected[function_name]} arguments.")
             if function_name in {"min", "max"} and not node.args:
@@ -871,6 +883,16 @@ def evaluate_formula_expression(
                 return max(arguments)
             if function_name == "abs":
                 return abs(arguments[0])
+            if function_name == "floor":
+                try:
+                    return math.floor(arguments[0])
+                except (TypeError, ValueError, OverflowError):
+                    return None
+            if function_name == "ceil":
+                try:
+                    return math.ceil(arguments[0])
+                except (TypeError, ValueError, OverflowError):
+                    return None
             if function_name == "clamp":
                 return min(max(arguments[0], arguments[1]), arguments[2])
         raise ValueError("Unsupported syntax in formula expression.")
