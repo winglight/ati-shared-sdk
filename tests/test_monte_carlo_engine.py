@@ -1,10 +1,27 @@
 from __future__ import annotations
 
+import pytest
+
 from ati_shared_sdk.common.monte_carlo import (
     MonteCarloAnalysisConfig,
     MonteCarloInputSet,
     run_monte_carlo,
 )
+from ati_shared_sdk.common.monte_carlo.engine import _quantity_candidates
+
+
+def test_default_quantity_candidates_have_bounded_cost_for_share_quantities() -> None:
+    candidates = _quantity_candidates(MonteCarloAnalysisConfig(), 100.0)
+
+    assert candidates == [25.0, 50.0, 75.0, 100.0, 125.0, 150.0, 175.0, 200.0]
+    assert _quantity_candidates(MonteCarloAnalysisConfig(), 1.0) == [1.0, 2.0]
+
+
+def test_explicit_quantity_candidates_reject_unbounded_search_space() -> None:
+    config = MonteCarloAnalysisConfig(positionSizing={"candidateQuantities": list(range(1, 66))})
+
+    with pytest.raises(ValueError, match="at most 64"):
+        _quantity_candidates(config, 1.0)
 
 
 def _input_set() -> MonteCarloInputSet:

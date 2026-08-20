@@ -14,7 +14,9 @@ from .metrics import max_drawdown_pct_from_pnls, percentile_rank, profit_factor,
 from .recommendations import position_sizing_recommendation
 from .schemas import MonteCarloAnalysisConfig, MonteCarloInputSet, MonteCarloReport
 
-ALGORITHM_VERSION = "mc.v2"
+ALGORITHM_VERSION = "mc.v3"
+_MAX_EXPLICIT_QUANTITY_CANDIDATES = 64
+_DEFAULT_QUANTITY_MULTIPLIERS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
 
 def run_monte_carlo(
@@ -971,11 +973,27 @@ def _quantity_candidates(config: MonteCarloAnalysisConfig, current_quantity: flo
                 continue
             if value > 0:
                 values.append(value)
+        if len(set(values)) > _MAX_EXPLICIT_QUANTITY_CANDIDATES:
+            raise ValueError(
+                "positionSizing.candidateQuantities supports at most "
+                f"{_MAX_EXPLICIT_QUANTITY_CANDIDATES} unique positive values"
+            )
     if not values:
-        upper = max(int(round(current_quantity * 2)), 1)
-        values = [float(item) for item in range(1, upper + 1)]
-        if current_quantity not in values:
-            values.append(current_quantity)
+        # Enumerating every integer up to 2x quantity made the bootstrap cost
+        # grow with the order unit. A 100-share backtest produced 200 separate
+        # ruin simulations (and Topstep's 10k iterations could then run for
+        # hours). Use a fixed proportional grid so the analysis cost is bounded
+        # and equivalent positions expressed in shares/contracts cost the same.
+        if current_quantity >= 1 and current_quantity.is_integer():
+            values = [
+                float(max(1, round(current_quantity * multiplier)))
+                for multiplier in _DEFAULT_QUANTITY_MULTIPLIERS
+            ]
+        else:
+            values = [
+                max(current_quantity * multiplier, 1e-9)
+                for multiplier in _DEFAULT_QUANTITY_MULTIPLIERS
+            ]
     return sorted(set(values))
 
 
