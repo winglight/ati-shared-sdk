@@ -267,6 +267,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "ema",
                                     "session_vwap",
                                     "weighted_quadratic_regression",
+                                    "linear_regression",
                                     "decimal_scale",
                                 ],
                             },

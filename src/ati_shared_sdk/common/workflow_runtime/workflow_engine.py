@@ -918,6 +918,65 @@ def _sma_series(values: Sequence[float | None], period: int) -> list[float | Non
     return result
 
 
+def _linear_regression_series(
+    values: Sequence[float | None],
+    period: int,
+) -> tuple[
+    list[float | None],
+    list[float | None],
+    list[float | None],
+    list[float | None],
+    list[float | None],
+]:
+    """Rolling least-squares line using O(n) window updates."""
+    period = max(int(period), 2)
+    fitted: list[float | None] = []
+    slopes: list[float | None] = []
+    intercepts: list[float | None] = []
+    r_squared: list[float | None] = []
+    correlations: list[float | None] = []
+    window: deque[float] = deque()
+    sum_y = sum_y2 = sum_xy = 0.0
+    sum_x = period * (period - 1) / 2.0
+    sum_x2 = period * (period - 1) * (2 * period - 1) / 6.0
+    denominator = period * sum_x2 - sum_x * sum_x
+    for raw_value in values:
+        if raw_value is None:
+            window.clear()
+            sum_y = sum_y2 = sum_xy = 0.0
+        else:
+            value = float(raw_value)
+            if len(window) == period:
+                previous_sum_y = sum_y
+                oldest = window.popleft()
+                sum_xy -= previous_sum_y - oldest
+                sum_y -= oldest
+                sum_y2 -= oldest * oldest
+            sum_xy += len(window) * value
+            window.append(value)
+            sum_y += value
+            sum_y2 += value * value
+        if len(window) < period:
+            fitted.append(None)
+            slopes.append(None)
+            intercepts.append(None)
+            r_squared.append(None)
+            correlations.append(None)
+            continue
+        slope = (period * sum_xy - sum_x * sum_y) / denominator
+        intercept = (sum_y - slope * sum_x) / period
+        variance_y = period * sum_y2 - sum_y * sum_y
+        covariance = period * sum_xy - sum_x * sum_y
+        correlation = covariance / math.sqrt(denominator * variance_y) if variance_y > 0 else 0.0
+        score = correlation * correlation
+        fitted.append(intercept + slope * (period - 1))
+        slopes.append(slope)
+        intercepts.append(intercept)
+        r_squared.append(max(0.0, min(1.0, score)))
+        correlations.append(max(-1.0, min(1.0, correlation)))
+    return fitted, slopes, intercepts, r_squared, correlations
+
+
 def _rolling_std_series(values: Sequence[float | None], period: int) -> list[float | None]:
     means = _sma_series(values, period)
     result: list[float | None] = []
@@ -4850,6 +4909,13 @@ class StrategyStudioWorkflowEngine:
                     ]
                     for output_index, output_name in enumerate(output_names[:3]):
                         declarative_features[output_name] = [values[output_index] for values in projection_rows]
+                elif feature_type == "linear_regression":
+                    source_name = str(inputs_config.get("source") or "close").strip()
+                    source_values = [_coerce_float(row.get(source_name)) for row in rows]
+                    period = max(_coerce_int(feature_param("length"), default=50), 2)
+                    regression_outputs = _linear_regression_series(source_values, period)
+                    for output_index, output_name in enumerate(output_names[:5]):
+                        declarative_features[output_name] = regression_outputs[output_index]
                 elif feature_type == "decimal_scale":
                     source_name = str(inputs_config.get("source") or "close").strip()
                     source_values = [row.get(source_name) for row in rows]

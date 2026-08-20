@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     StrategyStudioWorkflowEngine,
@@ -133,6 +135,45 @@ def test_indicator_pack_executes_dmi_with_distinct_smoothing() -> None:
     assert feature_rows[-1]["minusDi3"] is not None
     assert feature_rows[-1]["adx3x2"] is not None
     assert run.output["data"]["latest"]["plusDi3"] > run.output["data"]["latest"]["minusDi3"]
+
+
+def test_indicator_pack_executes_linear_regression_without_derived_formula_expansion() -> None:
+    bars = [
+        {
+            "timestamp": f"2026-08-03T00:{index:02d}:00Z",
+            "symbol": "TEST",
+            "open": 10.0 + 2.0 * index,
+            "high": 11.0 + 2.0 * index,
+            "low": 9.0 + 2.0 * index,
+            "close": 10.0 + 2.0 * index,
+            "volume": 1000.0,
+        }
+        for index in range(10)
+    ]
+    run = asyncio.run(
+        StrategyStudioWorkflowEngine().debug_node(
+            node_type="feature.indicator_pack",
+            config={
+                "version": "indicator_pack.v2",
+                "features": [{
+                    "type": "linear_regression",
+                    "inputs": {"source": "close"},
+                    "params": {"length": 5},
+                    "outputs": ["trend", "slope", "intercept", "r2", "correlation"],
+                }],
+            },
+            resolved_inputs={"bars": bars},
+        )
+    )
+
+    assert run.status == "completed"
+    rows = run.output["data"]["featureRows"]
+    assert rows[3]["trend"] is None
+    assert rows[-1]["trend"] == pytest.approx(28.0)
+    assert rows[-1]["slope"] == pytest.approx(2.0)
+    assert rows[-1]["intercept"] == pytest.approx(20.0)
+    assert rows[-1]["r2"] == pytest.approx(1.0)
+    assert rows[-1]["correlation"] == pytest.approx(1.0)
 
 
 def test_indicator_pack_executes_common_trend_volatility_and_volume_indicators() -> None:

@@ -32,6 +32,7 @@ SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "ema",
     "session_vwap",
     "weighted_quadratic_regression",
+    "linear_regression",
     "decimal_scale",
 })
 
@@ -63,6 +64,7 @@ _LEGACY_INDICATOR_PARAM_KEYS: dict[str, tuple[str, ...]] = {
         "weighting",
         "weightStrength",
     ),
+    "linear_regression": ("length",),
 }
 
 _LEGACY_FEATURE_PARAM_KEYS = frozenset({
@@ -95,6 +97,13 @@ _DEFAULT_OUTPUTS_BY_FEATURE_TYPE: dict[str, list[str]] = {
     "liquidity_sweep": ["liquiditySweep"],
     "online_draw_on_liquidity_feature_set": ["drawOnLiquidity"],
     "ucb_threshold_by_trend_strength_regime": ["ucbThreshold"],
+    "linear_regression": [
+        "linearRegression",
+        "linearRegressionSlope",
+        "linearRegressionIntercept",
+        "linearRegressionRSquared",
+        "linearRegressionCorrelation",
+    ],
 }
 
 REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
@@ -103,6 +112,7 @@ REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
     "bullish_bearish_candle_volume_ratio": frozenset({"lookback", "zeroVolumeFallback"}),
     "session_vwap": frozenset({"sessionTimezone", "resetTime"}),
     "weighted_quadratic_regression": frozenset({"lookback", "forecastHorizon", "weighting", "weightStrength"}),
+    "linear_regression": frozenset({"length"}),
     "decimal_scale": frozenset({"multiplierDecimal"}),
     "rsi": frozenset({"length"}),
     "cci": frozenset({"length"}),
@@ -132,6 +142,7 @@ REQUIRED_FEATURE_INPUTS: dict[str, frozenset[str]] = {
     "keltner_channels": frozenset({"source"}),
     "lorentzian_classification": frozenset({"featureRefs"}),
     "decimal_scale": frozenset({"source"}),
+    "linear_regression": frozenset({"source"}),
 }
 
 
