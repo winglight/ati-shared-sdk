@@ -42,8 +42,8 @@ def test_indicator_catalog_uses_one_canonical_feature_collection() -> None:
     definitions = list_indicator_definitions()
     names = {item["name"] for item in definitions}
 
-    assert len(definitions) == 22
-    assert {"ema", "atr", "session_vwap", "weighted_quadratic_regression", "decimal_scale"} <= names
+    assert len(definitions) == 23
+    assert {"ema", "atr", "session_vwap", "linear_regression", "weighted_quadratic_regression", "decimal_scale"} <= names
     assert {"rsi", "adx", "dmi", "lorentzian_classification", "pivot_high_low", "liquidity_sweep"} <= names
     assert {"sma", "macd", "bollinger_bands", "keltner_channels", "relative_volume"} <= names
     assert all(item["defaultOutputs"] for item in definitions)

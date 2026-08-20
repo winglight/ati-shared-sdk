@@ -477,6 +477,34 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "linear_regression",
+        "title": "Rolling Linear Regression",
+        "category": "statistics",
+        "aliases": ["linreg", "rolling_linear_regression", "least_squares_regression"],
+        "configCollection": "features",
+        "params": {"length": {"type": "integer", "minimum": 2, "default": 50}},
+        "defaultOutputs": [
+            "linearRegression",
+            "linearRegressionSlope",
+            "linearRegressionIntercept",
+            "linearRegressionRSquared",
+            "linearRegressionCorrelation",
+        ],
+        "defaultConfig": {
+            "id": "linear_regression_50",
+            "type": "linear_regression",
+            "inputs": {"source": "close"},
+            "params": {"length": 50},
+            "outputs": [
+                "linearRegression",
+                "linearRegressionSlope",
+                "linearRegressionIntercept",
+                "linearRegressionRSquared",
+                "linearRegressionCorrelation",
+            ],
+        },
+    },
+    {
         "name": "weighted_quadratic_regression",
         "title": "Weighted Quadratic Regression",
         "category": "statistics",
@@ -790,6 +818,9 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
 
 
 _INDICATOR_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "linear_regression": {
+        "source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"},
+    },
     "session_vwap": {
         "source": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"},
     },
