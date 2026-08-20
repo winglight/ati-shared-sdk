@@ -8,6 +8,7 @@ and, for session-aware functions, an exchange-calendar-derived session context.
 from __future__ import annotations
 
 import ast
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import CodeType
@@ -25,7 +26,19 @@ _RAW_BAR_FIELDS = frozenset(
     {"symbol", "timestamp", "time", "timeframe", "open", "high", "low", "close", "volume"}
 )
 _FUNCTIONS = frozenset(
-    {"min", "max", "abs", "clamp", "highest", "lowest", "mean_by_session_time"}
+    {
+        "min",
+        "max",
+        "abs",
+        "clamp",
+        "highest",
+        "lowest",
+        "rolling_sum",
+        "rolling_mean",
+        "rolling_std",
+        "rolling_wma",
+        "mean_by_session_time",
+    }
 )
 _RAW_FIELD_TYPES = {
     "symbol": "string",
@@ -123,6 +136,10 @@ _FUNCTION_DEFINITIONS = (
     FormulaFeatureFunctionDefinition("clamp", "clamp", "Clamp a number to inclusive bounds.", "clamp(value, minimum, maximum)", ("number", "number", "number"), "number"),
     FormulaFeatureFunctionDefinition("highest", "highest", "Highest value in a causal bar window.", "highest(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
     FormulaFeatureFunctionDefinition("lowest", "lowest", "Lowest value in a causal bar window.", "lowest(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
+    FormulaFeatureFunctionDefinition("rolling_sum", "rolling_sum", "Sum of a complete causal bar window.", "rolling_sum(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
+    FormulaFeatureFunctionDefinition("rolling_mean", "rolling_mean", "Arithmetic mean of a complete causal bar window.", "rolling_mean(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
+    FormulaFeatureFunctionDefinition("rolling_std", "rolling_std", "Population standard deviation of a complete causal bar window.", "rolling_std(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
+    FormulaFeatureFunctionDefinition("rolling_wma", "rolling_wma", "Linearly weighted mean of a complete causal bar window; the newest value has the greatest weight.", "rolling_wma(feature_name, positive_integer_literal)", ("number_series", "positive_integer_literal"), "number", _WINDOW_ARGUMENTS),
     FormulaFeatureFunctionDefinition(
         "mean_by_session_time",
         "mean_by_session_time",
@@ -288,6 +305,10 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
             {"name": "breakout", "expression": "close >= highest(high, 20)"},
             {"name": "priorSwingHigh", "expression": "highest(high, 5)[-1]"},
             {"name": "priorSwingLow", "expression": "lowest(low, 5)[-1]"},
+            {"name": "volumeSum20", "expression": "rolling_sum(volume, 20)"},
+            {"name": "priceMean20", "expression": "rolling_mean(close, 20)"},
+            {"name": "priceStd20", "expression": "rolling_std(close, 20)"},
+            {"name": "priceWma20", "expression": "rolling_wma(close, 20)"},
             {
                 "name": "rvol20",
                 "expression": "sessionCumVolume / mean_by_session_time(sessionCumVolume, 20)",
@@ -435,12 +456,21 @@ def _analyze_tree(
             function_name = node.func.id
             if function_name not in _FUNCTIONS:
                 fail(f"Unknown function `{function_name}` in derived expression.")
-            expected = {"abs": 1, "clamp": 3, "highest": 2, "lowest": 2, "mean_by_session_time": 2}
+            window_functions = {
+                "highest",
+                "lowest",
+                "rolling_sum",
+                "rolling_mean",
+                "rolling_std",
+                "rolling_wma",
+                "mean_by_session_time",
+            }
+            expected = {"abs": 1, "clamp": 3, **{name: 2 for name in window_functions}}
             if function_name in expected and len(node.args) != expected[function_name]:
                 fail(f"{function_name} requires exactly {expected[function_name]} arguments.")
             if function_name in {"min", "max"} and not node.args:
                 fail(f"{function_name} requires at least one argument.")
-            if function_name in {"highest", "lowest", "mean_by_session_time"}:
+            if function_name in window_functions:
                 source = node.args[0]
                 lookback = node.args[1]
                 if (
@@ -525,7 +555,15 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
         return "boolean"
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id in _FUNCTIONS:
-            source_args = node.args[:-1] if node.func.id in {"highest", "lowest", "mean_by_session_time"} else node.args
+            source_args = node.args[:-1] if node.func.id in {
+                "highest",
+                "lowest",
+                "rolling_sum",
+                "rolling_mean",
+                "rolling_std",
+                "rolling_wma",
+                "mean_by_session_time",
+            } else node.args
             if any(_infer_type(item, symbol_types, feature_name) != "number" for item in source_args):
                 fail(f"{node.func.id} requires numeric value arguments.")
             return "number"
@@ -776,7 +814,15 @@ def evaluate_formula_expression(
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             function_name = node.func.id
-            if function_name in {"highest", "lowest", "mean_by_session_time"}:
+            if function_name in {
+                "highest",
+                "lowest",
+                "rolling_sum",
+                "rolling_mean",
+                "rolling_std",
+                "rolling_wma",
+                "mean_by_session_time",
+            }:
                 field = _source_name(node.args[0])
                 lookback = evaluate(node.args[1], at_index)
                 if field is None or not isinstance(lookback, int) or isinstance(lookback, bool):
@@ -790,14 +836,32 @@ def evaluate_formula_expression(
                     if session_context is None:
                         return None
                     return mean_by_session_time(items, lookback, context=session_context, index=current_index)
+                raw_window = items[max(0, current_index - lookback + 1) : current_index + 1]
                 window = [
-                    value
-                    for value in items[max(0, current_index - lookback + 1) : current_index + 1]
+                    float(value)
+                    for value in raw_window
                     if isinstance(value, (int, float)) and not isinstance(value, bool)
                 ]
                 if not window:
                     return None
-                return max(window) if function_name == "highest" else min(window)
+                if function_name == "highest":
+                    return max(window)
+                if function_name == "lowest":
+                    return min(window)
+                # Aggregates model a fixed-size rolling calculation. Returning a
+                # partial-window value would make Studio replay and live trading
+                # disagree about warm-up readiness.
+                if len(raw_window) < lookback or len(window) < lookback:
+                    return None
+                if function_name == "rolling_sum":
+                    return sum(window)
+                if function_name == "rolling_mean":
+                    return sum(window) / lookback
+                if function_name == "rolling_std":
+                    mean = sum(window) / lookback
+                    return math.sqrt(sum((value - mean) ** 2 for value in window) / lookback)
+                divisor = lookback * (lookback + 1) / 2.0
+                return sum(value * weight for weight, value in enumerate(window, start=1)) / divisor
             arguments = [evaluate(item, at_index) for item in node.args]
             if any(item is None for item in arguments):
                 return None

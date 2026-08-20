@@ -251,6 +251,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                                     "adx",
                                     "dmi",
                                     "sma",
+                                    "wma",
                                     "macd",
                                     "bollinger_bands",
                                     "keltner_channels",
@@ -274,7 +275,11 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                             "inputs": {
                                 "type": "object",
                                 "properties": {
-                                    "source": {"type": "string", "enum": ["close", "hlc3"]},
+                                    "source": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Raw bar field or output of an earlier configured feature.",
+                                    },
                                     "featureRefs": {"type": "array", "items": {"type": "string"}},
                                 },
                             },

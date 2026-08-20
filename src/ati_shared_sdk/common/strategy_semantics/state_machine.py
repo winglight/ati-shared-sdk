@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -107,6 +108,44 @@ class StateMachineScanResult:
     checkpoints: dict[str, dict[str, Any]]
     transition_trace: list[dict[str, Any]]
     required_warmup: int
+
+
+def _conjunction_terms(expression: CompiledExpression) -> frozenset[str]:
+    def collect(node: ast.AST) -> list[ast.AST]:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            return [term for value in node.values for term in collect(value)]
+        return [node]
+
+    return frozenset(ast.dump(node, include_attributes=False) for node in collect(expression.tree.body))
+
+
+def _validate_first_match_transition_order(
+    transitions: Sequence[CompiledTransition],
+    *,
+    path: str,
+    machine_id: str,
+) -> None:
+    for earlier_index, earlier in enumerate(transitions):
+        earlier_terms = _conjunction_terms(earlier.when)
+        for later in transitions[earlier_index + 1 :]:
+            states_overlap = (
+                "*" in earlier.from_states
+                or "*" in later.from_states
+                or bool(set(earlier.from_states) & set(later.from_states))
+            )
+            if not states_overlap:
+                continue
+            later_terms = _conjunction_terms(later.when)
+            if earlier_terms and earlier_terms < later_terms:
+                raise StateMachineError(
+                    f"Transition '{later.transition_id}' is unreachable because broader transition "
+                    f"'{earlier.transition_id}' is evaluated first. Higher numeric priority runs first; "
+                    "raise the specific transition priority or lower the fallback priority.",
+                    code="state_machine_shadowed_transition",
+                    path=f"{path}.transitions[{later.declaration_index}].priority",
+                    machine_id=machine_id,
+                    transition_id=later.transition_id,
+                )
 
 
 def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMachineProgram:
@@ -220,9 +259,15 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
                     )
                 ),
             ))
+        ordered_transitions = tuple(sorted(transitions, key=lambda item: (-item.priority, item.declaration_index)))
+        _validate_first_match_transition_order(
+            ordered_transitions,
+            path=path,
+            machine_id=machine_id,
+        )
         machines.append(CompiledMachine(
             machine_id=machine_id, initial_state=str(raw_machine.get("initialState") or "IDLE"), variables=variables, stores=stores,
-            transitions=tuple(sorted(transitions, key=lambda item: (-item.priority, item.declaration_index))),
+            transitions=ordered_transitions,
         ))
     exports = {str(name): compile_expression(str(expression), path=f"config.exports.{name}") for name, expression in dict(config.get("exports") or {}).items()}
     machine_variable_names = frozenset(

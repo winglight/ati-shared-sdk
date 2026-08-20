@@ -835,19 +835,32 @@ def _session_vwap_series(
 
 
 def _wma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    """Linearly weighted rolling mean with O(n) total updates."""
+    period = max(int(period), 1)
     result: list[float | None] = []
-    weights = list(range(1, period + 1))
-    divisor = float(sum(weights))
-    for index in range(len(values)):
-        if index + 1 < period:
+    window: deque[float] = deque()
+    running_sum = 0.0
+    weighted_sum = 0.0
+    divisor = period * (period + 1) / 2.0
+    for raw_value in values:
+        if raw_value is None:
+            window.clear()
+            running_sum = weighted_sum = 0.0
             result.append(None)
             continue
-        window = values[index - period + 1 : index + 1]
-        if any(item is None for item in window):
+        value = float(raw_value)
+        if len(window) == period:
+            previous_sum = running_sum
+            oldest = window.popleft()
+            weighted_sum -= previous_sum
+            running_sum -= oldest
+        weighted_sum += (len(window) + 1) * value
+        window.append(value)
+        running_sum += value
+        if len(window) < period:
             result.append(None)
             continue
-        weighted = sum(float(value) * weight for value, weight in zip(window, weights, strict=False))
-        result.append(weighted / divisor)
+        result.append(weighted_sum / divisor)
     return result
 
 
@@ -2610,6 +2623,13 @@ class StrategyStudioWorkflowEngine:
                     try:
                         _compile_derived_features(node.config)
                     except _DerivedFeatureCompilationError as exc:
+                        suggestion = None
+                        if exc.code in {"derived_feature_cost_limit_exceeded", "derived_feature_expression_too_long"}:
+                            suggestion = (
+                                "Keep ordinary short arithmetic intact, but replace manually expanded window terms with "
+                                "rolling_sum, rolling_mean, rolling_std, or rolling_wma; use the registered "
+                                "linear_regression, wma, ema, or macd feature when it matches the requested semantics."
+                            )
                         issues.append(
                             StrategyStudioWorkflowValidationIssue(
                                 severity="error",
@@ -2617,6 +2637,7 @@ class StrategyStudioWorkflowEngine:
                                 message=f"Invalid derived feature `{exc.feature_name}` expression: {exc}",
                                 code=exc.code,
                                 nodeId=node.node_id,
+                                suggestion=suggestion,
                             )
                         )
                 configured_features = node.config.get("features")
@@ -2715,6 +2736,34 @@ class StrategyStudioWorkflowEngine:
                                     nodeId=node.node_id,
                                 )
                             )
+                        chainable_source_types = {
+                            "ema",
+                            "rsi",
+                            "sma",
+                            "wma",
+                            "macd",
+                            "bollinger_bands",
+                            "keltner_channels",
+                            "wavetrend",
+                            "linear_regression",
+                        }
+                        if feature_type in chainable_source_types:
+                            source_name = str(inputs.get("source") or "").strip()
+                            raw_sources = {"open", "high", "low", "close", "volume", "hlc3", "ohlc4"}
+                            if source_name and source_name not in raw_sources and source_name not in declared_outputs:
+                                issues.append(
+                                    StrategyStudioWorkflowValidationIssue(
+                                        severity="error",
+                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.source",
+                                        message=(
+                                            f"Feature source `{source_name}` must be a raw bar field or an output "
+                                            "declared by an earlier feature item."
+                                        ),
+                                        code="indicator_pack_feature_source_unknown",
+                                        nodeId=node.node_id,
+                                        suggestion="Move the source-producing feature before this item or correct inputs.source.",
+                                    )
+                                )
                         duplicate_outputs = declared_outputs.intersection(output_names)
                         if duplicate_outputs:
                             issues.append(
@@ -4879,6 +4928,36 @@ class StrategyStudioWorkflowEngine:
         if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
             volumes = [_coerce_float(bar.get("volume")) or 0.0 for bar in rows]
             opens = [_coerce_float(bar.get("open")) for bar in rows]
+            hlc3_values = [
+                None if high is None or low is None or close is None else (high + low + close) / 3.0
+                for high, low, close in zip(highs, lows, closes, strict=False)
+            ]
+            ohlc4_values = [
+                None if open_ is None or high is None or low is None or close is None else (open_ + high + low + close) / 4.0
+                for open_, high, low, close in zip(opens, highs, lows, closes, strict=False)
+            ]
+            raw_source_series: dict[str, list[Any]] = {
+                "open": opens,
+                "high": highs,
+                "low": lows,
+                "close": closes,
+                "volume": volumes,
+                "hlc3": hlc3_values,
+                "ohlc4": ohlc4_values,
+            }
+
+            def resolve_source_series(source_name: str, *computed: Mapping[str, Sequence[Any]]) -> list[float | None]:
+                for collection in computed:
+                    candidate = collection.get(source_name)
+                    if candidate is not None:
+                        return [_coerce_float(value) for value in candidate]
+                candidate = raw_source_series.get(source_name)
+                if candidate is None:
+                    raise RuntimeError(
+                        f"Configured feature source `{source_name}` must be a raw bar field or an output of an earlier configured feature."
+                    )
+                return [_coerce_float(value) for value in candidate]
+
             for definition in configured_features:
                 if not isinstance(definition, Mapping):
                     continue
@@ -4911,14 +4990,14 @@ class StrategyStudioWorkflowEngine:
                         declarative_features[output_name] = [values[output_index] for values in projection_rows]
                 elif feature_type == "linear_regression":
                     source_name = str(inputs_config.get("source") or "close").strip()
-                    source_values = [_coerce_float(row.get(source_name)) for row in rows]
+                    source_values = resolve_source_series(source_name, declarative_features)
                     period = max(_coerce_int(feature_param("length"), default=50), 2)
                     regression_outputs = _linear_regression_series(source_values, period)
                     for output_index, output_name in enumerate(output_names[:5]):
                         declarative_features[output_name] = regression_outputs[output_index]
                 elif feature_type == "decimal_scale":
                     source_name = str(inputs_config.get("source") or "close").strip()
-                    source_values = [row.get(source_name) for row in rows]
+                    source_values = resolve_source_series(source_name, declarative_features)
                     multiplier_text = str(feature_param("multiplierDecimal") or "").strip()
                     try:
                         multiplier = Decimal(multiplier_text)
@@ -4937,7 +5016,68 @@ class StrategyStudioWorkflowEngine:
                     declarative_features[output_names[0]] = scaled_values
                 elif feature_type == "ema":
                     period = max(_coerce_int(feature_param("length"), default=50), 1)
-                    declarative_features[output_names[0]] = _ema_series(closes, period)
+                    source_name = str(inputs_config.get("source") or "close").strip()
+                    declarative_features[output_names[0]] = _ema_series(
+                        resolve_source_series(source_name, declarative_features), period
+                    )
+                elif feature_type in {"sma", "wma", "rsi", "wavetrend"}:
+                    source_name = str(inputs_config.get("source") or ("hlc3" if feature_type == "wavetrend" else "close")).strip()
+                    source_values = resolve_source_series(source_name, declarative_features)
+                    if feature_type == "sma":
+                        values = _sma_series(source_values, max(_coerce_int(feature_param("length"), default=20), 1))
+                    elif feature_type == "wma":
+                        values = _wma_series(source_values, max(_coerce_int(feature_param("length"), default=20), 1))
+                    elif feature_type == "rsi":
+                        values = _rsi_series(source_values, max(_coerce_int(feature_param("length"), default=14), 1))
+                    else:
+                        values = _wavetrend_series(
+                            source_values,
+                            max(_coerce_int(feature_param("channelLength"), default=10), 1),
+                            max(_coerce_int(feature_param("averageLength"), default=11), 1),
+                        )
+                    declarative_features[output_names[0]] = values
+                elif feature_type == "macd":
+                    source_name = str(inputs_config.get("source") or "close").strip()
+                    values_by_output = _macd_series(
+                        resolve_source_series(source_name, declarative_features),
+                        max(_coerce_int(feature_param("fastLength"), default=12), 1),
+                        max(_coerce_int(feature_param("slowLength"), default=26), 1),
+                        max(_coerce_int(feature_param("signalLength"), default=9), 1),
+                    )
+                    for output_name, values in zip(output_names[:3], values_by_output, strict=False):
+                        declarative_features[output_name] = values
+                elif feature_type == "bollinger_bands":
+                    source_name = str(inputs_config.get("source") or "close").strip()
+                    multiplier = _coerce_float(feature_param("stdDevMultiplier"))
+                    values_by_output = _bollinger_band_series(
+                        resolve_source_series(source_name, declarative_features),
+                        max(_coerce_int(feature_param("length"), default=20), 1),
+                        multiplier if multiplier is not None and multiplier > 0 else 2.0,
+                    )
+                    for output_name, values in zip(output_names[:4], values_by_output, strict=False):
+                        declarative_features[output_name] = values
+                elif feature_type == "keltner_channels":
+                    source_name = str(inputs_config.get("source") or "close").strip()
+                    middle = _ema_series(
+                        resolve_source_series(source_name, declarative_features),
+                        max(_coerce_int(feature_param("length"), default=20), 1),
+                    )
+                    atr_values = _atr_series(
+                        highs,
+                        lows,
+                        closes,
+                        max(_coerce_int(feature_param("atrLength"), default=10), 1),
+                        timestamps=timestamps,
+                    )
+                    multiplier = _coerce_float(feature_param("atrMultiplier"))
+                    multiplier = multiplier if multiplier is not None and multiplier > 0 else 2.0
+                    values_by_output = (
+                        middle,
+                        [None if base is None or spread is None else base + multiplier * spread for base, spread in zip(middle, atr_values, strict=False)],
+                        [None if base is None or spread is None else base - multiplier * spread for base, spread in zip(middle, atr_values, strict=False)],
+                    )
+                    for output_name, values in zip(output_names[:3], values_by_output, strict=False):
+                        declarative_features[output_name] = values
                 elif feature_type == "atr":
                     period = max(_coerce_int(feature_param("length"), default=14), 1)
                     declarative_features[output_names[0]] = _atr_series(
@@ -4982,7 +5122,7 @@ class StrategyStudioWorkflowEngine:
         # the same feature contract.
         computed_features: dict[str, list[float | int | None]] = {}
         if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
-            hlc3 = [None if high is None or low is None or close is None else (high + low + close) / 3.0 for high, low, close in zip(highs, lows, closes, strict=False)]
+            hlc3 = hlc3_values
             for definition in configured_features:
                 if not isinstance(definition, Mapping):
                     continue
@@ -4992,8 +5132,8 @@ class StrategyStudioWorkflowEngine:
                 output_names = [str(output).strip() for output in outputs if str(output).strip()]
                 if not output_names:
                     continue
-                source_name = str((definition.get("inputs") or {}).get("source") or "close").lower() if isinstance(definition.get("inputs"), Mapping) else "close"
-                source = hlc3 if source_name == "hlc3" else closes
+                source_name = str((definition.get("inputs") or {}).get("source") or "close").strip() if isinstance(definition.get("inputs"), Mapping) else "close"
+                source = resolve_source_series(source_name, computed_features, declarative_features)
                 if definition_type == "rsi":
                     values = _rsi_series(source, max(_coerce_int(parameters.get("length"), default=14), 1))
                 elif definition_type == "cci":
@@ -5026,6 +5166,11 @@ class StrategyStudioWorkflowEngine:
                     continue
                 elif definition_type == "sma":
                     values = _sma_series(
+                        source,
+                        max(_coerce_int(parameters.get("length"), default=20), 1),
+                    )
+                elif definition_type == "wma":
+                    values = _wma_series(
                         source,
                         max(_coerce_int(parameters.get("length"), default=20), 1),
                     )

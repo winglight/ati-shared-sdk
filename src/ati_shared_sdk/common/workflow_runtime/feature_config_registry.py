@@ -455,7 +455,7 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "configCollection": "features",
         "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
         "defaultOutputs": ["ema20"],
-        "defaultConfig": {"id": "ema_20", "type": "ema", "params": {"length": 20}, "outputs": ["ema20"]},
+        "defaultConfig": {"id": "ema_20", "type": "ema", "inputs": {"source": "close"}, "params": {"length": 20}, "outputs": ["ema20"]},
     },
     {
         "name": "session_vwap",
@@ -626,6 +626,22 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "inputs": {"source": "close"},
             "params": {"length": 20},
             "outputs": ["sma"],
+        },
+    },
+    {
+        "name": "wma",
+        "title": "Weighted Moving Average",
+        "category": "trend",
+        "aliases": ["weighted_moving_average", "rolling_wma"],
+        "configCollection": "features",
+        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
+        "defaultOutputs": ["wma"],
+        "defaultConfig": {
+            "id": "wma_20",
+            "type": "wma",
+            "inputs": {"source": "close"},
+            "params": {"length": 20},
+            "outputs": ["wma"],
         },
     },
     {
@@ -817,9 +833,16 @@ _INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+_CHAINABLE_SOURCE = {
+    "type": "string",
+    "minLength": 1,
+    "default": "close",
+    "description": "Raw bar field or output name of an earlier configured feature.",
+}
+
 _INDICATOR_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "linear_regression": {
-        "source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"},
+        "source": deepcopy(_CHAINABLE_SOURCE),
     },
     "session_vwap": {
         "source": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"},
@@ -831,17 +854,19 @@ _INDICATOR_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "default": "close",
         },
     },
-    "rsi": {"source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"}},
+    "rsi": {"source": deepcopy(_CHAINABLE_SOURCE)},
     "cci": {"source": {"type": "string", "enum": ["hlc3"], "default": "hlc3"}},
-    "sma": {"source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"}},
-    "macd": {"source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"}},
+    "sma": {"source": deepcopy(_CHAINABLE_SOURCE)},
+    "wma": {"source": deepcopy(_CHAINABLE_SOURCE)},
+    "ema": {"source": deepcopy(_CHAINABLE_SOURCE)},
+    "macd": {"source": deepcopy(_CHAINABLE_SOURCE)},
     "bollinger_bands": {
-        "source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"},
+        "source": deepcopy(_CHAINABLE_SOURCE),
     },
     "keltner_channels": {
-        "source": {"type": "string", "enum": ["close", "hlc3"], "default": "close"},
+        "source": deepcopy(_CHAINABLE_SOURCE),
     },
-    "wavetrend": {"source": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"}},
+    "wavetrend": {"source": {**deepcopy(_CHAINABLE_SOURCE), "default": "hlc3"}},
     "lorentzian_classification": {
         "featureRefs": {"type": "array", "items": {"type": "string"}, "default": []},
     },

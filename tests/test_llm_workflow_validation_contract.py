@@ -184,6 +184,7 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "state_machine_bare_export_variable",
         "state_machine_pseudo_dsl",
         "state_machine_quoted_scalar_assignment",
+        "state_machine_specific_transition_shadowed",
         "signal_feature_ref_not_materialized",
         "asof_required_config_omitted",
         "asof_edge_alias_used_as_feature_namespace",
@@ -201,6 +202,10 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     ]
     assert any(
         "native JSON true/false" in rule
+        for rule in contract["rules"]["stateMachine"]
+    )
+    assert any(
+        "Higher numeric priority" in rule
         for rule in contract["rules"]["stateMachine"]
     )
     assert contract["output"]["shape"]["workflow"]
