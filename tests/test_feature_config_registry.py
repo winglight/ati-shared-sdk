@@ -214,6 +214,8 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
         "min",
         "max",
         "abs",
+        "floor",
+        "ceil",
         "clamp",
         "highest",
         "lowest",

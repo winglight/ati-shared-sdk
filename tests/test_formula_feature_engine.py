@@ -81,6 +81,33 @@ def test_arithmetic_parentheses_types_missing_values_and_zero_division() -> None
     assert error.value.code == "derived_feature_type_invalid"
 
 
+def test_floor_and_ceil_materialize_fixed_absolute_price_grids() -> None:
+    rows = evaluate_formula_features(
+        [{"close": 2347.8}, {"close": 2500.0}],
+        {
+            "derivedFeatures": {
+                "lower100": "floor(close / 100) * 100",
+                "upper100": "ceil(close / 100) * 100",
+                "lower250": "floor(close / 250) * 250",
+                "upper250": "ceil(close / 250) * 250",
+            }
+        },
+    )
+
+    assert rows[0] == {
+        "close": 2347.8,
+        "lower100": 2300,
+        "upper100": 2400,
+        "lower250": 2250,
+        "upper250": 2500,
+    }
+    assert rows[1]["lower100"] == rows[1]["upper100"] == 2500
+    assert rows[1]["lower250"] == rows[1]["upper250"] == 2500
+
+    contract = get_formula_feature_dsl_contract()
+    assert {"floor", "ceil"} <= {item["name"] for item in contract["functions"]}
+
+
 def test_complete_rolling_window_functions_replace_manual_history_expansion() -> None:
     rows = [{"close": value} for value in (1.0, 2.0, 3.0, 4.0, 5.0)]
     result = evaluate_formula_features(
