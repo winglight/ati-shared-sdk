@@ -86,3 +86,49 @@ def test_state_machine_rejects_bare_machine_variable_export() -> None:
     assert exc_info.value.code == "state_machine_export_reference_invalid"
     assert exc_info.value.path == "config.exports.entry_price"
     assert "machine.<machineId>.variables" in str(exc_info.value)
+
+
+def test_state_machine_compiles_higher_numeric_priority_first() -> None:
+    config = _valid_config()
+    transitions = config["machines"][0]["transitions"]
+    transitions[0]["priority"] = 10
+    transitions.append(
+        {
+            "id": "specific_enter",
+            "from": "FLAT",
+            "to": "LONG",
+            "priority": 100,
+            "when": "close > open and volume > 0",
+            "set": {"entry_price": "close"},
+        }
+    )
+
+    compiled = compile_state_machine_config(config)
+
+    assert [item.transition_id for item in compiled.machines[0].transitions] == [
+        "specific_enter",
+        "enter",
+    ]
+
+
+def test_state_machine_rejects_broader_transition_that_shadows_specific_transition() -> None:
+    config = _valid_config()
+    transitions = config["machines"][0]["transitions"]
+    transitions[0]["id"] = "track"
+    transitions[0]["priority"] = 100
+    transitions.append(
+        {
+            "id": "specific_enter",
+            "from": "FLAT",
+            "to": "LONG",
+            "priority": 10,
+            "when": "close > open and volume > 0",
+            "set": {"entry_price": "close"},
+        }
+    )
+
+    with pytest.raises(StateMachineError) as exc_info:
+        compile_state_machine_config(config)
+
+    assert exc_info.value.code == "state_machine_shadowed_transition"
+    assert exc_info.value.transition_id == "specific_enter"

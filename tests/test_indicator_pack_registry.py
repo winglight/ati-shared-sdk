@@ -34,6 +34,7 @@ def test_indicator_pack_registry_exposes_runtime_supported_config() -> None:
         "dmi",
         "ema",
         "sma",
+        "wma",
         "macd",
         "bollinger_bands",
         "keltner_channels",
@@ -126,7 +127,7 @@ def test_indicator_pack_executes_dmi_with_distinct_smoothing() -> None:
         )
     )
 
-    assert run.status == "completed"
+    assert run.status == "completed", run.error
     feature_rows = run.output["data"]["featureRows"]
     assert len(feature_rows) == len(bars)
     assert feature_rows[-1]["eventTime"] == feature_rows[-1]["timestamp"]
@@ -174,6 +175,49 @@ def test_indicator_pack_executes_linear_regression_without_derived_formula_expan
     assert rows[-1]["intercept"] == pytest.approx(20.0)
     assert rows[-1]["r2"] == pytest.approx(1.0)
     assert rows[-1]["correlation"] == pytest.approx(1.0)
+
+
+def test_indicator_pack_chains_configured_outputs_without_formula_unrolling() -> None:
+    bars = [
+        {
+            "timestamp": f"2026-08-03T00:{index:02d}:00Z",
+            "symbol": "TEST",
+            "open": 10.0 + index,
+            "high": 11.0 + index,
+            "low": 9.0 + index,
+            "close": 10.0 + index,
+            "volume": 1000.0 + index,
+        }
+        for index in range(12)
+    ]
+    run = asyncio.run(
+        StrategyStudioWorkflowEngine().debug_node(
+            node_type="feature.indicator_pack",
+            config={
+                "version": "indicator_pack.v2",
+                "features": [
+                    {
+                        "type": "session_vwap",
+                        "inputs": {"source": "hlc3"},
+                        "params": {"sessionTimezone": "America/New_York", "resetTime": "09:30:00"},
+                        "outputs": ["vwapValue"],
+                    },
+                    {"type": "ema", "inputs": {"source": "vwapValue"}, "params": {"length": 3}, "outputs": ["vwapEma3"]},
+                    {"type": "wma", "inputs": {"source": "vwapValue"}, "params": {"length": 3}, "outputs": ["vwapWma3"]},
+                    {"type": "macd", "inputs": {"source": "vwapValue"}, "params": {"fastLength": 2, "slowLength": 4, "signalLength": 2}, "outputs": ["vwapMacd", "vwapMacdSignal", "vwapMacdHistogram"]},
+                    {"type": "linear_regression", "inputs": {"source": "vwapEma3"}, "params": {"length": 4}, "outputs": ["trend", "slope", "intercept", "r2", "correlation"]},
+                ],
+            },
+            resolved_inputs={"bars": bars},
+        )
+    )
+
+    assert run.status == "completed", run.error
+    latest = run.output["data"]["latest"]
+    assert latest["vwapEma3"] is not None
+    assert latest["vwapWma3"] is not None
+    assert latest["vwapMacd"] is not None
+    assert latest["trend"] is not None
 
 
 def test_indicator_pack_executes_common_trend_volatility_and_volume_indicators() -> None:

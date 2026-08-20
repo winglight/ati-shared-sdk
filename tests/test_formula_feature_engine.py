@@ -81,6 +81,37 @@ def test_arithmetic_parentheses_types_missing_values_and_zero_division() -> None
     assert error.value.code == "derived_feature_type_invalid"
 
 
+def test_complete_rolling_window_functions_replace_manual_history_expansion() -> None:
+    rows = [{"close": value} for value in (1.0, 2.0, 3.0, 4.0, 5.0)]
+    result = evaluate_formula_features(
+        rows,
+        {
+            "derivedFeatures": {
+                "squared": "close * close",
+                "sum3": "rolling_sum(close, 3)",
+                "mean3": "rolling_mean(close, 3)",
+                "std3": "rolling_std(close, 3)",
+                "wma3": "rolling_wma(close, 3)",
+                "squareSum3": "rolling_sum(squared, 3)",
+            }
+        },
+    )
+
+    assert result[1]["sum3"] is None
+    assert result[-1]["sum3"] == pytest.approx(12.0)
+    assert result[-1]["mean3"] == pytest.approx(4.0)
+    assert result[-1]["std3"] == pytest.approx((2.0 / 3.0) ** 0.5)
+    assert result[-1]["wma3"] == pytest.approx((3.0 + 8.0 + 15.0) / 6.0)
+    assert result[-1]["squareSum3"] == pytest.approx(50.0)
+
+    contract = get_formula_feature_dsl_contract()
+    function_names = {item["name"] for item in contract["functions"]}
+    assert {"rolling_sum", "rolling_mean", "rolling_std", "rolling_wma"} <= function_names
+    analysis = analyze_formula_feature({}, "sum65", "rolling_sum(close, 65)")
+    assert analysis["minimumWarmupBars"] == 64
+    assert compile_formula_features({"derivedFeatures": {"sum65": "rolling_sum(close, 65)"}})[0].analysis.ast_nodes < 10
+
+
 def test_dependency_topological_order_and_cycle_path() -> None:
     compiled = compile_formula_features(
         {"derivedFeatures": {"c": "b + 1", "a": "close + 1", "b": "a + 1"}}

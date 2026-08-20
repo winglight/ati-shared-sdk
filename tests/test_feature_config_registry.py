@@ -42,10 +42,10 @@ def test_indicator_catalog_uses_one_canonical_feature_collection() -> None:
     definitions = list_indicator_definitions()
     names = {item["name"] for item in definitions}
 
-    assert len(definitions) == 23
+    assert len(definitions) == 24
     assert {"ema", "atr", "session_vwap", "linear_regression", "weighted_quadratic_regression", "decimal_scale"} <= names
     assert {"rsi", "adx", "dmi", "lorentzian_classification", "pivot_high_low", "liquidity_sweep"} <= names
-    assert {"sma", "macd", "bollinger_bands", "keltner_channels", "relative_volume"} <= names
+    assert {"sma", "wma", "macd", "bollinger_bands", "keltner_channels", "relative_volume"} <= names
     assert all(item["defaultOutputs"] for item in definitions)
     assert all(item["defaultConfig"] for item in definitions)
     assert {item["configCollection"] for item in definitions} == {"features"}
@@ -83,7 +83,8 @@ def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
     assert configured_feature_item["required"] == ["type", "outputs"]
     assert configured_feature_item["not"] == {"required": ["name"]}
     feature_properties = configured_feature_item["properties"]
-    assert feature_properties["inputs"]["properties"]["source"]["enum"] == ["close", "hlc3"]
+    assert feature_properties["inputs"]["properties"]["source"]["type"] == "string"
+    assert "enum" not in feature_properties["inputs"]["properties"]["source"]
     assert feature_properties["params"]["properties"]["length"]["type"] == "integer"
     assert "dmi" in feature_properties["type"]["enum"]
     assert "bollinger_bands" in feature_properties["type"]["enum"]
@@ -216,6 +217,10 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
         "clamp",
         "highest",
         "lowest",
+        "rolling_sum",
+        "rolling_mean",
+        "rolling_std",
+        "rolling_wma",
         "mean_by_session_time",
     }
     highest = next(item for item in contract["functions"] if item["name"] == "highest")
