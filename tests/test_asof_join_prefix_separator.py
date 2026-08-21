@@ -38,3 +38,71 @@ def test_asof_join_rejects_unsupported_prefix_separator() -> None:
                 "prefixSeparator": "/",
             },
         )
+
+
+def test_asof_join_projects_declared_output_features() -> None:
+    primary = [
+        {
+            "symbol": "TEST",
+            "timeframe": "5m",
+            "end": "2026-08-05T10:05:00Z",
+            "open": 99.0,
+            "close": 100.0,
+            "fast_wma": 98.0,
+            "unused_primary": 123.0,
+        }
+    ]
+    context = [
+        [
+            {
+                "symbol": "TEST",
+                "end": "2026-08-05T10:00:00Z",
+                "timeframe": "1d",
+                "locked_rsi": 55.0,
+                "unused_context": 456.0,
+            }
+        ]
+    ]
+
+    rows = causal_asof_join(
+        primary,
+        context,
+        config={
+            "version": "feature_asof_join.v1",
+            "direction": "backward",
+            "requireClosed": True,
+            "prefixByTimeframe": True,
+            "prefixSeparator": "__",
+            "outputFeatures": ["fast_wma", "1d__locked_rsi"],
+        },
+    )
+
+    assert rows == [
+        {
+            "symbol": "TEST",
+            "timeframe": "5m",
+            "end": "2026-08-05T10:05:00Z",
+            "open": 99.0,
+            "close": 100.0,
+            "fast_wma": 98.0,
+            "1d__locked_rsi": 55.0,
+        }
+    ]
+
+
+def test_asof_join_projects_missing_declared_context_feature_to_null() -> None:
+    rows = causal_asof_join(
+        [{"symbol": "TEST", "end": "2026-08-05T09:55:00Z", "fast_wma": 98.0}],
+        [[{"symbol": "TEST", "end": "2026-08-05T10:00:00Z", "timeframe": "1d", "locked_rsi": 55.0}]],
+        config={
+            "version": "feature_asof_join.v1",
+            "direction": "backward",
+            "requireClosed": True,
+            "prefixByTimeframe": True,
+            "prefixSeparator": "__",
+            "outputFeatures": ["fast_wma", "1d__locked_rsi"],
+        },
+    )
+
+    assert rows[0]["fast_wma"] == 98.0
+    assert rows[0]["1d__locked_rsi"] is None

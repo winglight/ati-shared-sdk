@@ -196,6 +196,39 @@ def test_internal_replay_uses_precomputed_prefix_without_events_or_revalidation(
     assert events == []
 
 
+def test_compact_internal_replay_retains_only_final_output() -> None:
+    engine = StrategyStudioWorkflowEngine(coded_signal_execution_mode="in_process")
+
+    run = asyncio.run(
+        engine.run(
+            _workflow(selected_account="select-a"),
+            inputs={"positionContext": {"symbol": "TEST", "isFlat": True}},
+            trusted_internal_replay=True,
+            compact_internal_replay=True,
+        )
+    )
+
+    assert run.status == "completed"
+    assert run.output["latestSignal"]["action"] == "BUY"
+    for node_run in run.node_runs:
+        if node_run.status == "completed":
+            assert node_run.inputs == {}
+            assert node_run.output is None
+
+
+def test_compact_internal_replay_requires_trusted_caller() -> None:
+    engine = StrategyStudioWorkflowEngine(coded_signal_execution_mode="in_process")
+
+    with pytest.raises(ValueError, match="requires trusted_internal_replay"):
+        asyncio.run(
+            engine.run(
+                _workflow(selected_account="select-a"),
+                inputs={"positionContext": {"symbol": "TEST", "isFlat": True}},
+                compact_internal_replay=True,
+            )
+        )
+
+
 def test_generic_routing_golden_sequence_has_unique_router_and_branch_outcomes() -> None:
     fixture = generic_routing_lifecycle_fixture_v1()
     engine = StrategyStudioWorkflowEngine(coded_signal_execution_mode="in_process")

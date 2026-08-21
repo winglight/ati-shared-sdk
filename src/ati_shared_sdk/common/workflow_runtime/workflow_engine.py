@@ -3965,7 +3965,10 @@ class StrategyStudioWorkflowEngine:
         precomputed_node_outputs: Mapping[str, Any] | None = None,
         stop_before_node_types: frozenset[str] | None = None,
         trusted_internal_replay: bool = False,
+        compact_internal_replay: bool = False,
     ) -> StrategyStudioWorkflowRunState:
+        if compact_internal_replay and not trusted_internal_replay:
+            raise ValueError("compact_internal_replay requires trusted_internal_replay")
         run_id = run_id or f"workflow-run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}-{uuid4().hex[:6]}"
         started_at = datetime.now(UTC).isoformat()
         issues = self.validate(workflow) if validate_workflow else []
@@ -4006,11 +4009,21 @@ class StrategyStudioWorkflowEngine:
 
         order = self._topological_order(workflow) or []
         nodes_by_id = {node.node_id: node for node in workflow.nodes}
+        output_node_id = workflow.output_node_id or (order[-1] if order else None)
+        order_indexes = {node_id: index for index, node_id in enumerate(order)}
+        last_consumer_indexes: dict[str, int] = {}
+        for edge in workflow.edges:
+            target_index = order_indexes.get(edge.to_node_id)
+            if target_index is not None:
+                last_consumer_indexes[edge.from_node_id] = max(
+                    last_consumer_indexes.get(edge.from_node_id, -1),
+                    target_index,
+                )
         skipped_node_ids: set[str] = set()
         workflow_error: str | None = None
         status = "completed"
         self._emit_event(context, {"runId": run_id, "workflowId": workflow.workflow_id, "kind": "run_started", "status": "running"})
-        for node_id in order:
+        for node_index, node_id in enumerate(order):
             node = nodes_by_id[node_id]
             if stop_before_node_types and node.type in stop_before_node_types:
                 break
@@ -4167,14 +4180,20 @@ class StrategyStudioWorkflowEngine:
                         nodeId=node.node_id,
                         nodeType=node.type,
                         status="completed",
-                        inputs=resolved_inputs,
-                        output=output,
+                        inputs={} if compact_internal_replay else resolved_inputs,
+                        output=None if compact_internal_replay else output,
                         metrics=metrics,
                         startedAt=node_started_at.isoformat(),
                         finishedAt=finished_at.isoformat(),
                         durationMs=duration_ms,
                     )
                 )
+                if compact_internal_replay:
+                    for completed_node_id in tuple(outputs):
+                        if completed_node_id == output_node_id:
+                            continue
+                        if last_consumer_indexes.get(completed_node_id, node_index) <= node_index:
+                            outputs.pop(completed_node_id, None)
             except Exception as exc:
                 workflow_error = str(exc)
                 status = "failed"
@@ -4190,7 +4209,7 @@ class StrategyStudioWorkflowEngine:
                         nodeId=node.node_id,
                         nodeType=node.type,
                         status="failed",
-                        inputs=resolved_inputs,
+                        inputs={} if compact_internal_replay else resolved_inputs,
                         output=None,
                         metrics={"cacheEnabled": cache_enabled, "cacheHit": False, "streamEvents": stream_events},
                         error=workflow_error,
@@ -4201,7 +4220,6 @@ class StrategyStudioWorkflowEngine:
                 )
                 break
 
-        output_node_id = workflow.output_node_id or (order[-1] if order else None)
         self._emit_event(
             context,
             {
