@@ -5,6 +5,7 @@ import pytest
 from ati_shared_sdk.common.strategy_semantics.state_machine import (
     StateMachineError,
     compile_state_machine_config,
+    scan_state_machine,
 )
 
 
@@ -132,3 +133,47 @@ def test_state_machine_rejects_broader_transition_that_shadows_specific_transiti
 
     assert exc_info.value.code == "state_machine_shadowed_transition"
     assert exc_info.value.transition_id == "specific_enter"
+
+
+def test_state_machine_consumes_decimal_string_features_as_numbers() -> None:
+    config = _valid_config()
+    config["parameters"] = {"alpha": 0.5}
+    machine = config["machines"][0]
+    machine["variables"] = {"smoothed": {"type": "number", "initial": None}}
+    machine["transitions"] = [
+        {
+            "id": "initialize",
+            "from": "FLAT",
+            "to": "FLAT",
+            "when": "rollingStdDevDecimal > 0 and zScoreDecimal != null",
+            "set": {"smoothed": "parameters.alpha * zScoreDecimal"},
+        }
+    ]
+    config["exports"] = {
+        "smoothed": "machine.position.variables.smoothed",
+        "targetPrice": "rollingMeanDecimal * assetSma",
+    }
+
+    result = scan_state_machine(
+        [
+            {
+                "symbol": "SPY",
+                "timestamp": "2026-08-21T00:00:00Z",
+                "timeframe": "15m",
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 1000.0,
+                "rollingMeanDecimal": "1.01",
+                "rollingStdDevDecimal": "0.25",
+                "zScoreDecimal": "1.5",
+                "assetSma": 100.0,
+            }
+        ],
+        config,
+    )
+
+    assert result.feature_rows[0]["smoothed"] == pytest.approx(0.75)
+    assert result.feature_rows[0]["targetPrice"] == pytest.approx(101.0)
+    assert result.checkpoints["SPY"]["machines"]["position"]["variables"]["smoothed"] == pytest.approx(0.75)

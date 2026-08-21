@@ -60,10 +60,12 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
         ),
         "upstreamSteps": [
             "Connect one complete feature_set to features; the output preserves those fields and appends exports.",
+            "Decimal-string numeric fields from upstream nodes are valid numeric operands in state-machine comparisons, arithmetic, windows, assignments, and exports; reference the exact field directly and use JSON numeric constants.",
             "Use native JSON scalars for transition assignments: null, true, and false must never be quoted.",
         ],
         "upstreamStepsZh": [
             "将一组完整 feature_set 连接到 features；输出会保留原字段并追加 exports。",
+            "上游节点输出的 Decimal 字符串字段可直接用于状态机比较、算术、窗口、赋值和导出；请引用精确字段名，并使用 JSON 数字常量。",
             "transition 赋值必须使用原生 JSON 标量；null、true、false 不能加引号。",
         ],
         "outputFields": [],

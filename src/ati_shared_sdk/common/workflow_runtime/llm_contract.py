@@ -256,6 +256,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Exports reference variables as machine.<machineId>.variables.<name>; use subscript syntax for a non-identifier machine id.",
             "Every transition has a unique id/from/to/when; assignments use set and bounded-store mutations use storeOps.",
             "Higher numeric priority values are evaluated first. Specific entry/exit transitions must outrank broader tracking, continue, reset, and fallback transitions from the same state.",
+            "Upstream Decimal-string feature fields are numeric operands in state-machine comparisons, arithmetic, windows, assignments, and exports. Reference the exact field directly and compare it with JSON numeric constants; do not quote thresholds or manually parse/cast the field.",
             "For transition set assignments, use a string only for an actual expression. Emit boolean constants as native JSON true/false, numeric constants as JSON numbers, and null as JSON null; never emit quoted literal strings such as 'true', 'false', or 'null'.",
             "A state-machine output preserves every upstream feature-row field and appends its exports. When a decision needs both, connect only feature.state_machine -> decision.signal_rule_engine as one feature path; never also connect the state machine's direct upstream producer to that decision.",
             "An enabled state machine requires the canonical runtimeSemanticsSpec.statefulFeatureRuntime contract.",
@@ -360,6 +361,10 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         {
             "failure": "state_machine_quoted_scalar_assignment",
             "prevention": "In transition set assignments, emit boolean, numeric, and null constants as native JSON scalars; use strings only for actual expressions.",
+        },
+        {
+            "failure": "state_machine_decimal_string_type_mismatch",
+            "prevention": "Reference upstream Decimal-string fields directly as numeric operands and use JSON numeric constants; the runtime performs the registered numeric-boundary conversion.",
         },
         {
             "failure": "state_machine_specific_transition_shadowed",

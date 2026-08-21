@@ -120,6 +120,36 @@ def evaluate_expression(
     return _eval(compiled.tree.body, rows, index, dict(extra or {}))
 
 
+def coerce_expression_number(value: Any) -> Any:
+    """Convert a serialized finite number to the DSL's native numeric type.
+
+    Feature contracts may preserve Decimal values as JSON strings.  Coercion is
+    deliberately operation-scoped: categorical strings remain strings unless a
+    numeric expression consumes them.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return value
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        return value
+    return parsed if math.isfinite(parsed) else value
+
+
+def _numeric_operands(left: Any, right: Any) -> tuple[Any, Any]:
+    normalized_left = coerce_expression_number(left)
+    normalized_right = coerce_expression_number(right)
+    left_is_number = isinstance(normalized_left, (int, float)) and not isinstance(normalized_left, bool)
+    right_is_number = isinstance(normalized_right, (int, float)) and not isinstance(normalized_right, bool)
+    if left_is_number and right_is_number:
+        return normalized_left, normalized_right
+    return left, right
+
+
 def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: Mapping[str, Any]) -> Any:
     row = rows[index] if 0 <= index < len(rows) else {}
     if isinstance(node, ast.Constant): return node.value
@@ -153,6 +183,7 @@ def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: M
         value = _eval(node.operand, rows, index, extra)
         if isinstance(node.op, ast.Not): return not bool(value)
         if value is None: return None
+        value = coerce_expression_number(value)
         return -value if isinstance(node.op, ast.USub) else +value
     if isinstance(node, ast.BoolOp):
         values = [_eval(value, rows, index, extra) for value in node.values]
@@ -160,6 +191,7 @@ def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: M
     if isinstance(node, ast.BinOp):
         left, right = _eval(node.left, rows, index, extra), _eval(node.right, rows, index, extra)
         if left is None or right is None: return None
+        left, right = _numeric_operands(left, right)
         operators = {ast.Add: lambda: left + right, ast.Sub: lambda: left - right, ast.Mult: lambda: left * right,
                      ast.Div: lambda: left / right, ast.FloorDiv: lambda: left // right, ast.Mod: lambda: left % right,
                      ast.Pow: lambda: left ** right}
@@ -169,13 +201,14 @@ def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: M
         left = _eval(node.left, rows, index, extra)
         for operator, comparator in zip(node.ops, node.comparators, strict=True):
             right = _eval(comparator, rows, index, extra)
-            if isinstance(operator, ast.Eq): passed = left == right
-            elif isinstance(operator, ast.NotEq): passed = left != right
+            comparison_left, comparison_right = _numeric_operands(left, right)
+            if isinstance(operator, ast.Eq): passed = comparison_left == comparison_right
+            elif isinstance(operator, ast.NotEq): passed = comparison_left != comparison_right
             elif left is None or right is None: passed = False
-            elif isinstance(operator, ast.Lt): passed = left < right
-            elif isinstance(operator, ast.LtE): passed = left <= right
-            elif isinstance(operator, ast.Gt): passed = left > right
-            elif isinstance(operator, ast.GtE): passed = left >= right
+            elif isinstance(operator, ast.Lt): passed = comparison_left < comparison_right
+            elif isinstance(operator, ast.LtE): passed = comparison_left <= comparison_right
+            elif isinstance(operator, ast.Gt): passed = comparison_left > comparison_right
+            elif isinstance(operator, ast.GtE): passed = comparison_left >= comparison_right
             elif isinstance(operator, ast.In): passed = left in right
             else: passed = left not in right
             if not passed: return False
@@ -197,6 +230,7 @@ def _eval_call(node: ast.Call, rows: Sequence[Mapping[str, Any]], index: int, ex
     if name in {"min", "max", "abs", "round"}:
         args = [_eval(arg, rows, index, extra) for arg in node.args]
         if any(arg is None for arg in args): return None
+        args = [coerce_expression_number(arg) for arg in args]
         return {"min": min, "max": max, "abs": abs, "round": round}[name](*args)
     if name == "shift":
         amount = int(_eval(node.args[1], rows, index, extra))
@@ -207,13 +241,14 @@ def _eval_call(node: ast.Call, rows: Sequence[Mapping[str, Any]], index: int, ex
         values = [_eval(node.args[0], rows, cursor, extra) for cursor in range(max(0, index - window + 1), index + 1)]
         valid = [value for value in values if value is not None]
         if len(valid) < min_periods: return None
-        if name == "rolling_min": return min(valid)
-        if name == "rolling_max": return max(valid)
-        if name == "rolling_median": return statistics.median(valid)
-        if name == "rolling_sum": return sum(valid)
         if name == "rolling_count": return sum(bool(value) for value in valid)
         if name == "rolling_any": return any(bool(value) for value in valid)
         if name == "rolling_all": return all(bool(value) for value in valid)
+        numeric = [coerce_expression_number(value) for value in valid]
+        if name == "rolling_min": return min(numeric)
+        if name == "rolling_max": return max(numeric)
+        if name == "rolling_median": return statistics.median(numeric)
+        if name == "rolling_sum": return sum(numeric)
     if name in {"bars_since", "value_when", "cumulative_count"}:
         matches = [cursor for cursor in range(index + 1) if bool(_eval(node.args[0], rows, cursor, extra))]
         if name == "bars_since": return None if not matches else index - matches[-1]
