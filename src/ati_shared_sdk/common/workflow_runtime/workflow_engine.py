@@ -5504,8 +5504,31 @@ class StrategyStudioWorkflowEngine:
     ) -> dict[str, Any]:
         features = inputs.get("features")
         feature_rows = self._extract_feature_rows(features)
+        incremental_replay = bool(context.variables.get("__statefulIncrementalReplay__"))
+        if incremental_replay and isinstance(features, Mapping):
+            feature_meta = features.get("meta")
+            raw_context_rows = (
+                feature_meta.get("incrementalReplayContextRows")
+                if isinstance(feature_meta, Mapping)
+                else None
+            )
+            if raw_context_rows is not None:
+                if (
+                    isinstance(raw_context_rows, bool)
+                    or not isinstance(raw_context_rows, int)
+                    or raw_context_rows < 0
+                    or raw_context_rows > len(feature_rows)
+                ):
+                    raise RuntimeError(
+                        "feature.state_machine received invalid incremental replay context metadata."
+                    )
+                # An upstream state machine prepends its last emitted row so
+                # non-stateful downstream consumers can evaluate crossover
+                # expressions.  A chained state machine already owns that row
+                # in its checkpoint and must advance with new rows only.
+                feature_rows = feature_rows[raw_context_rows:]
         if not feature_rows:
-            raise RuntimeError("feature.state_machine requires non-empty featureRows.")
+            raise RuntimeError("feature.state_machine requires a new feature row.")
         checkpoints = context.variables.get("stateMachineCheckpoints")
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
         compile_key = hashlib.sha256(
@@ -5518,7 +5541,8 @@ class StrategyStudioWorkflowEngine:
         result = scan_state_machine(feature_rows, compiled_program, checkpoints=checkpoint_for_node)
         latest = dict(result.feature_rows[-1]) if result.feature_rows else {}
         output_feature_rows = list(result.feature_rows)
-        if bool(context.variables.get("__statefulIncrementalReplay__")) and output_feature_rows:
+        output_context_rows = 0
+        if incremental_replay and output_feature_rows:
             previous_rows = context.variables.get("stateMachinePreviousRows")
             previous_row = previous_rows.get(node.node_id) if isinstance(previous_rows, Mapping) else None
             if isinstance(previous_row, Mapping):
@@ -5526,6 +5550,7 @@ class StrategyStudioWorkflowEngine:
                 # Preserve one prior emitted row for downstream crossover rules
                 # without feeding that row through the state machine twice.
                 output_feature_rows = [dict(previous_row), *output_feature_rows]
+                output_context_rows = 1
         bars = self._extract_bars_rows(features) or [dict(row) for row in feature_rows]
         if len(output_feature_rows) != len(bars):
             bars = [dict(row) for row in output_feature_rows]
@@ -5541,6 +5566,7 @@ class StrategyStudioWorkflowEngine:
                 "featureNames": sorted(latest.keys()),
                 "stateMachineVersion": "feature_state_machine.v1",
                 "requiredWarmup": result.required_warmup,
+                "incrementalReplayContextRows": output_context_rows,
             },
             "trace": {"transitions": result.transition_trace},
             "artifacts": {"bars": bars, "stateMachineCheckpoints": result.checkpoints},

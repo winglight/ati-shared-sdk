@@ -6,6 +6,7 @@ import copy
 from typing import Any, Mapping
 
 from .schemas.strategy_spec import ExitEngineSpec
+from .risk_ee_spec import require_executable_exit_engine_spec
 
 
 _EE_TYPES_BY_SEMANTIC = {
@@ -78,7 +79,7 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def compile_strategy_v3_exit(raw: Mapping[str, Any], *, timeframe: str) -> ExitEngineSpec:
     if not raw:
-        raw = {"schemaVersion": "strategy-exit-lifecycle.v3", "rules": []}
+        raise ValueError("Exit execution requires runtimeSpecs.eeSpec.")
     if raw.get("schemaVersion") != "strategy-exit-lifecycle.v3":
         raise ValueError("Exit execution requires strategy-exit-lifecycle.v3.")
     layers: dict[str, list[dict[str, Any]]] = {"risk": [], "profit": [], "state": []}
@@ -104,7 +105,7 @@ def compile_strategy_v3_exit(raw: Mapping[str, Any], *, timeframe: str) -> ExitE
                 "params": copy.deepcopy(dict(row.get("triggerParams") or {})),
             }
         )
-    return ExitEngineSpec.model_validate(
+    return require_executable_exit_engine_spec(ExitEngineSpec.model_validate(
         {
             "schemaVersion": "ee.v2",
             "enabled": True,
@@ -127,7 +128,7 @@ def compile_strategy_v3_exit(raw: Mapping[str, Any], *, timeframe: str) -> ExitE
                 "telemetry": {"emitDecisionTrace": True, "emitStateSnapshot": True},
             },
         }
-    )
+    ))
 
 
 def compile_strategy_v3_order(raw: Mapping[str, Any]) -> dict[str, Any]:

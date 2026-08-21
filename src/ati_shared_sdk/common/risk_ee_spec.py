@@ -125,6 +125,33 @@ def resolve_ee_rule_semantic(
     }.get(type_token)
 
 
+def require_executable_exit_engine_spec(
+    spec: ExitEngineSpec,
+    *,
+    context: str = "Exit execution",
+) -> ExitEngineSpec:
+    """Reject an EE contract that cannot own any position exit."""
+
+    if not spec.enabled or spec.strategy_ee_spec is None:
+        raise ValueError(f"{context} requires an enabled strategyEESpec.")
+    rules = (
+        *spec.strategy_ee_spec.layers.risk,
+        *spec.strategy_ee_spec.layers.profit,
+        *spec.strategy_ee_spec.layers.state,
+    )
+    executable = [
+        rule
+        for rule in rules
+        if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) is not None
+    ]
+    if not executable:
+        raise ValueError(
+            f"{context} requires at least one enabled executable EE rule; "
+            "strategy signals are not an exit fallback."
+        )
+    return spec
+
+
 class SpecValidationIssue(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -542,7 +569,13 @@ def build_exit_scenario_ee_spec(
     return ExitEngineSpec.model_validate(
         {
             "schemaVersion": "ee.v2",
-            "eeSpecId": _spec_identity("ee", workflow_id),
+            "eeSpecId": _spec_identity(
+                "ee",
+                (
+                    f"{workflow_id}:scenario:{scenario}:{fixed_stop_points}:{risk_ratio}:"
+                    f"{atr_period}:{atr_multiple}:{activate_at_rr}"
+                ),
+            ),
             "enabled": True,
             "mode": "strategy_first",
             "strategyEESpec": {

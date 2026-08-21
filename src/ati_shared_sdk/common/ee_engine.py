@@ -123,6 +123,13 @@ class EEMarketSnapshot(BaseModel):
 def ee_signal_context_from_action(action: Any = None, side: Any = None) -> tuple[Literal["BUY", "SELL", "HOLD"] | None, Literal["long", "short"] | None]:
     action_text = str(action or "").strip().upper()
     side_text = str(side or "").strip().lower()
+    # EXIT_* describes the position being closed, while Reverse Signal needs
+    # the opposing signal side.  Action is authoritative because older
+    # producers may still attach side="long" to EXIT_LONG (and vice versa).
+    if action_text in {"EXIT_LONG", "CLOSE_LONG"}:
+        return "SELL", "short"
+    if action_text in {"EXIT_SHORT", "CLOSE_SHORT"}:
+        return "BUY", "long"
     if action_text in {"BUY", "LONG"} or side_text in {"buy", "long"}:
         return "BUY", "long"
     if action_text in {"SELL", "SHORT"} or side_text in {"sell", "short"}:
