@@ -10,7 +10,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from .feature_frame import normalize_feature_frame, partition_feature_frame
-from .window_dsl import CompiledExpression, compile_expression, compile_window_program, evaluate_expression, evaluate_window_program
+from .window_dsl import (
+    CompiledExpression,
+    coerce_expression_number,
+    compile_expression,
+    compile_window_program,
+    evaluate_expression,
+    evaluate_window_program,
+)
 
 
 STATE_MACHINE_VERSION = "feature_state_machine.v1"
@@ -339,7 +346,13 @@ def scan_state_machine(
                 current["exitedState"] = None
                 current["lastTransitionId"] = None
                 if selected is not None:
-                    assignments = {name: evaluate_expression(expression, window_rows, index, extra=extra) for name, expression in selected.assignments.items()}
+                    assignments = {
+                        name: _normalize_machine_variable(
+                            machine.variables[name],
+                            evaluate_expression(expression, window_rows, index, extra=extra),
+                        )
+                        for name, expression in selected.assignments.items()
+                    }
                     current["variables"].update(assignments)
                     _apply_store_ops(current, machine, selected.store_ops, window_rows, index, global_index, extra)
                     current["state"] = selected.to_state
@@ -371,17 +384,33 @@ def _initial_machine_state(machines: Sequence[CompiledMachine], existing: Any) -
     result: dict[str, dict[str, Any]] = {}
     for machine in machines:
         saved = existing.get(machine.machine_id) if isinstance(existing, Mapping) else None
-        initial_variables = {name: (spec.get("initial") if isinstance(spec, Mapping) else spec) for name, spec in machine.variables.items()}
+        initial_variables = {
+            name: _normalize_machine_variable(
+                spec,
+                spec.get("initial") if isinstance(spec, Mapping) else spec,
+            )
+            for name, spec in machine.variables.items()
+        }
+        restored_variables = {
+            name: _normalize_machine_variable(machine.variables.get(name), value)
+            for name, value in dict((saved or {}).get("variables") or {}).items()
+        }
         result[machine.machine_id] = {
             "state": (saved or {}).get("state", machine.initial_state),
             "stateAgeBars": int((saved or {}).get("stateAgeBars", 0)),
             "sequence": int((saved or {}).get("sequence", 0)),
-            "variables": {**initial_variables, **dict((saved or {}).get("variables") or {})},
+            "variables": {**initial_variables, **restored_variables},
             "stores": {name: [dict(item) for item in ((saved or {}).get("stores") or {}).get(name, [])] for name in machine.stores},
             "transitioned": False, "enteredState": None, "exitedState": None,
             "lastTransitionId": (saved or {}).get("lastTransitionId"),
         }
     return result
+
+
+def _normalize_machine_variable(spec: Any, value: Any) -> Any:
+    if value is None or not isinstance(spec, Mapping) or spec.get("type") != "number":
+        return value
+    return coerce_expression_number(value)
 
 
 def _machine_environment(state: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
