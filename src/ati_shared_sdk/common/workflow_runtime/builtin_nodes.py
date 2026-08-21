@@ -507,7 +507,10 @@ class FeatureRollingStatisticsNode(_RunnerBackedNode):
         nodeType="feature.rolling_statistics",
         title="Rolling Statistics",
         category="feature",
-        description="Compute deterministic rolling mean, standard deviation, and z-score for Decimal features.",
+        description=(
+            "Compute deterministic Decimal rolling mean, standard deviation, and z-score for numeric "
+            "feature values. Null warm-up observations remain pending instead of failing the node."
+        ),
         inputKeys=["features"],
         configSchema={
             "type": "object",
@@ -515,7 +518,14 @@ class FeatureRollingStatisticsNode(_RunnerBackedNode):
             "required": ["version", "valueField", "window", "minimumPeriods"],
             "properties": {
                 "version": {"type": "string", "const": "feature_rolling_statistics.v1"},
-                "valueField": {"type": "string", "minLength": 1},
+                "valueField": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": (
+                        "Numeric upstream field. Decimal strings, integers, and finite runtime floats are accepted; "
+                        "null warm-up values produce pending outputs."
+                    ),
+                },
                 "window": {"type": "integer", "minimum": 2},
                 "minimumPeriods": {"type": "integer", "minimum": 2},
             },

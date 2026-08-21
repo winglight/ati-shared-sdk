@@ -3681,6 +3681,7 @@ class StrategyStudioWorkflowEngine:
                         return (symbol, timeframe) if symbol and timeframe else None
                     cardinality_input = {
                         "feature.indicator_pack": "bars",
+                        "feature.state_machine": "features",
                         "feature.market_regime_classifier": "primary",
                         "feature.asof_join": "primary",
                         "control.conditional_router": "context",

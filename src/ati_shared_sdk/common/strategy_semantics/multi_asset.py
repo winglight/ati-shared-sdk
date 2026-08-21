@@ -44,6 +44,37 @@ def _decimal_text(value: Decimal) -> str:
     return "0" if rendered in {"", "-0"} else rendered
 
 
+def _rolling_decimal(value: Any, *, path: str) -> Decimal:
+    """Normalize one rolling-statistics observation at the Decimal boundary.
+
+    Synthetic-spread construction remains strict and rejects binary floats for
+    weights and leg prices. Rolling statistics also serves ordinary indicator
+    feature rows, whose shared runtime representation is a Python float; using
+    ``str(value)`` preserves the serialized decimal value deterministically.
+    """
+    if isinstance(value, bool):
+        raise FeatureFrameError(
+            "Rolling statistics values must be numeric and cannot be boolean.",
+            code="rolling_statistics_value_invalid",
+            path=path,
+        )
+    try:
+        parsed = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise FeatureFrameError(
+            "Invalid rolling statistics numeric value.",
+            code="rolling_statistics_value_invalid",
+            path=path,
+        ) from exc
+    if not parsed.is_finite():
+        raise FeatureFrameError(
+            "Rolling statistics values must be finite.",
+            code="rolling_statistics_value_invalid",
+            path=path,
+        )
+    return parsed
+
+
 def causal_multi_asset_align(
     frames_by_alias: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
@@ -305,14 +336,20 @@ def compute_rolling_statistics(
             path="config.window",
         )
     value_field = str(config.get("valueField") or "spreadDecimal").strip()
-    values: list[Decimal] = []
+    values: list[Decimal | None] = []
     output: list[dict[str, Any]] = []
     with localcontext() as context:
         context.prec = 34
         for index, raw_row in enumerate(rows):
-            value = _decimal(raw_row.get(value_field), path=f"rows[{index}].{value_field}")
+            raw_value = raw_row.get(value_field)
+            value = (
+                None
+                if raw_value is None
+                else _rolling_decimal(raw_value, path=f"rows[{index}].{value_field}")
+            )
             values.append(value)
-            sample = values[max(0, len(values) - window) :]
+            window_values = values[max(0, len(values) - window) :]
+            sample = [item for item in window_values if item is not None]
             mean: Decimal | None = None
             standard_deviation: Decimal | None = None
             zscore: Decimal | None = None
@@ -323,7 +360,7 @@ def compute_rolling_statistics(
                     Decimal("0"),
                 ) / Decimal(len(sample))
                 standard_deviation = variance.sqrt()
-                if standard_deviation != 0:
+                if value is not None and standard_deviation != 0:
                     zscore = (value - mean) / standard_deviation
             output.append(
                 {

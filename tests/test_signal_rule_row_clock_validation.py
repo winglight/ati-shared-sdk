@@ -139,3 +139,128 @@ def test_signal_rule_v3_rejects_mixed_timeframe_feature_set_row_clocks() -> None
     assert mismatch.path == "nodes[4].inputs.features.regime"
     assert "MNQ 15m" in mismatch.message
     assert "anchor `entry` uses MNQ 5m" in mismatch.message
+
+
+def test_state_machine_is_single_lossless_signal_feature_path() -> None:
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "state-machine-signal-path",
+            "name": "State Machine Signal Path",
+            "executionProfile": {"mode": "research", "symbol": "MNQ", "timeframe": "5m"},
+            "universeSpec": {"symbols": ["MNQ"], "primaryTimeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "bars",
+                    "type": "source.market_bars",
+                    "title": "Bars",
+                    "config": {"symbol": "MNQ", "timeframe": "5m"},
+                },
+                {
+                    "nodeId": "features",
+                    "type": "feature.indicator_pack",
+                    "title": "Features",
+                    "config": {
+                        "version": "indicator_pack.v2",
+                        "features": [],
+                        "derivedFeatures": {"supportTest": "close > close[-1]"},
+                    },
+                },
+                {
+                    "nodeId": "lifecycle",
+                    "type": "feature.state_machine",
+                    "title": "Lifecycle",
+                    "config": {
+                        "version": "feature_state_machine.v1",
+                        "partitionBy": ["symbol"],
+                        "orderBy": "timestamp",
+                        "evaluation": {
+                            "trigger": "bar_close",
+                            "transitionPolicy": "first_match",
+                            "assignments": "simultaneous",
+                            "nullConditionPolicy": "false",
+                        },
+                        "machines": [
+                            {
+                                "id": "level",
+                                "initialState": "eligible",
+                                "variables": {},
+                                "transitions": [
+                                    {
+                                        "id": "observe",
+                                        "from": "eligible",
+                                        "to": "eligible",
+                                        "when": "supportTest",
+                                    }
+                                ],
+                            }
+                        ],
+                        "exports": {
+                            "reactionEligible": "machine.level.state == 'eligible'"
+                        },
+                    },
+                },
+                {
+                    "nodeId": "signal",
+                    "type": "decision.signal_rule_engine",
+                    "title": "Signal",
+                    "config": {
+                        "version": "signal_rule_engine.dsl.v3",
+                        "direction": "long_only",
+                        "anchorInput": "entry",
+                        "featureSets": [
+                            {
+                                "inputAlias": "entry",
+                                "entryCombine": "all",
+                                "entryRules": [
+                                    {
+                                        "id": "support-test",
+                                        "side": "long",
+                                        "left": {"type": "feature", "ref": "supportTest"},
+                                        "operator": "is_true",
+                                        "right": {"type": "constant", "value": True},
+                                    },
+                                    {
+                                        "id": "episode-eligible",
+                                        "side": "long",
+                                        "left": {"type": "feature", "ref": "reactionEligible"},
+                                        "operator": "is_true",
+                                        "right": {"type": "constant", "value": True},
+                                    },
+                                ],
+                                "exitCombine": "any",
+                                "exitRules": [],
+                            }
+                        ],
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "fromNodeId": "bars",
+                    "toNodeId": "features",
+                    "toInputKey": "bars",
+                    "fromPath": "$.data.bars",
+                },
+                {
+                    "fromNodeId": "features",
+                    "toNodeId": "lifecycle",
+                    "toInputKey": "features",
+                    "fromPath": "$",
+                },
+                {
+                    "fromNodeId": "lifecycle",
+                    "toNodeId": "signal",
+                    "toInputKey": "features",
+                    "toInputAlias": "entry",
+                    "fromPath": "$",
+                },
+            ],
+            "outputNodeId": "signal",
+        }
+    )
+
+    issue_codes = {issue.code for issue in StrategyStudioWorkflowEngine().validate(workflow)}
+
+    assert "workflow_input_alias_duplicate" not in issue_codes
+    assert "signal_rule_dsl_unknown_feature" not in issue_codes
+    assert "signal_rule_v3_row_clock_mismatch" not in issue_codes

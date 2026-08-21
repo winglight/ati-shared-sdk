@@ -45,6 +45,56 @@ _MARKET_REGIME_TREND_RULES: list[dict[str, Any]] = [
 
 
 NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
+    "feature.state_machine": {
+        "schemaVersion": "node_integration_guide.v1",
+        "title": "Feature State Machine pass-through",
+        "titleZh": "Feature State Machine 特征透传",
+        "summary": (
+            "Feature State Machine preserves every field from each complete upstream feature row and appends "
+            "its declared exports to that same row. Downstream decisions therefore consume the state-machine "
+            "output as the single canonical feature path when they need both source features and lifecycle state."
+        ),
+        "summaryZh": (
+            "Feature State Machine 会保留上游完整特征行的所有字段，并把声明的 exports 追加到同一行。"
+            "当下游决策同时需要原始特征和生命周期状态时，应只使用状态机输出这一条规范特征路径。"
+        ),
+        "upstreamSteps": [
+            "Connect one complete feature_set to features; the output preserves those fields and appends exports.",
+            "Use native JSON scalars for transition assignments: null, true, and false must never be quoted.",
+        ],
+        "upstreamStepsZh": [
+            "将一组完整 feature_set 连接到 features；输出会保留原字段并追加 exports。",
+            "transition 赋值必须使用原生 JSON 标量；null、true、false 不能加引号。",
+        ],
+        "outputFields": [],
+        "downstreamIntegrations": [
+            {
+                "targetNodeType": "decision.signal_rule_engine",
+                "targetInputKey": "features",
+                "suggestedInputAlias": "entry",
+                "requiredTargetConfigVersion": "signal_rule_engine.dsl.v3",
+                "title": "Lifecycle-gated entry features",
+                "titleZh": "生命周期过滤后的入场特征",
+                "description": (
+                    "Connect only the state-machine output for this causal path. Do not also connect the "
+                    "state machine's direct upstream producer under the same or another alias; that duplicates "
+                    "one row stream and prevents rules from combining source fields with lifecycle exports."
+                ),
+                "descriptionZh": (
+                    "这条因果路径只连接状态机输出。不要再把状态机的直接上游以相同或另一个 alias 接入；"
+                    "那会重复同一行数据，并妨碍规则把原始字段与生命周期 exports 正确组合。"
+                ),
+                "customizationSteps": [
+                    "Put rules for preserved upstream fields and state-machine exports in the same featureSets group.",
+                    "Use one unique toInputAlias for the state-machine edge and make anchorInput match it.",
+                ],
+                "customizationStepsZh": [
+                    "引用上游保留字段和状态机 exports 的规则应放在同一个 featureSets 分组。",
+                    "状态机边只使用一个唯一 toInputAlias，且 anchorInput 必须与其一致。",
+                ],
+            }
+        ],
+    },
     "risk.trend_guardrails": {
         "schemaVersion": "node_integration_guide.v1",
         "title": "Trend Guardrails connections",

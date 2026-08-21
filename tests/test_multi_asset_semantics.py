@@ -113,6 +113,47 @@ def test_spread_and_rolling_statistics_are_decimal_deterministic() -> None:
     assert statistics[2]["zScoreDecimal"].startswith("1.224744871")
 
 
+def test_rolling_statistics_accepts_runtime_floats_and_null_warmup_rows() -> None:
+    statistics = compute_rolling_statistics(
+        [
+            {"ratio": None},
+            {"ratio": 1.0},
+            {"ratio": 2.0},
+            {"ratio": 3.0},
+        ],
+        config={
+            "version": "feature_rolling_statistics.v1",
+            "valueField": "ratio",
+            "window": 3,
+            "minimumPeriods": 2,
+        },
+    )
+
+    assert statistics[0]["rollingWindowCount"] == 0
+    assert statistics[0]["rollingMeanDecimal"] is None
+    assert statistics[0]["zScoreDecimal"] is None
+    assert statistics[1]["rollingWindowCount"] == 1
+    assert statistics[2]["rollingMeanDecimal"] == "1.5"
+    assert statistics[2]["zScoreDecimal"] == "1"
+    assert statistics[3]["rollingWindowCount"] == 3
+    assert statistics[3]["rollingMeanDecimal"] == "2"
+
+
+def test_rolling_statistics_rejects_non_numeric_values_with_specific_error() -> None:
+    with pytest.raises(ValueError, match="rolling statistics numeric") as error:
+        compute_rolling_statistics(
+            [{"ratio": "pending"}],
+            config={
+                "version": "feature_rolling_statistics.v1",
+                "valueField": "ratio",
+                "window": 2,
+                "minimumPeriods": 2,
+            },
+        )
+    assert getattr(error.value, "code", None) == "rolling_statistics_value_invalid"
+    assert getattr(error.value, "path", None) == "rows[0].ratio"
+
+
 def test_synthetic_spread_rejects_binary_float_inputs() -> None:
     with pytest.raises(ValueError, match="Decimal-safe"):
         compute_synthetic_spread(
