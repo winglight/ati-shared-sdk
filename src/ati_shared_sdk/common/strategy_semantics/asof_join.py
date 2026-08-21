@@ -13,6 +13,29 @@ from .feature_frame import FeatureFrameError, parse_utc_timestamp
 
 ASOF_JOIN_VERSION = "feature_asof_join.v1"
 
+# Keep the causal row identity and ordinary OHLCV inputs available to downstream
+# feature nodes even when outputFeatures projects custom feature columns.
+_ROW_CONTRACT_FIELDS = frozenset(
+    {
+        "symbol",
+        "timeframe",
+        "interval",
+        "timestamp",
+        "time",
+        "start",
+        "end",
+        "eventTime",
+        "availableAt",
+        "is_closed",
+        "isClosed",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    }
+)
+
 
 def causal_asof_join(
     primary_rows: Sequence[Mapping[str, Any]],
@@ -45,6 +68,18 @@ def causal_asof_join(
             code="asof_prefix_leading_invalid",
             path="config.prefixLeading",
         )
+    raw_output_features = config.get("outputFeatures")
+    output_features = (
+        frozenset(
+            item.strip()
+            for item in raw_output_features
+            if isinstance(item, str) and item.strip()
+        )
+        if isinstance(raw_output_features, Sequence)
+        and not isinstance(raw_output_features, (str, bytes))
+        and raw_output_features
+        else None
+    )
     indexes: list[dict[tuple[Any, ...], tuple[list[Any], list[dict[str, Any]]]]] = []
     for frame_index, frame in enumerate(context_frames):
         grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
@@ -66,7 +101,15 @@ def causal_asof_join(
         left = dict(raw_left)
         key = tuple(left.get(item) for item in partition_by)
         left_at = parse_utc_timestamp(left.get(left_time), path=f"primary[{left_index}].{left_time}")
-        merged = dict(left)
+        merged = (
+            {
+                field: value
+                for field, value in left.items()
+                if field in _ROW_CONTRACT_FIELDS or field in output_features
+            }
+            if output_features is not None
+            else dict(left)
+        )
         for frame_index, index in enumerate(indexes):
             times, rows = index.get(key, ([], []))
             position = bisect_right(times, left_at) - 1 if allow_exact else __import__("bisect").bisect_left(times, left_at) - 1
@@ -75,12 +118,18 @@ def causal_asof_join(
             timeframe = str(exemplar.get("timeframe") or exemplar.get("interval") or frame_index)
             prefix_value = f"{prefix_leading}{timeframe}{prefix_separator}" if prefix else ""
             if match is None:
-                for field in node_fields(rows, partition_by, right_time):
-                    merged[f"{prefix_value}{field}"] = None
+                if output_features is None:
+                    for field in node_fields(rows, partition_by, right_time):
+                        merged[f"{prefix_value}{field}"] = None
                 continue
             for field, value in match.items():
                 if field not in {*partition_by, right_time, "timestamp", "end", "is_closed", "isClosed"}:
-                    merged[f"{prefix_value}{field}"] = value
+                    output_field = f"{prefix_value}{field}"
+                    if output_features is None or output_field in output_features:
+                        merged[output_field] = value
+        if output_features is not None:
+            for field in output_features:
+                merged.setdefault(field, None)
         output.append(merged)
     return output
 
