@@ -172,6 +172,14 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     signal_rules = contract["rules"]["signalRuleEngine"]
     assert any("combine=n_of_all" in rule for rule in signal_rules)
     assert any("entryCombine/entryMinimumMatches/entryMust" in rule for rule in signal_rules)
+    assert any(
+        "explicit non-empty runtimeSpecs.eeSpec" in rule
+        for rule in contract["rules"]["generationDefaults"]
+    )
+    assert any(
+        "explicitly enabled reverse_signal" in rule
+        for rule in contract["rules"]["runtimeSpecResponsibility"]
+    )
     assert {
         "vwap_misclassified_as_unavailable",
         "cvd_proxy_semantic_substitution",

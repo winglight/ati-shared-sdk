@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from ati_shared_sdk.common.strategy_semantics.state_machine import (
     StateMachineError,
     compile_state_machine_config,
     scan_state_machine,
+)
+from ati_shared_sdk.common.workflow_runtime.schemas import (
+    StrategyStudioWorkflowDefinition,
+    StrategyStudioWorkflowNode,
+)
+from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
+    StrategyStudioWorkflowEngine,
+    WorkflowExecutionContext,
 )
 
 
@@ -177,3 +187,90 @@ def test_state_machine_consumes_decimal_string_features_as_numbers() -> None:
     assert result.feature_rows[0]["smoothed"] == pytest.approx(0.75)
     assert result.feature_rows[0]["targetPrice"] == pytest.approx(101.0)
     assert result.checkpoints["SPY"]["machines"]["position"]["variables"]["smoothed"] == pytest.approx(0.75)
+
+
+def test_chained_state_machines_consume_only_new_incremental_row() -> None:
+    config = _valid_config()
+    first = StrategyStudioWorkflowNode(
+        nodeId="first-state",
+        type="feature.state_machine",
+        title="First state",
+        config=config,
+    )
+    second = StrategyStudioWorkflowNode(
+        nodeId="second-state",
+        type="feature.state_machine",
+        title="Second state",
+        config=config,
+    )
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="incremental-state-chain",
+        name="Incremental state chain",
+        nodes=[first, second],
+        edges=[],
+        outputNodeId=second.node_id,
+    )
+    engine = StrategyStudioWorkflowEngine()
+    checkpoints: dict[str, object] = {}
+    previous_rows: dict[str, object] = {}
+
+    async def advance(row: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
+        context = WorkflowExecutionContext(
+            workflow=workflow,
+            inputs={},
+            variables={
+                "__statefulIncrementalReplay__": True,
+                "stateMachineCheckpoints": checkpoints,
+                "stateMachinePreviousRows": previous_rows,
+            },
+        )
+        first_output = await engine._execute_feature_state_machine(
+            first,
+            {"features": {"data": {"featureRows": [row]}}},
+            context,
+        )
+        second_output = await engine._execute_feature_state_machine(
+            second,
+            {"features": first_output},
+            context,
+        )
+        for node, output in ((first, first_output), (second, second_output)):
+            checkpoints[node.node_id] = output["artifacts"]["stateMachineCheckpoints"]
+            previous_rows[node.node_id] = output["data"]["latest"]
+        return first_output, second_output
+
+    first_outputs = asyncio.run(
+        advance(
+            {
+                "symbol": "SPY",
+                "timestamp": "2026-08-21T00:00:00Z",
+                "timeframe": "15m",
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 1000.0,
+            }
+        )
+    )
+    second_outputs = asyncio.run(
+        advance(
+            {
+                "symbol": "SPY",
+                "timestamp": "2026-08-21T00:15:00Z",
+                "timeframe": "15m",
+                "open": 101.0,
+                "high": 103.0,
+                "low": 100.0,
+                "close": 102.0,
+                "volume": 1200.0,
+            }
+        )
+    )
+
+    assert first_outputs[0]["meta"]["incrementalReplayContextRows"] == 0
+    assert first_outputs[1]["stats"]["processedRows"] == 1
+    assert second_outputs[0]["meta"]["incrementalReplayContextRows"] == 1
+    assert second_outputs[1]["meta"]["incrementalReplayContextRows"] == 1
+    assert second_outputs[1]["stats"]["processedRows"] == 1
+    assert len(second_outputs[1]["data"]["featureRows"]) == 2

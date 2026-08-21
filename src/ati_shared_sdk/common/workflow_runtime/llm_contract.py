@@ -193,9 +193,9 @@ def _workflow_rules() -> dict[str, Any]:
             "Reuse one market-bars source through fan-out when subscription identity is the same.",
         ],
         "generationDefaults": [
-            "A new core-graph response may omit runtimeSpecs, orderSpec, simulationSpec, and workflowConfig.",
+            "A new executable Workflow must include an explicit non-empty runtimeSpecs.eeSpec; it may omit unrelated runtime specs only when the surrounding operation preserves their existing values.",
             "When Risk is omitted, the server materializes a native strategy-risk-overlay.v3 template.",
-            "When EE is omitted, the server materializes a native strategy-exit-lifecycle.v3 ATR template.",
+            "Never omit EE or emit an EE with no enabled executable rules; submission and local activation fail closed instead of using strategy EXIT/CLOSE signals as a fallback.",
             "Never emit identity-only or legacy-shaped Risk, EE, Order, or Simulation specs.",
             "Never generate an empty or identity-only Risk/EE object as business configuration.",
             "runtimeSemanticsSpec is not server-inferred for enabled stateful nodes and must follow the registry contract.",
@@ -208,6 +208,7 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "runtimeSpecResponsibility": [
             "Entry signal discovery belongs in the Workflow graph; order placement policy belongs in orderSpec; position exits belong in eeSpec; entry/account guardrails belong in riskSpec.",
+            "Workflow EXIT/CLOSE/reverse signals are diagnostic inputs to EE. They may close a position only through an explicitly enabled reverse_signal.* EE rule and never bypass EE directly.",
             "Do not force stop loss, take profit, break-even, trailing protection, or account loss halts into graph nodes when registered Runtime Spec semantics can represent them.",
             "EE supports hard_stop.fixed_points, hard_stop.reference_price, take_profit.rr, break_even.after_rr, and trailing_stop.atr. A structure-based stop requires the entry signal to publish the authoritative reference stop price.",
             "Risk supports account daily/period loss rules and feature_predicate_gate pre-entry rules when their required account or feature inputs are available.",
