@@ -237,7 +237,7 @@ def migrate_indicator_pack_config_v1_to_v2(config: Mapping[str, Any]) -> dict[st
 
 
 def available_signal_rule_features(workflow: Any, signal_node_id: str | None = None) -> set[str]:
-    """Return features produced by a signal node's direct indicator-pack inputs.
+    """Return features materialized on a signal node's incoming feature rows.
 
     This is intentionally declaration based for workflow validation; runtime then
     enforces the identical names against the materialized feature rows.
@@ -266,6 +266,29 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         and getattr(edge, "to_input_key", None) == "context"
     }
     upstream_ids.update(routed_upstream_ids)
+    nodes_by_id = {
+        getattr(node, "node_id", None): node
+        for node in nodes
+        if getattr(node, "node_id", None)
+    }
+    # feature.state_machine appends its exports to a copy of every complete
+    # upstream feature row. Follow that lossless pass-through chain so the
+    # validator exposes both the original fields and the machine exports.
+    pending = list(upstream_ids)
+    while pending:
+        node_id = pending.pop()
+        node = nodes_by_id.get(node_id)
+        if getattr(node, "type", None) != "feature.state_machine":
+            continue
+        for edge in (getattr(workflow, "edges", ()) or ()):
+            if (
+                getattr(edge, "to_node_id", None) == node_id
+                and getattr(edge, "to_input_key", None) == "features"
+            ):
+                source_id = getattr(edge, "from_node_id", None)
+                if source_id and source_id not in upstream_ids:
+                    upstream_ids.add(source_id)
+                    pending.append(source_id)
 
     def add_name(value: Any) -> None:
         if isinstance(value, str) and value.strip():

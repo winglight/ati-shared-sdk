@@ -257,12 +257,14 @@ def _workflow_rules() -> dict[str, Any]:
             "Every transition has a unique id/from/to/when; assignments use set and bounded-store mutations use storeOps.",
             "Higher numeric priority values are evaluated first. Specific entry/exit transitions must outrank broader tracking, continue, reset, and fallback transitions from the same state.",
             "For transition set assignments, use a string only for an actual expression. Emit boolean constants as native JSON true/false, numeric constants as JSON numbers, and null as JSON null; never emit quoted literal strings such as 'true', 'false', or 'null'.",
+            "A state-machine output preserves every upstream feature-row field and appends its exports. When a decision needs both, connect only feature.state_machine -> decision.signal_rule_engine as one feature path; never also connect the state machine's direct upstream producer to that decision.",
             "An enabled state machine requires the canonical runtimeSemanticsSpec.statefulFeatureRuntime contract.",
         ],
         "signalRuleEngine": [
             "Use only DSL versions and operands supported by nodeRegistry.",
             "Every enabled entry rule is machine-executable and references a feature produced by its matching upstream feature set.",
             "Multiple feature inputs require unique aliases and the registry-required Signal DSL version and featureSets mapping.",
+            "Do not model a lossless feature.state_machine pass-through as a second feature set: its output already contains the upstream fields plus exports, so one state-machine edge and one matching alias are sufficient.",
             "A feature ref is an exact case-sensitive materialized name, not a semantic label. Never add or replace a namespace unless that exact name is declared by the upstream node.",
             "Operand type, bar field, side, direction, combine, and operator are closed node-registry enums. A constant operand value is a declared JSON scalar: emit numeric thresholds as JSON numbers (never quoted strings), string states as strings, and booleans as booleans.",
             "For a direct feature.asof_join input, every custom Signal Rule feature ref must exactly match one of that ASOF node's config.outputFeatures values.",
@@ -362,6 +364,10 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         {
             "failure": "state_machine_specific_transition_shadowed",
             "prevention": "Higher numeric priority runs first; specific entry/exit transitions must outrank broader tracking or fallback transitions from the same state.",
+        },
+        {
+            "failure": "state_machine_signal_duplicate_alias",
+            "prevention": "Connect only the state-machine output to Signal Rule Engine when it needs upstream fields plus lifecycle exports; never duplicate the state machine's direct upstream feature edge.",
         },
         {
             "failure": "signal_feature_ref_not_materialized",

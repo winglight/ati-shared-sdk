@@ -180,3 +180,33 @@ def test_u2b_workflow_nodes_share_causal_decimal_pipeline() -> None:
     assert [row["spreadDecimal"] for row in spread.output["data"]["featureRows"]] == ["2", "2"]
     assert statistics.output["data"]["latest"]["rollingMeanDecimal"] == "2"
     assert statistics.output["data"]["latest"]["zScoreDecimal"] is None
+
+
+def test_rolling_statistics_node_accepts_indicator_ratio_float_after_warmup() -> None:
+    async def run_node() -> object:
+        rows = [
+            {
+                "timestamp": f"2026-08-{1 + index // 24:02d}T{index % 24:02d}:00:00Z",
+                "spreadRatioDecimal": None if index < 49 else 1.0 + (index / 10_000),
+            }
+            for index in range(250)
+        ]
+        return await StrategyStudioWorkflowEngine().debug_node(
+            node_type="feature.rolling_statistics",
+            config={
+                "version": "feature_rolling_statistics.v1",
+                "valueField": "spreadRatioDecimal",
+                "window": 200,
+                "minimumPeriods": 200,
+            },
+            resolved_inputs={"features": _frame(rows)},
+        )
+
+    statistics = asyncio.run(run_node())
+
+    assert statistics.status == "completed"
+    feature_rows = statistics.output["data"]["featureRows"]
+    assert feature_rows[0]["rollingMeanDecimal"] is None
+    assert feature_rows[48]["zScoreDecimal"] is None
+    assert feature_rows[-1]["rollingWindowCount"] == 200
+    assert feature_rows[-1]["zScoreDecimal"] is not None

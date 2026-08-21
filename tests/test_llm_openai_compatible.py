@@ -16,7 +16,20 @@ from ati_shared_sdk.llm.service import (
     _request_openai_response_once,
     _resolve_upstream_chat_url,
     _resolve_upstream_health_url,
+    extract_json_payload,
 )
+
+
+def test_extract_json_payload_accepts_provider_citation_newlines_after_valid_structure() -> None:
+    payload = extract_json_payload(
+        '{"workflow":{"workflowId":"wf-test"},"summary":"Generated workflow.\n\nsource_label\n\n"}'
+        ']()]()_]()'
+    )
+
+    assert payload == {
+        "workflow": {"workflowId": "wf-test"},
+        "summary": "Generated workflow.\n\nsource_label\n\n",
+    }
 
 
 def test_openai_compatible_base_url_resolves_standard_endpoints() -> None:
