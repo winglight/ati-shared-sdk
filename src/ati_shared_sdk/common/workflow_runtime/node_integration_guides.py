@@ -14,11 +14,18 @@ from typing import Any
 
 _MARKET_REGIME_TREND_RULES: list[dict[str, Any]] = [
     {
-        "id": "regime-long-trend-state",
+        "id": "market-regime-long-low-vol",
         "side": "long",
-        "left": {"type": "feature", "ref": "directionalityState"},
+        "left": {"type": "feature", "ref": "marketRegime"},
         "operator": "eq",
-        "right": {"type": "constant", "value": "TREND"},
+        "right": {"type": "constant", "value": "TREND_LOW_VOL"},
+    },
+    {
+        "id": "market-regime-long-high-vol",
+        "side": "long",
+        "left": {"type": "feature", "ref": "marketRegime"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": "TREND_HIGH_VOL"},
     },
     {
         "id": "regime-long-direction",
@@ -28,11 +35,18 @@ _MARKET_REGIME_TREND_RULES: list[dict[str, Any]] = [
         "right": {"type": "constant", "value": "UP"},
     },
     {
-        "id": "regime-short-trend-state",
+        "id": "market-regime-short-low-vol",
         "side": "short",
-        "left": {"type": "feature", "ref": "directionalityState"},
+        "left": {"type": "feature", "ref": "marketRegime"},
         "operator": "eq",
-        "right": {"type": "constant", "value": "TREND"},
+        "right": {"type": "constant", "value": "TREND_LOW_VOL"},
+    },
+    {
+        "id": "market-regime-short-high-vol",
+        "side": "short",
+        "left": {"type": "feature", "ref": "marketRegime"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": "TREND_HIGH_VOL"},
     },
     {
         "id": "regime-short-direction",
@@ -182,7 +196,9 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
                     "默认规则仅在上涨趋势允许做多、下跌趋势允许做空，并通过 AND 与主入场 feature set 合并。"
                 ),
                 "defaultRuleGroup": {
-                    "entryCombine": "all",
+                    "entryCombine": "n_of_all",
+                    "entryMinimumMatches": 2,
+                    "entryMust": ["regime-long-direction", "regime-short-direction"],
                     "entryRules": _MARKET_REGIME_TREND_RULES,
                     "exitCombine": "any",
                     "exitRules": [],
