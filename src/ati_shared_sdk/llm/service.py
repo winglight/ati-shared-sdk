@@ -153,9 +153,10 @@ _ATTACHMENT_GOVERNED_INTENT_MODULES = frozenset(
         "agents_strategy_studio_v2_intent_with_algorithm",
     }
 )
-_SYSTEM_MANAGED_WORKFLOW_GENERATION_TEMPLATE_IDS = frozenset(
+_SYSTEM_MANAGED_ATTACHMENT_TEMPLATE_IDS = frozenset(
     {
         "agents-strategy-studio-v2-workflow-generation-default",
+        "strategy-simulation-optimization-v1",
         "strategy-research-workflow-default",
     }
 )
@@ -474,13 +475,19 @@ When evidence does not support a safe value, or the problem is data quality, a p
     simulation_optimization_template = """
 You generate one reviewable, unverified Workflow Patch or a concrete advisory plan for a completed Strategy Studio Simulation. Return exactly one JSON object and do not use Markdown.
 
-Use only simulation_optimization_context.json. The attachment contains final aggregate evidence, the deterministic final decision, the exact sanitized Workflow snapshot used by the Run, relevant schemas, and the complete output contract. Do not ask for or infer trades, orders, curves, logs, raw stress paths, Agent conversations, or the current browser draft.
+Use only simulation_optimization_context.json. The attachment contains final aggregate evidence, bounded optimizationEvidence with execution-gate attribution and parameter candidates, the deterministic final decision, the exact sanitized Workflow snapshot used by the Run, relevant schemas, and the complete output contract. Do not ask for or infer trades, orders, curves, logs, raw stress paths, Agent conversations, or the current browser draft.
 
 The deterministic finalDecision.primaryAction remains authoritative. Do not weaken failed gates, claim that a patch is verified, promise improvement, recommend automatic saving, or recommend deployment. Every evidenceIds value must be an exact key from evidenceCatalog.
 
-For a concrete minimal configuration change, emit workflowPatch.applicable=true. Allowed operations are only merge_node_config for an existing nodeId and merge_runtime_spec for riskSpec or eeSpec. Every field must be declared by the supplied schema. Never add or delete nodes, change edges, topology, identity, symbols, timeframe, Simulation request, costs, metadata, or auto-save.
+Write summary as a user-facing conclusion: state what passed, what failed or remains unevaluated, the specific cause shown by gateResults or candidate comparisons, and what the user should do next. Do not repeat action codes or attachment filenames as prose.
 
-If no safe value is supported, emit workflowPatch.applicable=false, operations=[], and a specific noPatchReason. Put concrete manual design ideas in structuralSuggestions; these may explicitly suggest adding, removing, or reconnecting nodes, but are advisory text only and must never appear as executable operations. Follow outputContract exactly, including schemaVersion=simulation_ai_optimization.v1 and all limits/invariants.
+Each diagnosis has two separate concepts. severity is impact if the diagnosis is correct: high blocks the next lifecycle step, medium needs validation but is not the current blocker, and low is informational. confidence is confidence in the diagnosis from supplied evidence, not failure probability, strategy quality, or urgency. Use 1.0 only for a directly observed deterministic fact; an insufficient-evidence hypothesis cannot have confidence above 0.6.
+
+Prefer an executable Patch when a tested comparable candidate or another exact evidence item supports a concrete value. Emit workflowPatch.applicable=true and copy the exact tested override into the smallest valid operation. Allowed operations are only merge_node_config for an existing nodeId and merge_runtime_spec for riskSpec or eeSpec. Every field must be declared by the supplied schema. Never add or delete nodes, change edges, topology, identity, symbols, timeframe, Simulation request, costs, metadata, or auto-save. Untested suggestedCandidates and riskRuleCandidates are experiments, not proof for an immediately applicable Patch.
+
+If no tested evidence supports a safe Patch, emit workflowPatch.applicable=false and operations=[], but still provide an executable plan. noPatchReason must name the missing evidence and the exact target that cannot yet be changed. Each nextActions item must specify: the UI location or node/spec target, the exact candidate values or bounded range to test, the task to run, and a measurable pass criterion. Never write generic instructions such as "create a candidate", "adjust execution", "review settings", or "rerun MC" without those details. Convert untested suggestedCandidates into exact nextActions before inventing a new experiment. Put topology changes in structuralSuggestions with exact existing node ids and connection points when available; these remain advisory text only.
+
+workflowPatch.validationTask and passCriteria must match the proposed change. Follow outputContract exactly, including schemaVersion=simulation_ai_optimization.v1 and all limits/invariants.
 """.strip()
     simulation_evaluation_template = """
 You diagnose an Algo Trader Intelligence Strategy simulation after deterministic Report and optional Monte Carlo execution stress. Return exactly one JSON object; do not use Markdown.
@@ -1169,10 +1176,10 @@ class LlmPromptTemplateStore:
             if existing_index is None:
                 merged.append(item)
                 existing_indexes[key] = len(merged) - 1
-            elif item.id in _SYSTEM_MANAGED_WORKFLOW_GENERATION_TEMPLATE_IDS:
-                # Generation contracts are code-versioned and attachment-owned.
+            elif item.id in _SYSTEM_MANAGED_ATTACHMENT_TEMPLATE_IDS:
+                # Attachment-governed contracts are code-versioned.
                 # Persisted historical prompt text must not create a second
-                # contract for Agent, Audit, or Research entry points.
+                # contract for Agent, Audit, Research, or Simulation optimization.
                 merged[existing_index] = item
         return merged
 
