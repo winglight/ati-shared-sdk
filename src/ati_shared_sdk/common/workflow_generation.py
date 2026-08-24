@@ -1,0 +1,250 @@
+"""Canonical normalization for every AI/manual Workflow generation path."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from typing import Any
+
+from .risk_ee_spec import resolve_ee_rule_semantic
+from .spec_layering import validate_strategy_v3_specs
+from .workflow_runtime.llm_contract import WORKFLOW_LLM_CONTRACT_VERSION
+
+
+WORKFLOW_GENERATION_MODULE = "agents_strategy_studio_v2_workflow_generation"
+WORKFLOW_GENERATION_TEMPLATE_ID = "agents-strategy-studio-v2-workflow-generation-default"
+WORKFLOW_GENERATION_CONTRACT_VERSION = WORKFLOW_LLM_CONTRACT_VERSION
+
+
+def strategy_v3_workflow_runtime_defaults() -> dict[str, Any]:
+    """Return the one canonical safe baseline used when generation omits a SPEC."""
+
+    return {
+        "runtimeSpecs": {
+            "riskSpec": {
+                "schemaVersion": "strategy-risk-overlay.v3",
+                "rules": [
+                    {
+                        "ruleId": "daily_trade_limit",
+                        "ruleType": "daily_trade_limit",
+                        "subjectScope": "strategy_portfolio",
+                        "phase": "pre_trade",
+                        "action": "block",
+                        "hardConstraint": True,
+                        "params": {"maxTradesPerDay": 5},
+                    },
+                    {
+                        "ruleId": "max_order_quantity",
+                        "ruleType": "max_order_quantity",
+                        "subjectScope": "order_intent",
+                        "phase": "pre_trade",
+                        "action": "block",
+                        "hardConstraint": True,
+                        "params": {"maxQuantity": 1},
+                    },
+                    {
+                        "ruleId": "max_symbol_position",
+                        "ruleType": "max_symbol_position",
+                        "subjectScope": "position_group",
+                        "phase": "continuous",
+                        "action": "block",
+                        "hardConstraint": True,
+                        "params": {"maxSymbolPosition": 2},
+                    },
+                ],
+            },
+            "eeSpec": {
+                "schemaVersion": "strategy-exit-lifecycle.v3",
+                "rules": [
+                    {
+                        "ruleId": "hard_stop.atr_multiple",
+                        "layer": "risk",
+                        "semantic": "hard_stop.atr_multiple",
+                        "enabled": True,
+                        "triggerParams": {
+                            "mode": "atr_multiple",
+                            "unit": "atr",
+                            "value": 1.0,
+                            "atrPeriod": 14,
+                        },
+                    },
+                    {
+                        "ruleId": "take_profit.rr",
+                        "layer": "profit",
+                        "semantic": "take_profit.rr",
+                        "enabled": True,
+                        "triggerParams": {"mode": "risk_reward", "rr": 2.0},
+                    },
+                ],
+            },
+            "orderSpec": {
+                "schemaVersion": "strategy-execution-preference.v3",
+                "preferences": [
+                    {
+                        "preferenceType": "order_style",
+                        "sourcePath": "orderSpec.defaults.orderType",
+                        "value": "market",
+                    },
+                    {
+                        "preferenceType": "time_in_force",
+                        "sourcePath": "orderSpec.defaults.timeInForce",
+                        "value": "DAY",
+                    },
+                    {
+                        "preferenceType": "order_style",
+                        "sourcePath": "orderSpec.entry.mode",
+                        "value": "MARKET",
+                    },
+                    {
+                        "preferenceType": "order_style",
+                        "sourcePath": "orderSpec.exit.mode",
+                        "value": "MARKET",
+                    },
+                ],
+            },
+        },
+        "simulationSpec": {
+            "schemaVersion": "strategy-validation-requirements.v3",
+            "requirements": [],
+        },
+    }
+
+
+def _exit_layer(semantic: str) -> str:
+    if semantic.startswith(
+        ("take_profit.", "partial_take_profit.", "break_even.", "trailing_stop.", "profit_giveback.")
+    ):
+        return "profit"
+    if semantic.startswith(
+        ("reverse_signal.", "trend_invalidation.", "emergency_exit.", "session_close.")
+    ):
+        return "state"
+    return "risk"
+
+
+def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Migrate the known legacy flat EE rule shape without inventing semantics."""
+
+    payload = copy.deepcopy(dict(value))
+    rules = payload.get("rules")
+    legacy = (
+        payload.get("schemaVersion") != "strategy-exit-lifecycle.v3"
+        or "enabled" in payload
+        or any(
+            isinstance(item, Mapping) and ("type" in item or "params" in item)
+            for item in rules or []
+        )
+    )
+    if not legacy:
+        return payload
+    if not isinstance(rules, list):
+        raise ValueError("Legacy eeSpec.rules must be an array before migration to strategy-exit-lifecycle.v3.")
+
+    migrated_rules: list[dict[str, Any]] = []
+    for index, item in enumerate(rules):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Legacy eeSpec.rules[{index}] must be an object.")
+        rule = dict(item)
+        raw_type = str(rule.get("semantic") or rule.get("type") or "").strip()
+        semantic = raw_type if "." in raw_type else resolve_ee_rule_semantic(raw_type, rule.get("params"))
+        if not semantic:
+            raise ValueError(
+                f"Legacy eeSpec.rules[{index}] cannot be migrated because its executable semantic is unknown."
+            )
+        params = rule.get("triggerParams")
+        if not isinstance(params, Mapping):
+            params = rule.get("params")
+        trigger_params = copy.deepcopy(dict(params)) if isinstance(params, Mapping) else {}
+        if semantic == "trailing_stop.atr" and "atrMultiple" not in trigger_params:
+            for alias in ("atrMultiplier", "atr_multiplier", "multiplier"):
+                if alias in trigger_params:
+                    trigger_params["atrMultiple"] = trigger_params.pop(alias)
+                    break
+        migrated_rules.append(
+            {
+                "ruleId": str(rule.get("ruleId") or semantic).strip(),
+                "layer": str(rule.get("layer") or _exit_layer(semantic)).strip(),
+                "semantic": semantic,
+                "enabled": rule.get("enabled", True) is not False,
+                "triggerParams": trigger_params,
+            }
+        )
+    return {
+        "schemaVersion": "strategy-exit-lifecycle.v3",
+        "rules": migrated_rules,
+    }
+
+
+def materialize_strategy_v3_runtime_specs(
+    workflow: Mapping[str, Any],
+    *,
+    defaults: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Preserve generated settings, fill only missing specs, migrate, then validate."""
+
+    materialized = copy.deepcopy(dict(workflow))
+    if str(materialized.get("specLayeringMode") or "").strip() != "strategy_v3":
+        return materialized
+
+    metadata = materialized.get("metadata")
+    normalized_metadata = copy.deepcopy(dict(metadata)) if isinstance(metadata, Mapping) else {}
+    normalized_metadata["workflowGenerationContractVersion"] = WORKFLOW_GENERATION_CONTRACT_VERSION
+    materialized["metadata"] = normalized_metadata
+
+    default_runtime = defaults.get("runtimeSpecs")
+    if not isinstance(default_runtime, Mapping):
+        raise ValueError("Canonical Workflow defaults are missing runtimeSpecs.")
+    supplied_runtime = materialized.get("runtimeSpecs")
+    runtime = copy.deepcopy(dict(supplied_runtime)) if isinstance(supplied_runtime, Mapping) else {}
+    for key in ("riskSpec", "eeSpec", "orderSpec"):
+        supplied = runtime.get(key)
+        if not isinstance(supplied, Mapping) or not supplied:
+            fallback = default_runtime.get(key)
+            if not isinstance(fallback, Mapping) or not fallback:
+                raise ValueError(f"Canonical Workflow defaults are missing runtimeSpecs.{key}.")
+            runtime[key] = copy.deepcopy(dict(fallback))
+    runtime["eeSpec"] = migrate_exit_lifecycle_to_v3(runtime["eeSpec"])
+    materialized["runtimeSpecs"] = runtime
+
+    simulation = materialized.get("simulationSpec")
+    if not isinstance(simulation, Mapping) or not simulation:
+        default_simulation = defaults.get("simulationSpec")
+        if not isinstance(default_simulation, Mapping) or not default_simulation:
+            raise ValueError("Canonical Workflow defaults are missing simulationSpec.")
+        materialized["simulationSpec"] = copy.deepcopy(dict(default_simulation))
+
+    validate_strategy_v3_specs(
+        risk_spec=runtime["riskSpec"],
+        ee_spec=runtime["eeSpec"],
+        order_spec=runtime["orderSpec"],
+        simulation_spec=materialized["simulationSpec"],
+    )
+    return materialized
+
+
+def merge_generated_workflow_with_template(
+    workflow: Mapping[str, Any],
+    *,
+    template: Mapping[str, Any],
+    workflow_id: str,
+    workflow_name: str,
+) -> dict[str, Any]:
+    """Merge one generated Workflow using the latest shared generation contract."""
+
+    merged = copy.deepcopy(dict(template))
+    for key, value in workflow.items():
+        merged[key] = copy.deepcopy(value)
+    merged["workflowId"] = workflow_id
+    merged["name"] = workflow_name
+    return materialize_strategy_v3_runtime_specs(merged, defaults=template)
+
+
+__all__ = [
+    "WORKFLOW_GENERATION_CONTRACT_VERSION",
+    "WORKFLOW_GENERATION_MODULE",
+    "WORKFLOW_GENERATION_TEMPLATE_ID",
+    "materialize_strategy_v3_runtime_specs",
+    "merge_generated_workflow_with_template",
+    "migrate_exit_lifecycle_to_v3",
+    "strategy_v3_workflow_runtime_defaults",
+]

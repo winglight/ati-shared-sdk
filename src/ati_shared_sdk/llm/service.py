@@ -61,6 +61,7 @@ _STRICT_JSON_OUTPUT_MODULES = frozenset(
         "agents_strategy_studio_v2_workflow_generation",
         "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
+        "strategy_research_workflow",
         "strategy_backtest_evaluation",
         "strategy_backtest_optimization",
         "strategy_spec_runtime_daily_report",
@@ -93,6 +94,7 @@ _WORKFLOW_VALIDATION_CONTRACT_MODULES = frozenset(
         "agents_strategy_studio_v2_workflow_generation",
         "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
+        "strategy_research_workflow",
     }
 )
 _WORKFLOW_VALIDATION_CONTRACT_INSTRUCTIONS = {
@@ -126,6 +128,7 @@ _WORKFLOW_TRAILING_ATR_CONTRACT_MODULES = frozenset(
         "agents_strategy_studio_v2_workflow_generation",
         "agents_strategy_studio_v2_workflow_repair",
         "agents_strategy_studio_v2_workflow_revision",
+        "strategy_research_workflow",
     }
 )
 _WORKFLOW_TRAILING_ATR_CONTRACT_INSTRUCTIONS = {
@@ -148,6 +151,12 @@ _ATTACHMENT_GOVERNED_INTENT_MODULES = frozenset(
     {
         "agents_strategy_studio_v2_intent",
         "agents_strategy_studio_v2_intent_with_algorithm",
+    }
+)
+_SYSTEM_MANAGED_WORKFLOW_GENERATION_TEMPLATE_IDS = frozenset(
+    {
+        "agents-strategy-studio-v2-workflow-generation-default",
+        "strategy-research-workflow-default",
     }
 )
 
@@ -397,15 +406,9 @@ Retain AI scoring, but present scores as part of the Markdown assessment without
 请使用 Markdown 文本回答，输出结构不固定。
 保留 AI 评分，但将评分作为 Markdown 评估内容的一部分展示，不限定字段或位置。
 """.strip()
-    research_workflow_template = """
-用户输入：
-{{latest_user_request}}
-
-附件说明：
-{{attachment_context_hint}}
-
-执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
-""".strip()
+    # Compatibility-only alias. It intentionally shares the exact canonical
+    # generation prompt; all current callers use WORKFLOW_GENERATION_MODULE.
+    research_workflow_template = workflow_generation_template
     backtest_evaluation_template = """
 You diagnose an Algo Trader Intelligence Strategy backtest after deterministic Report and optional Monte Carlo analysis. Return exactly one JSON object; do not use Markdown.
 
@@ -632,9 +635,9 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             id="strategy-research-workflow-default",
             module="strategy_research_workflow",
             group="research",
-            name="Strategy Research Workflow Default",
+            name="Strategy Research Workflow Compatibility Alias",
             template=research_workflow_template,
-            description="Default Strategy Studio SPEC V2 workflow generation prompt.",
+            description="Compatibility alias for the canonical Strategy Studio Workflow generation prompt.",
             output_schema_hint="Defined by workflow_spec_contract.json.",
         ),
         LlmPromptTemplate(
@@ -1084,7 +1087,7 @@ class LlmPromptTemplateStore:
             self._templates = self._merge_builtin_templates(normalized)
             self._updated_at = (
                 await self._repository.save(self._templates)
-                if len(self._templates) != len(normalized)
+                if self._templates != normalized
                 else loaded[1]
             )
             return
@@ -1156,12 +1159,21 @@ class LlmPromptTemplateStore:
     @staticmethod
     def _merge_builtin_templates(templates: list[LlmPromptTemplate]) -> list[LlmPromptTemplate]:
         merged = list(templates)
-        existing_keys = {(item.module.strip().lower(), item.id.strip()) for item in merged}
+        existing_indexes = {
+            (item.module.strip().lower(), item.id.strip()): index
+            for index, item in enumerate(merged)
+        }
         for item in _builtin_prompt_templates():
             key = (item.module.strip().lower(), item.id.strip())
-            if key not in existing_keys:
+            existing_index = existing_indexes.get(key)
+            if existing_index is None:
                 merged.append(item)
-                existing_keys.add(key)
+                existing_indexes[key] = len(merged) - 1
+            elif item.id in _SYSTEM_MANAGED_WORKFLOW_GENERATION_TEMPLATE_IDS:
+                # Generation contracts are code-versioned and attachment-owned.
+                # Persisted historical prompt text must not create a second
+                # contract for Agent, Audit, or Research entry points.
+                merged[existing_index] = item
         return merged
 
 

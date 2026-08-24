@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+from copy import deepcopy
+
+import pytest
+from pydantic import ValidationError
+
+from ati_shared_sdk.common.workflow_generation import (
+    WORKFLOW_GENERATION_CONTRACT_VERSION,
+    materialize_strategy_v3_runtime_specs,
+    strategy_v3_workflow_runtime_defaults,
+)
+
+
+def test_missing_runtime_specs_use_one_canonical_baseline() -> None:
+    workflow = materialize_strategy_v3_runtime_specs(
+        {"specLayeringMode": "strategy_v3"},
+        defaults=strategy_v3_workflow_runtime_defaults(),
+    )
+
+    assert workflow["runtimeSpecs"] == strategy_v3_workflow_runtime_defaults()["runtimeSpecs"]
+    assert workflow["simulationSpec"] == strategy_v3_workflow_runtime_defaults()["simulationSpec"]
+    assert workflow["metadata"]["workflowGenerationContractVersion"] == WORKFLOW_GENERATION_CONTRACT_VERSION
+
+
+def test_model_generated_v3_specs_are_preserved() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    generated = deepcopy(defaults)
+    generated["specLayeringMode"] = "strategy_v3"
+    generated["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["value"] = 2.5
+
+    workflow = materialize_strategy_v3_runtime_specs(generated, defaults=defaults)
+
+    assert workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["value"] == 2.5
+
+
+def test_known_legacy_exit_shape_is_migrated_before_validation() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "eeSpec": {
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "ruleId": "fallback_trailing_stop",
+                            "enabled": True,
+                            "type": "trailing_stop.atr",
+                            "params": {"activateAtRR": 0, "atrMultiple": 1, "riskRatio": 2},
+                        }
+                    ],
+                }
+            },
+        },
+        defaults=defaults,
+    )
+
+    assert workflow["runtimeSpecs"]["eeSpec"] == {
+        "schemaVersion": "strategy-exit-lifecycle.v3",
+        "rules": [
+            {
+                "ruleId": "fallback_trailing_stop",
+                "layer": "profit",
+                "semantic": "trailing_stop.atr",
+                "enabled": True,
+                "triggerParams": {"activateAtRR": 0, "atrMultiple": 1, "riskRatio": 2},
+            }
+        ],
+    }
+
+
+def test_invalid_generated_spec_is_not_silently_replaced() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+
+    with pytest.raises(ValidationError):
+        materialize_strategy_v3_runtime_specs(
+            {
+                "specLayeringMode": "strategy_v3",
+                "runtimeSpecs": {"riskSpec": {"schemaVersion": "unsupported", "rules": []}},
+            },
+            defaults=defaults,
+        )
