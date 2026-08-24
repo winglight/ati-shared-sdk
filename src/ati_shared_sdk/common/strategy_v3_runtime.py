@@ -34,13 +34,21 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "schemaVersion": "strategy-risk-runtime.v3",
             "enabled": True,
-            "rules": {"preEntry": [], "order": [], "position": [], "account": [], "global": []},
+            "rules": {
+                "preEntry": [],
+                "order": [],
+                "pendingOrder": [],
+                "position": [],
+                "account": [],
+                "global": [],
+            },
         }
     if raw.get("schemaVersion") != "strategy-risk-overlay.v3":
         raise ValueError("Risk execution requires strategy-risk-overlay.v3.")
     groups: dict[str, list[dict[str, Any]]] = {
         "preEntry": [],
         "order": [],
+        "pendingOrder": [],
         "position": [],
         "account": [],
         "global": [],
@@ -55,6 +63,8 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
         phase = str(row.get("phase") or "")
         if phase == "pre_trade" and subject == "order_intent":
             scope = "order"
+        elif phase == "pending_order" and subject == "order_intent":
+            scope = "pendingOrder"
         elif phase == "continuous" and subject == "position_group":
             scope = "position"
         elif subject == "strategy_portfolio":
