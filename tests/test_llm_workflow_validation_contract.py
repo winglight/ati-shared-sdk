@@ -77,6 +77,10 @@ def test_simulation_optimization_keeps_structural_changes_advisory() -> None:
     assert "structuralSuggestions" in template.template
     assert "advisory text only" in template.template
     assert "Never add or delete nodes" in template.template
+    assert "confidence is confidence in the diagnosis" in template.template
+    assert "insufficient-evidence hypothesis cannot have confidence above 0.6" in template.template
+    assert "tested comparable candidate" in template.template
+    assert "Never write generic instructions" in template.template
 
 
 def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_attachment() -> None:
@@ -180,6 +184,9 @@ async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_c
     legacy = next(
         item for item in builtins if item.id == "strategy-research-workflow-default"
     )
+    simulation_optimization = next(
+        item for item in builtins if item.id == "strategy-simulation-optimization-v1"
+    )
 
     class Repository:
         def __init__(self) -> None:
@@ -189,6 +196,7 @@ async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_c
             return ([
                 replace(canonical, template="stale agent generation rules"),
                 replace(legacy, template="different stale research rules"),
+                replace(simulation_optimization, template="stale generic optimization rules"),
             ], "old")
 
         async def save(self, templates):
@@ -202,6 +210,7 @@ async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_c
     templates = {item.id: item for item in store.list_templates()}
     assert templates[canonical.id].template == canonical.template
     assert templates[legacy.id].template == canonical.template
+    assert templates[simulation_optimization.id].template == simulation_optimization.template
     assert repository.saved is not None
     assert store.updated_at == "new"
 

@@ -123,3 +123,65 @@ def test_negative_expectancy_lower_bound_fails_even_when_drawdown_and_ruin_are_l
 
     assert report.verdict == "failed"
     assert report.compare_metrics["expectancyCiLow"] < 0
+
+
+def _simulation_input_set() -> MonteCarloInputSet:
+    return MonteCarloInputSet.model_validate(
+        {
+            "sourceType": "studio_simulation",
+            "sourceRunId": "ssim_execution_gates",
+            "orderEvents": [
+                {
+                    "status": "simulated",
+                    "quantity": 1,
+                    "commission": 1.24,
+                    "assetSimulation": {
+                        "summary": {
+                            "expected_slippage": 1.0,
+                            "fill_prob_30s": 0.95,
+                            "p_loss": 0.11,
+                        }
+                    },
+                }
+                for _ in range(100)
+            ],
+        }
+    )
+
+
+def test_default_simulation_stress_does_not_fail_on_dimensionally_mixed_legacy_score() -> None:
+    report = run_monte_carlo(
+        analysis_id="mc_sim_default_gates",
+        input_set=_simulation_input_set(),
+        config=MonteCarloAnalysisConfig(),
+    )
+    execution = report.model_dump(mode="json", by_alias=True)["executionStress"]
+
+    assert execution["worstScenario"]["stressCostScore"] > 4
+    assert execution["legacyStressCostScore"]["status"] == "diagnostic_only"
+    assert execution["status"] == "resilient"
+    assert [item["status"] for item in execution["gateResults"]] == [
+        "pass",
+        "not_configured",
+        "not_configured",
+    ]
+
+
+def test_simulation_stress_fails_only_an_explicit_cost_gate() -> None:
+    report = run_monte_carlo(
+        analysis_id="mc_sim_explicit_cost_gate",
+        input_set=_simulation_input_set(),
+        config=MonteCarloAnalysisConfig(
+            constraints={"executionStress": {"maxExpectedSlippageTicks": 4.0}}
+        ),
+    )
+    execution = report.model_dump(mode="json", by_alias=True)["executionStress"]
+
+    assert execution["status"] == "fragile"
+    assert next(
+        item for item in execution["gateResults"] if item["gate"] == "maximum_expected_slippage"
+    )["status"] == "fail"
+    recommendation = next(
+        item for item in report.recommendations if item["type"] == "execution_readiness"
+    )
+    assert recommendation["details"]["gateResults"] == execution["gateResults"]

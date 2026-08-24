@@ -14,7 +14,7 @@ from .metrics import max_drawdown_pct_from_pnls, percentile_rank, profit_factor,
 from .recommendations import position_sizing_recommendation
 from .schemas import MonteCarloAnalysisConfig, MonteCarloInputSet, MonteCarloReport
 
-ALGORITHM_VERSION = "mc.v3"
+ALGORITHM_VERSION = "mc.v4"
 _MAX_EXPLICIT_QUANTITY_CANDIDATES = 64
 _DEFAULT_QUANTITY_MULTIPLIERS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
@@ -584,13 +584,15 @@ def _run_simulation_stress(
     else:
         verdict = "passed"
     recommendations: list[dict[str, Any]] = []
-    if baseline["avgFillProbability"] < 0.75 or worst_fill < 0.65:
+    if execution_stress.get("status") == "fragile":
         recommendations.append(
             {
                 "type": "execution_readiness",
-                "severity": "high" if worst_fill < 0.5 else "medium",
-                "title": "Reduce execution fragility before live observation",
+                "severity": "high",
+                "title": "Resolve the failed execution gate before live observation",
                 "details": {
+                    "statusReason": execution_stress.get("statusReason"),
+                    "gateResults": execution_stress.get("gateResults"),
                     "baselineFillProbability": baseline["avgFillProbability"],
                     "worstStressFillProbability": worst_fill,
                     "worstExpectedSlippage": worst_slippage,
@@ -710,6 +712,12 @@ def _simulation_order_baseline(order_events: list[dict[str, Any]]) -> dict[str, 
 
 def _simulation_execution_stress(baseline: dict[str, Any], config: MonteCarloAnalysisConfig) -> dict[str, Any]:
     stress = config.stress or {}
+    constraints = config.constraints or {}
+    execution_constraints = (
+        constraints.get("executionStress")
+        if isinstance(constraints.get("executionStress"), dict)
+        else {}
+    )
     slippage_ticks = _float_list(stress.get("slippageTicks"), [0.0, 1.0, 2.0, 4.0])
     fill_failure_rates = _float_list(stress.get("fillFailureRates"), [0.0, 0.02, 0.05])
     latency_seconds = _float_list(stress.get("latencySeconds"), [0.0, 5.0, 30.0])
@@ -749,8 +757,77 @@ def _simulation_execution_stress(baseline: dict[str, Any], config: MonteCarloAna
         ),
         default={},
     )
+    min_fill_probability = _float(
+        execution_constraints.get("minFillProbability"),
+        0.65,
+    )
+    raw_max_slippage = execution_constraints.get("maxExpectedSlippageTicks")
+    max_expected_slippage = (
+        _float(raw_max_slippage, 0.0) if raw_max_slippage is not None else None
+    )
+    raw_max_commission = execution_constraints.get("maxCommissionIncreasePerOrder")
+    max_commission_increase = (
+        _float(raw_max_commission, 0.0) if raw_max_commission is not None else None
+    )
+    worst_fill_probability = _float(worst.get("fillProbability"), 0.0)
+    worst_expected_slippage = _float(worst.get("expectedSlippage"), 0.0)
+    worst_commission_per_order = _float(worst.get("commissionExtra"), 0.0) / max(
+        order_count, 1
+    )
+    gate_results = [
+        {
+            "gate": "minimum_fill_probability",
+            "configured": True,
+            "value": round(worst_fill_probability, 4),
+            "threshold": round(min_fill_probability, 4),
+            "status": "pass" if worst_fill_probability >= min_fill_probability else "fail",
+            "unit": "ratio",
+        },
+        {
+            "gate": "maximum_expected_slippage",
+            "configured": max_expected_slippage is not None,
+            "value": round(worst_expected_slippage, 4),
+            "threshold": round(max_expected_slippage, 4) if max_expected_slippage is not None else None,
+            "status": (
+                "pass"
+                if max_expected_slippage is not None
+                and worst_expected_slippage <= max_expected_slippage
+                else "fail"
+                if max_expected_slippage is not None
+                else "not_configured"
+            ),
+            "unit": "ticks",
+        },
+        {
+            "gate": "maximum_commission_increase_per_order",
+            "configured": max_commission_increase is not None,
+            "value": round(worst_commission_per_order, 4),
+            "threshold": round(max_commission_increase, 4) if max_commission_increase is not None else None,
+            "status": (
+                "pass"
+                if max_commission_increase is not None
+                and worst_commission_per_order <= max_commission_increase
+                else "fail"
+                if max_commission_increase is not None
+                else "not_configured"
+            ),
+            "unit": "currency_per_order",
+        },
+    ]
+    failed_gates = [item for item in gate_results if item["status"] == "fail"]
     return {
-        "status": "fragile" if worst and (float(worst["fillProbability"]) < 0.65 or float(worst["stressCostScore"]) >= 4.0) else "resilient",
+        "status": "fragile" if failed_gates else "resilient",
+        "statusReason": (
+            "One or more configured execution gates failed."
+            if failed_gates
+            else "All configured execution gates passed; unconfigured cost dimensions remain informational."
+        ),
+        "gateResults": gate_results,
+        "legacyStressCostScore": {
+            "value": worst.get("stressCostScore") if worst else None,
+            "status": "diagnostic_only",
+            "reason": "This legacy composite mixes ticks and currency per order and is not an execution gate.",
+        },
         "baseline": baseline,
         "worstScenario": worst,
         "scenarios": scenarios,
