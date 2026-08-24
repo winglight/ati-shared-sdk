@@ -32,6 +32,19 @@ def test_extract_json_payload_accepts_provider_citation_newlines_after_valid_str
     }
 
 
+def test_extract_json_payload_accepts_provider_reasoning_prefix_and_citation_suffix() -> None:
+    payload = extract_json_payload(
+        '思考了 2m 40s\n\n'
+        '{"patch":{"nodes":[]},"summary":"Generated revision.\n\nsource_label\n\n"}'
+        '\n\n来源'
+    )
+
+    assert payload == {
+        "patch": {"nodes": []},
+        "summary": "Generated revision.\n\nsource_label\n\n",
+    }
+
+
 def test_openai_compatible_base_url_resolves_standard_endpoints() -> None:
     assert (
         _resolve_upstream_chat_url(

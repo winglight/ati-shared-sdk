@@ -2155,17 +2155,26 @@ def extract_json_payload(text: str | None) -> Any:
         if normalized is not None:
             return normalized
 
-    # Some browser-backed providers append source labels inside a JSON string
-    # using literal newlines, then add citation UI residue after the root
-    # object. Python's non-strict decoder accepts only those control characters;
-    # raw_decode still requires a structurally complete JSON value and ignores
-    # the unrelated suffix without inventing or repairing fields.
-    try:
-        relaxed, _ = json.JSONDecoder(strict=False).raw_decode(raw)
-    except (TypeError, ValueError):
-        relaxed = None
-    if isinstance(relaxed, (Mapping, list)):
-        return _unwrap_nested_json_text(relaxed)
+    # Some browser-backed providers prepend reasoning/status text, append
+    # source labels inside a JSON string using literal newlines, and then add
+    # citation UI residue after the root object.  Try every possible root start
+    # with the non-strict decoder: raw_decode still requires a structurally
+    # complete JSON value and ignores only unrelated prefix/suffix text without
+    # inventing or repairing fields.
+    decoder = json.JSONDecoder(strict=False)
+    candidate_offsets = [0]
+    candidate_offsets.extend(
+        index
+        for index, character in enumerate(raw)
+        if index > 0 and character in "{["
+    )
+    for offset in candidate_offsets:
+        try:
+            relaxed, _ = decoder.raw_decode(raw[offset:])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(relaxed, (Mapping, list)):
+            return _unwrap_nested_json_text(relaxed)
 
     match = re.search(r"\{.*\}|\[.*\]", raw, flags=re.DOTALL)
     if match:
