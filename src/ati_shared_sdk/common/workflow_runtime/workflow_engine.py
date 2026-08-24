@@ -105,6 +105,7 @@ from .signal_feature_contract import (
     CONFIGURED_FEATURE_FIELDS,
     SUPPORTED_CONFIGURED_FEATURE_TYPES,
     available_signal_rule_features,
+    available_state_machine_features,
 )
 from .node_framework import FunctionNode, NodeContext as RuntimeNodeContext
 from .schemas import (
@@ -2853,7 +2854,10 @@ class StrategyStudioWorkflowEngine:
                                 )
             if node.type == "feature.state_machine":
                 try:
-                    compile_state_machine_config(node.config)
+                    compile_state_machine_config(
+                        node.config,
+                        available_features=available_state_machine_features(workflow, node.node_id),
+                    )
                 except ValueError as exc:
                     issues.append(
                         StrategyStudioWorkflowValidationIssue(

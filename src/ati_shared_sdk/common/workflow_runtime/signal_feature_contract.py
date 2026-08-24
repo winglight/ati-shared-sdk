@@ -351,3 +351,89 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         if isinstance(derived, Mapping):
             features.update(str(key).strip() for key in derived if str(key).strip())
     return features
+
+
+def available_state_machine_features(workflow: Any, state_machine_node_id: str) -> set[str]:
+    """Return the declared row fields available to one state-machine node.
+
+    State-machine expressions previously accepted arbitrary names and resolved a
+    misspelled or invented feature to ``None`` at runtime.  That turns otherwise
+    invalid generated strategies into silent zero-signal workflows.  Keep this
+    declaration-based, like the Signal Rule Engine contract, so every generation,
+    save, direct run, simulation and backtest path observes the same rule.
+    """
+
+    features = set(DEFAULT_SIGNAL_RULE_FEATURES)
+    nodes = list(getattr(workflow, "nodes", ()) or ())
+    nodes_by_id = {
+        getattr(node, "node_id", None): node
+        for node in nodes
+        if getattr(node, "node_id", None)
+    }
+    edges = list(getattr(workflow, "edges", ()) or ())
+    pending = [
+        getattr(edge, "from_node_id", None)
+        for edge in edges
+        if getattr(edge, "to_node_id", None) == state_machine_node_id
+        and getattr(edge, "to_input_key", None) == "features"
+    ]
+    visited: set[str] = set()
+
+    def add_output_names(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            features.add(value.strip())
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    features.add(item.strip())
+                elif isinstance(item, Mapping):
+                    for key in ("outputs", "featureOutputs", "outputFeatures"):
+                        add_output_names(item.get(key))
+
+    while pending:
+        node_id = pending.pop()
+        if not node_id or node_id in visited:
+            continue
+        visited.add(node_id)
+        node = nodes_by_id.get(node_id)
+        if node is None or not getattr(node, "enabled", True):
+            continue
+        config = getattr(node, "config", {})
+        if not isinstance(config, Mapping):
+            continue
+        node_type = str(getattr(node, "type", None) or "")
+        for key in ("outputs", "featureOutputs", "outputFeatures"):
+            add_output_names(config.get(key))
+        derived = config.get("derivedFeatures")
+        if isinstance(derived, Mapping):
+            features.update(str(key).strip() for key in derived if str(key).strip())
+        if node_type == "feature.indicator_pack":
+            for key in ("features", "customFeatures", "featureSpecs"):
+                add_output_names(config.get(key))
+        elif node_type == "feature.state_machine":
+            exports = config.get("exports")
+            if isinstance(exports, Mapping):
+                features.update(str(key).strip() for key in exports if str(key).strip())
+        elif node_type == "feature.asof_join":
+            add_output_names(config.get("outputFeatures"))
+        elif node_type == "feature.market_regime_classifier":
+            features.update(
+                {
+                    "marketRegime", "trendDirection", "directionalityState",
+                    "directionalityScore", "volatilityState", "volatilityScore",
+                    "marketRegimeConfidence", "previousMarketRegime", "regimeChanged",
+                    "regimeBarsHeld", "regimeReasonCodes",
+                }
+            )
+        else:
+            features.update(FIXED_SIGNAL_FEATURES_BY_NODE_TYPE.get(node_type, ()))
+
+        # Feature transforms in this contract preserve the complete incoming row.
+        for edge in edges:
+            if (
+                getattr(edge, "to_node_id", None) == node_id
+                and getattr(edge, "to_input_key", None) in {"features", "context"}
+            ):
+                pending.append(getattr(edge, "from_node_id", None))
+
+    return features

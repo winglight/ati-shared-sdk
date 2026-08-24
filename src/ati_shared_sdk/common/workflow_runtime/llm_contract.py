@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-05.3"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-23.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -191,6 +191,8 @@ def _workflow_rules() -> dict[str, Any]:
             "Market bars normally use $.data.bars; a decision connects to trade_signal_batch through decision.",
             "Only registry inputs marked for multiple connections may receive repeated edges; preserve stable toInputAlias.",
             "Reuse one market-bars source through fan-out when subscription identity is the same.",
+            "Every expression reference must be produced by the exact connected upstream node or be a documented runtime-scope name. Never invent an intermediate feature name; declare and compute it upstream first.",
+            "A generated strategy must contain at least one reachable executable BUY or SELL entry path into execution.trade_signal_batch. A syntactically valid graph that can only emit HOLD is not an executable trading strategy.",
         ],
         "generationDefaults": [
             "A new executable Workflow must include an explicit non-empty runtimeSpecs.eeSpec; it may omit unrelated runtime specs only when the surrounding operation preserves their existing values.",
@@ -261,6 +263,7 @@ def _workflow_rules() -> dict[str, Any]:
             "For transition set assignments, use a string only for an actual expression. Emit boolean constants as native JSON true/false, numeric constants as JSON numbers, and null as JSON null; never emit quoted literal strings such as 'true', 'false', or 'null'.",
             "A state-machine output preserves every upstream feature-row field and appends its exports. When a decision needs both, connect only feature.state_machine -> decision.signal_rule_engine as one feature path; never also connect the state machine's direct upstream producer to that decision.",
             "An enabled state machine requires the canonical runtimeSemanticsSpec.statefulFeatureRuntime contract.",
+            "Every window, transition, assignment, store expression, and export must reference only exact upstream declared fields, declared window outputs, the current machine's variables in transition scope, or documented parameters/machine/barIndex scope names.",
         ],
         "signalRuleEngine": [
             "Use only DSL versions and operands supported by nodeRegistry.",

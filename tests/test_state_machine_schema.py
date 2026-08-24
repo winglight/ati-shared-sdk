@@ -11,6 +11,7 @@ from ati_shared_sdk.common.strategy_semantics.state_machine import (
 )
 from ati_shared_sdk.common.workflow_runtime.schemas import (
     StrategyStudioWorkflowDefinition,
+    StrategyStudioWorkflowEdge,
     StrategyStudioWorkflowNode,
 )
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
@@ -97,6 +98,54 @@ def test_state_machine_rejects_bare_machine_variable_export() -> None:
     assert exc_info.value.code == "state_machine_export_reference_invalid"
     assert exc_info.value.path == "config.exports.entry_price"
     assert "machine.<machineId>.variables" in str(exc_info.value)
+
+
+def test_workflow_validation_rejects_undeclared_state_machine_feature_reference() -> None:
+    config = _valid_config()
+    config["machines"][0]["transitions"][0]["when"] = "swing_direction == 'bullish'"
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="invalid-state-machine-feature-reference",
+        name="Invalid state machine feature reference",
+        nodes=[
+            StrategyStudioWorkflowNode(
+                nodeId="features",
+                type="feature.indicator_pack",
+                title="Features",
+                config={
+                    "version": "indicator_pack.v2",
+                    "features": [
+                        {
+                            "id": "pivots",
+                            "type": "pivot_high_low",
+                            "params": {"pivLen": 5},
+                            "outputs": ["pivotHigh", "pivotLow"],
+                        }
+                    ],
+                },
+            ),
+            StrategyStudioWorkflowNode(
+                nodeId="state",
+                type="feature.state_machine",
+                title="State",
+                config=config,
+            ),
+        ],
+        edges=[
+            StrategyStudioWorkflowEdge(
+                fromNodeId="features",
+                toNodeId="state",
+                toInputKey="features",
+            )
+        ],
+        outputNodeId="state",
+    )
+
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+
+    unknown = [issue for issue in issues if issue.code == "state_machine_expression_reference_unknown"]
+    assert len(unknown) == 1
+    assert "swing_direction" in unknown[0].message
+    assert unknown[0].path.endswith("config.machines[0].transitions[0].when")
 
 
 def test_state_machine_compiles_higher_numeric_priority_first() -> None:

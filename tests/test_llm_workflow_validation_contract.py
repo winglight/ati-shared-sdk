@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
 from ati_shared_sdk.llm.service import (
+    LlmPromptTemplateStore,
     _builtin_prompt_templates,
     apply_attachment_governed_prompt,
     apply_module_output_guard,
@@ -153,6 +159,51 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     assert "changeSummary 不能替代 summary" in prompt
     assert "保留、替代、降级或舍弃" in prompt
     assert "失败时说明阻塞原因" in prompt
+
+
+def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None:
+    templates = {item.id: item for item in _builtin_prompt_templates()}
+
+    assert templates["strategy-research-workflow-default"].template == templates[
+        "agents-strategy-studio-v2-workflow-generation-default"
+    ].template
+
+
+@pytest.mark.asyncio
+async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_contract() -> None:
+    builtins = _builtin_prompt_templates()
+    canonical = next(
+        item
+        for item in builtins
+        if item.id == "agents-strategy-studio-v2-workflow-generation-default"
+    )
+    legacy = next(
+        item for item in builtins if item.id == "strategy-research-workflow-default"
+    )
+
+    class Repository:
+        def __init__(self) -> None:
+            self.saved = None
+
+        async def load(self):
+            return ([
+                replace(canonical, template="stale agent generation rules"),
+                replace(legacy, template="different stale research rules"),
+            ], "old")
+
+        async def save(self, templates):
+            self.saved = list(templates)
+            return "new"
+
+    repository = Repository()
+    store = LlmPromptTemplateStore(Path("unused.json"), repository=repository)  # type: ignore[arg-type]
+    await store.initialize()
+
+    templates = {item.id: item for item in store.list_templates()}
+    assert templates[canonical.id].template == canonical.template
+    assert templates[legacy.id].template == canonical.template
+    assert repository.saved is not None
+    assert store.updated_at == "new"
 
 
 def test_workflow_contract_covers_all_previously_observed_generation_failures() -> None:

@@ -17,6 +17,7 @@ from .window_dsl import (
     compile_window_program,
     evaluate_expression,
     evaluate_window_program,
+    WINDOW_FUNCTIONS,
 )
 
 
@@ -71,6 +72,27 @@ def _reject_bare_parameter_references(
         raise StateMachineError(
             f"State-machine parameter '{name}' must be referenced as 'parameters.{name}'.",
             code="state_machine_parameter_reference_invalid",
+            path=path,
+            machine_id=machine_id,
+            transition_id=transition_id,
+        )
+
+
+def _reject_unknown_expression_references(
+    expression: CompiledExpression,
+    available_names: frozenset[str],
+    *,
+    path: str,
+    machine_id: str | None = None,
+    transition_id: str | None = None,
+) -> None:
+    builtins = WINDOW_FUNCTIONS | {"True", "False", "None", "true", "false", "null"}
+    unknown = sorted(expression.names - available_names - builtins)
+    if unknown:
+        name = unknown[0]
+        raise StateMachineError(
+            f"Expression references '{name}', but no upstream node or state-machine scope declares it.",
+            code="state_machine_expression_reference_unknown",
             path=path,
             machine_id=machine_id,
             transition_id=transition_id,
@@ -155,7 +177,11 @@ def _validate_first_match_transition_order(
                 )
 
 
-def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMachineProgram:
+def compile_state_machine_config(
+    config: Mapping[str, Any],
+    *,
+    available_features: Sequence[str] | frozenset[str] | set[str] | None = None,
+) -> CompiledStateMachineProgram:
     _reject_unknown_fields(config, _CONFIG_FIELDS, path="config")
     if config.get("version") != STATE_MACHINE_VERSION:
         raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
@@ -169,12 +195,20 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
             raise StateMachineError(f"Unsupported evaluation policy for {key}.", code="state_machine_policy_invalid", path=f"config.evaluation.{key}")
     parameter_names = frozenset(str(name) for name in dict(config.get("parameters") or {}))
     windows = compile_window_program(config.get("windows") or {})
+    upstream_names = frozenset(str(name) for name in (available_features or ()))
+    window_names = frozenset(windows.outputs)
     for name, expression in windows.outputs.items():
         _reject_bare_parameter_references(
             expression,
             parameter_names,
             path=f"config.windows.{name}",
         )
+        if available_features is not None:
+            _reject_unknown_expression_references(
+                expression,
+                upstream_names | window_names | {"parameters"},
+                path=f"config.windows.{name}",
+            )
     machines: list[CompiledMachine] = []
     seen_machine_ids: set[str] = set()
     for machine_index, raw_machine in enumerate(config.get("machines") or []):
@@ -240,6 +274,17 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
                 machine_id=machine_id,
                 transition_id=transition_id,
             )
+            if available_features is not None:
+                expression_scope = upstream_names | window_names | frozenset(variables) | {
+                    "barIndex", "parameters", "machine",
+                }
+                _reject_unknown_expression_references(
+                    condition,
+                    frozenset(expression_scope),
+                    path=f"{transition_path}.when",
+                    machine_id=machine_id,
+                    transition_id=transition_id,
+                )
             for name, expression in assignments.items():
                 _reject_bare_parameter_references(
                     expression,
@@ -248,6 +293,14 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
                     machine_id=machine_id,
                     transition_id=transition_id,
                 )
+                if available_features is not None:
+                    _reject_unknown_expression_references(
+                        expression,
+                        frozenset(expression_scope),
+                        path=f"{transition_path}.set.{name}",
+                        machine_id=machine_id,
+                        transition_id=transition_id,
+                    )
             unknown = set(assignments) - set(variables)
             if unknown:
                 raise StateMachineError(f"Unknown variables: {', '.join(sorted(unknown))}", code="state_machine_unknown_variable", path=f"{transition_path}.set", machine_id=machine_id, transition_id=transition_id)
@@ -263,6 +316,7 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
                         machine_id,
                         transition_id,
                         parameter_names,
+                        frozenset(expression_scope) if available_features is not None else None,
                     )
                 ),
             ))
@@ -294,6 +348,12 @@ def compile_state_machine_config(config: Mapping[str, Any]) -> CompiledStateMach
                     "reference it through 'machine.<machineId>.variables'."
                 ),
                 code="state_machine_export_reference_invalid",
+                path=path,
+            )
+        if available_features is not None:
+            _reject_unknown_expression_references(
+                expression,
+                upstream_names | window_names | {"machine", "barIndex", "parameters"},
                 path=path,
             )
     canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -424,6 +484,7 @@ def _compile_store_ops(
     machine_id: str,
     transition_id: str,
     parameter_names: frozenset[str],
+    available_names: frozenset[str] | None = None,
 ) -> list[Mapping[str, Any]]:
     if not isinstance(raw_ops, Sequence) or isinstance(raw_ops, (str, bytes)):
         raise StateMachineError("storeOps must be an array.", code="state_machine_store_operation_invalid", path=f"{path}.storeOps", machine_id=machine_id, transition_id=transition_id)
@@ -452,6 +513,14 @@ def _compile_store_ops(
                 machine_id=machine_id,
                 transition_id=transition_id,
             )
+            if available_names is not None:
+                _reject_unknown_expression_references(
+                    item["value"],
+                    available_names,
+                    path=f"{path}.storeOps[{index}].value",
+                    machine_id=machine_id,
+                    transition_id=transition_id,
+                )
         if "when" in item and isinstance(item["when"], str):
             item["when"] = compile_expression(item["when"], path=f"{path}.storeOps[{index}].when")
             _reject_bare_parameter_references(
@@ -461,6 +530,14 @@ def _compile_store_ops(
                 machine_id=machine_id,
                 transition_id=transition_id,
             )
+            if available_names is not None:
+                _reject_unknown_expression_references(
+                    item["when"],
+                    available_names | {"item"},
+                    path=f"{path}.storeOps[{index}].when",
+                    machine_id=machine_id,
+                    transition_id=transition_id,
+                )
         compiled.append(item)
     return compiled
 
