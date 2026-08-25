@@ -395,7 +395,6 @@ RISK_RULE_SEMANTICS: dict[str, RuleSemanticCoverage] = {
     "cooldown_after_order": RuleSemanticCoverage("cooldown_after_order", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "max_open_positions": RuleSemanticCoverage("max_open_positions", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "max_symbol_position": RuleSemanticCoverage("max_symbol_position", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
-    "max_strategy_exposure": RuleSemanticCoverage("max_strategy_exposure", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "max_unrealized_loss": RuleSemanticCoverage("max_unrealized_loss", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "max_position_age": RuleSemanticCoverage("max_position_age", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "reduce_on_risk_score": RuleSemanticCoverage("reduce_on_risk_score", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),

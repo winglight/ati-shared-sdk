@@ -76,7 +76,7 @@ _LEGACY_SCOPE_RISK_SELECTIONS: dict[
     tuple[str, str], tuple[RiskSubjectScope, RiskEvaluationPhase]
 ] = {
     ("market_close_protection", "preEntry"): ("asset", "pre_trade"),
-    ("max_symbol_position", "position"): ("asset", "pre_trade"),
+    ("max_symbol_position", "position"): ("position_group", "pre_trade"),
     ("period_loss_budget", "account"): ("account_portfolio", "continuous"),
     ("reference_stop_distance_band", "preEntry"): (
         "strategy_portfolio",

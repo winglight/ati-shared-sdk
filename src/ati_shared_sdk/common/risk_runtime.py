@@ -31,7 +31,6 @@ SUPPORTED_RUNTIME_RISK_RULE_SCOPES: dict[str, frozenset[str]] = {
     "daily_max_loss": frozenset({"account"}),
     "max_open_positions": frozenset({"position"}),
     "max_symbol_position": frozenset({"position"}),
-    "max_strategy_exposure": frozenset({"position"}),
     "reduce_on_risk_score": frozenset({"position"}),
     "max_unrealized_loss": frozenset({"position"}),
     "max_position_age": frozenset({"position"}),
@@ -338,7 +337,14 @@ def evaluate_runtime_risk_rule(
     if scope in {"preEntry", "order"} and rule_type == "reference_stop_distance_band":
         return evaluate_reference_stop_distance_band(rule_id, rule_type, scope, context, params)
     if scope == "order" and rule_type == "risk_budget_position_sizing":
-        return evaluate_risk_budget_position_sizing(rule_id, rule_type, scope, context, params)
+        return evaluate_risk_budget_position_sizing(
+            rule_id,
+            rule_type,
+            scope,
+            context,
+            params,
+            point_value_resolver=point_value_resolver,
+        )
     if scope == "pendingOrder" and rule_type == "pending_order_max_age":
         return evaluate_pending_order_max_age(rule_id, rule_type, scope, context, params)
     if scope == "pendingOrder" and rule_type == "pending_order_reference_invalidation":
@@ -530,16 +536,6 @@ def evaluate_runtime_risk_rule(
             symbols=symbols,
             default_quantity=default_quantity,
         )
-    if scope == "position" and rule_type == "max_strategy_exposure":
-        return evaluate_max_strategy_exposure_rule(
-            rule_id=rule_id,
-            rule_type=rule_type,
-            scope=scope,
-            signal=signal,
-            params=params,
-            positions_by_symbol=positions_by_symbol or {},
-            default_quantity=default_quantity,
-        )
     if scope == "position" and rule_type == "reduce_on_risk_score":
         return evaluate_reduce_on_risk_score_rule(
             rule_id=rule_id,
@@ -667,7 +663,15 @@ def evaluate_reference_stop_distance_band(rule_id: str, rule_type: str, scope: s
     return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason="reference stop distance passed" if allowed else "reference stop distance is outside the allowed band", metrics={"effectiveStopPrice": effective_stop, "riskDistance": distance, "referencePrice": reference, "atr": atr, "minPoints": min_points, "maxPoints": max_points})
 
 
-def evaluate_risk_budget_position_sizing(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+def evaluate_risk_budget_position_sizing(
+    rule_id: str,
+    rule_type: str,
+    scope: str,
+    context: Mapping[str, Any],
+    params: Mapping[str, Any],
+    *,
+    point_value_resolver: Callable[[str], float | None] | None = None,
+) -> dict[str, Any]:
     signal = context.get("signal") if isinstance(context.get("signal"), Mapping) else {}
     equity = coerce_float(_path_get(context, "account.equity"))
     distance = coerce_float(_path_get(context, "risk.riskDistance")) or coerce_float(_path_get(context, "signal.riskDistance"))
@@ -678,6 +682,8 @@ def evaluate_risk_budget_position_sizing(rule_id: str, rule_type: str, scope: st
         if entry is not None and reference is not None:
             distance = entry - reference if side == "long" else reference - entry
     point_value = coerce_float(_path_get(context, "instrument.pointValue")) or coerce_float(params.get("pointValue"))
+    if point_value is None and point_value_resolver is not None:
+        point_value = coerce_float(point_value_resolver(str(signal.get("symbol") or "")))
     risk_pct = coerce_float(params.get("riskPct"), 0.0) or 0.0
     fixed_budget = coerce_float(params.get("riskBudget"))
     costs = (coerce_float(params.get("commissionPerUnit"), 0.0) or 0.0) + (coerce_float(params.get("slippagePerUnit"), 0.0) or 0.0)
@@ -1296,16 +1302,23 @@ def evaluate_max_notional_rule(
     default_quantity: float,
 ) -> dict[str, Any]:
     quantity = order_quantity(signal, default_quantity=default_quantity)
-    entry_price = coerce_float(signal.get("entryPrice") or signal.get("price") or signal.get("close"), 0.0) or 0.0
-    notional = abs(quantity * entry_price)
+    entry_price = first_float_param(signal, "entryPrice", "price", "close")
+    notional = abs(quantity * entry_price) if entry_price is not None else 0.0
     max_notional = first_float_param(params, "maxNotional", "max_notional", "value")
+    missing_price = max_notional is not None and entry_price is None
     blocked = max_notional is not None and notional > max_notional
     return {
         "ruleId": rule_id,
         "type": rule_type,
         "scope": scope,
-        "decision": "block" if blocked else "allow",
-        "reason": f"order notional {notional:g} exceeds max {max_notional:g}" if blocked else "max notional passed",
+        "decision": "block" if blocked or missing_price else "allow",
+        "reason": (
+            f"order notional {notional:g} exceeds max {max_notional:g}"
+            if blocked
+            else "max notional could not be evaluated: missing entry price"
+            if missing_price
+            else "max notional passed"
+        ),
         "metrics": {"quantity": quantity, "entryPrice": entry_price, "notional": notional, "maxNotional": max_notional},
     }
 
@@ -1620,32 +1633,6 @@ def evaluate_max_symbol_position_rule(
         "decision": "block" if blocked else "allow",
         "reason": f"symbol position {proposed:g} exceeds max {max_position:g}" if blocked else "max symbol position passed",
         "metrics": {"currentPosition": current, "quantity": quantity, "proposedPosition": proposed, "maxSymbolPosition": max_position},
-    }
-
-
-def evaluate_max_strategy_exposure_rule(
-    *,
-    rule_id: str,
-    rule_type: str,
-    scope: str,
-    signal: Mapping[str, Any],
-    params: Mapping[str, Any],
-    positions_by_symbol: Mapping[str, float],
-    default_quantity: float = 1.0,
-) -> dict[str, Any]:
-    price = coerce_float(signal.get("entryPrice") or signal.get("price") or signal.get("close"), 0.0) or 0.0
-    quantity = order_quantity(signal, default_quantity=default_quantity)
-    current_exposure = sum(abs(float(item)) * price for item in positions_by_symbol.values())
-    proposed_exposure = current_exposure + abs(quantity * price)
-    max_exposure = first_float_param(params, "maxStrategyExposure", "max_strategy_exposure", "maxExposure", "value")
-    blocked = max_exposure is not None and proposed_exposure > max_exposure
-    return {
-        "ruleId": rule_id,
-        "type": rule_type,
-        "scope": scope,
-        "decision": "block" if blocked else "allow",
-        "reason": f"strategy exposure {proposed_exposure:g} exceeds max {max_exposure:g}" if blocked else "max strategy exposure passed",
-        "metrics": {"currentExposure": current_exposure, "proposedExposure": proposed_exposure, "maxStrategyExposure": max_exposure},
     }
 
 
