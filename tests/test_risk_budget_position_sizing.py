@@ -37,3 +37,30 @@ def test_risk_budget_position_sizing_still_blocks_without_stop_distance() -> Non
     assert result["decision"] == "block"
     assert result["reason"] == "risk-budget sizing inputs are incomplete"
     assert result["metrics"]["riskDistance"] is None
+
+
+def test_risk_budget_position_sizing_uses_buy_reference_level() -> None:
+    result = evaluate_runtime_risk_rule(
+        {
+            "ruleId": "smc.risk.budget",
+            "type": "risk_budget_position_sizing",
+            "params": {
+                "reference": "structureExtreme",
+                "riskBudget": 200,
+                "pointValue": 2,
+                "maxQuantity": 1,
+            },
+        },
+        scope="order",
+        signal={
+            "symbol": "MNQ",
+            "side": "BUY",
+            "entryPrice": 29382.75,
+            "referenceLevels": {"structureExtreme": 29367.0},
+        },
+    )
+
+    assert result is not None
+    assert result["decision"] == "allow"
+    assert result["metrics"]["riskPerUnit"] == 31.5
+    assert result["metrics"]["effectiveQuantity"] == 1

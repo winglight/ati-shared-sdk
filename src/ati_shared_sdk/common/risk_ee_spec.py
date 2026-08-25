@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping
+from datetime import datetime, timezone
+from typing import Any, Literal, Mapping, Sequence
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict
 
@@ -47,6 +49,49 @@ _EE_RULES: dict[str, dict[str, Any]] = {
 
 _RISK_RULES: set[str] = set(SUPPORTED_RUNTIME_RISK_RULE_TYPES)
 STRATEGY_RISK_RULE_CONTRACTS: dict[str, dict[str, Any]] = {
+    "time_window_gate": {
+        "group": "preEntry",
+        "subjectScope": "strategy_portfolio",
+        "phase": "pre_trade",
+        "params": {
+            "timezone": "America/New_York",
+            "sessions": ["RTH", "ETH"],
+            "windows": [
+                {
+                    "windowId": "RTH",
+                    "label": "RTH",
+                    "startUtcStandard": "14:30",
+                    "endUtcStandard": "21:00",
+                    "startUtcDaylight": "13:30",
+                    "endUtcDaylight": "20:00",
+                },
+                {
+                    "windowId": "ETH.1",
+                    "label": "ETH overnight",
+                    "startUtcStandard": "23:00",
+                    "endUtcStandard": "14:30",
+                    "startUtcDaylight": "22:00",
+                    "endUtcDaylight": "13:30",
+                },
+                {
+                    "windowId": "ETH.2",
+                    "label": "ETH afternoon",
+                    "startUtcStandard": "21:00",
+                    "endUtcStandard": "22:00",
+                    "startUtcDaylight": "20:00",
+                    "endUtcDaylight": "21:00",
+                },
+            ],
+        },
+        "requiredParam": "windows",
+    },
+    "cooldown_after_realized_loss": {
+        "group": "preEntry",
+        "subjectScope": "strategy_portfolio",
+        "phase": "pre_trade",
+        "params": {"cooldownSeconds": 900},
+        "requiredParam": "cooldownSeconds",
+    },
     "daily_trade_limit": {
         "group": "preEntry",
         "subjectScope": "strategy_portfolio",
@@ -82,7 +127,142 @@ STRATEGY_RISK_RULE_CONTRACTS: dict[str, dict[str, Any]] = {
         "params": {"maxSymbolPosition": 100},
         "requiredParam": "maxSymbolPosition",
     },
+    "max_position_age": {
+        "group": "position",
+        "subjectScope": "position_group",
+        "phase": "continuous",
+        "params": {"maxAgeSeconds": 14400},
+        "requiredParam": "maxAgeSeconds",
+    },
+    "max_unrealized_loss": {
+        "group": "position",
+        "subjectScope": "position_group",
+        "phase": "continuous",
+        "params": {"maxUnrealizedLoss": 500},
+        "requiredParam": "maxUnrealizedLoss",
+    },
 }
+
+_SESSION_LOCAL_WINDOWS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "RTH": (("RTH", "09:30", "16:00"),),
+    "ETH": (
+        ("ETH overnight", "18:00", "09:30"),
+        ("ETH afternoon", "16:00", "17:00"),
+    ),
+}
+
+
+def _utc_clock_for_local(clock: str, timezone_name: str, *, daylight: bool) -> str:
+    hour_text, minute_text = clock.split(":", 1)
+    month = 7 if daylight else 1
+    local = datetime(2026, month, 15, int(hour_text), int(minute_text), tzinfo=ZoneInfo(timezone_name))
+    converted = local.astimezone(timezone.utc)
+    return f"{converted.hour:02d}:{converted.minute:02d}"
+
+
+def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Compile editor-local session windows into recurring UTC thresholds."""
+
+    values = dict(params or {})
+    timezone_name = str(values.get("timezone") or "America/New_York").strip()
+    try:
+        ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"unknown IANA timezone: {timezone_name}") from exc
+    existing_windows = values.get("windows")
+    has_legacy_local_windows = (
+        isinstance(existing_windows, Sequence)
+        and not isinstance(existing_windows, (str, bytes))
+        and any(
+            isinstance(item, Mapping)
+            and (item.get("start") is not None or item.get("startTime") is not None)
+            for item in existing_windows
+        )
+    )
+    raw_sessions = values.get("sessions")
+    default_sessions: Sequence[str] = () if raw_sessions is None and has_legacy_local_windows else ("RTH", "ETH")
+    sessions = [
+        str(item).strip().upper()
+        for item in (raw_sessions if isinstance(raw_sessions, Sequence) and not isinstance(raw_sessions, (str, bytes)) else default_sessions)
+        if str(item).strip().upper() in _SESSION_LOCAL_WINDOWS
+    ]
+    sessions = list(dict.fromkeys(sessions))
+    local_windows: list[tuple[str, str, str, str]] = []
+    for session in sessions:
+        for index, (label, start, end) in enumerate(_SESSION_LOCAL_WINDOWS[session]):
+            suffix = "" if len(_SESSION_LOCAL_WINDOWS[session]) == 1 else f".{index + 1}"
+            local_windows.append((f"{session}{suffix}", label, start, end))
+    raw_custom = values.get("customWindows")
+    if isinstance(raw_custom, Sequence) and not isinstance(raw_custom, (str, bytes)):
+        for index, item in enumerate(raw_custom):
+            if not isinstance(item, Mapping):
+                continue
+            start = str(item.get("start") or "").strip()
+            end = str(item.get("end") or "").strip()
+            if not start or not end:
+                continue
+            window_id = str(item.get("windowId") or f"custom.{index + 1}").strip()
+            label = str(item.get("label") or f"Custom {index + 1}").strip()
+            local_windows.append((window_id, label, start, end))
+    if has_legacy_local_windows:
+        for index, item in enumerate(existing_windows):
+            if not isinstance(item, Mapping):
+                continue
+            start = str(item.get("start") or item.get("startTime") or "").strip()
+            end = str(item.get("end") or item.get("endTime") or "").strip()
+            if not start or not end:
+                continue
+            window_id = str(item.get("windowId") or f"custom.{index + 1}").strip()
+            label = str(item.get("label") or f"Custom {index + 1}").strip()
+            local_windows.append((window_id, label, start, end))
+    # Already-canonical custom UTC windows survive a load/save cycle without
+    # storing local threshold clocks.
+    if isinstance(existing_windows, Sequence) and not isinstance(existing_windows, (str, bytes)):
+        known_ids = {window_id for window_id, *_ in local_windows}
+        for item in existing_windows:
+            if not isinstance(item, Mapping):
+                continue
+            window_id = str(item.get("windowId") or "").strip()
+            if not window_id.startswith("custom.") or window_id in known_ids:
+                continue
+            required = ("startUtcStandard", "endUtcStandard", "startUtcDaylight", "endUtcDaylight")
+            if all(str(item.get(key) or "").strip() for key in required):
+                local_windows.append((window_id, str(item.get("label") or window_id), "", ""))
+    windows: list[dict[str, str]] = []
+    existing_by_id = {
+        str(item.get("windowId") or ""): dict(item)
+        for item in (existing_windows or [])
+        if isinstance(item, Mapping)
+    }
+    for window_id, label, start, end in local_windows:
+        if not start or not end:
+            existing = existing_by_id[window_id]
+            windows.append({key: str(existing[key]) for key in ("windowId", "label", "startUtcStandard", "endUtcStandard", "startUtcDaylight", "endUtcDaylight")})
+            continue
+        try:
+            windows.append(
+                {
+                    "windowId": window_id,
+                    "label": label,
+                    "startUtcStandard": _utc_clock_for_local(start, timezone_name, daylight=False),
+                    "endUtcStandard": _utc_clock_for_local(end, timezone_name, daylight=False),
+                    "startUtcDaylight": _utc_clock_for_local(start, timezone_name, daylight=True),
+                    "endUtcDaylight": _utc_clock_for_local(end, timezone_name, daylight=True),
+                }
+            )
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"invalid trading window {label}: {start}-{end}") from exc
+    values.pop("customWindows", None)
+    values["timezone"] = timezone_name
+    values["sessions"] = sessions
+    values["windows"] = windows
+    return values
+
+
+def normalize_strategy_risk_rule_params(rule_type: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    if rule_type == "time_window_gate":
+        return normalize_time_window_gate_params(params)
+    return dict(params or {})
 _FUTURE_ASSET_CLASS_MARKERS = frozenset({"FUT", "FUTURE", "FUTURES", "FOP", "FUTOPT"})
 _STOCK_ASSET_CLASS_MARKERS = frozenset({"STK", "STOCK", "STOCKS", "EQUITY", "EQUITIES", "ETF"})
 _INDEX_FUTURE_ROOTS = frozenset({"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"})
@@ -752,6 +932,16 @@ def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationI
             params = rule.get("params") if isinstance(rule.get("params"), Mapping) else {}
             param_name = str(contract["requiredParam"])
             value = params.get(param_name)
+            if rule_type == "time_window_gate":
+                if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or not value:
+                    issues.append(
+                        SpecValidationIssue(
+                            severity="error",
+                            path=f"{path}.params.{param_name}",
+                            message="enabled time_window_gate requires at least one UTC trading window",
+                        )
+                    )
+                continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
                 issues.append(
                     SpecValidationIssue(

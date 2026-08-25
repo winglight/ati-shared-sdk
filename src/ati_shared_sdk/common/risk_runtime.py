@@ -638,17 +638,19 @@ def evaluate_feature_predicate_gate(rule_id: str, rule_type: str, scope: str, co
 
 def evaluate_reference_stop_distance_band(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     signal = context.get("signal") if isinstance(context.get("signal"), Mapping) else {}
-    reference_path = str(params.get("referencePath") or "signal.referenceLevels.structureExtreme")
+    reference_name = str(params.get("reference") or "structureExtreme").strip() or "structureExtreme"
+    reference_path = str(params.get("referencePath") or f"signal.referenceLevels.{reference_name}")
     reference = coerce_float(_path_get(context, reference_path))
     entry = coerce_float(signal.get("entryPrice") or signal.get("price"))
     side = str(signal.get("side") or "long").lower()
+    is_long = side in {"buy", "long"}
     tick_size = coerce_float(_path_get(context, "instrument.tickSize"), coerce_float(params.get("tickSize"), 0.25)) or 0.25
     buffer_ticks = coerce_float(params.get("bufferTicks"), 0.0) or 0.0
     atr = coerce_float(_path_get(context, "market.atr"))
     if reference is None or entry is None:
         return _runtime_decision(rule_id, rule_type, scope, allowed=False, action="BLOCK", reason="required stop reference or entry price is missing", metrics={"referencePath": reference_path, "reference": reference, "entryPrice": entry})
-    effective_stop = reference - buffer_ticks * tick_size if side == "long" else reference + buffer_ticks * tick_size
-    distance = entry - effective_stop if side == "long" else effective_stop - entry
+    effective_stop = reference - buffer_ticks * tick_size if is_long else reference + buffer_ticks * tick_size
+    distance = entry - effective_stop if is_long else effective_stop - entry
     min_points = coerce_float(params.get("minPoints"), 0.0) or 0.0
     max_points = coerce_float(params.get("maxPoints"))
     min_atr = coerce_float(params.get("minAtrMultiple"), 0.0) or 0.0
@@ -677,10 +679,12 @@ def evaluate_risk_budget_position_sizing(
     distance = coerce_float(_path_get(context, "risk.riskDistance")) or coerce_float(_path_get(context, "signal.riskDistance"))
     if distance is None:
         entry = coerce_float(signal.get("entryPrice") or signal.get("price"))
-        reference = coerce_float(_path_get(context, str(params.get("referencePath") or "signal.referenceLevels.structureExtreme")))
+        reference_name = str(params.get("reference") or "structureExtreme").strip() or "structureExtreme"
+        reference_path = str(params.get("referencePath") or f"signal.referenceLevels.{reference_name}")
+        reference = coerce_float(_path_get(context, reference_path))
         side = str(signal.get("side") or "long").lower()
         if entry is not None and reference is not None:
-            distance = entry - reference if side == "long" else reference - entry
+            distance = entry - reference if side in {"buy", "long"} else reference - entry
     point_value = coerce_float(_path_get(context, "instrument.pointValue")) or coerce_float(params.get("pointValue"))
     if point_value is None and point_value_resolver is not None:
         point_value = coerce_float(point_value_resolver(str(signal.get("symbol") or "")))
@@ -723,9 +727,18 @@ def evaluate_pending_order_reference_invalidation(rule_id: str, rule_type: str, 
 def evaluate_cooldown_after_realized_loss(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     last_loss = parse_dt(_path_get(context, "lifecycle.lastRealizedLossAt"))
     now = parse_dt(_path_get(context, "clock.timestamp")) or parse_dt(_path_get(context, "signal.timestamp"))
-    seconds = coerce_float(params.get("seconds"), 0.0) or 0.0
+    seconds = coerce_float(params.get("cooldownSeconds", params.get("seconds")), 0.0) or 0.0
+    if now is None:
+        return _runtime_decision(
+            rule_id,
+            rule_type,
+            scope,
+            allowed=False,
+            reason="realized-loss cooldown cannot be evaluated without a current timestamp",
+            metrics={"cooldownSeconds": seconds, "lastRealizedLossAt": timestamp_iso(last_loss)},
+        )
     remaining = max(seconds - (now - last_loss).total_seconds(), 0.0) if now and last_loss else 0.0
-    return _runtime_decision(rule_id, rule_type, scope, allowed=remaining <= 0, reason="realized-loss cooldown active" if remaining > 0 else "realized-loss cooldown passed", metrics={"remainingSeconds": remaining, "lastRealizedLossAt": timestamp_iso(last_loss)})
+    return _runtime_decision(rule_id, rule_type, scope, allowed=remaining <= 0, reason="realized-loss cooldown active" if remaining > 0 else "realized-loss cooldown passed", metrics={"cooldownSeconds": seconds, "remainingSeconds": remaining, "lastRealizedLossAt": timestamp_iso(last_loss)})
 
 
 def evaluate_period_loss_budget(rule_id: str, rule_type: str, scope: str, context: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
@@ -1756,13 +1769,13 @@ def evaluate_max_position_age_rule(
             "reason": "max position age not evaluated: age input or threshold unavailable",
             "metrics": {"positionAgeSeconds": current_age_seconds, "maxAgeSeconds": max_age_seconds},
         }
-    blocked = current_age_seconds > max_age_seconds
+    blocked = current_age_seconds >= max_age_seconds
     return {
         "ruleId": rule_id,
         "type": rule_type,
         "scope": scope,
         "decision": "block" if blocked else "allow",
-        "reason": f"position age {current_age_seconds:g}s exceeds max {max_age_seconds:g}s" if blocked else "max position age passed",
+        "reason": f"position age {current_age_seconds:g}s reaches max {max_age_seconds:g}s" if blocked else "max position age passed",
         "metrics": {"positionAgeSeconds": current_age_seconds, "maxAgeSeconds": max_age_seconds},
     }
 
@@ -1896,6 +1909,56 @@ def time_window_allows(signal: Mapping[str, Any], params: Mapping[str, Any]) -> 
     timestamp = parse_dt(signal.get("timestamp"))
     if timestamp is None:
         return False, {"reason": "missingTimestamp"}
+    canonical_windows = params.get("windows")
+    uses_canonical_utc_windows = (
+        isinstance(canonical_windows, Sequence)
+        and not isinstance(canonical_windows, (str, bytes, bytearray))
+        and (
+            not canonical_windows
+            or any(isinstance(item, Mapping) and "startUtcStandard" in item for item in canonical_windows)
+        )
+    )
+    if uses_canonical_utc_windows:
+        timezone_name = str(params.get("timezone") or "America/New_York").strip()
+        try:
+            local_timestamp = timestamp.astimezone(ZoneInfo(timezone_name))
+        except ZoneInfoNotFoundError:
+            return False, {"reason": "invalidTimezone", "timezone": timezone_name}
+        daylight = bool(local_timestamp.dst() and local_timestamp.dst() != timedelta(0))
+        utc_timestamp = timestamp.astimezone(UTC)
+        minutes = utc_timestamp.hour * 60 + utc_timestamp.minute
+        window_metrics: list[str] = []
+        for item in canonical_windows:
+            if not isinstance(item, Mapping):
+                continue
+            start_key = "startUtcDaylight" if daylight else "startUtcStandard"
+            end_key = "endUtcDaylight" if daylight else "endUtcStandard"
+            start = str(item.get(start_key) or "").strip()
+            end = str(item.get(end_key) or "").strip()
+            parsed = parse_time_window(start, end)
+            if parsed is None:
+                continue
+            start_minutes, end_minutes = parsed
+            label = str(item.get("label") or item.get("windowId") or f"{start}-{end}")
+            window_metrics.append(f"{label}:{start}-{end}Z")
+            matched = (
+                start_minutes <= minutes <= end_minutes
+                if start_minutes <= end_minutes
+                else minutes >= start_minutes or minutes <= end_minutes
+            )
+            if matched:
+                return True, {
+                    "timeUtc": utc_timestamp.time().isoformat(timespec="minutes"),
+                    "timezone": timezone_name,
+                    "daylightSaving": daylight,
+                    "matchedWindow": label,
+                }
+        return False, {
+            "timeUtc": utc_timestamp.time().isoformat(timespec="minutes"),
+            "timezone": timezone_name,
+            "daylightSaving": daylight,
+            "windowsUtc": window_metrics,
+        }
     windows = time_windows(params)
     if not windows:
         return True, {"time": timestamp.time().isoformat(timespec="minutes"), "windows": []}
