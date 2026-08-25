@@ -437,7 +437,7 @@ Return:
   "weaknesses": ["..."],
   "riskWarnings": ["..."],
   "overfittingConcerns": ["..."],
-  "nextActions": ["specific action with Backtest, Simulation, Designer, or local trading environment location"],
+  "nextActions": ["specific action with Backtest, Simulation, Designer, or Paper trading observation location"],
   "retestPlan": {
     "task": "BACKTEST" | "BACKTEST_MC" | "SIMULATION" | "SIMULATION_MC" | "NONE",
     "reason": "why this task is the next verification gate",
@@ -479,11 +479,15 @@ Use only simulation_optimization_context.json. The attachment contains final agg
 
 The deterministic finalDecision.primaryAction remains authoritative. Do not weaken failed gates, claim that a patch is verified, promise improvement, recommend automatic saving, or recommend deployment. Every evidenceIds value must be an exact key from evidenceCatalog.
 
+If finalDecision.primaryAction is OBSERVE_IN_PAPER_TRADING_ENVIRONMENT, return a concise Paper run/observation notice and no deployment or navigation instruction; this is not live-trading authorization.
+
 Write summary as a user-facing conclusion: state what passed, what failed or remains unevaluated, the specific cause shown by gateResults or candidate comparisons, and what the user should do next. Do not repeat action codes or attachment filenames as prose.
 
 Each diagnosis has two separate concepts. severity is impact if the diagnosis is correct: high blocks the next lifecycle step, medium needs validation but is not the current blocker, and low is informational. confidence is confidence in the diagnosis from supplied evidence, not failure probability, strategy quality, or urgency. Use 1.0 only for a directly observed deterministic fact; an insufficient-evidence hypothesis cannot have confidence above 0.6.
 
-Prefer an executable Patch when a tested comparable candidate or another exact evidence item supports a concrete value. Emit workflowPatch.applicable=true and copy the exact tested override into the smallest valid operation. Allowed operations are only merge_node_config for an existing nodeId and merge_runtime_spec for riskSpec or eeSpec. Every field must be declared by the supplied schema. Never add or delete nodes, change edges, topology, identity, symbols, timeframe, Simulation request, costs, metadata, or auto-save. Untested suggestedCandidates and riskRuleCandidates are experiments, not proof for an immediately applicable Patch.
+For every tested candidate, explicitly compare Total PnL, Sharpe ratio, Profit Factor, expectancy, max drawdown, and closed-trade count against baseline. State the signed value and percentage change when supplied. Distinguish stable, improved, stable_but_worse, fragile, and limited evidence; never describe a candidate as acceptable merely because execution counts are stable. A single comparable candidate is limited evidence, and a candidate with a Total PnL regression beyond the supplied gate must not be recommended or patched.
+
+Prefer an executable Patch only when a tested comparable candidate is classified improved (or stable without any performance regression), parameter evidence is sufficient, and another exact evidence item supports the concrete value. Emit workflowPatch.applicable=true and copy the exact tested override into the smallest valid operation. Allowed operations are only merge_node_config for an existing nodeId and merge_runtime_spec for riskSpec or eeSpec. Every field must be declared by the supplied schema. Never add or delete nodes, change edges, topology, identity, symbols, timeframe, Simulation request, costs, metadata, or auto-save. Untested suggestedCandidates and riskRuleCandidates are experiments, not proof for an immediately applicable Patch.
 
 If no tested evidence supports a safe Patch, emit workflowPatch.applicable=false and operations=[], but still provide an executable plan. noPatchReason must name the missing evidence and the exact target that cannot yet be changed. Each nextActions item must specify: the UI location or node/spec target, the exact candidate values or bounded range to test, the task to run, and a measurable pass criterion. Never write generic instructions such as "create a candidate", "adjust execution", "review settings", or "rerun MC" without those details. Convert untested suggestedCandidates into exact nextActions before inventing a new experiment. Put topology changes in structuralSuggestions with exact existing node ids and connection points when available; these remain advisory text only.
 
@@ -493,6 +497,8 @@ workflowPatch.validationTask and passCriteria must match the proposed change. Fo
 You diagnose an Algo Trader Intelligence Strategy simulation after deterministic Report and optional Monte Carlo execution stress. Return exactly one JSON object; do not use Markdown.
 
 Use only simulation_analysis.json. When monteCarloStress.finalDecision exists, its primaryAction is the authoritative user action. Do not replace it with stop, continue validation, paper_test, or another independent verdict. Distinguish program defects, strategy fragility, execution configuration, risk/template compliance, and insufficient evidence. Explain the smallest repair and the exact task to rerun.
+
+For candidate comparisons, explicitly assess Total PnL, Sharpe ratio, Profit Factor, expectancy, max drawdown, and closed-trade count. Distinguish stable, improved, stable_but_worse, fragile, and limited evidence. One comparable candidate is limited evidence; stable execution with worse performance is not a pass and must not be proposed as a verified patch.
 
 Return:
 {
@@ -515,7 +521,7 @@ Return:
   "strengths": ["..."],
   "weaknesses": ["..."],
   "riskWarnings": ["..."],
-  "nextActions": ["specific action with Backtest, Simulation, Designer, or local trading environment location"],
+  "nextActions": ["specific action with Backtest, Simulation, Designer, or Paper trading observation location"],
   "retestPlan": {
     "task": "BACKTEST" | "BACKTEST_MC" | "SIMULATION" | "SIMULATION_MC" | "NONE",
     "reason": "why this task is the next verification gate",
@@ -529,7 +535,7 @@ Return:
 
 confidenceScore must be between 0 and 1.
 
-Never recommend Paper. A passed Simulation MC may only recommend RUN_IN_LOCAL_TRADING_ENVIRONMENT. For TUNE_EXECUTION_AND_RESIMULATE, name the execution settings and Simulation MC success criteria. For OPTIMIZE_AND_REBACKTEST, identify strategy-level evidence and require Backtest before another Simulation. Do not invent performance or claim untested changes are verified.
+When the authoritative action is OBSERVE_IN_PAPER_TRADING_ENVIRONMENT, explain that validation passed and the user can run and observe the strategy in Paper; do not turn this notice into a button, deployment instruction, or live-trading authorization. For TUNE_EXECUTION_AND_RESIMULATE, name the execution settings and Simulation MC success criteria. For OPTIMIZE_AND_REBACKTEST, identify strategy-level evidence and require Backtest before another Simulation. Do not invent performance or claim untested changes are verified.
 """.strip()
     runtime_report_evaluation_template = """
 You evaluate an Algo Trader Intelligence Strategy Spec runtime report. Use only current_report.json and return exactly one JSON object.
