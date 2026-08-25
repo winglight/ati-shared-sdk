@@ -15,6 +15,13 @@ WORKFLOW_GENERATION_MODULE = "agents_strategy_studio_v2_workflow_generation"
 WORKFLOW_GENERATION_TEMPLATE_ID = "agents-strategy-studio-v2-workflow-generation-default"
 WORKFLOW_GENERATION_CONTRACT_VERSION = WORKFLOW_LLM_CONTRACT_VERSION
 
+_EXIT_SEMANTIC_ALIASES = {
+    # Early Strategy Audit recovery payloads used this narrower label for the
+    # same close-only reverse-signal behavior. Runtime execution has one
+    # canonical semantic, so normalize the alias before strict compilation.
+    "reverse_signal.close": "reverse_signal.reduce_then_close",
+}
+
 
 def strategy_v3_workflow_runtime_defaults() -> dict[str, Any]:
     """Return the one canonical safe baseline used when generation omits a SPEC."""
@@ -123,20 +130,10 @@ def _exit_layer(semantic: str) -> str:
 
 
 def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
-    """Migrate the known legacy flat EE rule shape without inventing semantics."""
+    """Migrate known EE shapes and aliases without inventing semantics."""
 
     payload = copy.deepcopy(dict(value))
     rules = payload.get("rules")
-    legacy = (
-        payload.get("schemaVersion") != "strategy-exit-lifecycle.v3"
-        or "enabled" in payload
-        or any(
-            isinstance(item, Mapping) and ("type" in item or "params" in item)
-            for item in rules or []
-        )
-    )
-    if not legacy:
-        return payload
     if not isinstance(rules, list):
         raise ValueError("Legacy eeSpec.rules must be an array before migration to strategy-exit-lifecycle.v3.")
 
@@ -147,6 +144,7 @@ def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
         rule = dict(item)
         raw_type = str(rule.get("semantic") or rule.get("type") or "").strip()
         semantic = raw_type if "." in raw_type else resolve_ee_rule_semantic(raw_type, rule.get("params"))
+        semantic = _EXIT_SEMANTIC_ALIASES.get(semantic, semantic)
         if not semantic:
             raise ValueError(
                 f"Legacy eeSpec.rules[{index}] cannot be migrated because its executable semantic is unknown."
