@@ -70,6 +70,30 @@ def test_known_legacy_exit_shape_is_migrated_before_validation() -> None:
     }
 
 
+def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    generated = deepcopy(defaults)
+    generated["specLayeringMode"] = "strategy_v3"
+    generated["runtimeSpecs"]["eeSpec"] = {
+        "schemaVersion": "strategy-exit-lifecycle.v3",
+        "rules": [
+            {
+                "ruleId": "source-exit",
+                "layer": "state",
+                "semantic": "reverse_signal.close",
+                "enabled": True,
+                "triggerParams": {"policy": "close_only"},
+            }
+        ],
+    }
+
+    workflow = materialize_strategy_v3_runtime_specs(generated, defaults=defaults)
+
+    assert workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["semantic"] == (
+        "reverse_signal.reduce_then_close"
+    )
+
+
 def test_invalid_generated_spec_is_not_silently_replaced() -> None:
     defaults = strategy_v3_workflow_runtime_defaults()
 
