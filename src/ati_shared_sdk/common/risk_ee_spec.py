@@ -46,6 +46,43 @@ _EE_RULES: dict[str, dict[str, Any]] = {
 }
 
 _RISK_RULES: set[str] = set(SUPPORTED_RUNTIME_RISK_RULE_TYPES)
+STRATEGY_RISK_RULE_CONTRACTS: dict[str, dict[str, Any]] = {
+    "daily_trade_limit": {
+        "group": "preEntry",
+        "subjectScope": "strategy_portfolio",
+        "phase": "pre_trade",
+        "params": {"maxTradesPerDay": 5},
+        "requiredParam": "maxTradesPerDay",
+    },
+    "max_order_quantity": {
+        "group": "order",
+        "subjectScope": "order_intent",
+        "phase": "pre_trade",
+        "params": {"maxQuantity": 1},
+        "requiredParam": "maxQuantity",
+    },
+    "max_notional": {
+        "group": "order",
+        "subjectScope": "order_intent",
+        "phase": "pre_trade",
+        "params": {"maxNotional": 10000},
+        "requiredParam": "maxNotional",
+    },
+    "max_risk_per_trade": {
+        "group": "order",
+        "subjectScope": "order_intent",
+        "phase": "pre_trade",
+        "params": {"maxRiskPerTrade": 100},
+        "requiredParam": "maxRiskPerTrade",
+    },
+    "max_symbol_position": {
+        "group": "position",
+        "subjectScope": "position_group",
+        "phase": "pre_trade",
+        "params": {"maxSymbolPosition": 100},
+        "requiredParam": "maxSymbolPosition",
+    },
+}
 _FUTURE_ASSET_CLASS_MARKERS = frozenset({"FUT", "FUTURE", "FUTURES", "FOP", "FUTOPT"})
 _STOCK_ASSET_CLASS_MARKERS = frozenset({"STK", "STOCK", "STOCKS", "EQUITY", "EQUITIES", "ETF"})
 _INDEX_FUTURE_ROOTS = frozenset({"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"})
@@ -260,6 +297,18 @@ def get_risk_rule_registry() -> set[str]:
     return set(_RISK_RULES)
 
 
+def get_strategy_risk_rule_registry() -> dict[str, dict[str, Any]]:
+    """Return the Risk Spec settings that Studio can execute end to end."""
+
+    return {
+        rule_type: {
+            **metadata,
+            "params": dict(metadata["params"]),
+        }
+        for rule_type, metadata in STRATEGY_RISK_RULE_CONTRACTS.items()
+    }
+
+
 def resolve_default_max_symbol_position(*, asset_class: str | None = None, symbols: list[str] | None = None) -> int:
     normalized_asset_class = str(asset_class or "").strip().upper()
     asset_tokens = {item for item in normalized_asset_class.replace("-", "_").replace("/", "_").split("_") if item}
@@ -303,20 +352,6 @@ def build_minimal_risk_management_spec(
                     "enabled": True,
                     "params": {"maxTradesPerDay": 5},
                 },
-                {
-                    "ruleId": "market_close_protection",
-                    "type": "market_close_protection",
-                    "enabled": False,
-                    "params": {
-                        "sessions": [],
-                        "timezone": "",
-                        "marketCloseTime": "",
-                        "marketReopenTime": "",
-                        "noEntryBeforeCloseMinutes": 60,
-                        "forceCloseBeforeCloseMinutes": 30,
-                        "forceClosePosition": True,
-                    },
-                }
             ],
             "order": [
                 {
@@ -701,6 +736,30 @@ def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationI
                 issues.append(SpecValidationIssue(severity="error", path=path, message="risk rule requires type"))
             elif rule_type not in _RISK_RULES:
                 issues.append(SpecValidationIssue(severity="error", path=path, message=f"unsupported risk rule: {rule_type}"))
+            contract = STRATEGY_RISK_RULE_CONTRACTS.get(rule_type)
+            if contract is None:
+                continue
+            if group != contract["group"]:
+                issues.append(
+                    SpecValidationIssue(
+                        severity="error",
+                        path=path,
+                        message=f"{rule_type} must be configured in risk group {contract['group']}",
+                    )
+                )
+            if rule.get("enabled") is False:
+                continue
+            params = rule.get("params") if isinstance(rule.get("params"), Mapping) else {}
+            param_name = str(contract["requiredParam"])
+            value = params.get(param_name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+                issues.append(
+                    SpecValidationIssue(
+                        severity="error",
+                        path=f"{path}.params.{param_name}",
+                        message=f"enabled {rule_type} requires a positive {param_name}",
+                    )
+                )
 
 
 def _validate_exit_engine_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:

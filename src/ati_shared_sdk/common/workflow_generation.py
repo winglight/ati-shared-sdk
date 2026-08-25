@@ -53,7 +53,7 @@ def strategy_v3_workflow_runtime_defaults() -> dict[str, Any]:
                         "ruleId": "max_symbol_position",
                         "ruleType": "max_symbol_position",
                         "subjectScope": "position_group",
-                        "phase": "continuous",
+                        "phase": "pre_trade",
                         "action": "block",
                         "hardConstraint": True,
                         "params": {"maxSymbolPosition": 2},
