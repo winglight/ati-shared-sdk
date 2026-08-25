@@ -6,7 +6,7 @@ import copy
 from typing import Any, Mapping
 
 from .schemas.strategy_spec import ExitEngineSpec
-from .risk_ee_spec import require_executable_exit_engine_spec
+from .risk_ee_spec import normalize_strategy_risk_rule_params, require_executable_exit_engine_spec
 
 
 _EE_TYPES_BY_SEMANTIC = {
@@ -81,7 +81,10 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
                 "enabled": True,
                 "action": row.get("action", "block"),
                 "hardConstraint": row.get("hardConstraint", True),
-                "params": copy.deepcopy(dict(row.get("params") or {})),
+                "params": normalize_strategy_risk_rule_params(
+                    str(row.get("ruleType") or ""),
+                    copy.deepcopy(dict(row.get("params") or {})),
+                ),
             }
         )
     return {"schemaVersion": "strategy-risk-runtime.v3", "enabled": True, "rules": groups}
