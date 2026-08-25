@@ -125,7 +125,15 @@ def test_negative_expectancy_lower_bound_fails_even_when_drawdown_and_ruin_are_l
     assert report.compare_metrics["expectancyCiLow"] < 0
 
 
-def _simulation_input_set() -> MonteCarloInputSet:
+def _simulation_input_set(*, comparisons: list[dict[str, object]] | None = None) -> MonteCarloInputSet:
+    baseline_metrics = {
+        "totalPnl": 11370.02,
+        "sharpeRatio": 5.98,
+        "profitFactor": 2.35,
+        "expectancy": 23.30,
+        "maxDrawdown": 325.72,
+        "closedTrades": 488,
+    }
     return MonteCarloInputSet.model_validate(
         {
             "sourceType": "studio_simulation",
@@ -145,6 +153,12 @@ def _simulation_input_set() -> MonteCarloInputSet:
                 }
                 for _ in range(100)
             ],
+            "simulationReport": {
+                "signalDiagnostics": {
+                    "baseline": {"tradeMetrics": baseline_metrics},
+                    "candidateComparisons": comparisons or [],
+                }
+            },
         }
     )
 
@@ -185,3 +199,56 @@ def test_simulation_stress_fails_only_an_explicit_cost_gate() -> None:
         item for item in report.recommendations if item["type"] == "execution_readiness"
     )
     assert recommendation["details"]["gateResults"] == execution["gateResults"]
+
+
+def test_single_candidate_with_seven_percent_pnl_regression_does_not_pass() -> None:
+    report = run_monte_carlo(
+        analysis_id="mc_sim_regressive_candidate",
+        input_set=_simulation_input_set(
+            comparisons=[
+                {
+                    "experimentId": "tighter_ee",
+                    "comparable": True,
+                    "totalPnl": 10574.00,
+                    "sharpeRatio": 5.90,
+                    "profitFactor": 2.30,
+                    "expectancy": 21.32,
+                    "maxDrawdown": 330.0,
+                    "closedTrades": 496,
+                }
+            ]
+        ),
+        config=MonteCarloAnalysisConfig(),
+    )
+    parameter = report.model_dump(mode="json", by_alias=True)["parameterFragility"]
+
+    assert parameter["status"] == "stable_but_worse"
+    assert parameter["evidenceStatus"] == "limited"
+    assert parameter["performanceGateResults"][0]["regressedMetrics"] == ["totalPnl"]
+    assert report.verdict == "failed"
+
+
+def test_two_comparable_improving_candidates_can_pass_parameter_stability() -> None:
+    candidates = [
+        {
+            "experimentId": candidate_id,
+            "comparable": True,
+            "totalPnl": total_pnl,
+            "sharpeRatio": 6.35,
+            "profitFactor": 2.50,
+            "expectancy": 24.8,
+            "maxDrawdown": 285.0,
+            "closedTrades": 490,
+        }
+        for candidate_id, total_pnl in (("candidate_a", 12100.0), ("candidate_b", 11980.0))
+    ]
+    report = run_monte_carlo(
+        analysis_id="mc_sim_improved_candidates",
+        input_set=_simulation_input_set(comparisons=candidates),
+        config=MonteCarloAnalysisConfig(),
+    )
+    parameter = report.model_dump(mode="json", by_alias=True)["parameterFragility"]
+
+    assert parameter["status"] == "improved"
+    assert parameter["evidenceStatus"] == "sufficient"
+    assert report.verdict == "passed"

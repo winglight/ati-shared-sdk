@@ -14,7 +14,7 @@ from .metrics import max_drawdown_pct_from_pnls, percentile_rank, profit_factor,
 from .recommendations import position_sizing_recommendation
 from .schemas import MonteCarloAnalysisConfig, MonteCarloInputSet, MonteCarloReport
 
-ALGORITHM_VERSION = "mc.v4"
+ALGORITHM_VERSION = "mc.v5"
 _MAX_EXPLICIT_QUANTITY_CANDIDATES = 64
 _DEFAULT_QUANTITY_MULTIPLIERS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
@@ -577,9 +577,11 @@ def _run_simulation_stress(
     worst_scenario = execution_stress.get("worstScenario") if isinstance(execution_stress.get("worstScenario"), dict) else {}
     worst_fill = float(worst_scenario.get("fillProbability") or baseline["avgFillProbability"])
     worst_slippage = float(worst_scenario.get("expectedSlippage") or baseline["avgExpectedSlippage"])
-    if execution_stress.get("status") == "fragile" or parameter_fragility.get("status") == "fragile":
+    parameter_status = str(parameter_fragility.get("status") or "not_evaluated")
+    evidence_status = str(parameter_fragility.get("evidenceStatus") or "limited")
+    if execution_stress.get("status") == "fragile" or parameter_status in {"fragile", "stable_but_worse"}:
         verdict = "failed"
-    elif parameter_fragility.get("status") != "stable":
+    elif parameter_status not in {"stable", "improved"} or evidence_status != "sufficient":
         verdict = "insufficient_evidence"
     else:
         verdict = "passed"
@@ -608,12 +610,25 @@ def _run_simulation_stress(
                 "details": {"candidates": risk_rule_stress.get("candidates")},
             }
         )
-    if parameter_fragility.get("status") == "fragile":
+    if parameter_status in {"fragile", "stable_but_worse"}:
         recommendations.append(
             {
                 "type": "parameter_fragility",
+                "severity": "high" if parameter_status == "fragile" else "medium",
+                "title": (
+                    "Reject regressive candidates and revise the strategy before another validation run"
+                    if parameter_status == "stable_but_worse"
+                    else "Run narrower parameter candidates before continuing paper observation"
+                ),
+                "details": parameter_fragility,
+            }
+        )
+    elif evidence_status != "sufficient":
+        recommendations.append(
+            {
+                "type": "parameter_evidence",
                 "severity": "medium",
-                "title": "Run narrower parameter candidates before continuing paper/live observation",
+                "title": "Run at least two comparable parameter candidates before passing stability",
                 "details": parameter_fragility,
             }
         )
@@ -939,6 +954,7 @@ def _simulation_parameter_fragility(
     if not isinstance(comparisons, list) or not comparisons:
         return {
             "status": "not_evaluated",
+            "evidenceStatus": "missing",
             "reason": "No simulation candidate comparisons are available.",
             "eventMetrics": event_metrics,
         }
@@ -946,26 +962,125 @@ def _simulation_parameter_fragility(
     max_slippage_delta = 0.0
     max_flip_delta = 0.0
     candidate_count = 0
+    comparable_count = 0
+    severe_regressions: list[dict[str, Any]] = []
+    regressions: list[dict[str, Any]] = []
+    improvements: list[dict[str, Any]] = []
+    performance_results: list[dict[str, Any]] = []
+    baseline = diagnostics.get("baseline") if isinstance(diagnostics, dict) else {}
+    baseline_trades = baseline.get("tradeMetrics") if isinstance(baseline, dict) else {}
+    thresholds = {
+        "pnlRegression": -0.05,
+        "sharpeRegression": -0.10,
+        "profitFactorRegression": -0.10,
+        "expectancyRegression": -0.10,
+        "drawdownRegression": 0.20,
+        "tradeCountRegression": -0.10,
+        "severePnlRegression": -0.20,
+        "severeQualityRegression": -0.20,
+        "severeDrawdownRegression": 0.50,
+        "severeTradeCountRegression": -0.25,
+        "meaningfulImprovement": 0.05,
+        "meaningfulDrawdownImprovement": -0.10,
+        "minimumComparableCandidates": 2,
+    }
     for item in comparisons:
         if not isinstance(item, dict):
             continue
         candidate_count += 1
+        if item.get("comparable") is False:
+            continue
+        comparable_count += 1
         max_signal_delta = max(max_signal_delta, abs(_float(item.get("avgSignalsPerDayDelta"), 0.0)))
         max_slippage_delta = max(max_slippage_delta, abs(_float(item.get("avgExpectedSlippageDelta"), 0.0)))
         max_flip_delta = max(max_flip_delta, abs(_float(item.get("trendFlipRateDelta"), 0.0)))
-    fragile = (
+
+        def relative(metric: str, explicit: str) -> float:
+            if item.get(explicit) is not None:
+                return _float(item.get(explicit), 0.0)
+            baseline_value = _float(baseline_trades.get(metric), 0.0) if isinstance(baseline_trades, dict) else 0.0
+            candidate_value = _float(item.get(metric), baseline_value)
+            return (candidate_value - baseline_value) / max(abs(baseline_value), 1e-9)
+
+        deltas = {
+            "totalPnl": relative("totalPnl", "totalPnlRelativeDelta"),
+            "sharpeRatio": relative("sharpeRatio", "sharpeRatioRelativeDelta"),
+            "profitFactor": relative("profitFactor", "profitFactorRelativeDelta"),
+            "expectancy": relative("expectancy", "expectancyRelativeDelta"),
+            "maxDrawdown": relative("maxDrawdown", "maxDrawdownRelativeDelta"),
+            "closedTrades": relative("closedTrades", "closedTradesRelativeDelta"),
+        }
+        severe_metrics = [
+            name for name, value in deltas.items()
+            if (
+                (name == "totalPnl" and value < thresholds["severePnlRegression"])
+                or (name in {"sharpeRatio", "profitFactor", "expectancy"} and value < thresholds["severeQualityRegression"])
+                or (name == "maxDrawdown" and value > thresholds["severeDrawdownRegression"])
+                or (name == "closedTrades" and value < thresholds["severeTradeCountRegression"])
+            )
+        ]
+        regressed_metrics = [
+            name for name, value in deltas.items()
+            if (
+                (name == "totalPnl" and value < thresholds["pnlRegression"])
+                or (name == "sharpeRatio" and value < thresholds["sharpeRegression"])
+                or (name == "profitFactor" and value < thresholds["profitFactorRegression"])
+                or (name == "expectancy" and value < thresholds["expectancyRegression"])
+                or (name == "maxDrawdown" and value > thresholds["drawdownRegression"])
+                or (name == "closedTrades" and value < thresholds["tradeCountRegression"])
+            )
+        ]
+        improved_metrics = [
+            name for name, value in deltas.items()
+            if (
+                (name in {"totalPnl", "sharpeRatio", "profitFactor", "expectancy"} and value > thresholds["meaningfulImprovement"])
+                or (name == "maxDrawdown" and value < thresholds["meaningfulDrawdownImprovement"])
+            )
+        ]
+        result = {
+            "experimentId": item.get("experimentId"),
+            "label": item.get("label"),
+            "relativeDeltas": {name: round(value, 6) for name, value in deltas.items()},
+            "regressedMetrics": regressed_metrics,
+            "improvedMetrics": improved_metrics,
+            "outcome": "fragile" if severe_metrics else "worse" if regressed_metrics else "improved" if improved_metrics else "stable",
+        }
+        performance_results.append(result)
+        if severe_metrics:
+            severe_regressions.append(result)
+        elif regressed_metrics:
+            regressions.append(result)
+        elif improved_metrics:
+            improvements.append(result)
+
+    operational_fragile = (
         max_signal_delta >= 3.0
         or max_slippage_delta >= 2.0
         or max_flip_delta >= 0.25
         or event_metrics.get("riskBlockRate", 0.0) >= 0.25
         or event_metrics.get("orderRejectRate", 0.0) >= 0.15
     )
+    if comparable_count == 0:
+        status = "not_evaluated"
+    elif operational_fragile or severe_regressions:
+        status = "fragile"
+    elif regressions:
+        status = "stable_but_worse"
+    elif improvements:
+        status = "improved"
+    else:
+        status = "stable"
+    evidence_status = "sufficient" if comparable_count >= thresholds["minimumComparableCandidates"] else "limited"
     return {
-        "status": "fragile" if fragile else "stable",
+        "status": status,
+        "evidenceStatus": evidence_status,
         "candidateCount": candidate_count,
+        "comparableCandidateCount": comparable_count,
         "maxAvgSignalsPerDayDelta": round(max_signal_delta, 4),
         "maxExpectedSlippageDelta": round(max_slippage_delta, 4),
         "maxTrendFlipRateDelta": round(max_flip_delta, 4),
+        "performanceGateResults": performance_results,
+        "thresholds": thresholds,
         "eventMetrics": event_metrics,
     }
 
