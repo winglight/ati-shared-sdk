@@ -65,6 +65,10 @@ def _legacy_risk_rule_type(rule: Mapping[str, Any]) -> str:
     canonical_by_token = {_risk_token(key): key for key in registry}
     if token in canonical_by_token:
         return canonical_by_token[token]
+    if all(marker in token for marker in ("symbol", "position", "quantity")) and (
+        "single" in token or "max" in token
+    ):
+        return "max_symbol_position"
     if token == "quantitylessthan":
         hint = _risk_token(
             " ".join(

@@ -108,6 +108,35 @@ def test_known_legacy_risk_shape_is_migrated_before_validation() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "legacy_type",
+    ["position.single_symbol_quantity", "single_symbol_position_quantity"],
+)
+def test_single_symbol_position_quantity_aliases_are_migrated(legacy_type: str) -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "riskSpec": {
+                    "enabled": True,
+                    "rules": [{
+                        "ruleId": "single_position",
+                        "type": legacy_type,
+                        "params": {"quantityLessThan": 1},
+                    }],
+                }
+            },
+        },
+        defaults=defaults,
+    )
+
+    assert workflow["runtimeSpecs"]["riskSpec"]["rules"][0]["ruleType"] == "max_symbol_position"
+    assert workflow["runtimeSpecs"]["riskSpec"]["rules"][0]["params"] == {
+        "maxSymbolPosition": 1
+    }
+
+
 def test_unknown_legacy_risk_shape_is_not_silently_replaced() -> None:
     defaults = strategy_v3_workflow_runtime_defaults()
 
@@ -153,6 +182,46 @@ def test_non_equivalent_legacy_risk_rule_uses_safe_defaults_with_warning() -> No
         "Omitted non-executable legacy risk rule order_risk.max_account_risk: "
         "no semantics-preserving Strategy Risk V3 mapping exists."
     ]
+
+
+def test_mixed_legacy_risk_output_keeps_executable_rule_and_records_omissions() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "riskSpec": {
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "ruleId": "single_position",
+                            "type": "single_symbol_position_quantity",
+                            "params": {"quantityLessThan": 1},
+                        },
+                        {
+                            "ruleId": "minimum_quantity",
+                            "type": "order.quantity_minimum",
+                            "params": {"minimumQuantity": 1},
+                        },
+                        {
+                            "ruleId": "percent_risk",
+                            "type": "order.risk_percent_equity",
+                            "params": {"riskFraction": 0.01},
+                        },
+                    ],
+                }
+            },
+        },
+        defaults=defaults,
+    )
+
+    assert [
+        item["ruleType"] for item in workflow["runtimeSpecs"]["riskSpec"]["rules"]
+    ] == ["max_symbol_position"]
+    warnings = workflow["metadata"]["workflowGenerationMigrationWarnings"]
+    assert len(warnings) == 2
+    assert "order.quantity_minimum" in warnings[0]
+    assert "order.risk_percent_equity" in warnings[1]
 
 
 def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:
