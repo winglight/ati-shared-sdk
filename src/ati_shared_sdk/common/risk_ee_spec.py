@@ -517,6 +517,152 @@ def get_strategy_risk_rule_registry() -> dict[str, dict[str, Any]]:
     }
 
 
+def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
+    """Build the authoritative Strategy Risk V3 schema used by LLM prompts.
+
+    Studio's settings catalog and every Workflow generator must describe the
+    same rule identifiers, bindings, and parameter names.  Keeping the schema
+    beside the executable registry prevents prompt-only aliases such as
+    ``max_open_positions`` from being mistaken for the single-symbol quantity
+    limit ``max_symbol_position``.
+    """
+
+    registry = get_strategy_risk_rule_registry()
+    utc_clock = {
+        "type": "string",
+        "pattern": r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+        "description": "Recurring UTC HH:MM clock; never save a local clock here.",
+    }
+    utc_window_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "windowId",
+            "label",
+            "startUtcStandard",
+            "endUtcStandard",
+            "startUtcDaylight",
+            "endUtcDaylight",
+        ],
+        "properties": {
+            "windowId": {"type": "string", "minLength": 1},
+            "label": {"type": "string", "minLength": 1},
+            "startUtcStandard": dict(utc_clock),
+            "endUtcStandard": dict(utc_clock),
+            "startUtcDaylight": dict(utc_clock),
+            "endUtcDaylight": dict(utc_clock),
+        },
+    }
+    param_schemas: dict[str, dict[str, Any]] = {}
+    for rule_type, metadata in registry.items():
+        required_param = str(metadata["requiredParam"])
+        if rule_type == "time_window_gate":
+            param_schemas[rule_type] = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["timezone", "sessions", "windows"],
+                "properties": {
+                    "timezone": {"type": "string", "default": "America/New_York"},
+                    "sessions": {
+                        "type": "array",
+                        "uniqueItems": True,
+                        "items": {"type": "string", "enum": ["RTH", "ETH"]},
+                    },
+                    "windows": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": utc_window_schema,
+                    },
+                },
+            }
+        else:
+            param_schemas[rule_type] = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [required_param],
+                "properties": {
+                    required_param: {"type": "number", "exclusiveMinimum": 0},
+                },
+            }
+
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schemaVersion", "rules"],
+        "properties": {
+            "schemaVersion": {
+                "type": "string",
+                "const": "strategy-risk-overlay.v3",
+            },
+            "rules": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "ruleId",
+                        "ruleType",
+                        "subjectScope",
+                        "phase",
+                        "action",
+                        "hardConstraint",
+                        "params",
+                    ],
+                    "properties": {
+                        "ruleId": {"type": "string", "minLength": 1},
+                        "ruleType": {
+                            "type": "string",
+                            "enum": sorted(registry),
+                        },
+                        "subjectScope": {
+                            "type": "string",
+                            "enum": [
+                                "strategy_portfolio",
+                                "position_group",
+                                "order_intent",
+                            ],
+                        },
+                        "phase": {
+                            "type": "string",
+                            "enum": [
+                                "pre_trade",
+                                "pending_order",
+                                "post_fill",
+                                "continuous",
+                                "exit",
+                                "scheduled",
+                                "recovery",
+                            ],
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["allow", "degrade", "block", "halt", "mitigate"],
+                        },
+                        "hardConstraint": {"type": "boolean"},
+                        "params": {"type": "object"},
+                    },
+                    "allOf": [
+                        {
+                            "if": {
+                                "properties": {"ruleType": {"const": rule_type}},
+                                "required": ["ruleType"],
+                            },
+                            "then": {
+                                "properties": {
+                                    "subjectScope": {"const": metadata["subjectScope"]},
+                                    "phase": {"const": metadata["phase"]},
+                                    "params": param_schemas[rule_type],
+                                }
+                            },
+                        }
+                        for rule_type, metadata in sorted(registry.items())
+                    ],
+                },
+            },
+        },
+    }
+
+
 @dataclass(slots=True, frozen=True)
 class StrategyRiskTemplate:
     template_id: str

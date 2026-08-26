@@ -40,7 +40,6 @@ _RISK_RULE_TYPE_ALIASES = {
     "riskpertrade": "max_risk_per_trade",
     "maxsymbolposition": "max_symbol_position",
     "positionsinglesymbolquantity": "max_symbol_position",
-    "singleopenposition": "max_symbol_position",
     "maxpositionage": "max_position_age",
     "maxunrealizedloss": "max_unrealized_loss",
 }
@@ -127,15 +126,6 @@ def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, An
                     if key != required_param and _risk_token(key) == _risk_token(alias):
                         params.pop(key, None)
                 break
-    if (
-        rule_type == "max_symbol_position"
-        and required_param not in params
-        and "single" in _risk_token(rule.get("ruleType") or rule.get("type"))
-        and params.get("allowPyramiding") is False
-    ):
-        # The legacy rule explicitly means one open position for the symbol;
-        # allowPyramiding=false confirms the otherwise omitted numeric bound.
-        params = {"maxSymbolPosition": 1}
     params = normalize_strategy_risk_rule_params(rule_type, params)
     required_value = params.get(required_param)
     if rule_type == "time_window_gate":

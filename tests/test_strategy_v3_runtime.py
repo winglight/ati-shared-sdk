@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
 
 
@@ -68,3 +70,43 @@ def test_compile_strategy_v3_risk_maps_pre_trade_position_limits() -> None:
             "params": {"maxSymbolPosition": 1},
         }
     ]
+
+
+def test_compile_strategy_v3_risk_rejects_portfolio_count_as_symbol_quantity() -> None:
+    with pytest.raises(ValueError, match="Unsupported Strategy Risk V3 ruleType: max_open_positions"):
+        compile_strategy_v3_risk(
+            {
+                "schemaVersion": "strategy-risk-overlay.v3",
+                "rules": [
+                    {
+                        "ruleId": "one-open-position",
+                        "ruleType": "max_open_positions",
+                        "subjectScope": "strategy_portfolio",
+                        "phase": "pre_trade",
+                        "action": "block",
+                        "hardConstraint": True,
+                        "params": {"maxOpenPositions": 1},
+                    }
+                ],
+            }
+        )
+
+
+def test_compile_strategy_v3_risk_requires_max_symbol_position_parameter_name() -> None:
+    with pytest.raises(ValueError, match="requires positive params.maxSymbolPosition"):
+        compile_strategy_v3_risk(
+            {
+                "schemaVersion": "strategy-risk-overlay.v3",
+                "rules": [
+                    {
+                        "ruleId": "max-symbol-position",
+                        "ruleType": "max_symbol_position",
+                        "subjectScope": "position_group",
+                        "phase": "pre_trade",
+                        "action": "block",
+                        "hardConstraint": True,
+                        "params": {"maxOpenPositions": 1},
+                    }
+                ],
+            }
+        )
