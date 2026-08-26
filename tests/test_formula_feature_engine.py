@@ -108,6 +108,24 @@ def test_floor_and_ceil_materialize_fixed_absolute_price_grids() -> None:
     assert {"floor", "ceil"} <= {item["name"] for item in contract["functions"]}
 
 
+def test_bar_index_is_a_causal_formula_field_and_is_materialized_for_each_row() -> None:
+    result = evaluate_formula_features(
+        [{"close": 100.0} for _ in range(51)],
+        {"derivedFeatures": {"hasWarmup": "barIndex >= 49"}},
+    )
+
+    assert result[48]["barIndex"] == 48
+    assert result[48]["hasWarmup"] is False
+    assert result[49]["barIndex"] == 49
+    assert result[49]["hasWarmup"] is True
+    analysis = analyze_formula_feature({}, "hasWarmup", "barIndex >= 49")
+    assert analysis["outputType"] == "boolean"
+    assert any(
+        field["name"] == "barIndex"
+        for field in get_formula_feature_dsl_contract()["fields"]
+    )
+
+
 def test_complete_rolling_window_functions_replace_manual_history_expansion() -> None:
     rows = [{"close": value} for value in (1.0, 2.0, 3.0, 4.0, 5.0)]
     result = evaluate_formula_features(
