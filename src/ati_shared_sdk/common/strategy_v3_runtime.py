@@ -67,6 +67,10 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
             scope = "pendingOrder"
         elif phase == "continuous" and subject == "position_group":
             scope = "position"
+        elif phase == "pre_trade" and subject == "position_group":
+            # Position limits are evaluated against the current position before
+            # accepting a new order, but execute in the legacy position group.
+            scope = "position"
         elif subject == "strategy_portfolio":
             scope = "preEntry" if phase == "pre_trade" else "position"
         else:

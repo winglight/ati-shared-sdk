@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Mapping
 from typing import Any
 
-from .risk_ee_spec import resolve_ee_rule_semantic
+from .risk_ee_spec import (
+    get_strategy_risk_rule_registry,
+    normalize_strategy_risk_rule_params,
+    resolve_ee_rule_semantic,
+)
 from .spec_layering import validate_strategy_v3_specs
 from .workflow_runtime.llm_contract import WORKFLOW_LLM_CONTRACT_VERSION
 
@@ -21,6 +26,129 @@ _EXIT_SEMANTIC_ALIASES = {
     # canonical semantic, so normalize the alias before strict compilation.
     "reverse_signal.close": "reverse_signal.reduce_then_close",
 }
+
+_RISK_RULE_TYPE_ALIASES = {
+    "timewindowgate": "time_window_gate",
+    "tradingwindow": "time_window_gate",
+    "cooldownafterrealizedloss": "cooldown_after_realized_loss",
+    "dailytradelimit": "daily_trade_limit",
+    "maxtradesperday": "daily_trade_limit",
+    "maxorderquantity": "max_order_quantity",
+    "maxnotional": "max_notional",
+    "maxriskpertrade": "max_risk_per_trade",
+    "riskpertrade": "max_risk_per_trade",
+    "maxsymbolposition": "max_symbol_position",
+    "singleopenposition": "max_symbol_position",
+    "maxpositionage": "max_position_age",
+    "maxunrealizedloss": "max_unrealized_loss",
+}
+
+
+def _risk_token(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+
+
+def _legacy_risk_rule_type(rule: Mapping[str, Any]) -> str:
+    raw_type = str(rule.get("ruleType") or rule.get("type") or "").strip()
+    token = _risk_token(raw_type)
+    registry = get_strategy_risk_rule_registry()
+    canonical_by_token = {_risk_token(key): key for key in registry}
+    if token in canonical_by_token:
+        return canonical_by_token[token]
+    if token == "quantitylessthan":
+        hint = _risk_token(
+            " ".join(
+                str(rule.get(key) or "")
+                for key in ("ruleId", "name", "appliesTo", "subjectScope", "scope")
+            )
+        )
+        if any(marker in hint for marker in ("position", "singleopen", "alreadyopen")):
+            return "max_symbol_position"
+        return "max_order_quantity"
+    resolved = _RISK_RULE_TYPE_ALIASES.get(token)
+    if resolved is None:
+        raise ValueError(
+            "Legacy riskSpec rule cannot be migrated because its executable type is unknown: "
+            f"{raw_type or '<missing>'}."
+        )
+    return resolved
+
+
+def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, Any]:
+    registry = get_strategy_risk_rule_registry()
+    contract = registry[rule_type]
+    raw_params = rule.get("params")
+    params = copy.deepcopy(dict(raw_params)) if isinstance(raw_params, Mapping) else {}
+    required_param = str(contract["requiredParam"])
+    if required_param not in params:
+        aliases = {
+            "maxTradesPerDay": ("maxTrades", "tradesPerDay", "value", "limit", "threshold"),
+            "maxQuantity": ("quantityLessThan", "maxOrderQuantity", "quantity", "value", "limit", "threshold"),
+            "maxNotional": ("notional", "value", "limit", "threshold"),
+            "maxRiskPerTrade": ("riskPerTrade", "riskAmount", "value", "limit", "threshold"),
+            "maxSymbolPosition": ("quantityLessThan", "maxPosition", "maxQuantity", "quantity", "value", "limit", "threshold"),
+            "maxAgeSeconds": ("maxPositionAgeSeconds", "maxAge", "seconds", "value", "limit", "threshold"),
+            "maxUnrealizedLoss": ("maxLoss", "unrealizedLoss", "value", "limit", "threshold"),
+            "cooldownSeconds": ("seconds", "cooldown", "value"),
+        }.get(required_param, ())
+        lookup = {
+            _risk_token(key): value
+            for source in (params, rule)
+            for key, value in source.items()
+        }
+        for alias in aliases:
+            if _risk_token(alias) in lookup:
+                params[required_param] = lookup[_risk_token(alias)]
+                for key in tuple(params):
+                    if key != required_param and _risk_token(key) == _risk_token(alias):
+                        params.pop(key, None)
+                break
+    params = normalize_strategy_risk_rule_params(rule_type, params)
+    required_value = params.get(required_param)
+    if rule_type == "time_window_gate":
+        if not isinstance(required_value, list) or not required_value:
+            raise ValueError("Legacy time_window_gate requires at least one executable window.")
+    elif isinstance(required_value, bool) or not isinstance(required_value, (int, float)) or required_value <= 0:
+        raise ValueError(
+            f"Legacy {rule_type} requires a positive {required_param} before migration."
+        )
+    return params
+
+
+def migrate_risk_overlay_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Migrate the bounded legacy Risk shape emitted by older Workflow prompts."""
+
+    payload = copy.deepcopy(dict(value))
+    schema_version = str(payload.get("schemaVersion") or "").strip()
+    if schema_version == "strategy-risk-overlay.v3":
+        return payload
+    if schema_version not in {"", "risk.v2"}:
+        return payload
+    rules = payload.get("rules")
+    if not isinstance(rules, list):
+        raise ValueError("Legacy riskSpec.rules must be an array before migration to strategy-risk-overlay.v3.")
+
+    migrated_rules: list[dict[str, Any]] = []
+    for index, item in enumerate(rules):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Legacy riskSpec.rules[{index}] must be an object.")
+        if item.get("enabled") is False:
+            continue
+        rule = dict(item)
+        rule_type = _legacy_risk_rule_type(rule)
+        contract = get_strategy_risk_rule_registry()[rule_type]
+        migrated_rules.append(
+            {
+                "ruleId": str(rule.get("ruleId") or rule_type).strip(),
+                "ruleType": rule_type,
+                "subjectScope": contract["subjectScope"],
+                "phase": contract["phase"],
+                "action": "block",
+                "hardConstraint": True,
+                "params": _legacy_risk_params(rule_type, rule),
+            }
+        )
+    return {"schemaVersion": "strategy-risk-overlay.v3", "rules": migrated_rules}
 
 
 def strategy_v3_workflow_runtime_defaults() -> dict[str, Any]:
@@ -201,6 +329,7 @@ def materialize_strategy_v3_runtime_specs(
             if not isinstance(fallback, Mapping) or not fallback:
                 raise ValueError(f"Canonical Workflow defaults are missing runtimeSpecs.{key}.")
             runtime[key] = copy.deepcopy(dict(fallback))
+    runtime["riskSpec"] = migrate_risk_overlay_to_v3(runtime["riskSpec"])
     runtime["eeSpec"] = migrate_exit_lifecycle_to_v3(runtime["eeSpec"])
     materialized["runtimeSpecs"] = runtime
 
@@ -244,5 +373,6 @@ __all__ = [
     "materialize_strategy_v3_runtime_specs",
     "merge_generated_workflow_with_template",
     "migrate_exit_lifecycle_to_v3",
+    "migrate_risk_overlay_to_v3",
     "strategy_v3_workflow_runtime_defaults",
 ]

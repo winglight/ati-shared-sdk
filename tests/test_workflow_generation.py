@@ -70,6 +70,62 @@ def test_known_legacy_exit_shape_is_migrated_before_validation() -> None:
     }
 
 
+def test_known_legacy_risk_shape_is_migrated_before_validation() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "riskSpec": {
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "ruleId": "single_open_amzn",
+                            "type": "QuantityLessThan",
+                            "appliesTo": "entry",
+                            "params": {"quantityLessThan": 1},
+                        }
+                    ],
+                }
+            },
+        },
+        defaults=defaults,
+    )
+
+    assert workflow["runtimeSpecs"]["riskSpec"] == {
+        "schemaVersion": "strategy-risk-overlay.v3",
+        "rules": [
+            {
+                "ruleId": "single_open_amzn",
+                "ruleType": "max_symbol_position",
+                "subjectScope": "position_group",
+                "phase": "pre_trade",
+                "action": "block",
+                "hardConstraint": True,
+                "params": {"maxSymbolPosition": 1},
+            }
+        ],
+    }
+
+
+def test_unknown_legacy_risk_shape_is_not_silently_replaced() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+
+    with pytest.raises(ValueError, match="executable type is unknown"):
+        materialize_strategy_v3_runtime_specs(
+            {
+                "specLayeringMode": "strategy_v3",
+                "runtimeSpecs": {
+                    "riskSpec": {
+                        "enabled": True,
+                        "rules": [{"ruleId": "mystery", "type": "InventedLimit"}],
+                    }
+                },
+            },
+            defaults=defaults,
+        )
+
+
 def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:
     defaults = strategy_v3_workflow_runtime_defaults()
     generated = deepcopy(defaults)

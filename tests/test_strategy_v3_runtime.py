@@ -38,3 +38,33 @@ def test_compile_strategy_v3_risk_preserves_pending_order_rules() -> None:
 
 def test_compile_empty_strategy_v3_risk_exposes_pending_order_group() -> None:
     assert compile_strategy_v3_risk({})["rules"]["pendingOrder"] == []
+
+
+def test_compile_strategy_v3_risk_maps_pre_trade_position_limits() -> None:
+    compiled = compile_strategy_v3_risk(
+        {
+            "schemaVersion": "strategy-risk-overlay.v3",
+            "rules": [
+                {
+                    "ruleId": "single-position",
+                    "ruleType": "max_symbol_position",
+                    "subjectScope": "position_group",
+                    "phase": "pre_trade",
+                    "action": "block",
+                    "hardConstraint": True,
+                    "params": {"maxSymbolPosition": 1},
+                }
+            ],
+        }
+    )
+
+    assert compiled["rules"]["position"] == [
+        {
+            "ruleId": "single-position",
+            "type": "max_symbol_position",
+            "enabled": True,
+            "action": "block",
+            "hardConstraint": True,
+            "params": {"maxSymbolPosition": 1},
+        }
+    ]
