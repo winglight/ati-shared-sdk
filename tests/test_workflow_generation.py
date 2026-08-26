@@ -244,7 +244,7 @@ def test_generated_risk_management_spec_v3_shape_is_boundedly_migrated() -> None
                             "ruleId": "single_open_amzn",
                             "type": "single_symbol_position_quantity",
                             "enabled": True,
-                            "params": {"allowPyramiding": False},
+                            "params": {"maxPosition": 100},
                         },
                     ],
                 }
@@ -262,13 +262,41 @@ def test_generated_risk_management_spec_v3_shape_is_boundedly_migrated() -> None
             "phase": "pre_trade",
             "action": "block",
             "hardConstraint": True,
-            "params": {"maxSymbolPosition": 1},
+            "params": {"maxSymbolPosition": 100},
         }],
     }
     assert workflow["metadata"]["workflowGenerationMigrationWarnings"] == [
         "Omitted non-executable legacy risk rule order_risk_fraction: "
         "no semantics-preserving Strategy Risk V3 mapping exists."
     ]
+
+
+def test_ambiguous_single_position_rule_is_not_guessed_as_one_unit() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+
+    with pytest.raises(
+        ValueError,
+        match="requires a positive maxSymbolPosition before migration",
+    ):
+        materialize_strategy_v3_runtime_specs(
+            {
+                "specLayeringMode": "strategy_v3",
+                "runtimeSpecs": {
+                    "riskSpec": {
+                        "schemaVersion": "risk_management_spec.v3",
+                        "rules": [
+                            {
+                                "ruleId": "single_open_amzn",
+                                "type": "single_symbol_position_quantity",
+                                "enabled": True,
+                                "params": {"allowPyramiding": False},
+                            }
+                        ],
+                    }
+                },
+            },
+            defaults=defaults,
+        )
 
 
 def test_early_generated_runtime_envelopes_are_migrated_together() -> None:

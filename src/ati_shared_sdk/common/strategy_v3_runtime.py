@@ -7,6 +7,7 @@ from typing import Any, Mapping
 
 from .schemas.strategy_spec import ExitEngineSpec
 from .risk_ee_spec import normalize_strategy_risk_rule_params, require_executable_exit_engine_spec
+from .spec_layering import StrategyRiskOverlayV3
 
 
 _EE_TYPES_BY_SEMANTIC = {
@@ -45,6 +46,12 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
         }
     if raw.get("schemaVersion") != "strategy-risk-overlay.v3":
         raise ValueError("Risk execution requires strategy-risk-overlay.v3.")
+    # Compilation is an execution boundary, so it must not rely on callers
+    # having already run the Workflow-level projection validator.
+    StrategyRiskOverlayV3.model_validate(
+        raw,
+        context={"strict_risk_contract": True},
+    )
     groups: dict[str, list[dict[str, Any]]] = {
         "preEntry": [],
         "order": [],

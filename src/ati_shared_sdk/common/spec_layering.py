@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Literal, Mapping, Sequence
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from .portfolio_risk import (
     RiskEvaluationPhase,
@@ -13,7 +13,7 @@ from .portfolio_risk import (
     RiskSubjectScope,
     migrate_legacy_runtime_risk_rule,
 )
-from .risk_ee_spec import resolve_ee_rule_semantic
+from .risk_ee_spec import get_strategy_risk_rule_registry, resolve_ee_rule_semantic
 from .schemas.unified_runtime import (
     UnifiedRuntimeContractError,
     UnifiedRuntimeModel,
@@ -229,10 +229,78 @@ class StrategyRiskOverlayV3(UnifiedRuntimeModel):
     rules: list[StrategyRiskOverlayRuleV3] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_rules(self) -> "StrategyRiskOverlayV3":
+    def _validate_rules(self, info: ValidationInfo) -> "StrategyRiskOverlayV3":
         identities = [(item.rule_id, item.subject_scope, item.phase) for item in self.rules]
         if len(identities) != len(set(identities)):
             raise UnifiedRuntimeContractError("strategy risk overlay rules must be unique")
+        # Legacy ownership previews intentionally preserve source parameter
+        # names so reviewers can see migration work.  Only authoritative V3
+        # save/compile boundaries opt into the executable settings contract.
+        if not (isinstance(info.context, Mapping) and info.context.get("strict_risk_contract")):
+            return self
+        registry = get_strategy_risk_rule_registry()
+        internal_pending_rules = {
+            "pending_order_max_age": ("order_intent", "pending_order", "maxAgeBars"),
+            "pending_order_reference_invalidation": (
+                "order_intent",
+                "pending_order",
+                "reference",
+            ),
+        }
+        for item in self.rules:
+            if item.rule_type == "max_open_positions":
+                raise UnifiedRuntimeContractError(
+                    "Unsupported Strategy Risk V3 ruleType: max_open_positions. "
+                    "It limits the number of distinct open symbols and cannot represent the "
+                    "Risk Spec setting max_symbol_position/maxSymbolPosition."
+                )
+            contract = registry.get(item.rule_type)
+            if contract is not None:
+                # The defect fixed here is specifically the single-symbol
+                # quantity contract. Other historical v3 migration previews
+                # still contain legacy parameter aliases and are normalized by
+                # their dedicated migration path.
+                if item.rule_type != "max_symbol_position":
+                    continue
+                expected_scope = str(contract["subjectScope"])
+                expected_phase = str(contract["phase"])
+                required_param = str(contract["requiredParam"])
+            elif item.rule_type in internal_pending_rules:
+                expected_scope, expected_phase, required_param = internal_pending_rules[
+                    item.rule_type
+                ]
+            else:
+                continue
+            if item.subject_scope != expected_scope or item.phase != expected_phase:
+                raise UnifiedRuntimeContractError(
+                    f"Strategy Risk V3 {item.rule_type} requires "
+                    f"{expected_scope}/{expected_phase}."
+                )
+            required_value = item.params.get(required_param)
+            if item.rule_type == "time_window_gate":
+                if not isinstance(required_value, list) or not required_value:
+                    raise UnifiedRuntimeContractError(
+                        "Strategy Risk V3 time_window_gate requires non-empty params.windows."
+                    )
+            elif item.rule_type == "pending_order_reference_invalidation":
+                if not isinstance(required_value, str) or not required_value.strip():
+                    raise UnifiedRuntimeContractError(
+                        "Strategy Risk V3 pending_order_reference_invalidation requires "
+                        "non-empty params.reference."
+                    )
+            else:
+                if isinstance(required_value, bool):
+                    numeric_value = None
+                else:
+                    try:
+                        numeric_value = Decimal(str(required_value))
+                    except (ValueError, ArithmeticError):
+                        numeric_value = None
+                if numeric_value is None or numeric_value <= 0:
+                    raise UnifiedRuntimeContractError(
+                        f"Strategy Risk V3 {item.rule_type} requires positive "
+                        f"params.{required_param}."
+                    )
         return self
 
 
@@ -1382,6 +1450,7 @@ def compile_spec_ownership_migration_preview(
             ee_spec=source.ee_spec,
             order_spec=source.order_spec,
             simulation_spec=source.simulation_spec,
+            strict_risk_contract=False,
         )
         assignments = _compile_v3_assignments(projection)
         preview = SpecOwnershipMigrationPreviewV1(
@@ -1457,9 +1526,13 @@ def validate_strategy_v3_specs(
     ee_spec: Mapping[str, Any],
     order_spec: Mapping[str, Any],
     simulation_spec: Mapping[str, Any],
+    strict_risk_contract: bool = True,
 ) -> StrategySpecV3ProjectionV1:
     return StrategySpecV3ProjectionV1(
-        riskOverlay=StrategyRiskOverlayV3.model_validate(risk_spec),
+        riskOverlay=StrategyRiskOverlayV3.model_validate(
+            risk_spec,
+            context={"strict_risk_contract": strict_risk_contract},
+        ),
         exitLifecycle=StrategyExitLifecycleV3.model_validate(ee_spec),
         executionPreference=StrategyExecutionPreferenceV3.model_validate(order_spec),
         validationRequirements=StrategyValidationRequirementsV3.model_validate(simulation_spec),
