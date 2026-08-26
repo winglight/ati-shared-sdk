@@ -1407,9 +1407,9 @@ class LlmService:
         await self._template_store.refresh()
         active_config = self._config_store.get_config()
         policy = self._failover_policy()
+        # max_attempts limits requests to each provider; only the failover
+        # policy controls whether later providers remain eligible.
         candidates = self._eligible_provider_candidates(policy)
-        if max_attempts == 1:
-            candidates = candidates[:1]
         if timeout_seconds is not None:
             candidates = [
                 replace(item, timeout_seconds=max(int(timeout_seconds), _LLM_MIN_TIMEOUT_SECONDS))
