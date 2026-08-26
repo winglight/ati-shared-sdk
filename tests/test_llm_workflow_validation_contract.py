@@ -176,28 +176,24 @@ def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None
 @pytest.mark.asyncio
 async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_contract() -> None:
     builtins = _builtin_prompt_templates()
-    canonical = next(
-        item
-        for item in builtins
-        if item.id == "agents-strategy-studio-v2-workflow-generation-default"
-    )
-    legacy = next(
-        item for item in builtins if item.id == "strategy-research-workflow-default"
-    )
-    simulation_optimization = next(
-        item for item in builtins if item.id == "strategy-simulation-optimization-v1"
-    )
+    managed_ids = {
+        "agents-strategy-studio-v2-intent-default",
+        "agents-strategy-studio-v2-intent-with-algorithm-default",
+        "agents-strategy-studio-v2-workflow-generation-default",
+        "agents-strategy-studio-v2-workflow-revision-default",
+        "agents-strategy-studio-v2-workflow-repair-default",
+        "strategy-research-workflow-default",
+        "strategy-simulation-optimization-v1",
+    }
+    managed = {item.id: item for item in builtins if item.id in managed_ids}
+    assert set(managed) == managed_ids
 
     class Repository:
         def __init__(self) -> None:
             self.saved = None
 
         async def load(self):
-            return ([
-                replace(canonical, template="stale agent generation rules"),
-                replace(legacy, template="different stale research rules"),
-                replace(simulation_optimization, template="stale generic optimization rules"),
-            ], "old")
+            return ([replace(item, template=f"stale rules for {item.id}") for item in managed.values()], "old")
 
         async def save(self, templates):
             self.saved = list(templates)
@@ -208,9 +204,8 @@ async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_c
     await store.initialize()
 
     templates = {item.id: item for item in store.list_templates()}
-    assert templates[canonical.id].template == canonical.template
-    assert templates[legacy.id].template == canonical.template
-    assert templates[simulation_optimization.id].template == simulation_optimization.template
+    for template_id, canonical in managed.items():
+        assert templates[template_id].template == canonical.template
     assert repository.saved is not None
     assert store.updated_at == "new"
 

@@ -260,9 +260,37 @@ def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[
 
 
 def normalize_strategy_risk_rule_params(rule_type: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    values = dict(params or {})
     if rule_type == "time_window_gate":
-        return normalize_time_window_gate_params(params)
-    return dict(params or {})
+        return normalize_time_window_gate_params(values)
+    if rule_type == "cooldown_after_realized_loss":
+        if values.get("cooldownSeconds") is None:
+            values["cooldownSeconds"] = values.get("seconds", values.get("cooldown_seconds"))
+        values.pop("seconds", None)
+        values.pop("cooldown_seconds", None)
+    elif rule_type == "max_position_age":
+        if values.get("maxAgeSeconds") is None:
+            seconds = values.get("max_age_seconds", values.get("maxPositionAgeSeconds"))
+            if seconds is None:
+                minutes = values.get("maxAgeMinutes", values.get("max_age_minutes"))
+                if isinstance(minutes, (int, float)) and not isinstance(minutes, bool):
+                    seconds = minutes * 60
+            if seconds is None:
+                seconds = values.get("value")
+            values["maxAgeSeconds"] = seconds
+        for alias in ("max_age_seconds", "maxPositionAgeSeconds", "maxAgeMinutes", "max_age_minutes", "value"):
+            values.pop(alias, None)
+    elif rule_type == "max_unrealized_loss":
+        if values.get("maxUnrealizedLoss") is None:
+            values["maxUnrealizedLoss"] = values.get(
+                "max_unrealized_loss",
+                values.get("maxLoss", values.get("value")),
+            )
+        for alias in ("max_unrealized_loss", "maxLoss", "value"):
+            values.pop(alias, None)
+    return values
+
+
 _FUTURE_ASSET_CLASS_MARKERS = frozenset({"FUT", "FUTURE", "FUTURES", "FOP", "FUTOPT"})
 _STOCK_ASSET_CLASS_MARKERS = frozenset({"STK", "STOCK", "STOCKS", "EQUITY", "EQUITIES", "ETF"})
 _INDEX_FUTURE_ROOTS = frozenset({"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"})
@@ -489,6 +517,104 @@ def get_strategy_risk_rule_registry() -> dict[str, dict[str, Any]]:
     }
 
 
+@dataclass(slots=True, frozen=True)
+class StrategyRiskTemplate:
+    template_id: str
+    name: str
+    description: str
+    category: str
+    enabled_rules: tuple[str, ...]
+    params: Mapping[str, Mapping[str, Any]]
+
+
+STRATEGY_RISK_TEMPLATE_REGISTRY: dict[str, StrategyRiskTemplate] = {
+    "risk_template.minimal_guardrails": StrategyRiskTemplate(
+        template_id="risk_template.minimal_guardrails",
+        name="Minimal Guardrails",
+        description="Basic order, daily trade-count, and single-symbol position limits.",
+        category="baseline",
+        enabled_rules=("daily_trade_limit", "max_order_quantity", "max_symbol_position"),
+        params={},
+    ),
+    "risk_template.conservative_intraday": StrategyRiskTemplate(
+        template_id="risk_template.conservative_intraday",
+        name="Conservative Intraday",
+        description="RTH-only trading with a longer loss cooldown and tighter intraday loss boundaries.",
+        category="intraday",
+        enabled_rules=(
+            "time_window_gate",
+            "cooldown_after_realized_loss",
+            "daily_trade_limit",
+            "max_order_quantity",
+            "max_risk_per_trade",
+            "max_symbol_position",
+            "max_position_age",
+            "max_unrealized_loss",
+        ),
+        params={
+            "time_window_gate": {"timezone": "America/New_York", "sessions": ["RTH"]},
+            "cooldown_after_realized_loss": {"cooldownSeconds": 1800},
+            "daily_trade_limit": {"maxTradesPerDay": 3},
+            "max_risk_per_trade": {"maxRiskPerTrade": 250},
+            "max_position_age": {"maxAgeSeconds": 7200},
+            "max_unrealized_loss": {"maxUnrealizedLoss": 250},
+        },
+    ),
+    "risk_template.balanced_intraday": StrategyRiskTemplate(
+        template_id="risk_template.balanced_intraday",
+        name="Balanced Intraday",
+        description="RTH and ETH trading with balanced frequency, cooldown, age, and loss limits.",
+        category="intraday",
+        enabled_rules=(
+            "time_window_gate",
+            "cooldown_after_realized_loss",
+            "daily_trade_limit",
+            "max_order_quantity",
+            "max_risk_per_trade",
+            "max_symbol_position",
+            "max_position_age",
+            "max_unrealized_loss",
+        ),
+        params={
+            "time_window_gate": {"timezone": "America/New_York", "sessions": ["RTH", "ETH"]},
+            "cooldown_after_realized_loss": {"cooldownSeconds": 900},
+            "daily_trade_limit": {"maxTradesPerDay": 6},
+            "max_risk_per_trade": {"maxRiskPerTrade": 500},
+            "max_position_age": {"maxAgeSeconds": 14400},
+            "max_unrealized_loss": {"maxUnrealizedLoss": 500},
+        },
+    ),
+    "risk_template.active_intraday": StrategyRiskTemplate(
+        template_id="risk_template.active_intraday",
+        name="Active Intraday",
+        description="Higher-frequency RTH and ETH starting point with shorter cooldown and wider limits.",
+        category="intraday",
+        enabled_rules=(
+            "time_window_gate",
+            "cooldown_after_realized_loss",
+            "daily_trade_limit",
+            "max_order_quantity",
+            "max_risk_per_trade",
+            "max_symbol_position",
+            "max_position_age",
+            "max_unrealized_loss",
+        ),
+        params={
+            "time_window_gate": {"timezone": "America/New_York", "sessions": ["RTH", "ETH"]},
+            "cooldown_after_realized_loss": {"cooldownSeconds": 300},
+            "daily_trade_limit": {"maxTradesPerDay": 12},
+            "max_risk_per_trade": {"maxRiskPerTrade": 1000},
+            "max_position_age": {"maxAgeSeconds": 21600},
+            "max_unrealized_loss": {"maxUnrealizedLoss": 1000},
+        },
+    ),
+}
+
+
+def get_strategy_risk_template_registry() -> dict[str, StrategyRiskTemplate]:
+    return dict(STRATEGY_RISK_TEMPLATE_REGISTRY)
+
+
 def resolve_default_max_symbol_position(*, asset_class: str | None = None, symbols: list[str] | None = None) -> int:
     normalized_asset_class = str(asset_class or "").strip().upper()
     asset_tokens = {item for item in normalized_asset_class.replace("-", "_").replace("/", "_").split("_") if item}
@@ -554,6 +680,62 @@ def build_minimal_risk_management_spec(
         "arbitration": {"decisionPolicy": "most_restrictive", "blockOnCritical": True},
         "telemetry": {"emitDecisionTrace": True, "emitRuleBreakdown": True},
     }
+
+
+def build_strategy_risk_template(
+    template_id: str,
+    *,
+    workflow_id: str | None = None,
+    strategy_id: str | None = None,
+    symbols: list[str] | None = None,
+    asset_class: str | None = None,
+) -> dict[str, Any]:
+    normalized_template_id = str(template_id or "").strip()
+    aliases = {
+        "minimal_guardrails": "risk_template.minimal_guardrails",
+        "risk.minimal_guardrails": "risk_template.minimal_guardrails",
+    }
+    normalized_template_id = aliases.get(normalized_template_id, normalized_template_id)
+    try:
+        template = STRATEGY_RISK_TEMPLATE_REGISTRY[normalized_template_id]
+    except KeyError as exc:
+        raise KeyError(f"unknown strategy risk template: {template_id}") from exc
+
+    spec = build_minimal_risk_management_spec(
+        workflow_id=workflow_id,
+        strategy_id=strategy_id,
+        symbols=symbols,
+        asset_class=asset_class,
+    )
+    if normalized_template_id == "risk_template.minimal_guardrails":
+        return spec
+
+    max_symbol_position = resolve_default_max_symbol_position(asset_class=asset_class, symbols=symbols)
+    grouped_rules: dict[str, list[dict[str, Any]]] = {
+        "preEntry": [],
+        "order": [],
+        "position": [],
+        "account": [],
+    }
+    for rule_type in template.enabled_rules:
+        contract = STRATEGY_RISK_RULE_CONTRACTS[rule_type]
+        params = {
+            **dict(contract["params"]),
+            **dict(template.params.get(rule_type, {})),
+        }
+        if rule_type == "max_symbol_position":
+            params["maxSymbolPosition"] = max_symbol_position
+        params = normalize_strategy_risk_rule_params(rule_type, params)
+        grouped_rules[str(contract["group"])].append(
+            {
+                "ruleId": rule_type,
+                "type": rule_type,
+                "enabled": True,
+                "params": params,
+            }
+        )
+    spec["rules"] = grouped_rules
+    return spec
 
 
 def build_default_order_spec(*, workflow_id: str | None = None, strategy_id: str | None = None) -> dict[str, Any]:
