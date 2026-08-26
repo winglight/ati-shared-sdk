@@ -224,6 +224,136 @@ def test_mixed_legacy_risk_output_keeps_executable_rule_and_records_omissions() 
     assert "order.risk_percent_equity" in warnings[1]
 
 
+def test_generated_risk_management_spec_v3_shape_is_boundedly_migrated() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "riskSpec": {
+                    "schemaVersion": "risk_management_spec.v3",
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "ruleId": "risk_one_percent",
+                            "type": "order_risk_fraction",
+                            "enabled": True,
+                            "params": {"maxRiskFraction": 0.01},
+                        },
+                        {
+                            "ruleId": "single_open_amzn",
+                            "type": "single_symbol_position_quantity",
+                            "enabled": True,
+                            "params": {"allowPyramiding": False},
+                        },
+                    ],
+                }
+            },
+        },
+        defaults=defaults,
+    )
+
+    assert workflow["runtimeSpecs"]["riskSpec"] == {
+        "schemaVersion": "strategy-risk-overlay.v3",
+        "rules": [{
+            "ruleId": "single_open_amzn",
+            "ruleType": "max_symbol_position",
+            "subjectScope": "position_group",
+            "phase": "pre_trade",
+            "action": "block",
+            "hardConstraint": True,
+            "params": {"maxSymbolPosition": 1},
+        }],
+    }
+    assert workflow["metadata"]["workflowGenerationMigrationWarnings"] == [
+        "Omitted non-executable legacy risk rule order_risk_fraction: "
+        "no semantics-preserving Strategy Risk V3 mapping exists."
+    ]
+
+
+def test_early_generated_runtime_envelopes_are_migrated_together() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "riskSpec": defaults["runtimeSpecs"]["riskSpec"],
+                "eeSpec": {
+                    "schemaVersion": "exit_engine_spec.v3",
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "ruleId": "reverse",
+                            "type": "reverse_signal.close_position",
+                            "enabled": True,
+                            "params": {"side": "long"},
+                        },
+                        {
+                            "ruleId": "atr_stop",
+                            "type": "hard_stop.reference_price",
+                            "enabled": True,
+                            "params": {
+                                "referencePrice": "entry_price",
+                                "offsetFeature": "atr14",
+                                "offsetMultiplier": 2,
+                                "trigger": "stop_market",
+                            },
+                        },
+                    ],
+                },
+                "orderSpec": {
+                    "schemaVersion": "order_spec.v3",
+                    "enabled": True,
+                    "entry": {"orderType": "market", "timeInForce": "day"},
+                    "exit": {"orderType": "market", "timeInForce": "day"},
+                },
+            },
+            "simulationSpec": {"enabled": True, "mode": "research"},
+        },
+        defaults=defaults,
+    )
+
+    assert [
+        item["semantic"] for item in workflow["runtimeSpecs"]["eeSpec"]["rules"]
+    ] == ["reverse_signal.reduce_then_close", "hard_stop.atr_multiple"]
+    assert workflow["runtimeSpecs"]["eeSpec"]["rules"][1]["triggerParams"] == {
+        "mode": "atr_multiple",
+        "unit": "atr",
+        "value": 2,
+        "atrPeriod": 14,
+        "orderType": "stop_market",
+    }
+    assert workflow["runtimeSpecs"]["orderSpec"] == {
+        "schemaVersion": "strategy-execution-preference.v3",
+        "preferences": [
+            {
+                "preferenceType": "order_style",
+                "sourcePath": "orderSpec.entry.mode",
+                "value": "market",
+            },
+            {
+                "preferenceType": "time_in_force",
+                "sourcePath": "orderSpec.entry.timeInForce",
+                "value": "day",
+            },
+            {
+                "preferenceType": "order_style",
+                "sourcePath": "orderSpec.exit.mode",
+                "value": "market",
+            },
+            {
+                "preferenceType": "time_in_force",
+                "sourcePath": "orderSpec.exit.timeInForce",
+                "value": "day",
+            },
+        ],
+    }
+    assert workflow["simulationSpec"] == {
+        "schemaVersion": "strategy-validation-requirements.v3",
+        "requirements": [],
+    }
+
+
 def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:
     defaults = strategy_v3_workflow_runtime_defaults()
     generated = deepcopy(defaults)
