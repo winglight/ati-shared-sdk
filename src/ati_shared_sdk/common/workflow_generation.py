@@ -38,9 +38,19 @@ _RISK_RULE_TYPE_ALIASES = {
     "maxriskpertrade": "max_risk_per_trade",
     "riskpertrade": "max_risk_per_trade",
     "maxsymbolposition": "max_symbol_position",
+    "positionsinglesymbolquantity": "max_symbol_position",
     "singleopenposition": "max_symbol_position",
     "maxpositionage": "max_position_age",
     "maxunrealizedloss": "max_unrealized_loss",
+}
+
+_NON_EXECUTABLE_LEGACY_RISK_RULE_TYPES = {
+    # These generated rules express sizing/advisory semantics that cannot be
+    # converted to the registered absolute-amount or maximum-quantity rules
+    # without changing their meaning.
+    "orderquantityminimum",
+    "orderriskpercentequity",
+    "orderriskmaxaccountrisk",
 }
 
 
@@ -115,7 +125,11 @@ def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, An
     return params
 
 
-def migrate_risk_overlay_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
+def migrate_risk_overlay_to_v3(
+    value: Mapping[str, Any],
+    *,
+    migration_warnings: list[str] | None = None,
+) -> dict[str, Any]:
     """Migrate the bounded legacy Risk shape emitted by older Workflow prompts."""
 
     payload = copy.deepcopy(dict(value))
@@ -135,6 +149,14 @@ def migrate_risk_overlay_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
         if item.get("enabled") is False:
             continue
         rule = dict(item)
+        raw_type = str(rule.get("ruleType") or rule.get("type") or "").strip()
+        if _risk_token(raw_type) in _NON_EXECUTABLE_LEGACY_RISK_RULE_TYPES:
+            if migration_warnings is not None:
+                migration_warnings.append(
+                    "Omitted non-executable legacy risk rule "
+                    f"{raw_type}: no semantics-preserving Strategy Risk V3 mapping exists."
+                )
+            continue
         rule_type = _legacy_risk_rule_type(rule)
         contract = get_strategy_risk_rule_registry()[rule_type]
         migrated_rules.append(
@@ -329,7 +351,14 @@ def materialize_strategy_v3_runtime_specs(
             if not isinstance(fallback, Mapping) or not fallback:
                 raise ValueError(f"Canonical Workflow defaults are missing runtimeSpecs.{key}.")
             runtime[key] = copy.deepcopy(dict(fallback))
-    runtime["riskSpec"] = migrate_risk_overlay_to_v3(runtime["riskSpec"])
+    migration_warnings: list[str] = []
+    runtime["riskSpec"] = migrate_risk_overlay_to_v3(
+        runtime["riskSpec"], migration_warnings=migration_warnings
+    )
+    if migration_warnings and not runtime["riskSpec"]["rules"]:
+        runtime["riskSpec"] = copy.deepcopy(dict(default_runtime["riskSpec"]))
+    if migration_warnings:
+        normalized_metadata["workflowGenerationMigrationWarnings"] = migration_warnings
     runtime["eeSpec"] = migrate_exit_lifecycle_to_v3(runtime["eeSpec"])
     materialized["runtimeSpecs"] = runtime
 
