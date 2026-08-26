@@ -25,6 +25,7 @@ _EXIT_SEMANTIC_ALIASES = {
     # same close-only reverse-signal behavior. Runtime execution has one
     # canonical semantic, so normalize the alias before strict compilation.
     "reverse_signal.close": "reverse_signal.reduce_then_close",
+    "reverse_signal.close_position": "reverse_signal.reduce_then_close",
 }
 
 _RISK_RULE_TYPE_ALIASES = {
@@ -51,6 +52,15 @@ _NON_EXECUTABLE_LEGACY_RISK_RULE_TYPES = {
     "orderquantityminimum",
     "orderriskpercentequity",
     "orderriskmaxaccountrisk",
+    "orderriskfraction",
+}
+
+_LEGACY_RISK_SCHEMA_VERSIONS = {
+    "",
+    "risk.v2",
+    # Early AI Workflow responses used this non-canonical label while still
+    # emitting the bounded legacy type/enabled/params rule shape.
+    "risk_management_spec.v3",
 }
 
 
@@ -117,6 +127,15 @@ def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, An
                     if key != required_param and _risk_token(key) == _risk_token(alias):
                         params.pop(key, None)
                 break
+    if (
+        rule_type == "max_symbol_position"
+        and required_param not in params
+        and "single" in _risk_token(rule.get("ruleType") or rule.get("type"))
+        and params.get("allowPyramiding") is False
+    ):
+        # The legacy rule explicitly means one open position for the symbol;
+        # allowPyramiding=false confirms the otherwise omitted numeric bound.
+        params = {"maxSymbolPosition": 1}
     params = normalize_strategy_risk_rule_params(rule_type, params)
     required_value = params.get(required_param)
     if rule_type == "time_window_gate":
@@ -140,7 +159,7 @@ def migrate_risk_overlay_to_v3(
     schema_version = str(payload.get("schemaVersion") or "").strip()
     if schema_version == "strategy-risk-overlay.v3":
         return payload
-    if schema_version not in {"", "risk.v2"}:
+    if schema_version not in _LEGACY_RISK_SCHEMA_VERSIONS:
         return payload
     rules = payload.get("rules")
     if not isinstance(rules, list):
@@ -312,6 +331,24 @@ def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
                 if alias in trigger_params:
                     trigger_params["atrMultiple"] = trigger_params.pop(alias)
                     break
+        if semantic == "hard_stop.reference_price":
+            offset_feature = _risk_token(trigger_params.get("offsetFeature"))
+            offset_multiplier = trigger_params.get("offsetMultiplier")
+            if (
+                offset_feature.startswith("atr")
+                and isinstance(offset_multiplier, (int, float))
+                and not isinstance(offset_multiplier, bool)
+                and offset_multiplier > 0
+            ):
+                atr_period_match = re.search(r"(\d+)", offset_feature)
+                semantic = "hard_stop.atr_multiple"
+                trigger_params = {
+                    "mode": "atr_multiple",
+                    "unit": "atr",
+                    "value": offset_multiplier,
+                    "atrPeriod": int(atr_period_match.group(1)) if atr_period_match else 14,
+                    "orderType": trigger_params.get("trigger", "stop_market"),
+                }
         migrated_rules.append(
             {
                 "ruleId": str(rule.get("ruleId") or semantic).strip(),
@@ -324,6 +361,88 @@ def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "schemaVersion": "strategy-exit-lifecycle.v3",
         "rules": migrated_rules,
+    }
+
+
+def migrate_order_preference_to_v3(
+    value: Mapping[str, Any],
+    *,
+    migration_warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Migrate the bounded entry/exit order shape emitted by early prompts."""
+
+    payload = copy.deepcopy(dict(value))
+    schema_version = str(payload.get("schemaVersion") or "").strip()
+    if schema_version == "strategy-execution-preference.v3":
+        return payload
+    if schema_version not in {"", "order.v2", "order_spec.v3"}:
+        return payload
+
+    preferences: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    def add(preference_type: str, source_path: str, raw_value: Any) -> None:
+        if raw_value in (None, "") or source_path in seen_paths:
+            return
+        seen_paths.add(source_path)
+        preferences.append(
+            {
+                "preferenceType": preference_type,
+                "sourcePath": source_path,
+                "value": raw_value,
+            }
+        )
+
+    defaults = payload.get("defaults")
+    if isinstance(defaults, Mapping):
+        add("order_style", "orderSpec.defaults.orderType", defaults.get("orderType"))
+        add("time_in_force", "orderSpec.defaults.timeInForce", defaults.get("timeInForce"))
+    for section_name in ("entry", "exit"):
+        section = payload.get(section_name)
+        if not isinstance(section, Mapping):
+            continue
+        add(
+            "order_style",
+            f"orderSpec.{section_name}.mode",
+            section.get("mode", section.get("orderType")),
+        )
+        add(
+            "time_in_force",
+            f"orderSpec.{section_name}.timeInForce",
+            section.get("timeInForce"),
+        )
+    if migration_warnings is not None:
+        migration_warnings.append(
+            f"Migrated legacy {schema_version or 'unversioned'} order settings; "
+            "non-execution metadata was omitted."
+        )
+    return {
+        "schemaVersion": "strategy-execution-preference.v3",
+        "preferences": preferences,
+    }
+
+
+def migrate_validation_requirements_to_v3(
+    value: Mapping[str, Any],
+    *,
+    migration_warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Normalize early generated simulation metadata to the v3 requirement envelope."""
+
+    payload = copy.deepcopy(dict(value))
+    schema_version = str(payload.get("schemaVersion") or "").strip()
+    if schema_version == "strategy-validation-requirements.v3":
+        return payload
+    if schema_version not in {"", "simulation.v2", "simulation_spec.v3"}:
+        return payload
+    if migration_warnings is not None:
+        migration_warnings.append(
+            f"Migrated legacy {schema_version or 'unversioned'} simulation settings; "
+            "the registered Research Plan remains authoritative."
+        )
+    return {
+        "schemaVersion": "strategy-validation-requirements.v3",
+        "requirements": [],
     }
 
 
@@ -364,6 +483,9 @@ def materialize_strategy_v3_runtime_specs(
     if migration_warnings:
         normalized_metadata["workflowGenerationMigrationWarnings"] = migration_warnings
     runtime["eeSpec"] = migrate_exit_lifecycle_to_v3(runtime["eeSpec"])
+    runtime["orderSpec"] = migrate_order_preference_to_v3(
+        runtime["orderSpec"], migration_warnings=migration_warnings
+    )
     materialized["runtimeSpecs"] = runtime
 
     simulation = materialized.get("simulationSpec")
@@ -372,6 +494,12 @@ def materialize_strategy_v3_runtime_specs(
         if not isinstance(default_simulation, Mapping) or not default_simulation:
             raise ValueError("Canonical Workflow defaults are missing simulationSpec.")
         materialized["simulationSpec"] = copy.deepcopy(dict(default_simulation))
+    else:
+        materialized["simulationSpec"] = migrate_validation_requirements_to_v3(
+            simulation, migration_warnings=migration_warnings
+        )
+    if migration_warnings:
+        normalized_metadata["workflowGenerationMigrationWarnings"] = migration_warnings
 
     validate_strategy_v3_specs(
         risk_spec=runtime["riskSpec"],
@@ -406,6 +534,8 @@ __all__ = [
     "materialize_strategy_v3_runtime_specs",
     "merge_generated_workflow_with_template",
     "migrate_exit_lifecycle_to_v3",
+    "migrate_order_preference_to_v3",
     "migrate_risk_overlay_to_v3",
+    "migrate_validation_requirements_to_v3",
     "strategy_v3_workflow_runtime_defaults",
 ]

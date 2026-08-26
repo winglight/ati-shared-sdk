@@ -23,7 +23,18 @@ FORMULA_FEATURE_MARKET_TIMEZONE = "America/New_York"
 
 _MARKET_TZ = ZoneInfo(FORMULA_FEATURE_MARKET_TIMEZONE)
 _RAW_BAR_FIELDS = frozenset(
-    {"symbol", "timestamp", "time", "timeframe", "open", "high", "low", "close", "volume"}
+    {
+        "symbol",
+        "timestamp",
+        "time",
+        "timeframe",
+        "barIndex",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    }
 )
 _FUNCTIONS = frozenset(
     {
@@ -47,6 +58,7 @@ _RAW_FIELD_TYPES = {
     "timestamp": "string",
     "time": "string",
     "timeframe": "string",
+    "barIndex": "number",
     "open": "number",
     "high": "number",
     "low": "number",
@@ -117,6 +129,7 @@ _FIELD_DEFINITIONS = tuple(
         ("timestamp", "Bar timestamp in ISO-8601 form.", "string"),
         ("time", "Exchange-local market time derived from timestamp.", "string"),
         ("timeframe", "Canonical market-bar timeframe.", "string"),
+        ("barIndex", "Zero-based causal index of the bar in the supplied series.", "number"),
         ("open", "Bar open price.", "number"),
         ("high", "Bar high price.", "number"),
         ("low", "Bar low price.", "number"),
@@ -910,6 +923,9 @@ def evaluate_formula_features(
     if session_context is not None and len(session_context.session_ids) != len(result):
         raise ValueError("Formula session context must align one-to-one with formula rows.")
     compiled = compile_formula_features(config)
+    if any("barIndex" in feature.analysis.dependencies for feature in compiled):
+        for index, row in enumerate(result):
+            row.setdefault("barIndex", index)
     expression_series: dict[str, list[Any]] = {
         key: [row.get(key) for row in result]
         for key in {key for row in result for key in row}
