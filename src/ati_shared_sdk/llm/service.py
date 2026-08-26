@@ -155,7 +155,11 @@ _ATTACHMENT_GOVERNED_INTENT_MODULES = frozenset(
 )
 _SYSTEM_MANAGED_ATTACHMENT_TEMPLATE_IDS = frozenset(
     {
+        "agents-strategy-studio-v2-intent-default",
+        "agents-strategy-studio-v2-intent-with-algorithm-default",
         "agents-strategy-studio-v2-workflow-generation-default",
+        "agents-strategy-studio-v2-workflow-revision-default",
+        "agents-strategy-studio-v2-workflow-repair-default",
         "strategy-simulation-optimization-v1",
         "strategy-research-workflow-default",
     }
