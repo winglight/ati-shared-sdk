@@ -11,7 +11,7 @@ from ati_shared_sdk.redis_client.manager import RedisClientManager
 from ati_shared_sdk.redis_client.serialization import deserialize_message
 
 _BAR_KEY_PREFIX = "market:history_cache:bars"
-_DEFAULT_SLIDING_TTL_SECONDS = 30 * 24 * 60 * 60
+_DEFAULT_SLIDING_TTL_SECONDS = 24 * 60 * 60
 _TIMEFRAME_ALIAS_PATTERN = re.compile(
     r"^\s*(?:bar_)?(?P<value>\d+)\s*(?P<unit>[a-zA-Z]+)\s*$"
 )
@@ -122,7 +122,11 @@ class RedisHistoryBarCache:
         ttl_seconds: int = _DEFAULT_SLIDING_TTL_SECONDS,
     ) -> None:
         self._redis_manager = redis_manager
-        self._ttl_seconds = max(24 * 60 * 60, int(ttl_seconds))
+        # History bars use one platform-wide sliding retention policy. Keep the
+        # argument for API compatibility, but do not let individual consumers
+        # silently extend the shared cache beyond 24 hours.
+        del ttl_seconds
+        self._ttl_seconds = _DEFAULT_SLIDING_TTL_SECONDS
 
     async def read_bars(
         self,
