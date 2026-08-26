@@ -51,4 +51,4 @@ def test_reader_extends_history_bar_ttl_after_successful_read() -> None:
 
     key = history_cache_bar_key("MNQ", "bar_5m")
     assert len(bars) == 1
-    assert redis.expirations == [(key, 2_592_000)]
+    assert redis.expirations == [(key, 86_400)]
