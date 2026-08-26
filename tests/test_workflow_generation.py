@@ -126,6 +126,35 @@ def test_unknown_legacy_risk_shape_is_not_silently_replaced() -> None:
         )
 
 
+def test_non_equivalent_legacy_risk_rule_uses_safe_defaults_with_warning() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                "riskSpec": {
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "ruleId": "one_percent_account_risk",
+                            "type": "order_risk.max_account_risk",
+                            "enabled": True,
+                            "params": {"maxRiskFraction": 0.01},
+                        }
+                    ],
+                }
+            },
+        },
+        defaults=defaults,
+    )
+
+    assert workflow["runtimeSpecs"]["riskSpec"] == defaults["runtimeSpecs"]["riskSpec"]
+    assert workflow["metadata"]["workflowGenerationMigrationWarnings"] == [
+        "Omitted non-executable legacy risk rule order_risk.max_account_risk: "
+        "no semantics-preserving Strategy Risk V3 mapping exists."
+    ]
+
+
 def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:
     defaults = strategy_v3_workflow_runtime_defaults()
     generated = deepcopy(defaults)
