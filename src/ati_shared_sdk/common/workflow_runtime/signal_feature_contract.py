@@ -55,6 +55,109 @@ FIXED_SIGNAL_FEATURES_BY_NODE_TYPE: dict[str, frozenset[str]] = {
 }
 
 
+def declared_feature_output_fields(
+    workflow: Any,
+    node_id: str,
+    *,
+    _seen: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Return the statically declared fields emitted by one feature path.
+
+    Unlike the broader Signal Rule feature discovery, this helper honors a
+    row-merge projection exactly.  It is therefore suitable for validating
+    ``source.*`` references on a computation transform before runtime.
+    """
+
+    if node_id in _seen:
+        return set()
+    nodes = {
+        str(getattr(node, "node_id", "") or ""): node
+        for node in (getattr(workflow, "nodes", ()) or ())
+    }
+    node = nodes.get(node_id)
+    if node is None or not getattr(node, "enabled", True):
+        return set()
+    node_type = str(getattr(node, "type", "") or "")
+    config = getattr(node, "config", {})
+    config = config if isinstance(config, Mapping) else {}
+    edges = list(getattr(workflow, "edges", ()) or ())
+
+    def incoming(input_keys: set[str]) -> list[str]:
+        return [
+            str(getattr(edge, "from_node_id", "") or "")
+            for edge in edges
+            if getattr(edge, "to_node_id", None) == node_id
+            and getattr(edge, "to_input_key", None) in input_keys
+            and str(getattr(edge, "from_node_id", "") or "")
+        ]
+
+    def output_names(value: Any) -> set[str]:
+        names: set[str] = set()
+        if isinstance(value, str) and value.strip():
+            names.add(value.strip())
+        elif isinstance(value, Mapping):
+            for nested in value.values():
+                names.update(output_names(nested))
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            for nested in value:
+                if isinstance(nested, Mapping):
+                    for key in ("outputs", "featureOutputs", "outputFeatures"):
+                        names.update(output_names(nested.get(key)))
+                else:
+                    names.update(output_names(nested))
+        return names
+
+    seen = _seen | {node_id}
+    if node_type == "feature.row_merge":
+        fields = {
+            str(item).strip()
+            for item in config.get("joinKeys", [])
+            if str(item).strip()
+        }
+        for raw_input in config.get("inputs", []):
+            if not isinstance(raw_input, Mapping):
+                continue
+            for projection in raw_input.get("select", []):
+                if not isinstance(projection, Mapping):
+                    continue
+                name = str(projection.get("as") or projection.get("field") or "").strip()
+                if name:
+                    fields.add(name)
+        return fields
+
+    fields: set[str] = set()
+    if node_type in {"source.market_bars", "input.market_bars"}:
+        return set(DEFAULT_SIGNAL_RULE_FEATURES) | {"end", "start", "eventTime", "availableAt"}
+    if node_type in {
+        "feature.indicator_pack",
+        "feature.volume_profile",
+    }:
+        fields.update(DEFAULT_SIGNAL_RULE_FEATURES)
+    if node_type in {
+        "feature.computation_transform",
+        "feature.state_machine",
+        "feature.asof_join",
+    }:
+        for upstream_id in incoming({"features", "primary", "contextFeatures"}):
+            fields.update(declared_feature_output_fields(workflow, upstream_id, _seen=seen))
+    if node_type == "feature.state_machine":
+        exports = config.get("exports")
+        if isinstance(exports, Mapping):
+            fields.update(str(name).strip() for name in exports if str(name).strip())
+    for key in ("outputs", "featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
+        fields.update(output_names(config.get(key)))
+    computations = config.get("computations")
+    if isinstance(computations, Sequence) and not isinstance(computations, (str, bytes)):
+        for computation in computations:
+            if isinstance(computation, Mapping):
+                fields.update(output_names(computation.get("outputs")))
+    derived = config.get("derivedFeatures")
+    if isinstance(derived, Mapping):
+        fields.update(str(name).strip() for name in derived if str(name).strip())
+    fields.update(FIXED_SIGNAL_FEATURES_BY_NODE_TYPE.get(node_type, ()))
+    return fields
+
+
 _LEGACY_INDICATOR_PARAM_KEYS: dict[str, tuple[str, ...]] = {
     "atr": ("period", "length"),
     "ema": ("period", "length"),
@@ -351,7 +454,10 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         if fixed_features is not None:
             features.update(fixed_features)
             continue
-        if getattr(node, "type", None) != "feature.indicator_pack":
+        if getattr(node, "type", None) not in {
+            "feature.indicator_pack",
+            "feature.computation_transform",
+        }:
             continue
         for key in ("features", "customFeatures", "featureSpecs"):
             add_output_names(config.get(key))
@@ -424,7 +530,7 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
         derived = config.get("derivedFeatures")
         if isinstance(derived, Mapping):
             features.update(str(key).strip() for key in derived if str(key).strip())
-        if node_type == "feature.indicator_pack":
+        if node_type in {"feature.indicator_pack", "feature.computation_transform"}:
             for key in ("features", "customFeatures", "featureSpecs"):
                 add_output_names(config.get(key))
             computations = config.get("computations")

@@ -11,6 +11,7 @@ import json
 import re
 from typing import Any
 
+from ati_shared_sdk.common.history_requirements import EMPTY_HISTORY_REQUIREMENT, HistoryRequirement
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR_REGISTRY, IndicatorRegistry
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels.base import validate_and_materialize_parameters
 
@@ -19,7 +20,6 @@ from .computation_contracts import (
     FORMULA_IMPLEMENTATION_VERSION,
     FORMULA_LANGUAGE_VERSION,
     INDICATOR_PACK_V2,
-    INDICATOR_PACK_V3,
     CompiledComputation,
     CompiledComputationPlan,
     CompiledCondition,
@@ -125,19 +125,51 @@ class ComputationCompiler:
 
         compiled: list[CompiledComputation] = []
         all_aliases = set(alias_producers)
+        alias_types = {alias: "number" for alias in all_aliases}
+        for raw in raw_items:
+            if str(raw.get("kind") or "").strip() != "formula":
+                continue
+            parameters = raw.get("parameters") if isinstance(raw.get("parameters"), Mapping) else {}
+            expression = str(parameters.get("expression") or "").strip()
+            try:
+                body = ast.parse(expression, mode="eval").body
+            except SyntaxError:
+                continue
+            output_type = (
+                "boolean"
+                if isinstance(body, (ast.BoolOp, ast.Compare))
+                or (isinstance(body, ast.UnaryOp) and isinstance(body.op, ast.Not))
+                else "number"
+            )
+            outputs = raw.get("outputs") if isinstance(raw.get("outputs"), Mapping) else {}
+            for alias in outputs.values():
+                alias_types[str(alias)] = output_type
         for index, raw in enumerate(raw_items):
             kind = str(raw.get("kind") or "").strip()
             compiler = self._kind_compilers.get(kind)
             if compiler is None:
                 raise ComputationConfigError("computation_kind_unknown", f"Unknown computation kind `{kind}`.", path=f"computations[{index}].kind", computation_id=str(raw.get("id") or ""))
-            compiled.append(compiler(raw, index=index, source_version=source_version, all_aliases=all_aliases, alias_producers=alias_producers))
+            compiled.append(
+                compiler(
+                    raw,
+                    index=index,
+                    source_version=source_version,
+                    all_aliases=all_aliases,
+                    alias_producers=alias_producers,
+                    alias_types=alias_types,
+                )
+            )
 
         ordered = self._topological_order(compiled, alias_producers)
-        cumulative_history: dict[str, int] = {}
+        cumulative_history: dict[str, HistoryRequirement] = {}
         for item in ordered:
-            upstream = max((cumulative_history[dependency] for dependency in item.dependencies), default=0)
-            cumulative_history[item.computation_id] = upstream + item.required_history
-        required_history = max(cumulative_history.values(), default=0)
+            upstream = EMPTY_HISTORY_REQUIREMENT
+            for dependency in item.dependencies:
+                upstream = upstream.union(cumulative_history[dependency])
+            cumulative_history[item.computation_id] = upstream.then(item.required_history)
+        required_history = EMPTY_HISTORY_REQUIREMENT
+        for requirement in cumulative_history.values():
+            required_history = required_history.union(requirement)
         if self._indicator_registry is INDICATOR_REGISTRY:
             from .feature_config_registry import get_computation_catalog
 
@@ -155,6 +187,7 @@ class ComputationCompiler:
             "canonicalConfig": canonical,
             "catalogFingerprint": catalog_fingerprint,
             "formulaLanguageVersion": FORMULA_LANGUAGE_VERSION,
+            "requiredHistory": required_history.as_dict(),
             "implementations": [
                 [item.implementation_name, item.implementation_version]
                 for item in ordered
@@ -173,7 +206,7 @@ class ComputationCompiler:
             catalog_fingerprint=catalog_fingerprint,
         )
 
-    def _compile_indicator(self, raw: Mapping[str, Any], *, index: int, source_version: str, all_aliases: set[str], alias_producers: Mapping[str, str]) -> CompiledComputation:
+    def _compile_indicator(self, raw: Mapping[str, Any], *, index: int, source_version: str, all_aliases: set[str], alias_producers: Mapping[str, str], alias_types: Mapping[str, str]) -> CompiledComputation:
         computation_id = str(raw.get("id") or "")
         implementation = raw.get("implementation")
         if not isinstance(implementation, Mapping):
@@ -195,7 +228,14 @@ class ComputationCompiler:
         except ValueError as exc:
             raise ComputationConfigError("computation_parameter_invalid", str(exc), path=f"computations[{index}].parameters", computation_id=computation_id) from exc
 
-        inputs = self._compile_inputs(raw.get("inputs"), kernel.definition.input_ports, index=index, computation_id=computation_id, apply_defaults=source_version == INDICATOR_PACK_V2 or bool(raw.get("legacyAdapter")))
+        inputs = self._compile_inputs(
+            raw.get("inputs"),
+            kernel.definition.input_ports,
+            index=index,
+            computation_id=computation_id,
+            apply_defaults=source_version == INDICATOR_PACK_V2 or bool(raw.get("legacyAdapter")),
+            source_version=source_version,
+        )
         try:
             kernel.validate_configuration(inputs, parameters)
         except ValueError as exc:
@@ -205,7 +245,7 @@ class ComputationCompiler:
         if not set(output_mapping) <= registered_ports or (source_version != INDICATOR_PACK_V2 and set(output_mapping) != registered_ports):
             raise ComputationConfigError("computation_output_port_invalid", f"Outputs for {name} must match registered ports {sorted(registered_ports)}.", path=f"computations[{index}].outputs", computation_id=computation_id)
         dependencies = self._dependencies_for_inputs(inputs, alias_producers, index=index, computation_id=computation_id)
-        condition, condition_history = self._compile_condition(raw.get("condition"), inputs, all_aliases, index=index, computation_id=computation_id)
+        condition, condition_history = self._compile_condition(raw.get("condition"), inputs, all_aliases, alias_types, index=index, computation_id=computation_id)
         return CompiledComputation(
             computation_id=computation_id,
             kind="indicator",
@@ -216,11 +256,13 @@ class ComputationCompiler:
             outputs=output_mapping,
             condition=condition,
             dependencies=dependencies,
-            required_history=max(kernel.required_history(parameters), condition_history),
+            required_history=kernel.required_history(parameters).union(
+                HistoryRequirement.bars(condition_history)
+            ),
             kernel=kernel,
         )
 
-    def _compile_formula(self, raw: Mapping[str, Any], *, index: int, source_version: str, all_aliases: set[str], alias_producers: Mapping[str, str]) -> CompiledComputation:
+    def _compile_formula(self, raw: Mapping[str, Any], *, index: int, source_version: str, all_aliases: set[str], alias_producers: Mapping[str, str], alias_types: Mapping[str, str]) -> CompiledComputation:
         computation_id = str(raw.get("id") or "")
         implementation = raw.get("implementation")
         name = str(implementation.get("name") or "").strip() if isinstance(implementation, Mapping) else ""
@@ -245,10 +287,15 @@ class ComputationCompiler:
         language = str(parameters.get("language") or FORMULA_LANGUAGE_VERSION).strip()
         if not expression or language != FORMULA_LANGUAGE_VERSION:
             raise ComputationConfigError("formula_language_unknown", "Formula expression and feature_formula.v2 language are required.", path=f"computations[{index}].parameters", computation_id=computation_id)
-        inputs = self._compile_untyped_inputs(raw.get("inputs"), index=index, computation_id=computation_id)
+        inputs = self._compile_untyped_inputs(
+            raw.get("inputs"),
+            index=index,
+            computation_id=computation_id,
+            source_version=source_version,
+        )
         dependencies = set(self._dependencies_for_inputs(inputs, alias_producers, index=index, computation_id=computation_id))
         try:
-            tree, analysis = self._compile_expression(expression, inputs, all_aliases, legacy=bool(raw.get("legacyFormula")), feature_name=computation_id)
+            tree, analysis = self._compile_expression(expression, inputs, all_aliases, alias_types, legacy=bool(raw.get("legacyFormula")), feature_name=computation_id)
         except (ValueError, FormulaFeatureCompilationError) as exc:
             raise ComputationConfigError("formula_parse_invalid", str(exc), path=f"computations[{index}].parameters.expression", computation_id=computation_id) from exc
         if bool(raw.get("legacyFormula")):
@@ -256,7 +303,7 @@ class ComputationCompiler:
         output_mapping = {str(key): str(value) for key, value in dict(raw.get("outputs") or {}).items()}
         if set(output_mapping) != {"value"}:
             raise ComputationConfigError("computation_output_port_invalid", "Formula outputs must map the `value` port.", path=f"computations[{index}].outputs", computation_id=computation_id)
-        condition, condition_history = self._compile_condition(raw.get("condition"), inputs, all_aliases, index=index, computation_id=computation_id)
+        condition, condition_history = self._compile_condition(raw.get("condition"), inputs, all_aliases, alias_types, index=index, computation_id=computation_id)
         return CompiledComputation(
             computation_id=computation_id,
             kind="formula",
@@ -267,11 +314,22 @@ class ComputationCompiler:
             outputs=output_mapping,
             condition=condition,
             dependencies=tuple(sorted(dependencies)),
-            required_history=max(int(analysis.get("minimumWarmupBars") or 0), condition_history),
+            required_history=HistoryRequirement.bars(
+                max(int(analysis.get("minimumWarmupBars") or 0), condition_history)
+            ),
             formula_tree=tree,
         )
 
-    def _compile_inputs(self, raw_inputs: Any, definitions: Sequence[Any], *, index: int, computation_id: str, apply_defaults: bool) -> dict[str, TypedReference]:
+    def _compile_inputs(
+        self,
+        raw_inputs: Any,
+        definitions: Sequence[Any],
+        *,
+        index: int,
+        computation_id: str,
+        apply_defaults: bool,
+        source_version: str,
+    ) -> dict[str, TypedReference]:
         supplied = dict(raw_inputs) if isinstance(raw_inputs, Mapping) else {}
         registered = {item.name: item for item in definitions}
         unknown = sorted(set(supplied) - set(registered))
@@ -289,24 +347,54 @@ class ComputationCompiler:
                 if definition.required:
                     raise ComputationConfigError("computation_input_unknown", f"Input port `{name}` is required.", path=f"computations[{index}].inputs.{name}", computation_id=computation_id)
                 continue
-            result[name] = self._parse_reference(value, path=f"computations[{index}].inputs.{name}", computation_id=computation_id)
+            result[name] = self._parse_reference(
+                value,
+                path=f"computations[{index}].inputs.{name}",
+                computation_id=computation_id,
+                source_version=source_version,
+            )
             if definition.multiple and result[name].value_type != "seriesList":
                 raise ComputationConfigError("computation_input_type_mismatch", f"Input port `{name}` requires seriesList.", path=f"computations[{index}].inputs.{name}", computation_id=computation_id)
-            if definition.allowed_refs and any(ref not in definition.allowed_refs for ref in result[name].refs):
+            allowed_refs = tuple(definition.allowed_refs)
+            if source_version == "computation_transform.v1":
+                allowed_refs = tuple(ref.replace("bar.", "source.", 1) for ref in allowed_refs)
+            if allowed_refs and any(ref not in allowed_refs for ref in result[name].refs):
                 raise ComputationConfigError(
                     "computation_input_unknown",
-                    f"Input port `{name}` only accepts: {', '.join(definition.allowed_refs)}.",
+                    f"Input port `{name}` only accepts: {', '.join(allowed_refs)}.",
                     path=f"computations[{index}].inputs.{name}",
                     computation_id=computation_id,
                 )
         return result
 
-    def _compile_untyped_inputs(self, raw_inputs: Any, *, index: int, computation_id: str) -> dict[str, TypedReference]:
+    def _compile_untyped_inputs(
+        self,
+        raw_inputs: Any,
+        *,
+        index: int,
+        computation_id: str,
+        source_version: str,
+    ) -> dict[str, TypedReference]:
         if not isinstance(raw_inputs, Mapping):
             return {}
-        return {str(name): self._parse_reference(value, path=f"computations[{index}].inputs.{name}", computation_id=computation_id) for name, value in raw_inputs.items()}
+        return {
+            str(name): self._parse_reference(
+                value,
+                path=f"computations[{index}].inputs.{name}",
+                computation_id=computation_id,
+                source_version=source_version,
+            )
+            for name, value in raw_inputs.items()
+        }
 
-    def _parse_reference(self, value: Any, *, path: str, computation_id: str) -> TypedReference:
+    def _parse_reference(
+        self,
+        value: Any,
+        *,
+        path: str,
+        computation_id: str,
+        source_version: str,
+    ) -> TypedReference:
         if not isinstance(value, Mapping):
             raise ComputationConfigError("computation_input_type_mismatch", "Input reference must be an object.", path=path, computation_id=computation_id)
         value_type = str(value.get("type") or "").strip()
@@ -316,8 +404,26 @@ class ComputationCompiler:
         if not isinstance(refs, Sequence) or isinstance(refs, (str, bytes)):
             raise ComputationConfigError("computation_input_type_mismatch", "seriesList refs must be an array.", path=path, computation_id=computation_id)
         normalized = tuple(str(ref or "").strip() for ref in refs)
-        if not normalized or any(not ref.startswith(("bar.", "feature.")) for ref in normalized):
-            raise ComputationConfigError("computation_input_unknown", "Input refs must use bar.* or feature.* namespaces.", path=path, computation_id=computation_id)
+        if not normalized or any(not ref.startswith(("bar.", "source.", "feature.")) for ref in normalized):
+            raise ComputationConfigError(
+                "computation_input_unknown",
+                "Input refs must use bar.*, source.*, or feature.* namespaces.",
+                path=path,
+                computation_id=computation_id,
+            )
+        invalid_namespace = (
+            any(ref.startswith("bar.") for ref in normalized)
+            if source_version == "computation_transform.v1"
+            else any(ref.startswith("source.") for ref in normalized)
+        )
+        if invalid_namespace:
+            expected = "source.* or feature.*" if source_version == "computation_transform.v1" else "bar.* or feature.*"
+            raise ComputationConfigError(
+                "computation_input_namespace_invalid",
+                f"Input refs for `{source_version}` must use {expected} namespaces.",
+                path=path,
+                computation_id=computation_id,
+            )
         if value_type not in {"series", "seriesList"}:
             raise ComputationConfigError("computation_input_type_mismatch", f"Unsupported input reference type `{value_type}`.", path=path, computation_id=computation_id)
         return TypedReference(value_type=value_type, refs=normalized)
@@ -335,7 +441,7 @@ class ComputationCompiler:
                 dependencies.add(producer)
         return tuple(sorted(dependencies))
 
-    def _compile_condition(self, raw_condition: Any, inputs: Mapping[str, TypedReference], all_aliases: set[str], *, index: int, computation_id: str) -> tuple[CompiledCondition, int]:
+    def _compile_condition(self, raw_condition: Any, inputs: Mapping[str, TypedReference], all_aliases: set[str], alias_types: Mapping[str, str], *, index: int, computation_id: str) -> tuple[CompiledCondition, int]:
         condition = raw_condition if isinstance(raw_condition, Mapping) else {"type": "always"}
         condition_type = str(condition.get("type") or "").strip()
         if condition_type == "always":
@@ -356,20 +462,28 @@ class ComputationCompiler:
         if language != FORMULA_LANGUAGE_VERSION or on_false != "null" or on_null not in {"false", "fail"}:
             raise ComputationConfigError("computation_config_invalid", "Condition requires feature_formula.v2, onFalse=null and onNull=false|fail.", path=f"computations[{index}].condition", computation_id=computation_id)
         try:
-            tree, analysis = self._compile_expression(expression, inputs, all_aliases, legacy=False, feature_name=f"{computation_id}_condition")
+            tree, analysis = self._compile_expression(expression, inputs, all_aliases, alias_types, legacy=False, feature_name=f"{computation_id}_condition")
         except (ValueError, FormulaFeatureCompilationError) as exc:
             raise ComputationConfigError("formula_parse_invalid", str(exc), path=f"computations[{index}].condition.expression", computation_id=computation_id) from exc
         if analysis.get("outputType") != "boolean":
             raise ComputationConfigError("computation_input_type_mismatch", "Condition expression must return boolean.", path=f"computations[{index}].condition.expression", computation_id=computation_id)
         return CompiledCondition("expression", expression, tree, on_null), int(analysis.get("minimumWarmupBars") or 0)
 
-    def _compile_expression(self, expression: str, inputs: Mapping[str, TypedReference], all_aliases: set[str], *, legacy: bool, feature_name: str) -> tuple[ast.Expression, dict[str, Any]]:
+    def _compile_expression(self, expression: str, inputs: Mapping[str, TypedReference], all_aliases: set[str], alias_types: Mapping[str, str], *, legacy: bool, feature_name: str) -> tuple[ast.Expression, dict[str, Any]]:
         tree = ast.parse(expression, mode="eval")
         if not legacy:
             tree = ast.fix_missing_locations(_InputNamespaceTransformer(set(inputs)).visit(tree))
         rendered = ast.unparse(tree)
         symbols = [f"__input_{name}" for name in inputs]
-        config = {"features": [{"outputs": sorted(all_aliases | set(symbols))}]}
+        symbol_types = dict(alias_types)
+        for name, reference in inputs.items():
+            ref = reference.refs[0] if reference.refs else ""
+            alias = ref.removeprefix("feature.") if ref.startswith("feature.") else ""
+            symbol_types[f"__input_{name}"] = alias_types.get(alias, "number")
+        config = {
+            "features": [{"outputs": sorted(all_aliases | set(symbols))}],
+            "featureTypes": symbol_types,
+        }
         analysis = analyze_formula_feature(config, f"__analysis_{feature_name}", rendered)
         return tree, analysis
 

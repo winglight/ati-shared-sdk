@@ -6,12 +6,14 @@ import ast
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from ati_shared_sdk.common.history_requirements import HistoryRequirement
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels.base import IndicatorKernel
 from .formula_feature_engine import FORMULA_COMPUTATION_LANGUAGE_VERSION
 
 
 INDICATOR_PACK_V2 = "indicator_pack.v2"
 INDICATOR_PACK_V3 = "indicator_pack.v3"
+COMPUTATION_TRANSFORM_V1 = "computation_transform.v1"
 FORMULA_IMPLEMENTATION_NAME = "feature_formula"
 FORMULA_IMPLEMENTATION_VERSION = "2.0.0"
 FORMULA_LANGUAGE_VERSION = FORMULA_COMPUTATION_LANGUAGE_VERSION
@@ -42,7 +44,7 @@ class CompiledComputation:
     outputs: Mapping[str, str]
     condition: CompiledCondition
     dependencies: tuple[str, ...]
-    required_history: int
+    required_history: HistoryRequirement
     kernel: IndicatorKernel | None = None
     formula_tree: ast.Expression | None = None
 
@@ -52,7 +54,7 @@ class CompiledComputationPlan:
     source_version: str
     computations: tuple[CompiledComputation, ...]
     output_aliases: tuple[str, ...]
-    required_history: int
+    required_history: HistoryRequirement
     canonical_config: Mapping[str, Any]
     fingerprint: str
     catalog_fingerprint: str
@@ -62,7 +64,7 @@ class CompiledComputationPlan:
 class ComputationExecutionResult:
     feature_rows: tuple[dict[str, Any], ...]
     feature_names: tuple[str, ...]
-    required_history: int
+    required_history: HistoryRequirement
 
 
 class ComputationConfigError(ValueError):
@@ -79,6 +81,7 @@ __all__ = [
     "CompiledCondition",
     "ComputationConfigError",
     "ComputationExecutionResult",
+    "COMPUTATION_TRANSFORM_V1",
     "FORMULA_IMPLEMENTATION_NAME",
     "FORMULA_IMPLEMENTATION_VERSION",
     "FORMULA_LANGUAGE_VERSION",

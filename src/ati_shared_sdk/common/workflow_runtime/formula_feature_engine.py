@@ -348,6 +348,9 @@ def _base_names(config: Mapping[str, Any]) -> set[str]:
 
     for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
         add_outputs(config.get(key))
+    feature_types = config.get("featureTypes")
+    if isinstance(feature_types, Mapping):
+        names.update(str(name).strip() for name in feature_types if str(name).strip())
     return names
 
 
@@ -649,6 +652,15 @@ def compile_formula_features(
 
     symbol_types = dict(_RAW_FIELD_TYPES)
     symbol_types.update({name: "number" for name in _base_names(config)})
+    configured_types = config.get("featureTypes")
+    if isinstance(configured_types, Mapping):
+        symbol_types.update(
+            {
+                str(name).strip(): str(value).strip()
+                for name, value in configured_types.items()
+                if str(name).strip() and str(value).strip() in {"number", "boolean", "string"}
+            }
+        )
     for name in ordered:
         inferred = _infer_type(trees[name], symbol_types, name)
         if inferred != analyses[name].output_type:

@@ -57,6 +57,8 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "analysis.market_regime",
         "selector.symbol_ranker",
         "feature.indicator_pack",
+        "feature.row_merge",
+        "feature.computation_transform",
         "feature.state_machine",
         "feature.asof_join",
         "feature.multi_asset_align",

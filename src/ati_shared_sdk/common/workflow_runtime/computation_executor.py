@@ -10,6 +10,7 @@ from typing import Any
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels.base import KernelExecutionContext
 
 from .computation_contracts import (
+    COMPUTATION_TRANSFORM_V1,
     CompiledComputation,
     CompiledComputationPlan,
     ComputationExecutionResult,
@@ -33,6 +34,15 @@ class ComputationExecutor:
         node_config: Mapping[str, Any],
     ) -> ComputationExecutionResult:
         feature_rows = _base_feature_rows(rows, variables)
+        if plan.source_version == COMPUTATION_TRANSFORM_V1:
+            source_fields = {str(name) for row in rows for name in row}
+            collisions = sorted(source_fields & set(plan.output_aliases))
+            if collisions:
+                raise RuntimeError(
+                    "Computation Transform output aliases collide with preserved source fields: "
+                    + ", ".join(collisions)
+                    + "."
+                )
         series = _series_map(feature_rows, rows)
         context = KernelExecutionContext(
             rows=rows,
@@ -179,7 +189,8 @@ def _base_feature_rows(rows: Sequence[Mapping[str, Any]], variables: Mapping[str
         if end is None and timestamp is not None:
             parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
             end = (parsed + timedelta(seconds=_interval_seconds(timeframe))).astimezone(UTC).isoformat()
-        result.append(
+        normalized = dict(row)
+        normalized.update(
             {
                 "symbol": row.get("symbol") or variables.get("symbol"),
                 "barIndex": index,
@@ -197,13 +208,19 @@ def _base_feature_rows(rows: Sequence[Mapping[str, Any]], variables: Mapping[str
                 "timeframe": timeframe,
             }
         )
+        result.append(normalized)
     return result
 
 
 def _series_map(feature_rows: Sequence[Mapping[str, Any]], source_rows: Sequence[Mapping[str, Any]]) -> dict[str, Sequence[Any]]:
+    field_names = {
+        str(name)
+        for row in (*feature_rows, *source_rows)
+        for name in row
+    }
     result: dict[str, Sequence[Any]] = {
         name: [row.get(name) for row in feature_rows]
-        for name in ("symbol", "barIndex", "open", "high", "low", "close", "volume", "timestamp", "time", "timeframe")
+        for name in sorted(field_names)
     }
     result["hlc3"] = [
         None if row.get("high") is None or row.get("low") is None or row.get("close") is None else (float(row["high"]) + float(row["low"]) + float(row["close"])) / 3.0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ati_shared_sdk.common.strategy_semantics.rolling_statistics import session_time_quantile, validate_session_window
+from ati_shared_sdk.common.history_requirements import HistoryRequirement, SessionTimeHistoryWindow
 from .base import IndicatorDefinition, InputPortDefinition, OutputPortDefinition, ParameterDefinition
 from .factory import CallableIndicatorKernel, numeric_series
 
@@ -21,8 +22,18 @@ DEFINITION = IndicatorDefinition(
 
 def _validate(inputs, parameters): validate_session_window(parameters)
 def _history(parameters):
-    sessions, _, include, _, _, _ = validate_session_window(parameters)
-    return sessions + (0 if include else 1)
+    sessions, minimum, include, _, timezone, bucket_minutes = validate_session_window(parameters)
+    return HistoryRequirement(
+        calendar_windows=(
+            SessionTimeHistoryWindow(
+                sessions=sessions,
+                session_timezone=timezone,
+                bucket_minutes=bucket_minutes,
+                include_current=include,
+                minimum_comparable_sessions=minimum,
+            ),
+        )
+    )
 def _compute(context, inputs, parameters):
     sessions, minimum, include, quantile, timezone, bucket_minutes = validate_session_window(parameters)
     rows = [dict(row) for row in context.rows]

@@ -7,6 +7,7 @@ import builtins
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -15,9 +16,10 @@ import traceback
 from types import CodeType
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ati_shared_sdk.common.market_data.api import MarketDataBarPayload, MarketDataServiceClient
+from ati_shared_sdk.common.history_requirements import HistoryCoveragePlanner, HistoryRequirement
 from ati_shared_sdk.common.ee_engine import EEContext, EEMarketSnapshot, EEPosition, EERiskState, EEStateMetrics, evaluate_ee
 from ati_shared_sdk.common.node_semantics_registry import (
     DISABLED_STATUS,
@@ -74,6 +76,8 @@ from .builtin_nodes import (
     ExitEERuleNode,
     ExecutionTradeSignalBatchNode,
     FeatureIndicatorPackNode,
+    FeatureRowMergeNode,
+    FeatureComputationTransformNode,
     FeatureMarketRegimeClassifierNode,
     FeatureStateMachineNode,
     FeatureAsofJoinNode,
@@ -99,6 +103,7 @@ from .computation_executor import ComputationExecutor
 from .signal_feature_contract import (
     available_signal_rule_features,
     available_state_machine_features,
+    declared_feature_output_fields,
 )
 from .node_framework import FunctionNode, NodeContext as RuntimeNodeContext
 from .schemas import (
@@ -114,6 +119,7 @@ from .schemas import (
     strategy_studio_node_primary_from_path,
 )
 from .semantic_capabilities import semantic_capabilities_for
+from .row_merge import RowMergeError, compile_row_merge_config, merge_row_aligned_features
 
 _US_EASTERN = ZoneInfo("America/New_York")
 _OPTION_LATE_CLOSE_UNDERLYINGS = frozenset({"SPY", "QQQ", "IWM"})
@@ -989,6 +995,8 @@ class StrategyStudioWorkflowEngine:
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
             "feature.indicator_pack": FeatureIndicatorPackNode.DEFINITION,
+            "feature.row_merge": FeatureRowMergeNode.DEFINITION,
+            "feature.computation_transform": FeatureComputationTransformNode.DEFINITION,
             "feature.state_machine": FeatureStateMachineNode.DEFINITION,
             "feature.asof_join": FeatureAsofJoinNode.DEFINITION,
             "feature.multi_asset_align": FeatureMultiAssetAlignNode.DEFINITION,
@@ -1242,6 +1250,8 @@ class StrategyStudioWorkflowEngine:
             "analysis.market_regime": self._execute_market_regime,
             "selector.symbol_ranker": self._execute_symbol_ranker,
             "feature.indicator_pack": self._execute_indicator_pack,
+            "feature.row_merge": self._execute_feature_row_merge,
+            "feature.computation_transform": self._execute_feature_computation_transform,
             "feature.state_machine": self._execute_feature_state_machine,
             "feature.asof_join": self._execute_feature_asof_join,
             "feature.multi_asset_align": self._execute_feature_multi_asset_align,
@@ -1326,6 +1336,12 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["feature.indicator_pack"] = FeatureIndicatorPackNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.indicator_pack", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.row_merge"] = FeatureRowMergeNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.row_merge", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.computation_transform"] = FeatureComputationTransformNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.computation_transform", node_ctx, inputs)
         )
         self._framework_nodes["feature.state_machine"] = FeatureStateMachineNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.state_machine", node_ctx, inputs)
@@ -1787,6 +1803,89 @@ class StrategyStudioWorkflowEngine:
                                 nodeId=node.node_id,
                             )
                         )
+            if node.type == "feature.computation_transform":
+                try:
+                    plan = ComputationCompiler().compile(node.config)
+                except ComputationConfigError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.{exc.path}" if exc.path else f"nodes[{index}].config",
+                            message=str(exc),
+                            code=exc.code,
+                            nodeId=node.node_id,
+                        )
+                    )
+                else:
+                    source_edges = [
+                        edge
+                        for edge in workflow.edges
+                        if edge.to_node_id == node.node_id
+                        and edge.to_input_key == "features"
+                    ]
+                    if len(source_edges) == 1:
+                        available_source_fields = declared_feature_output_fields(
+                            workflow,
+                            source_edges[0].from_node_id,
+                        )
+                        required_source_fields = {
+                            ref.removeprefix("source.")
+                            for computation in plan.computations
+                            for reference in computation.inputs.values()
+                            for ref in reference.refs
+                            if ref.startswith("source.")
+                        }
+                        missing_source_fields = sorted(
+                            required_source_fields - available_source_fields
+                        )
+                        if missing_source_fields:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.computations",
+                                    message=(
+                                        "Computation Transform references source fields that are not "
+                                        "declared by its upstream projection: "
+                                        + ", ".join(missing_source_fields)
+                                        + "."
+                                    ),
+                                    code="capability_input_field_missing",
+                                    nodeId=node.node_id,
+                                    suggestion=(
+                                        "Project the missing fields in the upstream Row Merge or correct "
+                                        "the source.* input references."
+                                    ),
+                                )
+                            )
+                        collisions = sorted(
+                            set(plan.output_aliases) & available_source_fields
+                        )
+                        if collisions:
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{index}].config.computations",
+                                    message=(
+                                        "Computation Transform output aliases collide with preserved "
+                                        "upstream fields: " + ", ".join(collisions) + "."
+                                    ),
+                                    code="computation_output_collision",
+                                    nodeId=node.node_id,
+                                )
+                            )
+            if node.type == "feature.row_merge":
+                try:
+                    compile_row_merge_config(node.config)
+                except RowMergeError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.{exc.path}" if exc.path else f"nodes[{index}].config",
+                            message=str(exc),
+                            code=exc.code,
+                            nodeId=node.node_id,
+                        )
+                    )
             if node.type == "feature.volume_profile":
                 try:
                     profile_spec = compile_volume_profile_config(node.config)
@@ -2581,6 +2680,16 @@ class StrategyStudioWorkflowEngine:
                             nodeId=node.node_id,
                         )
                     )
+                if node.type == "feature.row_merge" and key == "features" and count < 2:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].inputs.features",
+                            message="feature.row_merge requires at least two aliased feature-set edges.",
+                            code="row_merge_inputs_incomplete",
+                            nodeId=node.node_id,
+                        )
+                    )
                 if count <= 1:
                     continue
                 contract = input_contracts.get(key) or {}
@@ -2633,6 +2742,7 @@ class StrategyStudioWorkflowEngine:
                 aliases_required = (
                     len(source_instruments) > 1
                     or (node.type == "feature.multi_asset_align" and key == "frames")
+                    or (node.type == "feature.row_merge" and key == "features")
                     or (node.type == "feature.market_regime_classifier" and key == "contextFeatures")
                     or (node.type == "decision.route_merge" and key == "decisions")
                     or (
@@ -2674,6 +2784,26 @@ class StrategyStudioWorkflowEngine:
                                 nodeId=node.node_id,
                             )
                         )
+                if node.type == "feature.row_merge" and key == "features":
+                    configured_aliases = {
+                        str(item.get("inputAlias") or "").strip()
+                        for item in node.config.get("inputs", [])
+                        if isinstance(item, Mapping) and str(item.get("inputAlias") or "").strip()
+                    }
+                    connected_aliases = set(nonempty_aliases)
+                    if configured_aliases != connected_aliases:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.inputs",
+                                message=(
+                                    "feature.row_merge config aliases must exactly match connected toInputAlias values; "
+                                    f"configured={sorted(configured_aliases)}, connected={sorted(connected_aliases)}."
+                                ),
+                                code="row_merge_input_alias_mismatch",
+                                nodeId=node.node_id,
+                            )
+                        )
             if (
                 node.type == "decision.signal_rule_engine"
                 and node.config.get("version") == DSL_V3_VERSION
@@ -2695,9 +2825,24 @@ class StrategyStudioWorkflowEngine:
                         symbol = str(source.config.get("symbol") or "").strip().upper()
                         timeframe = str(source.config.get("timeframe") or "").strip().lower()
                         return (symbol, timeframe) if symbol and timeframe else None
+                    if source.type == "feature.row_merge":
+                        primary_alias = str(source.config.get("primaryInputAlias") or "").strip()
+                        upstream = next(
+                            (
+                                edge.from_node_id
+                                for edge in workflow.edges
+                                if edge.to_node_id == source.node_id
+                                and edge.to_input_key == "features"
+                                and str(edge.to_input_alias or "").strip() == primary_alias
+                            ),
+                            None,
+                        )
+                        return row_clock(upstream, seen | {node_id}) if upstream is not None else None
                     cardinality_input = {
                         "feature.indicator_pack": "bars",
+                        "feature.computation_transform": "features",
                         "feature.state_machine": "features",
+                        "feature.volume_profile": "anchorBars",
                         "feature.market_regime_classifier": "primary",
                         "feature.asof_join": "primary",
                         "control.conditional_router": "context",
@@ -3415,7 +3560,8 @@ class StrategyStudioWorkflowEngine:
             .strip()
         )
         configured_lookback = max(_coerce_int(config.get("lookbackBars"), default=500), 50)
-        required_lookback = self._required_lookback_for_node(context.workflow, node.node_id)
+        required_history = self._required_history_for_node(context.workflow, node.node_id)
+        required_lookback = required_history.bar_warmup
         # ``lookbackBars`` is the total source history budget.  A downstream
         # node's warmup is a minimum requirement within that same history, not
         # an additional window to append to it.
@@ -3425,6 +3571,7 @@ class StrategyStudioWorkflowEngine:
         runtime_mode = str(
             context.variables.get("runtimeMode") or context.workflow.execution_profile.mode or ""
         ).strip().lower()
+        inline_coverage = None
         if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
             normalized_bars = _sort_bars_chronologically([dict(item) for item in bars if isinstance(item, Mapping)])
             if not normalized_bars:
@@ -3442,8 +3589,14 @@ class StrategyStudioWorkflowEngine:
                         "requestedBars": configured_lookback,
                         "effectiveBars": 0,
                         "minimumRequiredBars": required_lookback,
+                        "requiredHistory": required_history.as_dict(),
                     }
                 raise RuntimeError("Inline bars input is empty.")
+            if required_history.has_calendar_windows:
+                inline_coverage = HistoryCoveragePlanner().evaluate(
+                    tuple(normalized_bars),
+                    required_history,
+                )
             if runtime_mode == "backtest":
                 return {
                     "symbol": symbol,
@@ -3453,6 +3606,7 @@ class StrategyStudioWorkflowEngine:
                     "requestedBars": configured_lookback,
                     "effectiveBars": len(normalized_bars),
                     "minimumRequiredBars": required_lookback,
+                    "requiredHistory": required_history.as_dict(),
                 }
             inline_current = True
             if runtime_mode == "realtime":
@@ -3463,15 +3617,21 @@ class StrategyStudioWorkflowEngine:
                     interval_seconds=interval_seconds,
                     now=end,
                 )
-            if inline_current and len(normalized_bars) >= lookback_bars:
+            if (
+                inline_current
+                and len(normalized_bars) >= lookback_bars
+                and self._history_rows_ready(normalized_bars, required_history)
+            ):
+                selected_bars = normalized_bars if required_history.has_calendar_windows else normalized_bars[-lookback_bars:]
                 return {
                     "symbol": symbol,
                     "timeframe": timeframe,
-                    "bars": normalized_bars[-lookback_bars:],
+                    "bars": selected_bars,
                     "source": "inline",
                     "requestedBars": configured_lookback,
-                    "effectiveBars": lookback_bars,
+                    "effectiveBars": len(selected_bars),
                     "minimumRequiredBars": required_lookback,
+                    "requiredHistory": required_history.as_dict(),
                 }
         prefer_local_threshold = max(_coerce_int(config.get("preferLocalAboveBars"), default=600), 1)
         requested_window_seconds = self._resolve_history_window_seconds(
@@ -3482,6 +3642,12 @@ class StrategyStudioWorkflowEngine:
             lookback_bars=lookback_bars,
             interval_seconds=interval_seconds,
         )
+        if required_history.has_calendar_windows:
+            calendar_start = HistoryCoveragePlanner.conservative_start(end, required_history)
+            requested_window_seconds = max(
+                requested_window_seconds,
+                int((end - calendar_start).total_seconds()),
+            )
         start = datetime.fromtimestamp(end.timestamp() - requested_window_seconds, UTC)
 
         # Small windows use the market-data API only when a service endpoint is available.
@@ -3501,15 +3667,17 @@ class StrategyStudioWorkflowEngine:
                 interval_seconds=interval_seconds,
                 now=end,
             )
-            if api_current and len(api_result) >= lookback_bars:
+            if api_current and len(api_result) >= lookback_bars and self._history_rows_ready(api_result, required_history):
+                selected_bars = api_result if required_history.has_calendar_windows else api_result[-lookback_bars:]
                 return {
                     "symbol": symbol,
                     "timeframe": timeframe,
-                    "bars": api_result[-lookback_bars:],
+                    "bars": selected_bars,
                     "source": "market_data_service",
                     "requestedBars": configured_lookback,
-                    "effectiveBars": lookback_bars,
+                    "effectiveBars": len(selected_bars),
                     "minimumRequiredBars": required_lookback,
+                    "requiredHistory": required_history.as_dict(),
                 }
 
         local_result = await self._load_bars_from_local_cache(
@@ -3527,18 +3695,25 @@ class StrategyStudioWorkflowEngine:
             interval_seconds=interval_seconds,
             now=end,
         )
-        if local_current and len(local_result) >= lookback_bars:
+        if local_current and len(local_result) >= lookback_bars and self._history_rows_ready(local_result, required_history):
+            selected_bars = local_result if required_history.has_calendar_windows else local_result[-lookback_bars:]
             return {
                 "symbol": symbol,
                 "timeframe": timeframe,
-                "bars": local_result[-lookback_bars:],
+                "bars": selected_bars,
                 "source": "local_parquet",
                 "requestedBars": configured_lookback,
-                "effectiveBars": lookback_bars,
+                "effectiveBars": len(selected_bars),
                 "minimumRequiredBars": required_lookback,
+                "requiredHistory": required_history.as_dict(),
             }
 
         if not self._market_data_api_available():
+            if inline_coverage is not None and not inline_coverage.ready:
+                raise RuntimeError(
+                    "history_coverage_insufficient: Inline market bars do not satisfy the typed "
+                    f"history requirement; coverage={inline_coverage.as_dict()}."
+                )
             raise RuntimeError("Local market data cache was insufficient and market data service is not configured.")
         api_result = await self._load_required_bars_from_api(
             symbol=symbol,
@@ -3557,21 +3732,27 @@ class StrategyStudioWorkflowEngine:
             interval_seconds=interval_seconds,
             now=end,
         )
-        if len(api_result) < lookback_bars or not api_current:
+        coverage = HistoryCoveragePlanner().evaluate(api_result, required_history) if api_result else None
+        if len(api_result) < lookback_bars or not api_current or (coverage is not None and not coverage.ready):
+            coverage_suffix = (
+                f", coverage={coverage.as_dict()}" if coverage is not None and not coverage.ready else ""
+            )
             raise RuntimeError(
-                "Market bars are insufficient for workflow execution: "
+                "history_coverage_insufficient: Market bars are insufficient for workflow execution: "
                 f"required {lookback_bars} "
                 f"(configured {configured_lookback}, downstream minimum {required_lookback}), "
-                f"got {len(api_result)}."
+                f"got {len(api_result)}{coverage_suffix}."
             )
+        selected_bars = api_result if required_history.has_calendar_windows else api_result[-lookback_bars:]
         return {
             "symbol": symbol,
             "timeframe": timeframe,
-            "bars": api_result[-lookback_bars:],
+            "bars": selected_bars,
             "source": "market_data_service",
             "requestedBars": configured_lookback,
-            "effectiveBars": lookback_bars,
+            "effectiveBars": len(selected_bars),
             "minimumRequiredBars": required_lookback,
+            "requiredHistory": required_history.as_dict(),
         }
 
     def _build_market_bars_output(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -3612,6 +3793,7 @@ class StrategyStudioWorkflowEngine:
                 "source": payload.get("source"),
                 "requestedBars": payload.get("requestedBars"),
                 "effectiveBars": payload.get("effectiveBars"),
+                "requiredHistory": payload.get("requiredHistory"),
             },
             "trace": {},
             "artifacts": {},
@@ -3915,7 +4097,7 @@ class StrategyStudioWorkflowEngine:
                 "indicatorConfig": dict(node.config),
                 "computationPlan": {
                     "sourceVersion": plan.source_version,
-                    "requiredHistory": plan.required_history,
+                    "requiredHistory": plan.required_history.as_dict(),
                     "fingerprint": plan.fingerprint,
                     "catalogFingerprint": plan.catalog_fingerprint,
                     "implementations": [
@@ -3927,6 +4109,128 @@ class StrategyStudioWorkflowEngine:
             "trace": {},
             "artifacts": {"bars": rows},
             "stats": {"rows": len(rows)},
+        }
+
+    async def _execute_feature_row_merge(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        _: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        raw_frames = inputs.get("featuresByAlias")
+        if not isinstance(raw_frames, Mapping) or len(raw_frames) < 2:
+            raise RuntimeError(
+                "row_merge_inputs_incomplete: feature.row_merge requires at least two feature sets with stable toInputAlias values."
+            )
+        try:
+            plan = compile_row_merge_config(node.config)
+            frames = {
+                str(alias): self._extract_feature_rows(payload)
+                for alias, payload in raw_frames.items()
+            }
+            rows = merge_row_aligned_features(frames, plan=plan)
+        except RowMergeError as exc:
+            location = f" at `{exc.path}`" if exc.path else ""
+            raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
+        latest = dict(rows[-1]) if rows else {}
+        field_schemas: dict[str, dict[str, Any]] = {}
+        for field_name in sorted(latest):
+            values = [row.get(field_name) for row in rows]
+            present = [value for value in values if value is not None]
+            value_types = {
+                "boolean" if isinstance(value, bool)
+                else "integer" if isinstance(value, int)
+                else "number" if isinstance(value, (float, Decimal))
+                else "string" if isinstance(value, str)
+                else "array" if isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+                else "object" if isinstance(value, Mapping)
+                else type(value).__name__
+                for value in present
+            }
+            field_schemas[field_name] = {
+                "dataType": next(iter(value_types)) if len(value_types) == 1 else ("mixed" if value_types else "unknown"),
+                "nullable": len(present) != len(values),
+            }
+        primary_payload = raw_frames.get(plan.primary_input_alias)
+        primary_meta = (
+            primary_payload.get("meta")
+            if isinstance(primary_payload, Mapping) and isinstance(primary_payload.get("meta"), Mapping)
+            else {}
+        )
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "rows": len(rows),
+                "symbol": latest.get("symbol"),
+                "featureRows": rows,
+            },
+            "meta": {
+                "featureNames": sorted(latest),
+                "fieldOrigins": plan.field_origins,
+                "fieldSchemas": field_schemas,
+                "inputAliases": [item.alias for item in plan.inputs],
+                "primaryInputAlias": plan.primary_input_alias,
+                "joinKeys": list(plan.join_keys),
+                "clock": dict(primary_meta.get("clock") or {}) if isinstance(primary_meta, Mapping) else {},
+                "rowMergeVersion": "row_merge.v1",
+            },
+            "trace": {},
+            "artifacts": {},
+            "stats": {"rows": len(rows), "inputFrames": len(frames)},
+        }
+
+    async def _execute_feature_computation_transform(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        rows = self._extract_feature_rows(inputs.get("features"))
+        if not rows:
+            raise RuntimeError("feature.computation_transform requires non-empty feature rows.")
+        try:
+            plan = ComputationCompiler().compile(node.config)
+            result = ComputationExecutor().execute(
+                plan,
+                rows,
+                variables={
+                    **dict(context.variables),
+                    "symbol": context.variables.get("symbol") or context.workflow.execution_profile.symbol,
+                    "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
+                },
+                node_config=node.config,
+            )
+        except ComputationConfigError as exc:
+            location = f" at `{exc.path}`" if exc.path else ""
+            raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
+        feature_rows = [dict(row) for row in result.feature_rows]
+        latest = dict(feature_rows[-1]) if feature_rows else {}
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "rows": len(feature_rows),
+                "symbol": latest.get("symbol"),
+                "featureRows": feature_rows,
+            },
+            "meta": {
+                "featureNames": sorted(latest),
+                "preservedInputFields": sorted(set(rows[-1]) if rows else set()),
+                "computationPlan": {
+                    "sourceVersion": plan.source_version,
+                    "requiredHistory": plan.required_history.as_dict(),
+                    "fingerprint": plan.fingerprint,
+                    "catalogFingerprint": plan.catalog_fingerprint,
+                    "implementations": [
+                        f"{item.implementation_name}@{item.implementation_version}"
+                        for item in plan.computations
+                    ],
+                },
+            },
+            "trace": {},
+            "artifacts": {},
+            "stats": {"rows": len(feature_rows)},
         }
 
     async def _execute_symbol_ranker(
@@ -5960,27 +6264,34 @@ class StrategyStudioWorkflowEngine:
             self._local_bar_provider = None
         return self._local_bar_provider
 
-    def _required_lookback_for_node(
+    def _required_history_for_node(
         self,
         workflow: StrategyStudioWorkflowDefinition,
         node_id: str,
-    ) -> int:
+    ) -> HistoryRequirement:
         outgoing_by_source: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for edge in workflow.edges:
             outgoing_by_source[edge.from_node_id].append((edge.to_node_id, edge.to_input_key))
         nodes_by_id = {node.node_id: node for node in workflow.nodes}
 
-        def _required_for_target(target_id: str, via_input_key: str, visited: set[str]) -> int:
+        def _required_for_target(
+            target_id: str,
+            via_input_key: str,
+            visited: set[str],
+        ) -> HistoryRequirement:
             if target_id in visited:
-                return 0
+                return HistoryRequirement()
             visited = {*visited, target_id}
             target = nodes_by_id.get(target_id)
             if target is None:
-                return 0
+                return HistoryRequirement()
             required = 0
-            if target.type == "feature.indicator_pack":
+            typed_required = HistoryRequirement()
+            if target.type in {"feature.indicator_pack", "feature.computation_transform"}:
                 try:
-                    required = max(required, ComputationCompiler().compile(target.config).required_history)
+                    typed_required = typed_required.union(
+                        ComputationCompiler().compile(target.config).required_history
+                    )
                 except ComputationConfigError:
                     pass
             history_scale = 1
@@ -6018,6 +6329,14 @@ class StrategyStudioWorkflowEngine:
                     required = max(required, compile_market_regime_config(target.config).required_lookback)
                 except ValueError:
                     pass
+            if target.type == "feature.state_machine":
+                try:
+                    required = max(
+                        required,
+                        compile_state_machine_config(target.config).required_lookback,
+                    )
+                except ValueError:
+                    pass
             if target.type == "decision.signal_rule_engine":
                 config = dict(target.config)
                 for key in ("entryRules", "exitRules"):
@@ -6047,19 +6366,47 @@ class StrategyStudioWorkflowEngine:
                     adx_len + adx_smooth + 20,
                     atr_len_trade + 20,
                 )
-            downstream = max(
-                (
+            typed_required = typed_required.union(HistoryRequirement.bars(required))
+            downstream = HistoryRequirement()
+            for child_id, child_input_key in outgoing_by_source.get(target_id, []):
+                downstream = downstream.union(
                     _required_for_target(child_id, child_input_key, visited)
-                    for child_id, child_input_key in outgoing_by_source.get(target_id, [])
-                ),
-                default=0,
-            )
-            return (required + downstream) * history_scale
+                )
+            composed = typed_required.then(downstream)
+            if history_scale != 1:
+                composed = HistoryRequirement(
+                    bar_warmup=composed.bar_warmup * history_scale,
+                    calendar_windows=composed.calendar_windows,
+                )
+            return composed
 
-        required = 0
+        required = HistoryRequirement()
         for target_id, input_key in outgoing_by_source.get(node_id, []):
-            required = max(required, _required_for_target(target_id, input_key, {node_id}))
+            required = required.union(
+                _required_for_target(target_id, input_key, {node_id})
+            )
         return required
+
+    def _required_lookback_for_node(
+        self,
+        workflow: StrategyStudioWorkflowDefinition,
+        node_id: str,
+    ) -> int:
+        """Bars-only compatibility view for existing data providers."""
+
+        return self._required_history_for_node(workflow, node_id).bar_warmup
+
+    @staticmethod
+    def _history_rows_ready(
+        rows: Sequence[Mapping[str, Any]],
+        requirement: HistoryRequirement,
+    ) -> bool:
+        if not requirement.has_calendar_windows:
+            return True
+        try:
+            return HistoryCoveragePlanner().evaluate(tuple(rows), requirement).ready
+        except (TypeError, ValueError, ZoneInfoNotFoundError):
+            return False
 
     async def _execute_trend_tracker(
         self,

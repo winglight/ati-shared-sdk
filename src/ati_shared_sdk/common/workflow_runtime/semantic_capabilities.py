@@ -63,6 +63,85 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
             "priority": 100,
         }
     ],
+    "feature.row_merge": [
+        {
+            "capabilityId": "feature.row_aligned_merge.v1",
+            "requirementKinds": ["feature_composition"],
+            "behaviorModes": ["same_clock_row_merge"],
+            "ownershipScopes": ["strategy_graph"],
+            "inputs": {
+                "features": {
+                    "valueTypes": ["feature_set"],
+                    "clockRoles": ["decision_clock"],
+                    "cardinality": "two_or_more_row_aligned",
+                }
+            },
+            "output": {
+                "valueType": "feature_set",
+                "clock": "input_clock",
+                "cardinality": "input_rows",
+            },
+            "statefulness": "stateless_alignment",
+            "guarantees": [
+                "same_symbol",
+                "same_timestamp",
+                "same_row_count",
+                "causal",
+                "no_fill",
+                "no_drop",
+            ],
+            "exclusions": [
+                "asof",
+                "higher_timeframe_broadcast",
+                "intrabar_aggregation",
+                "execution_resolution",
+            ],
+            "environmentCoverage": ["research", "backtest", "simulation", "paper", "live", "replay"],
+            "priority": 130,
+        }
+    ],
+    "feature.computation_transform": [
+        {
+            "capabilityId": "feature.row_aligned_computation.v1",
+            "requirementKinds": ["feature_computation"],
+            "behaviorModes": [
+                "registered_indicator",
+                "formula",
+                "reusable_numeric",
+                "reusable_boolean",
+                "rolling_statistics",
+            ],
+            "ownershipScopes": ["strategy_graph"],
+            "inputs": {
+                "features": {
+                    "valueTypes": ["feature_set"],
+                    "clockRoles": ["decision_clock"],
+                    "cardinality": "one",
+                }
+            },
+            "output": {
+                "valueType": "feature_set",
+                "clock": "input_clock",
+                "cardinality": "input_rows",
+            },
+            "statefulness": "rolling_history_only",
+            "guarantees": ["causal", "catalog_versioned", "row_aligned", "preserves_input_rows"],
+            "behaviorConstraints": {
+                "appliesToModes": ["rolling_statistics", "rolling_zscore"],
+                "allowedValues": {
+                    "statistic": [
+                        "mean",
+                        "standard_deviation",
+                        "stddev",
+                        "zscore",
+                    ]
+                }
+            },
+            "exclusions": ["entry_decision", "same_clock_multi_input_merge"],
+            "environmentCoverage": ["research", "backtest", "simulation", "paper", "live", "replay"],
+            "priority": 125,
+        }
+    ],
     "feature.volume_profile": [
         {
             "capabilityId": "feature.price_distribution.volume_profile.v1",
@@ -177,6 +256,7 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
             "statefulness": "rolling_history_only",
             "guarantees": ["causal", "row_aligned", "explicit_warmup"],
             "behaviorConstraints": {
+                "appliesToModes": ["rolling_statistics", "rolling_zscore"],
                 "allowedValues": {
                     "statistic": [
                         "mean",
@@ -401,7 +481,7 @@ def semantic_capability_catalog() -> dict[str, Any]:
         "generatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "authority": "ati-shared-sdk.workflow_runtime.node_definitions",
         "role": "capability_facts",
-        "compatibleVersions": ["semantic_binding_plan.v1"],
+        "compatibleVersions": ["semantic_binding_plan.v1", "semantic_binding_plan.v2"],
         "nodes": {
             node_type: copy.deepcopy(capabilities)
             for node_type, capabilities in sorted(_CAPABILITIES.items())

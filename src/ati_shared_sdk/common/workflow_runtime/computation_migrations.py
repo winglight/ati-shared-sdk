@@ -13,6 +13,7 @@ from .computation_contracts import (
     FORMULA_IMPLEMENTATION_NAME,
     FORMULA_IMPLEMENTATION_VERSION,
     FORMULA_LANGUAGE_VERSION,
+    COMPUTATION_TRANSFORM_V1,
     INDICATOR_PACK_V2,
     INDICATOR_PACK_V3,
     ComputationConfigError,
@@ -24,7 +25,7 @@ _RAW_REFS = frozenset({"symbol", "timestamp", "time", "timeframe", "barIndex", "
 
 def canonicalize_indicator_pack_config(config: Mapping[str, Any]) -> dict[str, Any]:
     version = str(config.get("version") or INDICATOR_PACK_V2).strip()
-    if version == INDICATOR_PACK_V3:
+    if version in {INDICATOR_PACK_V3, COMPUTATION_TRANSFORM_V1}:
         return deepcopy(dict(config))
     if version != INDICATOR_PACK_V2:
         raise ComputationConfigError("computation_config_invalid", f"Unsupported indicator pack version `{version}`.", path="version")

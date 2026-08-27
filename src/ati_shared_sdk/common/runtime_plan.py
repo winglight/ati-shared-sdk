@@ -13,10 +13,17 @@ from .strategy_semantics.signal_rule_engine_dsl import (
 )
 from .strategy_semantics.state_machine import compile_state_machine_config
 from .strategy_semantics.market_regime import compile_market_regime_config
+from .strategy_semantics.volume_profile import compile_volume_profile_config
+from .workflow_runtime.computation_compiler import ComputationCompiler
+from .workflow_runtime.row_merge import compile_row_merge_config
 from .workflow_runtime.signal_feature_contract import FIXED_SIGNAL_FEATURES_BY_NODE_TYPE
 
 
 CAPABILITY_BY_NODE_VERSION = {
+    ("feature.indicator_pack", "indicator_pack.v3"): "feature.indicator_pack@indicator_pack.v3",
+    ("feature.row_merge", "row_merge.v1"): "feature.row_merge@row_merge.v1",
+    ("feature.computation_transform", "computation_transform.v1"): "feature.computation_transform@computation_transform.v1",
+    ("feature.volume_profile", "volume_profile.v1"): "feature.volume_profile@volume_profile.v1",
     ("feature.state_machine", "feature_state_machine.v1"): "feature.state_machine@feature_state_machine.v1",
     ("feature.asof_join", "feature_asof_join.v1"): "feature.asof_join@feature_asof_join.v1",
     ("feature.market_regime_classifier", "market_regime.two_axis.v1"): "feature.market_regime_classifier@market_regime.two_axis.v1",
@@ -78,8 +85,17 @@ def compile_strategy_runtime_plan(
         fixed_features = FIXED_SIGNAL_FEATURES_BY_NODE_TYPE.get(node.type)
         if fixed_features is not None:
             feature_catalog.update(fixed_features)
-        elif node.type == "feature.indicator_pack":
+        elif node.type in {"feature.indicator_pack", "feature.computation_transform"}:
             feature_catalog.update(_declared_indicator_features(node.config))
+        elif node.type == "feature.row_merge":
+            for item in node.config.get("inputs", []) if isinstance(node.config.get("inputs"), list) else []:
+                if not isinstance(item, Mapping):
+                    continue
+                for projection in item.get("select", []) if isinstance(item.get("select"), list) else []:
+                    if isinstance(projection, Mapping):
+                        name = str(projection.get("as") or projection.get("field") or "").strip()
+                        if name:
+                            feature_catalog.add(name)
         elif node.type == "feature.state_machine":
             feature_catalog.update(str(key) for key in (node.config.get("exports") or {}))
         elif node.type == "feature.asof_join":
@@ -114,8 +130,12 @@ def compile_strategy_runtime_plan(
                 raise RuntimePlanCompilationError("ASOF join is not causal.", code="workflow_future_reference_detected", path=f"stageGraphSpec.nodes[{index}].config")
         elif node.type == "feature.market_regime_classifier":
             compile_market_regime_config(node.config)
-        elif node.type == "feature.indicator_pack":
-            pass
+        elif node.type in {"feature.indicator_pack", "feature.computation_transform"}:
+            ComputationCompiler().compile(node.config)
+        elif node.type == "feature.row_merge":
+            compile_row_merge_config(node.config)
+        elif node.type == "feature.volume_profile":
+            compile_volume_profile_config(node.config)
         elif node.type == "decision.signal_rule_engine":
             signal_rules[node.node_id] = compile_signal_rule_engine_config(node.config, available_features=feature_catalog, node_id=node.node_id)
     supported = _supported_capabilities(capabilities)
@@ -156,6 +176,17 @@ def _declared_indicator_features(config: Mapping[str, Any]) -> set[str]:
 
     for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
         add_outputs(config.get(key))
+    computations = config.get("computations")
+    if isinstance(computations, Collection) and not isinstance(computations, (str, bytes, Mapping)):
+        for computation in computations:
+            if isinstance(computation, Mapping):
+                outputs = computation.get("outputs")
+                if isinstance(outputs, Mapping):
+                    features.update(
+                        str(alias).strip()
+                        for alias in outputs.values()
+                        if str(alias).strip()
+                    )
     derived = config.get("derivedFeatures")
     if isinstance(derived, Mapping):
         features.update(str(name).strip() for name in derived if str(name).strip())
@@ -163,7 +194,8 @@ def _declared_indicator_features(config: Mapping[str, Any]) -> set[str]:
 
 
 def _supported_capabilities(value: Collection[str] | Mapping[str, Any] | None) -> set[str]:
-    if value is None: return set()
+    if value is None:
+        return set()
     if isinstance(value, Mapping):
         return {str(key) for key, status in value.items() if status is True or status == "supported"}
     return {str(item) for item in value}

@@ -1556,6 +1556,7 @@ class LocalLicenseManager:
         )
         me_response: dict[str, Any] = {}
         credits_response: dict[str, Any] = {}
+        pnl_review_credit_estimate: Mapping[str, Any] | None = None
         if cloud_authorization.get("enabled") and (resolved_token or runtime_access_token):
             try:
                 me_response = self._cloud_request(
@@ -1572,6 +1573,20 @@ class LocalLicenseManager:
                     session_token=resolved_token,
                     **auth_kwargs,
                 )
+                try:
+                    estimate_response = self._cloud_request(
+                        "GET",
+                        "/cloud/local-runtime/ai/credit-estimates/pnl-review",
+                        base_url=resolved_base_url,
+                        session_token=resolved_token,
+                        **auth_kwargs,
+                    )
+                    raw_estimate = estimate_response.get("estimate")
+                    if isinstance(raw_estimate, Mapping):
+                        pnl_review_credit_estimate = raw_estimate
+                except Exception:
+                    # Credit hints are optional and must never make account data fail.
+                    pnl_review_credit_estimate = None
             except PermissionError:
                 cloud_authorization["last_error"] = "cloud_account_authorization_failed"
                 me_response = {}
@@ -1599,6 +1614,11 @@ class LocalLicenseManager:
                 "balance": int(credits.get("balance") or 0),
                 "purchased": int(credits.get("purchased") or 0),
                 "spent": int(credits.get("spent") or 0),
+            },
+            "credit_estimates": {
+                "pnl_review": dict(pnl_review_credit_estimate)
+                if pnl_review_credit_estimate is not None
+                else None,
             },
         }
 

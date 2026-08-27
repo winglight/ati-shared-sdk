@@ -66,6 +66,51 @@ def _market_regime_config(
 
 
 _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
+    "feature.row_merge": (
+        {
+            "templateId": "row_merge.same_clock",
+            "name": "Strict same-clock merge",
+            "nameZh": "严格同钟特征合并",
+            "description": "Start a fail-closed two-input row merge; replace aliases and projections to match connected feature sets.",
+            "descriptionZh": "创建失败即关闭的双输入逐行合并；请按实际连接修改别名和字段投影。",
+            "recommended": True,
+            "config": {
+                "version": "row_merge.v1",
+                "primaryInputAlias": "primary",
+                "joinKeys": ["symbol", "timestamp"],
+                "inputs": [
+                    {"inputAlias": "primary", "select": [{"field": "close", "as": "primaryClose"}]},
+                    {"inputAlias": "secondary", "select": [{"field": "close", "as": "secondaryClose"}]},
+                ],
+                "collisionPolicy": "error",
+                "missingRowPolicy": "error",
+            },
+        },
+    ),
+    "feature.computation_transform": (
+        {
+            "templateId": "computation_transform.formula",
+            "name": "Post-merge formula transform",
+            "nameZh": "合并后公式计算",
+            "description": "Apply the shared formula engine to an upstream feature field while preserving all source rows.",
+            "descriptionZh": "对上游特征字段使用共享公式引擎，并保留全部源行。",
+            "recommended": True,
+            "config": {
+                "version": "computation_transform.v1",
+                "computations": [
+                    {
+                        "id": "transformed_value",
+                        "kind": "formula",
+                        "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                        "inputs": {"value": {"type": "series", "ref": "source.close"}},
+                        "parameters": {"expression": "input.value", "language": "feature_formula.v2"},
+                        "condition": {"type": "always"},
+                        "outputs": {"value": "transformedValue"},
+                    }
+                ],
+            },
+        },
+    ),
     "control.conditional_router": (
         {
             "templateId": "conditional_router.single_select_owned",
@@ -664,6 +709,16 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
             if not isinstance(outputs, Sequence) or isinstance(outputs, (str, bytes)) or not outputs:
                 raise ValueError(f"features[{index}].outputs must not be empty.")
         return
+    if node_type == "feature.computation_transform":
+        from .computation_compiler import ComputationCompiler
+
+        ComputationCompiler().compile(config)
+        return
+    if node_type == "feature.row_merge":
+        from .row_merge import compile_row_merge_config
+
+        compile_row_merge_config(config)
+        return
     if node_type == "feature.market_regime_classifier":
         from ati_shared_sdk.common.strategy_semantics import compile_market_regime_config
 
@@ -823,7 +878,11 @@ def build_node_config_help(
         "description": override.get("description") or str(schema.get("description") or ""),
         "descriptionZh": override.get("descriptionZh"),
         "children": [{key: value for key, value in child.items() if value is not None} for child in children],
-        "formulaGuideAvailable": node_type == "feature.indicator_pack" and dot_path in {"computations", "derivedFeatures"},
+        "formulaGuideAvailable": (
+            node_type == "feature.indicator_pack" and dot_path in {"computations", "derivedFeatures"}
+        ) or (
+            node_type == "feature.computation_transform" and dot_path == "computations"
+        ),
     }
 
 
