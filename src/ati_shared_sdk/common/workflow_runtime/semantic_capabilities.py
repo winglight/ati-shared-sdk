@@ -37,7 +37,12 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
         {
             "capabilityId": "feature.reusable_computation.v1",
             "requirementKinds": ["feature_computation"],
-            "behaviorModes": ["registered_indicator", "formula", "reusable_numeric", "reusable_boolean"],
+            "behaviorModes": [
+                "registered_indicator",
+                "formula",
+                "reusable_numeric",
+                "reusable_boolean",
+            ],
             "ownershipScopes": ["strategy_graph"],
             "inputs": {
                 "bars": {
@@ -171,7 +176,30 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
             },
             "statefulness": "rolling_history_only",
             "guarantees": ["causal", "row_aligned", "explicit_warmup"],
-            "exclusions": ["cross_asset_alignment", "entry_decision", "labeled_state_classifier"],
+            "behaviorConstraints": {
+                "allowedValues": {
+                    "statistic": [
+                        "mean",
+                        "standard_deviation",
+                        "stddev",
+                        "zscore",
+                    ]
+                },
+                "forbiddenKeys": [
+                    "lookbackSessions",
+                    "percentile",
+                    "quantile",
+                    "timeSegmentation",
+                ],
+            },
+            "exclusions": [
+                "cross_asset_alignment",
+                "entry_decision",
+                "labeled_state_classifier",
+                "rolling_median",
+                "rolling_percentile",
+                "same_session_time_quantile",
+            ],
             "environmentCoverage": ["research", "backtest", "simulation", "paper", "live", "replay"],
             "priority": 110,
         }
@@ -242,7 +270,14 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
         {
             "capabilityId": "decision.entry_exit_gate.v1",
             "requirementKinds": ["decision_gate"],
-            "behaviorModes": ["all", "any", "k_of_n", "must_rules", "multi_feature_set_gate"],
+            "behaviorModes": [
+                "entry_gate",
+                "all",
+                "any",
+                "k_of_n",
+                "must_rules",
+                "multi_feature_set_gate",
+            ],
             "ownershipScopes": ["strategy_graph"],
             "inputs": {
                 "features": {

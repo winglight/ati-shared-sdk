@@ -97,7 +97,13 @@ def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_a
         assert "strategy_intent_spec_contract.json" in item.template
         assert "{{latest_user_request}}" in item.template
         assert "{{attachment_context_hint}}" in item.template
-        assert len(item.template) < 500
+        assert "先逐条保留来源已经明确定义的 entry、exit 与 risk 规则" in item.template
+        assert "workflow` 只能包含 `dataSources" in item.template
+        assert "不得补写替代交易规则" in item.template
+        assert "behavior.mode" in item.template
+        assert "不得自造别名" in item.template
+        assert "rule_labeled_state" in item.template
+        assert len(item.template) < 1_200
         assert item.output_schema_hint == "Defined by strategy_intent_spec_contract.json."
 
 
@@ -146,6 +152,12 @@ def test_attachment_governed_prompt_discards_database_template_rule_buildup() ->
     assert "Legacy rules" not in prompt
     assert "historical transcript" not in prompt
     assert "output format" not in prompt
+    assert "entry、exit 与 risk 规则" in prompt
+    assert "workflow` 只能包含 `dataSources" in prompt
+    assert "不得补写替代交易规则" in prompt
+    assert "behavior.mode" in prompt
+    assert "不得自造别名" in prompt
+    assert "rule_labeled_state" in prompt
 
 
 def test_workflow_generation_prompt_requires_success_or_failure_summary() -> None:
@@ -299,8 +311,9 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     assert "never guess a prefix" in asof_rules
     assert (
         contract["output"]["failureShape"]["error"]["code"]
-        == "workflow_platform_capability_unsupported"
+        == "workflow_binding_materialization_inconsistent"
     )
+    assert "resolved_binding_contradicts_materialization_contract" in failures
     assert "strategy-risk-overlay.v3" in contract["rules"]["generationDefaults"][1]
     capability_rules = " ".join(contract["rules"]["assetAndDataCapabilities"])
     indicator_rules = " ".join(contract["rules"]["indicatorExpressions"])

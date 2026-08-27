@@ -356,7 +356,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。先抽取策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属；不得把节点名称或推荐拓扑当成策略身份。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
+执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
 """.strip()
     strategy_intent_with_algorithm_template = """
 用户输入：
@@ -365,7 +365,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。先抽取策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属；不得把节点名称或推荐拓扑当成策略身份。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
+执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
 """.strip()
     workflow_generation_template = """
 用户输入：
@@ -374,7 +374,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 operation。`strategy_intent.json` 是策略事实，`semantic_binding_plan.json`（存在时）是已解析的能力与节点绑定事实；不得重新按需求名词选择节点、扩大节点语义或修改绑定状态。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `workflow_spec_contract.json`。`strategy_intent.json` 是策略事实，`semantic_binding_plan.json` 是绑定事实；不得重选节点、扩大语义、修改状态或重判重要性，只执行 plan。resolved binding 无法按合同实例化时，返回单一有界的 `workflow_binding_materialization_inconsistent`。合同附件是 Workflow 规格与输出格式的唯一权威；其他附件只提供任务事实。
 无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；changeSummary 不能替代 summary。成功时逐项说明 EXACT、等价替代、降级或舍弃，失败时说明阻塞原因。
 """.strip()
     workflow_revision_template = """
@@ -2110,8 +2110,18 @@ def apply_attachment_governed_prompt(
     )
     if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES:
         operation_instruction = (
-            "先抽取策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属；"
-            "不得把节点名称或推荐拓扑当成策略身份。"
+            "先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、"
+            "数据时间角色、输入输出、状态性、关键性与职责归属；不得因为来源同时描述 indicator、"
+            "reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；"
+            "不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 "
+            "`dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、"
+            "`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。"
+            "graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` "
+            "对应 kind 的规范值，不得自造别名；无滞回/保持期的当前行 k-of-n 投票不得误写成 "
+            "`rule_labeled_state`。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 "
+            "requirement，不得输出 source_defined_* prose bundle；新闻/财报/经济日历等未注册外部输入"
+            "必须标为 external_unregistered，仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，"
+            "但以外部事件为实际 alpha trigger 时仍是 identity。"
         )
     elif normalized_module in {
         "agents_strategy_studio_v2_workflow_generation",
@@ -2119,7 +2129,9 @@ def apply_attachment_governed_prompt(
     }:
         operation_instruction = (
             "`strategy_intent.json` 是策略事实，`semantic_binding_plan.json`（存在时）是已解析的能力与节点绑定事实；"
-            "不得重新按需求名词选择节点、扩大节点语义或修改绑定状态。"
+            "不得重新按需求名词选择节点、扩大节点语义、修改绑定状态或自行重判 requirement 重要性；"
+            "只实现 EXACT/SUBSTITUTED_EQUIVALENT/声明过的 DEGRADED，只省略 OMITTED；若 resolved binding "
+            "与规范 materialization contract 矛盾，返回一次有界的 workflow_binding_materialization_inconsistent。"
         )
     elif normalized_module == "agents_strategy_studio_v2_workflow_revision":
         operation_instruction = (
