@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -670,6 +672,73 @@ async def test_llm_service_max_attempts_one_respects_disabled_failover(
 
     assert result.ok is False
     assert calls == ["primary"]
+
+
+@pytest.mark.asyncio
+async def test_llm_service_timeout_caps_complete_failover_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = LlmProviderConfig(
+        provider_id="primary", url="https://primary.example/v1", priority=0
+    )
+    hanging_backup = LlmProviderConfig(
+        provider_id="hanging-backup", url="https://backup.example/v1", priority=10
+    )
+    never_reached = LlmProviderConfig(
+        provider_id="never-reached", url="https://last.example/v1", priority=20
+    )
+    calls: list[str] = []
+
+    async def request(**kwargs: object) -> tuple[str, dict[str, int] | None]:
+        config = kwargs["config"]
+        calls.append(config.provider_id)  # type: ignore[union-attr]
+        if config.provider_id == "primary":  # type: ignore[union-attr]
+            response = httpx.Response(
+                503,
+                request=httpx.Request(
+                    "POST", "https://primary.example/v1/chat/completions"
+                ),
+            )
+            raise httpx.HTTPStatusError(
+                "unavailable", request=response.request, response=response
+            )
+        await asyncio.Event().wait()
+        return '{"ok":true}', None
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: primary,
+            get_active_provider_id=lambda: "primary",
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=True),
+            list_providers=lambda: [primary, hanging_backup, never_reached],
+        ),
+        template_store=SimpleNamespace(
+            refresh=_async_noop,
+            find_template=lambda *_args: LlmPromptTemplate(
+                id="template-1",
+                module="test_module",
+                name="Test",
+                template="Hello",
+            ),
+        ),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+    )
+
+    started_at = time.perf_counter()
+    result = await service.run(
+        module="test_module",
+        variables={},
+        max_attempts=1,
+        timeout_seconds=1,
+    )
+
+    assert result.ok is False
+    assert "error_code=LLM_RUN_TIMEOUT" in str(result.error)
+    assert calls == ["primary", "hanging-backup"]
+    assert time.perf_counter() - started_at < 2
+    assert result.request_payload["providerAttempts"][-1]["reason"] == "run_timeout"
 
 
 @pytest.mark.asyncio

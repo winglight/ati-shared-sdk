@@ -837,6 +837,17 @@ class _LlmFailureDecision:
     cooldown_seconds: int | None = None
 
 
+class _LlmRunTimeoutError(RuntimeError):
+    """Raised when the caller's budget for the complete provider chain expires."""
+
+    def __init__(self, timeout_seconds: int) -> None:
+        super().__init__(
+            f"LLM run timed out after {timeout_seconds} seconds; "
+            "error_code=LLM_RUN_TIMEOUT"
+        )
+        self.timeout_seconds = timeout_seconds
+
+
 class LlmProviderConfigRepository(BaseRepository):
     async def load(self) -> tuple[dict[str, Any], str | None] | None:
         row = await self.fetch_one(
@@ -1412,11 +1423,14 @@ class LlmService:
         # max_attempts limits requests to each provider; only the failover
         # policy controls whether later providers remain eligible.
         candidates = self._eligible_provider_candidates(policy)
-        if timeout_seconds is not None:
-            candidates = [
-                replace(item, timeout_seconds=max(int(timeout_seconds), _LLM_MIN_TIMEOUT_SECONDS))
-                for item in candidates
-            ]
+        run_timeout_seconds = (
+            max(1, int(timeout_seconds)) if timeout_seconds is not None else None
+        )
+        run_deadline = (
+            time.perf_counter() + run_timeout_seconds
+            if run_timeout_seconds is not None
+            else None
+        )
         if not candidates:
             await self._notify_all_providers_unavailable(
                 module=module,
@@ -1528,7 +1542,12 @@ class LlmService:
                             or _is_openai_compatible_provider(selected_config.provider)
                             or not attachments
                         )
-                        completion = await _request_chat_completion(
+                        remaining_seconds: float | None = None
+                        if run_deadline is not None:
+                            remaining_seconds = run_deadline - time.perf_counter()
+                            if remaining_seconds <= 0:
+                                raise _LlmRunTimeoutError(run_timeout_seconds or 1)
+                        request = _request_chat_completion(
                             config=selected_config,
                             prompt=prompt,
                             attachments=attachments,
@@ -1542,6 +1561,18 @@ class LlmService:
                             # hazard, so only Web AI retries start clean.
                             reuse_session=attempt_reuse_session,
                         )
+                        if remaining_seconds is None:
+                            completion = await request
+                        else:
+                            try:
+                                completion = await asyncio.wait_for(
+                                    request,
+                                    timeout=remaining_seconds,
+                                )
+                            except TimeoutError as exc:
+                                raise _LlmRunTimeoutError(
+                                    run_timeout_seconds or 1
+                                ) from exc
                         if isinstance(completion, tuple):
                             response_text, upstream_token_usage = completion
                         else:
@@ -2560,6 +2591,13 @@ def _upstream_http_status_code(exc: Exception) -> int | None:
 def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
     status_code = _upstream_http_status_code(exc)
     error_text = str(exc or "").strip().lower()
+    if isinstance(exc, _LlmRunTimeoutError):
+        return _LlmFailureDecision(
+            reason="run_timeout",
+            failover=False,
+            immediate_open=False,
+            retry_same_provider=False,
+        )
     if isinstance(exc, httpx.HTTPStatusError):
         try:
             error_text = f"{error_text} {exc.response.text}".lower()
