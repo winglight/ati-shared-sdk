@@ -54,4 +54,16 @@ def test_session_time_quantile_kernel_uses_prior_sessions_only() -> None:
 
     assert run.status == "completed", run.error
     assert [row["sameTimeMedian"] for row in run.output["data"]["featureRows"]] == [None, None, 15.0]
-    assert run.output["meta"]["computationPlan"]["requiredHistory"] == 3
+    required_history = run.output["meta"]["computationPlan"]["requiredHistory"]
+    assert required_history["contractVersion"] == "history_requirement.v1"
+    assert required_history["barWarmup"] == 0
+    assert required_history["calendarWindows"] == [
+        {
+            "type": "session_time",
+            "sessions": 2,
+            "sessionTimezone": "America/New_York",
+            "bucketMinutes": 5,
+            "includeCurrent": False,
+            "minimumComparableSessions": 2,
+        }
+    ]

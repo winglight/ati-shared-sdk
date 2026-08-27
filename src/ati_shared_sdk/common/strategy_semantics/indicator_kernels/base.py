@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+from ati_shared_sdk.common.history_requirements import HistoryRequirement
+
 
 _MISSING = object()
 
@@ -208,7 +210,7 @@ class IndicatorKernel:
     ) -> None:
         """Validate relationships that cannot be expressed by scalar field metadata."""
 
-    def required_history(self, parameters: Mapping[str, Any]) -> int:
+    def required_history(self, parameters: Mapping[str, Any]) -> HistoryRequirement:
         candidates = [
             int(value)
             for name, value in parameters.items()
@@ -228,7 +230,7 @@ class IndicatorKernel:
             and isinstance(value, int)
             and not isinstance(value, bool)
         ]
-        return max(candidates, default=0)
+        return HistoryRequirement.bars(max(candidates, default=0))
 
     def compute(
         self,

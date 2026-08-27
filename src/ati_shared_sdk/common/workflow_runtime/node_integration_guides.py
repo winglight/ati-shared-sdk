@@ -59,6 +59,92 @@ _MARKET_REGIME_TREND_RULES: list[dict[str, Any]] = [
 
 
 NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
+    "feature.row_merge": {
+        "schemaVersion": "node_integration_guide.v1",
+        "title": "Strict same-clock feature composition",
+        "titleZh": "严格同钟特征合并",
+        "summary": (
+            "Merge two or more feature sets only when symbol, timestamp, row count, and row order are identical. "
+            "Every input is aliased and every copied field is explicitly selected or renamed; mismatches and "
+            "collisions fail closed instead of filling, dropping, or guessing."
+        ),
+        "summaryZh": (
+            "仅在 symbol、timestamp、行数和行顺序完全一致时合并两组或更多 feature set。每个输入都有稳定别名，"
+            "每个复制字段都必须显式选择或重命名；错位或冲突会直接失败，不做填充、丢行或猜测。"
+        ),
+        "upstreamSteps": [
+            "Connect each same-clock feature_set to features with a stable unique toInputAlias.",
+            "Make config.inputs aliases exactly match the connected edge aliases and choose one primaryInputAlias.",
+            "Project only required fields and rename every collision explicitly; keep joinKeys=[symbol,timestamp], collisionPolicy=error, and missingRowPolicy=error.",
+        ],
+        "upstreamStepsZh": [
+            "将每组同钟 feature_set 连接到 features，并为每条边设置稳定且唯一的 toInputAlias。",
+            "config.inputs 的别名必须与已连接边完全一致，并选择一个 primaryInputAlias。",
+            "只投影所需字段并显式重命名所有冲突；固定 joinKeys=[symbol,timestamp]、collisionPolicy=error、missingRowPolicy=error。",
+        ],
+        "outputFields": [],
+        "downstreamIntegrations": [
+            {
+                "targetNodeType": "feature.computation_transform",
+                "targetInputKey": "features",
+                "title": "Post-merge calculations",
+                "titleZh": "合并后计算",
+                "description": "Use the merged feature row as the single source namespace for cross-path formulas and registered indicators.",
+                "descriptionZh": "将合并后的完整特征行作为跨路径公式和注册指标的唯一 source 命名空间。",
+                "requiredTargetConfigVersion": "computation_transform.v1",
+                "customizationSteps": [
+                    "Reference upstream fields as source.<field> and declare an input alias before using input.<alias> in a formula.",
+                    "Do not reconnect the pre-merge producers downstream along the same causal path.",
+                ],
+                "customizationStepsZh": [
+                    "以上游字段 source.<field> 建立输入；公式使用 input.<alias> 前必须先声明该输入别名。",
+                    "同一因果路径下，不要再把合并前的生产节点重复连接到下游。",
+                ],
+            }
+        ],
+    },
+    "feature.computation_transform": {
+        "schemaVersion": "node_integration_guide.v1",
+        "title": "Post-merge registered computations",
+        "titleZh": "合并后注册计算",
+        "summary": (
+            "Run the same registered-indicator and safe-formula engine used by Indicator Pack over one complete "
+            "upstream feature row. Existing fields and the decision clock are preserved, and new outputs are appended."
+        ),
+        "summaryZh": (
+            "在一组完整上游特征行上运行与 Indicator Pack 相同的注册指标和安全公式引擎；保留原字段与决策时钟，"
+            "并追加新输出。"
+        ),
+        "upstreamSteps": [
+            "Connect exactly one complete feature_set to features; use Row-Aligned Feature Merge first when the computation needs multiple producers.",
+            "Bind upstream fields with source.<field>, same-node earlier outputs with feature.<alias>, and formulas with declared input.<alias> references.",
+            "Use rolling_in_range_ratio for rolling acceptance ratios and preserve its requiredHistory contract.",
+        ],
+        "upstreamStepsZh": [
+            "只连接一组完整 feature_set 到 features；计算依赖多个生产节点时，先使用 Row-Aligned Feature Merge。",
+            "上游字段使用 source.<field>，同节点前序输出使用 feature.<alias>，公式仅引用已声明的 input.<alias>。",
+            "滚动接受率使用 rolling_in_range_ratio，并保留其 requiredHistory 合同。",
+        ],
+        "outputFields": [],
+        "downstreamIntegrations": [
+            {
+                "targetNodeType": "feature.state_machine",
+                "targetInputKey": "features",
+                "title": "Lifecycle input",
+                "titleZh": "生命周期输入",
+                "description": "Connect the full transformed feature_set so lifecycle rules can use both preserved fields and computed outputs.",
+                "descriptionZh": "连接完整的变换后 feature_set，使生命周期规则同时使用保留字段与新增计算输出。",
+                "customizationSteps": [
+                    "Reference exact output aliases declared by the computation definitions.",
+                    "Do not connect the transform's upstream producer to the state machine a second time.",
+                ],
+                "customizationStepsZh": [
+                    "引用 computation 定义中声明的精确输出别名。",
+                    "不要再把 transform 的上游生产节点重复连接到状态机。",
+                ],
+            }
+        ],
+    },
     "feature.state_machine": {
         "schemaVersion": "node_integration_guide.v1",
         "title": "Feature State Machine pass-through",

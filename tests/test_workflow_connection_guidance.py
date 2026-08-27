@@ -52,6 +52,19 @@ def test_trend_guardrails_guide_uses_scalar_edges_with_multi_connection_cardinal
     assert any("not fields under config" in step for step in guide["upstreamSteps"])
 
 
+def test_feature_composition_guides_share_strict_alias_and_namespace_contracts() -> None:
+    merge = get_node_integration_guide("feature.row_merge")
+    transform = get_node_integration_guide("feature.computation_transform")
+
+    assert merge is not None
+    assert transform is not None
+    assert any("toInputAlias" in step for step in merge["upstreamSteps"])
+    assert any("joinKeys=[symbol,timestamp]" in step for step in merge["upstreamSteps"])
+    assert merge["downstreamIntegrations"][0]["requiredTargetConfigVersion"] == "computation_transform.v1"
+    assert any("source.<field>" in step for step in transform["upstreamSteps"])
+    assert any("rolling_in_range_ratio" in step for step in transform["upstreamSteps"])
+
+
 def test_trend_guardrails_accepts_higher_timeframe_features_without_primary_feature_edge() -> None:
     feature_nodes = [
         StrategyStudioWorkflowNode(

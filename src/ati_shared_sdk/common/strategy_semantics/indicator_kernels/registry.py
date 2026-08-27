@@ -42,10 +42,9 @@ class IndicatorRegistry:
                 for parameter in definition.parameters
                 if parameter.has_default
             }
-            item["requiredHistory"] = {
-                "defaultBars": kernel.required_history(defaults),
-                "configDependent": True,
-            }
+            item["requiredHistory"] = kernel.required_history(defaults).as_dict(
+                config_dependent=True
+            )
             item["availability"] = {
                 "rowCardinality": "anchor",
                 "clock": "inherit",

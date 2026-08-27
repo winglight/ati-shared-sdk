@@ -164,6 +164,8 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "analysis.market_regime": "analysis_result",
     "selector.symbol_ranker": "selection_result",
     "feature.indicator_pack": "feature_set",
+    "feature.row_merge": "feature_set",
+    "feature.computation_transform": "feature_set",
     "feature.state_machine": "feature_set",
     "feature.asof_join": "feature_set",
     "feature.multi_asset_align": "feature_set",
@@ -290,6 +292,24 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "preferredFromPaths": ["$"],
             "acceptedFromPaths": ["$", "$.data"],
             "summary": "State machines consume complete feature envelopes to preserve bars and feature rows.",
+        }
+    },
+    "feature.row_merge": {
+        "features": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "allowMultiple": True,
+            "maxConnections": 16,
+            "summary": "Two or more exactly row-aligned decision-clock feature sets with stable toInputAlias values.",
+        }
+    },
+    "feature.computation_transform": {
+        "features": {
+            "expectedObjectTypes": ["feature_set"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "One row-aligned feature set whose fields are available through source.* computation references.",
         }
     },
     "feature.asof_join": {

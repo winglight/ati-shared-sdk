@@ -40,9 +40,9 @@ def test_computation_catalog_is_projected_from_all_executable_definitions() -> N
     catalog = get_computation_catalog()
 
     assert catalog["schemaVersion"] == "computation_catalog.v2"
-    assert len(catalog["items"]) == 31
+    assert len(catalog["items"]) == 32
     assert len(catalog["fingerprint"]) == 64
-    assert len(INDICATOR_REGISTRY.definitions()) == 31
+    assert len(INDICATOR_REGISTRY.definitions()) == 32
     assert {
         "rolling_mean", "rolling_stddev", "rolling_zscore", "rolling_median",
         "rolling_quantile", "rolling_percentile_rank", "session_time_quantile",
@@ -83,6 +83,23 @@ def test_explicit_v2_migration_materializes_typed_v3_inputs_without_mutating_sou
     assert migrated["computations"][1]["parameters"]["expression"] == "bar.close > input.ema3"
     assert all("legacyAdapter" not in item and "legacyFormula" not in item for item in migrated["computations"])
     assert ComputationCompiler().compile(migrated).source_version == "indicator_pack.v3"
+
+
+def test_formula_boolean_outputs_remain_typed_when_reused_by_later_formulas() -> None:
+    config = {
+        "version": "indicator_pack.v2",
+        "features": [],
+        "derivedFeatures": {
+            "insideRange": "close >= low and close <= high",
+            "confirmed": "insideRange and volume > 0",
+        },
+    }
+
+    plan = ComputationCompiler().compile(config)
+    result = ComputationExecutor().execute(plan, _bars(3), variables={}, node_config=config)
+
+    assert result.feature_rows[-1]["insideRange"] is True
+    assert result.feature_rows[-1]["confirmed"] is True
 
 
 def test_every_catalog_default_executes_through_the_same_generic_node_executor() -> None:
@@ -268,7 +285,8 @@ def test_compiler_builds_dependency_order_independent_of_canvas_order() -> None:
     )
 
     assert [item.computation_id for item in plan.computations] == ["ema_fast", "ema_slow"]
-    assert plan.required_history == 8
+    assert plan.required_history.bar_warmup == 8
+    assert plan.required_history.calendar_windows == ()
     assert len(plan.fingerprint) == 64
     assert len(plan.catalog_fingerprint) == 64
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ati_shared_sdk.common.history_requirements import HistoryRequirement
+
 from .base import IndicatorDefinition, IndicatorKernel, KernelExecutionContext
 
 
@@ -13,7 +15,7 @@ ComputeFunction = Callable[
     Mapping[str, Sequence[Any]],
 ]
 ValidationFunction = Callable[[Mapping[str, Any], Mapping[str, Any]], None]
-HistoryFunction = Callable[[Mapping[str, Any]], int]
+HistoryFunction = Callable[[Mapping[str, Any]], HistoryRequirement | int]
 
 
 class CallableIndicatorKernel(IndicatorKernel):
@@ -34,9 +36,9 @@ class CallableIndicatorKernel(IndicatorKernel):
         if self._validate is not None:
             self._validate(inputs, parameters)
 
-    def required_history(self, parameters: Mapping[str, Any]) -> int:
+    def required_history(self, parameters: Mapping[str, Any]) -> HistoryRequirement:
         if self._required_history is not None:
-            return max(int(self._required_history(parameters)), 0)
+            return HistoryRequirement.coerce(self._required_history(parameters))
         return super().required_history(parameters)
 
     def compute(

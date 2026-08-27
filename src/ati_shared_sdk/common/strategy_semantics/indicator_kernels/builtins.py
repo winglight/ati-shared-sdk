@@ -23,6 +23,7 @@ from .online_draw_on_liquidity import KERNEL as ONLINE_DRAW_ON_LIQUIDITY
 from .pivot_high_low import KERNEL as PIVOT_HIGH_LOW
 from .relative_volume import KERNEL as RELATIVE_VOLUME
 from .rolling_mean import KERNEL as ROLLING_MEAN
+from .rolling_in_range_ratio import KERNEL as ROLLING_IN_RANGE_RATIO
 from .rolling_median import KERNEL as ROLLING_MEDIAN
 from .rolling_percentile_rank import KERNEL as ROLLING_PERCENTILE_RANK
 from .rolling_quantile import KERNEL as ROLLING_QUANTILE
@@ -64,6 +65,7 @@ BUILTIN_INDICATOR_KERNELS = (
     ONLINE_DRAW_ON_LIQUIDITY,
     UCB_REGIME_THRESHOLD,
     ROLLING_MEAN,
+    ROLLING_IN_RANGE_RATIO,
     ROLLING_STDDEV,
     ROLLING_ZSCORE,
     ROLLING_MEDIAN,

@@ -102,6 +102,8 @@ _WORKFLOW_VALIDATION_CONTRACT_INSTRUCTIONS = {
 Workflow validator contract (mandatory):
 1. Every newly generated or extended feature.indicator_pack must use indicator_pack.v3 and the exact catalog-driven id/kind/implementation/inputs/parameters/condition/outputs contract. Use an exact registered implementation version and port-to-alias output object; never emit v2 features, positional outputs, bare input refs, or version=latest. Use feature_formula@2.0.0 only for combinations not provided by a registered kernel, and never approximate a registered indicator or POC/VAH/VAL with formula or coded signal. Formula and condition expressions must use feature_formula.v2 and valid input.*, bar.*, or declared feature references, never Pine Script, prose, or shorthand. Legacy derivedFeatures may be preserved only while repairing an existing v2 node without silently migrating it. Formula functions may call min, max, abs, floor, ceil, clamp, highest, lowest, rolling_sum, rolling_mean, rolling_std, rolling_wma, and mean_by_session_time. For state-machine windows, only shift, rolling_min, rolling_max, rolling_median, rolling_sum, rolling_count, rolling_any, rolling_all, bars_since, value_when, cumulative_count, min, max, abs, and round may be called. Built-in outputs such as rsi, plusDi, and minusDi must be referenced directly.
 1a. Price-distribution intent must use feature.volume_profile@volume_profile.v1. Persist authoritative tickSizeDecimal, connect $.data.bars directly to anchorBars, and in distribution_bars mode add a distinct smaller divisible timeframe source directly to distributionBars with complete matching subscriptions/history. Never insert ASOF join, infer tick size, fall back to anchor bars, or synthesize profile levels elsewhere.
+1b. Materialize every semantic_binding_plan.v2 materializationSteps entry. feature.row_merge@row_merge.v1 accepts only exactly row-aligned same-clock feature sets: every edge needs a stable unique toInputAlias, config.inputs must match those aliases, fields must be explicitly projected/renamed, and joinKeys=[symbol,timestamp], collisionPolicy=error, missingRowPolicy=error. Then use feature.computation_transform@computation_transform.v1 for post-merge registered indicators and formulas. Its upstream references are source.<field>, same-node dependencies are feature.<alias>, and formulas reference declared input.<alias>. Use rolling_in_range_ratio for Value Acceptance Ratio. Never put cross-path profile formulas back into bars-only indicator_pack.
+1c. requiredHistory is a typed contract. Preserve barWarmup and every calendarWindows session_time requirement. A session count is not a bar count; do not lower source history to a fixed bar estimate or claim readiness until actual prior comparable session/time buckets are present.
 2. If runtimeSemanticsSpec is present, the graph must not contain enabled risk.* or exit.* nodes. With specLayeringMode=strategy_v3, runtimeSpecs.riskSpec and runtimeSpecs.eeSpec must use strategy-risk-overlay.v3 and strategy-exit-lifecycle.v3 respectively; these authoritative v3 specs do not have an enabled field. Legacy workflows instead require runtimeSpecs.riskSpec.enabled and runtimeSpecs.eeSpec.enabled to both be true. Risk and exit ownership must use exactly one mechanism.
 3. decision.signal_rule_engine DSL v1/v2 accepts exactly one incoming features edge. Multiple features edges require signal_rule_engine.dsl.v3, a unique non-empty toInputAlias on every features edge, config.anchorInput matching the primary alias, and one config.featureSets item per alias.
 3a. feature.state_machine preserves its complete upstream feature rows and appends exports. When Signal Rule Engine needs both the upstream fields and lifecycle exports, connect only the state-machine output as one features edge and one alias. Never also connect the state machine's direct upstream producer to the same Signal Rule Engine.
@@ -115,6 +117,8 @@ Before returning JSON, audit the complete workflow against these seven rules and
 Workflow 校验契约（必须遵守）：
 1. 所有新建或扩展的 feature.indicator_pack 必须使用 indicator_pack.v3，并严格采用 catalog 给出的 id/kind/implementation/inputs/parameters/condition/outputs 合同。implementation 必须使用已注册的精确版本，outputs 必须是端口到 alias 的对象；禁止生成 v2 features、位置数组 outputs、裸 input ref 或 version=latest。仅当 catalog 没有对应 kernel 时才可使用 feature_formula@2.0.0，禁止用公式或 coded signal 近似已有指标以及 POC/VAH/VAL。公式与 condition 必须使用 feature_formula.v2 和合法的 input.*、bar.* 或已声明 feature 引用，不能使用 Pine Script、自然语言或简写。修复现有 v2 节点时可以保留 legacy derivedFeatures，但不得静默迁移。公式可调用 min、max、abs、floor、ceil、clamp、highest、lowest、rolling_sum、rolling_mean、rolling_std、rolling_wma、mean_by_session_time。state-machine windows 只能调用 shift、rolling_min、rolling_max、rolling_median、rolling_sum、rolling_count、rolling_any、rolling_all、bars_since、value_when、cumulative_count、min、max、abs、round。rsi、plusDi、minusDi 等内置输出必须直接引用。
 1a. 价格分布意图必须使用 feature.volume_profile@volume_profile.v1；持久化权威 tickSizeDecimal，将 $.data.bars 直接接入 anchorBars。distribution_bars 模式必须新增严格更小且可整除的独立周期 source，直接接入 distributionBars，并保证 subscription/history 完整一致。禁止插入 ASOF join、猜测 tick size、回退 anchor bars 或在其他位置伪造分布价位。
+1b. 必须逐项实现 semantic_binding_plan.v2 的 materializationSteps。feature.row_merge@row_merge.v1 只接受严格同钟逐行对齐的 feature set：每条边使用稳定且唯一的 toInputAlias，config.inputs 与连接别名完全一致，显式选择/重命名字段，并固定 joinKeys=[symbol,timestamp]、collisionPolicy=error、missingRowPolicy=error。合并后用 feature.computation_transform@computation_transform.v1 执行共享注册指标与公式；上游字段用 source.<field>，同节点前序输出用 feature.<alias>，公式通过已声明的 input.<alias> 引用。Value Acceptance Ratio 使用 rolling_in_range_ratio。禁止把跨 Profile 路径公式重新塞回只接收 bars 的 indicator_pack。
+1c. requiredHistory 是类型化合同，必须保留 barWarmup 与所有 calendarWindows session_time 要求。session 数不是 bar 数；禁止把会话历史降成固定 bars，也不得在实际可比较会话/时间桶尚未齐备时声称 ready。
 2. 只要存在 runtimeSemanticsSpec，图中就不能有启用的 risk.* 或 exit.* 节点。specLayeringMode=strategy_v3 时，runtimeSpecs.riskSpec 与 runtimeSpecs.eeSpec 必须分别使用 strategy-risk-overlay.v3 与 strategy-exit-lifecycle.v3；这些 V3 权威 Spec 不包含 enabled 字段。仅 legacy workflow 要求 runtimeSpecs.riskSpec.enabled 与 runtimeSpecs.eeSpec.enabled 同时为 true。Risk 与 Exit ownership 必须严格二选一。
 3. decision.signal_rule_engine DSL v1/v2 只能有一条 features 入边。多条 features 入边必须使用 signal_rule_engine.dsl.v3，每条边都要有唯一且非空的 toInputAlias，config.anchorInput 必须匹配主 alias，并且每个 alias 都要有对应的 config.featureSets 项。
 3a. feature.state_machine 会保留完整上游特征行并追加 exports。当 Signal Rule Engine 同时需要上游字段和生命周期 exports 时，只连接状态机输出这一条 features 边并使用一个 alias；禁止再把状态机的直接上游重复连接到同一 Signal Rule Engine。
@@ -356,7 +360,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
+执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；动态上下界滚动接受率必须使用 registered_indicator/rolling_in_range_ratio，不得标成通用 rolling_statistics。跨 requirement 公式的每个结构化输入必须保留 producerRequirementId 与 producerOutput，禁止丢失生产者身份，也不得在 Intent 中指定 row_merge 拓扑。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
 """.strip()
     strategy_intent_with_algorithm_template = """
 用户输入：
@@ -365,7 +369,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
+执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；动态上下界滚动接受率必须使用 registered_indicator/rolling_in_range_ratio，不得标成通用 rolling_statistics。跨 requirement 公式的每个结构化输入必须保留 producerRequirementId 与 producerOutput，禁止丢失生产者身份，也不得在 Intent 中指定 row_merge 拓扑。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
 """.strip()
     workflow_generation_template = """
 用户输入：
@@ -374,7 +378,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json`。`strategy_intent.json` 是策略事实，`semantic_binding_plan.json` 是绑定事实；不得重选节点、扩大语义、修改状态或重判重要性，只执行 plan。resolved binding 无法按合同实例化时，返回单一有界的 `workflow_binding_materialization_inconsistent`。合同附件是 Workflow 规格与输出格式的唯一权威；其他附件只提供任务事实。
+执行 `workflow_spec_contract.json`。`strategy_intent.json` 是策略事实，`semantic_binding_plan.json` 是绑定事实；不得重选节点、扩大语义、修改状态或重判重要性，只执行 plan，并逐项实例化和复用 plan.materializationSteps。无法实例化时返回单一有界的 `workflow_binding_materialization_inconsistent`。合同附件是 Workflow 规格与输出格式的唯一权威；其他附件只提供任务事实。
 无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；changeSummary 不能替代 summary。成功时逐项说明 EXACT、等价替代、降级或舍弃，失败时说明阻塞原因。
 """.strip()
     workflow_revision_template = """
@@ -384,7 +388,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 operation。若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑，不得重新按需求名词选择节点或扩大节点语义。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `workflow_spec_contract.json` 定义的 operation。若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑，并逐项实例化或保留 plan.materializationSteps 的共享步骤；不得重新按需求名词选择节点、拆分共享步骤或扩大节点语义。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     workflow_repair_template = """
 用户输入：
@@ -393,7 +397,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 operation。修复必须保持现有语义绑定；如果修复需要改变策略语义或 binding status，返回 `binding_recompile_required`，不得自行重选节点。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `workflow_spec_contract.json` 定义的 operation。修复必须保持现有语义绑定以及 semantic_binding_plan.v2 materializationSteps 的共享拓扑；如果修复需要改变策略语义、binding status 或重新规划共享步骤，返回 `binding_recompile_required`，不得自行重选节点。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     research_evaluation_markdown_en_template = """
 Analyze the strategy in the attachments, and evaluate its feasibility and potential performance.
@@ -2152,7 +2156,10 @@ def apply_attachment_governed_prompt(
             "`rule_labeled_state`。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 "
             "requirement，不得输出 source_defined_* prose bundle；新闻/财报/经济日历等未注册外部输入"
             "必须标为 external_unregistered，仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，"
-            "但以外部事件为实际 alpha trigger 时仍是 identity。"
+            "但以外部事件为实际 alpha trigger 时仍是 identity。动态上下界滚动接受率必须使用 "
+            "registered_indicator/rolling_in_range_ratio，不得标为通用 rolling_statistics；跨 requirement "
+            "公式的每个结构化输入必须保留 producerRequirementId 与 producerOutput，不得在 Intent 中指定 "
+            "row_merge 或其他物化拓扑。"
         )
     elif normalized_module in {
         "agents_strategy_studio_v2_workflow_generation",
@@ -2163,15 +2170,18 @@ def apply_attachment_governed_prompt(
             "不得重新按需求名词选择节点、扩大节点语义、修改绑定状态或自行重判 requirement 重要性；"
             "只实现 EXACT/SUBSTITUTED_EQUIVALENT/声明过的 DEGRADED，只省略 OMITTED；若 resolved binding "
             "与规范 materialization contract 矛盾，返回一次有界的 workflow_binding_materialization_inconsistent。"
+            "semantic_binding_plan.v2 中每个 materializationSteps 条目都必须实例化并按 step 共享，禁止把跨路径依赖重新直连到 bars-only 节点。"
         )
     elif normalized_module == "agents_strategy_studio_v2_workflow_revision":
         operation_instruction = (
             "若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑；"
-            "不得重新按需求名词选择节点或扩大节点语义。"
+            "逐项实例化或保留 semantic_binding_plan.v2 materializationSteps 的共享步骤；"
+            "不得重新按需求名词选择节点、拆分共享步骤或扩大节点语义。"
         )
     else:
         operation_instruction = (
-            "修复必须保持现有语义绑定；如果修复需要改变策略语义或 binding status，"
+            "修复必须保持现有语义绑定以及 semantic_binding_plan.v2 materializationSteps 的共享拓扑；"
+            "如果修复需要改变策略语义、binding status 或重新规划共享步骤，"
             "返回 `binding_recompile_required`，不得自行重选节点。"
         )
     return (

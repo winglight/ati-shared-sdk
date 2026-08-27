@@ -158,6 +158,69 @@ def test_attachment_governed_prompt_discards_database_template_rule_buildup() ->
     assert "behavior.mode" in prompt
     assert "不得自造别名" in prompt
     assert "rule_labeled_state" in prompt
+    assert "rolling_in_range_ratio" in prompt
+    assert "producerRequirementId" in prompt
+    assert "producerOutput" in prompt
+    assert "不得在 Intent 中指定 row_merge" in prompt
+
+
+def test_both_builtin_intent_templates_preserve_cross_requirement_identity_contract() -> None:
+    templates = {
+        item.id: item.template
+        for item in _builtin_prompt_templates()
+        if item.id in {
+            "agents-strategy-studio-v2-intent-default",
+            "agents-strategy-studio-v2-intent-with-algorithm-default",
+        }
+    }
+
+    assert len(templates) == 2
+    for template in templates.values():
+        assert "registered_indicator/rolling_in_range_ratio" in template
+        assert "producerRequirementId" in template
+        assert "producerOutput" in template
+        assert "不得在 Intent 中指定 row_merge" in template
+
+
+def test_all_builtin_workflow_templates_preserve_materialization_steps_contract() -> None:
+    templates = {
+        item.id: item.template
+        for item in _builtin_prompt_templates()
+        if item.id in {
+            "agents-strategy-studio-v2-workflow-generation-default",
+            "agents-strategy-studio-v2-workflow-revision-default",
+            "agents-strategy-studio-v2-workflow-repair-default",
+        }
+    }
+
+    assert len(templates) == 3
+    for template in templates.values():
+        assert "materializationSteps" in template
+        assert "workflow_spec_contract.json" in template
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "agents_strategy_studio_v2_workflow_generation",
+        "agents_strategy_studio_v2_workflow_revision",
+        "agents_strategy_studio_v2_workflow_repair",
+    ],
+)
+def test_workflow_runtime_rewrite_preserves_materialization_steps_contract(module: str) -> None:
+    prompt = apply_attachment_governed_prompt(
+        "Stale database prompt.",
+        module,
+        {
+            "latest_user_request": "Keep the strategy semantics.",
+            "attachment_context_hint": "Read workflow_spec_contract.json.",
+        },
+    )
+
+    assert "semantic_binding_plan.v2" in prompt
+    assert "materializationSteps" in prompt
+    assert "共享" in prompt
+    assert "Stale database prompt" not in prompt
 
 
 def test_workflow_generation_prompt_requires_success_or_failure_summary() -> None:

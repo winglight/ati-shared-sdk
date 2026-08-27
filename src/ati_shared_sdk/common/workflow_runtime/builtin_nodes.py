@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Awaitable, Callable
 
 from ..strategy_semantics.volume_profile import VOLUME_PROFILE_OUTPUTS
@@ -438,6 +439,108 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                     "Asia/Tokyo", "UTC", "Australia/Sydney",
                 ],
             },
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+def _computation_transform_schema() -> dict[str, Any]:
+    computations = deepcopy(
+        FeatureIndicatorPackNode.DEFINITION.config_schema["properties"]["computations"]
+    )
+    input_variants = computations["items"]["properties"]["inputs"]["additionalProperties"]["oneOf"]
+    input_variants[0]["properties"]["ref"]["pattern"] = r"^(?:source|feature)\.[A-Za-z][A-Za-z0-9]*$"
+    input_variants[1]["properties"]["refs"]["items"]["pattern"] = r"^(?:source|feature)\.[A-Za-z][A-Za-z0-9]*$"
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["version", "computations"],
+        "properties": {
+            "version": {"type": "string", "const": "computation_transform.v1"},
+            "computations": computations,
+        },
+    }
+
+
+class FeatureRowMergeNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.row_merge",
+        title="Row-Aligned Feature Merge",
+        category="feature",
+        description=(
+            "Strictly merge two or more decision-clock feature sets with identical symbol, timestamp, "
+            "row count, and row order. The node never performs ASOF, fill, drop, or aggregation."
+        ),
+        semanticCapabilities=semantic_capabilities_for("feature.row_merge"),
+        inputKeys=["features"],
+        configSchema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["version", "primaryInputAlias", "joinKeys", "inputs", "collisionPolicy", "missingRowPolicy"],
+            "properties": {
+                "version": {"type": "string", "const": "row_merge.v1"},
+                "primaryInputAlias": {"type": "string", "minLength": 1},
+                "joinKeys": {
+                    "type": "array",
+                    "const": ["symbol", "timestamp"],
+                    "default": ["symbol", "timestamp"],
+                },
+                "inputs": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["inputAlias", "select"],
+                        "properties": {
+                            "inputAlias": {"type": "string", "minLength": 1},
+                            "select": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["field"],
+                                    "properties": {
+                                        "field": {"type": "string", "minLength": 1},
+                                        "as": {"type": "string", "minLength": 1},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+                "collisionPolicy": {"type": "string", "const": "error"},
+                "missingRowPolicy": {"type": "string", "const": "error"},
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "primaryInputAlias", "component": "input-alias-select"},
+            {"name": "joinKeys", "component": "readonly-list"},
+            {"name": "inputs", "component": "row-merge-projection"},
+            {"name": "collisionPolicy", "component": "readonly"},
+            {"name": "missingRowPolicy", "component": "readonly"},
+        ]},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class FeatureComputationTransformNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.computation_transform",
+        title="Feature Computation Transform",
+        category="feature",
+        description=(
+            "Apply the shared registered-indicator and safe-formula computation engine to one upstream "
+            "feature set while preserving its input fields and decision clock."
+        ),
+        semanticCapabilities=semantic_capabilities_for("feature.computation_transform"),
+        inputKeys=["features"],
+        configSchema=_computation_transform_schema(),
+        uiSchema={"fields": [
+            {"name": "computations", "component": "computation-editor", "sourceNamespace": "source"},
         ]},
         outputSchema={"type": "object", "required": ["type", "data"]},
     )

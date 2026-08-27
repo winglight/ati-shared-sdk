@@ -15,6 +15,8 @@ def test_core_semantic_capabilities_are_exposed_by_builtin_nodes() -> None:
     for node_type in (
         "source.market_bars",
         "feature.indicator_pack",
+        "feature.row_merge",
+        "feature.computation_transform",
         "feature.volume_profile",
         "feature.asof_join",
         "feature.multi_asset_align",
@@ -64,5 +66,9 @@ def test_capability_catalog_is_versioned_and_returns_isolated_copies() -> None:
     second = semantic_capability_catalog()
 
     assert first["schemaVersion"] == SEMANTIC_CAPABILITY_SCHEMA_VERSION
+    assert first["compatibleVersions"] == [
+        "semantic_binding_plan.v1",
+        "semantic_binding_plan.v2",
+    ]
     first["nodes"]["feature.indicator_pack"][0]["priority"] = -1
     assert second["nodes"]["feature.indicator_pack"][0]["priority"] == 100
