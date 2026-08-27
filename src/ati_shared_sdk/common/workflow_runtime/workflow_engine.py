@@ -113,6 +113,7 @@ from .schemas import (
     strategy_studio_node_output_contract,
     strategy_studio_node_primary_from_path,
 )
+from .semantic_capabilities import semantic_capabilities_for
 
 _US_EASTERN = ZoneInfo("America/New_York")
 _OPTION_LATE_CLOSE_UNDERLYINGS = frozenset({"SPY", "QQQ", "IWM"})
@@ -847,6 +848,7 @@ class StrategyStudioWorkflowEngine:
             ),
             "source.market_bars": StrategyStudioNodeDefinition(
                 nodeType="source.market_bars",
+                semanticCapabilities=semantic_capabilities_for("source.market_bars"),
                 title="Market Bars",
                 category="source",
                 description="Read inline bars or fetch historical candles through the configured market-data provider.",
@@ -997,6 +999,7 @@ class StrategyStudioWorkflowEngine:
             "feature.market_regime_classifier": FeatureMarketRegimeClassifierNode.DEFINITION,
             "decision.signal_rule_engine": StrategyStudioNodeDefinition(
                 nodeType="decision.signal_rule_engine",
+                semanticCapabilities=semantic_capabilities_for("decision.signal_rule_engine"),
                 title="Signal Rule Engine",
                 category="decision",
                 description="Output decision_result from feature_set and rule configuration.",
@@ -1107,6 +1110,7 @@ class StrategyStudioWorkflowEngine:
             ),
             "risk.trend_guardrails": StrategyStudioNodeDefinition(
                 nodeType="risk.trend_guardrails",
+                semanticCapabilities=semantic_capabilities_for("risk.trend_guardrails"),
                 title="Trend Guardrails",
                 category="risk",
                 description="Evaluate decision_result as allow/degrade/block before entry using multi-timeframe trend, regime, location, and execution quality.",
@@ -1145,6 +1149,7 @@ class StrategyStudioWorkflowEngine:
             ),
             "risk.volatility_range_gate": StrategyStudioNodeDefinition(
                 nodeType="risk.volatility_range_gate",
+                semanticCapabilities=semantic_capabilities_for("risk.volatility_range_gate"),
                 title="Volatility Range Gate",
                 category="risk",
                 description="Filter low-volatility compression periods before entry using ATR, recent range, candle body, and directional efficiency.",
@@ -1163,6 +1168,7 @@ class StrategyStudioWorkflowEngine:
             ),
             "execution.trade_signal_batch": StrategyStudioNodeDefinition(
                 nodeType="execution.trade_signal_batch",
+                semanticCapabilities=semantic_capabilities_for("execution.trade_signal_batch"),
                 title="Trade Signal Batch",
                 category="output",
                 description="Normalize decision_result into the final trade_signal_batch output of a publishable workflow.",

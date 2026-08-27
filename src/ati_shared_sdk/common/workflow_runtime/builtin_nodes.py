@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable
 from ..strategy_semantics.volume_profile import VOLUME_PROFILE_OUTPUTS
 from .node_framework import BaseNode, NodeContext
 from .schemas import StrategyStudioNodeDefinition
+from .semantic_capabilities import semantic_capabilities_for
 
 
 NodeRunner = Callable[[NodeContext, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -92,6 +93,7 @@ class SourceMarketBarsNode(_RunnerBackedNode):
         title="Market Bars",
         category="source",
         description="Read inline bars or fetch historical candles through the configured market-data provider.",
+        semanticCapabilities=semantic_capabilities_for("source.market_bars"),
         requiredDataCapabilities=["market_data.bars.v1"],
         inputKeys=[],
         configSchema={
@@ -220,6 +222,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
         title="Indicator Pack",
         category="feature",
         description="Compute registered trend, momentum, volatility, and volume features and output feature_set.",
+        semanticCapabilities=semantic_capabilities_for("feature.indicator_pack"),
         inputKeys=["bars"],
         configSchema={
             "type": "object",
@@ -447,6 +450,7 @@ class FeatureStateMachineNode(_RunnerBackedNode):
         title="Feature State Machine",
         category="feature",
         description="Perform deterministic window calculations and state scans over complete feature rows.",
+        semanticCapabilities=semantic_capabilities_for("feature.state_machine"),
         inputKeys=["features"],
         configSchema={
             "required": ["version", "partitionBy", "orderBy", "evaluation", "machines", "exports"],
@@ -476,6 +480,7 @@ class FeatureAsofJoinNode(_RunnerBackedNode):
         title="Causal ASOF Join",
         category="feature",
         description="Strictly backward-join multi-timeframe features by closed candle end time.",
+        semanticCapabilities=semantic_capabilities_for("feature.asof_join"),
         inputKeys=["primary", "contextFeatures"],
         configSchema={
             "required": ["version", "leftTime", "rightTime", "direction", "requireClosed", "partitionBy"],
@@ -500,6 +505,7 @@ class FeatureMultiAssetAlignNode(_RunnerBackedNode):
     output_type = "feature_set"
     DEFINITION = StrategyStudioNodeDefinition(
         nodeType="feature.multi_asset_align",
+        semanticCapabilities=semantic_capabilities_for("feature.multi_asset_align"),
         title="Causal Multi-Asset Align",
         category="feature",
         description="Strictly backward-align multi-asset inputs using eventTime/availableAt dual clocks.",
@@ -595,6 +601,7 @@ class FeatureRollingStatisticsNode(_RunnerBackedNode):
     output_type = "feature_set"
     DEFINITION = StrategyStudioNodeDefinition(
         nodeType="feature.rolling_statistics",
+        semanticCapabilities=semantic_capabilities_for("feature.rolling_statistics"),
         title="Rolling Statistics",
         category="feature",
         description=(
@@ -643,6 +650,7 @@ class FeatureVolumeProfileNode(_RunnerBackedNode):
             "Build a causal tick-aligned price/volume distribution and emit POC, value-area, "
             "profile balance, distance, and quality features."
         ),
+        semanticCapabilities=semantic_capabilities_for("feature.volume_profile"),
         inputKeys=["anchorBars"],
         optionalInputKeys=["distributionBars"],
         configSchema={
@@ -782,6 +790,7 @@ class FeatureMarketRegimeClassifierNode(_RunnerBackedNode):
             "Extract required indicators from primary and optional higher-timeframe market bars, "
             "then classify the market into trend/range and high/low-volatility regimes."
         ),
+        semanticCapabilities=semantic_capabilities_for("feature.market_regime_classifier"),
         inputKeys=["primary"],
         optionalInputKeys=["contextFeatures"],
         configSchema={
@@ -865,6 +874,7 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
         title="Signal Rule Engine",
         category="decision",
         description="Output decision_result and historical signal rows from feature_set using the Signal Rule DSL.",
+        semanticCapabilities=semantic_capabilities_for("decision.signal_rule_engine"),
         inputKeys=["features", "routeContext"],
         optionalInputKeys=["routeContext"],
         configSchema={
@@ -1021,6 +1031,7 @@ class RiskTrendGuardrailsNode(_RunnerBackedNode):
         title="Trend Guardrails",
         category="risk",
         description="Evaluate decision_result as allow/degrade/block before entry using multi-timeframe trend, regime, location, and execution quality.",
+        semanticCapabilities=semantic_capabilities_for("risk.trend_guardrails"),
         inputKeys=["decision", "features"],
         optionalInputKeys=["trendFeatures", "trendFeaturesList", "market", "execution", "context", "account"],
         configSchema={"required": []},
@@ -1067,6 +1078,7 @@ class RiskVolatilityRangeGateNode(_RunnerBackedNode):
         title="Volatility Range Gate",
         category="risk",
         description="Filter low-volatility compression periods before entry using ATR, recent range, candle body, and directional efficiency.",
+        semanticCapabilities=semantic_capabilities_for("risk.volatility_range_gate"),
         inputKeys=["decision", "bars"],
         optionalInputKeys=[],
         configSchema={"required": []},
@@ -1090,6 +1102,7 @@ class ControlConditionalRouterNode(_RunnerBackedNode):
         title="Conditional Router",
         category="control",
         description="Select one configured route before executing downstream branch logic.",
+        semanticCapabilities=semantic_capabilities_for("control.conditional_router"),
         inputKeys=["context"],
         optionalInputKeys=["position"],
         configSchema={
@@ -1144,6 +1157,7 @@ class DecisionRouteMergeNode(_RunnerBackedNode):
         title="Route Merge",
         category="decision",
         description="Merge the single active route decision and preserve route provenance.",
+        semanticCapabilities=semantic_capabilities_for("decision.route_merge"),
         inputKeys=["decisions", "routeContext"],
         optionalInputKeys=["decisions"],
         configSchema={"type": "object", "required": ["version"], "properties": {"version": {"type": "string", "const": "route_merge.v1"}}},
@@ -1174,6 +1188,7 @@ class ExecutionTradeSignalBatchNode(_RunnerBackedNode):
         title="Trade Signal Batch",
         category="output",
         description="Normalize decision_result into the final trade_signal_batch output of a publishable workflow.",
+        semanticCapabilities=semantic_capabilities_for("execution.trade_signal_batch"),
         inputKeys=["decision"],
         configSchema={"required": []},
         uiSchema={"fields": []},

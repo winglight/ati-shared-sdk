@@ -1478,6 +1478,10 @@ class StrategyStudioNodeDefinition(BaseModel):
     required_data_capabilities: list[str] | None = Field(default=None, alias="requiredDataCapabilities")
     decision_capability_id: str | None = Field(default=None, alias="decisionCapabilityId")
     execution_capability_id: str | None = Field(default=None, alias="executionCapabilityId")
+    semantic_capabilities: list[dict[str, Any]] = Field(
+        default_factory=list,
+        alias="semanticCapabilities",
+    )
 
 
 class StrategyStudioNodeRegistryItem(BaseModel):
@@ -1501,6 +1505,10 @@ class StrategyStudioNodeRegistryItem(BaseModel):
     required_data_capabilities: list[str] | None = Field(default=None, alias="requiredDataCapabilities")
     decision_capability_id: str | None = Field(default=None, alias="decisionCapabilityId")
     execution_capability_id: str | None = Field(default=None, alias="executionCapabilityId")
+    semantic_capabilities: list[dict[str, Any]] = Field(
+        default_factory=list,
+        alias="semanticCapabilities",
+    )
 
 
 class StrategyStudioNodeRegistryResponse(BaseModel):

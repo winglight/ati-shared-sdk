@@ -356,7 +356,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `strategy_intent_spec_contract.json`。先抽取策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属；不得把节点名称或推荐拓扑当成策略身份。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
 """.strip()
     strategy_intent_with_algorithm_template = """
 用户输入：
@@ -365,7 +365,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `strategy_intent_spec_contract.json`。先抽取策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属；不得把节点名称或推荐拓扑当成策略身份。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
 """.strip()
     workflow_generation_template = """
 用户输入：
@@ -374,8 +374,8 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
-无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；changeSummary 不能替代 summary。成功时说明生成结果及对原始要求的保留、替代、降级或舍弃，失败时说明阻塞原因。
+执行 `workflow_spec_contract.json` 定义的 operation。`strategy_intent.json` 是策略事实，`semantic_binding_plan.json`（存在时）是已解析的能力与节点绑定事实；不得重新按需求名词选择节点、扩大节点语义或修改绑定状态。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；changeSummary 不能替代 summary。成功时逐项说明 EXACT、等价替代、降级或舍弃，失败时说明阻塞原因。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -384,7 +384,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `workflow_spec_contract.json` 定义的 operation。若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑，不得重新按需求名词选择节点或扩大节点语义。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     workflow_repair_template = """
 用户输入：
@@ -393,7 +393,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 operation。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+执行 `workflow_spec_contract.json` 定义的 operation。修复必须保持现有语义绑定；如果修复需要改变策略语义或 binding status，返回 `binding_recompile_required`，不得自行重选节点。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
 """.strip()
     research_evaluation_markdown_en_template = """
 Analyze the strategy in the attachments, and evaluate its feasibility and potential performance.
@@ -2108,15 +2108,38 @@ def apply_attachment_governed_prompt(
         if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES
         else "workflow_spec_contract.json"
     )
+    if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES:
+        operation_instruction = (
+            "先抽取策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属；"
+            "不得把节点名称或推荐拓扑当成策略身份。"
+        )
+    elif normalized_module in {
+        "agents_strategy_studio_v2_workflow_generation",
+        "strategy_research_workflow",
+    }:
+        operation_instruction = (
+            "`strategy_intent.json` 是策略事实，`semantic_binding_plan.json`（存在时）是已解析的能力与节点绑定事实；"
+            "不得重新按需求名词选择节点、扩大节点语义或修改绑定状态。"
+        )
+    elif normalized_module == "agents_strategy_studio_v2_workflow_revision":
+        operation_instruction = (
+            "若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑；"
+            "不得重新按需求名词选择节点或扩大节点语义。"
+        )
+    else:
+        operation_instruction = (
+            "修复必须保持现有语义绑定；如果修复需要改变策略语义或 binding status，"
+            "返回 `binding_recompile_required`，不得自行重选节点。"
+        )
     return (
         f"用户输入：\n{user_input}\n\n"
         f"附件说明：\n{attachment_hint}\n\n"
-        f"执行 `{contract_name}`。该附件是生成规则、约束和输出格式的唯一权威来源；"
-        "其他附件只提供任务事实。"
+        f"执行 `{contract_name}`。{operation_instruction}"
+        "该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。"
         + (
             "无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；"
             "changeSummary 不能替代 summary；"
-            "成功时说明生成结果及对原始要求的保留、替代、降级或舍弃，失败时说明阻塞原因。"
+            "成功时逐项说明 EXACT、等价替代、降级或舍弃，失败时说明阻塞原因。"
             if normalized_module in {
                 "agents_strategy_studio_v2_workflow_generation",
                 "strategy_research_workflow",
