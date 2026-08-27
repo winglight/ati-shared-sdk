@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-27.1"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-27.2"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -47,8 +47,8 @@ def build_workflow_llm_contract(
             "forbiddenFields": ["changeSummary", "patch"],
             "failureShape": {
                 "error": {
-                    "code": "workflow_platform_capability_unsupported",
-                    "message": "<why no Studio-supported symbol/timeframe pair can be used>",
+                    "code": "workflow_binding_materialization_inconsistent",
+                    "message": "<the exact binding and normative node/runtime contract that contradict each other>",
                 },
                 "summary": "<single-line explanation of why generation failed>",
             },
@@ -71,8 +71,8 @@ def build_workflow_llm_contract(
             },
             "failureShape": {
                 "error": {
-                    "code": "workflow_platform_capability_unsupported",
-                    "message": "<why no Studio-supported symbol/timeframe pair can be used>",
+                    "code": "workflow_binding_materialization_inconsistent",
+                    "message": "<the exact binding and normative node/runtime contract that contradict each other>",
                 },
                 "summary": "<single-line explanation of why generation failed>",
             },
@@ -163,8 +163,9 @@ def build_workflow_llm_contract(
             "backendValidatorIsAuthoritative": True,
             "unknownOrUnsupportedFields": "fail; never invent",
             "missingRequiredSemantics": (
-                "Only an unusable selected symbol/timeframe pair blocks generation. "
-                "Preserve other unavailable semantics as optional and disclose coverage in summary."
+                "The deterministic resolver has already classified every requirement. Implement EXACT and "
+                "SUBSTITUTED_EQUIVALENT bindings, apply only the declared DEGRADED semantics, omit only "
+                "OMITTED bindings, and never reclassify requirement importance in this prompt."
             ),
             "validationRepair": "change only listed errors and necessary dependencies",
             "semanticBinding": (
@@ -190,7 +191,7 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "graph": [
             "workflow must be a non-empty complete graph object; never return workflow={} as an error or refusal envelope.",
-            "Use output.failureShape only when no Studio-supported symbol/timeframe pair can be used; never return workflow={} or a partial boundary graph.",
+            "A BLOCKED binding plan is rejected before this prompt. Use output.failureShape only if an ostensibly resolved binding cannot be materialized under the attached normative node/runtime contracts; never return workflow={} or a partial boundary graph.",
             "A backtestable graph starts at source.market_bars or input.market_bars and ends at execution.trade_signal_batch.",
             "outputNodeId points to execution.trade_signal_batch; outputContract is trade_signal_batch and publishable=true.",
             "Every edge declares fromNodeId, toNodeId, toInputKey, and a registry-supported fromPath.",
@@ -225,7 +226,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Order Spec owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
             "Assess platform capability against the union of graph nodes and registered Risk/EE/Order runtime semantics.",
             "A runtime rule may be preserved in a publishable Workflow even when historical backtest or simulation has partial coverage. Record the coverage limitation; do not reject generation solely for that reason.",
-            "A non-market requirement without an executable implementation is optional: omit it from active semantics and disclose it in summary; do not refuse the Workflow.",
+            "Requirement importance comes only from semantic_binding_plan.json. Omit an unavailable auxiliary guardrail only when its binding is OMITTED; never assume every non-market requirement is optional.",
         ],
         "graphRiskNodes": [
             "For every new or research-generated graph, explicitly evaluate the applicable registered graph Risk nodes; do not omit them merely because a minimal strategy-level Risk Spec will be materialized.",
@@ -248,7 +249,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Never use Pine Script, prose, fabricated indicator functions, future references, or undeclared names.",
         ],
         "assetAndDataCapabilities": [
-            "Only the selected market-bars symbol/timeframe pair is a blocking capability requirement.",
+            "Market selection and indispensable identity semantics can block during deterministic resolution; a resolved plan reaching this prompt contains no BLOCKED binding.",
             "Use the symbol/timeframe selected by Strategy Intent, which has already been normalized against the Studio market catalog.",
             "When the original asset or symbol was substituted, preserve the selected same-class Studio instrument and disclose the substitution in summary.",
             "Do not invent equivalent semantics for unavailable option, multi-leg, external-data, or microstructure conditions.",
@@ -256,7 +257,7 @@ def _workflow_rules() -> dict[str, Any]:
             "VWAP is available from OHLCV bars through the registered session_vwap indicator; never reject a strategy merely because it requires VWAP.",
             "True trade CVD requires classified trade ticks and contemporaneous Bid/Ask data; DOM cumulative OFI and candle-direction volume are different features and must never be substituted or labeled CVD.",
             "CVD, Bid/Ask ratios, order-flow/order-book history, and scheduled economic-event filters require registered historical inputs.",
-            "If a non-market condition is unavailable or has environment-specific coverage, omit it from active execution semantics and state exactly what is unsupported or limited in summary.",
+            "If a non-market condition is OMITTED or DEGRADED by semantic_binding_plan.json, follow that disposition exactly and state the limitation in summary.",
             "The summary is mandatory and must enumerate symbol/timeframe substitutions plus unsupported or limited conditions, including distinctions such as paper/live support versus backtest/simulation support.",
             "Multiple timeframes do not imply ASOF alignment. Use feature.asof_join only for slower closed context; route lower-timeframe intrabar detail directly to a declared many-to-one consumer such as feature.volume_profile.distributionBars.",
         ],
@@ -409,7 +410,11 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         },
         {
             "failure": "optional_capability_rejected_as_whole_workflow",
-            "prevention": "Only symbol/timeframe may block generation; preserve all other requirements as supported, limited, or unsupported summary items.",
+            "prevention": "Follow semantic_binding_plan.json: OMITTED auxiliary guardrails do not block, while indispensable identity gaps are rejected before Workflow prompting.",
+        },
+        {
+            "failure": "resolved_binding_contradicts_materialization_contract",
+            "prevention": "Return workflow_binding_materialization_inconsistent with one bounded diagnostic; never repeat the same reason for every downstream reference.",
         },
         {
             "failure": "ohlcv_indicator_misclassified_as_unsupported",

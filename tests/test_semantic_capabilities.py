@@ -54,6 +54,7 @@ def test_classifier_and_vote_gate_have_non_overlapping_semantics() -> None:
 
     assert classifier["behaviorModes"] == ["market_regime_two_axis"]
     assert "custom_k_of_n_vote" in classifier["exclusions"]
+    assert "entry_gate" in gate["behaviorModes"]
     assert "k_of_n" in gate["behaviorModes"]
     assert "labeled_classifier" in gate["exclusions"]
 
