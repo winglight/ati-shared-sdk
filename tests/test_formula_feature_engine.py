@@ -38,6 +38,7 @@ def test_registry_search_dtos_include_ui_metadata() -> None:
     assert len(functions) == 1
     assert {"key", "name", "description", "signature", "argumentTypes", "resultType"} <= functions[0].keys()
     assert get_formula_feature_dsl_contract()["schemaVersion"] == "formula_feature_expression.v1"
+    assert get_formula_feature_dsl_contract()["languageVersion"] == "feature_formula.v2"
 
 
 @pytest.mark.parametrize(

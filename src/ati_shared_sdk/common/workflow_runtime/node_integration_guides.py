@@ -226,6 +226,57 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
                 ],
             }
         ],
+    },
+    "feature.volume_profile": {
+        "schemaVersion": "node_integration_guide.v1",
+        "title": "Causal Volume Profile wiring",
+        "titleZh": "因果成交量分布接线",
+        "summary": "Anchor bars define output rows. Optional lower-timeframe distribution bars are accepted only when the saved input mode explicitly requires them.",
+        "summaryZh": "锚定 K 线决定输出行；仅当持久化输入模式明确要求时，才允许接入可选低周期分布 K 线。",
+        "upstreamSteps": [
+            "Connect the anchor source with fromPath=$.data.bars to anchorBars.",
+            "In distribution_bars mode, connect a strictly smaller divisible timeframe with fromPath=$.data.bars to distributionBars.",
+            "Keep symbol, source config, execution subscriptions, dataSubscriptionSpec, and universeSpec consistent.",
+        ],
+        "upstreamStepsZh": [
+            "将锚定行情源以 fromPath=$.data.bars 连接到 anchorBars。",
+            "distribution_bars 模式下，将严格更小且可整除的周期以 fromPath=$.data.bars 连接到 distributionBars。",
+            "确保 symbol、source config、execution subscriptions、dataSubscriptionSpec 与 universeSpec 一致。",
+        ],
+        "outputFields": [
+            {"name": name, "type": "number|null"}
+            for name in (
+                "poc", "vah", "val", "profileHigh", "profileLow", "totalVolume", "pocVolume",
+                "pocVolumeShare", "valueAreaVolume", "valueAreaWidth", "weightedMeanPrice",
+                "weightedStdPrice", "upperVolumeShare", "lowerVolumeShare", "distanceToPoc",
+                "distanceToVah", "distanceToVal",
+            )
+        ] + [
+            {"name": "insideValueArea", "type": "boolean|null"},
+            {"name": "profileReady", "type": "boolean"},
+            {"name": "profileQuality", "type": "string"},
+            {"name": "profileObservationCount", "type": "integer"},
+            {"name": "distributionCoverageRatio", "type": "number|null"},
+        ],
+        "downstreamIntegrations": [
+            {
+                "targetNodeType": "decision.signal_rule_engine",
+                "targetInputKey": "features",
+                "suggestedInputAlias": "profile",
+                "title": "Profile decision features",
+                "titleZh": "分布决策特征",
+                "description": "Connect the full feature_set envelope with fromPath=$ and reference exact scalar output names.",
+                "descriptionZh": "使用 fromPath=$ 连接完整 feature_set，并引用精确的标量输出字段名。",
+                "customizationSteps": [
+                    "Require profileReady before using profile levels.",
+                    "Treat profileQuality as an explicit OHLCV approximation diagnostic.",
+                ],
+                "customizationStepsZh": [
+                    "使用分布价位前必须要求 profileReady。",
+                    "将 profileQuality 作为明确的 OHLCV 近似质量诊断。",
+                ],
+            }
+        ],
     }
 }
 

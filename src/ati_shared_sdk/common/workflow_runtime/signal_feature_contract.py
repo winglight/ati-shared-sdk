@@ -9,6 +9,7 @@ from typing import Any
 from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import DEFAULT_SIGNAL_RULE_FEATURES
 
 INDICATOR_PACK_CONFIG_VERSION = "indicator_pack.v2"
+INDICATOR_PACK_V3_CONFIG_VERSION = "indicator_pack.v3"
 
 SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
     "rsi",
@@ -213,6 +214,10 @@ def migrate_indicator_pack_config_v1_to_v2(config: Mapping[str, Any]) -> dict[st
     migrated.pop("timeframe", None)
     migrated.pop("interval", None)
     version = str(migrated.get("version") or "").strip()
+    if version == INDICATOR_PACK_V3_CONFIG_VERSION:
+        if "indicators" in migrated or "features" in migrated or "derivedFeatures" in migrated:
+            raise ValueError("indicator_pack.v3 uses config.computations only.")
+        return migrated
     if version and version != INDICATOR_PACK_CONFIG_VERSION:
         raise ValueError(f"Unsupported feature.indicator_pack config version `{version}`.")
     if version == INDICATOR_PACK_CONFIG_VERSION and "indicators" in migrated:
@@ -297,6 +302,9 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
     def add_output_names(value: Any) -> None:
         if isinstance(value, str):
             add_name(value)
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                add_name(item)
         elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
             for item in value:
                 if isinstance(item, str):
@@ -347,6 +355,11 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
             continue
         for key in ("features", "customFeatures", "featureSpecs"):
             add_output_names(config.get(key))
+        computations = config.get("computations")
+        if isinstance(computations, Sequence) and not isinstance(computations, (str, bytes)):
+            for computation in computations:
+                if isinstance(computation, Mapping):
+                    add_output_names(computation.get("outputs"))
         derived = config.get("derivedFeatures")
         if isinstance(derived, Mapping):
             features.update(str(key).strip() for key in derived if str(key).strip())
@@ -382,6 +395,10 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
     def add_output_names(value: Any) -> None:
         if isinstance(value, str) and value.strip():
             features.add(value.strip())
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                if isinstance(item, str) and item.strip():
+                    features.add(item.strip())
         elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
             for item in value:
                 if isinstance(item, str) and item.strip():
@@ -410,6 +427,11 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
         if node_type == "feature.indicator_pack":
             for key in ("features", "customFeatures", "featureSpecs"):
                 add_output_names(config.get(key))
+            computations = config.get("computations")
+            if isinstance(computations, Sequence) and not isinstance(computations, (str, bytes)):
+                for computation in computations:
+                    if isinstance(computation, Mapping):
+                        add_output_names(computation.get("outputs"))
         elif node_type == "feature.state_machine":
             exports = config.get("exports")
             if isinstance(exports, Mapping):

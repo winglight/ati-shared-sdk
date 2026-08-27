@@ -79,7 +79,8 @@ def test_indicator_pack_schema_uses_one_feature_discriminator() -> None:
     assert "timeframe" not in schema["properties"]
     assert schema["additionalProperties"] is False
     assert schema["required"] == ["version"]
-    assert schema["properties"]["version"]["const"] == "indicator_pack.v2"
+    assert schema["properties"]["version"]["enum"] == ["indicator_pack.v2", "indicator_pack.v3"]
+    assert "computations" in schema["properties"]
     assert configured_feature_item["required"] == ["type", "outputs"]
     assert configured_feature_item["not"] == {"required": ["name"]}
     feature_properties = configured_feature_item["properties"]

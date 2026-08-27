@@ -11,14 +11,14 @@ import ast
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import CodeType
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token
 
 
 FORMULA_FEATURE_DSL_VERSION = "formula_feature_expression.v1"
+FORMULA_COMPUTATION_LANGUAGE_VERSION = "feature_formula.v2"
 FORMULA_FEATURE_MARKET_TIMEZONE = "America/New_York"
 
 _MARKET_TZ = ZoneInfo(FORMULA_FEATURE_MARKET_TIMEZONE)
@@ -34,23 +34,6 @@ _RAW_BAR_FIELDS = frozenset(
         "low",
         "close",
         "volume",
-    }
-)
-_FUNCTIONS = frozenset(
-    {
-        "min",
-        "max",
-        "abs",
-        "floor",
-        "ceil",
-        "clamp",
-        "highest",
-        "lowest",
-        "rolling_sum",
-        "rolling_mean",
-        "rolling_std",
-        "rolling_wma",
-        "mean_by_session_time",
     }
 )
 _RAW_FIELD_TYPES = {
@@ -168,6 +151,18 @@ _FUNCTION_DEFINITIONS = (
         "the result is pending until the requested number of comparable sessions exists.",
     ),
 )
+_FUNCTIONS = frozenset(item.name for item in _FUNCTION_DEFINITIONS)
+
+
+@dataclass(frozen=True)
+class FormulaFunctionRuntime:
+    definition: FormulaFeatureFunctionDefinition
+    mode: str
+    minimum_arguments: int
+    maximum_arguments: int | None
+    history_unit: str | None
+    require_complete_window: bool
+    evaluator: Callable[[Sequence[Any], int | None, "FormulaSessionContext | None", int | None], Any]
 
 
 @dataclass(frozen=True)
@@ -236,7 +231,7 @@ class CompiledFormulaFeature:
     name: str
     expression: str
     tree: ast.Expression
-    arithmetic_code: CodeType | None
+    arithmetic_code: ast.Expression
     dependencies: frozenset[str]
     analysis: FormulaFeatureAnalysis
 
@@ -296,6 +291,7 @@ def list_formula_feature_functions(query: str | None = None) -> list[dict[str, A
 def get_formula_feature_dsl_contract() -> dict[str, Any]:
     return {
         "schemaVersion": FORMULA_FEATURE_DSL_VERSION,
+        "languageVersion": FORMULA_COMPUTATION_LANGUAGE_VERSION,
         "rawFields": [item.key for item in _FIELD_DEFINITIONS],
         "fields": list_formula_feature_fields(),
         "functions": list_formula_feature_functions(),
@@ -473,29 +469,19 @@ def _analyze_tree(
             if node.keywords or not isinstance(node.func, ast.Name):
                 fail("Formula functions do not accept keyword arguments or attribute calls.")
             function_name = node.func.id
-            if function_name not in _FUNCTIONS:
+            runtime = _FORMULA_FUNCTION_RUNTIMES.get(function_name)
+            if runtime is None:
                 fail(f"Unknown function `{function_name}` in derived expression.")
-            window_functions = {
-                "highest",
-                "lowest",
-                "rolling_sum",
-                "rolling_mean",
-                "rolling_std",
-                "rolling_wma",
-                "mean_by_session_time",
-            }
-            expected = {
-                "abs": 1,
-                "floor": 1,
-                "ceil": 1,
-                "clamp": 3,
-                **{name: 2 for name in window_functions},
-            }
-            if function_name in expected and len(node.args) != expected[function_name]:
-                fail(f"{function_name} requires exactly {expected[function_name]} arguments.")
-            if function_name in {"min", "max"} and not node.args:
-                fail(f"{function_name} requires at least one argument.")
-            if function_name in window_functions:
+            if len(node.args) < runtime.minimum_arguments or (
+                runtime.maximum_arguments is not None and len(node.args) > runtime.maximum_arguments
+            ):
+                expected = (
+                    str(runtime.minimum_arguments)
+                    if runtime.maximum_arguments == runtime.minimum_arguments
+                    else f"at least {runtime.minimum_arguments}"
+                )
+                fail(f"{function_name} requires {expected} arguments.")
+            if runtime.mode in {"window", "session"}:
                 source = node.args[0]
                 lookback = node.args[1]
                 if (
@@ -506,11 +492,11 @@ def _analyze_tree(
                     or lookback.value < 1
                 ):
                     fail(f"{function_name} requires a feature name and a positive integer literal lookback.")
-                if function_name == "mean_by_session_time":
+                if runtime.history_unit == "sessions":
                     if lookback.value > limits.max_lookback_sessions:
                         fail("Formula session lookback exceeds the configured limit.", "derived_feature_lookback_limit_exceeded")
                     required_lookback_sessions = max(required_lookback_sessions, lookback.value)
-                else:
+                elif runtime.history_unit == "bars":
                     if lookback.value > limits.max_lookback_bars:
                         fail("Formula bar lookback exceeds the configured limit.", "derived_feature_lookback_limit_exceeded")
                     minimum_warmup_bars = max(minimum_warmup_bars, lookback.value - 1)
@@ -579,16 +565,9 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
                 fail("Comparison operands must have compatible types.")
         return "boolean"
     if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Name) and node.func.id in _FUNCTIONS:
-            source_args = node.args[:-1] if node.func.id in {
-                "highest",
-                "lowest",
-                "rolling_sum",
-                "rolling_mean",
-                "rolling_std",
-                "rolling_wma",
-                "mean_by_session_time",
-            } else node.args
+        if isinstance(node.func, ast.Name) and node.func.id in _FORMULA_FUNCTION_RUNTIMES:
+            runtime = _FORMULA_FUNCTION_RUNTIMES[node.func.id]
+            source_args = node.args[:-1] if runtime.mode in {"window", "session"} else node.args
             if any(_infer_type(item, symbol_types, feature_name) != "number" for item in source_args):
                 fail(f"{node.func.id} requires numeric value arguments.")
             return "number"
@@ -596,29 +575,9 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
     return "number"
 
 
-def _compile_arithmetic(tree: ast.Expression) -> CodeType | None:
-    allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Subscript, ast.Constant, ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.UAdd, ast.USub)
-    if any(not isinstance(node, allowed) for node in ast.walk(tree)):
-        return None
-
-    def transform(node: ast.AST, at_index: ast.expr) -> ast.expr:
-        if isinstance(node, ast.Constant):
-            return ast.Constant(node.value)
-        if isinstance(node, ast.Name):
-            return ast.Call(ast.Name("__value", ast.Load()), [ast.Constant(node.id), at_index], [])
-        if isinstance(node, ast.Subscript):
-            offset = _history_offset(node.slice)
-            if offset is None:
-                raise ValueError("History offsets must be integer literals.")
-            return transform(node.value, ast.BinOp(at_index, ast.Sub(), ast.Constant(offset)))
-        if isinstance(node, ast.BinOp):
-            return ast.BinOp(transform(node.left, at_index), node.op, transform(node.right, at_index))
-        if isinstance(node, ast.UnaryOp):
-            return ast.UnaryOp(node.op, transform(node.operand, at_index))
-        raise ValueError("Unsupported arithmetic syntax.")
-
-    optimized = ast.fix_missing_locations(ast.Expression(transform(tree.body, ast.Name("__index", ast.Load()))))
-    return compile(optimized, "<formula-feature>", "eval")
+def _compile_arithmetic(tree: ast.Expression) -> ast.Expression:
+    """Return the already validated AST for legacy callers; never compile it for ``eval``."""
+    return tree
 
 
 def compile_formula_features(
@@ -754,8 +713,66 @@ def mean_by_session_time(
     return sum(selected) / sessions
 
 
+def _safe_floor(arguments: Sequence[Any], *_: Any) -> int | None:
+    try:
+        return math.floor(arguments[0])
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_ceil(arguments: Sequence[Any], *_: Any) -> int | None:
+    try:
+        return math.ceil(arguments[0])
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _rolling_std_value(arguments: Sequence[Any], lookback: int | None, *_: Any) -> float:
+    divisor = int(lookback or len(arguments))
+    mean = sum(float(value) for value in arguments) / divisor
+    return math.sqrt(sum((float(value) - mean) ** 2 for value in arguments) / divisor)
+
+
+def _rolling_wma_value(arguments: Sequence[Any], lookback: int | None, *_: Any) -> float:
+    count = int(lookback or len(arguments))
+    divisor = count * (count + 1) / 2.0
+    return sum(float(value) * weight for weight, value in enumerate(arguments, start=1)) / divisor
+
+
+def _session_mean_value(
+    arguments: Sequence[Any],
+    lookback: int | None,
+    context: FormulaSessionContext | None,
+    index: int | None,
+) -> float | None:
+    if context is None or lookback is None or index is None:
+        return None
+    return mean_by_session_time(arguments, lookback, context=context, index=index)
+
+
+def _function_definition(name: str) -> FormulaFeatureFunctionDefinition:
+    return next(item for item in _FUNCTION_DEFINITIONS if item.name == name)
+
+
+_FORMULA_FUNCTION_RUNTIMES: dict[str, FormulaFunctionRuntime] = {
+    "min": FormulaFunctionRuntime(_function_definition("min"), "scalar", 1, None, None, False, lambda values, *_: min(values)),
+    "max": FormulaFunctionRuntime(_function_definition("max"), "scalar", 1, None, None, False, lambda values, *_: max(values)),
+    "abs": FormulaFunctionRuntime(_function_definition("abs"), "scalar", 1, 1, None, False, lambda values, *_: abs(values[0])),
+    "floor": FormulaFunctionRuntime(_function_definition("floor"), "scalar", 1, 1, None, False, _safe_floor),
+    "ceil": FormulaFunctionRuntime(_function_definition("ceil"), "scalar", 1, 1, None, False, _safe_ceil),
+    "clamp": FormulaFunctionRuntime(_function_definition("clamp"), "scalar", 3, 3, None, False, lambda values, *_: min(max(values[0], values[1]), values[2])),
+    "highest": FormulaFunctionRuntime(_function_definition("highest"), "window", 2, 2, "bars", False, lambda values, *_: max(values)),
+    "lowest": FormulaFunctionRuntime(_function_definition("lowest"), "window", 2, 2, "bars", False, lambda values, *_: min(values)),
+    "rolling_sum": FormulaFunctionRuntime(_function_definition("rolling_sum"), "window", 2, 2, "bars", True, lambda values, *_: sum(values)),
+    "rolling_mean": FormulaFunctionRuntime(_function_definition("rolling_mean"), "window", 2, 2, "bars", True, lambda values, lookback, *_: sum(values) / int(lookback or len(values))),
+    "rolling_std": FormulaFunctionRuntime(_function_definition("rolling_std"), "window", 2, 2, "bars", True, _rolling_std_value),
+    "rolling_wma": FormulaFunctionRuntime(_function_definition("rolling_wma"), "window", 2, 2, "bars", True, _rolling_wma_value),
+    "mean_by_session_time": FormulaFunctionRuntime(_function_definition("mean_by_session_time"), "session", 2, 2, "sessions", True, _session_mean_value),
+}
+
+
 def evaluate_formula_expression(
-    expression: str | ast.Expression | CodeType,
+    expression: str | ast.Expression,
     values: Mapping[str, Any],
     *,
     series: Mapping[str, Sequence[Any]] | None = None,
@@ -770,11 +787,6 @@ def evaluate_formula_expression(
             raise ValueError(f"Unknown feature `{name}` in formula expression.")
         return values[name]
 
-    if isinstance(expression, CodeType):
-        try:
-            return eval(expression, {"__builtins__": {}}, {"__value": value_for_name, "__index": index})  # noqa: S307
-        except (TypeError, ZeroDivisionError):
-            return None
     tree = ast.parse(expression, mode="eval") if isinstance(expression, str) else expression
 
     def evaluate(node: ast.AST, at_index: int | None = index) -> Any:
@@ -839,15 +851,11 @@ def evaluate_formula_expression(
             return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             function_name = node.func.id
-            if function_name in {
-                "highest",
-                "lowest",
-                "rolling_sum",
-                "rolling_mean",
-                "rolling_std",
-                "rolling_wma",
-                "mean_by_session_time",
-            }:
+            try:
+                runtime = _FORMULA_FUNCTION_RUNTIMES[function_name]
+            except KeyError as exc:
+                raise ValueError(f"Unknown formula function `{function_name}`.") from exc
+            if runtime.mode in {"window", "session"}:
                 field = _source_name(node.args[0])
                 lookback = evaluate(node.args[1], at_index)
                 if field is None or not isinstance(lookback, int) or isinstance(lookback, bool):
@@ -857,10 +865,8 @@ def evaluate_formula_expression(
                 if items is None:
                     items = [value_for_name(field, current_index)]
                     current_index = 0
-                if function_name == "mean_by_session_time":
-                    if session_context is None:
-                        return None
-                    return mean_by_session_time(items, lookback, context=session_context, index=current_index)
+                if runtime.mode == "session":
+                    return runtime.evaluator(items, lookback, session_context, current_index)
                 raw_window = items[max(0, current_index - lookback + 1) : current_index + 1]
                 window = [
                     float(value)
@@ -869,45 +875,13 @@ def evaluate_formula_expression(
                 ]
                 if not window:
                     return None
-                if function_name == "highest":
-                    return max(window)
-                if function_name == "lowest":
-                    return min(window)
-                # Aggregates model a fixed-size rolling calculation. Returning a
-                # partial-window value would make Studio replay and live trading
-                # disagree about warm-up readiness.
-                if len(raw_window) < lookback or len(window) < lookback:
+                if runtime.require_complete_window and (len(raw_window) < lookback or len(window) < lookback):
                     return None
-                if function_name == "rolling_sum":
-                    return sum(window)
-                if function_name == "rolling_mean":
-                    return sum(window) / lookback
-                if function_name == "rolling_std":
-                    mean = sum(window) / lookback
-                    return math.sqrt(sum((value - mean) ** 2 for value in window) / lookback)
-                divisor = lookback * (lookback + 1) / 2.0
-                return sum(value * weight for weight, value in enumerate(window, start=1)) / divisor
+                return runtime.evaluator(window, lookback, session_context, current_index)
             arguments = [evaluate(item, at_index) for item in node.args]
             if any(item is None for item in arguments):
                 return None
-            if function_name == "min":
-                return min(arguments)
-            if function_name == "max":
-                return max(arguments)
-            if function_name == "abs":
-                return abs(arguments[0])
-            if function_name == "floor":
-                try:
-                    return math.floor(arguments[0])
-                except (TypeError, ValueError, OverflowError):
-                    return None
-            if function_name == "ceil":
-                try:
-                    return math.ceil(arguments[0])
-                except (TypeError, ValueError, OverflowError):
-                    return None
-            if function_name == "clamp":
-                return min(max(arguments[0], arguments[1]), arguments[2])
+            return runtime.evaluator(arguments, None, session_context, at_index)
         raise ValueError("Unsupported syntax in formula expression.")
 
     return evaluate(tree)
@@ -962,6 +936,7 @@ __all__ = [
     "CompiledFormulaFeature",
     "DEFAULT_FORMULA_FEATURE_LIMITS",
     "FORMULA_FEATURE_DSL_VERSION",
+    "FORMULA_COMPUTATION_LANGUAGE_VERSION",
     "FormulaFeatureAnalysis",
     "FormulaFeatureCompilationError",
     "FormulaFeatureFieldDefinition",

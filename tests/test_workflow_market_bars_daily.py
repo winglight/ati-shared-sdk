@@ -215,7 +215,7 @@ def test_source_lookback_uses_declarative_features_and_rolling_window() -> None:
     assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 50
 
 
-def test_retired_indicator_fields_do_not_restore_v1_warmup() -> None:
+def test_unversioned_indicator_fields_preserve_legacy_warmup_through_adapter() -> None:
     workflow = StrategyStudioWorkflowDefinition.model_validate(
         {
             "workflowId": "legacy-indicator-lookback",
@@ -241,7 +241,7 @@ def test_retired_indicator_fields_do_not_restore_v1_warmup() -> None:
         }
     )
 
-    assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 0
+    assert StrategyStudioWorkflowEngine()._required_lookback_for_node(workflow, "bars") == 90
 
 
 def test_market_bars_lookback_is_total_budget_not_additive_warmup() -> None:

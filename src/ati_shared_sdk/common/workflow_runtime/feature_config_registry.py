@@ -8,9 +8,12 @@ Studio and Agents do not maintain parallel business defaults.
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
+import json
 from typing import Any, Mapping, Sequence
 
 from .formula_feature_engine import (
+    FORMULA_COMPUTATION_LANGUAGE_VERSION,
     FORMULA_FEATURE_DSL_VERSION,
     compile_formula_features,
     get_formula_feature_dsl_contract as _get_formula_feature_dsl_contract,
@@ -124,10 +127,18 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
             "templateId": "indicator_pack.basic",
             "name": "Basic technical indicators",
             "nameZh": "基础技术指标",
-            "description": "HMA, RSI, ATR, and ADX with conventional periods.",
-            "descriptionZh": "使用常见周期计算 HMA、RSI、ATR 和 ADX。",
+            "description": "EMA, RSI, ATR, and DMI with explicit versioned implementations.",
+            "descriptionZh": "使用显式版本实现计算 EMA、RSI、ATR 与 DMI。",
             "recommended": True,
-            "config": {"version": "indicator_pack.v2", "hmaLen": 30, "rsiLen": 14, "adxLen": 14, "adxSmooth": 14},
+            "config": {
+                "version": "indicator_pack.v3",
+                "computations": [
+                    {"id": "ema_30", "kind": "indicator", "implementation": {"name": "ema", "version": "1.0.0"}, "inputs": {"source": {"type": "series", "ref": "bar.close"}}, "parameters": {"length": 30}, "condition": {"type": "always"}, "outputs": {"value": "ema30"}},
+                    {"id": "rsi_14", "kind": "indicator", "implementation": {"name": "rsi", "version": "1.0.0"}, "inputs": {"source": {"type": "series", "ref": "bar.close"}}, "parameters": {"length": 14}, "condition": {"type": "always"}, "outputs": {"value": "rsi"}},
+                    {"id": "atr_14", "kind": "indicator", "implementation": {"name": "atr", "version": "1.0.0"}, "inputs": {"high": {"type": "series", "ref": "bar.high"}, "low": {"type": "series", "ref": "bar.low"}, "close": {"type": "series", "ref": "bar.close"}, "timestamp": {"type": "series", "ref": "bar.timestamp"}}, "parameters": {"length": 14}, "condition": {"type": "always"}, "outputs": {"value": "atr14"}},
+                    {"id": "dmi_14", "kind": "indicator", "implementation": {"name": "dmi", "version": "1.0.0"}, "inputs": {"high": {"type": "series", "ref": "bar.high"}, "low": {"type": "series", "ref": "bar.low"}, "close": {"type": "series", "ref": "bar.close"}}, "parameters": {"length": 14, "smoothing": 14}, "condition": {"type": "always"}, "outputs": {"plusDi": "plusDi", "minusDi": "minusDi", "adx": "adx"}},
+                ],
+            },
         },
         {
             "templateId": "indicator_pack.trend",
@@ -137,12 +148,12 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
             "descriptionZh": "EMA 20/50 与 ATR 14，并显式声明可复用输出。",
             "recommended": False,
             "config": {
-                "version": "indicator_pack.v2",
-                "features": [
-                    {"id": "ema_fast", "type": "ema", "params": {"length": 20}, "outputs": ["ema20"]},
-                    {"id": "ema_slow", "type": "ema", "params": {"length": 50}, "outputs": ["ema50"]},
-                    {"id": "atr_14", "type": "atr", "params": {"length": 14}, "outputs": ["atr14"]},
-                ]
+                "version": "indicator_pack.v3",
+                "computations": [
+                    {"id": "ema_fast", "kind": "indicator", "implementation": {"name": "ema", "version": "1.0.0"}, "inputs": {"source": {"type": "series", "ref": "bar.close"}}, "parameters": {"length": 20}, "condition": {"type": "always"}, "outputs": {"value": "ema20"}},
+                    {"id": "ema_slow", "kind": "indicator", "implementation": {"name": "ema", "version": "1.0.0"}, "inputs": {"source": {"type": "series", "ref": "bar.close"}}, "parameters": {"length": 50}, "condition": {"type": "always"}, "outputs": {"value": "ema50"}},
+                    {"id": "atr_14", "kind": "indicator", "implementation": {"name": "atr", "version": "1.0.0"}, "inputs": {"high": {"type": "series", "ref": "bar.high"}, "low": {"type": "series", "ref": "bar.low"}, "close": {"type": "series", "ref": "bar.close"}, "timestamp": {"type": "series", "ref": "bar.timestamp"}}, "parameters": {"length": 14}, "condition": {"type": "always"}, "outputs": {"value": "atr14"}},
+                ],
             },
         },
         {
@@ -153,12 +164,49 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
             "descriptionZh": "可检查、可扩展的因果 OHLC 公式示例。",
             "recommended": False,
             "config": {
-                "version": "indicator_pack.v2",
-                "derivedFeatures": {
-                    "typicalPrice": "(high + low + close) / 3",
-                    "candleRange": "high - low",
-                    "candleBody": "abs(close - open)",
-                }
+                "version": "indicator_pack.v3",
+                "computations": [
+                    {"id": "typical_price", "kind": "formula", "implementation": {"name": "feature_formula", "version": "2.0.0"}, "inputs": {"high": {"type": "series", "ref": "bar.high"}, "low": {"type": "series", "ref": "bar.low"}, "close": {"type": "series", "ref": "bar.close"}}, "parameters": {"expression": "(input.high + input.low + input.close) / 3", "language": "feature_formula.v2"}, "condition": {"type": "always"}, "outputs": {"value": "typicalPrice"}},
+                    {"id": "candle_range", "kind": "formula", "implementation": {"name": "feature_formula", "version": "2.0.0"}, "inputs": {"high": {"type": "series", "ref": "bar.high"}, "low": {"type": "series", "ref": "bar.low"}}, "parameters": {"expression": "input.high - input.low", "language": "feature_formula.v2"}, "condition": {"type": "always"}, "outputs": {"value": "candleRange"}},
+                ],
+            },
+        },
+    ),
+    "feature.volume_profile": (
+        {
+            "templateId": "volume_profile.rolling_session",
+            "name": "Rolling Volume Profile",
+            "nameZh": "滚动成交量分布",
+            "description": "Causal 78-bar profile using explicit tick bins and previous closed anchor bars.",
+            "descriptionZh": "使用明确 tick 分桶与先前已收盘锚定 K 线计算 78 根滚动成交量分布。",
+            "recommended": True,
+            "config": {
+                "version": "volume_profile.v1",
+                "distributionInputMode": "anchor_bars",
+                "priceBinning": {"mode": "ticks", "tickSizeDecimal": "0.25", "ticksPerBin": 4, "alignment": "instrument_tick_grid", "levelPriceConvention": "bin_center", "offGridPricePolicy": "error"},
+                "window": {"type": "rolling_bars", "bars": 78, "minimumPeriods": 78, "includeCurrentAnchorBar": False},
+                "allocation": {"mode": "uniform_range", "coveragePolicy": "require_complete", "minimumCoverageRatio": 1.0, "volumeReconciliationTolerancePct": 0.01},
+                "valueArea": {"enabled": True, "percentage": 0.7, "method": "contiguous_from_poc", "pocTieBreak": "closest_to_weighted_mean_then_lower", "expansionTieBreak": "include_both"},
+                "outputs": ["poc", "vah", "val", "profileHigh", "profileLow", "totalVolume", "pocVolume", "pocVolumeShare", "valueAreaVolume", "valueAreaWidth", "weightedMeanPrice", "weightedStdPrice", "upperVolumeShare", "lowerVolumeShare", "insideValueArea", "distanceToPoc", "distanceToVah", "distanceToVal"],
+                "artifactPolicy": {"mode": "latest"},
+            },
+        },
+        {
+            "templateId": "volume_profile.lower_timeframe_rolling",
+            "name": "Lower-timeframe Volume Profile",
+            "nameZh": "低周期成交量分布",
+            "description": "Causal 78-bar profile built from a complete, volume-reconciled lower-timeframe input.",
+            "descriptionZh": "使用覆盖完整且成交量对账通过的低周期输入，计算 78 根因果成交量分布。",
+            "recommended": False,
+            "config": {
+                "version": "volume_profile.v1",
+                "distributionInputMode": "distribution_bars",
+                "priceBinning": {"mode": "ticks", "tickSizeDecimal": "0.25", "ticksPerBin": 4, "alignment": "instrument_tick_grid", "levelPriceConvention": "bin_center", "offGridPricePolicy": "error"},
+                "window": {"type": "rolling_bars", "bars": 78, "minimumPeriods": 78, "includeCurrentAnchorBar": False},
+                "allocation": {"mode": "uniform_range", "coveragePolicy": "require_complete", "minimumCoverageRatio": 1.0, "volumeReconciliationTolerancePct": 0.01},
+                "valueArea": {"enabled": True, "percentage": 0.7, "method": "contiguous_from_poc", "pocTieBreak": "closest_to_weighted_mean_then_lower", "expansionTieBreak": "include_both"},
+                "outputs": ["poc", "vah", "val", "profileHigh", "profileLow", "totalVolume", "pocVolume", "pocVolumeShare", "valueAreaVolume", "valueAreaWidth", "weightedMeanPrice", "weightedStdPrice", "upperVolumeShare", "lowerVolumeShare", "insideValueArea", "distanceToPoc", "distanceToVah", "distanceToVal"],
+                "artifactPolicy": {"mode": "latest"},
             },
         },
     ),
@@ -418,461 +466,6 @@ _NODE_CONFIG_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
 }
 
 
-_INDICATOR_DEFINITIONS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "atr",
-        "title": "Average True Range",
-        "category": "volatility",
-        "aliases": ["average_true_range"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 14}},
-        "defaultOutputs": ["atr14"],
-        "defaultConfig": {"id": "atr_14", "type": "atr", "params": {"length": 14}, "outputs": ["atr14"]},
-    },
-    {
-        "name": "bullish_bearish_candle_volume_ratio",
-        "title": "Bullish/Bearish Candle Volume Ratio",
-        "category": "volume",
-        "aliases": ["candle_volume_ratio"],
-        "configCollection": "features",
-        "params": {
-            "lookback": {"type": "integer", "minimum": 1, "default": 10},
-            "zeroVolumeFallback": {"type": "number", "default": 0.5},
-        },
-        "defaultOutputs": ["bullishVolumeRatio"],
-        "defaultConfig": {
-            "id": "bullish_volume_ratio_10",
-            "type": "bullish_bearish_candle_volume_ratio",
-            "params": {"lookback": 10, "zeroVolumeFallback": 0.5},
-            "outputs": ["bullishVolumeRatio"],
-        },
-    },
-    {
-        "name": "ema",
-        "title": "Exponential Moving Average",
-        "category": "trend",
-        "aliases": ["exponential_moving_average"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
-        "defaultOutputs": ["ema20"],
-        "defaultConfig": {"id": "ema_20", "type": "ema", "inputs": {"source": "close"}, "params": {"length": 20}, "outputs": ["ema20"]},
-    },
-    {
-        "name": "session_vwap",
-        "title": "Session VWAP",
-        "category": "volume",
-        "aliases": ["vwap", "session_volume_weighted_average_price"],
-        "configCollection": "features",
-        "params": {
-            "sessionTimezone": {"type": "string", "default": "America/New_York"},
-            "resetTime": {"type": "string", "default": "09:30:00"},
-        },
-        "defaultOutputs": ["vwap"],
-        "defaultConfig": {
-            "id": "session_vwap",
-            "type": "session_vwap",
-            "inputs": {"source": "hlc3"},
-            "params": {"sessionTimezone": "America/New_York", "resetTime": "09:30:00"},
-            "outputs": ["vwap"],
-        },
-    },
-    {
-        "name": "linear_regression",
-        "title": "Rolling Linear Regression",
-        "category": "statistics",
-        "aliases": ["linreg", "rolling_linear_regression", "least_squares_regression"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 2, "default": 50}},
-        "defaultOutputs": [
-            "linearRegression",
-            "linearRegressionSlope",
-            "linearRegressionIntercept",
-            "linearRegressionRSquared",
-            "linearRegressionCorrelation",
-        ],
-        "defaultConfig": {
-            "id": "linear_regression_50",
-            "type": "linear_regression",
-            "inputs": {"source": "close"},
-            "params": {"length": 50},
-            "outputs": [
-                "linearRegression",
-                "linearRegressionSlope",
-                "linearRegressionIntercept",
-                "linearRegressionRSquared",
-                "linearRegressionCorrelation",
-            ],
-        },
-    },
-    {
-        "name": "weighted_quadratic_regression",
-        "title": "Weighted Quadratic Regression",
-        "category": "statistics",
-        "aliases": ["quadratic_projection"],
-        "configCollection": "features",
-        "params": {
-            "lookback": {"type": "integer", "minimum": 3, "default": 50},
-            "forecastHorizon": {"type": "integer", "minimum": 1, "default": 20},
-            "weighting": {"type": "string", "enum": ["recent_linear"], "default": "recent_linear"},
-            "weightStrength": {"type": "number", "default": 1},
-        },
-        "defaultOutputs": ["projectedFinal", "projectionSlope", "regressionRSquared"],
-        "defaultConfig": {
-            "id": "weighted_quadratic_regression_50",
-            "type": "weighted_quadratic_regression",
-            "params": {
-                "lookback": 50,
-                "forecastHorizon": 20,
-                "weighting": "recent_linear",
-                "weightStrength": 1,
-            },
-            "outputs": ["projectedFinal", "projectionSlope", "regressionRSquared"],
-        },
-    },
-    {
-        "name": "decimal_scale",
-        "title": "Decimal Scale",
-        "category": "statistics",
-        "aliases": ["decimal_projection"],
-        "configCollection": "features",
-        "params": {
-            "multiplierDecimal": {"type": "string", "default": "1"},
-        },
-        "defaultOutputs": ["scaledDecimal"],
-        "defaultConfig": {
-            "id": "decimal_scale_close",
-            "type": "decimal_scale",
-            "inputs": {"source": "close"},
-            "params": {"multiplierDecimal": "1"},
-            "outputs": ["scaledDecimal"],
-        },
-    },
-    {
-        "name": "rsi",
-        "title": "Relative Strength Index",
-        "category": "momentum",
-        "aliases": ["relative_strength_index"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 14}},
-        "defaultOutputs": ["rsi"],
-        "defaultConfig": {
-            "id": "rsi_14",
-            "type": "rsi",
-            "inputs": {"source": "close"},
-            "params": {"length": 14},
-            "outputs": ["rsi"],
-        },
-    },
-    {
-        "name": "cci",
-        "title": "Commodity Channel Index",
-        "category": "momentum",
-        "aliases": ["commodity_channel_index"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
-        "defaultOutputs": ["cci"],
-        "defaultConfig": {
-            "id": "cci_20",
-            "type": "cci",
-            "inputs": {"source": "hlc3"},
-            "params": {"length": 20},
-            "outputs": ["cci"],
-        },
-    },
-    {
-        "name": "adx",
-        "title": "Average Directional Index",
-        "category": "trend",
-        "aliases": ["average_directional_index"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 14}},
-        "defaultOutputs": ["adx"],
-        "defaultConfig": {
-            "id": "adx_14",
-            "type": "adx",
-            "params": {"length": 14},
-            "outputs": ["adx"],
-        },
-    },
-    {
-        "name": "dmi",
-        "title": "Directional Movement Index",
-        "category": "trend",
-        "aliases": ["directional_movement_index", "directional_indicator"],
-        "configCollection": "features",
-        "params": {
-            "length": {"type": "integer", "minimum": 1, "default": 14},
-            "smoothing": {"type": "integer", "minimum": 1, "default": 14},
-        },
-        "defaultOutputs": ["plusDi", "minusDi", "adx"],
-        "defaultConfig": {
-            "id": "dmi_14_14",
-            "type": "dmi",
-            "params": {"length": 14, "smoothing": 14},
-            "outputs": ["plusDi", "minusDi", "adx"],
-        },
-    },
-    {
-        "name": "sma",
-        "title": "Simple Moving Average",
-        "category": "trend",
-        "aliases": ["simple_moving_average"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
-        "defaultOutputs": ["sma"],
-        "defaultConfig": {
-            "id": "sma_20",
-            "type": "sma",
-            "inputs": {"source": "close"},
-            "params": {"length": 20},
-            "outputs": ["sma"],
-        },
-    },
-    {
-        "name": "wma",
-        "title": "Weighted Moving Average",
-        "category": "trend",
-        "aliases": ["weighted_moving_average", "rolling_wma"],
-        "configCollection": "features",
-        "params": {"length": {"type": "integer", "minimum": 1, "default": 20}},
-        "defaultOutputs": ["wma"],
-        "defaultConfig": {
-            "id": "wma_20",
-            "type": "wma",
-            "inputs": {"source": "close"},
-            "params": {"length": 20},
-            "outputs": ["wma"],
-        },
-    },
-    {
-        "name": "macd",
-        "title": "Moving Average Convergence Divergence",
-        "category": "momentum",
-        "aliases": ["moving_average_convergence_divergence"],
-        "configCollection": "features",
-        "params": {
-            "fastLength": {"type": "integer", "minimum": 1, "default": 12},
-            "slowLength": {"type": "integer", "minimum": 1, "default": 26},
-            "signalLength": {"type": "integer", "minimum": 1, "default": 9},
-        },
-        "defaultOutputs": ["macd", "macdSignal", "macdHistogram"],
-        "defaultConfig": {
-            "id": "macd_12_26_9",
-            "type": "macd",
-            "inputs": {"source": "close"},
-            "params": {"fastLength": 12, "slowLength": 26, "signalLength": 9},
-            "outputs": ["macd", "macdSignal", "macdHistogram"],
-        },
-    },
-    {
-        "name": "bollinger_bands",
-        "title": "Bollinger Bands",
-        "category": "volatility",
-        "aliases": ["bbands", "bollinger"],
-        "configCollection": "features",
-        "params": {
-            "length": {"type": "integer", "minimum": 1, "default": 20},
-            "stdDevMultiplier": {"type": "number", "exclusiveMinimum": 0, "default": 2.0},
-        },
-        "defaultOutputs": ["bollingerMiddle", "bollingerUpper", "bollingerLower", "bollingerBandwidth"],
-        "defaultConfig": {
-            "id": "bollinger_20_2",
-            "type": "bollinger_bands",
-            "inputs": {"source": "close"},
-            "params": {"length": 20, "stdDevMultiplier": 2.0},
-            "outputs": ["bollingerMiddle", "bollingerUpper", "bollingerLower", "bollingerBandwidth"],
-        },
-    },
-    {
-        "name": "keltner_channels",
-        "title": "Keltner Channels",
-        "category": "volatility",
-        "aliases": ["keltner", "kc"],
-        "configCollection": "features",
-        "params": {
-            "length": {"type": "integer", "minimum": 1, "default": 20},
-            "atrLength": {"type": "integer", "minimum": 1, "default": 10},
-            "atrMultiplier": {"type": "number", "exclusiveMinimum": 0, "default": 2.0},
-        },
-        "defaultOutputs": ["keltnerMiddle", "keltnerUpper", "keltnerLower"],
-        "defaultConfig": {
-            "id": "keltner_20_10_2",
-            "type": "keltner_channels",
-            "inputs": {"source": "close"},
-            "params": {"length": 20, "atrLength": 10, "atrMultiplier": 2.0},
-            "outputs": ["keltnerMiddle", "keltnerUpper", "keltnerLower"],
-        },
-    },
-    {
-        "name": "relative_volume",
-        "title": "Relative Volume",
-        "category": "volume",
-        "aliases": ["rvol", "relative_volume_ratio"],
-        "configCollection": "features",
-        "params": {"lookback": {"type": "integer", "minimum": 1, "default": 20}},
-        "defaultOutputs": ["relativeVolume", "averageVolume"],
-        "defaultConfig": {
-            "id": "relative_volume_20",
-            "type": "relative_volume",
-            "params": {"lookback": 20},
-            "outputs": ["relativeVolume", "averageVolume"],
-        },
-    },
-    {
-        "name": "wavetrend",
-        "title": "WaveTrend Oscillator",
-        "category": "momentum",
-        "aliases": ["wave_trend"],
-        "configCollection": "features",
-        "params": {
-            "channelLength": {"type": "integer", "minimum": 1, "default": 10},
-            "averageLength": {"type": "integer", "minimum": 1, "default": 11},
-        },
-        "defaultOutputs": ["wavetrend"],
-        "defaultConfig": {
-            "id": "wavetrend_10_11",
-            "type": "wavetrend",
-            "inputs": {"source": "hlc3"},
-            "params": {"channelLength": 10, "averageLength": 11},
-            "outputs": ["wavetrend"],
-        },
-    },
-    {
-        "name": "lorentzian_classification",
-        "title": "Lorentzian Classification",
-        "category": "classification",
-        "aliases": ["lorentzian"],
-        "configCollection": "features",
-        "params": {
-            "neighborsCount": {"type": "integer", "minimum": 1, "default": 8},
-            "maxBarsBack": {"type": "integer", "minimum": 1, "default": 200},
-            "predictionHorizonBars": {"type": "integer", "minimum": 1, "default": 4},
-            "chronologicalSpacingBars": {"type": "integer", "minimum": 1, "default": 4},
-        },
-        "defaultOutputs": ["lorentzianPrediction", "lorentzianSignal"],
-        "defaultConfig": {
-            "id": "lorentzian_classifier",
-            "type": "lorentzian_classification",
-            "inputs": {"featureRefs": []},
-            "params": {
-                "neighborsCount": 8,
-                "maxBarsBack": 200,
-                "predictionHorizonBars": 4,
-                "chronologicalSpacingBars": 4,
-            },
-            "outputs": ["lorentzian_prediction", "lorentzian_signal"],
-        },
-    },
-    {
-        "name": "pivot_high_low",
-        "title": "AE-SMF Pivot High/Low Input",
-        "category": "liquidity_bundle",
-        "aliases": ["pivot_points"],
-        "configCollection": "features",
-        "params": {"pivLen": {"type": "integer", "minimum": 1, "default": 4}},
-        "defaultOutputs": ["pivotHigh", "pivotLow"],
-        "defaultConfig": {"id": "pivot_high_low_4", "type": "pivot_high_low", "params": {"pivLen": 4}, "outputs": ["pivotHigh", "pivotLow"]},
-    },
-    {
-        "name": "confirmed_pivot_pools",
-        "title": "Confirmed Pivot Pools",
-        "category": "structure",
-        "aliases": ["pivot_pools"],
-        "configCollection": "features",
-        "params": {
-            "maxPools": {"type": "integer", "minimum": 1, "default": 8},
-            "removeTakenPools": {"type": "boolean", "default": False},
-        },
-        "defaultOutputs": ["confirmedPivotPools"],
-        "defaultConfig": {
-            "id": "confirmed_pivot_pools",
-            "type": "confirmed_pivot_pools",
-            "params": {"maxPools": 8, "removeTakenPools": False},
-            "outputs": ["confirmedPivotPools"],
-        },
-    },
-    {
-        "name": "liquidity_sweep",
-        "title": "Liquidity Sweep",
-        "category": "structure",
-        "aliases": ["sweep"],
-        "configCollection": "features",
-        "params": {},
-        "defaultOutputs": ["liquiditySweep"],
-        "defaultConfig": {"id": "liquidity_sweep", "type": "liquidity_sweep", "params": {}, "outputs": ["liquiditySweep"]},
-    },
-    {
-        "name": "online_draw_on_liquidity_feature_set",
-        "title": "Online Draw-on-Liquidity Feature Set",
-        "category": "structure",
-        "aliases": ["draw_on_liquidity"],
-        "configCollection": "features",
-        "params": {"warmupBars": {"type": "integer", "minimum": 0, "default": 10}},
-        "defaultOutputs": ["drawOnLiquidity"],
-        "defaultConfig": {"id": "online_draw_on_liquidity", "type": "online_draw_on_liquidity_feature_set", "params": {"warmupBars": 10}, "outputs": ["drawOnLiquidity"]},
-    },
-    {
-        "name": "ucb_threshold_by_trend_strength_regime",
-        "title": "UCB Threshold by Trend-Strength Regime",
-        "category": "adaptive",
-        "aliases": ["ucb_regime_threshold"],
-        "configCollection": "features",
-        "params": {
-            "thrBase": {"type": "number", "default": 0.55},
-            "thrStep": {"type": "number", "default": 0.04},
-            "thresholdArms": {"type": "integer", "minimum": 1, "default": 5},
-        },
-        "defaultOutputs": ["ucbThreshold"],
-        "defaultConfig": {
-            "id": "ucb_threshold_by_trend_strength_regime",
-            "type": "ucb_threshold_by_trend_strength_regime",
-            "params": {"thrBase": 0.55, "thrStep": 0.04, "thresholdArms": 5},
-            "outputs": ["ucbThreshold"],
-        },
-    },
-)
-
-
-_CHAINABLE_SOURCE = {
-    "type": "string",
-    "minLength": 1,
-    "default": "close",
-    "description": "Raw bar field or output name of an earlier configured feature.",
-}
-
-_INDICATOR_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
-    "linear_regression": {
-        "source": deepcopy(_CHAINABLE_SOURCE),
-    },
-    "session_vwap": {
-        "source": {"type": "string", "enum": ["hlc3", "close"], "default": "hlc3"},
-    },
-    "decimal_scale": {
-        "source": {
-            "type": "string",
-            "enum": ["open", "high", "low", "close", "volume"],
-            "default": "close",
-        },
-    },
-    "rsi": {"source": deepcopy(_CHAINABLE_SOURCE)},
-    "cci": {"source": {"type": "string", "enum": ["hlc3"], "default": "hlc3"}},
-    "sma": {"source": deepcopy(_CHAINABLE_SOURCE)},
-    "wma": {"source": deepcopy(_CHAINABLE_SOURCE)},
-    "ema": {"source": deepcopy(_CHAINABLE_SOURCE)},
-    "macd": {"source": deepcopy(_CHAINABLE_SOURCE)},
-    "bollinger_bands": {
-        "source": deepcopy(_CHAINABLE_SOURCE),
-    },
-    "keltner_channels": {
-        "source": deepcopy(_CHAINABLE_SOURCE),
-    },
-    "wavetrend": {"source": {**deepcopy(_CHAINABLE_SOURCE), "default": "hlc3"}},
-    "lorentzian_classification": {
-        "featureRefs": {"type": "array", "items": {"type": "string"}, "default": []},
-    },
-}
-
-
 _HELP_OVERRIDES: dict[tuple[str, str], dict[str, str]] = {
     ("feature.indicator_pack", ""): {
         "title": "Indicator Pack config",
@@ -886,11 +479,41 @@ _HELP_OVERRIDES: dict[tuple[str, str], dict[str, str]] = {
         "description": "Every indicator and composite feature uses the canonical type/inputs/params/outputs shape.",
         "descriptionZh": "所有指标和组合特征统一使用 type/inputs/params/outputs 结构。",
     },
+    ("feature.indicator_pack", "computations"): {
+        "title": "Versioned computations",
+        "titleZh": "版本化计算项",
+        "description": "Each computation uses the uniform id/kind/implementation/inputs/parameters/condition/outputs contract.",
+        "descriptionZh": "每个计算项统一使用 id/kind/implementation/inputs/parameters/condition/outputs 契约。",
+    },
     ("feature.indicator_pack", "derivedFeatures"): {
         "title": "Formula-derived features",
         "titleZh": "公式推导特征",
         "description": "Keys are output feature names and values are causal expressions over declared features and OHLCV.",
         "descriptionZh": "Key 是输出特征名，Value 是基于已声明特征与 OHLCV 的因果表达式。",
+    },
+    ("feature.volume_profile", ""): {
+        "title": "Causal Volume Profile",
+        "titleZh": "因果成交量分布",
+        "description": "Configure explicit data mode, Decimal tick bins, causal window, allocation, value area, outputs, and artifact policy.",
+        "descriptionZh": "配置明确的数据模式、Decimal tick 分桶、因果窗口、分配方式、价值区域、输出与 artifact 策略。",
+    },
+    ("feature.volume_profile", "priceBinning"): {
+        "title": "Price binning",
+        "titleZh": "价格分桶",
+        "description": "Tick size is authoritative persisted instrument metadata; prices off the tick grid fail.",
+        "descriptionZh": "tick size 必须是持久化的权威合约元数据；价格不在 tick grid 上会明确失败。",
+    },
+    ("feature.volume_profile", "window"): {
+        "title": "Causal rolling window",
+        "titleZh": "因果滚动窗口",
+        "description": "When includeCurrentAnchorBar is false, row t uses only the previous window bars.",
+        "descriptionZh": "includeCurrentAnchorBar=false 时，第 t 行只使用此前窗口内的 K 线。",
+    },
+    ("feature.volume_profile", "allocation"): {
+        "title": "OHLCV allocation and quality",
+        "titleZh": "OHLCV 分配与质量",
+        "description": "Lower-timeframe mode requires complete coverage and volume reconciliation; it never falls back to anchor bars.",
+        "descriptionZh": "低周期模式必须覆盖完整且成交量对账通过，绝不回退到锚定 K 线。",
     },
 }
 
@@ -924,10 +547,87 @@ get_default_feature_node_config_template = get_default_node_config_template
 
 
 def list_indicator_definitions() -> list[dict[str, Any]]:
-    definitions = [deepcopy(item) for item in _INDICATOR_DEFINITIONS]
-    for item in definitions:
-        item["inputs"] = deepcopy(_INDICATOR_INPUT_SCHEMAS.get(str(item.get("name") or ""), {}))
+    """Return the legacy v1 catalog projection from executable definitions."""
+    from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR_REGISTRY
+    from .signal_feature_contract import SUPPORTED_CONFIGURED_FEATURE_TYPES
+
+    definitions: list[dict[str, Any]] = []
+    for definition in INDICATOR_REGISTRY.definitions():
+        if definition.name not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
+            continue
+        params: dict[str, Any] = {}
+        for parameter in definition.parameters:
+            schema: dict[str, Any] = {"type": parameter.value_type}
+            if parameter.minimum is not None:
+                schema["minimum"] = parameter.minimum
+            if parameter.exclusive_minimum is not None:
+                schema["exclusiveMinimum"] = parameter.exclusive_minimum
+            if parameter.maximum is not None:
+                schema["maximum"] = parameter.maximum
+            if parameter.enum:
+                schema["enum"] = list(parameter.enum)
+            if parameter.has_default:
+                schema["default"] = parameter.default
+            params[parameter.name] = schema
+        inputs: dict[str, Any] = {}
+        default_inputs: dict[str, Any] = {}
+        for port in definition.input_ports:
+            if port.multiple:
+                inputs["featureRefs"] = {"type": "array", "items": {"type": "string"}, "default": []}
+                default_inputs["featureRefs"] = []
+            elif port.name == "source":
+                inputs["source"] = {
+                    "type": "string",
+                    "minLength": 1,
+                    "default": port.default_ref.removeprefix("bar.") if port.default_ref else "close",
+                    "description": "Raw bar field or output name of an earlier configured feature.",
+                }
+                if port.allowed_refs:
+                    inputs["source"]["enum"] = [ref.removeprefix("bar.") for ref in port.allowed_refs]
+                if port.default_ref:
+                    default_inputs["source"] = port.default_ref.removeprefix("bar.")
+        default_outputs = [item.default_alias or item.name for item in definition.output_ports]
+        default_config: dict[str, Any] = {
+            "id": definition.name,
+            "type": definition.name,
+            "params": {item.name: item.default for item in definition.parameters if item.has_default},
+            "outputs": default_outputs,
+        }
+        if default_inputs:
+            default_config["inputs"] = default_inputs
+        definitions.append(
+            {
+                "name": definition.name,
+                "title": definition.title,
+                "titleZh": definition.title_zh,
+                "description": definition.description,
+                "descriptionZh": definition.description_zh,
+                "category": definition.category,
+                "aliases": list(definition.aliases),
+                "configCollection": "features",
+                "params": params,
+                "inputs": inputs,
+                "defaultOutputs": default_outputs,
+                "defaultConfig": default_config,
+                "implementationVersion": definition.version,
+            }
+        )
     return definitions
+
+
+def get_computation_catalog() -> dict[str, Any]:
+    from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR_REGISTRY
+
+    payload = {
+        "schemaVersion": "computation_catalog.v2",
+        "formulaLanguageVersion": FORMULA_COMPUTATION_LANGUAGE_VERSION,
+        "items": INDICATOR_REGISTRY.catalog(),
+    }
+    fingerprint_source = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {
+        **payload,
+        "fingerprint": hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest(),
+    }
 
 
 def get_formula_feature_dsl_contract() -> dict[str, Any]:
@@ -940,6 +640,11 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
     if not isinstance(config, Mapping) or not config:
         raise ValueError(f"{node_type} template config must be a non-empty object.")
     if node_type == "feature.indicator_pack":
+        if config.get("version") == "indicator_pack.v3":
+            from .computation_compiler import ComputationCompiler
+
+            ComputationCompiler().compile(config)
+            return
         from .signal_feature_contract import (
             INDICATOR_PACK_CONFIG_VERSION,
             SUPPORTED_CONFIGURED_FEATURE_TYPES,
@@ -963,6 +668,11 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
         from ati_shared_sdk.common.strategy_semantics import compile_market_regime_config
 
         compile_market_regime_config(config)
+        return
+    if node_type == "feature.volume_profile":
+        from ati_shared_sdk.common.strategy_semantics import compile_volume_profile_config
+
+        compile_volume_profile_config(config)
         return
     if node_type == "feature.state_machine":
         from ati_shared_sdk.common.strategy_semantics import compile_state_machine_config
@@ -1113,7 +823,7 @@ def build_node_config_help(
         "description": override.get("description") or str(schema.get("description") or ""),
         "descriptionZh": override.get("descriptionZh"),
         "children": [{key: value for key, value in child.items() if value is not None} for child in children],
-        "formulaGuideAvailable": node_type == "feature.indicator_pack" and dot_path == "derivedFeatures",
+        "formulaGuideAvailable": node_type == "feature.indicator_pack" and dot_path in {"computations", "derivedFeatures"},
     }
 
 
@@ -1131,6 +841,7 @@ __all__ = [
     "list_feature_node_config_template_summaries",
     "list_node_config_template_summaries",
     "list_indicator_definitions",
+    "get_computation_catalog",
     "validate_all_feature_config_templates",
     "validate_all_node_config_templates",
     "validate_feature_node_config_template",

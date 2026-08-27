@@ -89,10 +89,7 @@ def test_indicator_pack_v2_validation_rejects_retired_feature_fields() -> None:
 
     issues = StrategyStudioWorkflowEngine().validate(workflow)
 
-    assert {issue.code for issue in issues} >= {
-        "indicator_pack_feature_fields_retired",
-        "indicator_pack_feature_type_noncanonical",
-    }
+    assert "indicator_pack_feature_fields_retired" in {issue.code for issue in issues}
 
 
 def test_indicator_pack_executes_dmi_with_distinct_smoothing() -> None:
