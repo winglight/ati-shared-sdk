@@ -97,6 +97,60 @@ def test_every_catalog_default_executes_through_the_same_generic_node_executor()
         assert len(run.output["data"]["featureRows"]) == 30
 
 
+def test_indicator_pack_v3_feature_rows_are_identical_across_runtime_modes() -> None:
+    config = {
+        "version": "indicator_pack.v3",
+        "computations": [
+            {
+                "id": "ema_fast",
+                "kind": "indicator",
+                "implementation": {"name": "ema", "version": "1.0.0"},
+                "inputs": {"source": {"type": "series", "ref": "bar.close"}},
+                "parameters": {"length": 3},
+                "condition": {"type": "always"},
+                "outputs": {"value": "emaFast"},
+            },
+            {
+                "id": "above_ema",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {"ema": {"type": "series", "ref": "feature.emaFast"}},
+                "parameters": {
+                    "expression": "bar.close > input.ema",
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "aboveEma"},
+            },
+        ],
+    }
+    engine = StrategyStudioWorkflowEngine()
+    outputs = {}
+    runtime_cases = {
+        "research": ("research", {}),
+        "backtest": ("backtest", {}),
+        "simulation": ("backtest", {"runtimeMode": "simulation"}),
+        "paper": ("paper", {}),
+        "live": ("live", {}),
+        "replay": ("replay", {}),
+    }
+    for environment, (runtime_mode, variables) in runtime_cases.items():
+        run = asyncio.run(
+            engine.debug_node(
+                node_type="feature.indicator_pack",
+                config=config,
+                resolved_inputs={"bars": _bars(12)},
+                runtime_mode=runtime_mode,
+                variables=variables,
+            )
+        )
+        assert run.status == "completed", f"{environment}: {run.error}"
+        outputs[environment] = run.output["data"]["featureRows"]
+
+    baseline = outputs["research"]
+    assert all(rows == baseline for rows in outputs.values())
+
+
 def test_all_24_legacy_registry_items_have_v2_to_v3_output_parity() -> None:
     catalog_by_name = {item["name"]: item for item in get_computation_catalog()["items"]}
     bars = _bars(30)

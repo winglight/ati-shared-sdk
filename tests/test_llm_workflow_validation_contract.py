@@ -161,7 +161,7 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     assert "summaryContract" in prompt
     assert "非空顶层字符串字段 summary" in prompt
     assert "changeSummary 不能替代 summary" in prompt
-    assert "保留、替代、降级或舍弃" in prompt
+    assert "EXACT、等价替代、降级或舍弃" in prompt
     assert "失败时说明阻塞原因" in prompt
 
 

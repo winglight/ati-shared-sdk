@@ -7,7 +7,7 @@ from typing import Any
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-26.2"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-27.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -144,7 +144,8 @@ def build_workflow_llm_contract(
                 ),
                 "success": (
                     "Summarize what was generated and explicitly compare it with the original request: "
-                    "state what was preserved, substituted, degraded, or omitted, and why."
+                    "state every semantic binding that was EXACT, SUBSTITUTED_EQUIVALENT, DEGRADED, "
+                    "or OMITTED, and why. Never claim support beyond semantic_binding_plan.json."
                 ),
                 "failure": (
                     "Explain why no executable Workflow could be generated and identify the blocking "
@@ -166,6 +167,11 @@ def build_workflow_llm_contract(
                 "Preserve other unavailable semantics as optional and disclose coverage in summary."
             ),
             "validationRepair": "change only listed errors and necessary dependencies",
+            "semanticBinding": (
+                "When semantic_binding_plan.json is attached, it is the authoritative deterministic node and "
+                "capability selection. Never choose nodes from requirement nouns, broaden a node's registered "
+                "semantics, or alter binding statuses."
+            ),
         },
     }
 
@@ -193,6 +199,8 @@ def _workflow_rules() -> dict[str, Any]:
             "Reuse one market-bars source through fan-out when subscription identity is the same.",
             "Every expression reference must be produced by the exact connected upstream node or be a documented runtime-scope name. Never invent an intermediate feature name; declare and compute it upstream first.",
             "A generated strategy must contain at least one reachable executable BUY or SELL entry path into execution.trade_signal_batch. A syntactically valid graph that can only emit HOLD is not an executable trading strategy.",
+            "When semantic_binding_plan.json is present, every active strategy behavior must trace to one of its bindings and only selectedNodeTypes plus required structural dependencies may appear in the graph.",
+            "Node names and recommended topology are implementation facts, not strategy identity. A node may be mandatory only because semantic_binding_plan.json selected it for an identity requirement.",
         ],
         "generationDefaults": [
             "A new executable Workflow must include an explicit non-empty runtimeSpecs.eeSpec; it may omit unrelated runtime specs only when the surrounding operation preserves their existing values.",
@@ -250,6 +258,7 @@ def _workflow_rules() -> dict[str, Any]:
             "CVD, Bid/Ask ratios, order-flow/order-book history, and scheduled economic-event filters require registered historical inputs.",
             "If a non-market condition is unavailable or has environment-specific coverage, omit it from active execution semantics and state exactly what is unsupported or limited in summary.",
             "The summary is mandatory and must enumerate symbol/timeframe substitutions plus unsupported or limited conditions, including distinctions such as paper/live support versus backtest/simulation support.",
+            "Multiple timeframes do not imply ASOF alignment. Use feature.asof_join only for slower closed context; route lower-timeframe intrabar detail directly to a declared many-to-one consumer such as feature.volume_profile.distributionBars.",
         ],
         "stateMachine": [
             "Use the closed feature_state_machine.v1 schema from nodeRegistry; never invent states/actions/events or pseudo operations.",
