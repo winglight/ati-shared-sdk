@@ -1,0 +1,20 @@
+from __future__ import annotations
+
+from ati_shared_sdk.common.strategy_semantics.rolling_statistics import rolling_median, validate_rolling_window
+from .base import IndicatorDefinition, InputPortDefinition, OutputPortDefinition, ParameterDefinition
+from .factory import CallableIndicatorKernel, numeric_series
+
+DEFINITION = IndicatorDefinition(
+    name="rolling_median", version="1.0.0", title="Rolling Median", title_zh="滚动中位数",
+    description="Causal median over a rolling-bar window with null observations excluded.", description_zh="在滚动 K 线窗口上计算因果中位数并排除空值。",
+    category="statistics", input_ports=(InputPortDefinition("source", default_ref="bar.volume"),),
+    parameters=(ParameterDefinition("window", "object", {"type": "rolling_bars", "bars": 20}, control="rolling-window"), ParameterDefinition("minimumPeriods", "integer", 20, minimum=1), ParameterDefinition("includeCurrent", "boolean", True)),
+    output_ports=(OutputPortDefinition("value", default_alias="rollingMedian"),),
+)
+def _validate(inputs, parameters): validate_rolling_window(parameters)
+def _history(parameters):
+    bars, _, include = validate_rolling_window(parameters); return bars + (0 if include else 1)
+def _compute(context, inputs, parameters):
+    bars, minimum, include = validate_rolling_window(parameters)
+    return {"value": rolling_median(numeric_series(inputs["source"]), window=bars, minimum_periods=minimum, include_current=include)}
+KERNEL = CallableIndicatorKernel(DEFINITION, _compute, validate=_validate, required_history=_history)

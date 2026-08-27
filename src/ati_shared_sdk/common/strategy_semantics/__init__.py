@@ -82,6 +82,16 @@ from .market_regime import (
     compile_market_regime_config,
     evaluate_market_regime_series,
 )
+from .price_distribution import PriceDistributionError
+from .volume_profile import (
+    VOLUME_PROFILE_DIAGNOSTICS,
+    VOLUME_PROFILE_OUTPUTS,
+    VOLUME_PROFILE_VERSION,
+    CompiledVolumeProfileSpec,
+    VolumeProfileEvaluation,
+    compile_volume_profile_config,
+    evaluate_volume_profile,
+)
 
 __all__ = [
     "TrendBiasContext",
@@ -143,4 +153,12 @@ __all__ = [
     "supports_tension_flow_bos_semantics",
     "trend_bias_context_at",
     "wma_series",
+    "PriceDistributionError",
+    "VOLUME_PROFILE_DIAGNOSTICS",
+    "VOLUME_PROFILE_OUTPUTS",
+    "VOLUME_PROFILE_VERSION",
+    "CompiledVolumeProfileSpec",
+    "VolumeProfileEvaluation",
+    "compile_volume_profile_config",
+    "evaluate_volume_profile",
 ]

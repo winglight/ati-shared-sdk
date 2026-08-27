@@ -2,26 +2,338 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections import deque
+from datetime import UTC, datetime, time, timedelta
+import math
 from math import sqrt
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 
 def wma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    """Linearly weighted rolling mean with O(n) total updates."""
+    period = max(int(period), 1)
     result: list[float | None] = []
-    weights = list(range(1, period + 1))
-    divisor = float(sum(weights))
-    for index in range(len(values)):
-        if index + 1 < period:
+    window: deque[float] = deque()
+    running_sum = 0.0
+    weighted_sum = 0.0
+    divisor = period * (period + 1) / 2.0
+    for raw_value in values:
+        if raw_value is None:
+            window.clear()
+            running_sum = weighted_sum = 0.0
             result.append(None)
             continue
-        window = values[index - period + 1 : index + 1]
-        if any(item is None for item in window):
-            result.append(None)
-            continue
-        weighted = sum(float(value) * weight for value, weight in zip(window, weights, strict=False))
-        result.append(weighted / divisor)
+        value = float(raw_value)
+        if len(window) == period:
+            previous_sum = running_sum
+            oldest = window.popleft()
+            weighted_sum -= previous_sum
+            running_sum -= oldest
+        weighted_sum += (len(window) + 1) * value
+        window.append(value)
+        running_sum += value
+        result.append(weighted_sum / divisor if len(window) == period else None)
     return result
+
+
+def ema_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    result: list[float | None] = []
+    alpha = 2.0 / (max(int(period), 1) + 1.0)
+    previous: float | None = None
+    for value in values:
+        if value is None:
+            result.append(None)
+            continue
+        previous = float(value) if previous is None else alpha * float(value) + (1.0 - alpha) * previous
+        result.append(previous)
+    return result
+
+
+def sma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    period = max(int(period), 1)
+    result: list[float | None] = []
+    for index in range(len(values)):
+        window = values[max(0, index - period + 1) : index + 1]
+        if len(window) < period or any(value is None for value in window):
+            result.append(None)
+        else:
+            result.append(sum(float(value) for value in window) / period)
+    return result
+
+
+def rolling_std_series(values: Sequence[float | None], period: int) -> list[float | None]:
+    means = sma_series(values, period)
+    result: list[float | None] = []
+    for index, mean in enumerate(means):
+        window = values[max(0, index - period + 1) : index + 1]
+        if mean is None or len(window) < period or any(value is None for value in window):
+            result.append(None)
+            continue
+        variance = sum((float(value) - mean) ** 2 for value in window) / period
+        result.append(math.sqrt(variance))
+    return result
+
+
+def linear_regression_series(
+    values: Sequence[float | None], period: int
+) -> tuple[list[float | None], list[float | None], list[float | None], list[float | None], list[float | None]]:
+    period = max(int(period), 2)
+    fitted: list[float | None] = []
+    slopes: list[float | None] = []
+    intercepts: list[float | None] = []
+    r_squared: list[float | None] = []
+    correlations: list[float | None] = []
+    window: deque[float] = deque()
+    sum_y = sum_y2 = sum_xy = 0.0
+    sum_x = period * (period - 1) / 2.0
+    sum_x2 = period * (period - 1) * (2 * period - 1) / 6.0
+    denominator = period * sum_x2 - sum_x * sum_x
+    for raw_value in values:
+        if raw_value is None:
+            window.clear()
+            sum_y = sum_y2 = sum_xy = 0.0
+        else:
+            value = float(raw_value)
+            if len(window) == period:
+                previous_sum_y = sum_y
+                oldest = window.popleft()
+                sum_xy -= previous_sum_y - oldest
+                sum_y -= oldest
+                sum_y2 -= oldest * oldest
+            sum_xy += len(window) * value
+            window.append(value)
+            sum_y += value
+            sum_y2 += value * value
+        if len(window) < period:
+            fitted.append(None)
+            slopes.append(None)
+            intercepts.append(None)
+            r_squared.append(None)
+            correlations.append(None)
+            continue
+        slope = (period * sum_xy - sum_x * sum_y) / denominator
+        intercept = (sum_y - slope * sum_x) / period
+        variance_y = period * sum_y2 - sum_y * sum_y
+        covariance = period * sum_xy - sum_x * sum_y
+        correlation = covariance / math.sqrt(denominator * variance_y) if variance_y > 0 else 0.0
+        fitted.append(intercept + slope * (period - 1))
+        slopes.append(slope)
+        intercepts.append(intercept)
+        r_squared.append(max(0.0, min(1.0, correlation * correlation)))
+        correlations.append(max(-1.0, min(1.0, correlation)))
+    return fitted, slopes, intercepts, r_squared, correlations
+
+
+def macd_series(
+    values: Sequence[float | None], fast_length: int, slow_length: int, signal_length: int
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    fast = ema_series(values, fast_length)
+    slow = ema_series(values, slow_length)
+    macd = [
+        None if fast_value is None or slow_value is None else fast_value - slow_value
+        for fast_value, slow_value in zip(fast, slow, strict=False)
+    ]
+    signal = ema_series(macd, signal_length)
+    histogram = [
+        None if macd_value is None or signal_value is None else macd_value - signal_value
+        for macd_value, signal_value in zip(macd, signal, strict=False)
+    ]
+    return macd, signal, histogram
+
+
+def bollinger_band_series(
+    values: Sequence[float | None], period: int, multiplier: float
+) -> tuple[list[float | None], list[float | None], list[float | None], list[float | None]]:
+    middle = sma_series(values, period)
+    deviation = rolling_std_series(values, period)
+    upper: list[float | None] = []
+    lower: list[float | None] = []
+    bandwidth: list[float | None] = []
+    for baseline, spread in zip(middle, deviation, strict=False):
+        if baseline is None or spread is None:
+            upper.append(None)
+            lower.append(None)
+            bandwidth.append(None)
+            continue
+        upper_value = baseline + multiplier * spread
+        lower_value = baseline - multiplier * spread
+        upper.append(upper_value)
+        lower.append(lower_value)
+        bandwidth.append(None if baseline == 0 else (upper_value - lower_value) / abs(baseline))
+    return middle, upper, lower, bandwidth
+
+
+def relative_volume_series(
+    volumes: Sequence[float | None], period: int
+) -> tuple[list[float | None], list[float | None]]:
+    average = sma_series(volumes, period)
+    relative = [
+        None if value is None or baseline in (None, 0) else float(value) / float(baseline)
+        for value, baseline in zip(volumes, average, strict=False)
+    ]
+    return relative, average
+
+
+def cci_series(
+    highs: Sequence[float | None],
+    lows: Sequence[float | None],
+    closes: Sequence[float | None],
+    period: int,
+) -> list[float | None]:
+    typical = [
+        None if high is None or low is None or close is None else (high + low + close) / 3.0
+        for high, low, close in zip(highs, lows, closes, strict=False)
+    ]
+    result: list[float | None] = []
+    for index in range(len(typical)):
+        window = typical[max(0, index - period + 1) : index + 1]
+        if len(window) < period or any(value is None for value in window):
+            result.append(None)
+            continue
+        mean = sum(float(value) for value in window) / period
+        mean_deviation = sum(abs(float(value) - mean) for value in window) / period
+        result.append(0.0 if mean_deviation == 0 else (float(typical[index]) - mean) / (0.015 * mean_deviation))
+    return result
+
+
+def wavetrend_series(
+    source: Sequence[float | None], channel_length: int, average_length: int
+) -> list[float | None]:
+    esa = ema_series(source, channel_length)
+    deviation = ema_series(
+        [
+            None if value is None or baseline is None else abs(value - baseline)
+            for value, baseline in zip(source, esa, strict=False)
+        ],
+        channel_length,
+    )
+    ci = [
+        None if value is None or baseline is None or spread in (None, 0) else (value - baseline) / (0.015 * spread)
+        for value, baseline, spread in zip(source, esa, deviation, strict=False)
+    ]
+    return ema_series(ci, average_length)
+
+
+def bullish_bearish_candle_volume_ratio_series(
+    opens: Sequence[float | None],
+    closes: Sequence[float | None],
+    volumes: Sequence[float | None],
+    lookback: int,
+    zero_volume_fallback: float,
+) -> list[float]:
+    result: list[float] = []
+    for index in range(len(closes)):
+        bullish_volume = 0.0
+        bearish_volume = 0.0
+        for cursor in range(max(0, index - lookback + 1), index + 1):
+            if closes[cursor] is None or opens[cursor] is None:
+                continue
+            volume = float(volumes[cursor] or 0.0)
+            if float(closes[cursor]) > float(opens[cursor]):
+                bullish_volume += volume
+            elif float(closes[cursor]) < float(opens[cursor]):
+                bearish_volume += volume
+        denominator = bullish_volume + bearish_volume
+        result.append(bullish_volume / denominator if denominator > 0 else zero_volume_fallback)
+    return result
+
+
+def session_vwap_series(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    price_source: str,
+    session_timezone: str,
+    reset_time: str,
+) -> list[float | None]:
+    try:
+        timezone = ZoneInfo(session_timezone)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"Unknown sessionTimezone `{session_timezone}`.") from exc
+    try:
+        parsed_reset_time = time.fromisoformat(reset_time)
+    except ValueError as exc:
+        raise ValueError("resetTime must use `HH:MM:SS`.") from exc
+    if len(reset_time) != 8 or reset_time.count(":") != 2 or parsed_reset_time.tzinfo is not None:
+        raise ValueError("resetTime must use local wall-clock `HH:MM:SS`.")
+
+    result: list[float | None] = []
+    active_session: object | None = None
+    cumulative_price_volume = 0.0
+    cumulative_volume = 0.0
+    for row in rows:
+        timestamp = parse_timestamp(row.get("timestamp") or row.get("time") or row.get("end") or row.get("start"))
+        if timestamp is None:
+            raise ValueError("session_vwap requires a valid timestamp on every market bar.")
+        local_timestamp = timestamp.astimezone(timezone)
+        session_date = local_timestamp.date()
+        if local_timestamp.time().replace(tzinfo=None) < parsed_reset_time:
+            session_date -= timedelta(days=1)
+        if session_date != active_session:
+            active_session = session_date
+            cumulative_price_volume = 0.0
+            cumulative_volume = 0.0
+        volume = _number(row.get("volume"))
+        if price_source == "close":
+            price = _number(row.get("close"))
+        else:
+            high, low, close = _number(row.get("high")), _number(row.get("low")), _number(row.get("close"))
+            price = (high + low + close) / 3.0 if high is not None and low is not None and close is not None else None
+        if price is not None and volume is not None and volume > 0:
+            cumulative_price_volume += price * volume
+            cumulative_volume += volume
+        result.append(cumulative_price_volume / cumulative_volume if cumulative_volume > 0 else None)
+    return result
+
+
+def lorentzian_classification_series(
+    closes: Sequence[float | None],
+    features: Sequence[Sequence[float | None]],
+    *,
+    neighbors_count: int,
+    max_bars_back: int,
+    prediction_horizon: int,
+    chronological_spacing: int,
+) -> tuple[list[float | None], list[int | None]]:
+    predictions: list[float | None] = []
+    signals: list[int | None] = []
+    spacing = max(chronological_spacing, 1)
+    for index in range(len(closes)):
+        current = [series[index] for series in features]
+        if closes[index] is None or any(value is None for value in current):
+            predictions.append(None)
+            signals.append(None)
+            continue
+        first = max(0, index - max(max_bars_back, 1))
+        candidates: list[tuple[float, int]] = []
+        for history_index in range(first, index - prediction_horizon + 1):
+            if (index - history_index) % spacing:
+                continue
+            before, after = closes[history_index], closes[history_index + prediction_horizon]
+            historical = [series[history_index] for series in features]
+            if before is None or after is None or any(value is None for value in historical):
+                continue
+            label = 1 if after > before else -1 if after < before else 0
+            distance = sum(math.log1p(abs(float(value) - float(previous))) for value, previous in zip(current, historical, strict=False))
+            candidates.append((distance, label))
+        if not candidates:
+            predictions.append(None)
+            signals.append(None)
+            continue
+        nearest = sorted(candidates, key=lambda item: item[0])[: max(neighbors_count, 1)]
+        prediction = float(sum(label for _, label in nearest))
+        predictions.append(prediction)
+        signals.append(1 if prediction > 0 else -1 if prediction < 0 else 0)
+    return predictions, signals
+
+
+def _number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def hma_series(values: Sequence[float | None], period: int) -> list[float | None]:

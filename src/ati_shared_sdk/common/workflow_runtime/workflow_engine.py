@@ -12,7 +12,6 @@ import json
 import math
 import os
 import traceback
-from decimal import Decimal, InvalidOperation
 from types import CodeType
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
@@ -36,11 +35,9 @@ from ati_shared_sdk.common.basket_oms import (
 )
 from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_subscription_item_id
-from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token
+from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token, workflow_timeframe_seconds
 from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
 from ati_shared_sdk.common.strategy_semantics import (
-    adx_series as _shared_adx_series,
-    atr_series as _shared_atr_series,
     DSL_VERSION,
     DSL_V3_VERSION,
     SUPPORTED_DSL_VERSIONS,
@@ -54,15 +51,13 @@ from ati_shared_sdk.common.strategy_semantics import (
     compute_rolling_statistics,
     compute_synthetic_spread,
     emit_trendtracker_state_machine_signals,
-    evaluate_ae_smf_liquidity_sweep,
     evaluate_signal_rule_engine_vectorized,
     evaluate_signal_rule_engine_feature_sets_vectorized,
     evaluate_market_regime_series,
     evaluate_volatility_range_gate,
-    hma_series as _shared_hma_series,
-    percentile_linear as _shared_percentile_linear,
-    rsi_series as _shared_rsi_series,
-    weighted_quadratic_projection,
+    PriceDistributionError,
+    compile_volume_profile_config,
+    evaluate_volume_profile,
 )
 
 from .builtin_nodes import (
@@ -85,6 +80,7 @@ from .builtin_nodes import (
     FeatureMultiAssetAlignNode,
     FeatureRollingStatisticsNode,
     FeatureSyntheticSpreadNode,
+    FeatureVolumeProfileNode,
     RiskSignalGuardrailsNode,
     RiskRuntimeRuleNode,
     RiskTrendGuardrailsNode,
@@ -97,13 +93,10 @@ from .builtin_nodes import (
     SourceOptionChainNode,
     SourceRealtimeSubscriptionNode,
 )
+from .computation_compiler import ComputationCompiler
+from .computation_contracts import ComputationConfigError
+from .computation_executor import ComputationExecutor
 from .signal_feature_contract import (
-    CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS,
-    INDICATOR_PACK_CONFIG_VERSION,
-    REQUIRED_FEATURE_INPUTS,
-    REQUIRED_FEATURE_PARAMS,
-    CONFIGURED_FEATURE_FIELDS,
-    SUPPORTED_CONFIGURED_FEATURE_TYPES,
     available_signal_rule_features,
     available_state_machine_features,
 )
@@ -773,894 +766,8 @@ def _sort_bars_chronologically(rows: list[dict[str, Any]]) -> list[dict[str, Any
     ]
 
 
-def _session_vwap_series(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    price_source: str,
-    session_timezone: str,
-    reset_time: str,
-) -> list[float | None]:
-    try:
-        timezone = ZoneInfo(session_timezone)
-    except (KeyError, ValueError) as exc:
-        raise ValueError(f"Unknown sessionTimezone `{session_timezone}`.") from exc
-    if len(reset_time) != 8 or reset_time.count(":") != 2:
-        raise ValueError("resetTime must use `HH:MM:SS`.")
-    try:
-        parsed_reset_time = time.fromisoformat(reset_time)
-    except ValueError as exc:
-        raise ValueError("resetTime must use `HH:MM:SS`.") from exc
-    if parsed_reset_time.tzinfo is not None:
-        raise ValueError("resetTime must be a local wall-clock time without a UTC offset.")
 
-    result: list[float | None] = []
-    active_session: object | None = None
-    cumulative_price_volume = 0.0
-    cumulative_volume = 0.0
-    for row in rows:
-        timestamp = _parse_timestamp(
-            row.get("timestamp") or row.get("time") or row.get("end") or row.get("start")
-        )
-        if timestamp is None:
-            raise ValueError("session_vwap requires a valid timestamp on every market bar.")
-        local_timestamp = timestamp.astimezone(timezone)
-        session_date = local_timestamp.date()
-        if local_timestamp.time().replace(tzinfo=None) < parsed_reset_time:
-            session_date -= timedelta(days=1)
-        if session_date != active_session:
-            active_session = session_date
-            cumulative_price_volume = 0.0
-            cumulative_volume = 0.0
 
-        volume = _coerce_float(row.get("volume"))
-        if price_source == "close":
-            price = _coerce_float(row.get("close"))
-        else:
-            high = _coerce_float(row.get("high"))
-            low = _coerce_float(row.get("low"))
-            close = _coerce_float(row.get("close"))
-            price = (
-                (high + low + close) / 3.0
-                if high is not None and low is not None and close is not None
-                else None
-            )
-        if price is not None and volume is not None and volume > 0:
-            cumulative_price_volume += price * volume
-            cumulative_volume += volume
-        result.append(
-            cumulative_price_volume / cumulative_volume
-            if cumulative_volume > 0
-            else None
-        )
-    return result
-
-
-def _wma_series(values: Sequence[float | None], period: int) -> list[float | None]:
-    """Linearly weighted rolling mean with O(n) total updates."""
-    period = max(int(period), 1)
-    result: list[float | None] = []
-    window: deque[float] = deque()
-    running_sum = 0.0
-    weighted_sum = 0.0
-    divisor = period * (period + 1) / 2.0
-    for raw_value in values:
-        if raw_value is None:
-            window.clear()
-            running_sum = weighted_sum = 0.0
-            result.append(None)
-            continue
-        value = float(raw_value)
-        if len(window) == period:
-            previous_sum = running_sum
-            oldest = window.popleft()
-            weighted_sum -= previous_sum
-            running_sum -= oldest
-        weighted_sum += (len(window) + 1) * value
-        window.append(value)
-        running_sum += value
-        if len(window) < period:
-            result.append(None)
-            continue
-        result.append(weighted_sum / divisor)
-    return result
-
-
-def _hma_series(values: Sequence[float | None], period: int) -> list[float | None]:
-    return _shared_hma_series(values, period)
-
-
-def _rsi_series(values: Sequence[float | None], period: int) -> list[float | None]:
-    return _shared_rsi_series(values, period)
-
-
-def _atr_series(
-    highs: Sequence[float | None],
-    lows: Sequence[float | None],
-    closes: Sequence[float | None],
-    period: int,
-    *,
-    timestamps: Sequence[Any] | None = None,
-    interval_seconds: int | None = None,
-) -> list[float | None]:
-    return _shared_atr_series(
-        highs,
-        lows,
-        closes,
-        period,
-        timestamps=timestamps,
-        interval_seconds=interval_seconds,
-    )
-
-
-def _adx_series(
-    highs: Sequence[float | None],
-    lows: Sequence[float | None],
-    closes: Sequence[float | None],
-    di_len: int,
-    adx_smoothing: int,
-) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    return _shared_adx_series(highs, lows, closes, di_len, adx_smoothing)
-
-
-def _percentile_linear(values: Sequence[float], percentile: float) -> float | None:
-    return _shared_percentile_linear(values, percentile)
-
-
-def _ema_series(values: Sequence[float | None], period: int) -> list[float | None]:
-    """EMA which keeps its warm-up values explicit instead of inventing data."""
-    result: list[float | None] = []
-    alpha = 2.0 / (max(period, 1) + 1.0)
-    previous: float | None = None
-    for value in values:
-        if value is None:
-            result.append(None)
-            continue
-        previous = float(value) if previous is None else alpha * float(value) + (1.0 - alpha) * previous
-        result.append(previous)
-    return result
-
-
-def _sma_series(values: Sequence[float | None], period: int) -> list[float | None]:
-    period = max(int(period), 1)
-    result: list[float | None] = []
-    for index in range(len(values)):
-        window = values[max(0, index - period + 1) : index + 1]
-        if len(window) < period or any(value is None for value in window):
-            result.append(None)
-        else:
-            result.append(sum(float(value) for value in window) / period)
-    return result
-
-
-def _linear_regression_series(
-    values: Sequence[float | None],
-    period: int,
-) -> tuple[
-    list[float | None],
-    list[float | None],
-    list[float | None],
-    list[float | None],
-    list[float | None],
-]:
-    """Rolling least-squares line using O(n) window updates."""
-    period = max(int(period), 2)
-    fitted: list[float | None] = []
-    slopes: list[float | None] = []
-    intercepts: list[float | None] = []
-    r_squared: list[float | None] = []
-    correlations: list[float | None] = []
-    window: deque[float] = deque()
-    sum_y = sum_y2 = sum_xy = 0.0
-    sum_x = period * (period - 1) / 2.0
-    sum_x2 = period * (period - 1) * (2 * period - 1) / 6.0
-    denominator = period * sum_x2 - sum_x * sum_x
-    for raw_value in values:
-        if raw_value is None:
-            window.clear()
-            sum_y = sum_y2 = sum_xy = 0.0
-        else:
-            value = float(raw_value)
-            if len(window) == period:
-                previous_sum_y = sum_y
-                oldest = window.popleft()
-                sum_xy -= previous_sum_y - oldest
-                sum_y -= oldest
-                sum_y2 -= oldest * oldest
-            sum_xy += len(window) * value
-            window.append(value)
-            sum_y += value
-            sum_y2 += value * value
-        if len(window) < period:
-            fitted.append(None)
-            slopes.append(None)
-            intercepts.append(None)
-            r_squared.append(None)
-            correlations.append(None)
-            continue
-        slope = (period * sum_xy - sum_x * sum_y) / denominator
-        intercept = (sum_y - slope * sum_x) / period
-        variance_y = period * sum_y2 - sum_y * sum_y
-        covariance = period * sum_xy - sum_x * sum_y
-        correlation = covariance / math.sqrt(denominator * variance_y) if variance_y > 0 else 0.0
-        score = correlation * correlation
-        fitted.append(intercept + slope * (period - 1))
-        slopes.append(slope)
-        intercepts.append(intercept)
-        r_squared.append(max(0.0, min(1.0, score)))
-        correlations.append(max(-1.0, min(1.0, correlation)))
-    return fitted, slopes, intercepts, r_squared, correlations
-
-
-def _rolling_std_series(values: Sequence[float | None], period: int) -> list[float | None]:
-    means = _sma_series(values, period)
-    result: list[float | None] = []
-    for index, mean in enumerate(means):
-        window = values[max(0, index - period + 1) : index + 1]
-        if mean is None or len(window) < period or any(value is None for value in window):
-            result.append(None)
-        else:
-            variance = sum((float(value) - mean) ** 2 for value in window) / period
-            result.append(math.sqrt(variance))
-    return result
-
-
-def _macd_series(
-    values: Sequence[float | None],
-    fast_length: int,
-    slow_length: int,
-    signal_length: int,
-) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    fast = _ema_series(values, fast_length)
-    slow = _ema_series(values, slow_length)
-    macd = [
-        None if fast_value is None or slow_value is None else fast_value - slow_value
-        for fast_value, slow_value in zip(fast, slow, strict=False)
-    ]
-    signal = _ema_series(macd, signal_length)
-    histogram = [
-        None if macd_value is None or signal_value is None else macd_value - signal_value
-        for macd_value, signal_value in zip(macd, signal, strict=False)
-    ]
-    return macd, signal, histogram
-
-
-def _bollinger_band_series(
-    values: Sequence[float | None],
-    period: int,
-    multiplier: float,
-) -> tuple[list[float | None], list[float | None], list[float | None], list[float | None]]:
-    middle = _sma_series(values, period)
-    deviation = _rolling_std_series(values, period)
-    upper: list[float | None] = []
-    lower: list[float | None] = []
-    bandwidth: list[float | None] = []
-    for baseline, spread in zip(middle, deviation, strict=False):
-        if baseline is None or spread is None:
-            upper.append(None)
-            lower.append(None)
-            bandwidth.append(None)
-            continue
-        upper_value = baseline + multiplier * spread
-        lower_value = baseline - multiplier * spread
-        upper.append(upper_value)
-        lower.append(lower_value)
-        bandwidth.append(None if baseline == 0 else (upper_value - lower_value) / abs(baseline))
-    return middle, upper, lower, bandwidth
-
-
-def _relative_volume_series(
-    volumes: Sequence[float | None], period: int
-) -> tuple[list[float | None], list[float | None]]:
-    average = _sma_series(volumes, period)
-    relative = [
-        None if value is None or baseline in (None, 0) else float(value) / float(baseline)
-        for value, baseline in zip(volumes, average, strict=False)
-    ]
-    return relative, average
-
-
-def _cci_series(highs: Sequence[float | None], lows: Sequence[float | None], closes: Sequence[float | None], period: int) -> list[float | None]:
-    typical = [None if high is None or low is None or close is None else (high + low + close) / 3.0 for high, low, close in zip(highs, lows, closes, strict=False)]
-    result: list[float | None] = []
-    for index in range(len(typical)):
-        window = typical[max(0, index - period + 1) : index + 1]
-        if len(window) < period or any(value is None for value in window):
-            result.append(None)
-            continue
-        mean = sum(float(value) for value in window) / period
-        mean_deviation = sum(abs(float(value) - mean) for value in window) / period
-        result.append(0.0 if mean_deviation == 0 else (float(typical[index]) - mean) / (0.015 * mean_deviation))
-    return result
-
-
-def _wavetrend_series(source: Sequence[float | None], channel_length: int, average_length: int) -> list[float | None]:
-    esa = _ema_series(source, channel_length)
-    deviation = _ema_series([None if value is None or baseline is None else abs(value - baseline) for value, baseline in zip(source, esa, strict=False)], channel_length)
-    ci = [None if value is None or baseline is None or spread in (None, 0) else (value - baseline) / (0.015 * spread) for value, baseline, spread in zip(source, esa, deviation, strict=False)]
-    return _ema_series(ci, average_length)
-
-
-_DERIVED_EXPRESSION_MARKET_TZ = ZoneInfo("America/New_York")
-_DERIVED_EXPRESSION_RAW_BAR_FIELDS = frozenset(
-    {"symbol", "timestamp", "time", "timeframe", "open", "high", "low", "close", "volume"}
-)
-_DERIVED_EXPRESSION_FUNCTIONS = frozenset({"min", "max", "abs", "clamp", "highest", "lowest"})
-
-
-@dataclass(frozen=True)
-class _CompiledDerivedFeature:
-    name: str
-    expression: str
-    tree: ast.Expression
-    arithmetic_code: CodeType | None
-    dependencies: frozenset[str]
-
-
-class _DerivedFeatureCompilationError(ValueError):
-    def __init__(
-        self,
-        feature_name: str,
-        message: str,
-        *,
-        code: str = "derived_feature_expression_invalid",
-    ) -> None:
-        super().__init__(message)
-        self.feature_name = feature_name
-        self.code = code
-
-
-@dataclass(frozen=True)
-class DerivedFeatureFormulaAnalysis:
-    feature_name: str
-    expression: str
-    dependencies: tuple[str, ...]
-    derived_dependencies: tuple[str, ...]
-    minimum_warmup_bars: int
-    output_type: str
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "featureName": self.feature_name,
-            "expression": self.expression,
-            "dependencies": list(self.dependencies),
-            "derivedDependencies": list(self.derived_dependencies),
-            "minimumWarmupBars": self.minimum_warmup_bars,
-            "requiredBars": self.minimum_warmup_bars + 1,
-            "outputType": self.output_type,
-        }
-
-
-def _derived_expression_market_time(value: Any) -> str | None:
-    timestamp = _parse_timestamp(value)
-    return timestamp.astimezone(_DERIVED_EXPRESSION_MARKET_TZ).strftime("%H:%M:%S") if timestamp else None
-
-
-def _derived_expression_base_names(config: Mapping[str, Any]) -> set[str]:
-    names = {"hma", "rsi", "atr", "adx", "plusDi", "minusDi"}
-
-    def add_outputs(value: Any) -> None:
-        if isinstance(value, str) and value.strip():
-            names.add(value.strip())
-        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            for item in value:
-                if isinstance(item, str) and item.strip():
-                    names.add(item.strip())
-                elif isinstance(item, Mapping):
-                    for key in ("outputs", "featureOutputs", "outputFeatures"):
-                        add_outputs(item.get(key))
-
-    for key in ("featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
-        add_outputs(config.get(key))
-    return names
-
-
-def _derived_history_offset(node: ast.AST) -> int | None:
-    if (
-        isinstance(node, ast.UnaryOp)
-        and isinstance(node.op, ast.USub)
-        and isinstance(node.operand, ast.Constant)
-        and isinstance(node.operand.value, int)
-        and not isinstance(node.operand.value, bool)
-        and node.operand.value > 0
-    ):
-        return node.operand.value
-    if (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, int)
-        and not isinstance(node.value, bool)
-        and node.value == 0
-    ):
-        return 0
-    return None
-
-
-def _analyze_derived_feature_tree(
-    feature_name: str,
-    expression: str,
-    tree: ast.Expression,
-    *,
-    allowed_names: set[str],
-    derived_names: set[str],
-) -> DerivedFeatureFormulaAnalysis:
-    dependencies: set[str] = set()
-    minimum_warmup_bars = 0
-
-    def fail(message: str, code: str = "derived_feature_expression_invalid") -> None:
-        raise _DerivedFeatureCompilationError(feature_name, message, code=code)
-
-    def visit(node: ast.AST, *, function_position: bool = False) -> None:
-        nonlocal minimum_warmup_bars
-        if isinstance(node, ast.Expression):
-            visit(node.body)
-            return
-        if isinstance(node, ast.Constant):
-            if not isinstance(node.value, (bool, int, float, str)):
-                fail("Only boolean, number, and string literals are supported.")
-            return
-        if isinstance(node, ast.Name):
-            if node.id not in allowed_names:
-                fail(f"Unknown feature `{node.id}` in derived expression.")
-            if not function_position and node.id not in _DERIVED_EXPRESSION_FUNCTIONS and node.id != "bar":
-                dependencies.add(node.id)
-            return
-        if isinstance(node, ast.Attribute):
-            if not (
-                isinstance(node.value, ast.Name)
-                and node.value.id == "bar"
-                and node.attr in _DERIVED_EXPRESSION_RAW_BAR_FIELDS
-            ):
-                fail("Only declared bar.<field> attributes are supported in derived expressions.")
-            dependencies.add(node.attr)
-            return
-        if isinstance(node, ast.Subscript):
-            offset = _derived_history_offset(node.slice)
-            if offset is None:
-                fail(
-                    "History references must use a causal literal offset such as feature[-1]; "
-                    "positive, dynamic, and future offsets are not supported.",
-                    code="derived_feature_history_offset_invalid",
-                )
-            minimum_warmup_bars = max(minimum_warmup_bars, offset)
-            visit(node.value)
-            return
-        if isinstance(node, ast.BinOp):
-            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-                fail("Only +, -, *, and / arithmetic operators are supported.")
-            visit(node.left)
-            visit(node.right)
-            return
-        if isinstance(node, ast.UnaryOp):
-            if not isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
-                fail("Only unary +, -, and not operators are supported.")
-            visit(node.operand)
-            return
-        if isinstance(node, ast.BoolOp):
-            if not isinstance(node.op, (ast.And, ast.Or)):
-                fail("Only and/or boolean operators are supported.")
-            for value in node.values:
-                visit(value)
-            return
-        if isinstance(node, ast.Compare):
-            if any(not isinstance(operator, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for operator in node.ops):
-                fail("Only <, <=, >, >=, ==, and != comparisons are supported.")
-            visit(node.left)
-            for comparator in node.comparators:
-                visit(comparator)
-            operands = [node.left, *node.comparators]
-            for left, right in zip(operands, operands[1:], strict=False):
-                for field_node, literal_node in ((left, right), (right, left)):
-                    timeframe_field = (
-                        isinstance(field_node, ast.Name)
-                        and field_node.id == "timeframe"
-                    ) or (
-                        isinstance(field_node, ast.Attribute)
-                        and isinstance(field_node.value, ast.Name)
-                        and field_node.value.id == "bar"
-                        and field_node.attr == "timeframe"
-                    )
-                    if (
-                        timeframe_field
-                        and isinstance(literal_node, ast.Constant)
-                        and isinstance(literal_node.value, str)
-                        and normalize_workflow_timeframe_token(literal_node.value) is None
-                    ):
-                        fail(
-                            f"`{literal_node.value}` is not a market-bar timeframe. "
-                            "Do not compare bar timeframe with DTE, expiry, holding period, or prose.",
-                            code="derived_feature_timeframe_literal_invalid",
-                        )
-            return
-        if isinstance(node, ast.Call):
-            if node.keywords or not isinstance(node.func, ast.Name):
-                fail("Derived feature functions do not accept keyword arguments or attribute calls.")
-            function_name = node.func.id
-            if function_name not in _DERIVED_EXPRESSION_FUNCTIONS:
-                fail(f"Unknown function `{function_name}` in derived expression.")
-            expected_arity = {"abs": 1, "clamp": 3, "highest": 2, "lowest": 2}
-            if function_name in expected_arity and len(node.args) != expected_arity[function_name]:
-                fail(f"{function_name} requires exactly {expected_arity[function_name]} arguments.")
-            if function_name in {"min", "max"} and not node.args:
-                fail(f"{function_name} requires at least one argument.")
-            if function_name in {"highest", "lowest"}:
-                source = node.args[0]
-                valid_source = isinstance(source, ast.Name) or (
-                    isinstance(source, ast.Attribute)
-                    and isinstance(source.value, ast.Name)
-                    and source.value.id == "bar"
-                )
-                lookback = node.args[1]
-                if (
-                    not valid_source
-                    or not isinstance(lookback, ast.Constant)
-                    or not isinstance(lookback.value, int)
-                    or isinstance(lookback.value, bool)
-                    or lookback.value < 1
-                ):
-                    fail(f"{function_name} requires a feature name and a positive integer literal lookback.")
-                minimum_warmup_bars = max(minimum_warmup_bars, lookback.value - 1)
-            visit(node.func, function_position=True)
-            for argument in node.args:
-                visit(argument)
-            return
-        fail(f"Unsupported syntax `{type(node).__name__}` in derived feature expression.")
-
-    visit(tree)
-    output_type = "boolean" if isinstance(tree.body, (ast.BoolOp, ast.Compare)) or (
-        isinstance(tree.body, ast.UnaryOp) and isinstance(tree.body.op, ast.Not)
-    ) else "number"
-    return DerivedFeatureFormulaAnalysis(
-        feature_name=feature_name,
-        expression=expression,
-        dependencies=tuple(sorted(dependencies)),
-        derived_dependencies=tuple(sorted(dependencies & derived_names)),
-        minimum_warmup_bars=minimum_warmup_bars,
-        output_type=output_type,
-    )
-
-
-def _compile_derived_arithmetic_expression(tree: ast.Expression) -> CodeType | None:
-    """Compile the hot arithmetic-only subset after the full validator accepts it."""
-    allowed = (
-        ast.Expression,
-        ast.BinOp,
-        ast.UnaryOp,
-        ast.Name,
-        ast.Subscript,
-        ast.Constant,
-        ast.Load,
-        ast.Add,
-        ast.Sub,
-        ast.Mult,
-        ast.Div,
-        ast.UAdd,
-        ast.USub,
-    )
-    if any(not isinstance(node, allowed) for node in ast.walk(tree)):
-        return None
-
-    def history_offset(node: ast.AST) -> int | None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-            return abs(node.value)
-        if (
-            isinstance(node, ast.UnaryOp)
-            and isinstance(node.op, ast.USub)
-            and isinstance(node.operand, ast.Constant)
-            and isinstance(node.operand.value, int)
-            and not isinstance(node.operand.value, bool)
-        ):
-            return abs(node.operand.value)
-        return None
-
-    def transform(node: ast.AST, at_index: ast.expr) -> ast.expr:
-        if isinstance(node, ast.Constant):
-            return ast.Constant(node.value)
-        if isinstance(node, ast.Name):
-            return ast.Call(
-                func=ast.Name(id="__value", ctx=ast.Load()),
-                args=[ast.Constant(node.id), at_index],
-                keywords=[],
-            )
-        if isinstance(node, ast.Subscript):
-            offset = history_offset(node.slice)
-            if offset is None:
-                raise ValueError("History offsets must be integer literals in derived expressions.")
-            return transform(
-                node.value,
-                ast.BinOp(left=at_index, op=ast.Sub(), right=ast.Constant(offset)),
-            )
-        if isinstance(node, ast.BinOp):
-            return ast.BinOp(
-                left=transform(node.left, at_index),
-                op=node.op,
-                right=transform(node.right, at_index),
-            )
-        if isinstance(node, ast.UnaryOp):
-            return ast.UnaryOp(op=node.op, operand=transform(node.operand, at_index))
-        raise ValueError("Unsupported arithmetic syntax in derived expression.")
-
-    optimized = ast.fix_missing_locations(
-        ast.Expression(body=transform(tree.body, ast.Name(id="__index", ctx=ast.Load())))
-    )
-    return compile(optimized, "<derived-feature>", "eval")
-
-
-def _compile_derived_features(config: Mapping[str, Any]) -> tuple[_CompiledDerivedFeature, ...]:
-    derived = config.get("derivedFeatures")
-    if not isinstance(derived, Mapping):
-        return ()
-
-    expressions: dict[str, str] = {}
-    original_order: dict[str, int] = {}
-    for index, (raw_name, raw_expression) in enumerate(derived.items()):
-        feature_name = str(raw_name).strip()
-        expression = str(raw_expression).strip()
-        if not feature_name or not expression:
-            continue
-        if feature_name in expressions:
-            raise _DerivedFeatureCompilationError(
-                feature_name,
-                f"Duplicate derived feature name `{feature_name}`.",
-            )
-        if feature_name in _DERIVED_EXPRESSION_RAW_BAR_FIELDS:
-            raise _DerivedFeatureCompilationError(
-                feature_name,
-                f"Derived feature `{feature_name}` cannot overwrite a raw bar field.",
-                code="derived_feature_reserved_name",
-            )
-        expressions[feature_name] = expression
-        original_order[feature_name] = index
-
-    derived_names = set(expressions)
-    allowed_names = (
-        _derived_expression_base_names(config)
-        | derived_names
-        | set(_DERIVED_EXPRESSION_RAW_BAR_FIELDS)
-        | set(_DERIVED_EXPRESSION_FUNCTIONS)
-        | {"bar"}
-    )
-    dependencies: dict[str, frozenset[str]] = {}
-    trees: dict[str, ast.Expression] = {}
-    for feature_name, expression in expressions.items():
-        try:
-            tree = ast.parse(expression, mode="eval")
-        except SyntaxError as exc:
-            raise _DerivedFeatureCompilationError(feature_name, str(exc)) from exc
-        analysis = _analyze_derived_feature_tree(
-            feature_name,
-            expression,
-            tree,
-            allowed_names=allowed_names,
-            derived_names=derived_names,
-        )
-        dependencies[feature_name] = frozenset(analysis.derived_dependencies)
-        trees[feature_name] = tree
-
-    ordered_names: list[str] = []
-    visiting: set[str] = set()
-    visited: set[str] = set()
-    path: list[str] = []
-
-    def visit(feature_name: str) -> None:
-        if feature_name in visited:
-            return
-        if feature_name in visiting:
-            cycle_start = path.index(feature_name)
-            cycle = path[cycle_start:] + [feature_name]
-            raise _DerivedFeatureCompilationError(
-                cycle[0],
-                f"Circular derived feature dependency: {' -> '.join(cycle)}.",
-                code="derived_feature_dependency_cycle",
-            )
-        visiting.add(feature_name)
-        path.append(feature_name)
-        for dependency in sorted(
-            dependencies[feature_name],
-            key=original_order.__getitem__,
-        ):
-            visit(dependency)
-        path.pop()
-        visiting.remove(feature_name)
-        visited.add(feature_name)
-        ordered_names.append(feature_name)
-
-    for feature_name in expressions:
-        visit(feature_name)
-
-    return tuple(
-        _CompiledDerivedFeature(
-            name=name,
-            expression=expressions[name],
-            tree=trees[name],
-            arithmetic_code=_compile_derived_arithmetic_expression(trees[name]),
-            dependencies=dependencies[name],
-        )
-        for name in ordered_names
-    )
-
-
-def analyze_derived_feature_formula(
-    config: Mapping[str, Any],
-    feature_name: str,
-    expression: str,
-) -> dict[str, Any]:
-    normalized_name = str(feature_name).strip()
-    normalized_expression = str(expression).strip()
-    if not normalized_name:
-        raise _DerivedFeatureCompilationError("", "Feature name is required.", code="derived_feature_name_required")
-    if not normalized_expression:
-        raise _DerivedFeatureCompilationError(
-            normalized_name,
-            "Formula expression is required.",
-            code="derived_feature_expression_required",
-        )
-    next_config = dict(config)
-    existing = next_config.get("derivedFeatures")
-    next_derived = dict(existing) if isinstance(existing, Mapping) else {}
-    next_derived[normalized_name] = normalized_expression
-    next_config["derivedFeatures"] = next_derived
-    compiled = _compile_derived_features(next_config)
-    selected = next(item for item in compiled if item.name == normalized_name)
-    allowed_names = (
-        _derived_expression_base_names(next_config)
-        | set(next_derived)
-        | set(_DERIVED_EXPRESSION_RAW_BAR_FIELDS)
-        | set(_DERIVED_EXPRESSION_FUNCTIONS)
-        | {"bar"}
-    )
-    analysis = _analyze_derived_feature_tree(
-        selected.name,
-        selected.expression,
-        selected.tree,
-        allowed_names=allowed_names,
-        derived_names=set(next_derived),
-    )
-    return analysis.as_dict()
-
-
-def _evaluate_derived_feature_expression(
-    expression: str | ast.Expression | CodeType,
-    values: Mapping[str, Any],
-    *,
-    series: Mapping[str, Sequence[Any]] | None = None,
-    index: int | None = None,
-) -> Any:
-    if isinstance(expression, CodeType):
-        def compiled_value(name: str, at_index: int | None) -> Any:
-            if at_index is not None and series is not None:
-                items = series.get(name)
-                if items is not None:
-                    return items[at_index] if 0 <= at_index < len(items) else None
-            if name not in values:
-                raise ValueError(f"Unknown feature `{name}` in derived expression.")
-            return values[name]
-
-        try:
-            return eval(  # noqa: S307 - code is generated from the validated arithmetic-only AST above.
-                expression,
-                {"__builtins__": {}},
-                {"__value": compiled_value, "__index": index},
-            )
-        except (TypeError, ZeroDivisionError):
-            return None
-    tree = ast.parse(expression, mode="eval") if isinstance(expression, str) else expression
-
-    def value_for_name(name: str, at_index: int | None) -> Any:
-        if at_index is not None and series is not None:
-            items = series.get(name)
-            if items is not None:
-                return items[at_index] if 0 <= at_index < len(items) else None
-        if name not in values:
-            raise ValueError(f"Unknown feature `{name}` in derived expression.")
-        return values[name]
-
-    def bar_field_name(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "bar":
-            return node.attr
-        return None
-
-    def history_offset(node: ast.AST) -> int | None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-            return abs(node.value)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
-            if isinstance(node.operand.value, int) and not isinstance(node.operand.value, bool):
-                return abs(node.operand.value)
-        return None
-
-    def evaluate(node: ast.AST, at_index: int | None = index) -> Any:
-        if isinstance(node, ast.Expression):
-            return evaluate(node.body, at_index)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (bool, int, float, str)):
-            return node.value
-        if isinstance(node, ast.Name):
-            return value_for_name(node.id, at_index)
-        if isinstance(node, ast.Attribute):
-            field = bar_field_name(node)
-            if field is None:
-                raise ValueError("Only bar.<field> attributes are supported in derived expressions.")
-            return value_for_name(field, at_index)
-        if isinstance(node, ast.Subscript):
-            offset = history_offset(node.slice)
-            if offset is None:
-                raise ValueError("History offsets must be integer literals in derived expressions.")
-            target_index = (at_index if at_index is not None else 0) - offset
-            return evaluate(node.value, target_index)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-            left = evaluate(node.left, at_index)
-            right = evaluate(node.right, at_index)
-            if left is None or right is None:
-                return None
-            if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                return left * right
-            return left / right
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
-            operand = evaluate(node.operand, at_index)
-            if isinstance(node.op, ast.Not):
-                return not bool(operand)
-            if operand is None:
-                return None
-            return operand if isinstance(node.op, ast.UAdd) else -operand
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
-            operands = [evaluate(item, at_index) for item in node.values]
-            return all(bool(item) for item in operands) if isinstance(node.op, ast.And) else any(bool(item) for item in operands)
-        if isinstance(node, ast.Compare):
-            left = evaluate(node.left, at_index)
-            for operator, comparator in zip(node.ops, node.comparators, strict=False):
-                right = evaluate(comparator, at_index)
-                if left is None or right is None:
-                    return False
-                if isinstance(operator, ast.Lt):
-                    matched = left < right
-                elif isinstance(operator, ast.LtE):
-                    matched = left <= right
-                elif isinstance(operator, ast.Gt):
-                    matched = left > right
-                elif isinstance(operator, ast.GtE):
-                    matched = left >= right
-                elif isinstance(operator, ast.Eq):
-                    matched = left == right
-                elif isinstance(operator, ast.NotEq):
-                    matched = left != right
-                else:
-                    raise ValueError("Unsupported comparison in derived expression.")
-                if not matched:
-                    return False
-                left = right
-            return True
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in {"highest", "lowest"} and len(node.args) == 2:
-                field = bar_field_name(node.args[0])
-                lookback = evaluate(node.args[1], at_index)
-                if field is None or not isinstance(lookback, (int, float)) or isinstance(lookback, bool):
-                    raise ValueError(f"{node.func.id} requires a bar or feature name and an integer lookback.")
-                items = series.get(field) if series is not None else None
-                current_index = at_index if at_index is not None else 0
-                if items is None:
-                    items = [value_for_name(field, current_index)]
-                    current_index = 0
-                window = [value for value in items[max(0, current_index - int(lookback) + 1) : current_index + 1] if isinstance(value, (int, float)) and not isinstance(value, bool)]
-                if not window:
-                    return None
-                return max(window) if node.func.id == "highest" else min(window)
-            arguments = [evaluate(item, at_index) for item in node.args]
-            if any(item is None for item in arguments):
-                return None
-            if node.func.id == "min":
-                return min(arguments)
-            if node.func.id == "max":
-                return max(arguments)
-            if node.func.id == "abs" and len(arguments) == 1:
-                return abs(arguments[0])
-            if node.func.id == "clamp" and len(arguments) == 3:
-                return min(max(arguments[0], arguments[1]), arguments[2])
-        raise ValueError("Unsupported syntax in derived feature expression.")
-
-    return evaluate(tree)
 
 
 # Formula features are owned by the shared consumer-neutral engine. These
@@ -1673,50 +780,9 @@ from .formula_feature_engine import (  # noqa: E402
     _derived_expression_market_time,
     _evaluate_derived_feature_expression,  # noqa: F401
     analyze_derived_feature_formula,  # noqa: F401,F811
-    evaluate_formula_features,
 )
 
 
-def _lorentzian_classification_series(
-    closes: Sequence[float | None],
-    features: Sequence[Sequence[float | None]],
-    *,
-    neighbors_count: int,
-    max_bars_back: int,
-    prediction_horizon: int,
-    chronological_spacing: int,
-) -> tuple[list[float | None], list[int | None]]:
-    """Causal k-NN classifier using TradingView's Lorentzian distance metric."""
-    predictions: list[float | None] = []
-    signals: list[int | None] = []
-    spacing = max(chronological_spacing, 1)
-    for index in range(len(closes)):
-        current = [series[index] for series in features]
-        if closes[index] is None or any(value is None for value in current):
-            predictions.append(None)
-            signals.append(None)
-            continue
-        first = max(0, index - max(max_bars_back, 1))
-        candidates: list[tuple[float, int]] = []
-        for history_index in range(first, index - prediction_horizon + 1):
-            if (index - history_index) % spacing:
-                continue
-            before, after = closes[history_index], closes[history_index + prediction_horizon]
-            historical = [series[history_index] for series in features]
-            if before is None or after is None or any(value is None for value in historical):
-                continue
-            label = 1 if after > before else -1 if after < before else 0
-            distance = sum(math.log1p(abs(float(value) - float(previous))) for value, previous in zip(current, historical, strict=False))
-            candidates.append((distance, label))
-        if not candidates:
-            predictions.append(None)
-            signals.append(None)
-            continue
-        nearest = sorted(candidates, key=lambda item: item[0])[: max(neighbors_count, 1)]
-        prediction = float(sum(label for _, label in nearest))
-        predictions.append(prediction)
-        signals.append(1 if prediction > 0 else -1 if prediction < 0 else 0)
-    return predictions, signals
 
 
 @dataclass
@@ -1926,6 +992,7 @@ class StrategyStudioWorkflowEngine:
             "feature.multi_asset_align": FeatureMultiAssetAlignNode.DEFINITION,
             "feature.synthetic_spread": FeatureSyntheticSpreadNode.DEFINITION,
             "feature.rolling_statistics": FeatureRollingStatisticsNode.DEFINITION,
+            "feature.volume_profile": FeatureVolumeProfileNode.DEFINITION,
             "decision.position_group_state_machine": DecisionPositionGroupStateMachineNode.DEFINITION,
             "feature.market_regime_classifier": FeatureMarketRegimeClassifierNode.DEFINITION,
             "decision.signal_rule_engine": StrategyStudioNodeDefinition(
@@ -2174,6 +1241,7 @@ class StrategyStudioWorkflowEngine:
             "feature.multi_asset_align": self._execute_feature_multi_asset_align,
             "feature.synthetic_spread": self._execute_feature_synthetic_spread,
             "feature.rolling_statistics": self._execute_feature_rolling_statistics,
+            "feature.volume_profile": self._execute_feature_volume_profile,
             "decision.position_group_state_machine": self._execute_position_group_state_machine,
             "feature.market_regime_classifier": self._execute_market_regime_classifier,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
@@ -2267,6 +1335,9 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["feature.rolling_statistics"] = FeatureRollingStatisticsNode(
             lambda node_ctx, inputs: self._run_framework_node("feature.rolling_statistics", node_ctx, inputs)
+        )
+        self._framework_nodes["feature.volume_profile"] = FeatureVolumeProfileNode(
+            lambda node_ctx, inputs: self._run_framework_node("feature.volume_profile", node_ctx, inputs)
         )
         self._framework_nodes[
             "decision.position_group_state_machine"
@@ -2599,159 +1670,56 @@ class StrategyStudioWorkflowEngine:
                         )
                     )
             if node.type == "feature.indicator_pack":
-                if node.config.get("version") != INDICATOR_PACK_CONFIG_VERSION:
-                    issues.append(
-                        StrategyStudioWorkflowValidationIssue(
-                            severity="error",
-                            path=f"nodes[{index}].config.version",
-                            message=f"Indicator Pack config.version must be `{INDICATOR_PACK_CONFIG_VERSION}`.",
-                            code="indicator_pack_version_invalid",
-                            nodeId=node.node_id,
-                        )
-                    )
-                if "indicators" in node.config:
-                    issues.append(
-                        StrategyStudioWorkflowValidationIssue(
-                            severity="error",
-                            path=f"nodes[{index}].config.indicators",
-                            message="Indicator Pack config.indicators is retired; use config.features.",
-                            code="indicator_pack_indicators_retired",
-                            nodeId=node.node_id,
-                        )
-                    )
-                derived_features = node.config.get("derivedFeatures")
-                if isinstance(derived_features, Mapping):
-                    try:
-                        _compile_derived_features(node.config)
-                    except _DerivedFeatureCompilationError as exc:
-                        suggestion = None
-                        if exc.code in {"derived_feature_cost_limit_exceeded", "derived_feature_expression_too_long"}:
-                            suggestion = (
-                                "Keep ordinary short arithmetic intact, but replace manually expanded window terms with "
-                                "rolling_sum, rolling_mean, rolling_std, or rolling_wma; use the registered "
-                                "linear_regression, wma, ema, or macd feature when it matches the requested semantics."
-                            )
-                        issues.append(
-                            StrategyStudioWorkflowValidationIssue(
-                                severity="error",
-                                path=f"nodes[{index}].config.derivedFeatures.{exc.feature_name}",
-                                message=f"Invalid derived feature `{exc.feature_name}` expression: {exc}",
-                                code=exc.code,
-                                nodeId=node.node_id,
-                                suggestion=suggestion,
-                            )
-                        )
-                configured_features = node.config.get("features")
-                if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
-                    declared_outputs: set[str] = set()
-                    for feature_index, definition in enumerate(configured_features):
-                        if not isinstance(definition, Mapping):
+                legacy_validation_blocking = False
+                if node.config.get("version") == "indicator_pack.v2":
+                    derived_features = node.config.get("derivedFeatures")
+                    if isinstance(derived_features, Mapping):
+                        try:
+                            _compile_derived_features(node.config)
+                        except _DerivedFeatureCompilationError as exc:
+                            legacy_validation_blocking = True
+                            suggestion = None
+                            if exc.code in {"derived_feature_cost_limit_exceeded", "derived_feature_expression_too_long"}:
+                                suggestion = (
+                                    "Keep ordinary short arithmetic intact, but replace manually expanded window terms with "
+                                    "rolling_sum, rolling_mean, rolling_std, or rolling_wma; use a registered indicator "
+                                    "when it matches the requested semantics."
+                                )
                             issues.append(
                                 StrategyStudioWorkflowValidationIssue(
                                     severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}]",
-                                    message="Indicator Pack feature definitions must be objects.",
-                                    code="indicator_pack_feature_definition_invalid",
+                                    path=f"nodes[{index}].config.derivedFeatures.{exc.feature_name}",
+                                    message=f"Invalid derived feature `{exc.feature_name}` expression: {exc}",
+                                    code=exc.code,
                                     nodeId=node.node_id,
+                                    suggestion=suggestion,
                                 )
                             )
-                            continue
-                        raw_feature_type = str(definition.get("type") or "").strip()
-                        feature_type = raw_feature_type.lower()
-                        noncanonical_fields = sorted(set(definition) - CONFIGURED_FEATURE_FIELDS)
-                        if noncanonical_fields:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}]",
-                                    message=(
-                                        "indicator_pack.v2 feature definitions use only id, type, inputs, "
-                                        "params, and outputs; unsupported or retired field(s): "
-                                        + ", ".join(noncanonical_fields)
-                                    ),
-                                    code="indicator_pack_feature_fields_retired",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        if raw_feature_type != feature_type:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}].type",
-                                    message=(
-                                        "indicator_pack.v2 feature type discriminators must use the exact "
-                                        f"lowercase registry value `{feature_type}`."
-                                    ),
-                                    code="indicator_pack_feature_type_noncanonical",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        if feature_type not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}].type",
-                                    message=f"Unsupported indicator_pack feature type `{feature_type or '-'}`.",
-                                    code="indicator_pack_unsupported_feature_type",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                            continue
-                        outputs = definition.get("outputs")
-                        output_names = [
-                            str(output).strip()
-                            for output in outputs
-                            if isinstance(output, str) and output.strip()
-                        ] if isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes)) else []
-                        if feature_type in CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS and not output_names:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}].outputs",
-                                    message=f"Feature type `{feature_type}` requires at least one declared output.",
-                                    code="indicator_pack_feature_outputs_required",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        params = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
-                        missing_params = sorted(REQUIRED_FEATURE_PARAMS.get(feature_type, frozenset()) - set(params))
-                        if missing_params:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}].params",
-                                    message=f"Feature type `{feature_type}` requires params: {', '.join(missing_params)}.",
-                                    code="indicator_pack_feature_params_required",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
-                        missing_inputs = sorted(REQUIRED_FEATURE_INPUTS.get(feature_type, frozenset()) - set(inputs))
-                        if missing_inputs:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}].inputs",
-                                    message=f"Feature type `{feature_type}` requires inputs: {', '.join(missing_inputs)}.",
-                                    code="indicator_pack_feature_inputs_required",
-                                    nodeId=node.node_id,
-                                )
-                            )
+
+                    # V2 evaluated its array in saved order. Preserve that
+                    # validation contract even though V3 plans are dependency
+                    # sorted by the generic compiler.
+                    configured_features = node.config.get("features")
+                    if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
+                        declared_outputs: set[str] = set()
                         chainable_source_types = {
-                            "ema",
-                            "rsi",
-                            "sma",
-                            "wma",
-                            "macd",
-                            "bollinger_bands",
-                            "keltner_channels",
-                            "wavetrend",
-                            "linear_regression",
+                            "ema", "rsi", "sma", "wma", "macd", "bollinger_bands",
+                            "keltner_channels", "wavetrend", "linear_regression",
                         }
-                        if feature_type in chainable_source_types:
+                        raw_sources = {"open", "high", "low", "close", "volume", "hlc3", "ohlc4"}
+                        for feature_index, definition in enumerate(configured_features):
+                            if not isinstance(definition, Mapping):
+                                continue
+                            feature_type = str(definition.get("type") or "").strip().lower()
+                            inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
+                            params = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
                             source_name = str(inputs.get("source") or "").strip()
-                            raw_sources = {"open", "high", "low", "close", "volume", "hlc3", "ohlc4"}
-                            if source_name and source_name not in raw_sources and source_name not in declared_outputs:
+                            if (
+                                feature_type in chainable_source_types
+                                and source_name
+                                and source_name not in raw_sources
+                                and source_name not in declared_outputs
+                            ):
                                 issues.append(
                                     StrategyStudioWorkflowValidationIssue(
                                         severity="error",
@@ -2765,93 +1733,131 @@ class StrategyStudioWorkflowEngine:
                                         suggestion="Move the source-producing feature before this item or correct inputs.source.",
                                     )
                                 )
-                        duplicate_outputs = declared_outputs.intersection(output_names)
-                        if duplicate_outputs:
-                            issues.append(
-                                StrategyStudioWorkflowValidationIssue(
-                                    severity="error",
-                                    path=f"nodes[{index}].config.features[{feature_index}].outputs",
-                                    message=f"Duplicate feature output(s): {', '.join(sorted(duplicate_outputs))}.",
-                                    code="indicator_pack_feature_output_duplicate",
-                                    nodeId=node.node_id,
-                                )
-                            )
-                        declared_outputs.update(output_names)
-                        if feature_type == "session_vwap":
-                            params = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
-                            inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
-                            session_timezone = str(params.get("sessionTimezone") or "").strip()
-                            reset_time = str(params.get("resetTime") or "").strip()
-                            price_source = str(inputs.get("source") or "").strip().lower()
-                            try:
-                                ZoneInfo(session_timezone)
-                            except (KeyError, ValueError):
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
+                            if feature_type == "session_vwap":
+                                session_timezone = str(params.get("sessionTimezone") or "").strip()
+                                reset_time = str(params.get("resetTime") or "").strip()
+                                try:
+                                    if not session_timezone:
+                                        raise ValueError
+                                    ZoneInfo(session_timezone)
+                                except (KeyError, ValueError):
+                                    legacy_validation_blocking = True
+                                    issues.append(StrategyStudioWorkflowValidationIssue(
                                         severity="error",
                                         path=f"nodes[{index}].config.features[{feature_index}].params.sessionTimezone",
                                         message="session_vwap requires a valid IANA sessionTimezone.",
                                         code="session_vwap_timezone_invalid",
                                         nodeId=node.node_id,
-                                    )
-                                )
-                            try:
-                                parsed_reset_time = time.fromisoformat(reset_time)
-                                reset_time_valid = len(reset_time) == 8 and reset_time.count(":") == 2 and parsed_reset_time.tzinfo is None
-                            except ValueError:
-                                reset_time_valid = False
-                            if not reset_time_valid:
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
+                                    ))
+                                try:
+                                    if len(reset_time) != 8 or time.fromisoformat(reset_time).tzinfo is not None:
+                                        raise ValueError
+                                except ValueError:
+                                    legacy_validation_blocking = True
+                                    issues.append(StrategyStudioWorkflowValidationIssue(
                                         severity="error",
                                         path=f"nodes[{index}].config.features[{feature_index}].params.resetTime",
-                                        message="session_vwap requires local resetTime in HH:MM:SS format.",
+                                        message="session_vwap resetTime must use local HH:MM:SS.",
                                         code="session_vwap_reset_time_invalid",
                                         nodeId=node.node_id,
-                                    )
+                                    ))
+                            outputs = definition.get("outputs")
+                            if isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes)):
+                                declared_outputs.update(
+                                    str(output).strip()
+                                    for output in outputs
+                                    if isinstance(output, str) and output.strip()
                                 )
-                            if price_source not in {"hlc3", "close"}:
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
-                                        severity="error",
-                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.source",
-                                        message="session_vwap inputs.source must be `hlc3` or `close`.",
-                                        code="session_vwap_price_source_invalid",
-                                        nodeId=node.node_id,
-                                    )
-                                )
-                        if feature_type == "lorentzian_classification":
-                            inputs = definition.get("inputs")
-                            references = inputs.get("featureRefs") if isinstance(inputs, Mapping) else None
-                            feature_refs = [
-                                str(reference).strip()
-                                for reference in references
-                                if isinstance(reference, str) and reference.strip()
-                            ] if isinstance(references, Sequence) and not isinstance(references, (str, bytes)) else []
-                            if not feature_refs:
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
-                                        severity="error",
-                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.featureRefs",
-                                        message="lorentzian_classification requires at least one featureRefs entry.",
-                                        code="lorentzian_feature_refs_required",
-                                        nodeId=node.node_id,
-                                    )
-                                )
-                            missing_refs = sorted(set(feature_refs) - declared_outputs)
-                            if missing_refs:
-                                issues.append(
-                                    StrategyStudioWorkflowValidationIssue(
-                                        severity="error",
-                                        path=f"nodes[{index}].config.features[{feature_index}].inputs.featureRefs",
-                                        message=(
-                                            "lorentzian_classification featureRefs must reference outputs "
-                                            f"declared by earlier feature items: {', '.join(missing_refs)}."
-                                        ),
-                                        code="lorentzian_feature_ref_unknown",
-                                        nodeId=node.node_id,
-                                    )
-                                )
+                if not legacy_validation_blocking:
+                    try:
+                        ComputationCompiler().compile(node.config)
+                    except ComputationConfigError as exc:
+                        issues.append(
+                            StrategyStudioWorkflowValidationIssue(
+                                severity="error",
+                                path=f"nodes[{index}].config.{exc.path}" if exc.path else f"nodes[{index}].config",
+                                message=str(exc),
+                                code=exc.code,
+                                nodeId=node.node_id,
+                            )
+                        )
+            if node.type == "feature.volume_profile":
+                try:
+                    profile_spec = compile_volume_profile_config(node.config)
+                    connected_inputs = {
+                        edge.to_input_key
+                        for edge in workflow.edges
+                        if edge.to_node_id == node.node_id
+                    }
+                    has_distribution = "distributionBars" in connected_inputs
+                    if profile_spec.distribution_input_mode == "anchor_bars" and has_distribution:
+                        raise PriceDistributionError(
+                            "volume_profile_input_mode_mismatch",
+                            "distributionBars must be disconnected in anchor_bars mode.",
+                            path="distributionInputMode",
+                        )
+                    if profile_spec.distribution_input_mode == "distribution_bars" and not has_distribution:
+                        raise PriceDistributionError(
+                            "volume_profile_input_mode_mismatch",
+                            "distributionBars must be connected in distribution_bars mode.",
+                            path="distributionInputMode",
+                        )
+                    input_edges = {
+                        edge.to_input_key: edge
+                        for edge in workflow.edges
+                        if edge.to_node_id == node.node_id
+                        and edge.to_input_key in {"anchorBars", "distributionBars"}
+                    }
+                    anchor_source = nodes_by_id.get(input_edges["anchorBars"].from_node_id) if "anchorBars" in input_edges else None
+                    distribution_source = nodes_by_id.get(input_edges["distributionBars"].from_node_id) if "distributionBars" in input_edges else None
+                    if anchor_source is not None:
+                        anchor_lookback = anchor_source.config.get("lookbackBars")
+                        if isinstance(anchor_lookback, int) and anchor_lookback < profile_spec.required_anchor_bars:
+                            raise PriceDistributionError(
+                                "volume_profile_history_insufficient",
+                                f"anchorBars source requires at least {profile_spec.required_anchor_bars} bars.",
+                                path="window.bars",
+                            )
+                    if distribution_source is not None and anchor_source is not None:
+                        anchor_symbol = str(anchor_source.config.get("symbol") or "").strip().upper()
+                        distribution_symbol = str(distribution_source.config.get("symbol") or "").strip().upper()
+                        if anchor_symbol and distribution_symbol and anchor_symbol != distribution_symbol:
+                            raise PriceDistributionError(
+                                "volume_profile_symbol_mismatch",
+                                "anchorBars and distributionBars source symbols must match.",
+                                path="distributionInputMode",
+                            )
+                        anchor_seconds = workflow_timeframe_seconds(anchor_source.config.get("timeframe"))
+                        distribution_seconds = workflow_timeframe_seconds(distribution_source.config.get("timeframe"))
+                        if (
+                            not anchor_seconds
+                            or not distribution_seconds
+                            or distribution_seconds >= anchor_seconds
+                            or anchor_seconds % distribution_seconds
+                        ):
+                            raise PriceDistributionError(
+                                "volume_profile_timeframe_invalid",
+                                "distributionBars source timeframe must divide and be smaller than anchorBars.",
+                                path="distributionInputMode",
+                            )
+                        required_distribution = profile_spec.required_anchor_bars * (anchor_seconds // distribution_seconds)
+                        distribution_lookback = distribution_source.config.get("lookbackBars")
+                        if isinstance(distribution_lookback, int) and distribution_lookback < required_distribution:
+                            raise PriceDistributionError(
+                                "volume_profile_history_insufficient",
+                                f"distributionBars source requires at least {required_distribution} bars.",
+                                path="window.bars",
+                            )
+                except PriceDistributionError as exc:
+                    issues.append(
+                        StrategyStudioWorkflowValidationIssue(
+                            severity="error",
+                            path=f"nodes[{index}].config.{exc.path}" if exc.path else f"nodes[{index}].config",
+                            message=str(exc),
+                            code=exc.code,
+                            nodeId=node.node_id,
+                        )
+                    )
             if node.type == "feature.state_machine":
                 try:
                     compile_state_machine_config(
@@ -3877,6 +2883,23 @@ class StrategyStudioWorkflowEngine:
                             ),
                         )
                     )
+        for source_index, source_node in enumerate(workflow.nodes):
+            if source_node.type not in {"source.market_bars", "input.market_bars"}:
+                continue
+            required_history = self._required_lookback_for_node(workflow, source_node.node_id)
+            if required_history > 1000:
+                issues.append(
+                    StrategyStudioWorkflowValidationIssue(
+                        severity="error",
+                        path=f"nodes[{source_index}].config.lookbackBars",
+                        message=(
+                            f"Source `{source_node.node_id}` requires {required_history} bars, exceeding the "
+                            "runtime history limit of 1000. Increase the distribution timeframe or shorten the window."
+                        ),
+                        code="workflow_history_requirement_exceeded",
+                        nodeId=source_node.node_id,
+                    )
+                )
         return issues
 
     async def debug_node(
@@ -4841,10 +3864,7 @@ class StrategyStudioWorkflowEngine:
         bars_payload = inputs.get("bars")
         rows = self._extract_bars_rows(bars_payload)
         if not rows:
-            if (
-                str(context.variables.get("runtimeMode") or "").strip().lower() == "backtest"
-                and "bars" in inputs
-            ):
+            if str(context.variables.get("runtimeMode") or "").strip().lower() == "backtest" and "bars" in inputs:
                 return {
                     "type": "feature_set",
                     "data": {
@@ -4859,490 +3879,23 @@ class StrategyStudioWorkflowEngine:
                     "stats": {"rows": 0},
                 }
             raise RuntimeError("Indicator pack requires market_bars input.")
-        closes = [_coerce_float(bar.get("close")) for bar in rows]
-        highs = [_coerce_float(bar.get("high")) for bar in rows]
-        lows = [_coerce_float(bar.get("low")) for bar in rows]
-        timestamps = [bar.get("timestamp") or bar.get("time") or bar.get("end") or bar.get("start") for bar in rows]
-        hma_len = max(_coerce_int(node.config.get("hmaLen"), default=30), 1)
-        rsi_len = max(_coerce_int(node.config.get("rsiLen"), default=14), 1)
-        adx_len = max(_coerce_int(node.config.get("adxLen"), default=14), 1)
-        adx_smooth = max(_coerce_int(node.config.get("adxSmooth"), default=14), 1)
-        hma = _hma_series(closes, hma_len)
-        rsi = _rsi_series(closes, rsi_len)
-        atr = _atr_series(highs, lows, closes, 14, timestamps=timestamps)
-        plus_di, minus_di, adx = _adx_series(highs, lows, closes, adx_len, adx_smooth)
-        latest_index = len(rows) - 1
-        latest = {
-            "symbol": rows[-1].get("symbol"),
-            "hma": hma[latest_index],
-            "rsi": rsi[latest_index],
-            "atr": atr[latest_index],
-            "plusDi": plus_di[latest_index],
-            "minusDi": minus_di[latest_index],
-            "adx": adx[latest_index],
-            "close": closes[latest_index],
-            "open": _coerce_float(rows[latest_index].get("open")),
-            "high": highs[latest_index],
-            "low": lows[latest_index],
-            "volume": _coerce_float(rows[latest_index].get("volume")),
-            "timestamp": (
-                _timestamp_to_iso(rows[latest_index].get("time"))
-                or _timestamp_to_iso(rows[latest_index].get("timestamp"))
-                or _timestamp_to_iso(rows[latest_index].get("end"))
-            ),
-            "time": _derived_expression_market_time(
-                rows[latest_index].get("time")
-                or rows[latest_index].get("timestamp")
-                or rows[latest_index].get("end")
-                or rows[latest_index].get("start")
-            ),
-            "timeframe": rows[-1].get("timeframe") or rows[-1].get("interval"),
-        }
-        feature_rows: list[dict[str, Any]] = []
-        for index, bar in enumerate(rows):
-            timestamp = (
-                _timestamp_to_iso(bar.get("time"))
-                or _timestamp_to_iso(bar.get("timestamp"))
-                or _timestamp_to_iso(bar.get("end"))
-                or _timestamp_to_iso(bar.get("start"))
-            )
-            timeframe = str(
-                bar.get("timeframe")
-                or bar.get("interval")
-                or context.variables.get("timeframe")
-                or context.workflow.execution_profile.timeframe
-                or "5m"
-            )
-            end = _timestamp_to_iso(bar.get("end"))
-            if end is None and timestamp is not None:
-                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                end = (parsed_timestamp + timedelta(seconds=_interval_seconds(timeframe))).astimezone(UTC).isoformat()
-            feature_rows.append(
-                {
-                    "symbol": bar.get("symbol") or context.variables.get("symbol") or context.workflow.execution_profile.symbol,
-                    "hma": hma[index],
-                    "rsi": rsi[index],
-                    "atr": atr[index],
-                    "plusDi": plus_di[index],
-                    "minusDi": minus_di[index],
-                    "adx": adx[index],
-                    "close": closes[index],
-                    "open": _coerce_float(bar.get("open")),
-                    "high": highs[index],
-                    "low": lows[index],
-                    "volume": _coerce_float(bar.get("volume")),
-                    "timestamp": timestamp,
-                    "end": end,
-                    # Canonical causal FeatureFrame clock fields consumed by
-                    # multi-asset alignment. A closed bar is observed at its
-                    # market timestamp and cannot be used before its end.
-                    "eventTime": timestamp,
-                    "availableAt": end,
-                    "is_closed": True,
-                    "time": _derived_expression_market_time(
-                        bar.get("time") or bar.get("timestamp") or bar.get("end") or bar.get("start")
-                    ),
-                    "timeframe": timeframe,
-                }
-            )
-        declarative_features: dict[str, list[Any]] = {}
-        configured_features = node.config.get("features")
-        if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
-            volumes = [_coerce_float(bar.get("volume")) or 0.0 for bar in rows]
-            opens = [_coerce_float(bar.get("open")) for bar in rows]
-            hlc3_values = [
-                None if high is None or low is None or close is None else (high + low + close) / 3.0
-                for high, low, close in zip(highs, lows, closes, strict=False)
-            ]
-            ohlc4_values = [
-                None if open_ is None or high is None or low is None or close is None else (open_ + high + low + close) / 4.0
-                for open_, high, low, close in zip(opens, highs, lows, closes, strict=False)
-            ]
-            raw_source_series: dict[str, list[Any]] = {
-                "open": opens,
-                "high": highs,
-                "low": lows,
-                "close": closes,
-                "volume": volumes,
-                "hlc3": hlc3_values,
-                "ohlc4": ohlc4_values,
-            }
-
-            def resolve_source_series(source_name: str, *computed: Mapping[str, Sequence[Any]]) -> list[float | None]:
-                for collection in computed:
-                    candidate = collection.get(source_name)
-                    if candidate is not None:
-                        return [_coerce_float(value) for value in candidate]
-                candidate = raw_source_series.get(source_name)
-                if candidate is None:
-                    raise RuntimeError(
-                        f"Configured feature source `{source_name}` must be a raw bar field or an output of an earlier configured feature."
-                    )
-                return [_coerce_float(value) for value in candidate]
-
-            for definition in configured_features:
-                if not isinstance(definition, Mapping):
-                    continue
-                feature_type = str(definition.get("type") or "").strip().lower()
-                parameters = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
-                inputs_config = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
-
-                def feature_param(name: str) -> Any:
-                    return parameters.get(name)
-
-                output_names = [
-                    str(output).strip()
-                    for output in definition.get("outputs", [])
-                    if isinstance(output, str) and output.strip()
-                ] if isinstance(definition.get("outputs"), Sequence) and not isinstance(definition.get("outputs"), (str, bytes)) else []
-                if not output_names:
-                    continue
-                if feature_type == "weighted_quadratic_regression":
-                    lookback = max(_coerce_int(feature_param("lookback"), default=50), 3)
-                    horizon = max(_coerce_int(feature_param("forecastHorizon"), default=20), 1)
-                    weighting = str(feature_param("weighting") or "").strip().lower()
-                    weight_strength = _coerce_float(feature_param("weightStrength"))
-                    if weight_strength is None:
-                        weight_strength = 1.0 if weighting == "recent_linear" else 0.0
-                    projection_rows = [
-                        weighted_quadratic_projection(closes, index, lookback, horizon, weight_strength)
-                        for index in range(len(rows))
-                    ]
-                    for output_index, output_name in enumerate(output_names[:3]):
-                        declarative_features[output_name] = [values[output_index] for values in projection_rows]
-                elif feature_type == "linear_regression":
-                    source_name = str(inputs_config.get("source") or "close").strip()
-                    source_values = resolve_source_series(source_name, declarative_features)
-                    period = max(_coerce_int(feature_param("length"), default=50), 2)
-                    regression_outputs = _linear_regression_series(source_values, period)
-                    for output_index, output_name in enumerate(output_names[:5]):
-                        declarative_features[output_name] = regression_outputs[output_index]
-                elif feature_type == "decimal_scale":
-                    source_name = str(inputs_config.get("source") or "close").strip()
-                    source_values = resolve_source_series(source_name, declarative_features)
-                    multiplier_text = str(feature_param("multiplierDecimal") or "").strip()
-                    try:
-                        multiplier = Decimal(multiplier_text)
-                    except InvalidOperation as exc:
-                        raise RuntimeError("decimal_scale multiplierDecimal must be a decimal string.") from exc
-                    scaled_values: list[str | None] = []
-                    for value in source_values:
-                        if value is None:
-                            scaled_values.append(None)
-                            continue
-                        scaled = Decimal(str(value)) * multiplier
-                        rendered = format(scaled, "f")
-                        if "." in rendered:
-                            rendered = rendered.rstrip("0").rstrip(".")
-                        scaled_values.append("0" if rendered in {"", "-0"} else rendered)
-                    declarative_features[output_names[0]] = scaled_values
-                elif feature_type == "ema":
-                    period = max(_coerce_int(feature_param("length"), default=50), 1)
-                    source_name = str(inputs_config.get("source") or "close").strip()
-                    declarative_features[output_names[0]] = _ema_series(
-                        resolve_source_series(source_name, declarative_features), period
-                    )
-                elif feature_type in {"sma", "wma", "rsi", "wavetrend"}:
-                    source_name = str(inputs_config.get("source") or ("hlc3" if feature_type == "wavetrend" else "close")).strip()
-                    source_values = resolve_source_series(source_name, declarative_features)
-                    if feature_type == "sma":
-                        values = _sma_series(source_values, max(_coerce_int(feature_param("length"), default=20), 1))
-                    elif feature_type == "wma":
-                        values = _wma_series(source_values, max(_coerce_int(feature_param("length"), default=20), 1))
-                    elif feature_type == "rsi":
-                        values = _rsi_series(source_values, max(_coerce_int(feature_param("length"), default=14), 1))
-                    else:
-                        values = _wavetrend_series(
-                            source_values,
-                            max(_coerce_int(feature_param("channelLength"), default=10), 1),
-                            max(_coerce_int(feature_param("averageLength"), default=11), 1),
-                        )
-                    declarative_features[output_names[0]] = values
-                elif feature_type == "macd":
-                    source_name = str(inputs_config.get("source") or "close").strip()
-                    values_by_output = _macd_series(
-                        resolve_source_series(source_name, declarative_features),
-                        max(_coerce_int(feature_param("fastLength"), default=12), 1),
-                        max(_coerce_int(feature_param("slowLength"), default=26), 1),
-                        max(_coerce_int(feature_param("signalLength"), default=9), 1),
-                    )
-                    for output_name, values in zip(output_names[:3], values_by_output, strict=False):
-                        declarative_features[output_name] = values
-                elif feature_type == "bollinger_bands":
-                    source_name = str(inputs_config.get("source") or "close").strip()
-                    multiplier = _coerce_float(feature_param("stdDevMultiplier"))
-                    values_by_output = _bollinger_band_series(
-                        resolve_source_series(source_name, declarative_features),
-                        max(_coerce_int(feature_param("length"), default=20), 1),
-                        multiplier if multiplier is not None and multiplier > 0 else 2.0,
-                    )
-                    for output_name, values in zip(output_names[:4], values_by_output, strict=False):
-                        declarative_features[output_name] = values
-                elif feature_type == "keltner_channels":
-                    source_name = str(inputs_config.get("source") or "close").strip()
-                    middle = _ema_series(
-                        resolve_source_series(source_name, declarative_features),
-                        max(_coerce_int(feature_param("length"), default=20), 1),
-                    )
-                    atr_values = _atr_series(
-                        highs,
-                        lows,
-                        closes,
-                        max(_coerce_int(feature_param("atrLength"), default=10), 1),
-                        timestamps=timestamps,
-                    )
-                    multiplier = _coerce_float(feature_param("atrMultiplier"))
-                    multiplier = multiplier if multiplier is not None and multiplier > 0 else 2.0
-                    values_by_output = (
-                        middle,
-                        [None if base is None or spread is None else base + multiplier * spread for base, spread in zip(middle, atr_values, strict=False)],
-                        [None if base is None or spread is None else base - multiplier * spread for base, spread in zip(middle, atr_values, strict=False)],
-                    )
-                    for output_name, values in zip(output_names[:3], values_by_output, strict=False):
-                        declarative_features[output_name] = values
-                elif feature_type == "atr":
-                    period = max(_coerce_int(feature_param("length"), default=14), 1)
-                    declarative_features[output_names[0]] = _atr_series(
-                        highs,
-                        lows,
-                        closes,
-                        period,
-                        timestamps=timestamps,
-                    )
-                elif feature_type == "session_vwap":
-                    declarative_features[output_names[0]] = _session_vwap_series(
-                        rows,
-                        price_source=str(inputs_config.get("source") or "").strip().lower(),
-                        session_timezone=str(feature_param("sessionTimezone") or "").strip(),
-                        reset_time=str(feature_param("resetTime") or "").strip(),
-                    )
-                elif feature_type == "bullish_bearish_candle_volume_ratio":
-                    lookback = max(_coerce_int(feature_param("lookback"), default=10), 1)
-                    zero_volume_fallback = _coerce_float(feature_param("zeroVolumeFallback"))
-                    fallback = 0.5 if zero_volume_fallback is None else zero_volume_fallback
-                    ratios: list[float] = []
-                    for index in range(len(rows)):
-                        bullish_volume = 0.0
-                        bearish_volume = 0.0
-                        for cursor in range(max(0, index - lookback + 1), index + 1):
-                            if closes[cursor] is None or opens[cursor] is None:
-                                continue
-                            if closes[cursor] > opens[cursor]:
-                                bullish_volume += volumes[cursor]
-                            elif closes[cursor] < opens[cursor]:
-                                bearish_volume += volumes[cursor]
-                        denominator = bullish_volume + bearish_volume
-                        ratios.append(bullish_volume / denominator if denominator > 0 else fallback)
-                    declarative_features[output_names[0]] = ratios
-            for index, feature_row in enumerate(feature_rows):
-                for name, series in declarative_features.items():
-                    feature_row[name] = series[index]
-            if feature_rows:
-                latest = {**latest, **{name: series[-1] for name, series in declarative_features.items()}}
-        # A feature declaration is not an output value.  Materialize every configured
-        # Lorentzian input and classifier output so DSL validation and execution use
-        # the same feature contract.
-        computed_features: dict[str, list[float | int | None]] = {}
-        if isinstance(configured_features, Sequence) and not isinstance(configured_features, (str, bytes)):
-            hlc3 = hlc3_values
-            for definition in configured_features:
-                if not isinstance(definition, Mapping):
-                    continue
-                definition_type = str(definition.get("type") or "").strip().lower()
-                parameters = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
-                outputs = definition.get("outputs") if isinstance(definition.get("outputs"), Sequence) and not isinstance(definition.get("outputs"), (str, bytes)) else []
-                output_names = [str(output).strip() for output in outputs if str(output).strip()]
-                if not output_names:
-                    continue
-                source_name = str((definition.get("inputs") or {}).get("source") or "close").strip() if isinstance(definition.get("inputs"), Mapping) else "close"
-                source = resolve_source_series(source_name, computed_features, declarative_features)
-                if definition_type == "rsi":
-                    values = _rsi_series(source, max(_coerce_int(parameters.get("length"), default=14), 1))
-                elif definition_type == "cci":
-                    values = _cci_series(highs, lows, closes, max(_coerce_int(parameters.get("length"), default=20), 1))
-                elif definition_type == "adx":
-                    _, _, values = _adx_series(
-                        highs,
-                        lows,
-                        closes,
-                        _coerce_int(parameters.get("length"), default=14),
-                        _coerce_int(parameters.get("length"), default=14),
-                    )
-                elif definition_type == "dmi":
-                    plus_di, minus_di, adx = _adx_series(
-                        highs,
-                        lows,
-                        closes,
-                        _coerce_int(parameters.get("length"), default=14),
-                        _coerce_int(
-                            parameters.get("smoothing"),
-                            default=_coerce_int(parameters.get("length"), default=14),
-                        ),
-                    )
-                    for output_name, values in zip(
-                        output_names[:3],
-                        (plus_di, minus_di, adx),
-                        strict=False,
-                    ):
-                        computed_features[output_name] = values
-                    continue
-                elif definition_type == "sma":
-                    values = _sma_series(
-                        source,
-                        max(_coerce_int(parameters.get("length"), default=20), 1),
-                    )
-                elif definition_type == "wma":
-                    values = _wma_series(
-                        source,
-                        max(_coerce_int(parameters.get("length"), default=20), 1),
-                    )
-                elif definition_type == "macd":
-                    values_by_output = _macd_series(
-                        source,
-                        max(_coerce_int(parameters.get("fastLength"), default=12), 1),
-                        max(_coerce_int(parameters.get("slowLength"), default=26), 1),
-                        max(_coerce_int(parameters.get("signalLength"), default=9), 1),
-                    )
-                    for output_name, values in zip(output_names[:3], values_by_output, strict=False):
-                        computed_features[output_name] = values
-                    continue
-                elif definition_type == "bollinger_bands":
-                    multiplier = _coerce_float(parameters.get("stdDevMultiplier"))
-                    values_by_output = _bollinger_band_series(
-                        source,
-                        max(_coerce_int(parameters.get("length"), default=20), 1),
-                        multiplier if multiplier is not None and multiplier > 0 else 2.0,
-                    )
-                    for output_name, values in zip(output_names[:4], values_by_output, strict=False):
-                        computed_features[output_name] = values
-                    continue
-                elif definition_type == "keltner_channels":
-                    length = max(_coerce_int(parameters.get("length"), default=20), 1)
-                    atr_length = max(_coerce_int(parameters.get("atrLength"), default=10), 1)
-                    multiplier = _coerce_float(parameters.get("atrMultiplier"))
-                    multiplier = multiplier if multiplier is not None and multiplier > 0 else 2.0
-                    middle = _ema_series(source, length)
-                    atr = _atr_series(highs, lows, closes, atr_length, timestamps=timestamps)
-                    upper = [
-                        None if baseline is None or spread is None else baseline + multiplier * spread
-                        for baseline, spread in zip(middle, atr, strict=False)
-                    ]
-                    lower = [
-                        None if baseline is None or spread is None else baseline - multiplier * spread
-                        for baseline, spread in zip(middle, atr, strict=False)
-                    ]
-                    for output_name, values in zip(output_names[:3], (middle, upper, lower), strict=False):
-                        computed_features[output_name] = values
-                    continue
-                elif definition_type == "relative_volume":
-                    values_by_output = _relative_volume_series(
-                        volumes,
-                        max(_coerce_int(parameters.get("lookback"), default=20), 1),
-                    )
-                    for output_name, values in zip(output_names[:2], values_by_output, strict=False):
-                        computed_features[output_name] = values
-                    continue
-                elif definition_type == "wavetrend":
-                    values = _wavetrend_series(
-                        source,
-                        max(_coerce_int(parameters.get("channelLength"), default=10), 1),
-                        max(_coerce_int(parameters.get("averageLength"), default=11), 1),
-                    )
-                else:
-                    continue
-                for output_name in output_names:
-                    computed_features[output_name] = values
-
-            for definition in configured_features:
-                if not isinstance(definition, Mapping) or str(definition.get("type") or "").strip().lower() != "lorentzian_classification":
-                    continue
-                inputs = definition.get("inputs") if isinstance(definition.get("inputs"), Mapping) else {}
-                references = inputs.get("featureRefs") if isinstance(inputs.get("featureRefs"), Sequence) and not isinstance(inputs.get("featureRefs"), (str, bytes)) else []
-                feature_series = [computed_features.get(str(reference).strip()) for reference in references]
-                if not feature_series or any(series is None for series in feature_series):
-                    continue
-                parameters = definition.get("params") if isinstance(definition.get("params"), Mapping) else {}
-                prediction, signal = _lorentzian_classification_series(
-                    closes,
-                    feature_series,  # type: ignore[arg-type]
-                    neighbors_count=max(_coerce_int(parameters.get("neighborsCount"), default=8), 1),
-                    max_bars_back=max(_coerce_int(parameters.get("maxBarsBack"), default=len(rows)), 1),
-                    prediction_horizon=max(_coerce_int(parameters.get("predictionHorizonBars"), default=4), 1),
-                    chronological_spacing=max(_coerce_int(parameters.get("chronologicalSpacingBars"), default=4), 1),
-                )
-                outputs = definition.get("outputs") if isinstance(definition.get("outputs"), Sequence) and not isinstance(definition.get("outputs"), (str, bytes)) else []
-                for output_name in (str(output).strip() for output in outputs):
-                    if output_name == "lorentzian_prediction":
-                        computed_features[output_name] = prediction
-                    elif output_name == "lorentzian_signal":
-                        computed_features[output_name] = signal
-            for index, row in enumerate(feature_rows):
-                for name, series in computed_features.items():
-                    row[name] = series[index]
-            if feature_rows:
-                latest = {**latest, **{name: series[-1] for name, series in computed_features.items()}}
-        ae_smf_rows: list[dict[str, Any]] = []
-        if any(
-            isinstance(item, Mapping)
-            and str(item.get("type") or "")
-            in {
-                "confirmed_pivot_pools",
-                "liquidity_sweep",
-                "online_draw_on_liquidity_feature_set",
-                "ucb_threshold_by_trend_strength_regime",
-            }
-            for item in node.config.get("features", [])
-            if isinstance(node.config.get("features"), Sequence) and not isinstance(node.config.get("features"), (str, bytes))
-        ):
-            ae_smf = evaluate_ae_smf_liquidity_sweep(
+        try:
+            plan = ComputationCompiler().compile(node.config)
+            result = ComputationExecutor().execute(
+                plan,
                 rows,
-                node.config,
-                {"rules": [{"signal": "long", "all": ["barIndex < 0"]}]},
-                symbol=str(latest.get("symbol") or context.variables.get("symbol") or context.workflow.execution_profile.symbol or ""),
-                replay_source="workflow_engine_indicator_pack",
+                variables={
+                    **dict(context.variables),
+                    "symbol": context.variables.get("symbol") or context.workflow.execution_profile.symbol,
+                    "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
+                },
+                node_config=node.config,
             )
-            ae_smf_rows = ae_smf.feature_rows
-            if ae_smf_rows:
-                canonical_outputs_by_type = {
-                    "pivot_high_low": ("pivotHigh", "pivotLow"),
-                    "confirmed_pivot_pools": ("confirmedPivotPools",),
-                    "liquidity_sweep": ("liquiditySweep",),
-                }
-                for definition in node.config.get("features", []):
-                    if not isinstance(definition, Mapping):
-                        continue
-                    canonical_outputs = canonical_outputs_by_type.get(
-                        str(definition.get("type") or "").strip().lower()
-                    )
-                    configured_outputs = definition.get("outputs")
-                    if canonical_outputs is None or not isinstance(configured_outputs, Sequence) or isinstance(configured_outputs, (str, bytes)):
-                        continue
-                    output_names = [
-                        str(output).strip()
-                        for output in configured_outputs
-                        if isinstance(output, str) and output.strip()
-                    ]
-                    for ae_smf_row in ae_smf_rows:
-                        for output_name, canonical_name in zip(
-                            output_names,
-                            canonical_outputs,
-                            strict=False,
-                        ):
-                            ae_smf_row[output_name] = ae_smf_row.get(canonical_name)
-                feature_rows = [{**base, **extra} for base, extra in zip(feature_rows, ae_smf_rows, strict=False)]
-                latest = {**latest, **ae_smf_rows[-1]}
-        derived_features = node.config.get("derivedFeatures")
-        if isinstance(derived_features, Mapping):
-            try:
-                feature_rows = evaluate_formula_features(feature_rows, node.config)
-            except _DerivedFeatureCompilationError as exc:
-                raise RuntimeError(
-                    f"Invalid derived feature `{exc.feature_name}` expression: {exc}"
-                ) from exc
-            except (SyntaxError, TypeError, ValueError, ZeroDivisionError) as exc:
-                raise RuntimeError(f"Invalid derived feature expression: {exc}") from exc
-            if feature_rows:
-                latest = dict(feature_rows[-1])
+        except ComputationConfigError as exc:
+            location = f" at `{exc.path}`" if exc.path else ""
+            raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
+        feature_rows = [dict(row) for row in result.feature_rows]
+        latest = dict(feature_rows[-1]) if feature_rows else {}
         return {
             "type": "feature_set",
             "data": {
@@ -5351,7 +3904,20 @@ class StrategyStudioWorkflowEngine:
                 "symbol": rows[-1].get("symbol"),
                 "featureRows": feature_rows,
             },
-            "meta": {"featureNames": sorted(latest.keys()), "indicatorConfig": dict(node.config)},
+            "meta": {
+                "featureNames": sorted(latest),
+                "indicatorConfig": dict(node.config),
+                "computationPlan": {
+                    "sourceVersion": plan.source_version,
+                    "requiredHistory": plan.required_history,
+                    "fingerprint": plan.fingerprint,
+                    "catalogFingerprint": plan.catalog_fingerprint,
+                    "implementations": [
+                        f"{item.implementation_name}@{item.implementation_version}"
+                        for item in plan.computations
+                    ],
+                },
+            },
             "trace": {},
             "artifacts": {"bars": rows},
             "stats": {"rows": len(rows)},
@@ -5384,6 +3950,64 @@ class StrategyStudioWorkflowEngine:
             "trace": {},
             "artifacts": {},
             "stats": {"candidates": 1},
+        }
+
+    async def _execute_feature_volume_profile(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        anchor_rows = self._extract_bars_rows(inputs.get("anchorBars"))
+        if not anchor_rows:
+            if str(context.variables.get("runtimeMode") or "").strip().lower() == "backtest" and "anchorBars" in inputs:
+                return {
+                    "type": "feature_set",
+                    "data": {"latest": {}, "rows": 0, "symbol": None, "featureRows": []},
+                    "meta": {"featureNames": [], "volumeProfileVersion": "volume_profile.v1"},
+                    "trace": {"reasons": ["awaiting_first_closed_anchor_bar"]},
+                    "artifacts": {"bars": []},
+                    "stats": {"rows": 0},
+                }
+            raise RuntimeError("Volume Profile requires anchorBars input.")
+        distribution_rows = (
+            self._extract_bars_rows(inputs.get("distributionBars"))
+            if "distributionBars" in inputs
+            else None
+        )
+        try:
+            spec = compile_volume_profile_config(node.config)
+            evaluation = evaluate_volume_profile(anchor_rows, distribution_rows, spec)
+        except PriceDistributionError as exc:
+            location = f" at `{exc.path}`" if exc.path else ""
+            raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
+        feature_rows = [dict(row) for row in evaluation.feature_rows]
+        latest = dict(feature_rows[-1]) if feature_rows else {}
+        artifacts = {"bars": anchor_rows}
+        if evaluation.artifact:
+            artifacts.update(evaluation.artifact)
+        return {
+            "type": "feature_set",
+            "data": {
+                "latest": latest,
+                "rows": len(feature_rows),
+                "symbol": latest.get("symbol"),
+                "featureRows": feature_rows,
+            },
+            "meta": {
+                "featureNames": [*spec.outputs, "profileReady", "profileQuality", "profileObservationCount", "distributionCoverageRatio"],
+                "volumeProfileVersion": "volume_profile.v1",
+                "requiredHistory": {
+                    "anchorBars": evaluation.required_anchor_bars,
+                    "distributionBars": evaluation.required_distribution_bars,
+                },
+            },
+            "trace": {},
+            "artifacts": artifacts,
+            "stats": {
+                "rows": len(feature_rows),
+                "readyRows": sum(bool(row.get("profileReady")) for row in feature_rows),
+            },
         }
 
     async def _execute_signal_rule_engine(
@@ -7335,12 +5959,12 @@ class StrategyStudioWorkflowEngine:
         workflow: StrategyStudioWorkflowDefinition,
         node_id: str,
     ) -> int:
-        outgoing_by_source: dict[str, list[str]] = defaultdict(list)
+        outgoing_by_source: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for edge in workflow.edges:
-            outgoing_by_source[edge.from_node_id].append(edge.to_node_id)
+            outgoing_by_source[edge.from_node_id].append((edge.to_node_id, edge.to_input_key))
         nodes_by_id = {node.node_id: node for node in workflow.nodes}
 
-        def _required_for_target(target_id: str, visited: set[str]) -> int:
+        def _required_for_target(target_id: str, via_input_key: str, visited: set[str]) -> int:
             if target_id in visited:
                 return 0
             visited = {*visited, target_id}
@@ -7349,86 +5973,33 @@ class StrategyStudioWorkflowEngine:
                 return 0
             required = 0
             if target.type == "feature.indicator_pack":
-                config = dict(target.config)
-                configured_features = config.get("features")
-                is_declarative_v2 = (
-                    str(config.get("version") or "").strip().lower()
-                    == "indicator_pack.v2"
-                )
-                if is_declarative_v2 and configured_features is None:
-                    configured_features = []
-                if isinstance(configured_features, Sequence) and not isinstance(
-                    configured_features, (str, bytes)
-                ):
-                    # indicator_pack.v2 is declarative. An empty features list
-                    # must not inherit retired v1 HMA/RSI/ADX warmup defaults.
-                    for definition in configured_features:
-                        if not isinstance(definition, Mapping):
-                            continue
-                        params = definition.get("params")
-                        if not isinstance(params, Mapping):
-                            params = {}
-                        feature_type = str(definition.get("type") or "").strip().lower()
-                        if feature_type == "macd":
-                            required = max(
-                                required,
-                                _coerce_int(params.get("slowLength"), default=26)
-                                + _coerce_int(params.get("signalLength"), default=9),
-                            )
-                        elif feature_type == "dmi":
-                            length = _coerce_int(params.get("length"), default=14)
-                            required = max(
-                                required,
-                                length + _coerce_int(params.get("smoothing"), default=length),
-                            )
-                        elif feature_type == "keltner_channels":
-                            required = max(
-                                required,
-                                _coerce_int(params.get("length"), default=20),
-                                _coerce_int(params.get("atrLength"), default=10),
-                            )
-                        elif feature_type == "wavetrend":
-                            required = max(
-                                required,
-                                _coerce_int(params.get("channelLength"), default=10)
-                                + _coerce_int(params.get("averageLength"), default=11),
-                            )
-                        else:
-                            parameter_name, default = {
-                                "weighted_quadratic_regression": ("lookback", 50),
-                                "ema": ("length", 50),
-                                "atr": ("length", 14),
-                                "bullish_bearish_candle_volume_ratio": ("lookback", 10),
-                                "rsi": ("length", 14),
-                                "cci": ("length", 20),
-                                "adx": ("length", 14),
-                                "sma": ("length", 20),
-                                "bollinger_bands": ("length", 20),
-                                "relative_volume": ("lookback", 20),
-                            }.get(feature_type, ("warmupBars", 0))
-                            required = max(
-                                required,
-                                _coerce_int(params.get(parameter_name), default=default),
-                            )
-                else:
-                    # Preserve legacy behavior for workflows that predate the
-                    # declarative `features` field.
-                    hma_len = max(_coerce_int(config.get("hmaLen"), default=30), 1)
-                    rsi_len = max(_coerce_int(config.get("rsiLen"), default=14), 1)
-                    adx_len = max(_coerce_int(config.get("adxLen"), default=14), 1)
-                    adx_smooth = max(_coerce_int(config.get("adxSmooth"), default=14), 1)
-                    ema_periods = [
-                        _coerce_int(item, default=0)
-                        for item in config.get("emaPeriods", [])
-                        if item is not None
-                    ]
-                    required = max(
-                        required,
-                        hma_len * 3,
-                        rsi_len + 20,
-                        adx_len + adx_smooth + 20,
-                        max(ema_periods, default=0),
-                    )
+                try:
+                    required = max(required, ComputationCompiler().compile(target.config).required_history)
+                except ComputationConfigError:
+                    pass
+            history_scale = 1
+            if target.type == "feature.volume_profile":
+                try:
+                    profile_spec = compile_volume_profile_config(target.config)
+                    profile_required = profile_spec.required_anchor_bars
+                    if via_input_key == "distributionBars":
+                        anchor_edge = next(
+                            (
+                                edge
+                                for edge in workflow.edges
+                                if edge.to_node_id == target.node_id and edge.to_input_key == "anchorBars"
+                            ),
+                            None,
+                        )
+                        anchor_node = nodes_by_id.get(anchor_edge.from_node_id) if anchor_edge is not None else None
+                        source_node = nodes_by_id.get(node_id)
+                        anchor_seconds = workflow_timeframe_seconds(anchor_node.config.get("timeframe")) if anchor_node else None
+                        distribution_seconds = workflow_timeframe_seconds(source_node.config.get("timeframe")) if source_node else None
+                        if anchor_seconds and distribution_seconds and anchor_seconds % distribution_seconds == 0:
+                            history_scale = anchor_seconds // distribution_seconds
+                    required = max(required, profile_required)
+                except PriceDistributionError:
+                    pass
             if target.type == "feature.rolling_statistics":
                 config = dict(target.config)
                 required = max(
@@ -7470,13 +6041,18 @@ class StrategyStudioWorkflowEngine:
                     adx_len + adx_smooth + 20,
                     atr_len_trade + 20,
                 )
-            for child_id in outgoing_by_source.get(target_id, []):
-                required = max(required, _required_for_target(child_id, visited))
-            return required
+            downstream = max(
+                (
+                    _required_for_target(child_id, child_input_key, visited)
+                    for child_id, child_input_key in outgoing_by_source.get(target_id, [])
+                ),
+                default=0,
+            )
+            return (required + downstream) * history_scale
 
         required = 0
-        for target_id in outgoing_by_source.get(node_id, []):
-            required = max(required, _required_for_target(target_id, {node_id}))
+        for target_id, input_key in outgoing_by_source.get(node_id, []):
+            required = max(required, _required_for_target(target_id, input_key, {node_id}))
         return required
 
     async def _execute_trend_tracker(

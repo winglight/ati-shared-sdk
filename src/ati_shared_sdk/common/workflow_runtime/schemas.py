@@ -169,6 +169,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "feature.multi_asset_align": "feature_set",
     "feature.synthetic_spread": "feature_set",
     "feature.rolling_statistics": "feature_set",
+    "feature.volume_profile": "feature_set",
     "decision.position_group_state_machine": "position_group_state",
     "feature.market_regime_classifier": "feature_set",
     "decision.signal_rule_engine": "decision_result",
@@ -331,6 +332,20 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "preferredFromPaths": ["$"],
             "acceptedFromPaths": ["$", "$.data"],
             "summary": "Feature rows containing a Decimal value field such as spreadDecimal.",
+        },
+    },
+    "feature.volume_profile": {
+        "anchorBars": {
+            "expectedObjectTypes": ["market_bars"],
+            "preferredFromPaths": ["$.data.bars"],
+            "acceptedFromPaths": ["$.data.bars", "$.data.rows", "$.data", "$"],
+            "summary": "Anchor bars define output cardinality and the decision clock.",
+        },
+        "distributionBars": {
+            "expectedObjectTypes": ["market_bars"],
+            "preferredFromPaths": ["$.data.bars"],
+            "acceptedFromPaths": ["$.data.bars", "$.data.rows", "$.data", "$"],
+            "summary": "Optional strictly lower-timeframe closed bars used only in distribution_bars mode.",
         },
     },
     "decision.position_group_state_machine": {

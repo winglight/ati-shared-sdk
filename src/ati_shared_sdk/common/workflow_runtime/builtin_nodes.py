@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Awaitable, Callable
 
+from ..strategy_semantics.volume_profile import VOLUME_PROFILE_OUTPUTS
 from .node_framework import BaseNode, NodeContext
 from .schemas import StrategyStudioNodeDefinition
 
@@ -225,7 +226,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
             "additionalProperties": False,
             "required": ["version"],
             "properties": {
-                "version": {"type": "string", "const": "indicator_pack.v2"},
+                "version": {"type": "string", "enum": ["indicator_pack.v2", "indicator_pack.v3"]},
                 "hmaLen": {"type": "integer", "minimum": 1},
                 "rsiLen": {"type": "integer", "minimum": 1},
                 "adxLen": {"type": "integer", "minimum": 1},
@@ -329,7 +330,96 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
                     "additionalProperties": {"type": "string"},
                     "description": "Derived feature expressions keyed by output name. Raw bar fields symbol, timestamp, time, timeframe, open, high, low, close and volume are available by name or as bar.<field>; time is America/New_York HH:MM:SS. Use highest/lowest(field, lookback) and [-N] for prior bars.",
                 },
+                "computations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["id", "kind", "implementation", "inputs", "parameters", "condition", "outputs"],
+                        "properties": {
+                            "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+                            "kind": {"type": "string", "enum": ["indicator", "formula"]},
+                            "implementation": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["name", "version"],
+                                "properties": {
+                                    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+                                    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+                                },
+                            },
+                            "inputs": {
+                                "type": "object",
+                                "propertyNames": {"pattern": "^[a-z][A-Za-z0-9]*$"},
+                                "additionalProperties": {
+                                    "oneOf": [
+                                        {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "required": ["type", "ref"],
+                                            "properties": {
+                                                "type": {"const": "series"},
+                                                "ref": {"type": "string", "pattern": "^(?:bar|feature)\\.[A-Za-z][A-Za-z0-9]*$"},
+                                            },
+                                        },
+                                        {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "required": ["type", "refs"],
+                                            "properties": {
+                                                "type": {"const": "seriesList"},
+                                                "refs": {"type": "array", "items": {"type": "string", "pattern": "^(?:bar|feature)\\.[A-Za-z][A-Za-z0-9]*$"}},
+                                            },
+                                        },
+                                    ]
+                                },
+                            },
+                            "parameters": {"type": "object"},
+                            "condition": {
+                                "oneOf": [
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["type"],
+                                        "properties": {"type": {"const": "always"}},
+                                    },
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["type", "language", "expression", "onFalse", "onNull"],
+                                        "properties": {
+                                            "type": {"const": "expression"},
+                                            "language": {"const": "feature_formula.v2"},
+                                            "expression": {"type": "string", "minLength": 1},
+                                            "onFalse": {"const": "null"},
+                                            "onNull": {"enum": ["false", "fail"]},
+                                        },
+                                    },
+                                ]
+                            },
+                            "outputs": {
+                                "type": "object",
+                                "minProperties": 1,
+                                "propertyNames": {"pattern": "^[a-z][A-Za-z0-9]*$"},
+                                "additionalProperties": {"type": "string", "pattern": "^[a-z][A-Za-z0-9]*$"},
+                            },
+                        },
+                    },
+                },
             },
+            "allOf": [
+                {
+                    "if": {"properties": {"version": {"const": "indicator_pack.v2"}}},
+                    "then": {"not": {"required": ["computations"]}},
+                },
+                {
+                    "if": {"properties": {"version": {"const": "indicator_pack.v3"}}},
+                    "then": {
+                        "required": ["computations"],
+                        "not": {"anyOf": [{"required": ["features"]}, {"required": ["derivedFeatures"]}, {"required": ["hmaLen"]}, {"required": ["rsiLen"]}, {"required": ["adxLen"]}, {"required": ["adxSmooth"]}]},
+                    },
+                },
+            ],
         },
         uiSchema={"fields": [
             {"name": "hmaLen", "component": "number"},
@@ -540,6 +630,121 @@ class FeatureRollingStatisticsNode(_RunnerBackedNode):
             {"name": "minimumPeriods", "component": "number"},
         ]},
         outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
+class FeatureVolumeProfileNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="feature.volume_profile",
+        title="Volume Profile",
+        category="feature",
+        description=(
+            "Build a causal tick-aligned price/volume distribution and emit POC, value-area, "
+            "profile balance, distance, and quality features."
+        ),
+        inputKeys=["anchorBars"],
+        optionalInputKeys=["distributionBars"],
+        configSchema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "version", "distributionInputMode", "priceBinning", "window", "allocation",
+                "valueArea", "outputs", "artifactPolicy",
+            ],
+            "properties": {
+                "version": {"type": "string", "const": "volume_profile.v1"},
+                "distributionInputMode": {"type": "string", "enum": ["anchor_bars", "distribution_bars"]},
+                "priceBinning": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["mode", "tickSizeDecimal", "ticksPerBin", "alignment", "levelPriceConvention", "offGridPricePolicy"],
+                    "properties": {
+                        "mode": {"type": "string", "const": "ticks"},
+                        "tickSizeDecimal": {"type": "string", "pattern": "^(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)$"},
+                        "ticksPerBin": {"type": "integer", "minimum": 1},
+                        "alignment": {"type": "string", "const": "instrument_tick_grid"},
+                        "levelPriceConvention": {"type": "string", "const": "bin_center"},
+                        "offGridPricePolicy": {"type": "string", "const": "error"},
+                    },
+                },
+                "window": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["type", "bars", "minimumPeriods", "includeCurrentAnchorBar"],
+                    "properties": {
+                        "type": {"type": "string", "const": "rolling_bars"},
+                        "bars": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "minimumPeriods": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "includeCurrentAnchorBar": {"type": "boolean"},
+                    },
+                },
+                "allocation": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["mode", "coveragePolicy", "minimumCoverageRatio", "volumeReconciliationTolerancePct"],
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["uniform_range", "close", "typical_price"]},
+                        "coveragePolicy": {"type": "string", "const": "require_complete"},
+                        "minimumCoverageRatio": {"type": "number", "minimum": 0, "maximum": 1},
+                        "volumeReconciliationTolerancePct": {"type": "number", "minimum": 0},
+                    },
+                },
+                "valueArea": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["enabled", "percentage", "method", "pocTieBreak", "expansionTieBreak"],
+                    "properties": {
+                        "enabled": {"type": "boolean", "const": True},
+                        "percentage": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                        "method": {"type": "string", "const": "contiguous_from_poc"},
+                        "pocTieBreak": {"type": "string", "const": "closest_to_weighted_mean_then_lower"},
+                        "expansionTieBreak": {"type": "string", "const": "include_both"},
+                    },
+                },
+                "outputs": {
+                    "type": "array", "minItems": 1, "uniqueItems": True,
+                    "items": {"type": "string", "enum": list(VOLUME_PROFILE_OUTPUTS)},
+                },
+                "artifactPolicy": {
+                    "type": "object", "additionalProperties": False, "required": ["mode"],
+                    "properties": {"mode": {"type": "string", "enum": ["none", "latest"]}},
+                },
+            },
+        },
+        uiSchema={"fields": [
+            {"name": "distributionInputMode", "component": "select"},
+            {"name": "priceBinning.tickSizeDecimal", "component": "decimal"},
+            {"name": "priceBinning.ticksPerBin", "component": "number"},
+            {"name": "window.bars", "component": "number"},
+            {"name": "window.minimumPeriods", "component": "number"},
+            {"name": "window.includeCurrentAnchorBar", "component": "boolean"},
+            {"name": "allocation.mode", "component": "select"},
+            {"name": "allocation.minimumCoverageRatio", "component": "number"},
+            {"name": "allocation.volumeReconciliationTolerancePct", "component": "number"},
+            {"name": "valueArea.percentage", "component": "number"},
+            {"name": "outputs", "component": "multiselect"},
+            {"name": "artifactPolicy.mode", "component": "select"},
+        ]},
+        outputSchema={
+            "type": "object", "required": ["type", "data"],
+            "xFeatureSchema": {
+                **{name: {"type": ["number", "null"]} for name in VOLUME_PROFILE_OUTPUTS if name != "insideValueArea"},
+                "insideValueArea": {"type": ["boolean", "null"]},
+                "profileReady": {"type": "boolean"},
+                "profileQuality": {"type": "string"},
+                "profileObservationCount": {"type": "integer"},
+                "distributionCoverageRatio": {"type": ["number", "null"]},
+            },
+        },
+        integrationGuide={
+            "summary": "Connect anchor bars to anchorBars. Connect lower-timeframe bars only when distributionInputMode=distribution_bars.",
+            "steps": [
+                "Use $.data.bars from the anchor source for anchorBars.",
+                "For distribution_bars mode, connect a strictly lower divisible timeframe to distributionBars.",
+                "Pass the full feature_set envelope ($) to state-machine or signal-rule nodes.",
+            ],
+            "notes": [
+                "The node never falls back between anchor and distribution inputs.",
+                "profileQuality records the OHLCV approximation used by the selected allocation mode.",
+            ],
+        },
     )
 
 

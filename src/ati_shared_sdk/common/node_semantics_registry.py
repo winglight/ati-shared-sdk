@@ -62,6 +62,7 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "feature.multi_asset_align",
         "feature.synthetic_spread",
         "feature.rolling_statistics",
+        "feature.volume_profile",
         "decision.position_group_state_machine",
         "control.conditional_router",
         "decision.route_merge",
@@ -174,6 +175,11 @@ BUSINESS_NODE_SEMANTICS: dict[str, WorkflowNodeSemanticCoverage] = {
         "feature.rolling_statistics",
         "signal",
         "ati_shared_sdk.common.strategy_semantics.multi_asset.compute_rolling_statistics",
+    ),
+    "feature.volume_profile": WorkflowNodeSemanticCoverage(
+        "feature.volume_profile",
+        "signal",
+        "ati_shared_sdk.common.strategy_semantics.volume_profile",
     ),
     "decision.position_group_state_machine": WorkflowNodeSemanticCoverage(
         "decision.position_group_state_machine",
