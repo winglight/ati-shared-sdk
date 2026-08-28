@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ati_shared_sdk.common.risk_ee_spec import get_ee_requirement_materialization_contract
+
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-27.2"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-28.4"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -26,6 +28,18 @@ def build_workflow_llm_contract(
     normalized_operation = str(operation or "").strip().lower()
     if normalized_operation not in {"generate", "revise", "repair", "research_generate"}:
         raise ValueError(f"Unsupported Workflow LLM operation: {operation}")
+    full_ee_materialization = get_ee_requirement_materialization_contract()
+    workflow_ee_materialization = {
+        "contractVersion": full_ee_materialization["contractVersion"],
+        "graphProducerInputs": full_ee_materialization["graphProducerInputs"],
+        "staticRuleContracts": {
+            "partial_take_profit.rr_ladder": {
+                "requiredParams": ["levels"],
+                "levelFields": ["atRR", "closePercent"],
+                "dynamicFields": "forbidden",
+            },
+        },
+    }
 
     output_contracts: dict[str, dict[str, Any]] = {
         "generate": {
@@ -156,6 +170,9 @@ def build_workflow_llm_contract(
         },
         "workflowSchema": dict(workflow_schema or {}),
         "nodeRegistry": [dict(item) for item in (node_registry or [])],
+        "runtimeMaterializationContracts": {
+            "eeSpec": workflow_ee_materialization,
+        },
         "rules": _workflow_rules(),
         "knownFailurePrevention": _known_failure_prevention(),
         "specializedContracts": dict(specialized_contracts or {}),
@@ -198,7 +215,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Market bars normally use $.data.bars; a decision connects to trade_signal_batch through decision.",
             "Only registry inputs marked for multiple connections may receive repeated edges; preserve stable toInputAlias.",
             "Reuse one market-bars source through fan-out when subscription identity is the same.",
-            "Every expression reference must be produced by the exact connected upstream node or be a documented runtime-scope name. Never invent an intermediate feature name; declare and compute it upstream first.",
+            "Every expression reference comes from its exact upstream node or runtime scope. feature.row_merge and computation_transform accept feature_set only; never route decision_result through them or invent feature names.",
             "A generated strategy must contain at least one reachable executable BUY or SELL entry path into execution.trade_signal_batch. A syntactically valid graph that can only emit HOLD is not an executable trading strategy.",
             "When semantic_binding_plan.json is present, every active strategy behavior must trace to one of its bindings and only selectedNodeTypes plus required structural dependencies may appear in the graph.",
             "Node names and recommended topology are implementation facts, not strategy identity. A node may be mandatory only because semantic_binding_plan.json selected it for an identity requirement.",
@@ -219,14 +236,17 @@ def _workflow_rules() -> dict[str, Any]:
         ],
         "runtimeSpecResponsibility": [
             "Entry signal discovery belongs in the Workflow graph; order placement policy belongs in orderSpec; position exits belong in eeSpec; strategy entry, order-intent, and position guardrails belong in riskSpec.",
+            "Only opening signals and causal graph dependencies are identity. Risk/EE/Order are optional: keep supported EXACT bindings; disclose DEGRADED/OMITTED and never fail solely for their absence.",
             "Workflow EXIT/CLOSE/reverse signals are diagnostic inputs to EE. They may close a position only through an explicitly enabled reverse_signal.* EE rule and never bypass EE directly.",
             "Do not force stop loss, take profit, break-even, trailing protection, or account loss halts into graph nodes when registered Runtime Spec semantics can represent them.",
-            "EE supports hard_stop.fixed_points, hard_stop.reference_price, take_profit.rr, break_even.after_rr, and trailing_stop.atr. A structure-based stop requires the entry signal to publish the authoritative reference stop price.",
+            "EE supports exactly the semantics enumerated by workflowSchema; never use a hand-maintained subset.",
+            "runtimeSpecs.eeSpec is static: omit and disclose feature-dependent EE bindings classified OMITTED; never force producerRequirementId inputs into a similarly named rule.",
+            "partial_take_profit.rr_ladder accepts only static levels[{atRR,closePercent}]; hard_stop.reference_price reads authoritative position/entry state, not graph-input names.",
             "Risk Spec supports only the registered strategy rules: trading windows, realized-loss cooldown, daily trade count, order quantity/notional/risk, single-symbol position quantity, position age, and unrealized loss. Account and Global controls are adapter/account-owned and must not be emitted in a strategy Risk Spec.",
             "Order Spec owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
-            "Assess platform capability against the union of graph nodes and registered Risk/EE/Order runtime semantics.",
-            "A runtime rule may be preserved in a publishable Workflow even when historical backtest or simulation has partial coverage. Record the coverage limitation; do not reject generation solely for that reason.",
-            "Requirement importance comes only from semantic_binding_plan.json. Omit an unavailable auxiliary guardrail only when its binding is OMITTED; never assume every non-market requirement is optional.",
+            "Assess capability against the union of graph nodes and registered Risk/EE/Order semantics.",
+            "Disclose partial coverage; it does not block a registered runtime rule.",
+            "Binding-plan importance is authoritative; other graph requirements are optional only when their binding says so.",
         ],
         "graphRiskNodes": [
             "For every new or research-generated graph, explicitly evaluate the applicable registered graph Risk nodes; do not omit them merely because a minimal strategy-level Risk Spec will be materialized.",

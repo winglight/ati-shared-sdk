@@ -552,6 +552,169 @@ def get_ee_rule_registry() -> dict[str, dict[str, Any]]:
     return {rule_id: dict(metadata) for rule_id, metadata in _EE_RULES.items()}
 
 
+def get_ee_requirement_materialization_contract() -> dict[str, Any]:
+    """Describe which Strategy Intent EE requirements can become static Runtime Specs."""
+
+    return {
+        "contractVersion": "ee_requirement_materialization.v2",
+        "supportedSemantics": sorted(_EE_RULES),
+        "graphProducerInputs": "unsupported",
+        "graphProducerInputPolicy": (
+            "runtimeSpecs.eeSpec rules are static configuration and cannot consume "
+            "producerRequirementId feature inputs. Feature-dependent targets, triggers, "
+            "conditions, or side-specific values remain deferred until the dynamic EE "
+            "runtime and interaction contract is implemented."
+        ),
+        "exactBindingPolicy": (
+            "A registered EE semantic is only EXACT when its positive static contract is satisfied. "
+            "Missing required static parameters are deferred/omitted even when no forbidden dynamic "
+            "field or graph producer input is present."
+        ),
+        "staticRuleContracts": {
+            "partial_take_profit.rr_ladder": {
+                "requiredParams": ["levels"],
+                "levelShape": {"atRR": "number > 0", "closePercent": "number in (0, 1]"},
+                "forbiddenDynamicFields": [
+                    "longLevels",
+                    "shortLevels",
+                    "rrInput",
+                    "sourceTarget",
+                ],
+            },
+            "break_even.after_rr": {
+                "requiredParams": ["activateAtRR"],
+                "optionalParams": ["offset", "offsetTicks"],
+                "forbiddenDynamicFields": ["longTriggerRRInput", "shortTriggerRRInput"],
+            },
+            "time_stop.max_holding": {
+                "supportedParams": ["maxHoldingBars", "maxHoldingSeconds"],
+                "forbiddenDynamicFields": ["condition"],
+            },
+            "trend_invalidation.close_confirmed": {
+                "forbiddenDynamicFields": ["longCondition", "shortCondition"],
+            },
+        },
+        "deferredDisposition": {
+            "criticality": "quality",
+            "allowDegradation": True,
+            "bindingStatus": "OMITTED",
+            "summaryRequired": True,
+        },
+    }
+
+
+def ee_requirement_materialization_issue(
+    mode: str,
+    params: Mapping[str, Any] | None,
+    inputs: Sequence[object] | None,
+) -> str | None:
+    """Return why an Intent EE rule cannot be represented by today's static EE Spec."""
+
+    normalized_mode = str(mode or "").strip()
+    if normalized_mode not in _EE_RULES:
+        return None
+    for item in inputs or ():
+        if isinstance(item, Mapping) and str(item.get("producerRequirementId") or "").strip():
+            return (
+                f"EE behavior `{normalized_mode}` depends on graph-produced feature inputs, but "
+                "runtimeSpecs.eeSpec is static and has no registered feature-input materialization "
+                "path. This dynamic EE behavior is deferred by the current platform scope."
+            )
+
+    values = params if isinstance(params, Mapping) else {}
+    dynamic_fields_by_mode = {
+        "partial_take_profit.rr_ladder": {
+            "longLevels",
+            "shortLevels",
+            "rrInput",
+            "sourceTarget",
+        },
+        "break_even.after_rr": {"longTriggerRRInput", "shortTriggerRRInput"},
+        "time_stop.max_holding": {"condition"},
+        "trend_invalidation.close_confirmed": {"longCondition", "shortCondition"},
+    }
+
+    def nested_keys(value: object) -> set[str]:
+        if isinstance(value, Mapping):
+            return {
+                str(key)
+                for key, nested in value.items()
+            } | {
+                nested_key
+                for nested in value.values()
+                for nested_key in nested_keys(nested)
+            }
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            return {nested_key for nested in value for nested_key in nested_keys(nested)}
+        return set()
+
+    forbidden = dynamic_fields_by_mode.get(normalized_mode, set()) & nested_keys(values)
+    if forbidden:
+        return (
+            f"EE behavior `{normalized_mode}` uses deferred dynamic field(s): "
+            f"{', '.join(sorted(forbidden))}. The registered runtime rule accepts only static "
+            "triggerParams in the current platform scope."
+        )
+
+    static_contract = get_ee_requirement_materialization_contract()[
+        "staticRuleContracts"
+    ].get(normalized_mode)
+    required_params = (
+        static_contract.get("requiredParams", [])
+        if isinstance(static_contract, Mapping)
+        else []
+    )
+    missing = [
+        str(param)
+        for param in required_params
+        if values.get(str(param)) is None
+        or (
+            isinstance(values.get(str(param)), Sequence)
+            and not isinstance(values.get(str(param)), (str, bytes, bytearray))
+            and not values.get(str(param))
+        )
+    ]
+    if missing:
+        return (
+            f"EE behavior `{normalized_mode}` is missing required static parameter(s): "
+            f"{', '.join(missing)}. Registration of the semantic alone is insufficient for an "
+            "EXACT binding; the requirement remains deferred by the current platform scope."
+        )
+
+    if normalized_mode == "partial_take_profit.rr_ladder":
+        levels = values.get("levels")
+        if not isinstance(levels, Sequence) or isinstance(
+            levels, (str, bytes, bytearray)
+        ):
+            return (
+                "EE behavior `partial_take_profit.rr_ladder` requires static `levels` as an "
+                "array of {atRR, closePercent} objects."
+            )
+        for index, level in enumerate(levels):
+            if not isinstance(level, Mapping):
+                return (
+                    "EE behavior `partial_take_profit.rr_ladder` requires every static level "
+                    f"to be an object; levels[{index}] is invalid."
+                )
+            at_rr = level.get("atRR")
+            close_percent = level.get("closePercent")
+            if (
+                not isinstance(at_rr, (int, float))
+                or isinstance(at_rr, bool)
+                or at_rr <= 0
+                or not isinstance(close_percent, (int, float))
+                or isinstance(close_percent, bool)
+                or close_percent <= 0
+                or close_percent > 1
+            ):
+                return (
+                    "EE behavior `partial_take_profit.rr_ladder` requires every static level "
+                    f"to contain numeric atRR > 0 and closePercent in (0, 1]; levels[{index}] "
+                    "is invalid."
+                )
+    return None
+
+
 def get_risk_rule_registry() -> set[str]:
     return set(_RISK_RULES)
 
