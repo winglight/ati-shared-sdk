@@ -359,13 +359,18 @@ def migrate_order_preference_to_v3(
     *,
     migration_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Migrate the bounded entry/exit order shape emitted by early prompts."""
+    """Migrate bounded legacy entry/exit order shapes emitted by prompts."""
 
     payload = copy.deepcopy(dict(value))
     schema_version = str(payload.get("schemaVersion") or "").strip()
     if schema_version == "strategy-execution-preference.v3":
         return payload
-    if schema_version not in {"", "order.v2", "order_spec.v3"}:
+    if schema_version not in {
+        "",
+        "order.v2",
+        "order_spec.v3",
+        "strategy-order-policy.v1",
+    }:
         return payload
 
     preferences: list[dict[str, Any]] = []
