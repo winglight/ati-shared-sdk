@@ -130,6 +130,14 @@ _WINDOW_ARGUMENTS = (
 _FUNCTION_DEFINITIONS = (
     FormulaFeatureFunctionDefinition("min", "min", "Minimum of all supplied numeric values.", "min(value, ...)", ("number", "...number"), "number"),
     FormulaFeatureFunctionDefinition("max", "max", "Maximum of all supplied numeric values.", "max(value, ...)", ("number", "...number"), "number"),
+    FormulaFeatureFunctionDefinition(
+        "count_true",
+        "count_true",
+        "Count the supplied boolean conditions whose current-row value is true.",
+        "count_true(condition, ...)",
+        ("boolean", "...boolean"),
+        "number",
+    ),
     FormulaFeatureFunctionDefinition("abs", "abs", "Absolute numeric value.", "abs(value)", ("number",), "number"),
     FormulaFeatureFunctionDefinition("floor", "floor", "Greatest integer less than or equal to a numeric value.", "floor(value)", ("number",), "number"),
     FormulaFeatureFunctionDefinition("ceil", "ceil", "Smallest integer greater than or equal to a numeric value.", "ceil(value)", ("number",), "number"),
@@ -279,6 +287,12 @@ def list_formula_feature_fields(query: str | None = None) -> list[dict[str, Any]
     ]
 
 
+def formula_feature_field_type(name: str) -> str | None:
+    """Return the formula type of one canonical raw bar field."""
+
+    return _RAW_FIELD_TYPES.get(str(name or "").strip())
+
+
 def list_formula_feature_functions(query: str | None = None) -> list[dict[str, Any]]:
     needle = (query or "").strip().lower()
     return [
@@ -315,6 +329,10 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
         "examples": [
             {"name": "typicalPrice", "expression": "(high + low + close) / 3"},
             {"name": "candleRange", "expression": "high - low"},
+            {
+                "name": "balancedConditionMatchCount",
+                "expression": "count_true(adxBalanced, vwapBalanced, pocBalanced, acceptanceBalanced)",
+            },
             {"name": "lowerPsychologicalLevel100", "expression": "floor(close / 100) * 100"},
             {"name": "upperPsychologicalLevel250", "expression": "ceil(close / 250) * 250"},
             {"name": "breakout", "expression": "close >= highest(high, 20)"},
@@ -570,10 +588,15 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id in _FORMULA_FUNCTION_RUNTIMES:
             runtime = _FORMULA_FUNCTION_RUNTIMES[node.func.id]
-            source_args = node.args[:-1] if runtime.mode in {"window", "session"} else node.args
-            if any(_infer_type(item, symbol_types, feature_name) != "number" for item in source_args):
-                fail(f"{node.func.id} requires numeric value arguments.")
-            return "number"
+            declared_types = runtime.definition.argument_types
+            for index, item in enumerate(node.args):
+                declared = declared_types[min(index, len(declared_types) - 1)].removeprefix("...")
+                if declared == "positive_integer_literal":
+                    continue
+                required = declared.removesuffix("_series")
+                if _infer_type(item, symbol_types, feature_name) != required:
+                    fail(f"{node.func.id} requires {required} value arguments.")
+            return runtime.definition.result_type
     fail("Unable to infer formula output type.")
     return "number"
 
@@ -769,6 +792,15 @@ def _function_definition(name: str) -> FormulaFeatureFunctionDefinition:
 _FORMULA_FUNCTION_RUNTIMES: dict[str, FormulaFunctionRuntime] = {
     "min": FormulaFunctionRuntime(_function_definition("min"), "scalar", 1, None, None, False, lambda values, *_: min(values)),
     "max": FormulaFunctionRuntime(_function_definition("max"), "scalar", 1, None, None, False, lambda values, *_: max(values)),
+    "count_true": FormulaFunctionRuntime(
+        _function_definition("count_true"),
+        "scalar",
+        1,
+        None,
+        None,
+        False,
+        lambda values, *_: sum(1 for value in values if value is True),
+    ),
     "abs": FormulaFunctionRuntime(_function_definition("abs"), "scalar", 1, 1, None, False, lambda values, *_: abs(values[0])),
     "floor": FormulaFunctionRuntime(_function_definition("floor"), "scalar", 1, 1, None, False, _safe_floor),
     "ceil": FormulaFunctionRuntime(_function_definition("ceil"), "scalar", 1, 1, None, False, _safe_ceil),
@@ -959,6 +991,7 @@ __all__ = [
     "compile_formula_features",
     "evaluate_formula_expression",
     "evaluate_formula_features",
+    "formula_feature_field_type",
     "formula_feature_market_time",
     "get_formula_feature_dsl_contract",
     "list_formula_feature_fields",

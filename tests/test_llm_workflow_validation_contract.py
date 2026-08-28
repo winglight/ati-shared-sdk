@@ -21,12 +21,23 @@ from ati_shared_sdk.common.workflow_runtime.llm_contract import build_workflow_l
 def test_ee_exact_materialization_requires_valid_static_params() -> None:
     contract = get_ee_requirement_materialization_contract()
 
-    assert contract["contractVersion"] == "ee_requirement_materialization.v2"
+    assert contract["contractVersion"] == "ee_requirement_materialization.v3"
     assert "positive static contract" in contract["exactBindingPolicy"]
-    assert "missing required static parameter" in str(
+    assert "session_close.flatten" in contract["registeredSemantics"]
+    assert "session_close.flatten" not in contract["supportedSemantics"]
+    assert (
+        contract["workflowUnsupportedSemantics"]["session_close.flatten"]["owner"]
+        == "asset_exit_policy"
+    )
+    assert "forbidden in strategy-exit-lifecycle.v3" in str(
         ee_requirement_materialization_issue(
-            "partial_take_profit.rr_ladder", {}, []
+            "session_close.flatten",
+            {"time": "15:55", "timezone": "America/New_York"},
+            [],
         )
+    )
+    assert "missing required static parameter" in str(
+        ee_requirement_materialization_issue("partial_take_profit.rr_ladder", {}, [])
     )
     assert "levels[0] is invalid" in str(
         ee_requirement_materialization_issue(
@@ -52,24 +63,35 @@ def test_workflow_templates_delegate_all_rules_and_output_format_to_one_attachme
         "agents_strategy_studio_v2_workflow_repair",
         "strategy_research_workflow",
     }
-    templates = [
-        item for item in _builtin_prompt_templates() if item.module in workflow_modules
-    ]
+    templates = [item for item in _builtin_prompt_templates() if item.module in workflow_modules]
 
     assert {item.module for item in templates} == workflow_modules
     for item in templates:
-        assert "workflow_spec_contract.json" in item.template
+        contract_name = (
+            "workflow_generation_context.json"
+            if item.module
+            in {
+                "agents_strategy_studio_v2_workflow_generation",
+                "strategy_research_workflow",
+            }
+            else "workflow_spec_contract.json"
+        )
+        assert contract_name in item.template
         assert "{{latest_user_request}}" in item.template
         assert "{{attachment_context_hint}}" in item.template
-        assert len(item.template) < 500
-        assert item.output_schema_hint == "Defined by workflow_spec_contract.json."
+        assert len(item.template) < 1_000
+        assert item.output_schema_hint == f"Defined by {contract_name}."
         assert "runtimeSpecs.riskSpec.enabled" not in item.template
+        assert "ruleId,ruleType,subjectScope,phase,action,hardConstraint,params" not in item.template
         assert "node_registry.json" not in item.template
-        assert apply_module_output_guard(
-            item.template,
-            item.module,
-            variables={"user_language": "zh"},
-        ) == item.template
+        assert (
+            apply_module_output_guard(
+                item.template,
+                item.module,
+                variables={"user_language": "zh"},
+            )
+            == item.template
+        )
 
 
 def test_backtest_optimization_has_an_isolated_template_and_strict_json_guard() -> None:
@@ -119,23 +141,20 @@ def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_a
         "agents_strategy_studio_v2_intent",
         "agents_strategy_studio_v2_intent_with_algorithm",
     }
-    templates = [
-        item for item in _builtin_prompt_templates() if item.module in intent_modules
-    ]
+    templates = [item for item in _builtin_prompt_templates() if item.module in intent_modules]
 
     assert {item.module for item in templates} == intent_modules
     for item in templates:
         assert "strategy_intent_spec_contract.json" in item.template
         assert "{{latest_user_request}}" in item.template
         assert "{{attachment_context_hint}}" in item.template
-        assert "先逐条保留来源已经明确定义的 entry、exit 与 risk 规则" in item.template
-        assert "workflow` 只能包含 `dataSources" in item.template
-        assert "不得补写替代交易规则" in item.template
-        assert "behavior.mode" in item.template
-        assert "不得自造别名" in item.template
-        assert "rule_labeled_state" in item.template
-        assert "feature_computation/reusable_boolean" in item.template
-        assert "decision_gate" in item.template
+        assert "来源已明确给出 entry 时必须逐条原样保留" in item.template
+        assert "不得建议、补写或替换开仓条件" in item.template
+        assert "Risk/EE/Order 只写入 `runtimeGoals`" in item.template
+        assert "跨全部 `roleBindings` 必须恰好一个 `role=decision_clock`" in item.template
+        assert "禁止旧字段 `sourceId/symbol/temporalRole`" in item.template
+        assert "producerRequirementId" in item.template
+        assert "producerOutput" in item.template
         assert len(item.template) < 1_500
         assert item.output_schema_hint == "Defined by strategy_intent_spec_contract.json."
 
@@ -185,29 +204,24 @@ def test_attachment_governed_prompt_discards_database_template_rule_buildup() ->
     assert "Legacy rules" not in prompt
     assert "historical transcript" not in prompt
     assert "output format" not in prompt
-    assert "entry、exit 与 risk 规则" in prompt
-    assert "workflow` 只能包含 `dataSources" in prompt
-    assert "不得补写替代交易规则" in prompt
-    assert "behavior.mode" in prompt
-    assert "不得自造别名" in prompt
-    assert "rule_labeled_state" in prompt
-    assert "rolling_in_range_ratio" in prompt
-    assert "session_time_quantile" in prompt
-    assert "只有开仓信号及其因果上游依赖是 identity" in prompt
-    assert "已注册设置精确保留" in prompt
-    assert "quality/allowDegradation=true" in prompt
+    assert "来源已明确给出 entry 时必须逐条原样保留" in prompt
+    assert "Risk/EE/Order 只写入 `runtimeGoals`" in prompt
+    assert "不得生成具体 Runtime rule body" in prompt
+    assert "跨全部 `roleBindings` 必须恰好一个 `role=decision_clock`" in prompt
+    assert "禁止旧字段 `sourceId/symbol/temporalRole`" in prompt
+    assert "禁止生成未注册的 `classification/rule_labeled_state`" in prompt
+    assert "classification 仅支持 `market_regime_two_axis`" in prompt
     assert "producerRequirementId" in prompt
     assert "producerOutput" in prompt
     assert "不得在 Intent 中指定 row_merge" in prompt
-    assert "feature_computation/reusable_boolean" in prompt
-    assert "decision_gate 只用于最终开仓决策" in prompt
 
 
 def test_both_builtin_intent_templates_preserve_cross_requirement_identity_contract() -> None:
     templates = {
         item.id: item.template
         for item in _builtin_prompt_templates()
-        if item.id in {
+        if item.id
+        in {
             "agents-strategy-studio-v2-intent-default",
             "agents-strategy-studio-v2-intent-with-algorithm-default",
         }
@@ -215,23 +229,23 @@ def test_both_builtin_intent_templates_preserve_cross_requirement_identity_contr
 
     assert len(templates) == 2
     for template in templates.values():
-        assert "registered_indicator/rolling_in_range_ratio" in template
-        assert "registered_indicator/session_time_quantile" in template
-        assert "只有开仓信号及其因果上游依赖是 identity" in template
-        assert "已注册设置精确保留" in template
-        assert "quality/allowDegradation=true" in template
+        assert "Risk/EE/Order 只写入 `runtimeGoals`" in template
+        assert "不得生成具体 Runtime rule body" in template
         assert "producerRequirementId" in template
         assert "producerOutput" in template
         assert "不得在 Intent 中指定 row_merge" in template
         assert "feature_computation/reusable_boolean" in template
-        assert "decision_gate 只用于最终开仓决策" in template
+        assert "classification/rule_labeled_state" in template
+        assert "indicatorName=session_time_quantile" in template
+        assert "bucketMinutes" in template
 
 
 def test_all_builtin_workflow_templates_preserve_materialization_steps_contract() -> None:
     templates = {
         item.id: item.template
         for item in _builtin_prompt_templates()
-        if item.id in {
+        if item.id
+        in {
             "agents-strategy-studio-v2-workflow-generation-default",
             "agents-strategy-studio-v2-workflow-revision-default",
             "agents-strategy-studio-v2-workflow-repair-default",
@@ -239,9 +253,13 @@ def test_all_builtin_workflow_templates_preserve_materialization_steps_contract(
     }
 
     assert len(templates) == 3
-    for template in templates.values():
+    for template_id, template in templates.items():
         assert "materializationSteps" in template
-        assert "workflow_spec_contract.json" in template
+        if "generation" in template_id:
+            assert "workflow_generation_context.json" in template
+            assert "workflow_spec_contract.json" not in template
+        else:
+            assert "workflow_spec_contract.json" in template
 
 
 @pytest.mark.parametrize(
@@ -262,9 +280,20 @@ def test_workflow_runtime_rewrite_preserves_materialization_steps_contract(modul
         },
     )
 
-    assert "semantic_binding_plan.v2" in prompt
     assert "materializationSteps" in prompt
-    assert "共享" in prompt
+    assert "runtimeSpecContracts.riskSpec" not in prompt
+    if module.endswith("workflow_generation"):
+        assert "bindingProjection" in prompt
+        assert "不要输出 runtimeSpecs" in prompt
+    elif module.endswith("workflow_revision"):
+        assert "semantic_binding_plan.v2" in prompt
+        assert "共享" in prompt
+        assert "runtimeTemplateSelection" in prompt
+        assert "用户自定义设置" in prompt
+    else:
+        assert "semantic_binding_plan.v2" in prompt
+        assert "共享" in prompt
+        assert "validation error" in prompt
     assert "Stale database prompt" not in prompt
 
 
@@ -278,19 +307,25 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
         },
     )
 
-    assert "summaryContract" in prompt
+    assert "operationContract.response" in prompt
+    assert "summaryContract" not in prompt
     assert "非空顶层字符串字段 summary" in prompt
     assert "changeSummary 不能替代 summary" in prompt
     assert "EXACT、等价替代、降级或舍弃" in prompt
     assert "失败时说明阻塞原因" in prompt
+    assert "立即且仅返回一个符合 operationContract.response 的 JSON 对象" in prompt
+    assert "禁止输出计划、状态说明、前言、Markdown 或工具调用文字" in prompt
+    assert "input.time >= '09:40'" in prompt
+    assert "禁止嵌入未转义双引号" in prompt
 
 
 def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None:
     templates = {item.id: item for item in _builtin_prompt_templates()}
 
-    assert templates["strategy-research-workflow-default"].template == templates[
-        "agents-strategy-studio-v2-workflow-generation-default"
-    ].template
+    assert (
+        templates["strategy-research-workflow-default"].template
+        == templates["agents-strategy-studio-v2-workflow-generation-default"].template
+    )
 
 
 @pytest.mark.asyncio
@@ -313,7 +348,10 @@ async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_c
             self.saved = None
 
         async def load(self):
-            return ([replace(item, template=f"stale rules for {item.id}") for item in managed.values()], "old")
+            return (
+                [replace(item, template=f"stale rules for {item.id}") for item in managed.values()],
+                "old",
+            )
 
         async def save(self, templates):
             self.saved = list(templates)
@@ -340,16 +378,16 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         input_attachment_roles={"strategy_intent.json": "Strategy facts."},
     )
 
-    failures = {
-        item["failure"]: item["prevention"]
-        for item in contract["knownFailurePrevention"]
-    }
+    failures = {item["failure"]: item["prevention"] for item in contract["knownFailurePrevention"]}
     signal_rules = contract["rules"]["signalRuleEngine"]
     assert any("combine=n_of_all" in rule for rule in signal_rules)
     assert any("entryCombine/entryMinimumMatches/entryMust" in rule for rule in signal_rules)
     assert any(
-        "explicit non-empty runtimeSpecs.eeSpec" in rule
+        "For core_graph, the model materializes runtimeSpecs.riskSpec" in rule
         for rule in contract["rules"]["generationDefaults"]
+    )
+    assert any(
+        "When workflowSchema exposes EE" in rule for rule in contract["rules"]["generationDefaults"]
     )
     assert any(
         "explicitly enabled reverse_signal" in rule
@@ -357,9 +395,29 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     )
     ee_materialization = contract["runtimeMaterializationContracts"]["eeSpec"]
     assert ee_materialization["graphProducerInputs"] == "unsupported"
+    assert "session_close." in ee_materialization["omittedSemanticPrefixes"]
     assert ee_materialization["staticRuleContracts"]["partial_take_profit.rr_ladder"][
         "requiredParams"
     ] == ["levels"]
+    risk_contract = contract["runtimeSpecContracts"]["riskSpec"]
+    assert risk_contract["schemaVersion"] == "strategy-risk-overlay.v3"
+    assert risk_contract["forbiddenRuleFields"] == ["type", "enabled"]
+    assert risk_contract["canonicalRuleFields"] == [
+        "ruleId",
+        "ruleType",
+        "subjectScope",
+        "phase",
+        "action",
+        "hardConstraint",
+        "params",
+    ]
+    assert risk_contract["schemaPath"].endswith("runtimeSpecs.properties.riskSpec")
+    assert risk_contract["defaultPath"] == "systemRequiredDefaults.runtimeSpecs.riskSpec"
+    assert risk_contract["ruleContracts"]["max_open_positions"] == {
+        "subjectScope": "position_group",
+        "phase": "pre_trade",
+        "requiredParam": "maxOpenPositions",
+    }
     runtime_rules = " ".join(contract["rules"]["runtimeSpecResponsibility"])
     assert "producerRequirementId inputs" in runtime_rules
     assert "Only opening signals" in runtime_rules
@@ -389,17 +447,9 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "market_regime_lossy_v3_migration",
     } <= failures.keys()
     assert "parameters.<name>" in failures["state_machine_bare_parameter"]
-    assert "machine.<machineId>.variables.<name>" in failures[
-        "state_machine_bare_export_variable"
-    ]
-    assert any(
-        "native JSON true/false" in rule
-        for rule in contract["rules"]["stateMachine"]
-    )
-    assert any(
-        "Higher numeric priority" in rule
-        for rule in contract["rules"]["stateMachine"]
-    )
+    assert "machine.<machineId>.variables.<name>" in failures["state_machine_bare_export_variable"]
+    assert any("native JSON true/false" in rule for rule in contract["rules"]["stateMachine"])
+    assert any("Higher numeric priority" in rule for rule in contract["rules"]["stateMachine"])
     assert contract["output"]["shape"]["workflow"]
     assert contract["output"]["shape"]["workflow"]["workflowId"] == "wf-test"
     assert contract["output"]["shape"]["workflow"]["name"] == "Test"
@@ -431,12 +481,15 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         == "workflow_binding_materialization_inconsistent"
     )
     assert "resolved_binding_contradicts_materialization_contract" in failures
-    assert "strategy-risk-overlay.v3" in contract["rules"]["generationDefaults"][1]
+    assert any(
+        "strategy-risk-overlay.v3" in rule for rule in contract["rules"]["generationDefaults"]
+    )
     capability_rules = " ".join(contract["rules"]["assetAndDataCapabilities"])
     indicator_rules = " ".join(contract["rules"]["indicatorExpressions"])
     assert "VWAP is available from OHLCV bars" in capability_rules
     assert "DOM cumulative OFI" in capability_rules
-    assert "config.features type=session_vwap" in indicator_rules
+    assert "session_vwap computationCatalog item" in indicator_rules
+    assert "indicator_pack.v3 config.computations" in indicator_rules
     runtime_rules = " ".join(contract["rules"]["runtimeSpecResponsibility"])
     assert "union of graph nodes" in runtime_rules
     assert "partial coverage" in runtime_rules

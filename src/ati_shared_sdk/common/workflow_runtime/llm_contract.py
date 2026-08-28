@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ati_shared_sdk.common.risk_ee_spec import get_ee_requirement_materialization_contract
+from ati_shared_sdk.common.risk_ee_spec import (
+    get_ee_requirement_materialization_contract,
+    get_strategy_risk_rule_registry,
+)
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-28.4"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-28.12"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 
 
@@ -28,15 +31,59 @@ def build_workflow_llm_contract(
     normalized_operation = str(operation or "").strip().lower()
     if normalized_operation not in {"generate", "revise", "repair", "research_generate"}:
         raise ValueError(f"Unsupported Workflow LLM operation: {operation}")
+    # Imported lazily because workflow_generation publishes this contract's
+    # version as its own generation contract version.
+    from ati_shared_sdk.common.workflow_generation import strategy_v3_workflow_runtime_defaults
+
+    system_required_defaults = strategy_v3_workflow_runtime_defaults()
+    risk_registry = get_strategy_risk_rule_registry()
+    risk_spec_contract = {
+        "schemaVersion": "strategy-risk-overlay.v3",
+        "schemaPath": "workflowSchema.properties.workflow.properties.runtimeSpecs.properties.riskSpec",
+        "canonicalRuleFields": [
+            "ruleId",
+            "ruleType",
+            "subjectScope",
+            "phase",
+            "action",
+            "hardConstraint",
+            "params",
+        ],
+        "forbiddenRuleFields": ["type", "enabled"],
+        "ruleContracts": {
+            rule_type: {
+                "subjectScope": metadata["subjectScope"],
+                "phase": metadata["phase"],
+                "requiredParam": metadata["requiredParam"],
+            }
+            for rule_type, metadata in sorted(risk_registry.items())
+        },
+        "defaultPath": "systemRequiredDefaults.runtimeSpecs.riskSpec",
+        "bindingPolicy": (
+            "Materialize each EXACT runtimeSpecs.riskSpec binding with the canonical rule fields and its "
+            "registered subjectScope, phase, and required param. If no binding supplies a supported Risk "
+            "rule, copy systemRequiredDefaults.runtimeSpecs.riskSpec exactly. Never emit or repair legacy "
+            "type/enabled rules under a V3 envelope."
+        ),
+    }
     full_ee_materialization = get_ee_requirement_materialization_contract()
+    # Project the shared contract into the small set of facts the Workflow LLM
+    # must act on.  The unsupported list is derived, rather than hand-authored,
+    # so registered asset-owned rules can never look EXACT here.  Keep the one
+    # detailed static shape that is not fully expressed by the generic schema.
     workflow_ee_materialization = {
-        "contractVersion": full_ee_materialization["contractVersion"],
         "graphProducerInputs": full_ee_materialization["graphProducerInputs"],
+        "omittedSemanticPrefixes": sorted(
+            {
+                semantic.partition(".")[0] + "."
+                for semantic in full_ee_materialization["workflowUnsupportedSemantics"]
+            }
+        ),
         "staticRuleContracts": {
             "partial_take_profit.rr_ladder": {
-                "requiredParams": ["levels"],
-                "levelFields": ["atRR", "closePercent"],
-                "dynamicFields": "forbidden",
+                "requiredParams": full_ee_materialization["staticRuleContracts"][
+                    "partial_take_profit.rr_ladder"
+                ]["requiredParams"],
             },
         },
     }
@@ -47,12 +94,16 @@ def build_workflow_llm_contract(
                 "workflow": {
                     "workflowId": target_workflow_id,
                     "name": target_workflow_name,
+                    "specLayeringMode": "strategy_v3",
                     "nodes": "<complete generated Workflow core graph nodes>",
                     "edges": "<complete generated Workflow core graph edges>",
                     "outputNodeId": "<execution.trade_signal_batch nodeId>",
                     "outputContract": {
                         "type": "trade_signal_batch",
                         "publishable": True,
+                    },
+                    "runtimeSpecs": {
+                        "riskSpec": "<runtimeSpecContracts.riskSpec.schema-compliant object>",
                     },
                 },
                 "summary": "<single-line summary>",
@@ -130,9 +181,8 @@ def build_workflow_llm_contract(
         "contractId": WORKFLOW_LLM_CONTRACT_ID,
         "contractVersion": WORKFLOW_LLM_CONTRACT_VERSION,
         "authority": (
-            "This file is the single normative source for output format, Workflow schema, "
-            "node/edge contracts, DSL rules, runtime-spec ownership, and repair constraints. "
-            "Other attachments contain task facts only."
+            "This is the sole normative source for output, Workflow/node/edge/DSL contracts, "
+            "runtime-spec ownership, and repairs; others contain task facts."
         ),
         "operation": normalized_operation,
         "goal": goal,
@@ -140,9 +190,13 @@ def build_workflow_llm_contract(
             "workflowId": target_workflow_id,
             "workflowName": target_workflow_name,
         },
+        "systemRequiredDefaults": system_required_defaults,
+        "runtimeSpecContracts": {
+            "riskSpec": risk_spec_contract,
+        },
         "inputAttachments": dict(input_attachment_roles),
         "output": {
-            "serialization": "one JSON object parseable by JSON.parse",
+            "serialization": "one JSON.parse-compatible object",
             "markdown": False,
             "codeFence": False,
             "naturalLanguageWrapper": False,
@@ -153,17 +207,14 @@ def build_workflow_llm_contract(
                 "field": "summary",
                 "acceptedAliases": [],
                 "aliasPolicy": (
-                    "Only the exact top-level string field summary satisfies this contract; "
-                    "changeSummary never substitutes for summary."
+                    "Top-level string summary is required; changeSummary never substitutes."
                 ),
                 "success": (
-                    "Summarize what was generated and explicitly compare it with the original request: "
-                    "state every semantic binding that was EXACT, SUBSTITUTED_EQUIVALENT, DEGRADED, "
-                    "or OMITTED, and why. Never claim support beyond semantic_binding_plan.json."
+                    "Compare the result with the original request; state each EXACT, SUBSTITUTED_EQUIVALENT, "
+                    "DEGRADED, or OMITTED binding and why. Never exceed semantic_binding_plan.json."
                 ),
                 "failure": (
-                    "Explain why no executable Workflow could be generated and identify the blocking "
-                    "original requirement or unavailable platform capability."
+                    "Explain why no executable Workflow was generated; identify the blocking requirement or capability."
                 ),
             },
             **output_contracts[normalized_operation],
@@ -221,9 +272,9 @@ def _workflow_rules() -> dict[str, Any]:
             "Node names and recommended topology are implementation facts, not strategy identity. A node may be mandatory only because semantic_binding_plan.json selected it for an identity requirement.",
         ],
         "generationDefaults": [
-            "A new executable Workflow must include an explicit non-empty runtimeSpecs.eeSpec; it may omit unrelated runtime specs only when the surrounding operation preserves their existing values.",
-            "When Risk is omitted, the server materializes a native strategy-risk-overlay.v3 template.",
-            "Never omit EE or emit an EE with no enabled executable rules; submission and local activation fail closed instead of using strategy EXIT/CLOSE signals as a fallback.",
+            "Emit only runtime-spec fields exposed by workflowSchema. For core_graph, the model materializes runtimeSpecs.riskSpec and the server supplies the non-exposed EE, Order, and Simulation defaults from systemRequiredDefaults.",
+            "If no supported Risk binding is selected, copy the strategy-risk-overlay.v3 value at systemRequiredDefaults.runtimeSpecs.riskSpec exactly; never omit Risk or invent a legacy shape.",
+            "When workflowSchema exposes EE, it must be non-empty and executable. When it does not, leave EE to server defaults; strategy EXIT/CLOSE signals are never an EE fallback.",
             "Never emit identity-only or legacy-shaped Risk, EE, Order, or Simulation specs.",
             "Never generate an empty or identity-only Risk/EE object as business configuration.",
             "runtimeSemanticsSpec is not server-inferred for enabled stateful nodes and must follow the registry contract.",
@@ -242,7 +293,7 @@ def _workflow_rules() -> dict[str, Any]:
             "EE supports exactly the semantics enumerated by workflowSchema; never use a hand-maintained subset.",
             "runtimeSpecs.eeSpec is static: omit and disclose feature-dependent EE bindings classified OMITTED; never force producerRequirementId inputs into a similarly named rule.",
             "partial_take_profit.rr_ladder accepts only static levels[{atRR,closePercent}]; hard_stop.reference_price reads authoritative position/entry state, not graph-input names.",
-            "Risk Spec supports only the registered strategy rules: trading windows, realized-loss cooldown, daily trade count, order quantity/notional/risk, single-symbol position quantity, position age, and unrealized loss. Account and Global controls are adapter/account-owned and must not be emitted in a strategy Risk Spec.",
+            "Risk V3 rules require ruleType/subjectScope/phase/action/hardConstraint/params and forbid type/enabled. max_open_positions(maxOpenPositions=1) owns no-pyramid/no-open-position; Signal has no runtime_state operand. max_symbol_position limits quantity.",
             "Order Spec owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
             "Assess capability against the union of graph nodes and registered Risk/EE/Order semantics.",
             "Disclose partial coverage; it does not block a registered runtime rule.",
@@ -262,7 +313,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Every indicator causally derivable from current-and-prior OHLCV is supported, including indicators without a dedicated named registry entry.",
             "Implement OHLCV-derived indicators through a registered declarative or coded feature path using only declared inputs and causal history.",
             "Allowed raw bar fields are symbol, timestamp, time, timeframe, open, high, low, close, and volume.",
-            "Intraday VWAP is supported by feature.indicator_pack config.features type=session_vwap; declare inputs.source, params.sessionTimezone, params.resetTime, and outputs explicitly.",
+            "Intraday VWAP is supported by the session_vwap computationCatalog item; for new workflows copy its defaultInstance into indicator_pack.v3 config.computations and preserve typed inputs, parameters, and port-to-alias outputs.",
             "session_vwap is calculated causally from current-and-prior OHLCV bars and resets at the declared local session boundary.",
             "time is America/New_York HH:MM:SS; timestamp remains UTC.",
             "timeframe is a market-bar interval such as 5m; DTE, expiry, and holding period are different domains and must never be compared to timeframe.",
@@ -319,7 +370,7 @@ def _workflow_rules() -> dict[str, Any]:
         "riskExitOrderSimulation": [
             "Risk and EE behavior comes from type plus params; params are local to each rule.",
             "A standard Trail ATR owns trailingStop with activateAtRR=0, atrMultiple=1, and riskRatio=2.",
-            "Order Spec controls live-trading slippage only; backtests and simulations use task-level execution settings.",
+            "Order Spec controls live slippage. Backtest/simulation costs and fill ordering use task execution settings; validation_requirement bindings are external_configuration and emit no Workflow fields.",
             "next_bar_open and historical fill models never belong to Order Spec or EE.",
             "Workflow simulationSpec contains only enabled, optional targets.targetSignalsPerDay, and optional runtime mode/thresholds/degrade.",
         ],
@@ -375,9 +426,10 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         {
             "failure": "indicator_collection_discriminator_confused",
             "prevention": (
-                "feature.indicator_pack uses only config.features with type, inputs, params, and outputs. "
-                "config.indicators and the name discriminator are retired; copy the matching "
-                "builtInIndicatorRegistry.defaultConfig exactly."
+                "New feature.indicator_pack nodes use indicator_pack.v3 config.computations only. "
+                "Copy the matching computationCatalog.defaultInstance and preserve its exact implementation "
+                "version, typed inputs, parameters, condition, and port-to-alias outputs. config.features, "
+                "config.indicators, and builtInIndicatorRegistry.defaultConfig are legacy v2 materialization only."
             ),
         },
         {

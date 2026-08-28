@@ -66,6 +66,10 @@ def _signal_rule_dsl_rule_schema() -> dict[str, Any]:
     }
 
 
+def _signal_template_schema() -> dict[str, Any]:
+    return {"type": "object"}
+
+
 class _RunnerBackedNode(BaseNode):
     DEFINITION: StrategyStudioNodeDefinition
 
@@ -1017,7 +1021,7 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                 "metadata": {
                     "type": "object",
                 },
-                "signalTemplate": {"type": "object"},
+                "signalTemplate": _signal_template_schema(),
                 "anchorInput": {"type": "string"},
                 "alignment": {"type": "object"},
                 "featureSets": {
@@ -1049,6 +1053,7 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
             {"name": "must", "component": "multiselect"},
             {"name": "entryRules", "component": "json"},
             {"name": "exitRules", "component": "json"},
+            {"name": "signalTemplate", "component": "json"},
             {"name": "metadata", "component": "json"},
             {"name": "anchorInput", "component": "text"},
             {"name": "featureSets", "component": "json"},

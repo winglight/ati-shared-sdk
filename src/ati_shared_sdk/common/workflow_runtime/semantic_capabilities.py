@@ -372,7 +372,11 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
                 "cardinality": "anchor_rows",
             },
             "statefulness": "decision_cooldown_only",
-            "guarantees": ["closed_dsl", "typed_operands", "n_of_all_counting"],
+            "guarantees": [
+                "closed_dsl",
+                "typed_operands",
+                "n_of_all_counting",
+            ],
             "exclusions": ["reusable_feature_output", "labeled_classifier", "general_lifecycle"],
             "environmentCoverage": ["research", "backtest", "simulation", "paper", "live", "replay"],
             "priority": 100,

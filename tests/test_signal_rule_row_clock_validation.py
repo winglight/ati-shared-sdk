@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from ati_shared_sdk.common.workflow_runtime.builtin_nodes import DecisionSignalRuleEngineNode
 from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from ati_shared_sdk.common.workflow_runtime.schemas import strategy_studio_node_input_contracts
+from ati_shared_sdk.common.workflow_runtime.signal_feature_contract import (
+    available_signal_rule_features,
+)
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import StrategyStudioWorkflowEngine
 
 
@@ -130,11 +135,7 @@ def test_signal_rule_v3_rejects_mixed_timeframe_feature_set_row_clocks() -> None
 
     issues = StrategyStudioWorkflowEngine().validate(workflow)
 
-    mismatch = next(
-        issue
-        for issue in issues
-        if issue.code == "signal_rule_v3_row_clock_mismatch"
-    )
+    mismatch = next(issue for issue in issues if issue.code == "signal_rule_v3_row_clock_mismatch")
     assert mismatch.node_id == "signal"
     assert mismatch.path == "nodes[4].inputs.features.regime"
     assert "MNQ 15m" in mismatch.message
@@ -194,9 +195,7 @@ def test_state_machine_is_single_lossless_signal_feature_path() -> None:
                                 ],
                             }
                         ],
-                        "exports": {
-                            "reactionEligible": "machine.level.state == 'eligible'"
-                        },
+                        "exports": {"reactionEligible": "machine.level.state == 'eligible'"},
                     },
                 },
                 {
@@ -264,3 +263,72 @@ def test_state_machine_is_single_lossless_signal_feature_path() -> None:
     assert "workflow_input_alias_duplicate" not in issue_codes
     assert "signal_rule_dsl_unknown_feature" not in issue_codes
     assert "signal_rule_v3_row_clock_mismatch" not in issue_codes
+
+
+def test_signal_feature_contract_preserves_row_merge_projection_through_transform() -> None:
+    def node(node_id: str, node_type: str, config: dict) -> SimpleNamespace:
+        return SimpleNamespace(node_id=node_id, type=node_type, config=config, enabled=True)
+
+    def edge(from_node_id: str, to_node_id: str, *, alias: str | None = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            from_node_id=from_node_id,
+            to_node_id=to_node_id,
+            to_input_key="features",
+            to_input_alias=alias,
+        )
+
+    workflow = SimpleNamespace(
+        nodes=[
+            node(
+                "lifecycle",
+                "feature.state_machine",
+                {"exports": {"triggerReady": "machine.setup.state == 'TRIGGERED'"}},
+            ),
+            node(
+                "median",
+                "feature.computation_transform",
+                {
+                    "computations": [
+                        {"outputs": {"value": "medianVolume20"}},
+                    ]
+                },
+            ),
+            node(
+                "merge",
+                "feature.row_merge",
+                {
+                    "joinKeys": ["symbol", "timestamp"],
+                    "inputs": [
+                        {
+                            "inputAlias": "lifecycle",
+                            "select": [{"field": "triggerReady"}],
+                        },
+                        {
+                            "inputAlias": "median",
+                            "select": [{"field": "medianVolume20"}],
+                        },
+                    ],
+                },
+            ),
+            node(
+                "branch-transform",
+                "feature.computation_transform",
+                {
+                    "computations": [
+                        {"outputs": {"value": "entryPrice"}},
+                    ]
+                },
+            ),
+            node("signal", "decision.signal_rule_engine", {}),
+        ],
+        edges=[
+            edge("lifecycle", "merge", alias="lifecycle"),
+            edge("median", "merge", alias="median"),
+            edge("merge", "branch-transform"),
+            edge("branch-transform", "signal", alias="long"),
+        ],
+    )
+
+    features = available_signal_rule_features(workflow, "signal")
+
+    assert {"triggerReady", "medianVolume20", "entryPrice"} <= features

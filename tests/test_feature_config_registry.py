@@ -214,6 +214,7 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
     assert {item["name"] for item in contract["functions"]} == {
         "min",
         "max",
+        "count_true",
         "abs",
         "floor",
         "ceil",

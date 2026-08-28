@@ -3722,6 +3722,7 @@ class StrategyStudioWorkflowEngine:
             end=end,
             required_lookback=lookback_bars,
             interval_seconds=interval_seconds,
+            required_history=required_history,
             source="ib",
         )
         api_result = _sort_bars_chronologically(api_result)
@@ -6151,8 +6152,21 @@ class StrategyStudioWorkflowEngine:
         end: datetime,
         required_lookback: int,
         interval_seconds: int,
+        required_history: HistoryRequirement | None = None,
         source: str | None = None,
     ) -> list[dict[str, Any]]:
+        history_requirement = required_history or HistoryRequirement()
+
+        def history_ready(rows: Sequence[Mapping[str, Any]]) -> bool:
+            if len(rows) < required_lookback:
+                return False
+            if not history_requirement.has_calendar_windows:
+                return True
+            return HistoryCoveragePlanner().evaluate(
+                tuple(rows),
+                history_requirement,
+            ).ready
+
         window_seconds = max(
             int((end - start).total_seconds()),
             _history_window_seconds_for_bars(required_lookback, interval_seconds),
@@ -6164,12 +6178,22 @@ class StrategyStudioWorkflowEngine:
             end=end,
             source=source,
         )
-        if len(merged) >= required_lookback:
+        if history_ready(merged):
             return merged
 
         cursor_end = end
         interval_delta = timedelta(seconds=max(interval_seconds, 1))
-        max_pages = max(12, min(48, int(required_lookback / 20) + 8))
+        comparable_sessions = max(
+            (
+                window.minimum_comparable_sessions or window.sessions
+                for window in history_requirement.calendar_windows
+            ),
+            default=0,
+        )
+        max_pages = max(
+            12,
+            min(48, max(int(required_lookback / 20) + 8, comparable_sessions * 2 + 8)),
+        )
         empty_pages = 0
         for _ in range(max_pages):
             timestamps = [_bar_timestamp(item) for item in merged]
@@ -6191,7 +6215,7 @@ class StrategyStudioWorkflowEngine:
             if previous:
                 before_count = len(merged)
                 merged = _merge_bars_by_timestamp(previous, merged)
-                if len(merged) >= required_lookback:
+                if history_ready(merged):
                     return merged
                 if len(merged) == before_count:
                     empty_pages += 1

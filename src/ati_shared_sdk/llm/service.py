@@ -24,7 +24,10 @@ import httpx
 
 from ati_shared_sdk.common.llm_types import LlmRunResult
 from ati_shared_sdk.common.log_files import LogFileTool
-from ati_shared_sdk.common.user_preferences import get_user_preferences_repository, normalize_language
+from ati_shared_sdk.common.user_preferences import (
+    get_user_preferences_repository,
+    normalize_language,
+)
 from ati_shared_sdk.database import BaseRepository
 
 LOGGER = logging.getLogger(__name__)
@@ -159,6 +162,26 @@ _ATTACHMENT_GOVERNED_INTENT_MODULES = frozenset(
         "agents_strategy_studio_v2_intent_with_algorithm",
     }
 )
+_STRATEGY_INTENT_OPERATION_INSTRUCTION = (
+    "生成 `strategy_intent.v5`。来源已明确给出 entry 时必须逐条原样保留，不得建议、补写或替换开仓条件；"
+    "纯指标且未定义 entry 时只能返回待用户确认的候选建议，不能把建议写成已确认交易规则。"
+    "`strategyType` 必须使用附件 Theory taxonomy 与对应 `promptProfileId`。"
+    "`workflow.dataSources` 必须逐项使用附件的 v5 结构；跨全部 `roleBindings` 必须恰好一个 "
+    "`role=decision_clock`，禁止旧字段 `sourceId/symbol/temporalRole`。"
+    "`semanticRequirements` 只包含 entry 及其因果上游 market/feature/state/decision 语义；"
+    "同一 exchange/session time bucket 跨历史 sessions 的 percentile/quantile 必须使用 "
+    "`feature_computation/registered_indicator` 且显式设置 `indicatorName=session_time_quantile`，"
+    "并保留 sessions、quantile、sessionTimezone、bucketMinutes、includeCurrent、minimumPeriods；"
+    "当前行投票若只有一个标签参与开仓，必须生成带显式 `feature_formula.v2` 布尔表达式的 "
+    "`feature_computation/reusable_boolean`（例如 `count_true(A,B,C,D)>=3`），禁止生成未注册的 "
+    "`classification/rule_labeled_state`；classification 仅支持 `market_regime_two_axis`。"
+    "Risk/EE/Order 只写入 `runtimeGoals` 的质量偏好，不得生成具体 Runtime rule body，也不得成为阻断 "
+    "Core Graph 的 identity requirement。每个 `valueType=feature` 输入必须同时提供有效 "
+    "`producerRequirementId` 和 `producerOutput`；market bars、parameter、constant 不声明 requirement "
+    "producer；禁止从名称、prose、ref substring 或 `value/result/output` 等通用 output 猜依赖，也不得在 "
+    "Intent 中指定 row_merge 拓扑。能力 mode 必须来自附件 registry。新闻 blackout 等非 alpha 辅助项只能"
+    "作为可选 runtime goal；外部事件本身是 alpha 时仍必须披露缺失数据能力。"
+)
 _SYSTEM_MANAGED_ATTACHMENT_TEMPLATE_IDS = frozenset(
     {
         "agents-strategy-studio-v2-intent-default",
@@ -206,14 +229,24 @@ class LlmProviderConfig:
     def from_payload(cls, payload: Mapping[str, Any] | None) -> "LlmProviderConfig":
         if not isinstance(payload, Mapping):
             return cls()
-        timeout_raw = payload.get("timeout_seconds", payload.get("timeoutSeconds", _LLM_DEFAULT_TIMEOUT_SECONDS))
+        timeout_raw = payload.get(
+            "timeout_seconds", payload.get("timeoutSeconds", _LLM_DEFAULT_TIMEOUT_SECONDS)
+        )
         try:
             timeout_seconds = int(timeout_raw)
         except (TypeError, ValueError):
             timeout_seconds = _LLM_DEFAULT_TIMEOUT_SECONDS
         is_new_session_raw = payload.get("is_new_session", payload.get("isNewSession", True))
-        provider_id = str(payload.get("providerId") or payload.get("provider_id") or "web-ai").strip() or "web-ai"
-        provider = str(payload.get("provider") or payload.get("provider_type") or "local_http").strip().lower() or "local_http"
+        provider_id = (
+            str(payload.get("providerId") or payload.get("provider_id") or "web-ai").strip()
+            or "web-ai"
+        )
+        provider = (
+            str(payload.get("provider") or payload.get("provider_type") or "local_http")
+            .strip()
+            .lower()
+            or "local_http"
+        )
         default_name = "Web AI" if provider_id == "web-ai" else provider_id
         url = str(payload.get("url") or payload.get("baseUrl") or "").strip()
         return cls(
@@ -285,7 +318,10 @@ class LlmProviderRegistry:
                     url=item.url.strip(),
                     token=item.token.strip(),
                     model=item.model.strip() or "gpt-4o-mini",
-                    timeout_seconds=max(int(item.timeout_seconds or _LLM_DEFAULT_TIMEOUT_SECONDS), _LLM_MIN_TIMEOUT_SECONDS),
+                    timeout_seconds=max(
+                        int(item.timeout_seconds or _LLM_DEFAULT_TIMEOUT_SECONDS),
+                        _LLM_MIN_TIMEOUT_SECONDS,
+                    ),
                     is_new_session=bool(item.is_new_session),
                     priority=max(int(item.priority), 0),
                 )
@@ -353,24 +389,19 @@ class LlmPromptTemplate:
 
 
 def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
-    strategy_intent_template = """
+    strategy_intent_template = (
+        """
 用户输入：
 {{latest_user_request}}
 
 附件说明：
 {{attachment_context_hint}}
 
-执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；动态上下界滚动接受率必须使用 registered_indicator/rolling_in_range_ratio；跨历史交易会话同一时段桶的 percentile/quantile 必须使用 registered_indicator/session_time_quantile，二者都不得标成通用 rolling_statistics。跨 requirement 公式的每个结构化输入必须保留 producerRequirementId 与 producerOutput，禁止丢失生产者身份，也不得在 Intent 中指定 row_merge 拓扑。被其他 requirement 作为 valueType=feature 消费的布尔 gate 必须是 feature_computation/reusable_boolean；decision_gate 只用于最终开仓决策。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；只有开仓信号及其因果上游依赖是 identity。Risk/EE/Order 一律 quality/allowDegradation=true，已注册设置精确保留，无法物化则披露省略且不得阻断 Workflow。无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
-""".strip()
-    strategy_intent_with_algorithm_template = """
-用户输入：
-{{latest_user_request}}
-
-附件说明：
-{{attachment_context_hint}}
-
-执行 `strategy_intent_spec_contract.json`。先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、数据时间角色、输入输出、状态性、关键性与职责归属。graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` 对应 kind 的规范值，不得自造别名；动态上下界滚动接受率必须使用 registered_indicator/rolling_in_range_ratio；跨历史交易会话同一时段桶的 percentile/quantile 必须使用 registered_indicator/session_time_quantile，二者都不得标成通用 rolling_statistics。跨 requirement 公式的每个结构化输入必须保留 producerRequirementId 与 producerOutput，禁止丢失生产者身份，也不得在 Intent 中指定 row_merge 拓扑。被其他 requirement 作为 valueType=feature 消费的布尔 gate 必须是 feature_computation/reusable_boolean；decision_gate 只用于最终开仓决策。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 requirement，不得输出 source_defined_* prose bundle；只有开仓信号及其因果上游依赖是 identity。Risk/EE/Order 一律 quality/allowDegradation=true，已注册设置精确保留，无法物化则披露省略且不得阻断 Workflow。无滞回/保持期的当前行 k-of-n 投票不得误写成 `rule_labeled_state`。新闻/财报/经济日历等未注册外部输入必须标为 external_unregistered；仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，但以外部事件为实际 alpha trigger 时仍是 identity。不得因为来源同时描述 indicator、reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 `dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。
-""".strip()
+执行 `strategy_intent_spec_contract.json`。"""
+        + _STRATEGY_INTENT_OPERATION_INSTRUCTION
+        + "该附件是生成规则、约束和输出格式的唯一权威来源。"
+    ).strip()
+    strategy_intent_with_algorithm_template = strategy_intent_template
     workflow_generation_template = """
 用户输入：
 {{latest_user_request}}
@@ -378,8 +409,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json`。`strategy_intent.json` 是策略事实，`semantic_binding_plan.json` 是绑定事实；不得重选节点、扩大语义、修改状态或重判重要性，只执行 plan，并逐项实例化和复用 plan.materializationSteps。无法实例化时返回单一有界的 `workflow_binding_materialization_inconsistent`。合同附件是 Workflow 规格与输出格式的唯一权威；其他附件只提供任务事实。
-无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；changeSummary 不能替代 summary。成功时逐项说明 EXACT、等价替代、降级或舍弃，失败时说明阻塞原因。
+执行 `workflow_generation_context.json`。立即且仅返回一个符合 `operationContract.response` 的有效 JSON 对象；禁止输出计划、状态说明、前言、Markdown 或工具调用文字。返回前必须先检查 JSON 可解析；表达式是 JSON 字符串，其中的 DSL 字符串字面量必须使用单引号（如 `input.time >= '09:40'`），禁止嵌入未转义双引号。只生成 Core Graph，并严格实例化 `bindingProjection` 与共享 `materializationSteps`；不得重选节点、扩大语义、修改状态或重判重要性。只使用附件中选定的 `nodeContracts` 与 `computationContracts`，不得引用未附加的节点或旧格式。不要输出 `runtimeSpecs` 或 `simulationSpec`；服务端会根据 `strategyProfile` 自动选择并物化 Risk/EE/Order 模板。成功或失败均输出非空顶层 `summary`；无法实例化时只返回一个有界错误。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -389,6 +419,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 {{attachment_context_hint}}
 
 执行 `workflow_spec_contract.json` 定义的 operation。若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑，并逐项实例化或保留 plan.materializationSteps 的共享步骤；不得重新按需求名词选择节点、拆分共享步骤或扩大节点语义。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+除非本轮明确编辑 Runtime 设置，否则原样保留已物化的 `runtimeSpecs`、`simulationSpec` 和 `runtimeTemplateSelection`，不得用 Profile 默认值覆盖用户自定义设置。
 """.strip()
     workflow_repair_template = """
 用户输入：
@@ -398,6 +429,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 {{attachment_context_hint}}
 
 执行 `workflow_spec_contract.json` 定义的 operation。修复必须保持现有语义绑定以及 semantic_binding_plan.v2 materializationSteps 的共享拓扑；如果修复需要改变策略语义、binding status 或重新规划共享步骤，返回 `binding_recompile_required`，不得自行重选节点。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
+验证修复不得改写已物化的 `runtimeSpecs`、`simulationSpec` 和 `runtimeTemplateSelection`，除非对应验证错误的 path 明确位于该 Runtime Spec 内。
 """.strip()
     research_evaluation_markdown_en_template = """
 Analyze the strategy in the attachments, and evaluate its feasibility and potential performance.
@@ -607,7 +639,7 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             name="Strategy Studio Workflow Generation Default",
             template=workflow_generation_template,
             description="Generate a Strategy Studio workflow with canonical runtime contracts.",
-            output_schema_hint="Defined by workflow_spec_contract.json.",
+            output_schema_hint="Defined by workflow_generation_context.json.",
         ),
         LlmPromptTemplate(
             id="agents-strategy-studio-v2-workflow-revision-default",
@@ -661,7 +693,7 @@ confidenceScore must be between 0 and 1. Include a strategyComments item only fo
             name="Strategy Research Workflow Compatibility Alias",
             template=research_workflow_template,
             description="Compatibility alias for the canonical Strategy Studio Workflow generation prompt.",
-            output_schema_hint="Defined by workflow_spec_contract.json.",
+            output_schema_hint="Defined by workflow_generation_context.json.",
         ),
         LlmPromptTemplate(
             id="strategy-backtest-evaluation-default",
@@ -746,7 +778,10 @@ class LlmProviderRateLimitError(RuntimeError):
         retry_after: int | None = None,
         retry_at: str | None = None,
     ) -> None:
-        parts = [message.strip() or "AI provider rate limited", "error_code=AI_PROVIDER_RATE_LIMITED"]
+        parts = [
+            message.strip() or "AI provider rate limited",
+            "error_code=AI_PROVIDER_RATE_LIMITED",
+        ]
         if provider:
             parts.append(f"provider={provider}")
         if retry_after is not None:
@@ -846,8 +881,7 @@ class _LlmRunTimeoutError(RuntimeError):
 
     def __init__(self, timeout_seconds: int) -> None:
         super().__init__(
-            f"LLM run timed out after {timeout_seconds} seconds; "
-            "error_code=LLM_RUN_TIMEOUT"
+            f"LLM run timed out after {timeout_seconds} seconds; " "error_code=LLM_RUN_TIMEOUT"
         )
         self.timeout_seconds = timeout_seconds
 
@@ -880,7 +914,10 @@ class LlmProviderConfigRepository(BaseRepository):
             "SELECT updated_at FROM config WHERE config_key = ?",
             (_DB_PROVIDER_CONFIG_KEY,),
         )
-        return _normalize_config_timestamp(row.get("updated_at") if row else None) or datetime.now(UTC).isoformat()
+        return (
+            _normalize_config_timestamp(row.get("updated_at") if row else None)
+            or datetime.now(UTC).isoformat()
+        )
 
 
 class LlmPromptTemplateRepository(BaseRepository):
@@ -896,7 +933,9 @@ class LlmPromptTemplateRepository(BaseRepository):
         templates: list[LlmPromptTemplate] = []
         if isinstance(raw_templates, Sequence):
             for item in raw_templates:
-                candidate = LlmPromptTemplate.from_payload(item if isinstance(item, Mapping) else None)
+                candidate = LlmPromptTemplate.from_payload(
+                    item if isinstance(item, Mapping) else None
+                )
                 if candidate is not None:
                     templates.append(candidate)
         return templates, _normalize_config_timestamp(row.get("updated_at"))
@@ -920,7 +959,10 @@ class LlmPromptTemplateRepository(BaseRepository):
             "SELECT updated_at FROM config WHERE config_key = ?",
             (_DB_TEMPLATE_CONFIG_KEY,),
         )
-        return _normalize_config_timestamp(row.get("updated_at") if row else None) or datetime.now(UTC).isoformat()
+        return (
+            _normalize_config_timestamp(row.get("updated_at") if row else None)
+            or datetime.now(UTC).isoformat()
+        )
 
 
 class LlmProviderConfigStore:
@@ -932,7 +974,9 @@ class LlmProviderConfigStore:
     ) -> None:
         self._path = path
         self._repository = repository
-        self._registry = LlmProviderRegistry(providers=(LlmProviderConfig(),), active_provider_id="web-ai")
+        self._registry = LlmProviderRegistry(
+            providers=(LlmProviderConfig(),), active_provider_id="web-ai"
+        )
         self._updated_at: str | None = None
 
     @property
@@ -1007,7 +1051,9 @@ class LlmProviderConfigStore:
             active_provider_id = providers[0].provider_id if providers else None
         return await self.save_provider_registry(providers, active_provider_id=active_provider_id)
 
-    async def save_failover_policy(self, policy: LlmFailoverPolicy) -> tuple[LlmFailoverPolicy, str]:
+    async def save_failover_policy(
+        self, policy: LlmFailoverPolicy
+    ) -> tuple[LlmFailoverPolicy, str]:
         registry = self._registry.normalized()
         self._registry = LlmProviderRegistry(
             providers=registry.providers,
@@ -1060,7 +1106,10 @@ class LlmProviderConfigStore:
     def _registry_to_payload(self) -> dict[str, Any]:
         registry = self._registry.normalized()
         active = registry.active_provider_id or registry.providers[0].provider_id
-        active_provider = next((item for item in registry.providers if item.provider_id == active), registry.providers[0])
+        active_provider = next(
+            (item for item in registry.providers if item.provider_id == active),
+            registry.providers[0],
+        )
         return {
             "providers": [item.to_payload() for item in registry.providers],
             "activeProviderId": active,
@@ -1070,10 +1119,14 @@ class LlmProviderConfigStore:
 
     def _registry_from_payload(self, payload: Mapping[str, Any] | None) -> LlmProviderRegistry:
         if not isinstance(payload, Mapping):
-            return LlmProviderRegistry(providers=(LlmProviderConfig(),), active_provider_id="web-ai")
+            return LlmProviderRegistry(
+                providers=(LlmProviderConfig(),), active_provider_id="web-ai"
+            )
         raw_providers = payload.get("providers")
         providers: list[LlmProviderConfig] = []
-        if isinstance(raw_providers, Sequence) and not isinstance(raw_providers, (str, bytes, bytearray)):
+        if isinstance(raw_providers, Sequence) and not isinstance(
+            raw_providers, (str, bytes, bytearray)
+        ):
             for index, item in enumerate(raw_providers):
                 if isinstance(item, Mapping):
                     provider = LlmProviderConfig.from_payload(item)
@@ -1082,13 +1135,21 @@ class LlmProviderConfigStore:
                     providers.append(provider)
         if not providers:
             config_payload = payload.get("config", payload)
-            providers = [LlmProviderConfig.from_payload(config_payload if isinstance(config_payload, Mapping) else None)]
-        active_provider_id = _string_or_none(payload.get("activeProviderId", payload.get("active_provider_id")))
+            providers = [
+                LlmProviderConfig.from_payload(
+                    config_payload if isinstance(config_payload, Mapping) else None
+                )
+            ]
+        active_provider_id = _string_or_none(
+            payload.get("activeProviderId", payload.get("active_provider_id"))
+        )
         return LlmProviderRegistry(
             providers=tuple(providers),
             active_provider_id=active_provider_id,
             failover_policy=LlmFailoverPolicy.from_payload(
-                payload.get("failoverPolicy") if isinstance(payload.get("failoverPolicy"), Mapping) else None
+                payload.get("failoverPolicy")
+                if isinstance(payload.get("failoverPolicy"), Mapping)
+                else None
             ),
         ).normalized()
 
@@ -1128,7 +1189,9 @@ class LlmPromptTemplateStore:
         self._templates = self._merge_builtin_templates([])
         self._updated_at = await self._repository.save(self._templates)
 
-    def find_template(self, module: str, template_id: str | None = None) -> LlmPromptTemplate | None:
+    def find_template(
+        self, module: str, template_id: str | None = None
+    ) -> LlmPromptTemplate | None:
         normalized_module = (module or "").strip().lower()
         if not normalized_module:
             return None
@@ -1161,7 +1224,9 @@ class LlmPromptTemplateStore:
         if self._repository is not None:
             loaded = await self._repository.load()
             if loaded is not None and loaded[0]:
-                self._templates = self._merge_builtin_templates(self._normalize_templates(list(loaded[0])))
+                self._templates = self._merge_builtin_templates(
+                    self._normalize_templates(list(loaded[0]))
+                )
                 self._updated_at = loaded[1]
                 return
             self._templates = self._merge_builtin_templates([])
@@ -1209,7 +1274,6 @@ class LlmPromptTemplateStore:
                 # contract for Agent, Audit, Research, or Simulation optimization.
                 merged[existing_index] = item
         return merged
-
 
 
 class LlmLogStore:
@@ -1269,9 +1333,7 @@ class LlmLogStore:
     ) -> list[LlmLogEntry]:
         entries = self._load_entries()
         if day is not None:
-            entries = [
-                entry for entry in entries if entry.timestamp.astimezone().date() == day
-            ]
+            entries = [entry for entry in entries if entry.timestamp.astimezone().date() == day]
         if module:
             normalized = module.strip().lower()
             entries = [entry for entry in entries if entry.module.lower() == normalized]
@@ -1308,7 +1370,8 @@ class LlmLogStore:
         entries = [
             entry
             for entry in self._load_entries()
-            if entry.request_id and any(entry.request_id.startswith(prefix) for prefix in normalized_prefixes)
+            if entry.request_id
+            and any(entry.request_id.startswith(prefix) for prefix in normalized_prefixes)
         ]
         return entries[: max(limit, 1)]
 
@@ -1427,13 +1490,9 @@ class LlmService:
         # max_attempts limits requests to each provider; only the failover
         # policy controls whether later providers remain eligible.
         candidates = self._eligible_provider_candidates(policy)
-        run_timeout_seconds = (
-            max(1, int(timeout_seconds)) if timeout_seconds is not None else None
-        )
+        run_timeout_seconds = max(1, int(timeout_seconds)) if timeout_seconds is not None else None
         run_deadline = (
-            time.perf_counter() + run_timeout_seconds
-            if run_timeout_seconds is not None
-            else None
+            time.perf_counter() + run_timeout_seconds if run_timeout_seconds is not None else None
         )
         if not candidates:
             await self._notify_all_providers_unavailable(
@@ -1525,7 +1584,8 @@ class LlmService:
                             raise RuntimeError("LLM URL is not configured")
                         continuation_matches = (
                             isinstance(continuation, Mapping)
-                            and str(continuation.get("providerId") or "") == selected_config.provider_id
+                            and str(continuation.get("providerId") or "")
+                            == selected_config.provider_id
                             and str(continuation.get("model") or "") == selected_config.model
                         )
                         reuse_session = continuation_matches and (
@@ -1539,7 +1599,10 @@ class LlmService:
                                 and self._web_ai_continuation_key == continuation_key
                             )
                         )
-                        if not _is_openai_compatible_provider(selected_config.provider) and not reuse_session:
+                        if (
+                            not _is_openai_compatible_provider(selected_config.provider)
+                            and not reuse_session
+                        ):
                             self._web_ai_continuation_key = None
                         attempt_reuse_session = reuse_session and (
                             attempt == 1
@@ -1574,20 +1637,20 @@ class LlmService:
                                     timeout=remaining_seconds,
                                 )
                             except TimeoutError as exc:
-                                raise _LlmRunTimeoutError(
-                                    run_timeout_seconds or 1
-                                ) from exc
+                                raise _LlmRunTimeoutError(run_timeout_seconds or 1) from exc
                         if isinstance(completion, tuple):
                             response_text, upstream_token_usage = completion
                         else:
                             response_text = str(completion)
                             upstream_token_usage = getattr(completion, "token_usage", None)
                         upstream_response_id = getattr(completion, "response_id", None)
-                        provider_attempts.append({
-                            "providerId": selected_config.provider_id,
-                            "attempt": attempt,
-                            "ok": True,
-                        })
+                        provider_attempts.append(
+                            {
+                                "providerId": selected_config.provider_id,
+                                "attempt": attempt,
+                                "ok": True,
+                            }
+                        )
                         recovered = state.status in {"open", "half_open", "quota_exhausted"}
                         self._mark_provider_success(selected_config.provider_id)
                         self._effective_provider_id = selected_config.provider_id
@@ -1612,7 +1675,10 @@ class LlmService:
                                     error=None,
                                     reason="preferred_provider_restored",
                                 )
-                        if failed_provider is not None and failed_provider.provider_id != selected_config.provider_id:
+                        if (
+                            failed_provider is not None
+                            and failed_provider.provider_id != selected_config.provider_id
+                        ):
                             await self._notify_provider_failover(
                                 module=module,
                                 request_id=request_id,
@@ -1625,14 +1691,16 @@ class LlmService:
                     except Exception as exc:  # noqa: BLE001
                         last_provider_error = exc
                         decision = _classify_llm_failure(exc)
-                        provider_attempts.append({
-                            "providerId": selected_config.provider_id,
-                            "attempt": attempt,
-                            "ok": False,
-                            "reason": decision.reason,
-                            "statusCode": _upstream_http_status_code(exc),
-                            "error": str(exc).strip() or exc.__class__.__name__,
-                        })
+                        provider_attempts.append(
+                            {
+                                "providerId": selected_config.provider_id,
+                                "attempt": attempt,
+                                "ok": False,
+                                "reason": decision.reason,
+                                "statusCode": _upstream_http_status_code(exc),
+                                "error": str(exc).strip() or exc.__class__.__name__,
+                            }
+                        )
                         if decision.retry_same_provider and attempt < attempt_limit:
                             await asyncio.sleep(_llm_request_retry_delay(exc, attempt=attempt))
                             continue
@@ -1819,7 +1887,12 @@ class LlmService:
                 else min(previous * 2, policy.max_cooldown_seconds)
             )
             state.status = "open"
-        state.cooldown_seconds = min(max(int(cooldown), 1), policy.max_cooldown_seconds if decision.reason != "quota_exhausted" else max(int(cooldown), 1))
+        state.cooldown_seconds = min(
+            max(int(cooldown), 1),
+            policy.max_cooldown_seconds
+            if decision.reason != "quota_exhausted"
+            else max(int(cooldown), 1),
+        )
         state.open_until = time.time() + state.cooldown_seconds
 
     async def _notify_provider_event(
@@ -1903,7 +1976,10 @@ class LlmService:
                 ),
                 None,
             ),
-            reason=self._provider_states.get(failed.provider_id, _LlmProviderRuntimeState()).failure_reason or "unknown",
+            reason=self._provider_states.get(
+                failed.provider_id, _LlmProviderRuntimeState()
+            ).failure_reason
+            or "unknown",
             extra={
                 "fromProviderId": failed.provider_id,
                 "fromProviderName": failed.name,
@@ -1931,7 +2007,9 @@ class LlmService:
                 "model": item.model,
                 "priority": item.priority,
                 "enabled": item.enabled,
-                **self._provider_states.get(item.provider_id, _LlmProviderRuntimeState()).to_payload(
+                **self._provider_states.get(
+                    item.provider_id, _LlmProviderRuntimeState()
+                ).to_payload(
                     provider_id=item.provider_id,
                     effective=False,
                 ),
@@ -1998,9 +2076,7 @@ class LlmService:
                             "ok": True,
                             "status_code": 200,
                             "url": candidate_url,
-                            "message": _extract_health_message(payload)
-                            or raw_text
-                            or "HTTP 200",
+                            "message": _extract_health_message(payload) or raw_text or "HTTP 200",
                             "payload": payload if payload is not None else raw_text or None,
                         }
             assert last_response is not None
@@ -2104,9 +2180,10 @@ def _default_prompt_language() -> str:
 
 def _resolve_prompt_language(variables: Mapping[str, Any] | None = None) -> str:
     values = variables or {}
-    return normalize_language(
-        values.get("user_language") or values.get("language")
-    ) or _default_prompt_language()
+    return (
+        normalize_language(values.get("user_language") or values.get("language"))
+        or _default_prompt_language()
+    )
 
 
 def apply_prompt_language_instruction(prompt: str, variables: Mapping[str, Any]) -> str:
@@ -2131,8 +2208,7 @@ def apply_attachment_governed_prompt(
 
     normalized_module = str(module or "").strip().lower()
     if normalized_module not in (
-        _ATTACHMENT_GOVERNED_WORKFLOW_MODULES
-        | _ATTACHMENT_GOVERNED_INTENT_MODULES
+        _ATTACHMENT_GOVERNED_WORKFLOW_MODULES | _ATTACHMENT_GOVERNED_INTENT_MODULES
     ):
         return prompt
     values = variables or {}
@@ -2141,64 +2217,55 @@ def apply_attachment_governed_prompt(
     contract_name = (
         "strategy_intent_spec_contract.json"
         if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES
+        else "workflow_generation_context.json"
+        if normalized_module
+        in {
+            "agents_strategy_studio_v2_workflow_generation",
+            "strategy_research_workflow",
+        }
         else "workflow_spec_contract.json"
     )
     if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES:
-        operation_instruction = (
-            "先逐条保留来源已经明确定义的 entry、exit 与 risk 规则，再抽取其他策略语义需求、"
-            "数据时间角色、输入输出、状态性、关键性与职责归属；不得因为来源同时描述 indicator、"
-            "reference location 或 context 就把已有交易规则误判为缺失，也不得补写替代交易规则；"
-            "不得把节点名称或推荐拓扑当成策略身份。`strategy_intent.v4` 的 `workflow` 只能包含 "
-            "`dataSources`；`semanticRequirements`、`runtimeSpecs`、`externalRequirements`、"
-            "`implementationPreferences`、`supportSummary` 和 `notes` 必须是顶层字段。"
-            "graph requirement 的 `behavior.mode` 必须使用 `strategy_semantic_capability_catalog.json` "
-            "对应 kind 的规范值，不得自造别名；无滞回/保持期的当前行 k-of-n 投票不得误写成 "
-            "`rule_labeled_state`。Risk/Exit/Order/Simulation 必须按 registry canonical mode 拆成一条 rule 一个 "
-            "requirement，不得输出 source_defined_* prose bundle；只有开仓信号及其因果上游依赖是 identity；"
-            "Risk/EE/Order 一律 quality/allowDegradation=true，已注册设置精确保留，无法物化则披露省略且不得阻断 Workflow；"
-            "被其他 requirement 作为 valueType=feature 消费的布尔 gate 必须是 feature_computation/reusable_boolean，"
-            "decision_gate 只用于最终开仓决策；"
-            "新闻/财报/经济日历等未注册外部输入"
-            "必须标为 external_unregistered，仅用于避开开仓的 blackout/辅助保护是 quality 且允许省略，"
-            "但以外部事件为实际 alpha trigger 时仍是 identity。动态上下界滚动接受率必须使用 "
-            "registered_indicator/rolling_in_range_ratio；跨历史交易会话同一时段桶的 percentile/quantile "
-            "必须使用 registered_indicator/session_time_quantile，二者都不得标为通用 rolling_statistics；跨 requirement "
-            "公式的每个结构化输入必须保留 producerRequirementId 与 producerOutput，不得在 Intent 中指定 "
-            "row_merge 或其他物化拓扑。"
-        )
+        operation_instruction = _STRATEGY_INTENT_OPERATION_INSTRUCTION
     elif normalized_module in {
         "agents_strategy_studio_v2_workflow_generation",
         "strategy_research_workflow",
     }:
         operation_instruction = (
-            "`strategy_intent.json` 是策略事实，`semantic_binding_plan.json`（存在时）是已解析的能力与节点绑定事实；"
-            "不得重新按需求名词选择节点、扩大节点语义、修改绑定状态或自行重判 requirement 重要性；"
-            "只实现 EXACT/SUBSTITUTED_EQUIVALENT/声明过的 DEGRADED，只省略 OMITTED；若 resolved binding "
-            "与规范 materialization contract 矛盾，返回一次有界的 workflow_binding_materialization_inconsistent。"
-            "semantic_binding_plan.v2 中每个 materializationSteps 条目都必须实例化并按 step 共享，禁止把跨路径依赖重新直连到 bars-only 节点。"
+            "立即且仅返回一个符合 operationContract.response 的 JSON 对象；禁止输出计划、状态说明、前言、Markdown 或工具调用文字。"
+            "返回前必须检查 JSON 可解析；表达式是 JSON 字符串，其中 DSL 字符串字面量必须使用单引号（如 input.time >= '09:40'），禁止嵌入未转义双引号。"
+            "只生成 Core Graph；严格执行 bindingProjection 与 materializationSteps，不得重选节点、扩大语义或重判重要性。"
+            "只使用附件 selected node/computation contracts，禁止引用未附加合同或旧格式。不要输出 runtimeSpecs 或"
+            "simulationSpec；它们由服务端按 strategyProfile 确定性选择模板并物化。"
         )
     elif normalized_module == "agents_strategy_studio_v2_workflow_revision":
         operation_instruction = (
             "若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑；"
             "逐项实例化或保留 semantic_binding_plan.v2 materializationSteps 的共享步骤；"
             "不得重新按需求名词选择节点、拆分共享步骤或扩大节点语义。"
+            "除非本轮明确编辑 Runtime 设置，否则原样保留 runtimeSpecs、simulationSpec 和"
+            "runtimeTemplateSelection，不得以 Profile 默认值覆盖用户自定义设置。"
         )
     else:
         operation_instruction = (
             "修复必须保持现有语义绑定以及 semantic_binding_plan.v2 materializationSteps 的共享拓扑；"
             "如果修复需要改变策略语义、binding status 或重新规划共享步骤，"
             "返回 `binding_recompile_required`，不得自行重选节点。"
+            "不得改写 runtimeSpecs、simulationSpec 或 runtimeTemplateSelection，"
+            "除非对应 validation error 的 path 明确位于该 Runtime Spec 内。"
         )
+    risk_v3_instruction = ""
     return (
         f"用户输入：\n{user_input}\n\n"
         f"附件说明：\n{attachment_hint}\n\n"
-        f"执行 `{contract_name}`。{operation_instruction}"
+        f"执行 `{contract_name}`。{operation_instruction}{risk_v3_instruction}"
         "该附件是生成规则、约束和输出格式的唯一权威来源；其他附件只提供任务事实与能力事实。"
         + (
-            "无论成功或失败，都必须按附件的 summaryContract 输出非空顶层字符串字段 summary；"
+            "无论成功或失败，都必须按附件的 operationContract.response 输出非空顶层字符串字段 summary；"
             "changeSummary 不能替代 summary；"
             "成功时逐项说明 EXACT、等价替代、降级或舍弃，失败时说明阻塞原因。"
-            if normalized_module in {
+            if normalized_module
+            in {
                 "agents_strategy_studio_v2_workflow_generation",
                 "strategy_research_workflow",
             }
@@ -2264,9 +2331,7 @@ def extract_json_payload(text: str | None) -> Any:
     decoder = json.JSONDecoder(strict=False)
     candidate_offsets = [0]
     candidate_offsets.extend(
-        index
-        for index, character in enumerate(raw)
-        if index > 0 and character in "{["
+        index for index, character in enumerate(raw) if index > 0 and character in "{["
     )
     for offset in candidate_offsets:
         try:
@@ -2286,7 +2351,9 @@ def extract_json_payload(text: str | None) -> Any:
 
 
 def resolve_llm_provider_config_path(path_value: str | None = None) -> Path:
-    candidate = path_value or os.environ.get("LLM_PROVIDER_CONFIG_PATH") or "data/llm_provider_config.json"
+    candidate = (
+        path_value or os.environ.get("LLM_PROVIDER_CONFIG_PATH") or "data/llm_provider_config.json"
+    )
     path = Path(candidate)
     if not path.is_absolute():
         path = Path(__file__).resolve().parents[2] / path
@@ -2294,7 +2361,11 @@ def resolve_llm_provider_config_path(path_value: str | None = None) -> Path:
 
 
 def resolve_llm_prompt_templates_path(path_value: str | None = None) -> Path:
-    candidate = path_value or os.environ.get("LLM_PROMPT_TEMPLATES_PATH") or "data/llm_prompt_templates.json"
+    candidate = (
+        path_value
+        or os.environ.get("LLM_PROMPT_TEMPLATES_PATH")
+        or "data/llm_prompt_templates.json"
+    )
     path = Path(candidate)
     if not path.is_absolute():
         path = Path(__file__).resolve().parents[2] / path
@@ -2310,7 +2381,6 @@ def resolve_llm_log_path(path_value: str | None = None) -> Path:
     if not path.is_absolute():
         path = Path.cwd() / path
     return path
-
 
 
 async def _request_chat_completion(
@@ -2448,7 +2518,9 @@ async def _request_chat_completion_once(
     # slow model response into a synthetic failure at the transport layer.
     async with httpx.AsyncClient(timeout=None, http2=False, limits=limits) as client:
         try:
-            async with client.stream("POST", target_url, headers=headers, json=request_payload) as response:
+            async with client.stream(
+                "POST", target_url, headers=headers, json=request_payload
+            ) as response:
                 if response.status_code == 429:
                     body = await response.aread()
                     payload = _safe_parse_json(body.decode("utf-8", errors="replace"))
@@ -2456,7 +2528,9 @@ async def _request_chat_completion_once(
                 if response.status_code == 503:
                     body = await response.aread()
                     payload = _safe_parse_json(body.decode("utf-8", errors="replace"))
-                    unavailable_error = _provider_unavailable_error_from_payload(payload, response=response)
+                    unavailable_error = _provider_unavailable_error_from_payload(
+                        payload, response=response
+                    )
                     if unavailable_error is not None:
                         raise unavailable_error
                 response.raise_for_status()
@@ -2503,7 +2577,11 @@ async def _request_chat_completion_once(
             stream_error = holder["value"]
         if not chunks and raw_text and not parsed_any:
             chunks.append(raw_text)
-    result = full_content_holder["value"] if isinstance(full_content_holder["value"], str) else "".join(chunks).strip()
+    result = (
+        full_content_holder["value"]
+        if isinstance(full_content_holder["value"], str)
+        else "".join(chunks).strip()
+    )
     if not result and stream_error:
         raise RuntimeError(stream_error)
     return result, _normalize_token_usage(usage_holder)
@@ -2522,12 +2600,18 @@ async def _request_openai_response_once(
         path = path[: -len("/chat/completions")]
     elif path.endswith("/responses"):
         path = path[: -len("/responses")]
-    target_url = urlunsplit((parsed.scheme, parsed.netloc, f"{path or '/v1'}/responses", parsed.query, parsed.fragment))
+    target_url = urlunsplit(
+        (parsed.scheme, parsed.netloc, f"{path or '/v1'}/responses", parsed.query, parsed.fragment)
+    )
     content = prompt
     attachment_text = _render_openai_compatible_attachments(attachments)
     if attachment_text:
         content = f"{content.rstrip()}\n\n{attachment_text}"
-    payload: dict[str, Any] = {"model": config.model or "gpt-4o-mini", "input": content, "store": True}
+    payload: dict[str, Any] = {
+        "model": config.model or "gpt-4o-mini",
+        "input": content,
+        "store": True,
+    }
     if previous_response_id:
         payload["previous_response_id"] = previous_response_id
     headers = _build_upstream_headers(token=config.token)
@@ -2559,7 +2643,9 @@ async def _request_openai_response_once(
     return text, normalized_usage, str(data.get("id") or "") or None
 
 
-def _rate_limit_error_from_payload(payload: Any, *, response: httpx.Response | None = None) -> LlmProviderRateLimitError:
+def _rate_limit_error_from_payload(
+    payload: Any, *, response: httpx.Response | None = None
+) -> LlmProviderRateLimitError:
     data = payload if isinstance(payload, Mapping) else {}
     retry_after = _retry_after_from_payload(data, response=response)
     message = str(data.get("detail") or data.get("error") or "AI provider rate limited")
@@ -2722,10 +2808,14 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
     )
 
 
-def _retry_after_from_payload(data: Mapping[str, Any], *, response: httpx.Response | None = None) -> int | None:
+def _retry_after_from_payload(
+    data: Mapping[str, Any], *, response: httpx.Response | None = None
+) -> int | None:
     headers = getattr(response, "headers", {}) if response is not None else {}
     retry_after_header = headers.get("Retry-After") if headers is not None else None
-    retry_raw = data.get("recommended_wait_seconds") or data.get("retry_after") or retry_after_header
+    retry_raw = (
+        data.get("recommended_wait_seconds") or data.get("retry_after") or retry_after_header
+    )
     try:
         return int(float(str(retry_raw))) if retry_raw is not None else None
     except (TypeError, ValueError):
@@ -2817,9 +2907,7 @@ def _consume_stream_value(
         error_text = value.get("error")
         if isinstance(error_text, str) and error_text.strip():
             if value.get("error_code") == "AI_PROVIDER_RATE_LIMITED":
-                stream_error_holder["value"] = str(
-                    _rate_limit_error_from_payload(value)
-                )
+                stream_error_holder["value"] = str(_rate_limit_error_from_payload(value))
             else:
                 stream_error_holder["value"] = error_text.strip()
             return
@@ -3004,7 +3092,9 @@ def _build_chat_request_payload(
         return payload
     if attachments:
         message["attachments"] = [dict(item) for item in attachments]
-    payload["is_new_session"] = bool(config.is_new_session if is_new_session is None else is_new_session)
+    payload["is_new_session"] = bool(
+        config.is_new_session if is_new_session is None else is_new_session
+    )
     return payload
 
 
@@ -3141,8 +3231,6 @@ def _parse_json_value_sequence(text: str) -> list[Any]:
     return values
 
 
-
-
 def _extract_health_message(payload: Any) -> str | None:
     if isinstance(payload, Mapping):
         for key in ("message", "detail", "error", "status"):
@@ -3229,11 +3317,11 @@ def _extract_attachments_from_variables(
 def _summarize_request_variables(variables: Mapping[str, Any]) -> dict[str, Any]:
     summarized: dict[str, Any] = {}
     raw_files = variables.get("files")
-    attached_names = {
-        str(item.get("name") or "").strip()
-        for item in raw_files
-        if isinstance(item, Mapping)
-    } if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes, bytearray)) else set()
+    attached_names = (
+        {str(item.get("name") or "").strip() for item in raw_files if isinstance(item, Mapping)}
+        if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes, bytearray))
+        else set()
+    )
     attachment_backed_keys = {
         "news": "news.csv",
         "market_data": "market_data.csv",
@@ -3370,7 +3458,9 @@ def _estimate_token_usage(prompt: str | None, response_text: str | None) -> dict
 def _merge_token_usage(usage_holder: dict[str, int], payload: Mapping[str, Any]) -> None:
     usage = payload.get("usage")
     source = usage if isinstance(usage, Mapping) else payload
-    prompt_tokens = _usage_int(source, "promptTokens", "prompt_tokens", "inputTokens", "input_tokens")
+    prompt_tokens = _usage_int(
+        source, "promptTokens", "prompt_tokens", "inputTokens", "input_tokens"
+    )
     completion_tokens = _usage_int(
         source,
         "completionTokens",

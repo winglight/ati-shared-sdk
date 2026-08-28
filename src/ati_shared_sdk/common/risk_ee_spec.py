@@ -120,6 +120,14 @@ STRATEGY_RISK_RULE_CONTRACTS: dict[str, dict[str, Any]] = {
         "params": {"maxRiskPerTrade": 100},
         "requiredParam": "maxRiskPerTrade",
     },
+    "max_open_positions": {
+        "displayName": "No pyramid",
+        "group": "position",
+        "subjectScope": "position_group",
+        "phase": "pre_trade",
+        "params": {"maxOpenPositions": 1},
+        "requiredParam": "maxOpenPositions",
+    },
     "max_symbol_position": {
         "group": "position",
         "subjectScope": "position_group",
@@ -308,6 +316,14 @@ def normalize_strategy_risk_rule_params(
             "value",
         ):
             values.pop(alias, None)
+    elif rule_type == "max_open_positions":
+        if values.get("maxOpenPositions") is None:
+            values["maxOpenPositions"] = values.get(
+                "max_open_positions",
+                values.get("value"),
+            )
+        values.pop("max_open_positions", None)
+        values.pop("value", None)
     elif rule_type == "max_unrealized_loss":
         if values.get("maxUnrealizedLoss") is None:
             values["maxUnrealizedLoss"] = values.get(
@@ -555,9 +571,30 @@ def get_ee_rule_registry() -> dict[str, dict[str, Any]]:
 def get_ee_requirement_materialization_contract() -> dict[str, Any]:
     """Describe which Strategy Intent EE requirements can become static Runtime Specs."""
 
+    workflow_unsupported_semantics = {
+        "stale_data.freeze_or_exit": {
+            "owner": "asset_exit_policy",
+            "reason": "Asset/session safety semantics are forbidden in strategy-exit-lifecycle.v3.",
+        },
+        "emergency_exit.engine_or_order_error": {
+            "owner": "asset_exit_policy",
+            "reason": "Asset/session safety semantics are forbidden in strategy-exit-lifecycle.v3.",
+        },
+        "emergency_exit.account_risk_intent": {
+            "owner": "asset_exit_policy",
+            "reason": "Asset/session safety semantics are forbidden in strategy-exit-lifecycle.v3.",
+        },
+        "session_close.flatten": {
+            "owner": "asset_exit_policy",
+            "reason": "Session-close flatten belongs to the asset exit policy and is forbidden in strategy-exit-lifecycle.v3.",
+        },
+    }
     return {
-        "contractVersion": "ee_requirement_materialization.v2",
-        "supportedSemantics": sorted(_EE_RULES),
+        "contractVersion": "ee_requirement_materialization.v3",
+        "target": "runtimeSpecs.eeSpec strategy-exit-lifecycle.v3",
+        "registeredSemantics": sorted(_EE_RULES),
+        "supportedSemantics": sorted(set(_EE_RULES) - set(workflow_unsupported_semantics)),
+        "workflowUnsupportedSemantics": workflow_unsupported_semantics,
         "graphProducerInputs": "unsupported",
         "graphProducerInputPolicy": (
             "runtimeSpecs.eeSpec rules are static configuration and cannot consume "
@@ -613,6 +650,16 @@ def ee_requirement_materialization_issue(
     normalized_mode = str(mode or "").strip()
     if normalized_mode not in _EE_RULES:
         return None
+    unsupported = get_ee_requirement_materialization_contract()[
+        "workflowUnsupportedSemantics"
+    ].get(normalized_mode)
+    if isinstance(unsupported, Mapping):
+        return (
+            f"EE behavior `{normalized_mode}` is registered for `{unsupported['owner']}`, but "
+            "cannot be materialized in Workflow runtimeSpecs.eeSpec because "
+            f"{unsupported['reason']} The optional behavior must be disclosed as omitted "
+            "instead of being bound EXACT."
+        )
     for item in inputs or ():
         if isinstance(item, Mapping) and str(item.get("producerRequirementId") or "").strip():
             return (
@@ -736,7 +783,7 @@ def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
 
     Studio's settings catalog and every Workflow generator must describe the
     same rule identifiers, bindings, and parameter names.  Keeping the schema
-    beside the executable registry prevents prompt-only aliases such as
+    beside the executable registry prevents the portfolio-count limit
     ``max_open_positions`` from being mistaken for the single-symbol quantity
     limit ``max_symbol_position``.
     """
@@ -962,7 +1009,7 @@ STRATEGY_RISK_TEMPLATE_REGISTRY: dict[str, StrategyRiskTemplate] = {
         name="Minimal Guardrails",
         description="Basic order, daily trade-count, and single-symbol position limits.",
         category="baseline",
-        enabled_rules=("daily_trade_limit", "max_order_quantity", "max_symbol_position"),
+        enabled_rules=("daily_trade_limit", "max_order_quantity", "max_open_positions", "max_symbol_position"),
         params={},
     ),
     "risk_template.conservative_intraday": StrategyRiskTemplate(
@@ -976,6 +1023,7 @@ STRATEGY_RISK_TEMPLATE_REGISTRY: dict[str, StrategyRiskTemplate] = {
             "daily_trade_limit",
             "max_order_quantity",
             "max_risk_per_trade",
+            "max_open_positions",
             "max_symbol_position",
             "max_position_age",
             "max_unrealized_loss",
@@ -1000,6 +1048,7 @@ STRATEGY_RISK_TEMPLATE_REGISTRY: dict[str, StrategyRiskTemplate] = {
             "daily_trade_limit",
             "max_order_quantity",
             "max_risk_per_trade",
+            "max_open_positions",
             "max_symbol_position",
             "max_position_age",
             "max_unrealized_loss",
@@ -1024,6 +1073,7 @@ STRATEGY_RISK_TEMPLATE_REGISTRY: dict[str, StrategyRiskTemplate] = {
             "daily_trade_limit",
             "max_order_quantity",
             "max_risk_per_trade",
+            "max_open_positions",
             "max_symbol_position",
             "max_position_age",
             "max_unrealized_loss",
@@ -1112,6 +1162,12 @@ def build_minimal_risk_management_spec(
                 }
             ],
             "position": [
+                {
+                    "ruleId": "max_open_positions",
+                    "type": "max_open_positions",
+                    "enabled": True,
+                    "params": {"maxOpenPositions": 1},
+                },
                 {
                     "ruleId": "max_symbol_position",
                     "type": "max_symbol_position",
@@ -1250,6 +1306,72 @@ def build_default_order_spec(
         },
     }
     spec["orderSpecId"] = _spec_identity("order", workflow_id, strategy_id)
+    return spec
+
+
+@dataclass(slots=True, frozen=True)
+class OrderTemplate:
+    template_id: str
+    name: str
+    description: str
+    entry_mode: str
+    exit_mode: str
+    order_style: str
+    max_slippage_ticks: int
+
+
+ORDER_TEMPLATE_REGISTRY: dict[str, OrderTemplate] = {
+    "order_template.market": OrderTemplate(
+        template_id="order_template.market",
+        name="Market",
+        description="Immediate market execution with bounded stale-quote checks.",
+        entry_mode="MARKET",
+        exit_mode="MARKET",
+        order_style="market",
+        max_slippage_ticks=0,
+    ),
+    "order_template.marketable_limit": OrderTemplate(
+        template_id="order_template.marketable_limit",
+        name="Marketable Limit",
+        description="Price-bounded limit execution intended to cross the current quote.",
+        entry_mode="MARKETABLE_LIMIT",
+        exit_mode="MARKETABLE_LIMIT",
+        order_style="marketable_limit",
+        max_slippage_ticks=4,
+    ),
+    "order_template.passive": OrderTemplate(
+        template_id="order_template.passive",
+        name="Passive Limit",
+        description="Non-marketable limit execution for price-sensitive, lower-urgency entries.",
+        entry_mode="PASSIVE",
+        exit_mode="MARKETABLE_LIMIT",
+        order_style="passive",
+        max_slippage_ticks=2,
+    ),
+}
+
+
+def get_order_template_registry() -> dict[str, OrderTemplate]:
+    return dict(ORDER_TEMPLATE_REGISTRY)
+
+
+def build_order_template(
+    template_id: str,
+    *,
+    workflow_id: str | None = None,
+    strategy_id: str | None = None,
+) -> dict[str, Any]:
+    normalized_template_id = str(template_id or "").strip()
+    try:
+        template = ORDER_TEMPLATE_REGISTRY[normalized_template_id]
+    except KeyError as exc:
+        raise KeyError(f"unknown order template: {template_id}") from exc
+    spec = build_default_order_spec(workflow_id=workflow_id, strategy_id=strategy_id)
+    spec["templateId"] = template.template_id
+    spec["defaults"]["orderType"] = template.order_style
+    spec["entry"]["mode"] = template.entry_mode
+    spec["exit"]["mode"] = template.exit_mode
+    spec["riskGuards"]["maxSlippageTicks"] = template.max_slippage_ticks
     return spec
 
 

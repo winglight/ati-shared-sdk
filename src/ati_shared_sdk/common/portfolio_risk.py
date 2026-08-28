@@ -217,10 +217,9 @@ LEGACY_RISK_RULE_CANDIDATES: dict[
     "stale_quote_reject": (("asset", "order_intent"), ("pre_trade",)),
     "limit_price_band": (("order_intent",), ("pre_trade",)),
     "daily_max_loss": (("account_portfolio",), ("continuous",)),
-    "max_open_positions": (
-        ("strategy_portfolio", "account_portfolio"),
-        ("pre_trade", "continuous"),
-    ),
+    # This is the strategy-owned no-pyramid gate. It is intentionally distinct
+    # from account-wide concurrent-position policies and symbol quantity caps.
+    "max_open_positions": (("position_group",), ("pre_trade",)),
     "max_symbol_position": (("position_group",), ("pre_trade", "continuous")),
     "reduce_on_risk_score": (("strategy_portfolio", "position_group"), ("continuous", "exit")),
     "max_unrealized_loss": (("position_group",), ("continuous", "exit")),
