@@ -5,6 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from ati_shared_sdk.common.risk_ee_spec import (
+    ee_requirement_materialization_issue,
+    get_ee_requirement_materialization_contract,
+)
 from ati_shared_sdk.llm.service import (
     LlmPromptTemplateStore,
     _builtin_prompt_templates,
@@ -12,6 +16,33 @@ from ati_shared_sdk.llm.service import (
     apply_module_output_guard,
 )
 from ati_shared_sdk.common.workflow_runtime.llm_contract import build_workflow_llm_contract
+
+
+def test_ee_exact_materialization_requires_valid_static_params() -> None:
+    contract = get_ee_requirement_materialization_contract()
+
+    assert contract["contractVersion"] == "ee_requirement_materialization.v2"
+    assert "positive static contract" in contract["exactBindingPolicy"]
+    assert "missing required static parameter" in str(
+        ee_requirement_materialization_issue(
+            "partial_take_profit.rr_ladder", {}, []
+        )
+    )
+    assert "levels[0] is invalid" in str(
+        ee_requirement_materialization_issue(
+            "partial_take_profit.rr_ladder",
+            {"levels": [{"atRR": 0, "closePercent": 1.5}]},
+            [],
+        )
+    )
+    assert (
+        ee_requirement_materialization_issue(
+            "partial_take_profit.rr_ladder",
+            {"levels": [{"atRR": 1.0, "closePercent": 0.5}]},
+            [],
+        )
+        is None
+    )
 
 
 def test_workflow_templates_delegate_all_rules_and_output_format_to_one_attachment() -> None:
@@ -103,7 +134,9 @@ def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_a
         assert "behavior.mode" in item.template
         assert "不得自造别名" in item.template
         assert "rule_labeled_state" in item.template
-        assert len(item.template) < 1_200
+        assert "feature_computation/reusable_boolean" in item.template
+        assert "decision_gate" in item.template
+        assert len(item.template) < 1_500
         assert item.output_schema_hint == "Defined by strategy_intent_spec_contract.json."
 
 
@@ -159,9 +192,15 @@ def test_attachment_governed_prompt_discards_database_template_rule_buildup() ->
     assert "不得自造别名" in prompt
     assert "rule_labeled_state" in prompt
     assert "rolling_in_range_ratio" in prompt
+    assert "session_time_quantile" in prompt
+    assert "只有开仓信号及其因果上游依赖是 identity" in prompt
+    assert "已注册设置精确保留" in prompt
+    assert "quality/allowDegradation=true" in prompt
     assert "producerRequirementId" in prompt
     assert "producerOutput" in prompt
     assert "不得在 Intent 中指定 row_merge" in prompt
+    assert "feature_computation/reusable_boolean" in prompt
+    assert "decision_gate 只用于最终开仓决策" in prompt
 
 
 def test_both_builtin_intent_templates_preserve_cross_requirement_identity_contract() -> None:
@@ -177,9 +216,15 @@ def test_both_builtin_intent_templates_preserve_cross_requirement_identity_contr
     assert len(templates) == 2
     for template in templates.values():
         assert "registered_indicator/rolling_in_range_ratio" in template
+        assert "registered_indicator/session_time_quantile" in template
+        assert "只有开仓信号及其因果上游依赖是 identity" in template
+        assert "已注册设置精确保留" in template
+        assert "quality/allowDegradation=true" in template
         assert "producerRequirementId" in template
         assert "producerOutput" in template
         assert "不得在 Intent 中指定 row_merge" in template
+        assert "feature_computation/reusable_boolean" in template
+        assert "decision_gate 只用于最终开仓决策" in template
 
 
 def test_all_builtin_workflow_templates_preserve_materialization_steps_contract() -> None:
@@ -310,6 +355,15 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
         "explicitly enabled reverse_signal" in rule
         for rule in contract["rules"]["runtimeSpecResponsibility"]
     )
+    ee_materialization = contract["runtimeMaterializationContracts"]["eeSpec"]
+    assert ee_materialization["graphProducerInputs"] == "unsupported"
+    assert ee_materialization["staticRuleContracts"]["partial_take_profit.rr_ladder"][
+        "requiredParams"
+    ] == ["levels"]
+    runtime_rules = " ".join(contract["rules"]["runtimeSpecResponsibility"])
+    assert "producerRequirementId inputs" in runtime_rules
+    assert "Only opening signals" in runtime_rules
+    assert "never fail solely" in runtime_rules
     assert {
         "vwap_misclassified_as_unavailable",
         "cvd_proxy_semantic_substitution",
@@ -391,3 +445,6 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     assert "risk.volatility_range_gate" in graph_risk_rules
     assert "shared multi-connection features input" in graph_risk_rules
     assert "execution.trade_signal_batch" in graph_risk_rules
+    graph_rules = " ".join(contract["rules"]["graph"])
+    assert "feature_set only" in graph_rules
+    assert "never route decision_result" in graph_rules
