@@ -754,8 +754,9 @@ class FeatureVolumeProfileNode(_RunnerBackedNode):
         title="Volume Profile",
         category="feature",
         description=(
-            "Build a causal tick-aligned price/volume distribution and emit POC, value-area, "
-            "profile balance, distance, and quality features."
+            "Build a causal instrument-price-grid-aligned distribution from anchor bars or "
+            "connected lower-timeframe bars and emit POC, value-area, profile balance, distance, "
+            "and quality features. No trade-level tick feed is required."
         ),
         semanticCapabilities=semantic_capabilities_for("feature.volume_profile"),
         inputKeys=["anchorBars"],
@@ -769,12 +770,26 @@ class FeatureVolumeProfileNode(_RunnerBackedNode):
             ],
             "properties": {
                 "version": {"type": "string", "const": "volume_profile.v1"},
-                "distributionInputMode": {"type": "string", "enum": ["anchor_bars", "distribution_bars"]},
+                "distributionInputMode": {
+                    "type": "string",
+                    "enum": ["anchor_bars", "distribution_bars"],
+                    "description": (
+                        "Selects the connected bar input used to allocate volume. distribution_bars "
+                        "means lower-timeframe OHLCV bars; it does not mean trade-level tick data."
+                    ),
+                },
                 "priceBinning": {
                     "type": "object", "additionalProperties": False,
                     "required": ["mode", "tickSizeDecimal", "ticksPerBin", "alignment", "levelPriceConvention", "offGridPricePolicy"],
                     "properties": {
-                        "mode": {"type": "string", "const": "ticks"},
+                        "mode": {
+                            "type": "string",
+                            "const": "ticks",
+                            "description": (
+                                "Fixed price-grid unit. A tick is the instrument minimum price "
+                                "increment here, not a tick-data input mode."
+                            ),
+                        },
                         "tickSizeDecimal": {"type": "string", "pattern": "^(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)$"},
                         "ticksPerBin": {"type": "integer", "minimum": 1},
                         "alignment": {"type": "string", "const": "instrument_tick_grid"},
@@ -824,7 +839,23 @@ class FeatureVolumeProfileNode(_RunnerBackedNode):
             },
         },
         uiSchema={"fields": [
-            {"name": "distributionInputMode", "component": "select"},
+            {
+                "name": "distributionInputMode",
+                "component": "select",
+                "label": "Distribution bar input",
+                "labelZh": "分布数据输入",
+                "description": "Choose anchor bars or connected lower-timeframe distribution bars.",
+                "descriptionZh": "选择主周期 bars，或通过 distributionBars 连线接入的更低周期 bars。",
+            },
+            {
+                "name": "priceBinning.mode",
+                "component": "readonly",
+                "label": "Price grid unit",
+                "labelZh": "价格网格单位",
+                "description": "Fixed to instrument ticks for price bin alignment; this is not tick market data.",
+                "descriptionZh": "固定按合约最小跳动单位对齐价格分箱；这不表示使用 Tick 行情数据。",
+                "readOnly": True,
+            },
             {"name": "priceBinning.tickSizeDecimal", "component": "decimal"},
             {"name": "priceBinning.ticksPerBin", "component": "number"},
             {"name": "window.bars", "component": "number"},
@@ -857,6 +888,7 @@ class FeatureVolumeProfileNode(_RunnerBackedNode):
             ],
             "notes": [
                 "The node never falls back between anchor and distribution inputs.",
+                "priceBinning.mode=ticks describes the price-grid unit and never requests trade-level tick data.",
                 "profileQuality records the OHLCV approximation used by the selected allocation mode.",
             ],
         },

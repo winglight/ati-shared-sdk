@@ -174,6 +174,8 @@ def test_preset_runtime_guard_requires_complex_node_integration_contract() -> No
         assert "connected feature-set group with no enabled entry or exit rule is invalid" in prompt
         assert "combine=n_of_all requires minimumMatches>=1" in prompt
         assert "entryCombine/entryMinimumMatches/entryMust" in prompt
+        assert "complete canonical FeatureFrame" in prompt
+        assert "timeframe, open, high, low, close, and volume" in prompt
 
 
 def test_workflow_repair_has_dedicated_non_regeneration_template() -> None:

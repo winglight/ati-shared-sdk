@@ -50,6 +50,20 @@ def test_volume_profile_owns_many_detail_rows_to_one_anchor_row() -> None:
     assert "asof_pre_alignment" in capability["exclusions"]
 
 
+def test_volume_profile_registry_distinguishes_price_grid_from_bar_input_precision() -> None:
+    definition = next(
+        item
+        for item in StrategyStudioWorkflowEngine().list_node_definitions()
+        if item.node_type == "feature.volume_profile"
+    )
+    fields = {item["name"]: item for item in definition.ui_schema["fields"]}
+
+    assert definition.config_schema["properties"]["priceBinning"]["properties"]["mode"]["const"] == "ticks"
+    assert fields["priceBinning.mode"]["readOnly"] is True
+    assert "not tick market data" in fields["priceBinning.mode"]["description"]
+    assert "lower-timeframe bars" in definition.description
+
+
 def test_classifier_and_vote_gate_have_non_overlapping_semantics() -> None:
     classifier = semantic_capabilities_for("feature.market_regime_classifier")[0]
     gate = semantic_capabilities_for("decision.signal_rule_engine")[0]
