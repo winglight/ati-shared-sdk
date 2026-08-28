@@ -382,6 +382,62 @@ def test_early_generated_runtime_envelopes_are_migrated_together() -> None:
     }
 
 
+def test_prompt_order_policy_v1_is_migrated_without_owning_risk_or_sizing() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    workflow = materialize_strategy_v3_runtime_specs(
+        {
+            "specLayeringMode": "strategy_v3",
+            "runtimeSpecs": {
+                **defaults["runtimeSpecs"],
+                "orderSpec": {
+                    "schemaVersion": "strategy-order-policy.v1",
+                    "entry": {
+                        "orderType": "market",
+                        "timeInForce": "day",
+                        "positionSizing": {"mode": "fixed", "quantity": 1},
+                    },
+                    "exit": {"orderType": "market", "timeInForce": "day"},
+                    "protectiveStop": {
+                        "orderType": "stop",
+                        "distancePercent": 2,
+                    },
+                    "liveTradingEnabled": False,
+                },
+            },
+            "simulationSpec": defaults["simulationSpec"],
+        },
+        defaults=defaults,
+    )
+
+    assert workflow["runtimeSpecs"]["orderSpec"] == {
+        "schemaVersion": "strategy-execution-preference.v3",
+        "preferences": [
+            {
+                "preferenceType": "order_style",
+                "sourcePath": "orderSpec.entry.mode",
+                "value": "market",
+            },
+            {
+                "preferenceType": "time_in_force",
+                "sourcePath": "orderSpec.entry.timeInForce",
+                "value": "day",
+            },
+            {
+                "preferenceType": "order_style",
+                "sourcePath": "orderSpec.exit.mode",
+                "value": "market",
+            },
+            {
+                "preferenceType": "time_in_force",
+                "sourcePath": "orderSpec.exit.timeInForce",
+                "value": "day",
+            },
+        ],
+    }
+    warnings = workflow["metadata"]["workflowGenerationMigrationWarnings"]
+    assert any("strategy-order-policy.v1" in item for item in warnings)
+
+
 def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:
     defaults = strategy_v3_workflow_runtime_defaults()
     generated = deepcopy(defaults)
