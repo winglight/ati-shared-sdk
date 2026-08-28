@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Mapping, Sequence
 
 
@@ -146,7 +147,8 @@ def merge_row_aligned_features(
     result: list[dict[str, Any]] = []
     input_by_alias = {item.alias: item for item in plan.inputs}
     for index in range(len(primary_rows)):
-        keys_by_alias: dict[str, tuple[Any, ...]] = {}
+        raw_keys_by_alias: dict[str, tuple[Any, ...]] = {}
+        canonical_keys_by_alias: dict[str, tuple[Any, ...]] = {}
         for alias, rows in normalized.items():
             row = rows[index]
             missing_keys = [key for key in plan.join_keys if row.get(key) is None]
@@ -155,10 +157,24 @@ def merge_row_aligned_features(
                     "row_merge_join_key_missing",
                     f"Input `{alias}` row {index} is missing join keys: {', '.join(missing_keys)}.",
                 )
-            keys_by_alias[alias] = tuple(row[key] for key in plan.join_keys)
-        distinct = set(keys_by_alias.values())
+            raw_key = tuple(row[key] for key in plan.join_keys)
+            raw_keys_by_alias[alias] = raw_key
+            try:
+                canonical_keys_by_alias[alias] = tuple(
+                    _canonical_join_key_value(name, value)
+                    for name, value in zip(plan.join_keys, raw_key, strict=True)
+                )
+            except (TypeError, ValueError) as exc:
+                raise RowMergeError(
+                    "row_merge_join_key_invalid",
+                    f"Input `{alias}` row {index} has an invalid join key: {raw_key}.",
+                ) from exc
+        distinct = set(canonical_keys_by_alias.values())
         if len(distinct) != 1:
-            raise RowMergeError("row_merge_join_key_mismatch", f"Input keys differ at row {index}: {keys_by_alias}.")
+            raise RowMergeError(
+                "row_merge_join_key_mismatch",
+                f"Input keys differ at row {index}: {raw_keys_by_alias}.",
+            )
         key = next(iter(distinct))
         if key in seen_keys:
             raise RowMergeError("row_merge_duplicate_key", f"Duplicate join key at row {index}: {key}.")
@@ -166,7 +182,11 @@ def merge_row_aligned_features(
             raise RowMergeError("row_merge_order_invalid", f"Join keys must be strictly increasing; row {index} has {key} after {previous_key}.")
         previous_key = key
         seen_keys.add(key)
-        merged = {name: value for name, value in zip(plan.join_keys, key, strict=True)}
+        primary_key = raw_keys_by_alias[plan.primary_input_alias]
+        merged = {
+            name: value
+            for name, value in zip(plan.join_keys, primary_key, strict=True)
+        }
         for alias in (item.alias for item in plan.inputs):
             row = normalized[alias][index]
             for field in input_by_alias[alias].fields:
@@ -178,6 +198,25 @@ def merge_row_aligned_features(
                 merged[field.target] = row[field.source]
         result.append(merged)
     return result
+
+
+def _canonical_join_key_value(name: str, value: Any) -> Any:
+    if name == "symbol":
+        normalized = str(value).strip().upper()
+        if not normalized:
+            raise ValueError("symbol join key cannot be empty")
+        return normalized
+    if name == "timestamp":
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, str) and value.strip():
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        else:
+            raise ValueError("timestamp join key must be a datetime or ISO string")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    return value
 
 
 __all__ = [

@@ -76,11 +76,13 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
             "Connect each same-clock feature_set to features with a stable unique toInputAlias.",
             "Make config.inputs aliases exactly match the connected edge aliases and choose one primaryInputAlias.",
             "Project only required fields and rename every collision explicitly; keep joinKeys=[symbol,timestamp], collisionPolicy=error, and missingRowPolicy=error.",
+            "When the merged output feeds feature.state_machine directly or through feature.computation_transform, emit the complete canonical FeatureFrame: join keys symbol and timestamp plus exact, unaliased projections named timeframe, open, high, low, close, and volume.",
         ],
         "upstreamStepsZh": [
             "将每组同钟 feature_set 连接到 features，并为每条边设置稳定且唯一的 toInputAlias。",
             "config.inputs 的别名必须与已连接边完全一致，并选择一个 primaryInputAlias。",
             "只投影所需字段并显式重命名所有冲突；固定 joinKeys=[symbol,timestamp]、collisionPolicy=error、missingRowPolicy=error。",
+            "当合并结果直接或经 feature.computation_transform 接入 feature.state_machine 时，必须输出完整规范 FeatureFrame：join key symbol、timestamp，以及名称完全一致且不重命名的 timeframe、open、high、low、close、volume。",
         ],
         "outputFields": [],
         "downstreamIntegrations": [
@@ -159,12 +161,12 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
             "当下游决策同时需要原始特征和生命周期状态时，应只使用状态机输出这一条规范特征路径。"
         ),
         "upstreamSteps": [
-            "Connect one complete feature_set to features; the output preserves those fields and appends exports.",
+            "Connect one complete feature_set to features. Every input row must contain the canonical fields symbol, timestamp, timeframe, open, high, low, close, and volume; the output preserves them and appends exports.",
             "Decimal-string numeric fields from upstream nodes are valid numeric operands in state-machine comparisons, arithmetic, windows, assignments, and exports; reference the exact field directly and use JSON numeric constants.",
             "Use native JSON scalars for transition assignments: null, true, and false must never be quoted.",
         ],
         "upstreamStepsZh": [
-            "将一组完整 feature_set 连接到 features；输出会保留原字段并追加 exports。",
+            "将一组完整 feature_set 连接到 features。每行必须包含规范字段 symbol、timestamp、timeframe、open、high、low、close、volume；输出会保留这些字段并追加 exports。",
             "上游节点输出的 Decimal 字符串字段可直接用于状态机比较、算术、窗口、赋值和导出；请引用精确字段名，并使用 JSON 数字常量。",
             "transition 赋值必须使用原生 JSON 标量；null、true、false 不能加引号。",
         ],

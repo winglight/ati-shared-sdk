@@ -60,9 +60,20 @@ def test_feature_composition_guides_share_strict_alias_and_namespace_contracts()
     assert transform is not None
     assert any("toInputAlias" in step for step in merge["upstreamSteps"])
     assert any("joinKeys=[symbol,timestamp]" in step for step in merge["upstreamSteps"])
+    assert any(
+        "timeframe, open, high, low, close, and volume" in step
+        for step in merge["upstreamSteps"]
+    )
     assert merge["downstreamIntegrations"][0]["requiredTargetConfigVersion"] == "computation_transform.v1"
     assert any("source.<field>" in step for step in transform["upstreamSteps"])
     assert any("rolling_in_range_ratio" in step for step in transform["upstreamSteps"])
+
+    state_machine = get_node_integration_guide("feature.state_machine")
+    assert state_machine is not None
+    assert any(
+        "symbol, timestamp, timeframe, open, high, low, close, and volume" in step
+        for step in state_machine["upstreamSteps"]
+    )
 
 
 def test_trend_guardrails_accepts_higher_timeframe_features_without_primary_feature_edge() -> None:

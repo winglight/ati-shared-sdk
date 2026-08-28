@@ -61,6 +61,7 @@ from ati_shared_sdk.common.strategy_semantics import (
     compile_volume_profile_config,
     evaluate_volume_profile,
 )
+from ati_shared_sdk.common.strategy_semantics.feature_frame import REQUIRED_FEATURE_FRAME_FIELDS
 
 from .builtin_nodes import (
     AnalysisMarketRegimeNode,
@@ -2804,6 +2805,69 @@ class StrategyStudioWorkflowEngine:
                                 nodeId=node.node_id,
                             )
                         )
+            if node.enabled and node.type == "feature.state_machine":
+                # computation_transform is a lossless pass-through: it appends outputs while
+                # preserving every upstream field. Walk through that node so an incomplete
+                # Row Merge projection cannot hide one hop before a State Machine.
+                feature_consumer_id = node.node_id
+                seen_feature_nodes: set[str] = set()
+                upstream_row_merge: StrategyStudioWorkflowNode | None = None
+                while feature_consumer_id not in seen_feature_nodes:
+                    seen_feature_nodes.add(feature_consumer_id)
+                    feature_edge = next(
+                        (
+                            edge
+                            for edge in workflow.edges
+                            if edge.to_node_id == feature_consumer_id
+                            and edge.to_input_key == "features"
+                        ),
+                        None,
+                    )
+                    if feature_edge is None:
+                        break
+                    feature_source = nodes_by_id.get(feature_edge.from_node_id)
+                    if feature_source is None or not feature_source.enabled:
+                        break
+                    if feature_source.type == "feature.row_merge":
+                        upstream_row_merge = feature_source
+                        break
+                    if feature_source.type != "feature.computation_transform":
+                        break
+                    feature_consumer_id = feature_source.node_id
+
+                if upstream_row_merge is not None:
+                    try:
+                        merge_plan = compile_row_merge_config(upstream_row_merge.config)
+                    except RowMergeError:
+                        # The Row Merge's own config validation reports the actionable error.
+                        pass
+                    else:
+                        emitted_fields = set(merge_plan.join_keys) | set(merge_plan.output_fields)
+                        missing_fields = sorted(REQUIRED_FEATURE_FRAME_FIELDS - emitted_fields)
+                        if missing_fields:
+                            merge_index = next(
+                                position
+                                for position, candidate in enumerate(workflow.nodes)
+                                if candidate.node_id == upstream_row_merge.node_id
+                            )
+                            issues.append(
+                                StrategyStudioWorkflowValidationIssue(
+                                    severity="error",
+                                    path=f"nodes[{merge_index}].config.inputs",
+                                    message=(
+                                        f"Row Merge `{upstream_row_merge.node_id}` feeds State Machine "
+                                        f"`{node.node_id}` but does not emit required FeatureFrame fields: "
+                                        + ", ".join(missing_fields)
+                                        + "."
+                                    ),
+                                    code="row_merge_feature_frame_projection_incomplete",
+                                    nodeId=upstream_row_merge.node_id,
+                                    suggestion=(
+                                        "Project every missing field from the appropriate upstream input "
+                                        "under its exact canonical name; do not alias required FeatureFrame fields."
+                                    ),
+                                )
+                            )
             if (
                 node.type == "decision.signal_rule_engine"
                 and node.config.get("version") == DSL_V3_VERSION

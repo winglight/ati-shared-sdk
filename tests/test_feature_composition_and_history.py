@@ -52,6 +52,19 @@ def _merge_config():
     }
 
 
+def _state_machine_merge_config():
+    config = _merge_config()
+    indicator_projection = config["inputs"][1]["select"]
+    indicator_projection[:0] = [
+        {"field": "timeframe"},
+        {"field": "open"},
+        {"field": "high"},
+        {"field": "low"},
+        {"field": "volume"},
+    ]
+    return config
+
+
 def test_row_merge_is_strict_and_deterministic() -> None:
     profile = [
         {"symbol": "MNQ", "timestamp": f"2026-08-27T14:0{i}:00Z", "poc": 100 + i, "vah": 102 + i, "val": 98 + i}
@@ -77,6 +90,44 @@ def test_row_merge_is_strict_and_deterministic() -> None:
         assert exc.code == "row_merge_join_key_mismatch"
     else:
         raise AssertionError("timestamp mismatch must fail closed")
+
+
+def test_row_merge_canonicalizes_equivalent_string_and_datetime_join_keys() -> None:
+    timestamp = datetime(2026, 6, 29, 13, 35, tzinfo=UTC)
+    profile = [
+        {
+            "symbol": "MNQ",
+            "timestamp": timestamp.isoformat(),
+            "poc": 100.0,
+            "vah": 102.0,
+            "val": 98.0,
+        }
+    ]
+    indicators = [
+        {
+            "symbol": "mnq",
+            "timestamp": timestamp,
+            "atr14": 2.0,
+            "close": 101.0,
+        }
+    ]
+
+    merged = merge_row_aligned_features(
+        {"profile": profile, "indicators": indicators},
+        plan=compile_row_merge_config(_merge_config()),
+    )
+
+    assert merged == [
+        {
+            "symbol": "MNQ",
+            "timestamp": timestamp.isoformat(),
+            "poc": 100.0,
+            "vah": 102.0,
+            "val": 98.0,
+            "atr14": 2.0,
+            "close": 101.0,
+        }
+    ]
 
 
 def test_row_merge_and_computation_transform_run_through_generic_workflow_executors() -> None:
@@ -322,6 +373,39 @@ def test_transform_validation_checks_exact_upstream_projection_and_output_collis
     assert "computation_output_collision" in {item.code for item in collision_issues}
 
 
+def test_validation_rejects_incomplete_row_merge_feature_frame_before_state_machine() -> None:
+    workflow = _composition_workflow()
+    merge = next(node for node in workflow.nodes if node.node_id == "merge")
+    indicator_input = next(
+        item for item in merge.config["inputs"] if item["inputAlias"] == "indicators"
+    )
+    indicator_input["select"] = [
+        item for item in indicator_input["select"] if item["field"] != "timeframe"
+    ]
+
+    issues = StrategyStudioWorkflowEngine().validate(workflow)
+    issue = next(
+        item
+        for item in issues
+        if item.code == "row_merge_feature_frame_projection_incomplete"
+    )
+
+    assert issue.node_id == "merge"
+    assert issue.path.endswith(".config.inputs")
+    assert "State Machine `lifecycle`" in issue.message
+    assert "timeframe" in issue.message
+    assert issue.suggestion is not None
+    assert "exact canonical name" in issue.suggestion
+
+
+def test_complete_row_merge_feature_frame_is_accepted_before_state_machine() -> None:
+    issues = StrategyStudioWorkflowEngine().validate(_composition_workflow())
+
+    assert not any(
+        item.code == "row_merge_feature_frame_projection_incomplete" for item in issues
+    )
+
+
 def test_row_merge_join_keys_are_fixed_and_output_metadata_describes_fields() -> None:
     invalid = _merge_config()
     invalid["joinKeys"] = ["timestamp"]
@@ -559,7 +643,7 @@ def _composition_workflow() -> StrategyStudioWorkflowDefinition:
                     "nodeId": "merge",
                     "type": "feature.row_merge",
                     "title": "Same-clock merge",
-                    "config": _merge_config(),
+                    "config": _state_machine_merge_config(),
                 },
                 {
                     "nodeId": "transform",
@@ -699,7 +783,17 @@ def test_composition_chain_is_identical_across_runtime_modes(runtime_mode: str) 
         [{key: row[key] for key in ("symbol", "timestamp", "poc", "vah", "val")} for row in rows]
     )
     indicators = _frame(
-        [{key: row[key] for key in ("symbol", "timestamp", "atr14", "close")} for row in rows]
+        [
+            {
+                **{key: row[key] for key in ("symbol", "timestamp", "atr14", "close")},
+                "timeframe": "1m",
+                "open": row["close"],
+                "high": row["close"],
+                "low": row["close"],
+                "volume": 1.0,
+            }
+            for row in rows
+        ]
     )
 
     run = asyncio.run(
@@ -820,7 +914,7 @@ def _rvp_far_golden_workflow() -> StrategyStudioWorkflowDefinition:
             {
                 "inputAlias": "indicators",
                 "select": [
-                    {"field": "open"}, {"field": "high"}, {"field": "low"},
+                    {"field": "timeframe"}, {"field": "open"}, {"field": "high"}, {"field": "low"},
                     {"field": "close"}, {"field": "volume"}, {"field": "atr14"},
                     {"field": "medianVolume20"},
                 ],
