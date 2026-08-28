@@ -106,18 +106,38 @@ def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, An
     if required_param not in params:
         aliases = {
             "maxTradesPerDay": ("maxTrades", "tradesPerDay", "value", "limit", "threshold"),
-            "maxQuantity": ("quantityLessThan", "maxOrderQuantity", "quantity", "value", "limit", "threshold"),
+            "maxQuantity": (
+                "quantityLessThan",
+                "maxOrderQuantity",
+                "quantity",
+                "value",
+                "limit",
+                "threshold",
+            ),
             "maxNotional": ("notional", "value", "limit", "threshold"),
             "maxRiskPerTrade": ("riskPerTrade", "riskAmount", "value", "limit", "threshold"),
-            "maxSymbolPosition": ("quantityLessThan", "maxPosition", "maxQuantity", "quantity", "value", "limit", "threshold"),
-            "maxAgeSeconds": ("maxPositionAgeSeconds", "maxAge", "seconds", "value", "limit", "threshold"),
+            "maxSymbolPosition": (
+                "quantityLessThan",
+                "maxPosition",
+                "maxQuantity",
+                "quantity",
+                "value",
+                "limit",
+                "threshold",
+            ),
+            "maxAgeSeconds": (
+                "maxPositionAgeSeconds",
+                "maxAge",
+                "seconds",
+                "value",
+                "limit",
+                "threshold",
+            ),
             "maxUnrealizedLoss": ("maxLoss", "unrealizedLoss", "value", "limit", "threshold"),
             "cooldownSeconds": ("seconds", "cooldown", "value"),
         }.get(required_param, ())
         lookup = {
-            _risk_token(key): value
-            for source in (params, rule)
-            for key, value in source.items()
+            _risk_token(key): value for source in (params, rule) for key, value in source.items()
         }
         for alias in aliases:
             if _risk_token(alias) in lookup:
@@ -131,7 +151,11 @@ def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, An
     if rule_type == "time_window_gate":
         if not isinstance(required_value, list) or not required_value:
             raise ValueError("Legacy time_window_gate requires at least one executable window.")
-    elif isinstance(required_value, bool) or not isinstance(required_value, (int, float)) or required_value <= 0:
+    elif (
+        isinstance(required_value, bool)
+        or not isinstance(required_value, (int, float))
+        or required_value <= 0
+    ):
         raise ValueError(
             f"Legacy {rule_type} requires a positive {required_param} before migration."
         )
@@ -148,12 +172,17 @@ def migrate_risk_overlay_to_v3(
     payload = copy.deepcopy(dict(value))
     schema_version = str(payload.get("schemaVersion") or "").strip()
     if schema_version == "strategy-risk-overlay.v3":
+        # V3 is a strict contract, not a migration hint. A document that
+        # advertises V3 but contains legacy type/enabled rules must fail V3
+        # validation so new LLM generation cannot rely on post-hoc repair.
         return payload
     if schema_version not in _LEGACY_RISK_SCHEMA_VERSIONS:
         return payload
     rules = payload.get("rules")
     if not isinstance(rules, list):
-        raise ValueError("Legacy riskSpec.rules must be an array before migration to strategy-risk-overlay.v3.")
+        raise ValueError(
+            "Legacy riskSpec.rules must be an array before migration to strategy-risk-overlay.v3."
+        )
 
     migrated_rules: list[dict[str, Any]] = []
     for index, item in enumerate(rules):
@@ -282,7 +311,13 @@ def strategy_v3_workflow_runtime_defaults() -> dict[str, Any]:
 
 def _exit_layer(semantic: str) -> str:
     if semantic.startswith(
-        ("take_profit.", "partial_take_profit.", "break_even.", "trailing_stop.", "profit_giveback.")
+        (
+            "take_profit.",
+            "partial_take_profit.",
+            "break_even.",
+            "trailing_stop.",
+            "profit_giveback.",
+        )
     ):
         return "profit"
     if semantic.startswith(
@@ -298,7 +333,9 @@ def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
     payload = copy.deepcopy(dict(value))
     rules = payload.get("rules")
     if not isinstance(rules, list):
-        raise ValueError("Legacy eeSpec.rules must be an array before migration to strategy-exit-lifecycle.v3.")
+        raise ValueError(
+            "Legacy eeSpec.rules must be an array before migration to strategy-exit-lifecycle.v3."
+        )
 
     migrated_rules: list[dict[str, Any]] = []
     for index, item in enumerate(rules):
@@ -306,7 +343,9 @@ def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Legacy eeSpec.rules[{index}] must be an object.")
         rule = dict(item)
         raw_type = str(rule.get("semantic") or rule.get("type") or "").strip()
-        semantic = raw_type if "." in raw_type else resolve_ee_rule_semantic(raw_type, rule.get("params"))
+        semantic = (
+            raw_type if "." in raw_type else resolve_ee_rule_semantic(raw_type, rule.get("params"))
+        )
         semantic = _EXIT_SEMANTIC_ALIASES.get(semantic, semantic)
         if not semantic:
             raise ValueError(
@@ -519,6 +558,11 @@ def merge_generated_workflow_with_template(
         merged[key] = copy.deepcopy(value)
     merged["workflowId"] = workflow_id
     merged["name"] = workflow_name
+    # Risk/EE/Order are server-owned for a new Workflow.  The LLM emits the core
+    # graph only; accepting same-named generated fields would reintroduce schema
+    # drift and make prompt text an undeclared runtime authority.
+    merged["runtimeSpecs"] = copy.deepcopy(dict(template["runtimeSpecs"]))
+    merged["simulationSpec"] = copy.deepcopy(dict(template["simulationSpec"]))
     return materialize_strategy_v3_runtime_specs(merged, defaults=template)
 
 

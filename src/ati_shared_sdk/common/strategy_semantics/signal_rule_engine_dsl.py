@@ -192,6 +192,7 @@ def compile_signal_rule_engine_config(
                 available_features=available_features,
                 available_bar_fields=available_bar_fields,
             )
+        _validate_template_side_coverage(signal_template, direction=direction, node_id=node_id)
     elif signal_template:
         _fail("signalTemplate requires signal_rule_engine.dsl.v2.", code="signal_rule_template_version_required", path="config.signalTemplate", node_id=node_id)
     return CompiledSignalRuleEngine(
@@ -477,6 +478,7 @@ def _compile_signal_rule_engine_v3(
             available_features=available_features,
             available_bar_fields=available_bar_fields,
         )
+    _validate_template_side_coverage(signal_template, direction=direction, node_id=node_id)
     return CompiledSignalRuleEngine(
         config=config,
         entry_rules=(),
@@ -598,6 +600,7 @@ def evaluate_signal_rule_engine_vectorized(
             default_price = _number(row_context.get("close")) or _number(row_context.get("price"))
             template = _materialize_signal_template(
                 compiled.signal_template,
+                side=side,
                 index=index,
                 rows=rows,
                 bars=bar_rows,
@@ -870,6 +873,7 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                 template = (
                     _materialize_signal_template(
                         compiled.signal_template,
+                        side=side,
                         index=index,
                         rows=anchor_rows,
                         bars=bar_rows,
@@ -982,6 +986,35 @@ def _iter_template_operands(template: Mapping[str, Any]) -> list[tuple[str, Mapp
         operands.append(("entryPrice", entry_price))
     elif entry_price is not None:
         _fail("signalTemplate.entryPrice must be an operand.", code="signal_rule_template_invalid", path="config.signalTemplate.entryPrice")
+    entry_price_by_side = template.get("entryPriceBySide")
+    if entry_price_by_side is not None:
+        if entry_price is not None:
+            _fail(
+                "signalTemplate.entryPrice and entryPriceBySide are mutually exclusive.",
+                code="signal_rule_template_invalid",
+                path="config.signalTemplate.entryPriceBySide",
+            )
+        if not isinstance(entry_price_by_side, Mapping) or not entry_price_by_side:
+            _fail(
+                "signalTemplate.entryPriceBySide must be a non-empty object.",
+                code="signal_rule_template_invalid",
+                path="config.signalTemplate.entryPriceBySide",
+            )
+        invalid_sides = sorted(str(side) for side in entry_price_by_side if str(side) not in {"long", "short"})
+        if invalid_sides:
+            _fail(
+                "signalTemplate.entryPriceBySide supports only long and short.",
+                code="signal_rule_template_invalid",
+                path="config.signalTemplate.entryPriceBySide",
+            )
+        for side, operand in entry_price_by_side.items():
+            if not isinstance(operand, Mapping):
+                _fail(
+                    "signalTemplate.entryPriceBySide values must be operands.",
+                    code="signal_rule_template_invalid",
+                    path=f"config.signalTemplate.entryPriceBySide.{side}",
+                )
+            operands.append((f"entryPriceBySide.{side}", operand))
     for section in ("referenceLevels", "metadata"):
         values = template.get(section) or {}
         if not isinstance(values, Mapping):
@@ -993,9 +1026,36 @@ def _iter_template_operands(template: Mapping[str, Any]) -> list[tuple[str, Mapp
     return operands
 
 
+def _validate_template_side_coverage(
+    template: Mapping[str, Any],
+    *,
+    direction: str,
+    node_id: str | None,
+) -> None:
+    entry_price_by_side = template.get("entryPriceBySide")
+    if not isinstance(entry_price_by_side, Mapping):
+        return
+    required_sides = {
+        "long_only": {"long"},
+        "short_only": {"short"},
+        "long_short": {"long", "short"},
+    }[direction]
+    missing = sorted(required_sides - set(entry_price_by_side))
+    if missing:
+        _fail(
+            "signalTemplate.entryPriceBySide must define every enabled direction: "
+            + ", ".join(missing)
+            + ".",
+            code="signal_rule_template_invalid",
+            path="config.signalTemplate.entryPriceBySide",
+            node_id=node_id,
+        )
+
+
 def _materialize_signal_template(
     template: Mapping[str, Any],
     *,
+    side: str,
     index: int,
     rows: Sequence[Mapping[str, Any]],
     bars: Sequence[Mapping[str, Any]],
@@ -1008,6 +1068,20 @@ def _materialize_signal_template(
     entry_price = template.get("entryPrice")
     if isinstance(entry_price, Mapping):
         output["entryPrice"] = _operand_value(entry_price, index=index, rows=rows, bars=bars, parameters=parameters, node_id=node_id, rule_id="signalTemplate", path="config.signalTemplate.entryPrice")
+    entry_price_by_side = template.get("entryPriceBySide")
+    if isinstance(entry_price_by_side, Mapping):
+        side_operand = entry_price_by_side.get(side)
+        if isinstance(side_operand, Mapping):
+            output["entryPrice"] = _operand_value(
+                side_operand,
+                index=index,
+                rows=rows,
+                bars=bars,
+                parameters=parameters,
+                node_id=node_id,
+                rule_id="signalTemplate",
+                path=f"config.signalTemplate.entryPriceBySide.{side}",
+            )
     for section in ("referenceLevels", "metadata"):
         values = template.get(section)
         if isinstance(values, Mapping):

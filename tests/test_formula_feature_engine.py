@@ -109,6 +109,49 @@ def test_floor_and_ceil_materialize_fixed_absolute_price_grids() -> None:
     assert {"floor", "ceil"} <= {item["name"] for item in contract["functions"]}
 
 
+def test_count_true_materializes_a_strict_boolean_match_count() -> None:
+    rows = evaluate_formula_features(
+        [{"close": 101.0, "open": 100.0, "volume": 10.0}],
+        {
+            "derivedFeatures": {
+                "priceUp": "close > open",
+                "hasVolume": "volume > 0",
+                "isFlat": "close == open",
+                "matchCount": "count_true(priceUp, hasVolume, isFlat, False)",
+            }
+        },
+    )
+
+    assert rows[0]["matchCount"] == 2
+    definition = next(
+        item
+        for item in get_formula_feature_dsl_contract()["functions"]
+        if item["name"] == "count_true"
+    )
+    assert definition["argumentTypes"] == ["boolean", "...boolean"]
+    assert definition["resultType"] == "number"
+
+    with pytest.raises(FormulaFeatureCompilationError) as error:
+        compile_formula_features(
+            {"derivedFeatures": {"invalid": "count_true(close > open, volume)"}}
+        )
+    assert error.value.code == "derived_feature_type_invalid"
+
+
+def test_time_window_formula_uses_json_safe_single_quoted_literals() -> None:
+    expression = (
+        "(time >= '09:40' and time <= '11:30') or "
+        "(time >= '13:30' and time <= '15:45')"
+    )
+
+    rows = evaluate_formula_features(
+        [{"time": "10:15"}, {"time": "12:15"}, {"time": "14:00"}],
+        {"derivedFeatures": {"validTradingSession": expression}},
+    )
+
+    assert [row["validTradingSession"] for row in rows] == [True, False, True]
+
+
 def test_bar_index_is_a_causal_formula_field_and_is_materialized_for_each_row() -> None:
     result = evaluate_formula_features(
         [{"close": 100.0} for _ in range(51)],

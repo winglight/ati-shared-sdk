@@ -27,7 +27,11 @@ from .computation_contracts import (
     TypedReference,
 )
 from .computation_migrations import canonicalize_indicator_pack_config
-from .formula_feature_engine import FormulaFeatureCompilationError, analyze_formula_feature
+from .formula_feature_engine import (
+    FormulaFeatureCompilationError,
+    analyze_formula_feature,
+    formula_feature_field_type,
+)
 
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -479,7 +483,12 @@ class ComputationCompiler:
         for name, reference in inputs.items():
             ref = reference.refs[0] if reference.refs else ""
             alias = ref.removeprefix("feature.") if ref.startswith("feature.") else ""
-            symbol_types[f"__input_{name}"] = alias_types.get(alias, "number")
+            raw_field = ref.split(".", 1)[1] if ref.startswith(("bar.", "source.")) else ""
+            symbol_types[f"__input_{name}"] = (
+                alias_types.get(alias, "number")
+                if alias
+                else formula_feature_field_type(raw_field) or "number"
+            )
         config = {
             "features": [{"outputs": sorted(all_aliases | set(symbols))}],
             "featureTypes": symbol_types,

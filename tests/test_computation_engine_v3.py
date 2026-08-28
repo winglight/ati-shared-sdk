@@ -102,6 +102,102 @@ def test_formula_boolean_outputs_remain_typed_when_reused_by_later_formulas() ->
     assert result.feature_rows[-1]["confirmed"] is True
 
 
+def test_v3_formula_counts_typed_boolean_outputs_without_implicit_coercion() -> None:
+    config = {
+        "version": "indicator_pack.v3",
+        "computations": [
+            {
+                "id": "price_up",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {},
+                "parameters": {
+                    "expression": "bar.close > bar.open",
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "priceUp"},
+            },
+            {
+                "id": "has_volume",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {},
+                "parameters": {
+                    "expression": "bar.volume > 0",
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "hasVolume"},
+            },
+            {
+                "id": "match_count",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {
+                    "priceUp": {"type": "series", "ref": "feature.priceUp"},
+                    "hasVolume": {"type": "series", "ref": "feature.hasVolume"},
+                },
+                "parameters": {
+                    "expression": "count_true(input.priceUp, input.hasVolume, False)",
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "matchCount"},
+            },
+        ],
+    }
+
+    plan = ComputationCompiler().compile(config)
+    result = ComputationExecutor().execute(plan, _bars(3), variables={}, node_config=config)
+
+    assert [row["matchCount"] for row in result.feature_rows] == [2, 2, 2]
+
+
+def test_v3_formula_preserves_raw_time_as_string_for_session_comparisons() -> None:
+    config = {
+        "version": "indicator_pack.v3",
+        "computations": [
+            {
+                "id": "valid_session",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {"time": {"type": "series", "ref": "bar.time"}},
+                "parameters": {
+                    "expression": (
+                        "(input.time >= '09:40' and input.time <= '11:30') or "
+                        "(input.time >= '13:30' and input.time <= '15:45')"
+                    ),
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "validTradingSession"},
+            }
+        ],
+    }
+    bars = [
+        {**bar, "timestamp": timestamp}
+        for bar, timestamp in zip(
+            _bars(3),
+            (
+                "2026-08-03T14:15:00Z",
+                "2026-08-03T16:15:00Z",
+                "2026-08-03T18:00:00Z",
+            ),
+            strict=True,
+        )
+    ]
+
+    plan = ComputationCompiler().compile(config)
+    result = ComputationExecutor().execute(plan, bars, variables={}, node_config=config)
+
+    assert [row["validTradingSession"] for row in result.feature_rows] == [
+        True,
+        False,
+        True,
+    ]
+
+
 def test_every_catalog_default_executes_through_the_same_generic_node_executor() -> None:
     engine = StrategyStudioWorkflowEngine()
     for item in get_computation_catalog()["items"]:

@@ -152,3 +152,35 @@ def test_v3_rejects_inert_top_level_n_of_all_fields() -> None:
 
     assert error.value.code == "signal_rule_v3_top_level_combine_forbidden"
     assert error.value.path == "config.combine"
+
+
+def test_signal_template_projects_side_specific_dynamic_entry_prices() -> None:
+    bars = [{"timestamp": "2026-08-28T13:40:00+00:00", "close": 100.0}]
+    rows = [{"longReady": True, "shortReady": True, "longEntryPrice": 101.25, "shortEntryPrice": 98.75}]
+    result = evaluate_signal_rule_engine_vectorized(
+        bars,
+        rows,
+        {
+            "version": "signal_rule_engine.dsl.v2",
+            "direction": "long_short",
+            "combine": "any",
+            "entryRules": [
+                _rule("long_ready", "longReady", side="long"),
+                _rule("short_ready", "shortReady", side="short"),
+            ],
+            "exitRules": [],
+            "signalTemplate": {
+                "entryPriceBySide": {
+                    "long": {"type": "feature", "ref": "longEntryPrice"},
+                    "short": {"type": "feature", "ref": "shortEntryPrice"},
+                }
+            },
+        },
+        symbol="MNQ",
+        timeframe="5m",
+    )
+
+    assert [(item["action"], item["entryPrice"]) for item in result.signals] == [
+        ("BUY", 101.25),
+        ("SELL", 98.75),
+    ]

@@ -72,24 +72,34 @@ def test_compile_strategy_v3_risk_maps_pre_trade_position_limits() -> None:
     ]
 
 
-def test_compile_strategy_v3_risk_rejects_portfolio_count_as_symbol_quantity() -> None:
-    with pytest.raises(ValueError, match="Unsupported Strategy Risk V3 ruleType: max_open_positions"):
-        compile_strategy_v3_risk(
-            {
-                "schemaVersion": "strategy-risk-overlay.v3",
-                "rules": [
-                    {
-                        "ruleId": "one-open-position",
-                        "ruleType": "max_open_positions",
-                        "subjectScope": "strategy_portfolio",
-                        "phase": "pre_trade",
-                        "action": "block",
-                        "hardConstraint": True,
-                        "params": {"maxOpenPositions": 1},
-                    }
-                ],
-            }
-        )
+def test_compile_strategy_v3_risk_preserves_portfolio_position_count() -> None:
+    compiled = compile_strategy_v3_risk(
+        {
+            "schemaVersion": "strategy-risk-overlay.v3",
+            "rules": [
+                {
+                    "ruleId": "one-open-position",
+                    "ruleType": "max_open_positions",
+                    "subjectScope": "position_group",
+                    "phase": "pre_trade",
+                    "action": "block",
+                    "hardConstraint": True,
+                    "params": {"maxOpenPositions": 1},
+                }
+            ],
+        }
+    )
+
+    assert compiled["rules"]["position"] == [
+        {
+            "ruleId": "one-open-position",
+            "type": "max_open_positions",
+            "enabled": True,
+            "action": "block",
+            "hardConstraint": True,
+            "params": {"maxOpenPositions": 1},
+        }
+    ]
 
 
 def test_compile_strategy_v3_risk_requires_max_symbol_position_parameter_name() -> None:

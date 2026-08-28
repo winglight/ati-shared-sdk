@@ -20,7 +20,10 @@ def test_missing_runtime_specs_use_one_canonical_baseline() -> None:
 
     assert workflow["runtimeSpecs"] == strategy_v3_workflow_runtime_defaults()["runtimeSpecs"]
     assert workflow["simulationSpec"] == strategy_v3_workflow_runtime_defaults()["simulationSpec"]
-    assert workflow["metadata"]["workflowGenerationContractVersion"] == WORKFLOW_GENERATION_CONTRACT_VERSION
+    assert (
+        workflow["metadata"]["workflowGenerationContractVersion"]
+        == WORKFLOW_GENERATION_CONTRACT_VERSION
+    )
 
 
 def test_model_generated_v3_specs_are_preserved() -> None:
@@ -108,6 +111,30 @@ def test_known_legacy_risk_shape_is_migrated_before_validation() -> None:
     }
 
 
+def test_mislabeled_v3_legacy_risk_rules_fail_closed() -> None:
+    defaults = strategy_v3_workflow_runtime_defaults()
+    with pytest.raises(ValidationError):
+        materialize_strategy_v3_runtime_specs(
+            {
+                "specLayeringMode": "strategy_v3",
+                "runtimeSpecs": {
+                    "riskSpec": {
+                        "schemaVersion": "strategy-risk-overlay.v3",
+                        "rules": [
+                            {
+                                "ruleId": "daily_trade_limit",
+                                "type": "daily_trade_limit",
+                                "enabled": True,
+                                "params": {"maxTradesPerDay": 3},
+                            }
+                        ],
+                    }
+                },
+            },
+            defaults=defaults,
+        )
+
+
 @pytest.mark.parametrize(
     "legacy_type",
     ["position.single_symbol_quantity", "single_symbol_position_quantity"],
@@ -120,11 +147,13 @@ def test_single_symbol_position_quantity_aliases_are_migrated(legacy_type: str) 
             "runtimeSpecs": {
                 "riskSpec": {
                     "enabled": True,
-                    "rules": [{
-                        "ruleId": "single_position",
-                        "type": legacy_type,
-                        "params": {"quantityLessThan": 1},
-                    }],
+                    "rules": [
+                        {
+                            "ruleId": "single_position",
+                            "type": legacy_type,
+                            "params": {"quantityLessThan": 1},
+                        }
+                    ],
                 }
             },
         },
@@ -132,9 +161,7 @@ def test_single_symbol_position_quantity_aliases_are_migrated(legacy_type: str) 
     )
 
     assert workflow["runtimeSpecs"]["riskSpec"]["rules"][0]["ruleType"] == "max_symbol_position"
-    assert workflow["runtimeSpecs"]["riskSpec"]["rules"][0]["params"] == {
-        "maxSymbolPosition": 1
-    }
+    assert workflow["runtimeSpecs"]["riskSpec"]["rules"][0]["params"] == {"maxSymbolPosition": 1}
 
 
 def test_unknown_legacy_risk_shape_is_not_silently_replaced() -> None:
@@ -215,9 +242,9 @@ def test_mixed_legacy_risk_output_keeps_executable_rule_and_records_omissions() 
         defaults=defaults,
     )
 
-    assert [
-        item["ruleType"] for item in workflow["runtimeSpecs"]["riskSpec"]["rules"]
-    ] == ["max_symbol_position"]
+    assert [item["ruleType"] for item in workflow["runtimeSpecs"]["riskSpec"]["rules"]] == [
+        "max_symbol_position"
+    ]
     warnings = workflow["metadata"]["workflowGenerationMigrationWarnings"]
     assert len(warnings) == 2
     assert "order.quantity_minimum" in warnings[0]
@@ -255,15 +282,17 @@ def test_generated_risk_management_spec_v3_shape_is_boundedly_migrated() -> None
 
     assert workflow["runtimeSpecs"]["riskSpec"] == {
         "schemaVersion": "strategy-risk-overlay.v3",
-        "rules": [{
-            "ruleId": "single_open_amzn",
-            "ruleType": "max_symbol_position",
-            "subjectScope": "position_group",
-            "phase": "pre_trade",
-            "action": "block",
-            "hardConstraint": True,
-            "params": {"maxSymbolPosition": 100},
-        }],
+        "rules": [
+            {
+                "ruleId": "single_open_amzn",
+                "ruleType": "max_symbol_position",
+                "subjectScope": "position_group",
+                "phase": "pre_trade",
+                "action": "block",
+                "hardConstraint": True,
+                "params": {"maxSymbolPosition": 100},
+            }
+        ],
     }
     assert workflow["metadata"]["workflowGenerationMigrationWarnings"] == [
         "Omitted non-executable legacy risk rule order_risk_fraction: "
@@ -341,9 +370,10 @@ def test_early_generated_runtime_envelopes_are_migrated_together() -> None:
         defaults=defaults,
     )
 
-    assert [
-        item["semantic"] for item in workflow["runtimeSpecs"]["eeSpec"]["rules"]
-    ] == ["reverse_signal.reduce_then_close", "hard_stop.atr_multiple"]
+    assert [item["semantic"] for item in workflow["runtimeSpecs"]["eeSpec"]["rules"]] == [
+        "reverse_signal.reduce_then_close",
+        "hard_stop.atr_multiple",
+    ]
     assert workflow["runtimeSpecs"]["eeSpec"]["rules"][1]["triggerParams"] == {
         "mode": "atr_multiple",
         "unit": "atr",

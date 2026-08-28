@@ -6,37 +6,41 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
-from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import DEFAULT_SIGNAL_RULE_FEATURES
+from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import (
+    DEFAULT_SIGNAL_RULE_FEATURES,
+)
 
 INDICATOR_PACK_CONFIG_VERSION = "indicator_pack.v2"
 INDICATOR_PACK_V3_CONFIG_VERSION = "indicator_pack.v3"
 
-SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset({
-    "rsi",
-    "cci",
-    "adx",
-    "dmi",
-    "sma",
-    "wma",
-    "macd",
-    "bollinger_bands",
-    "keltner_channels",
-    "relative_volume",
-    "wavetrend",
-    "lorentzian_classification",
-    "atr",
-    "pivot_high_low",
-    "confirmed_pivot_pools",
-    "liquidity_sweep",
-    "online_draw_on_liquidity_feature_set",
-    "ucb_threshold_by_trend_strength_regime",
-    "bullish_bearish_candle_volume_ratio",
-    "ema",
-    "session_vwap",
-    "weighted_quadratic_regression",
-    "linear_regression",
-    "decimal_scale",
-})
+SUPPORTED_CONFIGURED_FEATURE_TYPES = frozenset(
+    {
+        "rsi",
+        "cci",
+        "adx",
+        "dmi",
+        "sma",
+        "wma",
+        "macd",
+        "bollinger_bands",
+        "keltner_channels",
+        "relative_volume",
+        "wavetrend",
+        "lorentzian_classification",
+        "atr",
+        "pivot_high_low",
+        "confirmed_pivot_pools",
+        "liquidity_sweep",
+        "online_draw_on_liquidity_feature_set",
+        "ucb_threshold_by_trend_strength_regime",
+        "bullish_bearish_candle_volume_ratio",
+        "ema",
+        "session_vwap",
+        "weighted_quadratic_regression",
+        "linear_regression",
+        "decimal_scale",
+    }
+)
 
 CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = SUPPORTED_CONFIGURED_FEATURE_TYPES
 
@@ -109,11 +113,7 @@ def declared_feature_output_fields(
 
     seen = _seen | {node_id}
     if node_type == "feature.row_merge":
-        fields = {
-            str(item).strip()
-            for item in config.get("joinKeys", [])
-            if str(item).strip()
-        }
+        fields = {str(item).strip() for item in config.get("joinKeys", []) if str(item).strip()}
         for raw_input in config.get("inputs", []):
             if not isinstance(raw_input, Mapping):
                 continue
@@ -144,7 +144,14 @@ def declared_feature_output_fields(
         exports = config.get("exports")
         if isinstance(exports, Mapping):
             fields.update(str(name).strip() for name in exports if str(name).strip())
-    for key in ("outputs", "featureOutputs", "outputFeatures", "features", "customFeatures", "featureSpecs"):
+    for key in (
+        "outputs",
+        "featureOutputs",
+        "outputFeatures",
+        "features",
+        "customFeatures",
+        "featureSpecs",
+    ):
         fields.update(output_names(config.get(key)))
     computations = config.get("computations")
     if isinstance(computations, Sequence) and not isinstance(computations, (str, bytes)):
@@ -172,17 +179,19 @@ _LEGACY_INDICATOR_PARAM_KEYS: dict[str, tuple[str, ...]] = {
     "linear_regression": ("length",),
 }
 
-_LEGACY_FEATURE_PARAM_KEYS = frozenset({
-    "length",
-    "smoothing",
-    "pivLen",
-    "maxPools",
-    "removeTakenPools",
-    "warmupBars",
-    "thrBase",
-    "thrStep",
-    "thresholdArms",
-})
+_LEGACY_FEATURE_PARAM_KEYS = frozenset(
+    {
+        "length",
+        "smoothing",
+        "pivLen",
+        "maxPools",
+        "removeTakenPools",
+        "warmupBars",
+        "thrBase",
+        "thrStep",
+        "thresholdArms",
+    }
+)
 
 _DEFAULT_OUTPUTS_BY_FEATURE_TYPE: dict[str, list[str]] = {
     "atr": ["atr14"],
@@ -193,7 +202,12 @@ _DEFAULT_OUTPUTS_BY_FEATURE_TYPE: dict[str, list[str]] = {
     "sma": ["sma"],
     "wma": ["wma"],
     "macd": ["macd", "macdSignal", "macdHistogram"],
-    "bollinger_bands": ["bollingerMiddle", "bollingerUpper", "bollingerLower", "bollingerBandwidth"],
+    "bollinger_bands": [
+        "bollingerMiddle",
+        "bollingerUpper",
+        "bollingerLower",
+        "bollingerBandwidth",
+    ],
     "keltner_channels": ["keltnerMiddle", "keltnerUpper", "keltnerLower"],
     "relative_volume": ["relativeVolume", "averageVolume"],
     "wavetrend": ["wavetrend"],
@@ -217,7 +231,9 @@ REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
     "ema": frozenset({"length"}),
     "bullish_bearish_candle_volume_ratio": frozenset({"lookback", "zeroVolumeFallback"}),
     "session_vwap": frozenset({"sessionTimezone", "resetTime"}),
-    "weighted_quadratic_regression": frozenset({"lookback", "forecastHorizon", "weighting", "weightStrength"}),
+    "weighted_quadratic_regression": frozenset(
+        {"lookback", "forecastHorizon", "weighting", "weightStrength"}
+    ),
     "linear_regression": frozenset({"length"}),
     "decimal_scale": frozenset({"multiplierDecimal"}),
     "rsi": frozenset({"length"}),
@@ -231,7 +247,9 @@ REQUIRED_FEATURE_PARAMS: dict[str, frozenset[str]] = {
     "keltner_channels": frozenset({"length", "atrLength", "atrMultiplier"}),
     "relative_volume": frozenset({"lookback"}),
     "wavetrend": frozenset({"channelLength", "averageLength"}),
-    "lorentzian_classification": frozenset({"neighborsCount", "maxBarsBack", "predictionHorizonBars", "chronologicalSpacingBars"}),
+    "lorentzian_classification": frozenset(
+        {"neighborsCount", "maxBarsBack", "predictionHorizonBars", "chronologicalSpacingBars"}
+    ),
     "pivot_high_low": frozenset({"pivLen"}),
     "confirmed_pivot_pools": frozenset({"maxPools", "removeTakenPools"}),
     "online_draw_on_liquidity_feature_set": frozenset({"warmupBars"}),
@@ -264,7 +282,14 @@ def _legacy_indicator_to_feature(item: Mapping[str, Any], index: int) -> dict[st
         source_keys = (key, "period", "length") if key in {"period", "length"} else (key,)
         value = next((item.get(name) for name in source_keys if item.get(name) is not None), None)
         if value is None:
-            value = next((legacy_params.get(name) for name in source_keys if legacy_params.get(name) is not None), None)
+            value = next(
+                (
+                    legacy_params.get(name)
+                    for name in source_keys
+                    if legacy_params.get(name) is not None
+                ),
+                None,
+            )
         if value is not None:
             params["length" if key == "period" else key] = value
     feature: dict[str, Any] = {
@@ -288,7 +313,9 @@ def _legacy_indicator_to_feature(item: Mapping[str, Any], index: int) -> dict[st
 def _normalize_legacy_feature(item: Mapping[str, Any]) -> dict[str, Any]:
     feature = deepcopy(dict(item))
     if not str(feature.get("type") or "").strip() and str(feature.get("name") or "").strip():
-        raise ValueError("Legacy config.features items require `type`; `name` is retired and is not guessed.")
+        raise ValueError(
+            "Legacy config.features items require `type`; `name` is retired and is not guessed."
+        )
     feature_type = str(feature.get("type") or "").strip()
     if feature_type == "ATR":
         feature_type = "atr"
@@ -353,13 +380,16 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
     features = set(DEFAULT_SIGNAL_RULE_FEATURES)
     nodes = list(getattr(workflow, "nodes", ()) or ())
     if signal_node_id is None:
-        signal_nodes = [node for node in nodes if getattr(node, "type", None) == "decision.signal_rule_engine"]
+        signal_nodes = [
+            node for node in nodes if getattr(node, "type", None) == "decision.signal_rule_engine"
+        ]
     else:
         signal_nodes = [node for node in nodes if getattr(node, "node_id", None) == signal_node_id]
     upstream_ids = {
         getattr(edge, "from_node_id", None)
         for edge in (getattr(workflow, "edges", ()) or ())
-        if getattr(edge, "to_node_id", None) in {getattr(node, "node_id", None) for node in signal_nodes}
+        if getattr(edge, "to_node_id", None)
+        in {getattr(node, "node_id", None) for node in signal_nodes}
         and getattr(edge, "to_input_key", None) == "features"
     }
     router_ids = {
@@ -374,10 +404,17 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         and getattr(edge, "to_input_key", None) == "context"
     }
     upstream_ids.update(routed_upstream_ids)
+    # Signal consumes the materialized row produced by each directly connected
+    # feature path.  A computation transform is lossless: it appends computed
+    # outputs to the complete incoming row.  Resolve that declared row contract
+    # recursively so fields projected by row_merge (including state-machine
+    # exports) remain visible to static Signal DSL validation exactly as they do
+    # at runtime.
+    for upstream_id in upstream_ids:
+        if upstream_id:
+            features.update(declared_feature_output_fields(workflow, str(upstream_id)))
     nodes_by_id = {
-        getattr(node, "node_id", None): node
-        for node in nodes
-        if getattr(node, "node_id", None)
+        getattr(node, "node_id", None): node for node in nodes if getattr(node, "node_id", None)
     }
     # feature.state_machine appends its exports to a copy of every complete
     # upstream feature row. Follow that lossless pass-through chain so the
@@ -388,7 +425,7 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         node = nodes_by_id.get(node_id)
         if getattr(node, "type", None) != "feature.state_machine":
             continue
-        for edge in (getattr(workflow, "edges", ()) or ()):
+        for edge in getattr(workflow, "edges", ()) or ():
             if (
                 getattr(edge, "to_node_id", None) == node_id
                 and getattr(edge, "to_input_key", None) == "features"
@@ -485,9 +522,7 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
     features = set(DEFAULT_SIGNAL_RULE_FEATURES)
     nodes = list(getattr(workflow, "nodes", ()) or ())
     nodes_by_id = {
-        getattr(node, "node_id", None): node
-        for node in nodes
-        if getattr(node, "node_id", None)
+        getattr(node, "node_id", None): node for node in nodes if getattr(node, "node_id", None)
     }
     edges = list(getattr(workflow, "edges", ()) or ())
     pending = [
@@ -547,10 +582,17 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
         elif node_type == "feature.market_regime_classifier":
             features.update(
                 {
-                    "marketRegime", "trendDirection", "directionalityState",
-                    "directionalityScore", "volatilityState", "volatilityScore",
-                    "marketRegimeConfidence", "previousMarketRegime", "regimeChanged",
-                    "regimeBarsHeld", "regimeReasonCodes",
+                    "marketRegime",
+                    "trendDirection",
+                    "directionalityState",
+                    "directionalityScore",
+                    "volatilityState",
+                    "volatilityScore",
+                    "marketRegimeConfidence",
+                    "previousMarketRegime",
+                    "regimeChanged",
+                    "regimeBarsHeld",
+                    "regimeReasonCodes",
                 }
             )
         else:
@@ -558,10 +600,9 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
 
         # Feature transforms in this contract preserve the complete incoming row.
         for edge in edges:
-            if (
-                getattr(edge, "to_node_id", None) == node_id
-                and getattr(edge, "to_input_key", None) in {"features", "context"}
-            ):
+            if getattr(edge, "to_node_id", None) == node_id and getattr(
+                edge, "to_input_key", None
+            ) in {"features", "context"}:
                 pending.append(getattr(edge, "from_node_id", None))
 
     return features

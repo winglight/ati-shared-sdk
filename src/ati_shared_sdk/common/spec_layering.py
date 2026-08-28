@@ -248,19 +248,16 @@ class StrategyRiskOverlayV3(UnifiedRuntimeModel):
             ),
         }
         for item in self.rules:
-            if item.rule_type == "max_open_positions":
-                raise UnifiedRuntimeContractError(
-                    "Unsupported Strategy Risk V3 ruleType: max_open_positions. "
-                    "It limits the number of distinct open symbols and cannot represent the "
-                    "Risk Spec setting max_symbol_position/maxSymbolPosition."
-                )
             contract = registry.get(item.rule_type)
             if contract is not None:
-                # The defect fixed here is specifically the single-symbol
-                # quantity contract. Other historical v3 migration previews
-                # still contain legacy parameter aliases and are normalized by
-                # their dedicated migration path.
-                if item.rule_type != "max_symbol_position":
+                # Position-count and position-quantity are distinct pre-trade
+                # contracts. Other historical v3 migration previews still
+                # contain legacy parameter aliases and are normalized by their
+                # dedicated migration path.
+                if item.rule_type not in {
+                    "max_open_positions",
+                    "max_symbol_position",
+                }:
                     continue
                 expected_scope = str(contract["subjectScope"])
                 expected_phase = str(contract["phase"])
