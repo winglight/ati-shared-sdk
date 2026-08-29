@@ -176,6 +176,9 @@ def test_preset_runtime_guard_requires_complex_node_integration_contract() -> No
         assert "entryCombine/entryMinimumMatches/entryMust" in prompt
         assert "complete canonical FeatureFrame" in prompt
         assert "timeframe, open, high, low, close, and volume" in prompt
+        assert "Multiple state machines on the same causal feature path must be chained" in prompt
+        assert "parallel long-only and short-only lifecycle outputs" in prompt
+        assert "a group participates only when it has an enabled rule applicable to that side" in prompt
 
 
 def test_workflow_repair_has_dedicated_non_regeneration_template() -> None:

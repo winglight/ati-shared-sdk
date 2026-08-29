@@ -230,9 +230,30 @@ def evaluate_volume_profile(
 
     feature_rows: list[dict[str, Any]] = []
     latest_artifact: dict[str, Any] | None = None
+    latest_artifact_profile: dict[int, float] | None = None
+    latest_artifact_metrics = None
+    latest_artifact_end: datetime | None = None
+    active_profile: dict[int, float] = {}
+    center_cache: dict[int, float] = {}
+    active_start = 0
+    active_end = 0
     for index, anchor in enumerate(anchors):
         end_index = index + 1 if spec.include_current else index
         start_index = max(0, end_index - spec.window_bars)
+        while active_end < end_index:
+            for bin_index, value in bucket_contributions[active_end].items():
+                active_profile[bin_index] = active_profile.get(bin_index, 0.0) + float(value)
+            active_end += 1
+        while active_start < start_index:
+            for bin_index, value in bucket_contributions[active_start].items():
+                current = active_profile.get(bin_index, 0.0)
+                updated = current - float(value)
+                tolerance = max(math.ulp(current), math.ulp(float(value)), 1e-12) * 8
+                if updated <= 0.0 or abs(updated) <= tolerance:
+                    active_profile.pop(bin_index, None)
+                else:
+                    active_profile[bin_index] = updated
+            active_start += 1
         observation_count = end_index - start_index
         window_coverage = min(coverage[start_index:end_index], default=None)
         ready = (
@@ -250,27 +271,37 @@ def evaluate_volume_profile(
         metrics = None
         profile: dict[int, float] = {}
         if ready:
-            profile = merge_distributions(bucket_contributions[start_index:end_index])
+            profile = active_profile
             if len(profile) > spec.max_active_bins or len(profile) * max(observation_count, 1) > spec.max_dense_cells:
                 raise PriceDistributionError("volume_profile_bin_limit_exceeded", "Profile exceeds configured dense resource limits.", path=f"anchorBars[{index}]")
-            metrics = compute_profile_metrics(profile, spec.binning, close=anchor.get("close"), value_area_percentage=spec.value_area_percentage)
+            metrics = compute_profile_metrics(
+                profile,
+                spec.binning,
+                close=anchor.get("close"),
+                value_area_percentage=spec.value_area_percentage,
+                center_cache=center_cache,
+            )
             ready = metrics is not None
             row["profileReady"] = ready
         values = metrics.values if metrics is not None else {}
         for output in spec.outputs:
             row[output] = values.get(output)
         if metrics is not None and spec.artifact_mode == "latest":
-            bins = list(range(min(profile), max(profile) + 1))
-            latest_artifact = {
-                "anchorEnd": anchor_ends[index].isoformat(),
-                "priceCenters": [spec.binning.bin_center(bin_index) for bin_index in bins],
-                "totalVolumeByBin": [profile.get(bin_index, 0.0) for bin_index in bins],
-                "pocBin": metrics.poc_bin,
-                "vahBin": metrics.vah_bin,
-                "valBin": metrics.val_bin,
-                "quality": quality,
-            }
+            latest_artifact_profile = dict(profile)
+            latest_artifact_metrics = metrics
+            latest_artifact_end = anchor_ends[index]
         feature_rows.append(row)
+    if latest_artifact_profile is not None and latest_artifact_metrics is not None and latest_artifact_end is not None:
+        bins = list(range(min(latest_artifact_profile), max(latest_artifact_profile) + 1))
+        latest_artifact = {
+            "anchorEnd": latest_artifact_end.isoformat(),
+            "priceCenters": [spec.binning.bin_center(bin_index) for bin_index in bins],
+            "totalVolumeByBin": [latest_artifact_profile.get(bin_index, 0.0) for bin_index in bins],
+            "pocBin": latest_artifact_metrics.poc_bin,
+            "vahBin": latest_artifact_metrics.vah_bin,
+            "valBin": latest_artifact_metrics.val_bin,
+            "quality": quality,
+        }
     return VolumeProfileEvaluation(
         feature_rows=tuple(feature_rows),
         artifact={"volumeProfile": latest_artifact} if latest_artifact is not None else None,

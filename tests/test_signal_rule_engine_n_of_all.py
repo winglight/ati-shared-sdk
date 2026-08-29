@@ -137,6 +137,70 @@ def test_v3_feature_set_n_of_all_uses_the_same_threshold_and_must_semantics() ->
     assert [signal["barIndex"] for signal in result.signals] == [0]
 
 
+def test_v3_all_ignores_feature_set_groups_without_rules_for_the_current_side() -> None:
+    bars = _bars(2)
+    shared_rows = [
+        {**bars[0], "sharedReady": True},
+        {**bars[1], "sharedReady": True},
+    ]
+    long_rows = [
+        {**bars[0], "longReady": True},
+        {**bars[1], "longReady": False},
+    ]
+    short_rows = [
+        {**bars[0], "shortReady": False},
+        {**bars[1], "shortReady": True},
+    ]
+    config = {
+        "version": DSL_V3_VERSION,
+        "direction": "long_short",
+        "anchorInput": "shared",
+        "alignment": {"mode": "exact", "onMissing": "unknown"},
+        "unknownPolicy": "no_signal",
+        "featureSets": [
+            {
+                "inputAlias": "shared",
+                "entryCombine": "all",
+                "entryRules": [_rule("shared_ready", "sharedReady", side="both")],
+                "exitCombine": "any",
+                "exitRules": [],
+            },
+            {
+                "inputAlias": "longLifecycle",
+                "entryCombine": "all",
+                "entryRules": [_rule("long_ready", "longReady", side="long")],
+                "exitCombine": "any",
+                "exitRules": [],
+            },
+            {
+                "inputAlias": "shortLifecycle",
+                "entryCombine": "all",
+                "entryRules": [_rule("short_ready", "shortReady", side="short")],
+                "exitCombine": "any",
+                "exitRules": [],
+            },
+        ],
+        "featureSetCombine": {"entry": "all", "exit": "any"},
+    }
+
+    result = evaluate_signal_rule_engine_feature_sets_vectorized(
+        {
+            "shared": shared_rows,
+            "longLifecycle": long_rows,
+            "shortLifecycle": short_rows,
+        },
+        bars,
+        config,
+        symbol="MNQ",
+        timeframe="1m",
+    )
+
+    assert [(signal["barIndex"], signal["action"]) for signal in result.signals] == [
+        (0, "BUY"),
+        (1, "SELL"),
+    ]
+
+
 def test_v3_rejects_inert_top_level_n_of_all_fields() -> None:
     config = {
         "version": DSL_V3_VERSION,

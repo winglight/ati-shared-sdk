@@ -190,10 +190,12 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
                 ),
                 "customizationSteps": [
                     "Put rules for preserved upstream fields and state-machine exports in the same featureSets group.",
+                    "If both long and short lifecycle machines use this causal row stream, chain them before the decision so the final row contains both exports; put both side-specific rules in this one group and never create parallel side-only groups under featureSetCombine.entry=all.",
                     "Use one unique toInputAlias for the state-machine edge and make anchorInput match it.",
                 ],
                 "customizationStepsZh": [
                     "引用上游保留字段和状态机 exports 的规则应放在同一个 featureSets 分组。",
+                    "若同一因果行流同时包含多空生命周期状态机，应先串联状态机，使最终行包含两侧 exports；两侧方向规则放进同一个分组，禁止在 featureSetCombine.entry=all 下生成并行的方向专属分组。",
                     "状态机边只使用一个唯一 toInputAlias，且 anchorInput 必须与其一致。",
                 ],
             }
