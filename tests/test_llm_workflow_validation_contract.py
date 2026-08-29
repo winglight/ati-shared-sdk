@@ -324,6 +324,31 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     assert "禁止嵌入未转义双引号" in prompt
 
 
+def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None:
+    template = next(
+        item
+        for item in _builtin_prompt_templates()
+        if item.module == "strategy_audit_workflow_generation"
+    )
+    prompt = apply_attachment_governed_prompt(
+        template.template,
+        template.module,
+        {
+            "latest_user_request": "Build an MNQ 5m strategy.",
+            "attachment_context_hint": "Read workflow_spec_contract.json.",
+        },
+    )
+
+    assert "workflow_spec_contract.json" in prompt
+    assert "workflow_generation_context.json" not in prompt
+    assert "workflowSchema" in prompt
+    assert "nodeRegistry" in prompt
+    assert "bindingProjection" in prompt
+    assert "不存在" in prompt
+    assert "按附件 output 输出非空顶层字符串字段 summary" in prompt
+    assert "operationContract.response" not in prompt
+
+
 def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None:
     templates = {item.id: item for item in _builtin_prompt_templates()}
 

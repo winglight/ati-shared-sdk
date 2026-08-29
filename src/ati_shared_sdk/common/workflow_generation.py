@@ -17,6 +17,7 @@ from .workflow_runtime.llm_contract import WORKFLOW_LLM_CONTRACT_VERSION
 
 
 WORKFLOW_GENERATION_MODULE = "agents_strategy_studio_v2_workflow_generation"
+STRATEGY_AUDIT_WORKFLOW_GENERATION_MODULE = "strategy_audit_workflow_generation"
 WORKFLOW_GENERATION_TEMPLATE_ID = "agents-strategy-studio-v2-workflow-generation-default"
 WORKFLOW_GENERATION_CONTRACT_VERSION = WORKFLOW_LLM_CONTRACT_VERSION
 
@@ -567,6 +568,7 @@ def merge_generated_workflow_with_template(
 
 
 __all__ = [
+    "STRATEGY_AUDIT_WORKFLOW_GENERATION_MODULE",
     "WORKFLOW_GENERATION_CONTRACT_VERSION",
     "WORKFLOW_GENERATION_MODULE",
     "WORKFLOW_GENERATION_TEMPLATE_ID",
