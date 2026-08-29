@@ -343,6 +343,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Upstream Decimal-string feature fields are numeric operands in state-machine comparisons, arithmetic, windows, assignments, and exports. Reference the exact field directly and compare it with JSON numeric constants; do not quote thresholds or manually parse/cast the field.",
             "For transition set assignments, use a string only for an actual expression. Emit boolean constants as native JSON true/false, numeric constants as JSON numbers, and null as JSON null; never emit quoted literal strings such as 'true', 'false', or 'null'.",
             "A state-machine output preserves every upstream feature-row field and appends its exports. When a decision needs both, connect only feature.state_machine -> decision.signal_rule_engine as one feature path; never also connect the state machine's direct upstream producer to that decision.",
+            "Chain multiple lifecycle state machines on the same causal feature path before the decision (or losslessly merge them), and put side-specific long/short rules in the one resulting featureSets group. Never create parallel long-only and short-only groups under featureSetCombine.entry=all; groups without an enabled rule applicable to the evaluated side do not participate in that side's aggregation.",
             "An enabled state machine requires the canonical runtimeSemanticsSpec.statefulFeatureRuntime contract.",
             "Every window, transition, assignment, store expression, and export must reference only exact upstream declared fields, declared window outputs, the current machine's variables in transition scope, or documented parameters/machine/barIndex scope names.",
         ],
@@ -459,6 +460,10 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         {
             "failure": "state_machine_signal_duplicate_alias",
             "prevention": "Connect only the state-machine output to Signal Rule Engine when it needs upstream fields plus lifecycle exports; never duplicate the state machine's direct upstream feature edge.",
+        },
+        {
+            "failure": "signal_side_specific_groups_mutually_block",
+            "prevention": "Chain same-path lifecycle state machines and place long-only and short-only rules in one final featureSets group; never place parallel side-only groups under featureSetCombine.entry=all.",
         },
         {
             "failure": "signal_feature_ref_not_materialized",

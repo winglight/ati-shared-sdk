@@ -6,6 +6,7 @@ from ati_shared_sdk.common.strategy_semantics.price_distribution import (
     PriceDistributionError,
     compute_profile_metrics,
     contribution_for_bar,
+    merge_distributions,
 )
 from ati_shared_sdk.common.strategy_semantics.volume_profile import (
     VOLUME_PROFILE_OUTPUTS,
@@ -82,6 +83,49 @@ def test_anchor_profile_is_causal_and_preserves_cardinality() -> None:
     assert ready["distanceToPoc"] == 1.0
     assert evaluation.required_anchor_bars == 3
     assert evaluation.artifact["volumeProfile"]["anchorEnd"].endswith("+00:00")
+
+
+def test_rolling_profile_matches_full_window_recomputation() -> None:
+    bars = [
+        {
+            **_bar(index, volume=10.0 + index, close=101 + index % 3),
+            "open": 101 + index % 3,
+            "low": 100 + index % 3,
+            "high": 102 + index % 3,
+        }
+        for index in range(12)
+    ]
+    config = _config(bars=4, minimum=4, allocation="uniform_range")
+    spec = compile_volume_profile_config(config)
+    evaluation = evaluate_volume_profile(bars, None, spec)
+    contributions = [
+        contribution_for_bar(
+            bar,
+            spec.binning,
+            allocation_mode=spec.allocation_mode,
+            row_index=index,
+        )
+        for index, bar in enumerate(bars)
+    ]
+
+    for index, row in enumerate(evaluation.feature_rows):
+        if index < spec.minimum_periods:
+            assert row["profileReady"] is False
+            continue
+        reference_profile = merge_distributions(contributions[index - spec.window_bars : index])
+        reference = compute_profile_metrics(
+            reference_profile,
+            spec.binning,
+            close=bars[index]["close"],
+            value_area_percentage=spec.value_area_percentage,
+        )
+        assert reference is not None
+        for output in spec.outputs:
+            expected = reference.values[output]
+            if isinstance(expected, float):
+                assert row[output] == pytest.approx(expected, rel=1e-12, abs=1e-12)
+            else:
+                assert row[output] == expected
 
 
 def test_poc_tie_break_chooses_lower_bin_after_weighted_mean_distance() -> None:

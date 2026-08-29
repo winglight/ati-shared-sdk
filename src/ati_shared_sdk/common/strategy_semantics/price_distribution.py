@@ -110,12 +110,22 @@ def compute_profile_metrics(
     *,
     close: Any,
     value_area_percentage: float,
+    center_cache: dict[int, float] | None = None,
 ) -> ProfileMetrics | None:
     positive = {int(key): float(value) for key, value in profile.items() if math.isfinite(float(value)) and float(value) > 0.0}
     if not positive:
         return None
     total = math.fsum(positive.values())
-    centers = {key: spec.bin_center(key) for key in positive}
+    if center_cache is None:
+        centers = {key: spec.bin_center(key) for key in positive}
+    else:
+        centers = {}
+        for key in positive:
+            center = center_cache.get(key)
+            if center is None:
+                center = spec.bin_center(key)
+                center_cache[key] = center
+            centers[key] = center
     weighted_mean = math.fsum(centers[key] * value for key, value in positive.items()) / total
     max_volume = max(positive.values())
     tolerance = max(abs(total) * 1e-12, 1e-12)

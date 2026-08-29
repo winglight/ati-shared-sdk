@@ -840,6 +840,15 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                 )
                 matches_by_side = {side: ids for side, ids in matches}
                 for side in sides:
+                    # A feature-set group participates only for directions for
+                    # which it owns an enabled rule. Treating a long-only group
+                    # as `False` for short (and vice versa) makes
+                    # featureSetCombine=all mutually block every direction.
+                    if not any(
+                        _rule_applies_to_side(rule, side=side, default_side=direction_side)
+                        for rule in enabled_rules
+                    ):
+                        continue
                     group_results[side][alias] = (
                         side in matches_by_side,
                         [f"{alias}:{rule_id}" for rule_id in matches_by_side.get(side, [])],
