@@ -128,11 +128,13 @@ def normalize_workflow_payload_timeframes(
     *,
     default: str = DEFAULT_WORKFLOW_TIMEFRAME,
 ) -> str:
-    """Sync workflow primary timeframe from authoritative market data inputs.
+    """Normalize workflow timeframes without replacing an explicit primary.
 
-    Explicit market-bars nodes are authoritative when present. Otherwise legacy
-    subscription/profile declarations remain the source. The primary timeframe
-    is the smallest valid timeframe within the authoritative set.
+    ``universeSpec.primaryTimeframe`` and ``executionProfile.timeframe`` are
+    strategy-level choices supplied by AI generation or a user edit. Market-bar
+    nodes describe available inputs and must not silently replace that choice.
+    The former smallest-input rule remains only as a compatibility fallback when
+    neither strategy-level field contains a concrete timeframe.
     """
 
     explicit_node_timeframes = {
@@ -140,17 +142,26 @@ def normalize_workflow_payload_timeframes(
         for value in _workflow_market_node_timeframe_candidates(workflow)
         if (normalized := normalize_workflow_timeframe_token(value)) is not None
     }
-    values = (
-        list(explicit_node_timeframes)
-        if explicit_node_timeframes
-        else list(_workflow_legacy_timeframe_candidates(workflow))
-    )
-    primary = select_smallest_workflow_timeframe(values, default=default)
-
     execution_profile = _ensure_mapping(workflow, "executionProfile")
-    execution_profile["timeframe"] = primary
     universe_spec = _ensure_mapping(workflow, "universeSpec")
-    universe_spec["primaryTimeframe"] = primary
+    execution_primary = normalize_workflow_timeframe_token(execution_profile.get("timeframe"))
+    universe_primary = normalize_workflow_timeframe_token(universe_spec.get("primaryTimeframe"))
+    explicit_primary = universe_primary or execution_primary
+    if explicit_primary is None:
+        values = (
+            list(explicit_node_timeframes)
+            if explicit_node_timeframes
+            else list(_workflow_legacy_timeframe_candidates(workflow))
+        )
+        primary = select_smallest_workflow_timeframe(values, default=default)
+        execution_profile["timeframe"] = primary
+        universe_spec["primaryTimeframe"] = primary
+    else:
+        primary = explicit_primary
+        if execution_primary is None:
+            execution_profile["timeframe"] = primary
+        if universe_primary is None:
+            universe_spec["primaryTimeframe"] = primary
 
     for node in workflow.get("nodes") or []:
         if not isinstance(node, dict) or node.get("type") not in MARKET_BARS_NODE_TYPES:
