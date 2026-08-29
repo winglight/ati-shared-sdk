@@ -175,6 +175,50 @@ def test_lower_timeframe_missing_bar_fails_explicitly() -> None:
     assert error.value.code == "volume_profile_distribution_incomplete"
 
 
+def test_lower_timeframe_leading_unavailable_history_warms_up_without_failing() -> None:
+    anchors = [
+        {**_bar(0, timeframe="2m", volume=30), "close": 101.0, "high": 101.0, "open": 101.0, "low": 101.0},
+        {**_bar(2, timeframe="2m", volume=70), "close": 103.0, "high": 103.0, "open": 103.0, "low": 103.0},
+        {**_bar(4, timeframe="2m", volume=110), "close": 105.0, "high": 105.0, "open": 105.0, "low": 105.0},
+    ]
+    lower = [
+        _bar(2, volume=30), _bar(3, volume=40),
+        _bar(4, volume=50), _bar(5, volume=60),
+    ]
+    spec = compile_volume_profile_config(
+        _config(mode="distribution_bars", bars=1, minimum=1)
+    )
+
+    evaluation = evaluate_volume_profile(anchors, lower, spec)
+
+    assert [row["profileReady"] for row in evaluation.feature_rows] == [False, False, True]
+    assert evaluation.feature_rows[1]["distributionCoverageRatio"] == 0.0
+    assert evaluation.feature_rows[2]["distributionCoverageRatio"] == 1.0
+    assert evaluation.feature_rows[2]["totalVolume"] == 70.0
+
+
+def test_lower_timeframe_rows_from_missing_anchor_bucket_do_not_bleed_forward() -> None:
+    anchors = [
+        {**_bar(0, timeframe="2m", volume=30), "close": 101.0, "high": 101.0, "open": 101.0, "low": 101.0},
+        {**_bar(4, timeframe="2m", volume=70), "close": 105.0, "high": 105.0, "open": 105.0, "low": 105.0},
+        {**_bar(6, timeframe="2m", volume=110), "close": 107.0, "high": 107.0, "open": 107.0, "low": 107.0},
+    ]
+    lower = [
+        _bar(0, volume=10), _bar(1, volume=20),
+        _bar(2, volume=999),
+        _bar(4, volume=30), _bar(5, volume=40),
+        _bar(6, volume=50), _bar(7, volume=60),
+    ]
+    spec = compile_volume_profile_config(
+        _config(mode="distribution_bars", bars=1, minimum=1)
+    )
+
+    evaluation = evaluate_volume_profile(anchors, lower, spec)
+
+    assert evaluation.feature_rows[2]["profileReady"] is True
+    assert evaluation.feature_rows[2]["totalVolume"] == 70.0
+
+
 def test_workflow_volume_profile_node_uses_shared_batch_engine() -> None:
     bars = [_bar(index, volume=10.0 * (index + 1)) for index in range(4)]
 

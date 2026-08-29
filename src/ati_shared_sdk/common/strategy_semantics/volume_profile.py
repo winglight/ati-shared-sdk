@@ -192,9 +192,13 @@ def evaluate_volume_profile(
         distribution_ends = [_bar_end(row, distribution_seconds, path=f"distributionBars[{index}]") for index, row in enumerate(distributions)]
         available = [_available_at(row, distribution_ends[index], path=f"distributionBars[{index}]") for index, row in enumerate(distributions)]
         _strictly_increasing(available, "distributionBars.availableAt")
+        first_distribution_start = distribution_ends[0] - timedelta(seconds=distribution_seconds)
         pointer = 0
         for anchor_index, anchor_end in enumerate(anchor_ends):
-            previous_end = anchor_ends[anchor_index - 1] if anchor_index else anchor_end - timedelta(seconds=anchor_seconds)
+            # An anchor always owns its fixed timeframe interval. Using the
+            # previous *available* anchor end would absorb lower-timeframe bars
+            # from a skipped/incomplete bucket into the next anchor.
+            previous_end = anchor_end - timedelta(seconds=anchor_seconds)
             members: list[Mapping[str, Any]] = []
             while pointer < len(distributions) and distribution_ends[pointer] <= previous_end:
                 pointer += 1
@@ -207,8 +211,12 @@ def evaluate_volume_profile(
             pointer = scan
             ratio = len(members) / expected
             coverage.append(ratio)
-            if ratio + 1e-12 < spec.minimum_coverage_ratio:
+            leading_history_unavailable = previous_end < first_distribution_start
+            if ratio + 1e-12 < spec.minimum_coverage_ratio and not leading_history_unavailable:
                 raise PriceDistributionError("volume_profile_distribution_incomplete", f"Anchor {anchor_index} coverage {ratio:.6f} is incomplete.", path=f"anchorBars[{anchor_index}]")
+            if leading_history_unavailable:
+                bucket_contributions.append({})
+                continue
             anchor_volume = _number(anchors[anchor_index].get("volume"), f"anchorBars[{anchor_index}].volume", minimum=0.0)
             member_volume = math.fsum(_number(row.get("volume"), f"distributionBars.volume", minimum=0.0) for row in members)
             denominator = max(abs(anchor_volume), 1e-12)
@@ -226,13 +234,18 @@ def evaluate_volume_profile(
         end_index = index + 1 if spec.include_current else index
         start_index = max(0, end_index - spec.window_bars)
         observation_count = end_index - start_index
-        ready = observation_count >= spec.minimum_periods
+        window_coverage = min(coverage[start_index:end_index], default=None)
+        ready = (
+            observation_count >= spec.minimum_periods
+            and window_coverage is not None
+            and window_coverage + 1e-12 >= spec.minimum_coverage_ratio
+        )
         row = _feature_clock_row(anchor, anchor_ends[index])
         row.update({
             "profileReady": ready,
             "profileQuality": quality,
             "profileObservationCount": observation_count,
-            "distributionCoverageRatio": min(coverage[start_index:end_index], default=None),
+            "distributionCoverageRatio": window_coverage,
         })
         metrics = None
         profile: dict[int, float] = {}
