@@ -560,12 +560,24 @@ class FeatureStateMachineNode(_RunnerBackedNode):
         semanticCapabilities=semantic_capabilities_for("feature.state_machine"),
         inputKeys=["features"],
         configSchema={
+            "type": "object",
+            "additionalProperties": False,
             "required": ["version", "partitionBy", "orderBy", "evaluation", "machines", "exports"],
             "properties": {
                 "version": {"type": "string", "const": "feature_state_machine.v1"},
                 "partitionBy": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                 "orderBy": {"type": "string", "const": "timestamp"},
-                "evaluation": {"type": "object"}, "parameters": {"type": "object"},
+                "evaluation": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["trigger", "transitionPolicy", "assignments", "nullConditionPolicy"],
+                    "properties": {
+                        "trigger": {"type": "string", "const": "bar_close"},
+                        "transitionPolicy": {"type": "string", "const": "first_match"},
+                        "assignments": {"type": "string", "const": "simultaneous"},
+                        "nullConditionPolicy": {"type": "string", "const": "false"},
+                    },
+                }, "parameters": {"type": "object"},
                 "windows": {"type": "object"}, "stores": {"type": "object"},
                 "machines": {"type": "array", "minItems": 1}, "exports": {"type": "object"},
             },

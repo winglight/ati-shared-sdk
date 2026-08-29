@@ -14,6 +14,7 @@ from ati_shared_sdk.common.workflow_runtime.schemas import (
     StrategyStudioWorkflowEdge,
     StrategyStudioWorkflowNode,
 )
+from ati_shared_sdk.common.workflow_runtime.builtin_nodes import FeatureStateMachineNode
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     StrategyStudioWorkflowEngine,
     WorkflowExecutionContext,
@@ -49,6 +50,26 @@ def _valid_config() -> dict[str, object]:
             }
         ],
         "exports": {"is_long": "machine.position.state == 'LONG'"},
+    }
+
+
+def test_state_machine_node_schema_matches_closed_evaluation_contract() -> None:
+    schema = FeatureStateMachineNode.DEFINITION.config_schema
+    evaluation = schema["properties"]["evaluation"]
+
+    assert schema["additionalProperties"] is False
+    assert evaluation["additionalProperties"] is False
+    assert evaluation["required"] == [
+        "trigger",
+        "transitionPolicy",
+        "assignments",
+        "nullConditionPolicy",
+    ]
+    assert evaluation["properties"] == {
+        "trigger": {"type": "string", "const": "bar_close"},
+        "transitionPolicy": {"type": "string", "const": "first_match"},
+        "assignments": {"type": "string", "const": "simultaneous"},
+        "nullConditionPolicy": {"type": "string", "const": "false"},
     }
 
 
