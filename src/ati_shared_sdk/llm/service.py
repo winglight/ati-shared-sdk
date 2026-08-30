@@ -1453,11 +1453,14 @@ class LlmService:
 
     def runtime_status(self) -> dict[str, Any]:
         providers = self._list_configured_providers()
+        enabled_providers = [item for item in providers if item.enabled]
         active_provider_id = self._active_provider_id()
         policy = self._failover_policy()
         return {
             "preferredProviderId": active_provider_id,
             "effectiveProviderId": self._effective_provider_id,
+            "enabledProviderCount": len(enabled_providers),
+            "enabledProviderIds": [item.provider_id for item in enabled_providers],
             "failoverPolicy": policy.to_payload(),
             "providers": [
                 self._provider_states.get(item.provider_id, _LlmProviderRuntimeState()).to_payload(
