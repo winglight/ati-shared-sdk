@@ -342,6 +342,8 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
     assert "workflow_spec_contract.json" in prompt
     assert "禁止创建 artifact、canvas、文件或下载项" in prompt
     assert "聊天正文" in prompt
+    assert "内联 contract" in prompt
+    assert "禁止在输出中引用 contract 名称、标记或 taskFacts 键名" in prompt
     assert "workflow_generation_context.json" not in prompt
     assert "workflowSchema" in prompt
     assert "nodeRegistry" in prompt

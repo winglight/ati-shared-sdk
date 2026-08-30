@@ -423,7 +423,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 generate operation。立即且仅在聊天正文中返回一个符合附件 output.shape 的有效 JSON 对象；禁止创建 artifact、canvas、文件或下载项，禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。只生成完整 Core Graph，严格使用附件 workflowSchema、nodeRegistry、specializedContracts 和 taskFacts；不得引用不存在的附件或字段。成功或失败均必须输出非空顶层字符串字段 summary。
+执行 attachment_context_hint 中内联 contract 定义的 generate operation。立即且仅在聊天正文中返回一个符合 contract output.shape 的有效 JSON 对象；禁止在输出中引用 contract 名称、标记或 taskFacts 键名，禁止创建 artifact、canvas、文件或下载项，禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。只生成完整 Core Graph，严格使用 contract workflowSchema、nodeRegistry、specializedContracts 和 taskFacts；不得引用不存在的附件或字段。成功或失败均必须输出非空顶层字符串字段 summary。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -2265,7 +2265,8 @@ def apply_attachment_governed_prompt(
         )
     elif normalized_module == "strategy_audit_workflow_generation":
         operation_instruction = (
-            "立即且仅在聊天正文中返回一个符合附件 output.shape 的 JSON 对象；禁止创建 artifact、canvas、文件或下载项，"
+            "执行 attachment_context_hint 中的内联 contract；立即且仅在聊天正文中返回一个符合 contract output.shape 的 JSON 对象；"
+            "禁止在输出中引用 contract 名称、标记或 taskFacts 键名，禁止创建 artifact、canvas、文件或下载项，"
             "禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。"
             "返回前必须检查 JSON 可解析；只生成完整 Core Graph，并严格使用附件 workflowSchema、nodeRegistry、"
             "specializedContracts 与 taskFacts；不得引用不存在的附件、bindingProjection、materializationSteps 或字段。"
