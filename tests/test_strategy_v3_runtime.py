@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
+from ati_shared_sdk.common.strategy_v3_runtime import (
+    compile_strategy_v3_risk,
+    normalize_persisted_strategy_v3_risk_overlay,
+)
 
 
 def test_compile_strategy_v3_risk_preserves_pending_order_rules() -> None:
@@ -70,6 +73,57 @@ def test_compile_strategy_v3_risk_maps_pre_trade_position_limits() -> None:
             "params": {"maxSymbolPosition": 1},
         }
     ]
+
+
+def test_normalize_persisted_strategy_v3_risk_overlay_upgrades_known_binding() -> None:
+    normalized = normalize_persisted_strategy_v3_risk_overlay(
+        {
+            "schemaVersion": "strategy-risk-overlay.v3",
+            "rules": [
+                {
+                    "ruleId": "single-position",
+                    "ruleType": "max_symbol_position",
+                    "subjectScope": "order_intent",
+                    "phase": "continuous",
+                    "action": "block",
+                    "params": {"maxSymbolPosition": 2},
+                },
+                {
+                    "ruleId": "future-rule",
+                    "ruleType": "future_rule",
+                    "subjectScope": "strategy_portfolio",
+                    "phase": "continuous",
+                    "action": "block",
+                    "params": {"value": 3},
+                },
+            ],
+        }
+    )
+
+    assert normalized["rules"][0]["subjectScope"] == "position_group"
+    assert normalized["rules"][0]["phase"] == "pre_trade"
+    assert normalized["rules"][0]["params"] == {"maxSymbolPosition": 2}
+    assert normalized["rules"][1]["subjectScope"] == "strategy_portfolio"
+    assert normalized["rules"][1]["phase"] == "continuous"
+
+
+def test_compile_strategy_v3_risk_still_rejects_new_noncanonical_binding() -> None:
+    with pytest.raises(ValueError, match="requires position_group/pre_trade"):
+        compile_strategy_v3_risk(
+            {
+                "schemaVersion": "strategy-risk-overlay.v3",
+                "rules": [
+                    {
+                        "ruleId": "single-position",
+                        "ruleType": "max_symbol_position",
+                        "subjectScope": "order_intent",
+                        "phase": "continuous",
+                        "action": "block",
+                        "params": {"maxSymbolPosition": 2},
+                    }
+                ],
+            }
+        )
 
 
 def test_compile_strategy_v3_risk_preserves_portfolio_position_count() -> None:

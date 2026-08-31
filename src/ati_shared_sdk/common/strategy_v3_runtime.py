@@ -6,7 +6,11 @@ import copy
 from typing import Any, Mapping
 
 from .schemas.strategy_spec import ExitEngineSpec
-from .risk_ee_spec import normalize_strategy_risk_rule_params, require_executable_exit_engine_spec
+from .risk_ee_spec import (
+    get_strategy_risk_rule_registry,
+    normalize_strategy_risk_rule_params,
+    require_executable_exit_engine_spec,
+)
 from .spec_layering import StrategyRiskOverlayV3
 
 
@@ -28,6 +32,43 @@ _EE_TYPES_BY_SEMANTIC = {
     "reverse_signal.reduce_then_close": "reverseSignal",
     "trend_invalidation.close_confirmed": "trendInvalidation",
 }
+
+
+def normalize_persisted_strategy_v3_risk_overlay(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Upgrade known persisted V3 risk bindings before strict validation.
+
+    Early ``strategy-risk-overlay.v3`` records preserved the right rule type and
+    parameters but could carry the pre-registry subject/phase binding.  Current
+    save boundaries reject those bindings.  Read/execution boundaries use this
+    narrow migration so historical records resolve through the same registry
+    contract without accepting or discarding unknown rule types.
+    """
+
+    normalized = copy.deepcopy(dict(raw))
+    if normalized.get("schemaVersion") != "strategy-risk-overlay.v3":
+        return normalized
+    rows = normalized.get("rules")
+    if not isinstance(rows, list):
+        return normalized
+    registry = get_strategy_risk_rule_registry()
+    next_rows: list[Any] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            next_rows.append(copy.deepcopy(row))
+            continue
+        next_row = copy.deepcopy(dict(row))
+        rule_type = str(next_row.get("ruleType") or "").strip()
+        contract = registry.get(rule_type)
+        if contract is not None:
+            next_row["subjectScope"] = contract["subjectScope"]
+            next_row["phase"] = contract["phase"]
+            next_row["params"] = normalize_strategy_risk_rule_params(
+                rule_type,
+                copy.deepcopy(dict(next_row.get("params") or {})),
+            )
+        next_rows.append(next_row)
+    normalized["rules"] = next_rows
+    return normalized
 
 
 def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
