@@ -2,6 +2,15 @@
 
 from ati_shared_sdk.common.llm_types import LlmRunResult
 
+from .governor import (
+    LlmRequestContext,
+    LlmRequestGovernor,
+    LlmRequestGovernorUnavailableError,
+    LlmRequestPermit,
+    current_llm_request_context,
+    llm_request_context,
+)
+
 from .service import (
     LlmProviderConfig,
     LlmFailoverPolicy,
@@ -32,6 +41,12 @@ __all__ = [
     "LlmPromptTemplateStore",
     "LlmLogStore",
     "LlmService",
+    "LlmRequestContext",
+    "LlmRequestGovernor",
+    "LlmRequestGovernorUnavailableError",
+    "LlmRequestPermit",
+    "current_llm_request_context",
+    "llm_request_context",
     "render_prompt",
     "extract_json_payload",
     "resolve_llm_provider_config_path",
