@@ -29,6 +29,12 @@ from ati_shared_sdk.common.user_preferences import (
     normalize_language,
 )
 from ati_shared_sdk.database import BaseRepository
+from ati_shared_sdk.llm.governor import (
+    LlmRequestGovernor,
+    LlmRequestGovernorUnavailableError,
+    LlmRequestPermit,
+    current_llm_request_context,
+)
 
 LOGGER = logging.getLogger(__name__)
 _LOGGER_NAME = "llm.requests"
@@ -1440,16 +1446,25 @@ class LlmService:
         template_store: LlmPromptTemplateStore,
         log_store: LlmLogStore,
         upstream_5xx_notifier: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+        request_governor: LlmRequestGovernor | None = None,
     ) -> None:
         self._config_store = config_store
         self._template_store = template_store
         self._log_store = log_store
         self._upstream_5xx_notifier = upstream_5xx_notifier
+        self._request_governor = request_governor
         self._run_lock = asyncio.Lock()
         self._provider_states: dict[str, _LlmProviderRuntimeState] = {}
         self._effective_provider_id: str | None = None
         self._last_all_unavailable_signature: str | None = None
         self._web_ai_continuation_key: str | None = None
+
+    def set_request_governor(
+        self, request_governor: LlmRequestGovernor | None
+    ) -> None:
+        """Attach the provider-wide governor after infrastructure startup."""
+
+        self._request_governor = request_governor
 
     def runtime_status(self) -> dict[str, Any]:
         providers = self._list_configured_providers()
@@ -1462,6 +1477,11 @@ class LlmService:
             "enabledProviderCount": len(enabled_providers),
             "enabledProviderIds": [item.provider_id for item in enabled_providers],
             "failoverPolicy": policy.to_payload(),
+            "requestGovernorPolicy": (
+                dict(self._request_governor.policy_payload())
+                if self._request_governor is not None
+                else None
+            ),
             "providers": [
                 self._provider_states.get(item.provider_id, _LlmProviderRuntimeState()).to_payload(
                     provider_id=item.provider_id,
@@ -1487,6 +1507,24 @@ class LlmService:
         continuation: Mapping[str, Any] | None = None,
         continuation_key: str | None = None,
     ) -> LlmRunResult:
+        # Governed Web AI calls queue before the process-local lock so a later
+        # interactive request can take priority over a waiting background job.
+        # The distributed governor still guarantees one active Web AI request.
+        if self._request_governor is not None:
+            await self._config_store.refresh()
+            preferred = self._config_store.get_config()
+            if preferred.provider_id.strip().lower() == "web-ai":
+                return await self._run_once(
+                    module=module,
+                    variables=variables,
+                    template_id=template_id,
+                    request_id=request_id,
+                    max_attempts=max_attempts,
+                    timeout_seconds=timeout_seconds,
+                    continuation=continuation,
+                    continuation_key=continuation_key,
+                    process_lock_held=False,
+                )
         async with self._run_lock:
             return await self._run_once(
                 module=module,
@@ -1497,6 +1535,7 @@ class LlmService:
                 timeout_seconds=timeout_seconds,
                 continuation=continuation,
                 continuation_key=continuation_key,
+                process_lock_held=True,
             )
 
     async def _run_once(
@@ -1510,6 +1549,7 @@ class LlmService:
         timeout_seconds: int | None = None,
         continuation: Mapping[str, Any] | None = None,
         continuation_key: str | None = None,
+        process_lock_held: bool = False,
     ) -> LlmRunResult:
         await self._config_store.refresh()
         await self._template_store.refresh()
@@ -1607,9 +1647,28 @@ class LlmService:
                 configured_attempt_limit = 2 if max_attempts is None else max(1, int(max_attempts))
                 attempt_limit = 1 if half_open_probe else configured_attempt_limit
                 for attempt in range(1, attempt_limit + 1):
+                    request_permit: LlmRequestPermit | None = None
+                    fallback_lock_acquired = False
                     try:
                         if not selected_config.url:
                             raise RuntimeError("LLM URL is not configured")
+                        if self._request_governor is not None:
+                            request_context = current_llm_request_context()
+                            governor_wait_started = time.perf_counter()
+                            request_permit = await self._request_governor.acquire(
+                                provider_id=selected_config.provider_id,
+                                provider_url=selected_config.url,
+                                module=module,
+                                request_id=request_id,
+                                priority=request_context.priority,
+                                observer=request_context.observer,
+                            )
+                            if run_deadline is not None:
+                                # Queueing is scheduler time, not upstream execution time.
+                                run_deadline += time.perf_counter() - governor_wait_started
+                        if not process_lock_held and request_permit is None:
+                            await self._run_lock.acquire()
+                            fallback_lock_acquired = True
                         continuation_matches = (
                             isinstance(continuation, Mapping)
                             and str(continuation.get("providerId") or "")
@@ -1671,6 +1730,12 @@ class LlmService:
                         else:
                             response_text = str(completion)
                             upstream_token_usage = getattr(completion, "token_usage", None)
+                        await self._release_request_permit(
+                            request_permit,
+                            outcome="success",
+                            retry_after_seconds=None,
+                        )
+                        request_permit = None
                         upstream_response_id = getattr(completion, "response_id", None)
                         provider_attempts.append(
                             {
@@ -1685,6 +1750,9 @@ class LlmService:
                         self._last_all_unavailable_signature = None
                         if not _is_openai_compatible_provider(selected_config.provider):
                             self._web_ai_continuation_key = continuation_key
+                        if fallback_lock_acquired:
+                            self._run_lock.release()
+                            fallback_lock_acquired = False
                         if recovered:
                             await self._notify_provider_event(
                                 "cloud.llm.provider_recovered",
@@ -1717,8 +1785,22 @@ class LlmService:
                         provider_succeeded = True
                         break
                     except Exception as exc:  # noqa: BLE001
+                        if fallback_lock_acquired:
+                            self._run_lock.release()
+                            fallback_lock_acquired = False
                         last_provider_error = exc
                         decision = _classify_llm_failure(exc)
+                        retry_after = (
+                            exc.retry_after
+                            if isinstance(exc, LlmProviderRateLimitError)
+                            else None
+                        )
+                        await self._release_request_permit(
+                            request_permit,
+                            outcome=decision.reason,
+                            retry_after_seconds=retry_after,
+                        )
+                        request_permit = None
                         provider_attempts.append(
                             {
                                 "providerId": selected_config.provider_id,
@@ -1825,6 +1907,31 @@ class LlmService:
                 "continuationKey": continuation_key,
             },
         )
+
+    async def _release_request_permit(
+        self,
+        permit: LlmRequestPermit | None,
+        *,
+        outcome: str,
+        retry_after_seconds: int | None,
+    ) -> None:
+        if permit is None or self._request_governor is None:
+            return
+        try:
+            request_context = current_llm_request_context()
+            await self._request_governor.release(
+                permit,
+                outcome=outcome,
+                retry_after_seconds=retry_after_seconds,
+                observer=request_context.observer,
+            )
+        except Exception:  # noqa: BLE001
+            # The upstream result is authoritative. A failed release leaves a
+            # bounded Redis lease that prevents an unsafe immediate retry.
+            LOGGER.exception(
+                "Failed to release LLM request-governor permit provider=%s",
+                permit.provider_id,
+            )
 
     def _eligible_provider_candidates(self, policy: LlmFailoverPolicy) -> list[LlmProviderConfig]:
         providers = [item for item in self._list_configured_providers() if item.enabled]
@@ -2730,6 +2837,13 @@ def _upstream_http_status_code(exc: Exception) -> int | None:
 def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
     status_code = _upstream_http_status_code(exc)
     error_text = str(exc or "").strip().lower()
+    if isinstance(exc, LlmRequestGovernorUnavailableError):
+        return _LlmFailureDecision(
+            reason="request_governor_unavailable",
+            failover=False,
+            immediate_open=False,
+            retry_same_provider=False,
+        )
     if isinstance(exc, _LlmRunTimeoutError):
         return _LlmFailureDecision(
             reason="run_timeout",

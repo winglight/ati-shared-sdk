@@ -12,6 +12,7 @@ from ati_shared_sdk.llm.service import (
     LlmFailoverPolicy,
     LlmPromptTemplate,
     LlmProviderConfig,
+    LlmProviderRateLimitError,
     LlmService,
     _build_chat_request_payload,
     _request_chat_completion,
@@ -20,6 +21,7 @@ from ati_shared_sdk.llm.service import (
     _resolve_upstream_health_url,
     extract_json_payload,
 )
+from ati_shared_sdk.llm.governor import LlmRequestPermit, llm_request_context
 
 
 def test_extract_json_payload_accepts_provider_citation_newlines_after_valid_structure() -> None:
@@ -971,6 +973,159 @@ def _test_llm_service(
         ),
         log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
     )
+
+
+@pytest.mark.asyncio
+async def test_llm_service_uses_governor_and_propagates_background_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, object]] = []
+
+    class Governor:
+        def policy_payload(self) -> dict[str, object]:
+            return {"minimumRestSeconds": 60}
+
+        async def acquire(self, **kwargs: object) -> LlmRequestPermit:
+            events.append(("acquire", kwargs["priority"]))
+            return LlmRequestPermit(
+                provider_id=str(kwargs["provider_id"]),
+                token="permit-1",
+                scope_key="scope",
+                acquired_at_ms=1,
+            )
+
+        async def release(self, permit: LlmRequestPermit, **kwargs: object) -> None:
+            events.append(("release", kwargs["outcome"]))
+
+    async def request(**_kwargs: object) -> str:
+        return '{"ok":true}'
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = _test_llm_service(
+        LlmProviderConfig(
+            provider_id="web-ai",
+            provider="local_http",
+            url="http://web-ai.example/chat",
+        )
+    )
+    service.set_request_governor(Governor())  # type: ignore[arg-type]
+
+    with llm_request_context(priority="background"):
+        result = await service.run(module="test_module", variables={})
+
+    assert result.ok is True
+    assert events == [("acquire", "background"), ("release", "success")]
+    assert service.runtime_status()["requestGovernorPolicy"] == {
+        "minimumRestSeconds": 60
+    }
+
+
+@pytest.mark.asyncio
+async def test_interactive_web_ai_request_overtakes_waiting_background_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    background_waiting = asyncio.Event()
+    interactive_finished = asyncio.Event()
+    request_order: list[str] = []
+
+    class Governor:
+        def policy_payload(self) -> dict[str, object]:
+            return {"maximumInFlight": 1}
+
+        async def acquire(self, **kwargs: object) -> LlmRequestPermit:
+            priority = str(kwargs["priority"])
+            if priority == "background":
+                background_waiting.set()
+                await interactive_finished.wait()
+            return LlmRequestPermit(
+                provider_id="web-ai",
+                token=priority,
+                scope_key="scope",
+                acquired_at_ms=1,
+                metadata={"priority": priority},
+            )
+
+        async def release(self, permit: LlmRequestPermit, **_kwargs: object) -> None:
+            if permit.metadata["priority"] == "interactive":
+                interactive_finished.set()
+
+    async def request(**_kwargs: object) -> str:
+        request_order.append("background" if background_waiting.is_set() and interactive_finished.is_set() else "interactive")
+        return '{"ok":true}'
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = _test_llm_service(
+        LlmProviderConfig(
+            provider_id="web-ai",
+            provider="local_http",
+            url="http://web-ai.example/chat",
+        )
+    )
+    service.set_request_governor(Governor())  # type: ignore[arg-type]
+
+    async def run_background():
+        with llm_request_context(priority="background"):
+            return await service.run(module="test_module", variables={})
+
+    async def run_interactive():
+        with llm_request_context(priority="interactive"):
+            return await service.run(module="test_module", variables={})
+
+    background_task = asyncio.create_task(run_background())
+    await background_waiting.wait()
+    interactive_result = await run_interactive()
+    background_result = await background_task
+
+    assert interactive_result.ok and background_result.ok
+    assert request_order == ["interactive", "background"]
+
+
+@pytest.mark.asyncio
+async def test_llm_service_reports_retry_after_to_governor_on_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    releases: list[tuple[str, int | None]] = []
+
+    class Governor:
+        def policy_payload(self) -> dict[str, object]:
+            return {"rateLimitFloorSeconds": 900}
+
+        async def acquire(self, **_kwargs: object) -> LlmRequestPermit:
+            return LlmRequestPermit(
+                provider_id="web-ai",
+                token="permit-1",
+                scope_key="scope",
+                acquired_at_ms=1,
+            )
+
+        async def release(self, _permit: LlmRequestPermit, **kwargs: object) -> None:
+            releases.append(
+                (str(kwargs["outcome"]), kwargs["retry_after_seconds"])  # type: ignore[arg-type]
+            )
+
+    async def rate_limited(**_kwargs: object) -> str:
+        raise LlmProviderRateLimitError(
+            "request too frequent",
+            provider="chatgpt",
+            retry_after=900,
+        )
+
+    monkeypatch.setattr(
+        "ati_shared_sdk.llm.service._request_chat_completion", rate_limited
+    )
+    service = _test_llm_service(
+        LlmProviderConfig(
+            provider_id="web-ai",
+            provider="local_http",
+            url="http://web-ai.example/chat",
+        )
+    )
+    service.set_request_governor(Governor())  # type: ignore[arg-type]
+
+    result = await service.run(module="test_module", variables={}, max_attempts=1)
+
+    assert result.ok is False
+    assert releases == [("rate_limited", 900)]
 
 
 async def _async_noop() -> None:
