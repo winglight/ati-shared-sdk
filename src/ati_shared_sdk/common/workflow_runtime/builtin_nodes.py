@@ -550,6 +550,86 @@ class FeatureComputationTransformNode(_RunnerBackedNode):
     )
 
 
+_STATE_MACHINE_STORE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["maxItems"],
+    "properties": {
+        "type": {"type": "string", "const": "level_set"},
+        "maxItems": {"type": "integer", "minimum": 1},
+        "maxAgeBars": {"type": "integer", "minimum": 1},
+        "deduplicateBy": {"type": "string"},
+        "overflowPolicy": {"type": "string", "enum": ["drop_oldest", "error"]},
+    },
+}
+_STATE_MACHINE_STORE_OP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["store", "op"],
+    "properties": {
+        "store": {"type": "string"},
+        "op": {"type": "string", "enum": ["insert", "remove", "remove_where", "clear", "mark"]},
+        "value": {"type": ["number", "string", "boolean", "null"]},
+        "when": {"type": "string"},
+        "mark": {"type": "string"},
+    },
+}
+_STATE_MACHINE_ASSIGNMENT_VALUE_SCHEMA: dict[str, Any] = {
+    "oneOf": [
+        {
+            "type": "string",
+            "minLength": 1,
+            "not": {"enum": ["true", "false", "null", "True", "False", "None"]},
+            "description": (
+                "A non-literal state-machine expression. Emit boolean and null literals as native "
+                "JSON true, false, or null rather than quoted strings."
+            ),
+        },
+        {"type": "boolean"},
+        {"type": "number"},
+        {"type": "null"},
+    ]
+}
+_STATE_MACHINE_TRANSITION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["id", "from", "to", "when"],
+    "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "from": {
+            "oneOf": [
+                {"type": "string"},
+                {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            ]
+        },
+        "to": {"type": "string", "minLength": 1},
+        "priority": {"type": "integer"},
+        "when": {"type": "string", "minLength": 1},
+        "set": {
+            "type": "object",
+            "additionalProperties": _STATE_MACHINE_ASSIGNMENT_VALUE_SCHEMA,
+        },
+        "storeOps": {"type": "array", "items": _STATE_MACHINE_STORE_OP_SCHEMA},
+    },
+}
+_STATE_MACHINE_MACHINE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["id", "initialState", "variables", "transitions"],
+    "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "initialState": {"type": "string", "minLength": 1},
+        "variables": {"type": "object"},
+        "stores": {"type": "object", "additionalProperties": _STATE_MACHINE_STORE_SCHEMA},
+        "transitions": {
+            "type": "array",
+            "minItems": 1,
+            "items": _STATE_MACHINE_TRANSITION_SCHEMA,
+        },
+    },
+}
+
+
 class FeatureStateMachineNode(_RunnerBackedNode):
     output_type = "feature_set"
     DEFINITION = StrategyStudioNodeDefinition(
@@ -562,6 +642,10 @@ class FeatureStateMachineNode(_RunnerBackedNode):
         configSchema={
             "type": "object",
             "additionalProperties": False,
+            "description": (
+                "Closed deterministic state-machine DSL. Machine objects contain only id, initialState, "
+                "variables, optional stores, and transitions; never emit states, actions, or events."
+            ),
             "required": ["version", "partitionBy", "orderBy", "evaluation", "machines", "exports"],
             "properties": {
                 "version": {"type": "string", "const": "feature_state_machine.v1"},
@@ -577,9 +661,29 @@ class FeatureStateMachineNode(_RunnerBackedNode):
                         "assignments": {"type": "string", "const": "simultaneous"},
                         "nullConditionPolicy": {"type": "string", "const": "false"},
                     },
-                }, "parameters": {"type": "object"},
-                "windows": {"type": "object"}, "stores": {"type": "object"},
-                "machines": {"type": "array", "minItems": 1}, "exports": {"type": "object"},
+                },
+                "parameters": {"type": "object"},
+                "windows": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["expression"],
+                                "properties": {"expression": {"type": "string"}},
+                            },
+                        ]
+                    },
+                },
+                "stores": {"type": "object", "additionalProperties": _STATE_MACHINE_STORE_SCHEMA},
+                "machines": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": _STATE_MACHINE_MACHINE_SCHEMA,
+                },
+                "exports": {"type": "object", "additionalProperties": {"type": "string"}},
             },
         },
         uiSchema={"fields": [

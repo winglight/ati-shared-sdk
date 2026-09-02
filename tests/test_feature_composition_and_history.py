@@ -465,6 +465,41 @@ def test_history_coverage_uses_exchange_local_bucket_across_dst() -> None:
     assert report.ready
 
 
+def test_conservative_start_places_bar_warmup_before_calendar_window() -> None:
+    requirement = HistoryRequirement(
+        bar_warmup=99,
+        calendar_windows=(
+            SessionTimeHistoryWindow(
+                sessions=20,
+                session_timezone="America/New_York",
+                bucket_minutes=5,
+                include_current=False,
+                minimum_comparable_sessions=20,
+            ),
+        ),
+    )
+    end = datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
+
+    calendar_only = HistoryCoveragePlanner.conservative_start(end, requirement)
+    with_warmup = HistoryCoveragePlanner.conservative_start(
+        end,
+        requirement,
+        bar_interval_seconds=300,
+    )
+
+    assert calendar_only == end - timedelta(days=60)
+    assert with_warmup == calendar_only - timedelta(seconds=99 * 300 * 3)
+
+
+def test_conservative_start_rejects_invalid_bar_interval() -> None:
+    with pytest.raises(ValueError, match="bar_interval_seconds"):
+        HistoryCoveragePlanner.conservative_start(
+            datetime(2026, 9, 2, tzinfo=UTC),
+            HistoryRequirement(bar_warmup=1),
+            bar_interval_seconds=0,
+        )
+
+
 def test_history_requirement_rejects_unknown_contract_versions() -> None:
     with pytest.raises(ValueError, match="contractVersion"):
         HistoryRequirement.coerce(

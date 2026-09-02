@@ -3707,7 +3707,11 @@ class StrategyStudioWorkflowEngine:
             interval_seconds=interval_seconds,
         )
         if required_history.has_calendar_windows:
-            calendar_start = HistoryCoveragePlanner.conservative_start(end, required_history)
+            calendar_start = HistoryCoveragePlanner.conservative_start(
+                end,
+                required_history,
+                bar_interval_seconds=interval_seconds,
+            )
             requested_window_seconds = max(
                 requested_window_seconds,
                 int((end - calendar_start).total_seconds()),

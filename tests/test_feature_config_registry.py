@@ -3,6 +3,7 @@ from copy import deepcopy
 from ati_shared_sdk.common.workflow_runtime.builtin_nodes import (
     DecisionSignalRuleEngineNode,
     FeatureIndicatorPackNode,
+    FeatureStateMachineNode,
 )
 from ati_shared_sdk.common.workflow_runtime.computation_compiler import ComputationCompiler
 from ati_shared_sdk.common.workflow_runtime.computation_contracts import ComputationConfigError
@@ -41,6 +42,24 @@ def test_every_configurable_recommended_node_has_a_non_empty_default_config_temp
         assert template["recommended"] is True
         assert template["config"]
         assert list_node_config_template_summaries(node_type)
+
+
+def test_state_machine_node_schema_exposes_the_closed_machine_and_transition_contract() -> None:
+    schema = FeatureStateMachineNode.DEFINITION.config_schema
+    machine = schema["properties"]["machines"]["items"]
+    transition = machine["properties"]["transitions"]["items"]
+
+    assert machine["additionalProperties"] is False
+    assert set(machine["properties"]) == {
+        "id",
+        "initialState",
+        "variables",
+        "stores",
+        "transitions",
+    }
+    assert "states" not in machine["properties"]
+    assert transition["additionalProperties"] is False
+    assert transition["required"] == ["id", "from", "to", "when"]
 
 
 def test_indicator_catalog_uses_one_canonical_feature_collection() -> None:
@@ -258,13 +277,25 @@ def test_formula_computation_generation_contract_uses_declared_input_scope() -> 
     assert "never create an intermediate string-valued formula" in (
         contract["resultTypeRules"]["boolean"]
     )
+    assert "barTime = input.time" in contract["resultTypeRules"]["stringInputs"]
+    assert contract["invalidExamples"] == [
+        {
+            "reason": "The expression returns the string-valued bar.time input.",
+            "inputs": {"time": {"type": "series", "ref": "bar.time"}},
+            "expression": "input.time",
+            "outputs": {"value": "barTime"},
+        }
+    ]
+    assert contract["examples"][1]["expression"] == (
+        "input.time >= '09:30:00' and input.time < '16:00:00'"
+    )
     assert "limits.maxAstNodes" in contract["preflight"]
     assert "state machine" in contract["preflight"]
     assert "priceRsi" in contract["expressionScope"]["forbiddenOperands"][0]
     assert contract["examples"][0]["expression"] == (
         "input.close / input.close[-1] - 1"
     )
-    assert contract["examples"][1]["expression"].startswith("(input.priceRsi")
+    assert contract["examples"][2]["expression"].startswith("(input.priceRsi")
     assert all(
         "bar." not in example["expression"] and "feature." not in example["expression"]
         for example in contract["examples"]
@@ -272,10 +303,10 @@ def test_formula_computation_generation_contract_uses_declared_input_scope() -> 
 
     computation = {
         **contract["defaultInstance"],
-        "inputs": contract["examples"][1]["inputs"],
+        "inputs": contract["examples"][2]["inputs"],
         "parameters": {
             "language": "feature_formula.v2",
-            "expression": contract["examples"][1]["expression"],
+            "expression": contract["examples"][2]["expression"],
         },
     }
     # Replace earlier-computation refs with bars so this isolated contract test

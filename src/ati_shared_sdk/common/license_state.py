@@ -53,6 +53,7 @@ SERVICE_NAME_ALIASES = {
     "strategy-spec-service": "strategy_spec",
     "agents-service": "agents",
     "audit-service": "audit",
+    "screeners-service": "screeners",
     "simulation-service": "simulation",
     "simulation": "simulation",
     "sim": "simulation",
@@ -74,6 +75,7 @@ BASE_ALLOWED_SERVICES = [
     "market_data",
     "risk",
     "strategy",
+    "screeners",
     "audit",
     "simulation",
     "strategy_spec",
@@ -97,7 +99,14 @@ ONBOARDING_REASON_CLOUD_MEMBERSHIP_UNBOUND = "cloud_membership_unbound"
 ONBOARDING_REASON_TRIAL_ENDED = "trial_ended"
 
 CLOUD_TO_LOCAL_SERVICE_MAP = {
-    "core": ["api", "broker_runner", "account", "frontend", "service-watchdog"],
+    "core": [
+        "api",
+        "broker_runner",
+        "account",
+        "screeners",
+        "frontend",
+        "service-watchdog",
+    ],
     "market_data": ["market_data", "broker_runner"],
     "orders": ["orders", "broker_runner"],
     "risk": ["risk"],
@@ -121,6 +130,7 @@ LOCAL_SERVICE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "risk": ("market_data",),
     "strategy": ("market_data", "orders", "risk"),
     "strategy_spec": ("market_data", "orders", "risk"),
+    "screeners": ("broker_runner", "strategy_spec"),
 }
 
 

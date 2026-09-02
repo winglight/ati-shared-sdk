@@ -214,7 +214,12 @@ class HistoryCoveragePlanner:
     _TIMESTAMP_FIELDS = ("eventTime", "timestamp", "time", "start", "end")
 
     @staticmethod
-    def conservative_start(end: datetime, requirement: HistoryRequirement) -> datetime:
+    def conservative_start(
+        end: datetime,
+        requirement: HistoryRequirement,
+        *,
+        bar_interval_seconds: int | None = None,
+    ) -> datetime:
         normalized_end = end if end.tzinfo is not None else end.replace(tzinfo=UTC)
         calendar_days = max(
             (
@@ -225,7 +230,20 @@ class HistoryCoveragePlanner:
             ),
             default=0,
         )
-        return normalized_end.astimezone(UTC) - timedelta(days=calendar_days)
+        # ``bar_warmup`` belongs before the earliest comparable calendar
+        # sample, not merely before the evaluation row.  Add it outside the
+        # calendar window so a request boundary cannot leave the first selected
+        # session one or two upstream bars short.  The gap factor covers normal
+        # intraday/session closures while readiness remains timestamp-validated.
+        warmup_seconds = 0
+        if bar_interval_seconds is not None:
+            if isinstance(bar_interval_seconds, bool) or bar_interval_seconds < 1:
+                raise ValueError("bar_interval_seconds must be a positive integer")
+            warmup_seconds = requirement.bar_warmup * bar_interval_seconds * 3
+        return normalized_end.astimezone(UTC) - timedelta(
+            days=calendar_days,
+            seconds=warmup_seconds,
+        )
 
     def evaluate(
         self,
