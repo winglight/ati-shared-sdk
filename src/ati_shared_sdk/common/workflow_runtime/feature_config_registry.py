@@ -679,6 +679,79 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
     return _get_formula_feature_dsl_contract()
 
 
+def get_formula_computation_generation_contract() -> dict[str, Any]:
+    """Return the authoritative prompt contract for a v3 formula computation.
+
+    The formula DSL also documents legacy derived-feature expressions, where
+    bare feature names are valid. A v3 computation is stricter: every operand
+    is declared in ``inputs`` and the expression uses ``input.<name>`` only.
+    """
+
+    language = _get_formula_feature_dsl_contract()
+    return {
+        "schemaVersion": "formula_computation_generation.v1",
+        "implementation": {"name": "feature_formula", "version": "2.0.0"},
+        "languageVersion": FORMULA_COMPUTATION_LANGUAGE_VERSION,
+        "defaultInstance": {
+            "id": "formula_value",
+            "kind": "formula",
+            "implementation": {"name": "feature_formula", "version": "2.0.0"},
+            "inputs": {"close": {"type": "series", "ref": "bar.close"}},
+            "parameters": {
+                "expression": "input.close",
+                "language": FORMULA_COMPUTATION_LANGUAGE_VERSION,
+            },
+            "condition": {"type": "always"},
+            "outputs": {"value": "formulaValue"},
+        },
+        "expressionScope": {
+            "allowedOperands": "input.<declaredInputName>",
+            "forbiddenOperands": [
+                "bare input names such as close or priceRsi",
+                "bar.<field> inside the expression",
+                "feature.<alias> inside the expression",
+                "undeclared names",
+            ],
+            "inputReferenceByNodeType": {
+                "feature.indicator_pack": "bar.<field> or feature.<earlierComputationOutputAlias>",
+                "feature.computation_transform": "source.<upstreamAlias> or feature.<earlierComputationOutputAlias>",
+            },
+            "dependencyOrder": (
+                "Every feature.<alias> input ref must name an output alias declared by an earlier "
+                "computation in the same computations array."
+            ),
+            "historySyntax": "input.<declaredInputName>[-N]",
+        },
+        "allowedFunctions": [
+            {"name": item["name"], "signature": item["signature"]}
+            for item in language["functions"]
+        ],
+        "operators": deepcopy(language["operators"]),
+        "limits": deepcopy(language["limits"]),
+        "examples": [
+            {
+                "inputs": {"close": {"type": "series", "ref": "bar.close"}},
+                "expression": "input.close / input.close[-1] - 1",
+            },
+            {
+                "inputs": {
+                    "priceRsi": {"type": "series", "ref": "feature.priceRsi3"},
+                    "returnRsi": {"type": "series", "ref": "feature.returnRsi2"},
+                    "percentRank": {
+                        "type": "series",
+                        "ref": "feature.returnPercentRank100",
+                    },
+                },
+                "expression": "(input.priceRsi + input.returnRsi + input.percentRank) / 3",
+            },
+        ],
+        "preflight": (
+            "Before returning, every non-function identifier in parameters.expression must resolve "
+            "to an exact key in the same computation's inputs object through input.<key>."
+        ),
+    }
+
+
 def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> None:
     """Validate template config against the executable runtime contract."""
 
@@ -897,6 +970,7 @@ __all__ = [
     "get_feature_node_config_template",
     "get_node_config_template",
     "get_formula_feature_dsl_contract",
+    "get_formula_computation_generation_contract",
     "list_feature_node_config_template_summaries",
     "list_node_config_template_summaries",
     "list_indicator_definitions",
