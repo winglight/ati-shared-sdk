@@ -259,7 +259,7 @@ def _compile_match_policy(
     enabled_by_id = {
         str(rule.get("id") or "").strip(): rule
         for rule in all_rules
-        if rule.get("enabled", True) is not False
+        if rule.get("enabled", True) is not False and rule.get("required", True) is not False
     }
     unknown_must = [rule_id for rule_id in must_rule_ids if rule_id not in enabled_by_id]
     if unknown_must:
@@ -273,7 +273,11 @@ def _compile_match_policy(
     default_side = _default_entry_side(direction)
     sides = ("long", "short") if default_side == "both" else (default_side,)
     for rules_path, rules in rule_collections:
-        enabled_rules = [rule for rule in rules if rule.get("enabled", True) is not False]
+        enabled_rules = [
+            rule
+            for rule in rules
+            if rule.get("enabled", True) is not False and rule.get("required", True) is not False
+        ]
         if not enabled_rules:
             continue
         for side in sides:
@@ -305,6 +309,16 @@ def _compile_match_policy(
 def _rule_applies_to_side(rule: Mapping[str, Any], *, side: str, default_side: str) -> bool:
     rule_side = str(rule.get("side") or default_side).strip().lower()
     return rule_side in {"both", side}
+
+
+def _feature_set_aliases(group: Mapping[str, Any]) -> tuple[str, ...]:
+    raw_aliases = group.get("inputAliases")
+    if isinstance(raw_aliases, Sequence) and not isinstance(raw_aliases, (str, bytes)):
+        aliases = tuple(str(value).strip() for value in raw_aliases if str(value).strip())
+        if aliases:
+            return aliases
+    alias = str(group.get("inputAlias") or "").strip()
+    return (alias,) if alias else ()
 
 
 def _compile_signal_rule_engine_v3(
@@ -356,15 +370,15 @@ def _compile_signal_rule_engine_v3(
                 path=f"config.featureSets[{index}]",
                 node_id=node_id,
             )
-        alias = str(group.get("inputAlias") or "").strip()
-        if not alias or alias in aliases:
+        group_aliases = _feature_set_aliases(group)
+        if not group_aliases or len(set(group_aliases)) != len(group_aliases) or aliases.intersection(group_aliases):
             _fail(
-                "featureSets inputAlias must be present and unique.",
+                "featureSets inputAlias/inputAliases must cover unique, non-empty aliases.",
                 code="signal_rule_v3_feature_set_alias_invalid",
                 path=f"config.featureSets[{index}].inputAlias",
                 node_id=node_id,
             )
-        aliases.add(alias)
+        aliases.update(group_aliases)
         enabled_group_rule_count = 0
         for phase in ("entry", "exit"):
             rules = _rules(
@@ -755,7 +769,12 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                 node_id=node_id,
             )
     configured_groups = list(config.get("featureSets") or [])
-    configured_aliases = {str(group.get("inputAlias") or "").strip() for group in configured_groups if isinstance(group, Mapping)}
+    configured_aliases = {
+        alias
+        for group in configured_groups
+        if isinstance(group, Mapping)
+        for alias in _feature_set_aliases(group)
+    }
     if configured_aliases != set(rows_by_alias):
         _fail(
             "Connected feature aliases must exactly match config.featureSets inputAlias values.",
@@ -764,8 +783,13 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
             node_id=node_id,
         )
     for group_index, group in enumerate(configured_groups):
-        alias = str(group.get("inputAlias") or "").strip()
-        alias_features = {key for row in rows_by_alias[alias] for key in row}
+        group_aliases = _feature_set_aliases(group)
+        alias_features = {
+            key
+            for alias in group_aliases
+            for row in rows_by_alias[alias]
+            for key in row
+        }
         for phase in ("entry", "exit"):
             rules = _rules(
                 group.get(f"{phase}Rules") or [],
@@ -802,11 +826,33 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
         for group_index, group in enumerate(configured_groups)
         for phase in ("entry", "exit")
     )
+    flattened_rows_by_group: list[tuple[str, list[dict[str, Any]]]] = []
+    for group in configured_groups:
+        group_aliases = _feature_set_aliases(group)
+        group_key = "+".join(group_aliases)
+        group_rows: list[dict[str, Any]] = []
+        for row_index in range(len(anchor_rows)):
+            merged: dict[str, Any] = {}
+            for input_alias in group_aliases:
+                for key, value in rows_by_alias[input_alias][row_index].items():
+                    previous = merged.get(key)
+                    if key in merged and previous is not None and value is not None and previous != value:
+                        _fail(
+                            f"Feature `{key}` has conflicting values while flattening inputs {', '.join(group_aliases)}.",
+                            code="signal_rule_v3_feature_collision",
+                            path=f"features.{input_alias}.{key}",
+                            node_id=node_id,
+                        )
+                    if key not in merged or previous is None:
+                        merged[key] = value
+            group_rows.append(merged)
+        flattened_rows_by_group.append((group_key, group_rows))
     for index, anchor_row in enumerate(anchor_rows):
         for phase in ("entry", "exit"):
             group_results: dict[str, dict[str, tuple[bool, list[str]]]] = {side: {} for side in sides}
             for group_index, group in enumerate(configured_groups):
-                alias = str(group.get("inputAlias") or "").strip()
+                group_aliases = _feature_set_aliases(group)
+                alias, group_rows = flattened_rows_by_group[group_index]
                 rules = _rules(
                     group.get(f"{phase}Rules") or [],
                     path=f"config.featureSets[{group_index}].{phase}Rules",
@@ -820,7 +866,7 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                     rules,
                     rules_path=f"config.featureSets[{group_index}].{phase}Rules",
                     index=index,
-                    rows=rows_by_alias[alias],
+                    rows=group_rows,
                     bars=bar_rows,
                     parameters=params,
                     combine=str(group.get(f"{phase}Combine") or ("all" if phase == "entry" else "any")).strip().lower(),
@@ -1125,6 +1171,7 @@ def _evaluate_rules(
         matched_ids: list[str] = []
         failed_optional_ids: list[str] = []
         applicable_results: dict[str, bool] = {}
+        required_applicable_results: dict[str, bool] = {}
         for rule_index, rule in enumerate(rules):
             if rule.get("enabled", True) is False:
                 continue
@@ -1147,16 +1194,16 @@ def _evaluate_rules(
                     failed_optional_ids.append(rule_id)
             else:
                 required_results.append(passed)
+                required_applicable_results[rule_id] = passed
                 if passed:
                     matched_ids.append(rule_id)
         if combine == "n_of_all":
-            applicable_must = [rule_id for rule_id in must_rule_ids if rule_id in applicable_results]
-            passed_count = sum(1 for passed in applicable_results.values() if passed)
-            required_passed = (
-                bool(applicable_results)
-                and minimum_matches is not None
+            applicable_must = [rule_id for rule_id in must_rule_ids if rule_id in required_applicable_results]
+            passed_count = sum(1 for passed in required_applicable_results.values() if passed)
+            required_passed = not required_applicable_results or (
+                minimum_matches is not None
                 and passed_count >= minimum_matches
-                and all(applicable_results[rule_id] for rule_id in applicable_must)
+                and all(required_applicable_results[rule_id] for rule_id in applicable_must)
             )
             failed_optional_ids = [
                 rule_id
@@ -1164,8 +1211,8 @@ def _evaluate_rules(
                 if not passed and rule_id not in applicable_must
             ]
         else:
-            required_passed = all(required_results) if combine == "all" else any(required_results)
-        if (applicable_results if combine == "n_of_all" else required_results) and required_passed:
+            required_passed = not required_results or (all(required_results) if combine == "all" else any(required_results))
+        if applicable_results and required_passed:
             matches.append((side, matched_ids))
         failed_optional[side] = failed_optional_ids
     return matches, failed_optional

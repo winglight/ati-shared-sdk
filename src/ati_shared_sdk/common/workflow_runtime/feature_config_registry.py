@@ -739,11 +739,28 @@ def get_formula_computation_generation_contract() -> dict[str, Any]:
                 "session predicate from bar.time, compare the declared time input to literal HH:MM:SS "
                 "strings in the same expression; never create an intermediate string-valued formula."
             ),
+            "stringInputs": (
+                "String-valued raw inputs may be operands of a boolean comparison, but they can never "
+                "be the result of a formula computation. Do not materialize pass-through helpers such "
+                "as barTime = input.time or eventTimestamp = input.timestamp."
+            ),
         },
+        "invalidExamples": [
+            {
+                "reason": "The expression returns the string-valued bar.time input.",
+                "inputs": {"time": {"type": "series", "ref": "bar.time"}},
+                "expression": "input.time",
+                "outputs": {"value": "barTime"},
+            },
+        ],
         "examples": [
             {
                 "inputs": {"close": {"type": "series", "ref": "bar.close"}},
                 "expression": "input.close / input.close[-1] - 1",
+            },
+            {
+                "inputs": {"time": {"type": "series", "ref": "bar.time"}},
+                "expression": "input.time >= '09:30:00' and input.time < '16:00:00'",
             },
             {
                 "inputs": {
@@ -761,7 +778,8 @@ def get_formula_computation_generation_contract() -> dict[str, Any]:
             "Before returning, every non-function identifier in parameters.expression must resolve "
             "to an exact key in the same computation's inputs object through input.<key>. The inferred "
             "result must be number or boolean, and the expression must stay within limits.maxAstNodes; "
-            "use a state machine instead of unrolling many repeated historical branches."
+            "delete unused computations, reject every pass-through of a string-valued input, and use "
+            "a state machine instead of unrolling many repeated historical branches."
         ),
     }
 

@@ -198,6 +198,33 @@ def test_v3_formula_preserves_raw_time_as_string_for_session_comparisons() -> No
     ]
 
 
+def test_v3_formula_rejects_string_time_passthrough_with_generation_error_path() -> None:
+    config = {
+        "version": "indicator_pack.v3",
+        "computations": [
+            {
+                "id": "bar_time_value",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {"time": {"type": "series", "ref": "bar.time"}},
+                "parameters": {
+                    "expression": "input.time",
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "barTime"},
+            }
+        ],
+    }
+
+    with pytest.raises(ComputationConfigError) as error:
+        ComputationCompiler().compile(config)
+
+    assert error.value.code == "formula_parse_invalid"
+    assert error.value.path == "computations[0].parameters.expression"
+    assert "Formula output type is inconsistent" in str(error.value)
+
+
 def test_every_catalog_default_executes_through_the_same_generic_node_executor() -> None:
     engine = StrategyStudioWorkflowEngine()
     for item in get_computation_catalog()["items"]:

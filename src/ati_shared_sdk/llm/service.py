@@ -430,7 +430,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 attachment_context_hint 中内联 contract 定义的 generate operation。Strategy Definition 已通过支持能力审核，本步骤必须生成完整可执行 Workflow；只允许返回 contract output.shape 中的 workflow 与非空 summary，禁止返回 error、status、message、code、拒绝说明或部分图。立即且仅在聊天正文中返回一个有效 JSON 对象；禁止在输出中引用 contract 名称、标记或 taskFacts 键名，禁止创建 artifact、canvas、文件或下载项，禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。严格使用 contract workflowSchema、nodeRegistry、specializedContracts 和 taskFacts；不得引用不存在的附件或字段。feature_formula 结果只允许 number 或 boolean：禁止透传 time、timestamp、symbol 等字符串；session 条件必须在同一个公式内把已声明的 time 输入与 HH:MM:SS 字面量比较成 boolean。每条公式必须小于 formulaComputationContract.limits.maxAstNodes；多 bar 生命周期必须使用 feature.state_machine，禁止展开成重复历史分支组成的长 OR 表达式。返回前逐项检查节点版本、计算依赖顺序、公式输入、结果类型、AST 限额、公式函数和 Signal feature ref 均符合附件合同。
+执行 attachment_context_hint 中内联 contract 定义的 generate operation。Strategy Definition 已通过支持能力审核，本步骤必须生成完整可执行 Workflow；只允许返回 contract output.shape 中的 workflow 与非空 summary，禁止返回 error、status、message、code、拒绝说明或部分图。立即且仅在聊天正文中返回一个有效 JSON 对象；禁止在输出中引用 contract 名称、标记或 taskFacts 键名，禁止创建 artifact、canvas、文件或下载项，禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。严格使用 contract workflowSchema、nodeRegistry、specializedContracts 和 taskFacts；不得引用不存在的附件或字段。feature_formula 结果只允许 number 或 boolean：禁止透传 time、timestamp、symbol 等字符串，尤其禁止生成 expression=input.time、outputs.value=barTime 之类的中间 computation；session 条件必须由该 boolean computation 自己声明 bar.time 输入并在同一个公式内与 HH:MM:SS 字面量比较。删除没有消费者的 computation。每条公式必须小于 formulaComputationContract.limits.maxAstNodes；多 bar 生命周期必须使用 feature.state_machine，禁止展开成重复历史分支组成的长 OR 表达式。返回前逐项检查节点版本、计算依赖顺序、公式输入、结果类型、AST 限额、公式函数和 Signal feature ref 均符合附件合同。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -2383,8 +2383,10 @@ def apply_attachment_governed_prompt(
             "specializedContracts 与 taskFacts；不得引用不存在的附件、bindingProjection、materializationSteps 或字段。"
             "Strategy Definition 已通过支持能力审核，只允许返回完整 workflow 与非空顶层字符串字段 summary；"
             "禁止返回 error、status、message、code、拒绝说明或部分图；changeSummary 不能替代 summary；"
-            "feature_formula 结果只允许 number 或 boolean；禁止透传 time、timestamp、symbol 等字符串；"
-            "session 条件必须在同一个公式内把已声明的 time 输入与 HH:MM:SS 字面量比较成 boolean；"
+            "feature_formula 结果只允许 number 或 boolean；禁止透传 time、timestamp、symbol 等字符串，尤其禁止生成 "
+            "expression=input.time、outputs.value=barTime 之类的中间 computation；"
+            "session 条件必须由该 boolean computation 自己声明 bar.time 输入并在同一个公式内与 HH:MM:SS 字面量比较；"
+            "删除没有消费者的 computation；"
             "每条公式必须小于 formulaComputationContract.limits.maxAstNodes；多 bar 生命周期必须使用 "
             "feature.state_machine，禁止展开成重复历史分支组成的长 OR 表达式；"
             "返回前逐项检查节点版本、计算依赖顺序、公式输入、结果类型、AST 限额、公式函数和 Signal feature ref 均符合附件合同。"
