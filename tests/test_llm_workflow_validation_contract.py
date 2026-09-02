@@ -361,6 +361,8 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
     assert "公式函数" in prompt
     assert "结果只允许 number 或 boolean" in prompt
     assert "禁止透传 time、timestamp、symbol" in prompt
+    assert "expression=input.time" in prompt
+    assert "删除没有消费者的 computation" in prompt
     assert "formulaComputationContract.limits.maxAstNodes" in prompt
     assert "多 bar 生命周期必须使用 feature.state_machine" in prompt
     assert "长 OR 表达式" in prompt
