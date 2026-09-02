@@ -1,10 +1,15 @@
+from copy import deepcopy
+
 from ati_shared_sdk.common.workflow_runtime.builtin_nodes import (
     DecisionSignalRuleEngineNode,
     FeatureIndicatorPackNode,
 )
+from ati_shared_sdk.common.workflow_runtime.computation_compiler import ComputationCompiler
+from ati_shared_sdk.common.workflow_runtime.computation_contracts import ComputationConfigError
 from ati_shared_sdk.common.workflow_runtime.feature_config_registry import (
     build_node_config_help,
     get_default_node_config_template,
+    get_formula_computation_generation_contract,
     get_formula_feature_dsl_contract,
     list_node_config_template_summaries,
     list_indicator_definitions,
@@ -241,6 +246,48 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
         "lowest(low, 5)[-1]",
         "sessionCumVolume / mean_by_session_time(sessionCumVolume, 20)",
     }
+
+
+def test_formula_computation_generation_contract_uses_declared_input_scope() -> None:
+    contract = get_formula_computation_generation_contract()
+
+    assert contract["schemaVersion"] == "formula_computation_generation.v1"
+    assert contract["expressionScope"]["allowedOperands"] == "input.<declaredInputName>"
+    assert contract["expressionScope"]["historySyntax"] == "input.<declaredInputName>[-N]"
+    assert "priceRsi" in contract["expressionScope"]["forbiddenOperands"][0]
+    assert contract["examples"][0]["expression"] == (
+        "input.close / input.close[-1] - 1"
+    )
+    assert contract["examples"][1]["expression"].startswith("(input.priceRsi")
+    assert all(
+        "bar." not in example["expression"] and "feature." not in example["expression"]
+        for example in contract["examples"]
+    )
+
+    computation = {
+        **contract["defaultInstance"],
+        "inputs": contract["examples"][1]["inputs"],
+        "parameters": {
+            "language": "feature_formula.v2",
+            "expression": contract["examples"][1]["expression"],
+        },
+    }
+    # Replace earlier-computation refs with bars so this isolated contract test
+    # exercises expression scope without needing unrelated producer fixtures.
+    computation["inputs"] = {
+        key: {"type": "series", "ref": "bar.close"}
+        for key in computation["inputs"]
+    }
+    ComputationCompiler().compile(
+        {"version": "indicator_pack.v3", "computations": [computation]}
+    )
+
+    invalid = deepcopy(computation)
+    invalid["parameters"]["expression"] = "(priceRsi + returnRsi + percentRank) / 3"
+    with pytest.raises(ComputationConfigError, match="Unknown feature `priceRsi`"):
+        ComputationCompiler().compile(
+            {"version": "indicator_pack.v3", "computations": [invalid]}
+        )
 
 
 def test_formula_analysis_reports_dependencies_warmup_and_output_type() -> None:
