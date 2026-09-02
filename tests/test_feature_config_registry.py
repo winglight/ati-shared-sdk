@@ -254,6 +254,12 @@ def test_formula_computation_generation_contract_uses_declared_input_scope() -> 
     assert contract["schemaVersion"] == "formula_computation_generation.v1"
     assert contract["expressionScope"]["allowedOperands"] == "input.<declaredInputName>"
     assert contract["expressionScope"]["historySyntax"] == "input.<declaredInputName>[-N]"
+    assert contract["resultTypeRules"]["allowed"] == ["number", "boolean"]
+    assert "never create an intermediate string-valued formula" in (
+        contract["resultTypeRules"]["boolean"]
+    )
+    assert "limits.maxAstNodes" in contract["preflight"]
+    assert "state machine" in contract["preflight"]
     assert "priceRsi" in contract["expressionScope"]["forbiddenOperands"][0]
     assert contract["examples"][0]["expression"] == (
         "input.close / input.close[-1] - 1"

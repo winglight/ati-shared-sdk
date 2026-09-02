@@ -728,6 +728,18 @@ def get_formula_computation_generation_contract() -> dict[str, Any]:
         ],
         "operators": deepcopy(language["operators"]),
         "limits": deepcopy(language["limits"]),
+        "resultTypeRules": {
+            "allowed": ["number", "boolean"],
+            "number": (
+                "Use a numeric operand or arithmetic expression. Every operand must resolve to a "
+                "numeric input; do not pass through time, timestamp, symbol, or another string input."
+            ),
+            "boolean": (
+                "Use a top-level comparison, and/or expression, or `not` expression. To derive a "
+                "session predicate from bar.time, compare the declared time input to literal HH:MM:SS "
+                "strings in the same expression; never create an intermediate string-valued formula."
+            ),
+        },
         "examples": [
             {
                 "inputs": {"close": {"type": "series", "ref": "bar.close"}},
@@ -747,7 +759,9 @@ def get_formula_computation_generation_contract() -> dict[str, Any]:
         ],
         "preflight": (
             "Before returning, every non-function identifier in parameters.expression must resolve "
-            "to an exact key in the same computation's inputs object through input.<key>."
+            "to an exact key in the same computation's inputs object through input.<key>. The inferred "
+            "result must be number or boolean, and the expression must stay within limits.maxAstNodes; "
+            "use a state machine instead of unrolling many repeated historical branches."
         ),
     }
 
