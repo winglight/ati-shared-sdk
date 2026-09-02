@@ -321,6 +321,19 @@ def _feature_set_aliases(group: Mapping[str, Any]) -> tuple[str, ...]:
     return (alias,) if alias else ()
 
 
+def _flattened_values_equal(key: str, left: Any, right: Any) -> bool:
+    if left == right:
+        return True
+    if key in {"timestamp", "time", "start", "end", "eventTime", "availableAt"}:
+        try:
+            left_time = datetime.fromisoformat(str(left).replace("Z", "+00:00"))
+            right_time = datetime.fromisoformat(str(right).replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        return left_time == right_time
+    return False
+
+
 def _compile_signal_rule_engine_v3(
     config: Mapping[str, Any],
     *,
@@ -836,7 +849,7 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
             for input_alias in group_aliases:
                 for key, value in rows_by_alias[input_alias][row_index].items():
                     previous = merged.get(key)
-                    if key in merged and previous is not None and value is not None and previous != value:
+                    if key in merged and previous is not None and value is not None and not _flattened_values_equal(key, previous, value):
                         _fail(
                             f"Feature `{key}` has conflicting values while flattening inputs {', '.join(group_aliases)}.",
                             code="signal_rule_v3_feature_collision",

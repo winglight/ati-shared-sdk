@@ -33,7 +33,7 @@ def _bars(count: int) -> list[dict[str, object]]:
     ]
 
 
-def test_n_of_all_counts_every_enabled_rule_and_requires_must_rules() -> None:
+def test_n_of_all_ignores_optional_rules_and_requires_must_rules() -> None:
     bars = _bars(3)
     rows = [
         {**bars[0], "a": True, "b": True, "c": False},
@@ -45,7 +45,7 @@ def test_n_of_all_counts_every_enabled_rule_and_requires_must_rules() -> None:
         "direction": "long_only",
         "combine": "n_of_all",
         "minimumMatches": 2,
-        "must": ["a"],
+        "must": ["b"],
         "entryRules": [
             _rule("a", "a", required=False),
             _rule("b", "b"),
@@ -62,11 +62,72 @@ def test_n_of_all_counts_every_enabled_rule_and_requires_must_rules() -> None:
         timeframe="1m",
     )
 
-    assert [signal["barIndex"] for signal in result.signals] == [0, 2]
-    assert result.signals[0]["matchedRuleIds"] == ["a", "b"]
+    assert [signal["barIndex"] for signal in result.signals] == [1]
+    assert result.signals[0]["matchedRuleIds"] == ["b", "c"]
     assert result.rule_traces["combine"] == "n_of_all"
     assert result.rule_traces["minimumMatches"] == 2
-    assert result.rule_traces["must"] == ["a"]
+    assert result.rule_traces["must"] == ["b"]
+
+
+def test_optional_only_group_is_neutral_true() -> None:
+    bars = _bars(2)
+    rows = [
+        {**bars[0], "optional": False},
+        {**bars[1], "optional": True},
+    ]
+    result = evaluate_signal_rule_engine_vectorized(
+        bars,
+        rows,
+        {
+            "version": DSL_VERSION,
+            "direction": "long_only",
+            "combine": "all",
+            "entryRules": [_rule("optional", "optional", required=False)],
+            "exitRules": [],
+        },
+        symbol="MNQ",
+        timeframe="1m",
+    )
+
+    assert [signal["barIndex"] for signal in result.signals] == [0, 1]
+    assert result.signals[0]["failedOptionalRuleIds"] == ["optional"]
+
+
+def test_v3_flattens_multiple_inputs_into_one_rule_group() -> None:
+    bars = _bars(2)
+    config = {
+        "version": DSL_V3_VERSION,
+        "direction": "long_only",
+        "anchorInput": "base",
+        "alignment": {"mode": "exact", "onMissing": "unknown"},
+        "unknownPolicy": "no_signal",
+        "featureSets": [{
+            "inputAlias": "base",
+            "inputAliases": ["base", "context", "lifecycle"],
+            "entryCombine": "all",
+            "entryRules": [
+                _rule("optional_window", "window", required=False),
+                _rule("balanced", "balanced"),
+                _rule("trigger", "trigger"),
+            ],
+            "exitCombine": "any",
+            "exitRules": [],
+        }],
+        "featureSetCombine": {"entry": "all", "exit": "any"},
+    }
+    result = evaluate_signal_rule_engine_feature_sets_vectorized(
+        {
+            "base": [{**bars[0], "window": False}, {**bars[1], "window": True}],
+            "context": [{**bars[0], "balanced": True}, {**bars[1], "balanced": False}],
+            "lifecycle": [{**bars[0], "trigger": True}, {**bars[1], "trigger": True}],
+        },
+        bars,
+        config,
+        symbol="MNQ",
+        timeframe="1m",
+    )
+
+    assert [(signal["barIndex"], signal["action"]) for signal in result.signals] == [(0, "BUY")]
 
 
 @pytest.mark.parametrize(
