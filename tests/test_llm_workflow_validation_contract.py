@@ -349,8 +349,13 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
     assert "nodeRegistry" in prompt
     assert "bindingProjection" in prompt
     assert "不存在" in prompt
-    assert "按附件 output 输出非空顶层字符串字段 summary" in prompt
     assert "operationContract.response" not in prompt
+
+    assert "Strategy Definition 已通过支持能力审核" in prompt
+    assert "只允许返回完整 workflow" in prompt
+    assert "禁止返回 error、status、message、code" in prompt
+    assert "计算依赖顺序" in prompt
+    assert "公式函数" in prompt
 
 
 def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None:
@@ -369,6 +374,7 @@ async def test_prompt_store_upgrades_persisted_generation_templates_to_builtin_c
         "agents-strategy-studio-v2-intent-default",
         "agents-strategy-studio-v2-intent-with-algorithm-default",
         "agents-strategy-studio-v2-workflow-generation-default",
+        "strategy-audit-workflow-generation-default",
         "agents-strategy-studio-v2-workflow-revision-default",
         "agents-strategy-studio-v2-workflow-repair-default",
         "strategy-research-workflow-default",
