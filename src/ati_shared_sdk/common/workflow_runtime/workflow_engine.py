@@ -1032,8 +1032,9 @@ class StrategyStudioWorkflowEngine:
                             "type": "array",
                             "items": {
                                 "type": "object",
-                                "properties": {
-                                    "inputAlias": {"type": "string"},
+                        "properties": {
+                            "inputAlias": {"type": "string"},
+                            "inputAliases": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
                                     "entryCombine": {"type": "string", "enum": ["all", "any", "n_of_all"]},
                                     "entryMinimumMatches": {"type": "integer", "minimum": 1},
                                     "entryMust": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
@@ -2970,9 +2971,15 @@ class StrategyStudioWorkflowEngine:
                     if str(alias or "").strip()
                 }
                 configured_aliases = {
-                    str(group.get("inputAlias") or "").strip()
+                    alias
                     for group in (node.config.get("featureSets") or [])
-                    if isinstance(group, Mapping) and str(group.get("inputAlias") or "").strip()
+                    if isinstance(group, Mapping)
+                    for alias in (
+                        [str(value).strip() for value in group.get("inputAliases", []) if str(value).strip()]
+                        if isinstance(group.get("inputAliases"), list) and group.get("inputAliases")
+                        else [str(group.get("inputAlias") or "").strip()]
+                    )
+                    if alias
                 }
                 if connected_aliases and connected_aliases != configured_aliases:
                     issues.append(

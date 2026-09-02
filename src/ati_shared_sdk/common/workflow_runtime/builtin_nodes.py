@@ -48,8 +48,9 @@ def _signal_rule_dsl_rule_schema() -> dict[str, Any]:
         "required": ["id", "left", "operator"],
         "properties": {
             "id": {"type": "string", "minLength": 1},
+            "inputAlias": {"type": "string", "description": "Source provenance inside a flattened multi-input group."},
             "enabled": {"type": "boolean", "description": "Defaults to true. enabled=false rules are ignored."},
-            "required": {"type": "boolean", "description": "Legacy all/any participation flag; defaults to true."},
+            "required": {"type": "boolean", "description": "Controls condition participation; required=false is diagnostic-only and never gates or counts toward combination thresholds."},
             "side": {"type": "string", "enum": ["long", "short", "both"]},
             "left": operand_schema,
             "operator": {
@@ -1178,6 +1179,7 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                         "type": "object",
                         "properties": {
                             "inputAlias": {"type": "string"},
+                            "inputAliases": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
                             "entryCombine": {"type": "string", "enum": ["all", "any", "n_of_all"]},
                             "entryMinimumMatches": {"type": "integer", "minimum": 1},
                             "entryMust": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
