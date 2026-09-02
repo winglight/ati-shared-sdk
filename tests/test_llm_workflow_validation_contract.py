@@ -330,6 +330,9 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
         for item in _builtin_prompt_templates()
         if item.module == "strategy_audit_workflow_generation"
     )
+    assert "结果只允许 number 或 boolean" in template.template
+    assert "formulaComputationContract.limits.maxAstNodes" in template.template
+    assert "多 bar 生命周期必须使用 feature.state_machine" in template.template
     prompt = apply_attachment_governed_prompt(
         template.template,
         template.module,
@@ -356,6 +359,11 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
     assert "禁止返回 error、status、message、code" in prompt
     assert "计算依赖顺序" in prompt
     assert "公式函数" in prompt
+    assert "结果只允许 number 或 boolean" in prompt
+    assert "禁止透传 time、timestamp、symbol" in prompt
+    assert "formulaComputationContract.limits.maxAstNodes" in prompt
+    assert "多 bar 生命周期必须使用 feature.state_machine" in prompt
+    assert "长 OR 表达式" in prompt
 
 
 def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None:
