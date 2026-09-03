@@ -20,7 +20,7 @@ dependencies = [
   "pyarrow>=21.0",
   "pymysql>=1.1",
   "redis>=5.0",
-  "sqlalchemy>=2.0",
+  "sqlalchemy[asyncio]>=2.0",
 ]
 
 [project.optional-dependencies]
