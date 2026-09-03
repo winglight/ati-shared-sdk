@@ -713,18 +713,46 @@ class BrokerRunnerClient:
     def _ensure_event_tasks(self) -> None:
         if self._pubsub is None:
             return
-        if self._event_tasks:
-            return
-        channels = {
-            "trade_updates": self._channel("trade_updates", "broker_runner.trade_updates"),
-            "account_summaries": self._channel("account_summaries", "broker_runner.account_summaries"),
-            "position_snapshots": self._channel("position_snapshots", "broker_runner.position_snapshots"),
-            "connection_state": self._channel("connection_state", "broker_runner.connection_state"),
-        }
-        self._event_tasks.append(asyncio.create_task(self._listen_trade_updates(channels["trade_updates"])))
-        self._event_tasks.append(asyncio.create_task(self._listen_account_summaries(channels["account_summaries"])))
-        self._event_tasks.append(asyncio.create_task(self._listen_positions(channels["position_snapshots"])))
-        self._event_tasks.append(asyncio.create_task(self._listen_connection(channels["connection_state"])))
+        live_tasks: list[asyncio.Task[None]] = []
+        live_names: set[str] = set()
+        for task in self._event_tasks:
+            if task.done():
+                if not task.cancelled():
+                    with suppress(Exception):
+                        task.exception()
+                continue
+            live_tasks.append(task)
+            live_names.add(task.get_name())
+        self._event_tasks = live_tasks
+
+        subscriptions = (
+            (
+                "broker-runner-trade-updates",
+                self._listen_trade_updates,
+                self._channel("trade_updates", "broker_runner.trade_updates"),
+            ),
+            (
+                "broker-runner-account-summaries",
+                self._listen_account_summaries,
+                self._channel("account_summaries", "broker_runner.account_summaries"),
+            ),
+            (
+                "broker-runner-position-snapshots",
+                self._listen_positions,
+                self._channel("position_snapshots", "broker_runner.position_snapshots"),
+            ),
+            (
+                "broker-runner-connection-state",
+                self._listen_connection,
+                self._channel("connection_state", "broker_runner.connection_state"),
+            ),
+        )
+        for name, listener, channel in subscriptions:
+            if name in live_names:
+                continue
+            self._event_tasks.append(
+                asyncio.create_task(listener(channel), name=name)
+            )
 
     async def _listen_trade_updates(self, channel: str) -> None:
         listener = await self._pubsub.listen(channel)  # type: ignore[union-attr]
