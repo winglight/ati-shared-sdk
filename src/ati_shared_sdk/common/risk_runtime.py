@@ -662,7 +662,14 @@ def evaluate_reference_stop_distance_band(rule_id: str, rule_type: str, scope: s
         and (atr is None or distance >= atr * min_atr)
         and (atr is None or max_atr is None or distance <= atr * max_atr)
     )
-    return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason="reference stop distance passed" if allowed else "reference stop distance is outside the allowed band", metrics={"effectiveStopPrice": effective_stop, "riskDistance": distance, "referencePrice": reference, "atr": atr, "minPoints": min_points, "maxPoints": max_points})
+    if allowed:
+        reason = "reference stop distance passed"
+    elif distance <= 0:
+        direction = "below" if is_long else "above"
+        reason = f"{str(signal.get('side') or 'position').upper()} reference stop must be {direction} entry price"
+    else:
+        reason = "reference stop distance is outside the allowed band"
+    return _runtime_decision(rule_id, rule_type, scope, allowed=allowed, reason=reason, metrics={"effectiveStopPrice": effective_stop, "riskDistance": distance, "referencePrice": reference, "atr": atr, "minPoints": min_points, "maxPoints": max_points})
 
 
 def evaluate_risk_budget_position_sizing(
@@ -691,8 +698,21 @@ def evaluate_risk_budget_position_sizing(
     risk_pct = coerce_float(params.get("riskPct"), 0.0) or 0.0
     fixed_budget = coerce_float(params.get("riskBudget"))
     costs = (coerce_float(params.get("commissionPerUnit"), 0.0) or 0.0) + (coerce_float(params.get("slippagePerUnit"), 0.0) or 0.0)
-    if distance is None or point_value is None or distance <= 0 or point_value <= 0 or (fixed_budget is None and (equity is None or equity <= 0 or risk_pct <= 0)):
-        return _runtime_decision(rule_id, rule_type, scope, allowed=False, reason="risk-budget sizing inputs are incomplete", metrics={"equity": equity, "riskDistance": distance, "pointValue": point_value, "riskPct": risk_pct, "riskBudget": fixed_budget})
+    invalid_reason: str | None = None
+    if distance is None:
+        invalid_reason = "risk-budget sizing risk distance is missing"
+    elif distance <= 0:
+        invalid_reason = "risk-budget sizing risk distance must be positive"
+    elif point_value is None:
+        invalid_reason = "risk-budget sizing point value is missing"
+    elif point_value <= 0:
+        invalid_reason = "risk-budget sizing point value must be positive"
+    elif fixed_budget is None and (equity is None or equity <= 0):
+        invalid_reason = "risk-budget sizing account equity must be positive when fixed risk budget is not set"
+    elif fixed_budget is None and risk_pct <= 0:
+        invalid_reason = "risk-budget sizing riskPct must be positive when fixed risk budget is not set"
+    if invalid_reason is not None:
+        return _runtime_decision(rule_id, rule_type, scope, allowed=False, reason=invalid_reason, metrics={"equity": equity, "riskDistance": distance, "pointValue": point_value, "riskPct": risk_pct, "riskBudget": fixed_budget})
     risk_budget = fixed_budget if fixed_budget is not None else equity * risk_pct
     per_unit = distance * point_value + costs
     quantity = int(risk_budget // per_unit)
