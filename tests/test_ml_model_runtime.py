@@ -5,6 +5,7 @@ import pytest
 from ati_shared_sdk.common.ml_model_runtime import (
     MlModelRuntimeError,
     map_candidate_filter_decision,
+    map_signal_score_decision,
     score_logistic_model_scalar,
 )
 
@@ -54,3 +55,52 @@ def test_scalar_logistic_runtime_fails_closed_on_contract_drift() -> None:
     policy["mapping"]["uncertainAction"] = "BYPASS_MODEL"
     with pytest.raises(MlModelRuntimeError, match="policy_invalid"):
         map_candidate_filter_decision(policy, 0.5)
+
+
+def test_signal_score_policy_maps_probability_to_standard_signal() -> None:
+    policy = {
+        "schemaVersion": "ml-decision-policy.v1",
+        "decisionContract": "SIGNAL_SCORE",
+        "mapping": {
+            "longWhen": {"gte": 0.6},
+            "shortWhen": {"lte": 0.4},
+            "otherwise": "NO_SCORE",
+            "missingInputAction": "NO_SCORE",
+            "modelLoadFailureAction": "NO_SCORE",
+        },
+    }
+
+    assert map_signal_score_decision(policy, 0.8) == "BUY"
+    assert map_signal_score_decision(policy, 0.2) == "SELL"
+    assert map_signal_score_decision(policy, 0.5) == "NO_SCORE"
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    (
+        {
+            "longWhen": {"gte": 0.4},
+            "shortWhen": {"lte": 0.6},
+            "otherwise": "NO_SCORE",
+            "missingInputAction": "NO_SCORE",
+            "modelLoadFailureAction": "NO_SCORE",
+        },
+        {
+            "longWhen": {"gte": 0.6},
+            "shortWhen": {"lte": 0.4},
+            "otherwise": "BUY",
+            "missingInputAction": "NO_SCORE",
+            "modelLoadFailureAction": "NO_SCORE",
+        },
+    ),
+)
+def test_signal_score_policy_fails_closed_on_invalid_mapping(mapping: dict) -> None:
+    with pytest.raises(MlModelRuntimeError, match="local_signal_score_policy_invalid"):
+        map_signal_score_decision(
+            {
+                "schemaVersion": "ml-decision-policy.v1",
+                "decisionContract": "SIGNAL_SCORE",
+                "mapping": mapping,
+            },
+            0.5,
+        )

@@ -126,6 +126,200 @@ class MlStrategyReleaseSignature(BaseModel):
     value: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class MlObservationGateThresholds(BaseModel):
+    """Frozen M14 gate values supplied by Cloud and enforced by Local Runtime."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    minimum_sessions: int = Field(alias="minimumSessions", ge=1)
+    minimum_decisions: int = Field(alias="minimumDecisions", ge=1)
+    maximum_missing_rate: float = Field(alias="maximumMissingRate", ge=0, le=1)
+    maximum_error_rate: float = Field(alias="maximumErrorRate", ge=0, le=1)
+    maximum_p95_latency_ms: float = Field(alias="maximumP95LatencyMs", gt=0)
+    require_zero_orders: Literal[True] = Field(default=True, alias="requireZeroOrders")
+
+
+class MlObservationMetrics(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    sessions: int = Field(ge=0)
+    decisions: int = Field(ge=0)
+    accepted: int = Field(default=0, ge=0)
+    vetoed: int = Field(default=0, ge=0)
+    buys: int = Field(default=0, ge=0)
+    sells: int = Field(default=0, ge=0)
+    no_scores: int = Field(default=0, alias="noScores", ge=0)
+    missing_inputs: int = Field(alias="missingInputs", ge=0)
+    runtime_errors: int = Field(alias="runtimeErrors", ge=0)
+    p95_latency_ms: float | None = Field(default=None, alias="p95LatencyMs", ge=0)
+    orders_submitted: int = Field(alias="ordersSubmitted", ge=0)
+
+class MlObservationReport(BaseModel):
+    """Signed, immutable M14 evidence sealed by Local Spec Runtime.
+
+    The report contains aggregate evidence only. It is hash-bound to the exact
+    package artifacts and runtime protocol, so Cloud never trusts browser-made
+    metrics or a report produced for another deployment/package.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    schema_version: Literal["ml-observation-report.v1"] = Field(
+        default="ml-observation-report.v1", alias="schemaVersion"
+    )
+    report_id: str = Field(alias="reportId", min_length=1)
+    model_strategy_id: str = Field(alias="modelStrategyId", min_length=1)
+    research_run_id: str = Field(alias="researchRunId", min_length=1)
+    decision_contract: Literal["CANDIDATE_FILTER", "SIGNAL_SCORE"] = Field(
+        default="CANDIDATE_FILTER", alias="decisionContract"
+    )
+    deployment_id: int = Field(alias="deploymentId", ge=1)
+    package_hash: str = Field(alias="packageHash", min_length=64, max_length=71)
+    feature_graph_hash: str = Field(alias="featureGraphHash", min_length=64, max_length=71)
+    model_hash: str = Field(alias="modelHash", min_length=64, max_length=71)
+    decision_policy_hash: str = Field(
+        alias="decisionPolicyHash", min_length=64, max_length=71
+    )
+    protocol_hash: str = Field(alias="protocolHash", min_length=64, max_length=71)
+    mode: Literal["SHADOW"] = "SHADOW"
+    window_start: str = Field(alias="windowStart", min_length=1)
+    window_end: str = Field(alias="windowEnd", min_length=1)
+    first_event_id: int = Field(alias="firstEventId", ge=1)
+    last_event_id: int = Field(alias="lastEventId", ge=1)
+    evidence_hash: str = Field(alias="evidenceHash", min_length=64, max_length=71)
+    thresholds: MlObservationGateThresholds
+    metrics: MlObservationMetrics
+    runtime_attestation: dict[str, Any] = Field(alias="runtimeAttestation")
+    gate_passed: bool = Field(alias="gatePassed")
+    sealed_at: str = Field(alias="sealedAt", min_length=1)
+    sealed_by: str = Field(alias="sealedBy", min_length=1)
+
+    @model_validator(mode="after")
+    def validate_hashes_and_gate(self) -> "MlObservationReport":
+        for field_name in (
+            "package_hash",
+            "feature_graph_hash",
+            "model_hash",
+            "decision_policy_hash",
+            "protocol_hash",
+            "evidence_hash",
+        ):
+            normalized = str(getattr(self, field_name)).strip().lower()
+            if not _CONTENT_HASH_RE.fullmatch(normalized):
+                raise ValueError(f"ml_observation_{field_name}_invalid")
+            setattr(self, field_name, normalized.removeprefix("sha256:"))
+        if self.first_event_id > self.last_event_id:
+            raise ValueError("ml_observation_event_range_invalid")
+        if self.decision_contract == "CANDIDATE_FILTER":
+            partition = self.metrics.accepted + self.metrics.vetoed
+            forbidden = self.metrics.buys + self.metrics.sells + self.metrics.no_scores
+        else:
+            partition = self.metrics.buys + self.metrics.sells + self.metrics.no_scores
+            forbidden = self.metrics.accepted + self.metrics.vetoed
+        if partition != self.metrics.decisions or forbidden != 0:
+            raise ValueError("ml_observation_decision_partition_invalid")
+        observed = self.metrics.decisions + self.metrics.missing_inputs + self.metrics.runtime_errors
+        missing_rate = self.metrics.missing_inputs / observed if observed else 1.0
+        error_rate = self.metrics.runtime_errors / observed if observed else 1.0
+        expected_gate = (
+            self.metrics.sessions >= self.thresholds.minimum_sessions
+            and self.metrics.decisions >= self.thresholds.minimum_decisions
+            and missing_rate <= self.thresholds.maximum_missing_rate
+            and error_rate <= self.thresholds.maximum_error_rate
+            and self.metrics.p95_latency_ms is not None
+            and self.metrics.p95_latency_ms <= self.thresholds.maximum_p95_latency_ms
+            and self.metrics.orders_submitted == 0
+        )
+        if self.gate_passed != expected_gate:
+            raise ValueError("ml_observation_gate_result_invalid")
+        return self
+
+
+class MlObservationReportEnvelope(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    report: MlObservationReport
+    signature: MlStrategyReleaseSignature
+
+
+def compute_ml_observation_protocol_hash(
+    *,
+    package_hash: str,
+    feature_graph_hash: str,
+    model_hash: str,
+    decision_policy_hash: str,
+    thresholds: MlObservationGateThresholds,
+    runtime_attestation: Mapping[str, Any],
+    decision_contract: Literal["CANDIDATE_FILTER", "SIGNAL_SCORE"] = "CANDIDATE_FILTER",
+) -> str:
+    payload = {
+        "schemaVersion": "ml-observation-protocol.v1",
+        "mode": "SHADOW",
+        "decisionContract": decision_contract,
+        "packageHash": str(package_hash).removeprefix("sha256:"),
+        "featureGraphHash": str(feature_graph_hash).removeprefix("sha256:"),
+        "modelHash": str(model_hash).removeprefix("sha256:"),
+        "decisionPolicyHash": str(decision_policy_hash).removeprefix("sha256:"),
+        "thresholds": thresholds.model_dump(by_alias=True, mode="json"),
+        "runtimeAttestation": dict(runtime_attestation),
+    }
+    return hashlib.sha256(_canonical_json(payload)).hexdigest()
+
+
+def sign_ml_observation_report(
+    report: MlObservationReport,
+    *,
+    key_id: str,
+    secret: str,
+) -> MlObservationReportEnvelope:
+    if not str(secret):
+        raise MlStrategyPackageError("ml_observation_signing_secret_required")
+    signature = MlStrategyReleaseSignature(
+        keyId=key_id,
+        value=hmac.new(
+            secret.encode("utf-8"),
+            _canonical_json(report.model_dump(by_alias=True, mode="json")),
+            hashlib.sha256,
+        ).hexdigest(),
+    )
+    return MlObservationReportEnvelope(report=report, signature=signature)
+
+
+def verify_ml_observation_report(
+    value: Mapping[str, Any],
+    *,
+    key_id: str,
+    secret: str,
+) -> MlObservationReport:
+    if not str(secret):
+        raise MlStrategyPackageError("ml_observation_trust_secret_required")
+    try:
+        envelope = MlObservationReportEnvelope.model_validate(value)
+    except (TypeError, ValueError) as exc:
+        raise MlStrategyPackageError(str(exc)) from exc
+    if envelope.signature.key_id != key_id:
+        raise MlStrategyPackageError("ml_observation_signature_key_mismatch")
+    expected = sign_ml_observation_report(
+        envelope.report,
+        key_id=key_id,
+        secret=secret,
+    )
+    if not hmac.compare_digest(expected.signature.value, envelope.signature.value):
+        raise MlStrategyPackageError("ml_observation_signature_invalid")
+    expected_protocol = compute_ml_observation_protocol_hash(
+        package_hash=envelope.report.package_hash,
+        feature_graph_hash=envelope.report.feature_graph_hash,
+        model_hash=envelope.report.model_hash,
+        decision_policy_hash=envelope.report.decision_policy_hash,
+        thresholds=envelope.report.thresholds,
+        runtime_attestation=envelope.report.runtime_attestation,
+        decision_contract=envelope.report.decision_contract,
+    )
+    if expected_protocol != envelope.report.protocol_hash:
+        raise MlStrategyPackageError("ml_observation_protocol_hash_mismatch")
+    return envelope.report
+
+
 class MlStrategyRuntimeSpec(BaseModel):
     """Typed content stored under StrategyPackage manifest.runtimeSpecs.mlStrategy."""
 
@@ -133,6 +327,9 @@ class MlStrategyRuntimeSpec(BaseModel):
 
     schema_version: Literal["ml-strategy-runtime.v1"] = Field(
         default="ml-strategy-runtime.v1", alias="schemaVersion"
+    )
+    package_stage: Literal["SHADOW_CANDIDATE", "RELEASED"] = Field(
+        default="RELEASED", alias="packageStage"
     )
     model_strategy_id: str = Field(alias="modelStrategyId", min_length=1)
     research_run_id: str = Field(alias="researchRunId", min_length=1)
@@ -149,8 +346,13 @@ class MlStrategyRuntimeSpec(BaseModel):
     decision_policy: MlPackagedArtifact = Field(alias="decisionPolicy")
     model_bundle: MlPackagedArtifact = Field(alias="modelBundle")
     parity_report: MlPackagedArtifact = Field(alias="parityReport")
-    observation_report: MlPackagedArtifact = Field(alias="observationReport")
+    observation_report: MlPackagedArtifact | None = Field(
+        default=None, alias="observationReport"
+    )
     runtime_manifest: MlInferenceRuntimeManifest = Field(alias="runtimeManifest")
+    observation_thresholds: MlObservationGateThresholds = Field(
+        alias="observationThresholds"
+    )
     release_manifest: MlStrategyReleaseManifest | None = Field(
         default=None, alias="releaseManifest"
     )
@@ -158,7 +360,7 @@ class MlStrategyRuntimeSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_contract_and_artifact_roles(self) -> "MlStrategyRuntimeSpec":
-        expected_types = {
+        expected_types: dict[str, tuple[MlPackagedArtifact | None, str]] = {
             "featureGraph": (self.feature_graph, "FeatureSetManifest.v1"),
             "decisionPolicy": (self.decision_policy, "DecisionPolicy.v1"),
             "modelBundle": (self.model_bundle, "ModelBundle.v1"),
@@ -166,8 +368,14 @@ class MlStrategyRuntimeSpec(BaseModel):
             "observationReport": (self.observation_report, "ObservationReport.v1"),
         }
         for field_name, (artifact, expected_type) in expected_types.items():
+            if artifact is None:
+                if field_name == "observationReport" and self.package_stage == "SHADOW_CANDIDATE":
+                    continue
+                raise ValueError(f"ml_strategy_package_{field_name}_missing")
             if artifact.artifact_type != expected_type:
                 raise ValueError(f"ml_strategy_package_{field_name}_type_invalid")
+        if self.package_stage == "SHADOW_CANDIDATE" and self.observation_report is not None:
+            raise ValueError("ml_shadow_candidate_observation_report_forbidden")
         if self.decision_contract == "CANDIDATE_FILTER":
             if self.upstream_strategy_spec_ref is None:
                 raise ValueError("ml_candidate_filter_upstream_strategy_required")
@@ -251,6 +459,10 @@ def verify_ml_strategy_runtime_spec(
 
 __all__ = [
     "MlInferenceRuntimeManifest",
+    "MlObservationGateThresholds",
+    "MlObservationMetrics",
+    "MlObservationReport",
+    "MlObservationReportEnvelope",
     "MlPackagedArtifact",
     "MlStrategyPackageError",
     "MlStrategyReleaseManifest",
@@ -258,7 +470,10 @@ __all__ = [
     "MlStrategyRuntimeSpec",
     "MlUpstreamStrategySpecRef",
     "build_ml_release_signature_payload",
+    "compute_ml_observation_protocol_hash",
     "compute_ml_strategy_package_hash",
     "sign_ml_release_manifest",
+    "sign_ml_observation_report",
+    "verify_ml_observation_report",
     "verify_ml_strategy_runtime_spec",
 ]

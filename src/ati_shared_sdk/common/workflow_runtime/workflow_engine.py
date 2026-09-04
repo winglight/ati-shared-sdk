@@ -70,6 +70,7 @@ from .builtin_nodes import (
     ControlConditionalRouterNode,
     ControlPositionOwnershipGateNode,
     DecisionCodedSignalNode,
+    DecisionMlSignalScoreNode,
     DecisionRouteMergeNode,
     DecisionSignalRuleEngineNode,
     DecisionEESignalEngineNode,
@@ -1062,6 +1063,7 @@ class StrategyStudioWorkflowEngine:
                 ]},
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
+            "decision.ml_signal_score": DecisionMlSignalScoreNode.DEFINITION,
             "decision.coded_signal": StrategyStudioNodeDefinition(
                 nodeType="decision.coded_signal",
                 title="Coded Signal",
@@ -1263,6 +1265,7 @@ class StrategyStudioWorkflowEngine:
             "decision.position_group_state_machine": self._execute_position_group_state_machine,
             "feature.market_regime_classifier": self._execute_market_regime_classifier,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
+            "decision.ml_signal_score": self._execute_ml_signal_score,
             "decision.coded_signal": self._execute_coded_signal,
             "control.conditional_router": self._execute_conditional_router,
             "decision.route_merge": self._execute_route_merge,
@@ -1375,6 +1378,11 @@ class StrategyStudioWorkflowEngine:
         )
         self._framework_nodes["decision.signal_rule_engine"] = DecisionSignalRuleEngineNode(
             lambda node_ctx, inputs: self._run_framework_node("decision.signal_rule_engine", node_ctx, inputs)
+        )
+        self._framework_nodes["decision.ml_signal_score"] = DecisionMlSignalScoreNode(
+            lambda node_ctx, inputs: self._run_framework_node(
+                "decision.ml_signal_score", node_ctx, inputs
+            )
         )
         self._framework_nodes["decision.coded_signal"] = DecisionCodedSignalNode(
             lambda node_ctx, inputs: self._run_framework_node("decision.coded_signal", node_ctx, inputs)
@@ -4393,6 +4401,87 @@ class StrategyStudioWorkflowEngine:
             "stats": {
                 "rows": len(feature_rows),
                 "readyRows": sum(bool(row.get("profileReady")) for row in feature_rows),
+            },
+        }
+
+    async def _execute_ml_signal_score(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        """Project a host-verified inference receipt into a standard decision.
+
+        Model execution deliberately does not happen in the workflow engine.
+        The owning runtime must call the isolated inference container, validate
+        its signed package identity, and inject the resulting receipt through
+        the reserved variable below. Missing or malformed receipts fail closed.
+        """
+
+        if (
+            node.config.get("version") != "ml_signal_score.v1"
+            or node.config.get("decisionContract") != "SIGNAL_SCORE"
+        ):
+            raise RuntimeError("ML Signal Score node configuration is invalid.")
+        receipt = context.variables.get("__mlSignalScoreDecision__")
+        if not isinstance(receipt, Mapping):
+            raise RuntimeError("ML Signal Score requires a verified inference receipt.")
+        if (
+            receipt.get("schemaVersion") != "ml-decision.v1"
+            or receipt.get("decisionContract") != "SIGNAL_SCORE"
+            or not str(receipt.get("packageHash") or "").strip()
+            or not str(receipt.get("modelStrategyId") or "").strip()
+        ):
+            raise RuntimeError("ML Signal Score inference receipt identity is invalid.")
+        decision = str(receipt.get("decision") or "").strip().upper()
+        if decision not in {"BUY", "SELL", "NO_SCORE"}:
+            raise RuntimeError("ML Signal Score inference action is invalid.")
+        score = _coerce_float(receipt.get("score"))
+        if score is None or not 0 <= score <= 1:
+            raise RuntimeError("ML Signal Score inference score is invalid.")
+        bars = self._extract_bars_rows(inputs.get("bars"))
+        if not bars:
+            raise RuntimeError("ML Signal Score requires a closed market-bar window.")
+        latest = dict(bars[-1])
+        symbol = _normalize_symbol(
+            latest.get("symbol")
+            or context.variables.get("symbol")
+            or node.config.get("symbol")
+            or context.workflow.execution_profile.symbol
+        )
+        timestamp = _timestamp_to_iso(
+            latest.get("end") or latest.get("timestamp") or latest.get("time")
+        )
+        if not symbol or timestamp is None:
+            raise RuntimeError("ML Signal Score bar identity is invalid.")
+        action = "HOLD" if decision == "NO_SCORE" else decision
+        confidence = score if decision == "BUY" else 1.0 - score if decision == "SELL" else 0.0
+        return {
+            "type": "decision_result",
+            "data": {
+                "symbol": symbol,
+                "action": action,
+                "side": action,
+                "timestamp": timestamp,
+                "entryPrice": latest.get("close"),
+                "confidence": confidence,
+                "reason": "verified_ml_signal_score",
+                "mlDecision": dict(receipt),
+            },
+            "meta": {
+                "engine": "ml_signal_score.v1",
+                "decisionContract": "SIGNAL_SCORE",
+                "packageHash": receipt.get("packageHash"),
+                "modelStrategyId": receipt.get("modelStrategyId"),
+            },
+            "trace": {
+                "inferenceLatencyMs": receipt.get("latencyMs"),
+                "featureCount": len(receipt.get("features") or {}),
+            },
+            "artifacts": {},
+            "stats": {
+                "score": score,
+                "signals": 0 if decision == "NO_SCORE" else 1,
             },
         }
 

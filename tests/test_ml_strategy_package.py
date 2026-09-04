@@ -6,11 +6,17 @@ import json
 import pytest
 
 from ati_shared_sdk.common.ml_strategy_package import (
+    MlObservationGateThresholds,
+    MlObservationMetrics,
+    MlObservationReport,
     MlStrategyPackageError,
     MlStrategyReleaseManifest,
     MlStrategyRuntimeSpec,
+    compute_ml_observation_protocol_hash,
     compute_ml_strategy_package_hash,
+    sign_ml_observation_report,
     sign_ml_release_manifest,
+    verify_ml_observation_report,
     verify_ml_strategy_runtime_spec,
 )
 
@@ -76,6 +82,14 @@ def _unsigned_runtime_spec() -> dict:
             "supportedContracts": ["CANDIDATE_FILTER"],
             "sourceRevision": "git:1234567",
         },
+        "observationThresholds": {
+            "minimumSessions": 20,
+            "minimumDecisions": 100,
+            "maximumMissingRate": 0.01,
+            "maximumErrorRate": 0.01,
+            "maximumP95LatencyMs": 8.0,
+            "requireZeroOrders": True,
+        },
     }
 
 
@@ -133,3 +147,125 @@ def test_contract_and_runtime_authority_fail_closed() -> None:
     unsupported["runtimeManifest"]["supportedContracts"] = ["SIGNAL_SCORE"]
     with pytest.raises(ValueError, match="does_not_support_decision_contract"):
         MlStrategyRuntimeSpec.model_validate(unsupported)
+
+    candidate = _unsigned_runtime_spec()
+    candidate["packageStage"] = "SHADOW_CANDIDATE"
+    candidate.pop("observationReport")
+    assert MlStrategyRuntimeSpec.model_validate(candidate).observation_report is None
+
+    released_without_observation = _unsigned_runtime_spec()
+    released_without_observation.pop("observationReport")
+    with pytest.raises(ValueError, match="observationReport_missing"):
+        MlStrategyRuntimeSpec.model_validate(released_without_observation)
+
+
+def test_observation_report_signature_and_protocol_are_verified() -> None:
+    thresholds = MlObservationGateThresholds(
+        minimumSessions=2,
+        minimumDecisions=4,
+        maximumMissingRate=0.1,
+        maximumErrorRate=0.1,
+        maximumP95LatencyMs=8.0,
+    )
+    attestation = {
+        "runtimeId": "ati-ml-inference-runtime",
+        "contractVersion": "ml-decision.v1",
+        "imageDigest": "sha256:" + "a" * 64,
+        "sourceRevision": "git:1234567",
+        "executionEnvironment": "container",
+    }
+    protocol_hash = compute_ml_observation_protocol_hash(
+        package_hash="b" * 64,
+        feature_graph_hash="c" * 64,
+        model_hash="d" * 64,
+        decision_policy_hash="e" * 64,
+        thresholds=thresholds,
+        runtime_attestation=attestation,
+    )
+    report = MlObservationReport(
+        reportId="observation-1",
+        modelStrategyId="mls-1",
+        researchRunId="run-1",
+        deploymentId=7,
+        packageHash="b" * 64,
+        featureGraphHash="c" * 64,
+        modelHash="d" * 64,
+        decisionPolicyHash="e" * 64,
+        protocolHash=protocol_hash,
+        windowStart="2026-09-01T00:00:00+00:00",
+        windowEnd="2026-09-02T00:00:00+00:00",
+        firstEventId=11,
+        lastEventId=20,
+        evidenceHash="f" * 64,
+        thresholds=thresholds,
+        metrics=MlObservationMetrics(
+            sessions=2,
+            decisions=4,
+            accepted=3,
+            vetoed=1,
+            missingInputs=0,
+            runtimeErrors=0,
+            p95LatencyMs=3.2,
+            ordersSubmitted=0,
+        ),
+        runtimeAttestation=attestation,
+        gatePassed=True,
+        sealedAt="2026-09-02T00:01:00+00:00",
+        sealedBy="local-spec-runtime",
+    )
+    envelope = sign_ml_observation_report(
+        report,
+        key_id="local-observation",
+        secret="observation-secret",
+    )
+
+    verified = verify_ml_observation_report(
+        envelope.model_dump(by_alias=True, mode="json"),
+        key_id="local-observation",
+        secret="observation-secret",
+    )
+
+    assert verified.report_id == "observation-1"
+    assert verified.gate_passed is True
+
+
+def test_observation_report_rejects_forged_gate_result() -> None:
+    thresholds = MlObservationGateThresholds(
+        minimumSessions=20,
+        minimumDecisions=100,
+        maximumMissingRate=0.01,
+        maximumErrorRate=0.01,
+        maximumP95LatencyMs=8.0,
+    )
+    with pytest.raises(ValueError, match="ml_observation_gate_result_invalid"):
+        MlObservationReport(
+            reportId="observation-forged",
+            modelStrategyId="mls-1",
+            researchRunId="run-1",
+            deploymentId=7,
+            packageHash="b" * 64,
+            featureGraphHash="c" * 64,
+            modelHash="d" * 64,
+            decisionPolicyHash="e" * 64,
+            protocolHash="a" * 64,
+            windowStart="2026-09-01T00:00:00+00:00",
+            windowEnd="2026-09-02T00:00:00+00:00",
+            firstEventId=11,
+            lastEventId=12,
+            evidenceHash="f" * 64,
+            thresholds=thresholds,
+            metrics=MlObservationMetrics(
+                sessions=1,
+                decisions=1,
+                accepted=1,
+                vetoed=0,
+                missingInputs=0,
+                runtimeErrors=0,
+                p95LatencyMs=3.2,
+                ordersSubmitted=0,
+            ),
+            runtimeAttestation={},
+            gatePassed=True,
+            sealedAt="2026-09-02T00:01:00+00:00",
+            sealedBy="local-spec-runtime",
+        )

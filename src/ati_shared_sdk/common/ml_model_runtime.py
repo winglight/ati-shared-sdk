@@ -107,8 +107,46 @@ def map_candidate_filter_decision(
     return uncertain
 
 
+def map_signal_score_decision(policy: Mapping[str, Any], score: float) -> str:
+    """Map one frozen probability score to a standard signal action.
+
+    ``SIGNAL_SCORE`` is a direct strategy contract, not a Candidate Filter.
+    The model therefore produces the strategy's BUY/SELL intent (or no signal)
+    while Risk, Exit Engine, Order, and Broker authority remain external.
+    """
+
+    if (
+        policy.get("schemaVersion") != "ml-decision-policy.v1"
+        or policy.get("decisionContract") != "SIGNAL_SCORE"
+        or not math.isfinite(score)
+    ):
+        raise MlModelRuntimeError("local_signal_score_policy_invalid")
+    mapping = policy.get("mapping")
+    try:
+        long_threshold = float(mapping["longWhen"]["gte"])
+        short_threshold = float(mapping["shortWhen"]["lte"])
+        otherwise = str(mapping["otherwise"])
+        missing = str(mapping["missingInputAction"])
+        load_failure = str(mapping["modelLoadFailureAction"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MlModelRuntimeError("local_signal_score_policy_invalid") from exc
+    if (
+        not 0 <= short_threshold < long_threshold <= 1
+        or otherwise != "NO_SCORE"
+        or missing not in {"NO_SCORE", "BYPASS_MODEL"}
+        or load_failure not in {"NO_SCORE", "BYPASS_MODEL"}
+    ):
+        raise MlModelRuntimeError("local_signal_score_policy_invalid")
+    if score >= long_threshold:
+        return "BUY"
+    if score <= short_threshold:
+        return "SELL"
+    return "NO_SCORE"
+
+
 __all__ = [
     "MlModelRuntimeError",
     "map_candidate_filter_decision",
+    "map_signal_score_decision",
     "score_logistic_model_scalar",
 ]
