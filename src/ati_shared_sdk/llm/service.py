@@ -1564,16 +1564,31 @@ class LlmService:
             time.perf_counter() + run_timeout_seconds if run_timeout_seconds is not None else None
         )
         if not candidates:
+            has_enabled_provider = any(
+                item.enabled for item in self._list_configured_providers()
+            )
             await self._notify_all_providers_unavailable(
                 module=module,
                 request_id=request_id,
                 reason="No enabled or recoverable LLM provider is available",
             )
+            unavailable_error = (
+                "All enabled AI providers are temporarily unavailable or in circuit cooldown. "
+                "Check Runtime status in Cloud Platform > LLM Providers, restore the provider "
+                "endpoint or reset its circuit, run Test, then retry; "
+                "error_code=LLM_ALL_PROVIDERS_UNAVAILABLE"
+                if has_enabled_provider
+                else (
+                    "No AI provider is enabled. In Cloud Platform > LLM Providers, enable at "
+                    "least one provider, confirm that its endpoint is running with Test, then "
+                    "retry; error_code=LLM_NO_ENABLED_PROVIDER"
+                )
+            )
             return LlmRunResult(
                 ok=False,
                 text=None,
                 json_payload=None,
-                error="No enabled LLM provider is available; error_code=LLM_ALL_PROVIDERS_UNAVAILABLE",
+                error=unavailable_error,
                 duration_ms=None,
                 model=active_config.model or None,
                 log_id=None,
@@ -1868,7 +1883,7 @@ class LlmService:
                 raise RuntimeError("AI service returned an empty JSON object")
             logged_response_payload = {"text": response_text, "json": json_payload}
         except Exception as exc:  # noqa: BLE001
-            error_message = str(exc).strip() or exc.__class__.__name__
+            error_message = _actionable_llm_error(exc, config=selected_config)
             logged_response_payload = {"text": response_text, "json": json_payload}
         request_payload["providerId"] = selected_config.provider_id
         request_payload["providerAttempts"] = provider_attempts
@@ -2840,6 +2855,40 @@ def _upstream_http_status_code(exc: Exception) -> int | None:
     if isinstance(exc, LlmProviderUnavailableError):
         return 503
     return None
+
+
+def _actionable_llm_error(exc: Exception, *, config: LlmProviderConfig) -> str:
+    """Turn low-level transport failures into safe, operator-actionable diagnostics."""
+
+    original = str(exc).strip() or exc.__class__.__name__
+    provider_label = config.name.strip() or config.provider_id
+    provider_ref = f"'{provider_label}'; provider={config.provider_id}"
+    if isinstance(exc, httpx.ConnectError):
+        return (
+            f"Cannot connect to AI provider {provider_ref}. Its configured endpoint is not "
+            "running or is unreachable. In Cloud Platform > LLM Providers, make sure the "
+            "provider is enabled, start its endpoint, and run Test before retrying; "
+            "error_code=AI_PROVIDER_CONNECTION_FAILED"
+        )
+    if isinstance(exc, httpx.ConnectTimeout):
+        return (
+            f"Connection to AI provider {provider_ref} timed out. Verify that the provider "
+            "endpoint is running and reachable, run Test in Cloud Platform > LLM Providers, "
+            "then retry; error_code=AI_PROVIDER_CONNECTION_TIMEOUT"
+        )
+    if isinstance(exc, (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError)):
+        return (
+            f"AI provider {provider_ref} accepted the connection but did not return a complete "
+            "response. Check the provider process and its logs, run Test in Cloud Platform > "
+            "LLM Providers, then retry; error_code=AI_PROVIDER_RESPONSE_FAILED"
+        )
+    if original.lower() == "llm url is not configured":
+        return (
+            f"AI provider {provider_ref} has no endpoint URL configured. Set its endpoint in "
+            "Cloud Platform > LLM Providers, run Test, then retry; "
+            "error_code=AI_PROVIDER_CONFIGURATION_ERROR"
+        )
+    return original
 
 
 def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:

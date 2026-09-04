@@ -677,6 +677,78 @@ async def test_llm_service_max_attempts_one_respects_disabled_failover(
 
 
 @pytest.mark.asyncio
+async def test_llm_service_reports_when_no_provider_is_enabled() -> None:
+    disabled = LlmProviderConfig(
+        provider_id="web-ai",
+        name="Web AI",
+        enabled=False,
+        url="http://provider.example/chat",
+    )
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: disabled,
+            get_active_provider_id=lambda: "web-ai",
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=False),
+            list_providers=lambda: [disabled],
+        ),
+        template_store=SimpleNamespace(refresh=_async_noop),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+    )
+
+    result = await service.run(module="test_module", variables={})
+
+    assert result.ok is False
+    assert "No AI provider is enabled" in str(result.error)
+    assert "Cloud Platform > LLM Providers" in str(result.error)
+    assert "error_code=LLM_NO_ENABLED_PROVIDER" in str(result.error)
+
+
+@pytest.mark.asyncio
+async def test_llm_service_replaces_connect_error_with_actionable_provider_diagnosis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = LlmProviderConfig(
+        provider_id="web-ai",
+        name="Web AI",
+        url="http://provider.example/chat",
+    )
+
+    async def request(**_kwargs: object) -> tuple[str, None]:
+        raise httpx.ConnectError("All connection attempts failed")
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = LlmService(
+        config_store=SimpleNamespace(
+            refresh=_async_noop,
+            get_config=lambda: provider,
+            get_active_provider_id=lambda: "web-ai",
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=False),
+            list_providers=lambda: [provider],
+        ),
+        template_store=SimpleNamespace(
+            refresh=_async_noop,
+            find_template=lambda *_args: LlmPromptTemplate(
+                id="template-1",
+                module="test_module",
+                name="Test",
+                template="Hello",
+            ),
+        ),
+        log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
+    )
+
+    result = await service.run(module="test_module", variables={}, max_attempts=1)
+
+    assert result.ok is False
+    assert "Cannot connect to AI provider 'Web AI'" in str(result.error)
+    assert "endpoint is not running or is unreachable" in str(result.error)
+    assert "provider=web-ai" in str(result.error)
+    assert "error_code=AI_PROVIDER_CONNECTION_FAILED" in str(result.error)
+    assert "All connection attempts failed" not in str(result.error)
+
+
+@pytest.mark.asyncio
 async def test_llm_service_timeout_caps_complete_failover_chain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
