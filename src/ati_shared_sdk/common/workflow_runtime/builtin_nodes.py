@@ -1213,6 +1213,37 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
     )
 
 
+class DecisionMlSignalScoreNode(_RunnerBackedNode):
+    output_type = "decision_result"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="decision.ml_signal_score",
+        title="ML Signal Score",
+        category="decision",
+        description=(
+            "Convert one verified container inference result into a standard BUY/SELL/HOLD "
+            "decision. The node never loads a model or calls Broker, Risk, Exit Engine, or Order."
+        ),
+        semanticCapabilities=semantic_capabilities_for("decision.ml_signal_score"),
+        inputKeys=["bars"],
+        configSchema={
+            "type": "object",
+            "required": ["version", "decisionContract"],
+            "properties": {
+                "version": {"type": "string", "const": "ml_signal_score.v1"},
+                "decisionContract": {"type": "string", "const": "SIGNAL_SCORE"},
+            },
+            "additionalProperties": False,
+        },
+        uiSchema={
+            "fields": [
+                {"name": "version", "component": "text"},
+                {"name": "decisionContract", "component": "text"},
+            ]
+        },
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
 class DecisionCodedSignalNode(_RunnerBackedNode):
     output_type = "decision_result"
     DEFINITION = StrategyStudioNodeDefinition(
