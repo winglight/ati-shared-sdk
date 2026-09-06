@@ -430,7 +430,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 attachment_context_hint 中内联 contract 定义的 generate operation。Strategy Definition 已通过支持能力审核，本步骤必须生成完整可执行 Workflow；只允许返回 contract output.shape 中的 workflow 与非空 summary，禁止返回 error、status、message、code、拒绝说明或部分图。立即且仅在聊天正文中返回一个有效 JSON 对象；禁止在输出中引用 contract 名称、标记或 taskFacts 键名，禁止创建 artifact、canvas、文件或下载项，禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。严格使用 contract workflowSchema、nodeRegistry、specializedContracts 和 taskFacts；不得引用不存在的附件或字段。feature_formula 结果只允许 number 或 boolean：禁止透传 time、timestamp、symbol 等字符串，尤其禁止生成 expression=input.time、outputs.value=barTime 之类的中间 computation；session 条件必须由该 boolean computation 自己声明 bar.time 输入并在同一个公式内与 HH:MM:SS 字面量比较。删除没有消费者的 computation。每条公式必须小于 formulaComputationContract.limits.maxAstNodes；多 bar 生命周期必须使用 feature.state_machine，禁止展开成重复历史分支组成的长 OR 表达式。返回前逐项检查节点版本、计算依赖顺序、公式输入、结果类型、AST 限额、公式函数和 Signal feature ref 均符合附件合同。
+执行 `workflow_spec_contract.json` 定义的 generate operation。该附件是规范、约束和输出格式的唯一权威来源；其他附件只提供用户输入与研究事实。立即且仅返回合同规定的 JSON 对象。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -1504,6 +1504,7 @@ class LlmService:
         template_id: str | None = None,
         request_id: str | None = None,
         max_attempts: int | None = None,
+        max_providers: int | None = None,
         timeout_seconds: int | None = None,
         continuation: Mapping[str, Any] | None = None,
         continuation_key: str | None = None,
@@ -1521,6 +1522,7 @@ class LlmService:
                     template_id=template_id,
                     request_id=request_id,
                     max_attempts=max_attempts,
+                    max_providers=max_providers,
                     timeout_seconds=timeout_seconds,
                     continuation=continuation,
                     continuation_key=continuation_key,
@@ -1533,6 +1535,7 @@ class LlmService:
                 template_id=template_id,
                 request_id=request_id,
                 max_attempts=max_attempts,
+                max_providers=max_providers,
                 timeout_seconds=timeout_seconds,
                 continuation=continuation,
                 continuation_key=continuation_key,
@@ -1547,6 +1550,7 @@ class LlmService:
         template_id: str | None = None,
         request_id: str | None = None,
         max_attempts: int | None = None,
+        max_providers: int | None = None,
         timeout_seconds: int | None = None,
         continuation: Mapping[str, Any] | None = None,
         continuation_key: str | None = None,
@@ -1559,6 +1563,8 @@ class LlmService:
         # max_attempts limits requests to each provider; only the failover
         # policy controls whether later providers remain eligible.
         candidates = self._eligible_provider_candidates(policy)
+        if max_providers is not None:
+            candidates = candidates[:max(1, int(max_providers))]
         run_timeout_seconds = max(1, int(timeout_seconds)) if timeout_seconds is not None else None
         run_deadline = (
             time.perf_counter() + run_timeout_seconds if run_timeout_seconds is not None else None
@@ -2391,20 +2397,8 @@ def apply_attachment_governed_prompt(
         )
     elif normalized_module == "strategy_audit_workflow_generation":
         operation_instruction = (
-            "执行 attachment_context_hint 中的内联 contract；立即且仅在聊天正文中返回一个符合 contract output.shape 的 JSON 对象；"
-            "禁止在输出中引用 contract 名称、标记或 taskFacts 键名，禁止创建 artifact、canvas、文件或下载项，"
-            "禁止输出计划、状态说明、前言、Markdown、代码块或工具调用文字。"
-            "返回前必须检查 JSON 可解析；只生成完整 Core Graph，并严格使用附件 workflowSchema、nodeRegistry、"
-            "specializedContracts 与 taskFacts；不得引用不存在的附件、bindingProjection、materializationSteps 或字段。"
-            "Strategy Definition 已通过支持能力审核，只允许返回完整 workflow 与非空顶层字符串字段 summary；"
-            "禁止返回 error、status、message、code、拒绝说明或部分图；changeSummary 不能替代 summary；"
-            "feature_formula 结果只允许 number 或 boolean；禁止透传 time、timestamp、symbol 等字符串，尤其禁止生成 "
-            "expression=input.time、outputs.value=barTime 之类的中间 computation；"
-            "session 条件必须由该 boolean computation 自己声明 bar.time 输入并在同一个公式内与 HH:MM:SS 字面量比较；"
-            "删除没有消费者的 computation；"
-            "每条公式必须小于 formulaComputationContract.limits.maxAstNodes；多 bar 生命周期必须使用 "
-            "feature.state_machine，禁止展开成重复历史分支组成的长 OR 表达式；"
-            "返回前逐项检查节点版本、计算依赖顺序、公式输入、结果类型、AST 限额、公式函数和 Signal feature ref 均符合附件合同。"
+            "执行附件定义的 generate operation；立即且仅返回合同规定的有效 JSON 对象。"
+            "不要输出计划、状态、前言、Markdown 或工具调用文字。"
         )
     elif normalized_module == "agents_strategy_studio_v2_workflow_revision":
         operation_instruction = (

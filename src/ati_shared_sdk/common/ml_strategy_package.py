@@ -149,6 +149,9 @@ class MlObservationMetrics(BaseModel):
     buys: int = Field(default=0, ge=0)
     sells: int = Field(default=0, ge=0)
     no_scores: int = Field(default=0, alias="noScores", ge=0)
+    short_positions: int = Field(default=0, alias="shortPositions", ge=0)
+    flat_positions: int = Field(default=0, alias="flatPositions", ge=0)
+    long_positions: int = Field(default=0, alias="longPositions", ge=0)
     missing_inputs: int = Field(alias="missingInputs", ge=0)
     runtime_errors: int = Field(alias="runtimeErrors", ge=0)
     p95_latency_ms: float | None = Field(default=None, alias="p95LatencyMs", ge=0)
@@ -170,9 +173,9 @@ class MlObservationReport(BaseModel):
     report_id: str = Field(alias="reportId", min_length=1)
     model_strategy_id: str = Field(alias="modelStrategyId", min_length=1)
     research_run_id: str = Field(alias="researchRunId", min_length=1)
-    decision_contract: Literal["CANDIDATE_FILTER", "SIGNAL_SCORE"] = Field(
-        default="CANDIDATE_FILTER", alias="decisionContract"
-    )
+    decision_contract: Literal[
+        "CANDIDATE_FILTER", "SIGNAL_SCORE", "TARGET_POSITION"
+    ] = Field(default="CANDIDATE_FILTER", alias="decisionContract")
     deployment_id: int = Field(alias="deploymentId", ge=1)
     package_hash: str = Field(alias="packageHash", min_length=64, max_length=71)
     feature_graph_hash: str = Field(alias="featureGraphHash", min_length=64, max_length=71)
@@ -212,10 +215,36 @@ class MlObservationReport(BaseModel):
             raise ValueError("ml_observation_event_range_invalid")
         if self.decision_contract == "CANDIDATE_FILTER":
             partition = self.metrics.accepted + self.metrics.vetoed
-            forbidden = self.metrics.buys + self.metrics.sells + self.metrics.no_scores
-        else:
+            forbidden = (
+                self.metrics.buys
+                + self.metrics.sells
+                + self.metrics.no_scores
+                + self.metrics.short_positions
+                + self.metrics.flat_positions
+                + self.metrics.long_positions
+            )
+        elif self.decision_contract == "SIGNAL_SCORE":
             partition = self.metrics.buys + self.metrics.sells + self.metrics.no_scores
-            forbidden = self.metrics.accepted + self.metrics.vetoed
+            forbidden = (
+                self.metrics.accepted
+                + self.metrics.vetoed
+                + self.metrics.short_positions
+                + self.metrics.flat_positions
+                + self.metrics.long_positions
+            )
+        else:
+            partition = (
+                self.metrics.short_positions
+                + self.metrics.flat_positions
+                + self.metrics.long_positions
+            )
+            forbidden = (
+                self.metrics.accepted
+                + self.metrics.vetoed
+                + self.metrics.buys
+                + self.metrics.sells
+                + self.metrics.no_scores
+            )
         if partition != self.metrics.decisions or forbidden != 0:
             raise ValueError("ml_observation_decision_partition_invalid")
         observed = self.metrics.decisions + self.metrics.missing_inputs + self.metrics.runtime_errors
@@ -250,7 +279,9 @@ def compute_ml_observation_protocol_hash(
     decision_policy_hash: str,
     thresholds: MlObservationGateThresholds,
     runtime_attestation: Mapping[str, Any],
-    decision_contract: Literal["CANDIDATE_FILTER", "SIGNAL_SCORE"] = "CANDIDATE_FILTER",
+    decision_contract: Literal[
+        "CANDIDATE_FILTER", "SIGNAL_SCORE", "TARGET_POSITION"
+    ] = "CANDIDATE_FILTER",
 ) -> str:
     payload = {
         "schemaVersion": "ml-observation-protocol.v1",
@@ -320,6 +351,194 @@ def verify_ml_observation_report(
     return envelope.report
 
 
+class MlPaperGateThresholds(BaseModel):
+    """Frozen RL13 limits for a bounded PAPER deployment."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    minimum_sessions: int = Field(alias="minimumSessions", ge=1)
+    minimum_decisions: int = Field(alias="minimumDecisions", ge=1)
+    minimum_orders_submitted: int = Field(alias="minimumOrdersSubmitted", ge=1)
+    maximum_abs_position: int = Field(alias="maximumAbsPosition", ge=1)
+    maximum_order_reject_rate: float = Field(
+        alias="maximumOrderRejectRate", ge=0, le=1
+    )
+    maximum_runtime_errors: int = Field(alias="maximumRuntimeErrors", ge=0)
+
+
+class MlPaperMetrics(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    sessions: int = Field(ge=0)
+    decisions: int = Field(ge=0)
+    orders_submitted: int = Field(alias="ordersSubmitted", ge=0)
+    orders_accepted: int = Field(alias="ordersAccepted", ge=0)
+    orders_rejected: int = Field(alias="ordersRejected", ge=0)
+    maximum_abs_position: int = Field(alias="maximumAbsPosition", ge=0)
+    runtime_errors: int = Field(alias="runtimeErrors", ge=0)
+
+    @model_validator(mode="after")
+    def validate_order_partition(self) -> "MlPaperMetrics":
+        if self.orders_accepted + self.orders_rejected != self.orders_submitted:
+            raise ValueError("ml_paper_order_partition_invalid")
+        return self
+
+
+class MlPaperReport(BaseModel):
+    """Signed RL13 evidence produced only by a stopped PAPER deployment."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    schema_version: Literal["ml-offline-rl-paper-report.v1"] = Field(
+        default="ml-offline-rl-paper-report.v1", alias="schemaVersion"
+    )
+    report_id: str = Field(alias="reportId", min_length=1)
+    model_strategy_id: str = Field(alias="modelStrategyId", min_length=1)
+    research_run_id: str = Field(alias="researchRunId", min_length=1)
+    decision_contract: Literal["TARGET_POSITION"] = Field(
+        default="TARGET_POSITION", alias="decisionContract"
+    )
+    deployment_id: int = Field(alias="deploymentId", ge=1)
+    candidate_package_hash: str = Field(
+        alias="candidatePackageHash", min_length=64, max_length=71
+    )
+    shadow_report_hash: str = Field(
+        alias="shadowReportHash", min_length=64, max_length=71
+    )
+    protocol_hash: str = Field(alias="protocolHash", min_length=64, max_length=71)
+    mode: Literal["PAPER"] = "PAPER"
+    window_start: str = Field(alias="windowStart", min_length=1)
+    window_end: str = Field(alias="windowEnd", min_length=1)
+    first_event_id: int = Field(alias="firstEventId", ge=1)
+    last_event_id: int = Field(alias="lastEventId", ge=1)
+    evidence_hash: str = Field(alias="evidenceHash", min_length=64, max_length=71)
+    authority_path: list[Literal["RISK", "EXIT_ENGINE", "ORDER"]] = Field(
+        alias="authorityPath"
+    )
+    thresholds: MlPaperGateThresholds
+    metrics: MlPaperMetrics
+    runtime_attestation: dict[str, Any] = Field(alias="runtimeAttestation")
+    rollback_verified: bool = Field(alias="rollbackVerified")
+    gate_passed: bool = Field(alias="gatePassed")
+    sealed_at: str = Field(alias="sealedAt", min_length=1)
+    sealed_by: str = Field(alias="sealedBy", min_length=1)
+
+    @model_validator(mode="after")
+    def validate_identity_and_gate(self) -> "MlPaperReport":
+        for field_name in (
+            "candidate_package_hash",
+            "shadow_report_hash",
+            "protocol_hash",
+            "evidence_hash",
+        ):
+            normalized = str(getattr(self, field_name)).strip().lower()
+            if not _CONTENT_HASH_RE.fullmatch(normalized):
+                raise ValueError(f"ml_paper_{field_name}_invalid")
+            setattr(self, field_name, normalized.removeprefix("sha256:"))
+        if self.first_event_id > self.last_event_id:
+            raise ValueError("ml_paper_event_range_invalid")
+        if self.authority_path != ["RISK", "EXIT_ENGINE", "ORDER"]:
+            raise ValueError("ml_paper_authority_path_invalid")
+        reject_rate = (
+            self.metrics.orders_rejected / self.metrics.orders_submitted
+            if self.metrics.orders_submitted
+            else 0.0
+        )
+        expected_gate = (
+            self.metrics.sessions >= self.thresholds.minimum_sessions
+            and self.metrics.decisions >= self.thresholds.minimum_decisions
+            and self.metrics.orders_submitted
+            >= self.thresholds.minimum_orders_submitted
+            and self.metrics.maximum_abs_position
+            <= self.thresholds.maximum_abs_position
+            and reject_rate <= self.thresholds.maximum_order_reject_rate
+            and self.metrics.runtime_errors <= self.thresholds.maximum_runtime_errors
+            and self.rollback_verified
+        )
+        if self.gate_passed != expected_gate:
+            raise ValueError("ml_paper_gate_result_invalid")
+        return self
+
+
+class MlPaperReportEnvelope(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    report: MlPaperReport
+    signature: MlStrategyReleaseSignature
+
+
+def compute_ml_paper_protocol_hash(
+    *,
+    candidate_package_hash: str,
+    shadow_report_hash: str,
+    thresholds: MlPaperGateThresholds,
+    runtime_attestation: Mapping[str, Any],
+) -> str:
+    return hashlib.sha256(
+        _canonical_json(
+            {
+                "schemaVersion": "ml-paper-protocol.v1",
+                "mode": "PAPER",
+                "decisionContract": "TARGET_POSITION",
+                "candidatePackageHash": str(candidate_package_hash).removeprefix(
+                    "sha256:"
+                ),
+                "shadowReportHash": str(shadow_report_hash).removeprefix("sha256:"),
+                "authorityPath": ["RISK", "EXIT_ENGINE", "ORDER"],
+                "thresholds": thresholds.model_dump(by_alias=True, mode="json"),
+                "runtimeAttestation": dict(runtime_attestation),
+            }
+        )
+    ).hexdigest()
+
+
+def sign_ml_paper_report(
+    report: MlPaperReport,
+    *,
+    key_id: str,
+    secret: str,
+) -> MlPaperReportEnvelope:
+    if not str(secret):
+        raise MlStrategyPackageError("ml_paper_signing_secret_required")
+    signature = MlStrategyReleaseSignature(
+        keyId=key_id,
+        value=hmac.new(
+            secret.encode("utf-8"),
+            _canonical_json(report.model_dump(by_alias=True, mode="json")),
+            hashlib.sha256,
+        ).hexdigest(),
+    )
+    return MlPaperReportEnvelope(report=report, signature=signature)
+
+
+def verify_ml_paper_report(
+    value: Mapping[str, Any],
+    *,
+    key_id: str,
+    secret: str,
+) -> MlPaperReport:
+    if not str(secret):
+        raise MlStrategyPackageError("ml_paper_trust_secret_required")
+    try:
+        envelope = MlPaperReportEnvelope.model_validate(value)
+    except (TypeError, ValueError) as exc:
+        raise MlStrategyPackageError(str(exc)) from exc
+    if envelope.signature.key_id != key_id:
+        raise MlStrategyPackageError("ml_paper_signature_key_mismatch")
+    expected = sign_ml_paper_report(envelope.report, key_id=key_id, secret=secret)
+    if not hmac.compare_digest(expected.signature.value, envelope.signature.value):
+        raise MlStrategyPackageError("ml_paper_signature_invalid")
+    expected_protocol = compute_ml_paper_protocol_hash(
+        candidate_package_hash=envelope.report.candidate_package_hash,
+        shadow_report_hash=envelope.report.shadow_report_hash,
+        thresholds=envelope.report.thresholds,
+        runtime_attestation=envelope.report.runtime_attestation,
+    )
+    if expected_protocol != envelope.report.protocol_hash:
+        raise MlStrategyPackageError("ml_paper_protocol_hash_mismatch")
+    return envelope.report
+
+
 class MlStrategyRuntimeSpec(BaseModel):
     """Typed content stored under StrategyPackage manifest.runtimeSpecs.mlStrategy."""
 
@@ -328,7 +547,7 @@ class MlStrategyRuntimeSpec(BaseModel):
     schema_version: Literal["ml-strategy-runtime.v1"] = Field(
         default="ml-strategy-runtime.v1", alias="schemaVersion"
     )
-    package_stage: Literal["SHADOW_CANDIDATE", "RELEASED"] = Field(
+    package_stage: Literal["SHADOW_CANDIDATE", "PAPER_CANDIDATE", "RELEASED"] = Field(
         default="RELEASED", alias="packageStage"
     )
     model_strategy_id: str = Field(alias="modelStrategyId", min_length=1)
@@ -353,6 +572,10 @@ class MlStrategyRuntimeSpec(BaseModel):
     observation_thresholds: MlObservationGateThresholds = Field(
         alias="observationThresholds"
     )
+    paper_thresholds: MlPaperGateThresholds | None = Field(
+        default=None, alias="paperThresholds"
+    )
+    shadow_report_hash: str | None = Field(default=None, alias="shadowReportHash")
     release_manifest: MlStrategyReleaseManifest | None = Field(
         default=None, alias="releaseManifest"
     )
@@ -360,11 +583,16 @@ class MlStrategyRuntimeSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_contract_and_artifact_roles(self) -> "MlStrategyRuntimeSpec":
+        parity_type = {
+            "SUPERVISED_TABULAR": "FeatureParityReport.v1",
+            "SUPERVISED_SEQUENCE": "InferenceParityReport.v1",
+            "OFFLINE_RL": "PolicyParityReport.v1",
+        }[self.research_track]
         expected_types: dict[str, tuple[MlPackagedArtifact | None, str]] = {
             "featureGraph": (self.feature_graph, "FeatureSetManifest.v1"),
             "decisionPolicy": (self.decision_policy, "DecisionPolicy.v1"),
             "modelBundle": (self.model_bundle, "ModelBundle.v1"),
-            "parityReport": (self.parity_report, "FeatureParityReport.v1"),
+            "parityReport": (self.parity_report, parity_type),
             "observationReport": (self.observation_report, "ObservationReport.v1"),
         }
         for field_name, (artifact, expected_type) in expected_types.items():
@@ -376,6 +604,19 @@ class MlStrategyRuntimeSpec(BaseModel):
                 raise ValueError(f"ml_strategy_package_{field_name}_type_invalid")
         if self.package_stage == "SHADOW_CANDIDATE" and self.observation_report is not None:
             raise ValueError("ml_shadow_candidate_observation_report_forbidden")
+        if self.package_stage == "PAPER_CANDIDATE":
+            if self.research_track != "OFFLINE_RL" or self.decision_contract != "TARGET_POSITION":
+                raise ValueError("ml_paper_candidate_offline_rl_target_position_required")
+            if self.paper_thresholds is None or self.shadow_report_hash is None:
+                raise ValueError("ml_paper_candidate_authorization_missing")
+        elif self.paper_thresholds is not None or self.shadow_report_hash is not None:
+            if self.package_stage != "RELEASED" or self.research_track != "OFFLINE_RL":
+                raise ValueError("ml_paper_authorization_forbidden")
+        if self.shadow_report_hash is not None:
+            normalized_shadow_hash = self.shadow_report_hash.strip().lower()
+            if not _CONTENT_HASH_RE.fullmatch(normalized_shadow_hash):
+                raise ValueError("ml_shadow_report_hash_invalid")
+            self.shadow_report_hash = normalized_shadow_hash.removeprefix("sha256:")
         if self.decision_contract == "CANDIDATE_FILTER":
             if self.upstream_strategy_spec_ref is None:
                 raise ValueError("ml_candidate_filter_upstream_strategy_required")
@@ -463,6 +704,10 @@ __all__ = [
     "MlObservationMetrics",
     "MlObservationReport",
     "MlObservationReportEnvelope",
+    "MlPaperGateThresholds",
+    "MlPaperMetrics",
+    "MlPaperReport",
+    "MlPaperReportEnvelope",
     "MlPackagedArtifact",
     "MlStrategyPackageError",
     "MlStrategyReleaseManifest",
@@ -471,9 +716,12 @@ __all__ = [
     "MlUpstreamStrategySpecRef",
     "build_ml_release_signature_payload",
     "compute_ml_observation_protocol_hash",
+    "compute_ml_paper_protocol_hash",
     "compute_ml_strategy_package_hash",
     "sign_ml_release_manifest",
     "sign_ml_observation_report",
+    "sign_ml_paper_report",
     "verify_ml_observation_report",
+    "verify_ml_paper_report",
     "verify_ml_strategy_runtime_spec",
 ]

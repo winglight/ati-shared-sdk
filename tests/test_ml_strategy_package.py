@@ -9,14 +9,20 @@ from ati_shared_sdk.common.ml_strategy_package import (
     MlObservationGateThresholds,
     MlObservationMetrics,
     MlObservationReport,
+    MlPaperGateThresholds,
+    MlPaperMetrics,
+    MlPaperReport,
     MlStrategyPackageError,
     MlStrategyReleaseManifest,
     MlStrategyRuntimeSpec,
     compute_ml_observation_protocol_hash,
+    compute_ml_paper_protocol_hash,
     compute_ml_strategy_package_hash,
     sign_ml_observation_report,
+    sign_ml_paper_report,
     sign_ml_release_manifest,
     verify_ml_observation_report,
+    verify_ml_paper_report,
     verify_ml_strategy_runtime_spec,
 )
 
@@ -268,4 +274,91 @@ def test_observation_report_rejects_forged_gate_result() -> None:
             gatePassed=True,
             sealedAt="2026-09-02T00:01:00+00:00",
             sealedBy="local-spec-runtime",
+        )
+
+
+def _paper_report(*, gate_passed: bool = True) -> MlPaperReport:
+    thresholds = MlPaperGateThresholds(
+        minimumSessions=10,
+        minimumDecisions=100,
+        minimumOrdersSubmitted=1,
+        maximumAbsPosition=1,
+        maximumOrderRejectRate=0.1,
+        maximumRuntimeErrors=0,
+    )
+    attestation = {
+        "runtimeId": "ati-ml-inference-runtime",
+        "sourceRevision": "git:paper-runtime",
+        "executionEnvironment": "container",
+        "brokerEnvironment": "PAPER",
+    }
+    protocol_hash = compute_ml_paper_protocol_hash(
+        candidate_package_hash="a" * 64,
+        shadow_report_hash="b" * 64,
+        thresholds=thresholds,
+        runtime_attestation=attestation,
+    )
+    return MlPaperReport(
+        reportId="paper-1",
+        modelStrategyId="mls-1",
+        researchRunId="run-1",
+        deploymentId=8,
+        candidatePackageHash="a" * 64,
+        shadowReportHash="b" * 64,
+        protocolHash=protocol_hash,
+        windowStart="2026-09-01T00:00:00Z",
+        windowEnd="2026-09-05T00:00:00Z",
+        firstEventId=21,
+        lastEventId=320,
+        evidenceHash="c" * 64,
+        authorityPath=["RISK", "EXIT_ENGINE", "ORDER"],
+        thresholds=thresholds,
+        metrics=MlPaperMetrics(
+            sessions=12,
+            decisions=240,
+            ordersSubmitted=20,
+            ordersAccepted=19,
+            ordersRejected=1,
+            maximumAbsPosition=1,
+            runtimeErrors=0,
+        ),
+        runtimeAttestation=attestation,
+        rollbackVerified=True,
+        gatePassed=gate_passed,
+        sealedAt="2026-09-05T00:01:00Z",
+        sealedBy="local-spec-runtime",
+    )
+
+
+def test_paper_report_is_signed_and_protocol_bound() -> None:
+    report = _paper_report()
+    envelope = sign_ml_paper_report(
+        report,
+        key_id="local-paper",
+        secret="paper-secret",
+    )
+
+    verified = verify_ml_paper_report(
+        envelope.model_dump(by_alias=True, mode="json"),
+        key_id="local-paper",
+        secret="paper-secret",
+    )
+
+    assert verified.mode == "PAPER"
+    assert verified.authority_path == ["RISK", "EXIT_ENGINE", "ORDER"]
+    assert verified.gate_passed is True
+
+
+def test_paper_report_rejects_forged_gate_and_order_partition() -> None:
+    with pytest.raises(ValueError, match="ml_paper_gate_result_invalid"):
+        _paper_report(gate_passed=False)
+    with pytest.raises(ValueError, match="ml_paper_order_partition_invalid"):
+        MlPaperMetrics(
+            sessions=12,
+            decisions=240,
+            ordersSubmitted=20,
+            ordersAccepted=18,
+            ordersRejected=1,
+            maximumAbsPosition=1,
+            runtimeErrors=0,
         )

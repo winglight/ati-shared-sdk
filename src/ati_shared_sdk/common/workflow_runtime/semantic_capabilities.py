@@ -417,6 +417,41 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
             "priority": 100,
         }
     ],
+    "decision.ml_target_position": [
+        {
+            "capabilityId": "decision.ml_target_position.v1",
+            "requirementKinds": ["decision_gate", "model_inference"],
+            "behaviorModes": ["target_position_proposal"],
+            "ownershipScopes": ["strategy_graph"],
+            "inputs": {
+                "bars": {
+                    "valueTypes": ["market_bars"],
+                    "clockRoles": ["decision_clock"],
+                    "cardinality": "one_closed_bar_window",
+                }
+            },
+            "output": {
+                "valueType": "decision_result",
+                "clock": "anchor_input",
+                "cardinality": "one_decision",
+            },
+            "statefulness": "external_verified_inference",
+            "guarantees": [
+                "signed_package_identity",
+                "container_only_inference",
+                "bounded_target_position",
+                "external_risk_ee_order_authority",
+            ],
+            "exclusions": [
+                "broker_access",
+                "order_creation",
+                "risk_override",
+                "exit_engine_override",
+            ],
+            "environmentCoverage": ["paper", "live"],
+            "priority": 100,
+        }
+    ],
     "control.conditional_router": [
         {
             "capabilityId": "routing.exclusive_branch.v1",

@@ -144,9 +144,111 @@ def map_signal_score_decision(policy: Mapping[str, Any], score: float) -> str:
     return "NO_SCORE"
 
 
+def score_discrete_target_position_policy(
+    model: Mapping[str, Any],
+    feature_values: Sequence[float],
+    *,
+    feature_names: Sequence[str],
+) -> tuple[int, float, list[float]]:
+    """Evaluate a frozen discrete offline-RL policy without trading authority."""
+
+    if (
+        model.get("schemaVersion") != "ati-discrete-target-position-policy.v1"
+        or model.get("algorithm")
+        not in {"LINEAR_DISCRETE_IQL_V1", "LINEAR_DISCRETE_CQL_V1"}
+        or list(model.get("featureNames") or []) != list(feature_names)
+        or model.get("actions") != [-1, 0, 1]
+    ):
+        raise MlModelRuntimeError("local_target_position_model_contract_invalid")
+    normalization = model.get("normalization")
+    policy = model.get("policy")
+    means = normalization.get("mean") if isinstance(normalization, Mapping) else None
+    scales = normalization.get("scale") if isinstance(normalization, Mapping) else None
+    weights = policy.get("weights") if isinstance(policy, Mapping) else None
+    bias = policy.get("bias") if isinstance(policy, Mapping) else None
+    width = len(feature_values)
+    if (
+        not isinstance(means, list)
+        or not isinstance(scales, list)
+        or not isinstance(weights, list)
+        or len(weights) != 3
+        or not isinstance(bias, list)
+        or len(bias) != 3
+        or width != len(means)
+        or width != len(scales)
+        or any(not isinstance(row, list) or len(row) != width for row in weights)
+    ):
+        raise MlModelRuntimeError("local_target_position_model_shape_invalid")
+    try:
+        raw = [float(item) for item in feature_values]
+        numeric_means = [float(item) for item in means]
+        numeric_scales = [float(item) for item in scales]
+        numeric_weights = [[float(item) for item in row] for row in weights]
+        numeric_bias = [float(item) for item in bias]
+    except (TypeError, ValueError) as exc:
+        raise MlModelRuntimeError("local_target_position_model_value_invalid") from exc
+    flattened = (
+        *raw,
+        *numeric_means,
+        *numeric_scales,
+        *numeric_bias,
+        *(item for row in numeric_weights for item in row),
+    )
+    if not all(math.isfinite(item) for item in flattened) or any(
+        item <= 0 for item in numeric_scales
+    ):
+        raise MlModelRuntimeError("local_target_position_model_value_invalid")
+    normalized = [
+        (value - mean) / scale
+        for value, mean, scale in zip(
+            raw, numeric_means, numeric_scales, strict=True
+        )
+    ]
+    logits = [
+        offset
+        + math.fsum(
+            weight * value
+            for weight, value in zip(row, normalized, strict=True)
+        )
+        for row, offset in zip(numeric_weights, numeric_bias, strict=True)
+    ]
+    maximum = max(logits)
+    exponentials = [math.exp(max(-50.0, min(50.0, item - maximum))) for item in logits]
+    denominator = math.fsum(exponentials)
+    if not math.isfinite(denominator) or denominator <= 0:
+        raise MlModelRuntimeError("local_target_position_probability_invalid")
+    probabilities = [item / denominator for item in exponentials]
+    selected_index = max(range(3), key=probabilities.__getitem__)
+    return (-1, 0, 1)[selected_index], probabilities[selected_index], probabilities
+
+
+def map_target_position_decision(
+    policy: Mapping[str, Any], target_position: int
+) -> int:
+    """Validate a policy proposal; invalid values fail closed to flat."""
+
+    mapping = policy.get("mapping")
+    if (
+        policy.get("schemaVersion") != "ml-decision-policy.v1"
+        or policy.get("decisionContract") != "TARGET_POSITION"
+        or not isinstance(mapping, Mapping)
+        or mapping.get("allowedPositions") != [-1, 0, 1]
+        or mapping.get("invalidAction") != "FLAT"
+        or mapping.get("missingInputAction") != "FLAT"
+        or mapping.get("modelLoadFailureAction") != "FLAT"
+        or mapping.get("orderAuthority") != "NONE"
+    ):
+        raise MlModelRuntimeError("local_target_position_policy_invalid")
+    if isinstance(target_position, bool) or target_position not in {-1, 0, 1}:
+        return 0
+    return int(target_position)
+
+
 __all__ = [
     "MlModelRuntimeError",
     "map_candidate_filter_decision",
     "map_signal_score_decision",
+    "map_target_position_decision",
+    "score_discrete_target_position_policy",
     "score_logistic_model_scalar",
 ]

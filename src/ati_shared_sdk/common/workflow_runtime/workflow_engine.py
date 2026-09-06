@@ -71,6 +71,7 @@ from .builtin_nodes import (
     ControlPositionOwnershipGateNode,
     DecisionCodedSignalNode,
     DecisionMlSignalScoreNode,
+    DecisionMlTargetPositionNode,
     DecisionRouteMergeNode,
     DecisionSignalRuleEngineNode,
     DecisionEESignalEngineNode,
@@ -1064,6 +1065,7 @@ class StrategyStudioWorkflowEngine:
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
             "decision.ml_signal_score": DecisionMlSignalScoreNode.DEFINITION,
+            "decision.ml_target_position": DecisionMlTargetPositionNode.DEFINITION,
             "decision.coded_signal": StrategyStudioNodeDefinition(
                 nodeType="decision.coded_signal",
                 title="Coded Signal",
@@ -1266,6 +1268,7 @@ class StrategyStudioWorkflowEngine:
             "feature.market_regime_classifier": self._execute_market_regime_classifier,
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
             "decision.ml_signal_score": self._execute_ml_signal_score,
+            "decision.ml_target_position": self._execute_ml_target_position,
             "decision.coded_signal": self._execute_coded_signal,
             "control.conditional_router": self._execute_conditional_router,
             "decision.route_merge": self._execute_route_merge,
@@ -1382,6 +1385,11 @@ class StrategyStudioWorkflowEngine:
         self._framework_nodes["decision.ml_signal_score"] = DecisionMlSignalScoreNode(
             lambda node_ctx, inputs: self._run_framework_node(
                 "decision.ml_signal_score", node_ctx, inputs
+            )
+        )
+        self._framework_nodes["decision.ml_target_position"] = DecisionMlTargetPositionNode(
+            lambda node_ctx, inputs: self._run_framework_node(
+                "decision.ml_target_position", node_ctx, inputs
             )
         )
         self._framework_nodes["decision.coded_signal"] = DecisionCodedSignalNode(
@@ -4483,6 +4491,84 @@ class StrategyStudioWorkflowEngine:
                 "score": score,
                 "signals": 0 if decision == "NO_SCORE" else 1,
             },
+        }
+
+    async def _execute_ml_target_position(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        """Project a host-verified, bounded target-position receipt.
+
+        Model execution remains outside the workflow engine. This node records
+        the proposal only; the owning Strategy SPEC adapter retains all
+        authority for Risk, Exit Engine and Order transitions.
+        """
+
+        if (
+            node.config.get("version") != "ml_target_position.v1"
+            or node.config.get("decisionContract") != "TARGET_POSITION"
+        ):
+            raise RuntimeError("ML Target Position node configuration is invalid.")
+        receipt = context.variables.get("__mlTargetPositionDecision__")
+        if not isinstance(receipt, Mapping):
+            raise RuntimeError("ML Target Position requires a verified inference receipt.")
+        target = receipt.get("targetPosition")
+        decision = str(receipt.get("decision") or "").strip().upper()
+        if (
+            receipt.get("schemaVersion") != "ml-decision.v1"
+            or receipt.get("decisionContract") != "TARGET_POSITION"
+            or not str(receipt.get("packageHash") or "").strip()
+            or not str(receipt.get("modelStrategyId") or "").strip()
+            or isinstance(target, bool)
+            or target not in {-1, 0, 1}
+            or decision != {-1: "SHORT", 0: "FLAT", 1: "LONG"}.get(target)
+        ):
+            raise RuntimeError("ML Target Position inference receipt identity is invalid.")
+        score = _coerce_float(receipt.get("score"))
+        if score is None or not 0 <= score <= 1:
+            raise RuntimeError("ML Target Position inference confidence is invalid.")
+        bars = self._extract_bars_rows(inputs.get("bars"))
+        if not bars:
+            raise RuntimeError("ML Target Position requires a closed market-bar window.")
+        latest = dict(bars[-1])
+        symbol = _normalize_symbol(
+            latest.get("symbol")
+            or context.variables.get("symbol")
+            or node.config.get("symbol")
+            or context.workflow.execution_profile.symbol
+        )
+        timestamp = _timestamp_to_iso(
+            latest.get("end") or latest.get("timestamp") or latest.get("time")
+        )
+        if not symbol or timestamp is None:
+            raise RuntimeError("ML Target Position bar identity is invalid.")
+        return {
+            "type": "decision_result",
+            "data": {
+                "symbol": symbol,
+                "action": "HOLD",
+                "side": "HOLD",
+                "timestamp": timestamp,
+                "targetPosition": int(target),
+                "confidence": score,
+                "reason": "verified_ml_target_position_proposal",
+                "mlDecision": dict(receipt),
+            },
+            "meta": {
+                "engine": "ml_target_position.v1",
+                "decisionContract": "TARGET_POSITION",
+                "packageHash": receipt.get("packageHash"),
+                "modelStrategyId": receipt.get("modelStrategyId"),
+                "orderAuthority": "NONE",
+            },
+            "trace": {
+                "inferenceLatencyMs": receipt.get("latencyMs"),
+                "featureCount": len(receipt.get("features") or {}),
+            },
+            "artifacts": {},
+            "stats": {"targetPosition": int(target), "signals": 0},
         }
 
     async def _execute_signal_rule_engine(

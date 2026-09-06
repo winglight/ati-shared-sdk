@@ -431,7 +431,7 @@ def _compile_signal_rule_engine_v3(
                 entry_rule_count += len(enabled_rules)
         if enabled_group_rule_count == 0:
             _fail(
-                f"Feature set `{alias}` is connected but has no enabled entry or exit rules.",
+                f"Feature set `{', '.join(group_aliases)}` is connected but has no enabled entry or exit rules.",
                 code="signal_rule_v3_feature_set_unused",
                 path=f"config.featureSets[{index}]",
                 node_id=node_id,

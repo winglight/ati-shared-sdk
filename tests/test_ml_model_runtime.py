@@ -6,6 +6,8 @@ from ati_shared_sdk.common.ml_model_runtime import (
     MlModelRuntimeError,
     map_candidate_filter_decision,
     map_signal_score_decision,
+    map_target_position_decision,
+    score_discrete_target_position_policy,
     score_logistic_model_scalar,
 )
 
@@ -104,3 +106,64 @@ def test_signal_score_policy_fails_closed_on_invalid_mapping(mapping: dict) -> N
             },
             0.5,
         )
+
+
+def test_discrete_target_position_policy_returns_only_registered_actions() -> None:
+    model = {
+        "schemaVersion": "ati-discrete-target-position-policy.v1",
+        "algorithm": "LINEAR_DISCRETE_IQL_V1",
+        "featureNames": ["trend@t-0", "current_position@t-0"],
+        "observationLookbackBars": 1,
+        "actions": [-1, 0, 1],
+        "normalization": {"mean": [0.0, 0.0], "scale": [1.0, 1.0]},
+        "policy": {
+            "weights": [[-1.0, 0.0], [0.0, 0.0], [1.0, 0.0]],
+            "bias": [0.0, 0.0, 0.0],
+        },
+    }
+    policy = {
+        "schemaVersion": "ml-decision-policy.v1",
+        "decisionContract": "TARGET_POSITION",
+        "mapping": {
+            "allowedPositions": [-1, 0, 1],
+            "invalidAction": "FLAT",
+            "missingInputAction": "FLAT",
+            "modelLoadFailureAction": "FLAT",
+            "orderAuthority": "NONE",
+        },
+    }
+
+    target, confidence, probabilities = score_discrete_target_position_policy(
+        model,
+        [2.0, 0.0],
+        feature_names=["trend@t-0", "current_position@t-0"],
+    )
+
+    assert target == 1
+    assert confidence == max(probabilities)
+    assert sum(probabilities) == pytest.approx(1.0)
+    assert map_target_position_decision(policy, target) == 1
+    assert map_target_position_decision(policy, 2) == 0
+
+
+def test_target_position_policy_rejects_contract_or_authority_drift() -> None:
+    policy = {
+        "schemaVersion": "ml-decision-policy.v1",
+        "decisionContract": "TARGET_POSITION",
+        "mapping": {
+            "allowedTargetPositions": [-1, 0, 1],
+            "invalidAction": "FLAT",
+            "missingInputAction": "FLAT",
+            "modelLoadFailureAction": "FLAT",
+            "orderAuthority": "NONE",
+        },
+    }
+
+    with pytest.raises(MlModelRuntimeError, match="local_target_position_policy_invalid"):
+        map_target_position_decision(policy, 1)
+
+    policy["mapping"]["allowedPositions"] = [-1, 0, 1]
+    policy["mapping"].pop("allowedTargetPositions")
+    policy["mapping"]["orderAuthority"] = "BROKER"
+    with pytest.raises(MlModelRuntimeError, match="local_target_position_policy_invalid"):
+        map_target_position_decision(policy, 1)

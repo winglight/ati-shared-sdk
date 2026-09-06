@@ -176,6 +176,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "feature.market_regime_classifier": "feature_set",
     "decision.signal_rule_engine": "decision_result",
     "decision.ml_signal_score": "decision_result",
+    "decision.ml_target_position": "decision_result",
     "decision.coded_signal": "decision_result",
     "control.conditional_router": "route_context",
     "decision.route_merge": "decision_result",
@@ -437,6 +438,17 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
             "acceptedFromPaths": ["$.data.bars", "$.data.rows", "$.data", "$"],
             "summary": (
                 "ML Signal Score consumes a closed market-bar window. The model is "
+                "evaluated by the verified container runtime before this node executes."
+            ),
+        },
+    },
+    "decision.ml_target_position": {
+        "bars": {
+            "expectedObjectTypes": ["market_bars"],
+            "preferredFromPaths": ["$.data.bars"],
+            "acceptedFromPaths": ["$.data.bars", "$.data.rows", "$.data", "$"],
+            "summary": (
+                "ML Target Position consumes a closed market-bar window. The policy is "
                 "evaluated by the verified container runtime before this node executes."
             ),
         },

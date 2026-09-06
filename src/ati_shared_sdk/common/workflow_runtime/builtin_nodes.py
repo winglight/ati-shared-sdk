@@ -1244,6 +1244,37 @@ class DecisionMlSignalScoreNode(_RunnerBackedNode):
     )
 
 
+class DecisionMlTargetPositionNode(_RunnerBackedNode):
+    output_type = "decision_result"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="decision.ml_target_position",
+        title="ML Target Position",
+        category="decision",
+        description=(
+            "Project one verified container inference receipt into a bounded target-position "
+            "proposal. The node has no Broker, Risk, Exit Engine, or Order authority."
+        ),
+        semanticCapabilities=semantic_capabilities_for("decision.ml_target_position"),
+        inputKeys=["bars"],
+        configSchema={
+            "type": "object",
+            "required": ["version", "decisionContract"],
+            "properties": {
+                "version": {"type": "string", "const": "ml_target_position.v1"},
+                "decisionContract": {"type": "string", "const": "TARGET_POSITION"},
+            },
+            "additionalProperties": False,
+        },
+        uiSchema={
+            "fields": [
+                {"name": "version", "component": "text"},
+                {"name": "decisionContract", "component": "text"},
+            ]
+        },
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
 class DecisionCodedSignalNode(_RunnerBackedNode):
     output_type = "decision_result"
     DEFINITION = StrategyStudioNodeDefinition(
