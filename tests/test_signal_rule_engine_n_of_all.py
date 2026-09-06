@@ -279,6 +279,27 @@ def test_v3_rejects_inert_top_level_n_of_all_fields() -> None:
     assert error.value.path == "config.combine"
 
 
+def test_v3_reports_an_unused_connected_feature_set_without_crashing() -> None:
+    config = {
+        "version": DSL_V3_VERSION,
+        "anchorInput": "entry",
+        "featureSets": [
+            {
+                "inputAlias": "entry",
+                "entryRules": [],
+                "exitRules": [],
+            }
+        ],
+    }
+
+    with pytest.raises(SignalRuleEngineDslError) as error:
+        compile_signal_rule_engine_config(config, available_features=set())
+
+    assert error.value.code == "signal_rule_v3_feature_set_unused"
+    assert error.value.path == "config.featureSets[0]"
+    assert "`entry`" in str(error.value)
+
+
 def test_signal_template_projects_side_specific_dynamic_entry_prices() -> None:
     bars = [{"timestamp": "2026-08-28T13:40:00+00:00", "close": 100.0}]
     rows = [{"longReady": True, "shortReady": True, "longEntryPrice": 101.25, "shortEntryPrice": 98.75}]

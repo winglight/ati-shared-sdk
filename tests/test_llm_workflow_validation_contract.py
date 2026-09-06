@@ -330,9 +330,9 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
         for item in _builtin_prompt_templates()
         if item.module == "strategy_audit_workflow_generation"
     )
-    assert "结果只允许 number 或 boolean" in template.template
-    assert "formulaComputationContract.limits.maxAstNodes" in template.template
-    assert "多 bar 生命周期必须使用 feature.state_machine" in template.template
+    assert "workflow_spec_contract.json" in template.template
+    assert "唯一权威来源" in template.template
+    assert "feature.state_machine" not in template.template
     prompt = apply_attachment_governed_prompt(
         template.template,
         template.module,
@@ -343,29 +343,14 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
     )
 
     assert "workflow_spec_contract.json" in prompt
-    assert "禁止创建 artifact、canvas、文件或下载项" in prompt
-    assert "聊天正文" in prompt
-    assert "内联 contract" in prompt
-    assert "禁止在输出中引用 contract 名称、标记或 taskFacts 键名" in prompt
+    assert "执行附件定义的 generate operation" in prompt
+    assert "附件是生成规则、约束和输出格式的唯一权威来源" in prompt
+    assert "内联 contract" not in prompt
+    assert "taskFacts" not in prompt
     assert "workflow_generation_context.json" not in prompt
-    assert "workflowSchema" in prompt
-    assert "nodeRegistry" in prompt
-    assert "bindingProjection" in prompt
-    assert "不存在" in prompt
     assert "operationContract.response" not in prompt
-
-    assert "Strategy Definition 已通过支持能力审核" in prompt
-    assert "只允许返回完整 workflow" in prompt
-    assert "禁止返回 error、status、message、code" in prompt
-    assert "计算依赖顺序" in prompt
-    assert "公式函数" in prompt
-    assert "结果只允许 number 或 boolean" in prompt
-    assert "禁止透传 time、timestamp、symbol" in prompt
-    assert "expression=input.time" in prompt
-    assert "删除没有消费者的 computation" in prompt
-    assert "formulaComputationContract.limits.maxAstNodes" in prompt
-    assert "多 bar 生命周期必须使用 feature.state_machine" in prompt
-    assert "长 OR 表达式" in prompt
+    assert "formulaComputationContract" not in prompt
+    assert "feature.state_machine" not in prompt
 
 
 def test_legacy_research_workflow_template_is_an_exact_canonical_alias() -> None:
