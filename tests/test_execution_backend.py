@@ -142,3 +142,38 @@ def test_orchestrator_adapter_maps_contract_and_waiting_state() -> None:
     assert placement.worker_id == "worker-1"
     assert requests[0].headers["Idempotency-Key"] == "backtest:one"
     assert "modelStrategyId" not in requests[0].read().decode()
+
+
+def test_orchestrator_cancel_uses_stable_idempotency_key() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "task": {
+                    "taskId": "task-1",
+                    "state": "CANCELLED",
+                    "spec": {"upstreamTaskRef": "backtest:one"},
+                }
+            },
+        )
+
+    async def run() -> tuple[ExecutionHandle, ExecutionHandle]:
+        async with httpx.AsyncClient(
+            base_url="http://orchestrator", transport=httpx.MockTransport(handler)
+        ) as client:
+            backend = OrchestratorExecutionBackend("http://orchestrator", client=client)
+            first = await backend.cancel("task-1")
+            second = await backend.cancel("task-1")
+            return first, second
+
+    first, second = asyncio.run(run())
+
+    assert first.state is ExecutionState.CANCELLED
+    assert second.state is ExecutionState.CANCELLED
+    assert [request.headers["Idempotency-Key"] for request in requests] == [
+        "cancel:task-1",
+        "cancel:task-1",
+    ]

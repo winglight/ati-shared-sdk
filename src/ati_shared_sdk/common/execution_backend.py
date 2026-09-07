@@ -216,7 +216,11 @@ class OrchestratorExecutionBackend:
         return self._handle(body["task"])
 
     async def cancel(self, execution_id: str) -> ExecutionHandle:
-        body = await self._request("POST", f"/v1/tasks/{execution_id}:cancel")
+        body = await self._request(
+            "POST",
+            f"/v1/tasks/{execution_id}:cancel",
+            headers={"Idempotency-Key": f"cancel:{execution_id}"},
+        )
         return self._handle(body["task"])
 
     async def dry_run(self, request: ExecutionSubmission) -> PlacementDecision:
