@@ -4712,6 +4712,8 @@ class StrategyStudioWorkflowEngine:
         features = inputs.get("features")
         feature_rows = self._extract_feature_rows(features)
         incremental_replay = bool(context.variables.get("__statefulIncrementalReplay__"))
+        checkpoints = context.variables.get("stateMachineCheckpoints")
+        checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
         if incremental_replay and isinstance(features, Mapping):
             feature_meta = features.get("meta")
             raw_context_rows = (
@@ -4733,11 +4735,53 @@ class StrategyStudioWorkflowEngine:
                 # non-stateful downstream consumers can evaluate crossover
                 # expressions.  A chained state machine already owns that row
                 # in its checkpoint and must advance with new rows only.
+                carried_candidate = feature_rows[-1] if feature_rows else None
                 feature_rows = feature_rows[raw_context_rows:]
+                if not feature_rows:
+                    # At a virtual-chunk boundary the only row may be the
+                    # carried context row.  This is a valid no-op for a
+                    # state-machine chain, not a malformed input: preserve the
+                    # prior emitted row and checkpoint so downstream nodes can
+                    # consume the same context row and wait for the next bar.
+                    previous_rows = context.variables.get("stateMachinePreviousRows")
+                    previous_row = (
+                        previous_rows.get(node.node_id)
+                        if isinstance(previous_rows, Mapping)
+                        else None
+                    )
+                    # A worker restart or a caller that only persisted the
+                    # checkpoint may not have the convenience previous-row
+                    # map. The row explicitly marked as replay context is
+                    # still the carried row and is safe to pass through.
+                    carried_row = (
+                        previous_row
+                        if isinstance(previous_row, Mapping)
+                        else carried_candidate
+                    )
+                    if isinstance(carried_row, Mapping):
+                        carried = dict(carried_row)
+                        return {
+                            "type": "feature_set",
+                            "data": {
+                                "latest": carried,
+                                "featureRows": [carried],
+                                "rows": 1,
+                                "symbol": carried.get("symbol"),
+                            },
+                            "meta": {
+                                "featureNames": sorted(carried.keys()),
+                                "stateMachineVersion": "feature_state_machine.v1",
+                                "incrementalReplayContextRows": 1,
+                            },
+                            "trace": {"transitions": []},
+                            "artifacts": {
+                                "bars": [carried],
+                                "stateMachineCheckpoints": checkpoint_for_node or {},
+                            },
+                            "stats": {"rows": 1, "processedRows": 0, "transitions": 0},
+                        }
         if not feature_rows:
             raise RuntimeError("feature.state_machine requires a new feature row.")
-        checkpoints = context.variables.get("stateMachineCheckpoints")
-        checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
         compile_key = hashlib.sha256(
             json.dumps(node.config, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -6288,6 +6332,14 @@ class StrategyStudioWorkflowEngine:
 
     def _extract_feature_rows(self, payload: Any) -> list[dict[str, Any]]:
         if isinstance(payload, Mapping):
+            # Workflow edges commonly pass `$.data` directly.  In that case
+            # the feature payload itself (rather than the outer node result)
+            # contains featureRows/features.  Accept both shapes so the
+            # state machine does not report a false "requires a new feature
+            # row" failure on the first bar.
+            rows = payload.get("featureRows") or payload.get("features")
+            if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+                return [dict(item) for item in rows if isinstance(item, Mapping)]
             data = payload.get("data")
             if isinstance(data, Mapping):
                 rows = data.get("featureRows") or data.get("features")
