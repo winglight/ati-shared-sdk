@@ -2664,6 +2664,7 @@ async def _request_chat_completion_once(
     full_content_holder: dict[str, str | None] = {"value": None}
     replacement_chunk_holder: dict[str, Any] = {}
     usage_holder: dict[str, int] = {}
+    terminal_holder = {"value": False}
 
     def _consume_text_buffer(*, flush: bool = False) -> None:
         nonlocal text_buffer, stream_error
@@ -2687,8 +2688,33 @@ async def _request_chat_completion_once(
                 full_content_holder=full_content_holder,
                 replacement_chunk_holder=replacement_chunk_holder,
                 usage_holder=usage_holder,
+                terminal_holder=terminal_holder,
             )
             stream_error = holder["value"]
+
+    def _consume_unterminated_terminal_event() -> None:
+        """Consume a complete terminal event even when the stream omits its final newline."""
+        nonlocal text_buffer
+        candidate = text_buffer.strip()
+        if candidate.startswith("data:"):
+            candidate = candidate[5:].strip()
+        event = _safe_parse_json(candidate)
+        if candidate != "[DONE]" and not (
+            isinstance(event, Mapping) and _is_terminal_stream_event(event)
+        ):
+            return
+        raw_line = text_buffer
+        text_buffer = ""
+        holder = {"value": stream_error}
+        _consume_stream_line(
+            raw_line,
+            chunks=chunks,
+            stream_error_holder=holder,
+            full_content_holder=full_content_holder,
+            replacement_chunk_holder=replacement_chunk_holder,
+            usage_holder=usage_holder,
+            terminal_holder=terminal_holder,
+        )
 
     decoder = codecs.getincrementaldecoder("utf-8")()
 
@@ -2723,6 +2749,9 @@ async def _request_chat_completion_once(
                         raw_segments.append(text_part)
                         text_buffer += text_part
                         _consume_text_buffer(flush=False)
+                        _consume_unterminated_terminal_event()
+                        if terminal_holder["value"]:
+                            break
                 except httpx.RemoteProtocolError as exc:
                     if not raw_segments and not text_buffer and not chunks:
                         raise
@@ -2752,6 +2781,7 @@ async def _request_chat_completion_once(
                 full_content_holder=full_content_holder,
                 replacement_chunk_holder=replacement_chunk_holder,
                 usage_holder=usage_holder,
+                terminal_holder=terminal_holder,
             )
             stream_error = holder["value"]
         if not chunks and raw_text and not parsed_any:
@@ -3077,13 +3107,17 @@ def _consume_stream_line(
     full_content_holder: dict[str, str | None],
     replacement_chunk_holder: dict[str, Any],
     usage_holder: dict[str, int],
+    terminal_holder: dict[str, bool],
 ) -> None:
     text = (raw_line or "").strip()
     if not text:
         return
     if text.startswith("data:"):
         text = text[5:].strip()
-        if not text or text == "[DONE]":
+        if not text:
+            return
+        if text == "[DONE]":
+            terminal_holder["value"] = True
             return
     event = _safe_parse_json(text)
     if event is not None:
@@ -3095,6 +3129,7 @@ def _consume_stream_line(
             full_content_holder=full_content_holder,
             replacement_chunk_holder=replacement_chunk_holder,
             usage_holder=usage_holder,
+            terminal_holder=terminal_holder,
         )
         return
     parsed_values = _parse_json_value_sequence(text)
@@ -3107,6 +3142,7 @@ def _consume_stream_line(
                 full_content_holder=full_content_holder,
                 replacement_chunk_holder=replacement_chunk_holder,
                 usage_holder=usage_holder,
+                terminal_holder=terminal_holder,
             )
         return
     chunks.append(text)
@@ -3120,9 +3156,13 @@ def _consume_stream_value(
     full_content_holder: dict[str, str | None],
     replacement_chunk_holder: dict[str, Any],
     usage_holder: dict[str, int],
+    terminal_holder: dict[str, bool],
     raw_text: str | None = None,
 ) -> None:
     if isinstance(value, Mapping):
+        is_terminal = _is_terminal_stream_event(value)
+        if is_terminal:
+            terminal_holder["value"] = True
         _merge_token_usage(usage_holder, value)
         error_text = value.get("error")
         if isinstance(error_text, str) and error_text.strip():
@@ -3152,7 +3192,7 @@ def _consume_stream_value(
             return
         if _is_non_content_stream_event(value):
             return
-        if _is_terminal_stream_event(value):
+        if is_terminal:
             return
         delta = _extract_delta_text(value)
         if delta:

@@ -165,6 +165,55 @@ def test_local_http_request_can_continue_current_web_session() -> None:
 
 
 @pytest.mark.asyncio
+async def test_local_http_request_stops_at_terminal_event_when_connection_stays_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Response:
+        status_code = 200
+
+        async def __aenter__(self) -> "Response":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self):
+            yield b'{"content":"{\\"ok\\":true}"}\n'
+            # The Web AI bridge can leave both the HTTP connection and the
+            # terminal NDJSON line open, without a trailing newline.
+            yield b'{"provider":"chatgpt","done":true}'
+            await asyncio.Event().wait()
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "Client":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def stream(self, *_args: object, **_kwargs: object) -> Response:
+            return Response()
+
+    monkeypatch.setattr("ati_shared_sdk.llm.service.httpx.AsyncClient", Client)
+
+    result = await asyncio.wait_for(
+        _request_chat_completion(
+            config=LlmProviderConfig(provider="local_http", url="http://provider/chat"),
+            prompt="Generate.",
+        ),
+        timeout=0.5,
+    )
+
+    assert result == '{"ok":true}'
+
+
+@pytest.mark.asyncio
 async def test_openai_responses_request_uses_previous_response_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
