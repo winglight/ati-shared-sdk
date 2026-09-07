@@ -1806,6 +1806,23 @@ class LlmService:
                             )
                         provider_succeeded = True
                         break
+                    except asyncio.CancelledError:
+                        if fallback_lock_acquired:
+                            self._run_lock.release()
+                            fallback_lock_acquired = False
+                        # A canceled browser-backed request must surrender its
+                        # distributed permit immediately. Otherwise every other
+                        # process waits for the full lease even when the
+                        # upstream response already completed during shutdown.
+                        await asyncio.shield(
+                            self._release_request_permit(
+                                request_permit,
+                                outcome="canceled",
+                                retry_after_seconds=None,
+                            )
+                        )
+                        request_permit = None
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         if fallback_lock_acquired:
                             self._run_lock.release()

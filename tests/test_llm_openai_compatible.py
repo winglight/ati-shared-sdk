@@ -1142,6 +1142,55 @@ async def test_llm_service_uses_governor_and_propagates_background_context(
 
 
 @pytest.mark.asyncio
+async def test_llm_service_releases_governor_permit_when_request_is_canceled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_started = asyncio.Event()
+    releases: list[str] = []
+
+    class Governor:
+        def policy_payload(self) -> dict[str, object]:
+            return {"maximumInFlight": 1}
+
+        async def acquire(self, **_kwargs: object) -> LlmRequestPermit:
+            return LlmRequestPermit(
+                provider_id="web-ai",
+                token="permit-1",
+                scope_key="scope",
+                acquired_at_ms=1,
+            )
+
+        async def release(self, _permit: LlmRequestPermit, **kwargs: object) -> None:
+            releases.append(str(kwargs["outcome"]))
+
+    async def wait_forever(**_kwargs: object) -> str:
+        request_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(
+        "ati_shared_sdk.llm.service._request_chat_completion", wait_forever
+    )
+    service = _test_llm_service(
+        LlmProviderConfig(
+            provider_id="web-ai",
+            provider="local_http",
+            url="http://web-ai.example/chat",
+        )
+    )
+    service.set_request_governor(Governor())  # type: ignore[arg-type]
+
+    task = asyncio.create_task(service.run(module="test_module", variables={}))
+    await request_started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert releases == ["canceled"]
+
+
+@pytest.mark.asyncio
 async def test_interactive_web_ai_request_overtakes_waiting_background_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
