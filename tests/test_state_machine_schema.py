@@ -344,3 +344,143 @@ def test_chained_state_machines_consume_only_new_incremental_row() -> None:
     assert second_outputs[1]["meta"]["incrementalReplayContextRows"] == 1
     assert second_outputs[1]["stats"]["processedRows"] == 1
     assert len(second_outputs[1]["data"]["featureRows"]) == 2
+
+
+def test_state_machine_allows_carried_context_only_at_chunk_boundary() -> None:
+    config = _valid_config()
+    node = StrategyStudioWorkflowNode(
+        nodeId="state",
+        type="feature.state_machine",
+        title="State",
+        config=config,
+    )
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="chunk-boundary-state",
+        name="Chunk boundary state",
+        nodes=[node],
+        edges=[],
+        outputNodeId=node.node_id,
+    )
+    carried = {
+        "symbol": "MNQ",
+        "timestamp": "2026-08-21T00:00:00Z",
+        "timeframe": "1h",
+        "open": 100.0,
+        "high": 102.0,
+        "low": 99.0,
+        "close": 101.0,
+        "volume": 1000.0,
+    }
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={},
+        variables={
+            "__statefulIncrementalReplay__": True,
+            "stateMachineCheckpoints": {node.node_id: {"MNQ": {}}},
+            "stateMachinePreviousRows": {node.node_id: carried},
+        },
+    )
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_feature_state_machine(
+            node,
+            {
+                "features": {
+                    "data": {"featureRows": [carried]},
+                    "meta": {"incrementalReplayContextRows": 1},
+                }
+            },
+            context,
+        )
+    )
+
+    assert output["data"]["featureRows"] == [carried]
+    assert output["stats"]["processedRows"] == 0
+    assert output["meta"]["incrementalReplayContextRows"] == 1
+
+
+def test_state_machine_boundary_uses_carried_row_when_previous_row_map_is_missing() -> None:
+    config = _valid_config()
+    node = StrategyStudioWorkflowNode(
+        nodeId="state",
+        type="feature.state_machine",
+        title="State",
+        config=config,
+    )
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="chunk-boundary-checkpoint-only",
+        name="Chunk boundary checkpoint only",
+        nodes=[node],
+        edges=[],
+        outputNodeId=node.node_id,
+    )
+    carried = {
+        "symbol": "MNQ",
+        "timestamp": "2026-08-21T00:00:00Z",
+        "timeframe": "1h",
+        "open": 100.0,
+        "high": 102.0,
+        "low": 99.0,
+        "close": 101.0,
+        "volume": 1000.0,
+    }
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={},
+        variables={
+            "__statefulIncrementalReplay__": True,
+            "stateMachineCheckpoints": {node.node_id: {}},
+        },
+    )
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_feature_state_machine(
+            node,
+            {
+                "features": {
+                    "data": {"featureRows": [carried]},
+                    "meta": {"incrementalReplayContextRows": 1},
+                }
+            },
+            context,
+        )
+    )
+
+    assert output["data"]["featureRows"] == [carried]
+    assert output["stats"]["processedRows"] == 0
+
+
+def test_state_machine_accepts_direct_feature_payload_from_data_edge() -> None:
+    config = _valid_config()
+    node = StrategyStudioWorkflowNode(
+        nodeId="state",
+        type="feature.state_machine",
+        title="State",
+        config=config,
+    )
+    workflow = StrategyStudioWorkflowDefinition(
+        workflowId="direct-feature-payload",
+        name="Direct feature payload",
+        nodes=[node],
+        edges=[],
+        outputNodeId=node.node_id,
+    )
+    row = {
+        "symbol": "MNQ",
+        "timestamp": "2026-08-21T00:00:00Z",
+        "timeframe": "1h",
+        "open": 100.0,
+        "high": 102.0,
+        "low": 99.0,
+        "close": 101.0,
+        "volume": 1000.0,
+    }
+    context = WorkflowExecutionContext(workflow=workflow, inputs={}, variables={})
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_feature_state_machine(
+            node,
+            {"features": {"latest": row, "featureRows": [row], "rows": 1}},
+            context,
+        )
+    )
+
+    assert output["data"]["featureRows"][0].items() >= row.items()
+    assert output["stats"]["processedRows"] == 1
