@@ -70,6 +70,7 @@ from .builtin_nodes import (
     ContentNewsFetchNode,
     ControlConditionalRouterNode,
     ControlPositionOwnershipGateNode,
+    DecisionAgentSignalNode,
     DecisionCodedSignalNode,
     DecisionMlSignalScoreNode,
     DecisionMlTargetPositionNode,
@@ -852,6 +853,7 @@ class WorkflowExecutionContext:
 
 
 WorkflowExecutor = Callable[[StrategyStudioWorkflowNode, dict[str, Any], WorkflowExecutionContext], Awaitable[Any]]
+AgentDecisionExecutor = Callable[..., Awaitable[Mapping[str, Any]]]
 
 
 class StrategyStudioWorkflowEngine:
@@ -863,6 +865,7 @@ class StrategyStudioWorkflowEngine:
         run_recorder: Callable[[StrategyStudioWorkflowRunState], Awaitable[None]] | None = None,
         event_emitter: Callable[[dict[str, Any]], None] | None = None,
         coded_signal_execution_mode: str | None = None,
+        agent_decision_executor: AgentDecisionExecutor | None = None,
     ) -> None:
         self._market_data_client = market_data_client
         self._workflow_resolver = workflow_resolver
@@ -873,6 +876,7 @@ class StrategyStudioWorkflowEngine:
             or os.environ.get("STRATEGY_STUDIO_CODED_SIGNAL_EXECUTION_MODE")
             or "in_process"
         ).strip().lower()
+        self._agent_decision_executor = agent_decision_executor
         self._node_cache: dict[str, dict[str, Any]] = {}
         self._compiled_state_machine_cache: dict[str, Any] = {}
         self._compiled_signal_rule_cache: dict[str, Any] = {}
@@ -1111,6 +1115,7 @@ class StrategyStudioWorkflowEngine:
             ),
             "decision.ml_signal_score": DecisionMlSignalScoreNode.DEFINITION,
             "decision.ml_target_position": DecisionMlTargetPositionNode.DEFINITION,
+            "decision.agent_signal": DecisionAgentSignalNode.DEFINITION,
             "decision.coded_signal": StrategyStudioNodeDefinition(
                 nodeType="decision.coded_signal",
                 title="Coded Signal",
@@ -1314,6 +1319,7 @@ class StrategyStudioWorkflowEngine:
             "decision.signal_rule_engine": self._execute_signal_rule_engine,
             "decision.ml_signal_score": self._execute_ml_signal_score,
             "decision.ml_target_position": self._execute_ml_target_position,
+            "decision.agent_signal": self._execute_agent_signal,
             "decision.coded_signal": self._execute_coded_signal,
             "control.conditional_router": self._execute_conditional_router,
             "decision.route_merge": self._execute_route_merge,
@@ -1435,6 +1441,11 @@ class StrategyStudioWorkflowEngine:
         self._framework_nodes["decision.ml_target_position"] = DecisionMlTargetPositionNode(
             lambda node_ctx, inputs: self._run_framework_node(
                 "decision.ml_target_position", node_ctx, inputs
+            )
+        )
+        self._framework_nodes["decision.agent_signal"] = DecisionAgentSignalNode(
+            lambda node_ctx, inputs: self._run_framework_node(
+                "decision.agent_signal", node_ctx, inputs
             )
         )
         self._framework_nodes["decision.coded_signal"] = DecisionCodedSignalNode(
@@ -5171,6 +5182,199 @@ class StrategyStudioWorkflowEngine:
             if bar_time.astimezone(UTC) <= target:
                 return len(bars) - 1 - index
         return None
+
+    async def _execute_agent_signal(
+        self,
+        node: StrategyStudioWorkflowNode,
+        inputs: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        """Execute one bounded Agent decision and fail closed on every invalid result."""
+
+        config = dict(node.config or {})
+        if config.get("version") != "agent_signal.v1":
+            raise RuntimeError("decision.agent_signal requires config.version `agent_signal.v1`.")
+        if config.get("decisionContract") != "decision.agent_signal.v1":
+            raise RuntimeError(
+                "decision.agent_signal requires decisionContract `decision.agent_signal.v1`."
+            )
+        prompt = str(config.get("prompt") or "").strip()
+        if not prompt:
+            raise RuntimeError("decision.agent_signal requires a non-empty prompt.")
+
+        raw_bars = inputs.get("bars")
+        if isinstance(raw_bars, Mapping):
+            raw_data = raw_bars.get("data")
+            if isinstance(raw_data, Mapping):
+                raw_bars = raw_data.get("bars") or raw_data.get("rows") or raw_data
+            else:
+                raw_bars = raw_bars.get("bars") or raw_bars.get("rows") or raw_bars
+        if not isinstance(raw_bars, Sequence) or isinstance(raw_bars, (str, bytes)):
+            return self._agent_hold("market_bars_unavailable")
+        bars = self._extract_bars_rows(raw_bars)
+        if not bars:
+            return self._agent_hold("market_bars_empty")
+        lookback = max(1, min(_coerce_int(config.get("lookbackBars"), default=64), 500))
+        closed_bars = [dict(item) for item in bars[-lookback:]]
+        latest_bar = closed_bars[-1]
+        as_of = _parse_timestamp(latest_bar.get("timestamp") or latest_bar.get("time"))
+        if as_of is None:
+            return self._agent_hold("latest_bar_timestamp_invalid")
+        evidence_bars = [
+            {**item, "evidenceId": f"bar:{node.node_id}:{index}"}
+            for index, item in enumerate(closed_bars)
+        ]
+        position = _unwrap_node_output_data(inputs.get("position")) or {}
+        runtime_payload = {
+            "workflowId": context.workflow.workflow_id,
+            "nodeId": node.node_id,
+            "runtimeMode": str(context.variables.get("runtimeMode") or context.workflow.execution_profile.mode),
+            "asOf": as_of.astimezone(UTC).isoformat(),
+            "bars": evidence_bars,
+            "position": dict(position) if isinstance(position, Mapping) else {},
+            "contractIdentity": dict(context.variables.get("contractIdentity") or {})
+            if isinstance(context.variables.get("contractIdentity"), Mapping)
+            else {},
+        }
+        if self._agent_decision_executor is None:
+            return self._agent_hold("local_llm_provider_not_configured", timestamp=as_of)
+        try:
+            result = await self._agent_decision_executor(
+                config=config,
+                runtime=runtime_payload,
+            )
+            decision = dict(result)
+            allowed_keys = {
+                "action", "confidence", "reasonCodes", "evidenceRefs", "asOf", "validUntil"
+            }
+            unknown = set(decision) - allowed_keys
+            if unknown:
+                raise ValueError(f"unknown decision fields: {', '.join(sorted(unknown))}")
+            action = str(decision.get("action") or "").upper()
+            if action not in {"OPEN_LONG", "OPEN_SHORT", "CLOSE", "HOLD"}:
+                raise ValueError("action does not match decision.agent_signal.v1")
+            confidence = float(decision.get("confidence"))
+            if confidence < 0 or confidence > 1:
+                raise ValueError("confidence must be between 0 and 1")
+            reasons = decision.get("reasonCodes")
+            refs = decision.get("evidenceRefs")
+            if not isinstance(reasons, list) or not reasons or not all(isinstance(item, str) and item for item in reasons):
+                raise ValueError("reasonCodes must be a non-empty string array")
+            if not isinstance(refs, list) or not all(isinstance(item, str) for item in refs):
+                raise ValueError("evidenceRefs must be a string array")
+            allowed_refs = {str(item["evidenceId"]) for item in evidence_bars}
+            if not set(refs).issubset(allowed_refs):
+                raise ValueError("decision references evidence outside the point-in-time snapshot")
+            decision_as_of = _parse_timestamp(decision.get("asOf"))
+            valid_until = _parse_timestamp(decision.get("validUntil"))
+            if decision_as_of is None or valid_until is None:
+                raise ValueError("asOf and validUntil must be valid timestamps")
+            if decision_as_of.astimezone(UTC) != as_of.astimezone(UTC):
+                raise ValueError("decision asOf does not match the closed-bar snapshot")
+            if valid_until <= decision_as_of:
+                raise ValueError("validUntil must be later than asOf")
+        except Exception as exc:  # noqa: BLE001 - a malformed/failed AI response must fail closed
+            return self._agent_hold(
+                "agent_decision_invalid",
+                timestamp=as_of,
+                detail=str(exc) or type(exc).__name__,
+            )
+
+        runtime_action = action
+        signal_role = "ENTRY"
+        if action == "OPEN_LONG":
+            runtime_action = "BUY"
+        elif action == "OPEN_SHORT":
+            runtime_action = "SELL"
+        elif action == "CLOSE":
+            position_side = str(
+                position.get("side") if isinstance(position, Mapping) else ""
+            ).strip().lower()
+            quantity = _coerce_float(
+                (position.get("quantity") or position.get("netQuantity"))
+                if isinstance(position, Mapping)
+                else None
+            )
+            if position_side == "long" or (quantity is not None and quantity > 0):
+                runtime_action = "SELL"
+                signal_role = "EXIT"
+            elif position_side == "short" or (quantity is not None and quantity < 0):
+                runtime_action = "BUY"
+                signal_role = "EXIT"
+            else:
+                runtime_action = "HOLD"
+                signal_role = "NONE"
+        elif action == "HOLD":
+            signal_role = "NONE"
+        contract_identity = runtime_payload["contractIdentity"]
+        symbol = (
+            str(contract_identity.get("symbol") or "").strip()
+            or str(latest_bar.get("symbol") or "").strip()
+            or None
+        )
+        entry_price = latest_bar.get("close")
+        return {
+            "type": "decision_result",
+            "data": {
+                "action": runtime_action,
+                "side": runtime_action,
+                "intent": action,
+                "signalRole": signal_role,
+                "symbol": symbol,
+                "timestamp": as_of.astimezone(UTC).isoformat(),
+                "validUntil": valid_until.astimezone(UTC).isoformat(),
+                "entryPrice": entry_price,
+                "confidence": confidence,
+                "reasonCodes": list(reasons),
+                "evidenceRefs": list(refs),
+                "source": "agent_strategy",
+                "producerNodeId": node.node_id,
+            },
+            "meta": {
+                "engine": "agent_signal_v1",
+                "decisionContract": "decision.agent_signal.v1",
+                "failClosed": True,
+            },
+            "trace": {"reasonCodes": list(reasons), "evidenceRefs": list(refs)},
+            "artifacts": {},
+            "signals": [],
+            "runtimeSignals": [],
+            "latestSignal": None,
+            "stats": {"valid": 1, "hold": 1 if runtime_action == "HOLD" else 0},
+        }
+
+    @staticmethod
+    def _agent_hold(
+        reason: str,
+        *,
+        timestamp: datetime | None = None,
+        detail: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "type": "decision_result",
+            "data": {
+                "action": "HOLD",
+                "side": "HOLD",
+                "intent": "HOLD",
+                "signalRole": "NONE",
+                "timestamp": (timestamp or datetime.now(UTC)).astimezone(UTC).isoformat(),
+                "reason": reason,
+                "reasonCodes": [reason],
+                "source": "agent_strategy",
+            },
+            "meta": {
+                "engine": "agent_signal_v1",
+                "decisionContract": "decision.agent_signal.v1",
+                "failClosed": True,
+                **({"error": detail} if detail else {}),
+            },
+            "trace": {"reason": reason},
+            "artifacts": {},
+            "signals": [],
+            "runtimeSignals": [],
+            "latestSignal": None,
+            "stats": {"valid": 0, "hold": 1},
+        }
 
     async def _execute_coded_signal(
         self,

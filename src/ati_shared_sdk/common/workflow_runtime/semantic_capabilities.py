@@ -417,6 +417,41 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
             "priority": 100,
         }
     ],
+    "decision.agent_signal": [
+        {
+            "capabilityId": "decision.agent_signal.v1",
+            "requirementKinds": ["decision_gate", "llm_inference"],
+            "behaviorModes": ["standalone_agent_signal"],
+            "ownershipScopes": ["strategy_graph"],
+            "inputs": {
+                "bars": {
+                    "valueTypes": ["market_bars"],
+                    "clockRoles": ["decision_clock"],
+                    "cardinality": "one_closed_bar_window",
+                },
+                "position": {
+                    "valueTypes": ["position_context"],
+                    "clockRoles": ["decision_clock"],
+                    "cardinality": "zero_or_one",
+                },
+            },
+            "output": {
+                "valueType": "decision_result",
+                "clock": "anchor_input",
+                "cardinality": "one_decision",
+            },
+            "statefulness": "external_llm_inference",
+            "guarantees": [
+                "typed_decision_contract",
+                "point_in_time_evidence",
+                "fail_closed",
+                "external_risk_ee_order_authority",
+            ],
+            "exclusions": ["broker_access", "order_creation", "risk_override", "exit_engine_override"],
+            "environmentCoverage": ["research", "paper", "live", "replay"],
+            "priority": 100,
+        }
+    ],
     "decision.ml_target_position": [
         {
             "capabilityId": "decision.ml_target_position.v1",

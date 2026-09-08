@@ -10,6 +10,30 @@ from ati_shared_sdk.common.workflow_generation import (
     materialize_strategy_v3_runtime_specs,
     strategy_v3_workflow_runtime_defaults,
 )
+from ati_shared_sdk.common.workflow_runtime.llm_contract import (
+    WORKFLOW_SCHEMA_VERSION,
+    build_workflow_llm_contract,
+)
+
+
+@pytest.mark.parametrize("operation", ["generate", "research_generate"])
+def test_workflow_generation_contract_requires_top_level_schema_version(
+    operation: str,
+) -> None:
+    contract = build_workflow_llm_contract(
+        operation=operation,
+        target_workflow_id="wf-contract",
+        target_workflow_name="Contract workflow",
+        workflow_schema={},
+        node_registry=[],
+        input_attachment_roles={},
+    )
+
+    assert contract["output"]["shape"]["workflow"]["schemaVersion"] == (
+        WORKFLOW_SCHEMA_VERSION
+    )
+    identity_rules = contract["rules"]["identityAndVersioning"]
+    assert any("Every complete workflow object must include schemaVersion" in rule for rule in identity_rules)
 
 
 def test_missing_runtime_specs_use_one_canonical_baseline() -> None:

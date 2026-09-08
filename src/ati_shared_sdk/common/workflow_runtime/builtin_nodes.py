@@ -1293,6 +1293,44 @@ class DecisionCodedSignalNode(_RunnerBackedNode):
     )
 
 
+class DecisionAgentSignalNode(_RunnerBackedNode):
+    output_type = "decision_result"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="decision.agent_signal",
+        semanticCapabilities=semantic_capabilities_for("decision.agent_signal"),
+        title="Agent Signal",
+        category="decision",
+        description=(
+            "Send point-in-time bars and optional position context to one configured local AI provider, "
+            "then validate decision.agent_signal.v1. The node has no Broker, Risk, Exit Engine, or Order authority."
+        ),
+        inputKeys=["bars"],
+        optionalInputKeys=["position", "context"],
+        configSchema={
+            "type": "object",
+            "required": ["version", "prompt", "decisionContract"],
+            "properties": {
+                "version": {"type": "string", "const": "agent_signal.v1"},
+                "prompt": {"type": "string", "minLength": 1},
+                "decisionContract": {"type": "string", "const": "decision.agent_signal.v1"},
+                "contextFields": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+                "toolPolicy": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+                "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+            "additionalProperties": False,
+        },
+        uiSchema={
+            "fields": [
+                {"name": "prompt", "component": "textarea"},
+                {"name": "contextFields", "component": "multiselect"},
+                {"name": "toolPolicy", "component": "multiselect"},
+                {"name": "lookbackBars", "component": "number"},
+            ]
+        },
+        outputSchema={"type": "object", "required": ["type", "data"]},
+    )
+
+
 class DecisionEESignalEngineNode(_RunnerBackedNode):
     output_type = "decision_result"
     DEFINITION = StrategyStudioNodeDefinition(
