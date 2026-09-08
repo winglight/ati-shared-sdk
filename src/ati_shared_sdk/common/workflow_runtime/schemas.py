@@ -175,6 +175,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "decision.position_group_state_machine": "position_group_state",
     "feature.market_regime_classifier": "feature_set",
     "decision.signal_rule_engine": "decision_result",
+    "decision.agent_signal": "decision_result",
     "decision.ml_signal_score": "decision_result",
     "decision.ml_target_position": "decision_result",
     "decision.coded_signal": "decision_result",
@@ -429,6 +430,20 @@ _NODE_INPUT_CONTRACTS_BY_TYPE: dict[str, dict[str, dict[str, Any]]] = {
                 "Optional conditional-router control input. It selects whether this branch runs "
                 "but is never evaluated as a row-aligned Signal Rule DSL feature set."
             ),
+        },
+    },
+    "decision.agent_signal": {
+        "bars": {
+            "expectedObjectTypes": ["market_bars"],
+            "preferredFromPaths": ["$.data.bars"],
+            "acceptedFromPaths": ["$.data.bars", "$.data.rows", "$.data", "$"],
+            "summary": "Agent closed bars supplied as point-in-time evidence to the configured local AI provider.",
+        },
+        "position": {
+            "expectedObjectTypes": ["position_context", "market_snapshot", "generic_object"],
+            "preferredFromPaths": ["$"],
+            "acceptedFromPaths": ["$", "$.data"],
+            "summary": "Optional authoritative position context; it is evidence only and grants no execution authority.",
         },
     },
     "decision.ml_signal_score": {
@@ -915,6 +930,10 @@ class StrategyStudioWorkflowNode(BaseModel):
 class StrategyStudioWorkflowDefinition(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
+    schema_version: Literal["strategy-studio-workflow.v3"] = Field(
+        default="strategy-studio-workflow.v3",
+        alias="schemaVersion",
+    )
     workflow_id: str = Field(alias="workflowId")
     name: str
     category: str = "general"

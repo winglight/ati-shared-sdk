@@ -430,7 +430,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 附件说明：
 {{attachment_context_hint}}
 
-执行 `workflow_spec_contract.json` 定义的 generate operation。该附件是规范、约束和输出格式的唯一权威来源；其他附件只提供用户输入与研究事实。立即且仅返回合同规定的 JSON 对象。
+执行 `workflow_spec_contract.json` 定义的 generate operation。该附件是规范、约束和输出格式的唯一权威来源；其他附件只提供用户输入与研究事实。返回的完整 `workflow` 必须显式包含 `schemaVersion: strategy-studio-workflow.v3`，并与附件中的 JSON Schema 一致；不得把嵌套 Runtime Spec 的 schemaVersion 当作 Workflow 顶层版本。立即且仅返回合同规定的 JSON 对象。
 """.strip()
     workflow_revision_template = """
 用户输入：
@@ -2415,6 +2415,8 @@ def apply_attachment_governed_prompt(
     elif normalized_module == "strategy_audit_workflow_generation":
         operation_instruction = (
             "执行附件定义的 generate operation；立即且仅返回合同规定的有效 JSON 对象。"
+            "完整 workflow 必须显式包含 schemaVersion=strategy-studio-workflow.v3；"
+            "不得用任何嵌套 Runtime Spec 的 schemaVersion 代替 Workflow 顶层版本。"
             "不要输出计划、状态、前言、Markdown 或工具调用文字。"
         )
     elif normalized_module == "agents_strategy_studio_v2_workflow_revision":

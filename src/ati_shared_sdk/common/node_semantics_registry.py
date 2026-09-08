@@ -71,6 +71,7 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "control.position_ownership_gate",
         "feature.market_regime_classifier",
         "decision.signal_rule_engine",
+        "decision.agent_signal",
         "decision.coded_signal",
         "decision.ee_signal_engine",
         "exit.ee_rule",
@@ -197,6 +198,11 @@ BUSINESS_NODE_SEMANTICS: dict[str, WorkflowNodeSemanticCoverage] = {
         "decision.signal_rule_engine",
         "signal",
         "src/common/strategy_semantics/signal_rule_engine_dsl.py",
+    ),
+    "decision.agent_signal": WorkflowNodeSemanticCoverage(
+        "decision.agent_signal",
+        "signal",
+        "configured local LLM provider with decision.agent_signal.v1 validation",
     ),
     "decision.coded_signal": WorkflowNodeSemanticCoverage(
         "decision.coded_signal",

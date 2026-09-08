@@ -12,8 +12,9 @@ from ati_shared_sdk.common.risk_ee_spec import (
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-08-28.12"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-09-08.13"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
+WORKFLOW_SCHEMA_VERSION = "strategy-studio-workflow.v3"
 
 
 def build_workflow_llm_contract(
@@ -92,6 +93,7 @@ def build_workflow_llm_contract(
         "generate": {
             "shape": {
                 "workflow": {
+                    "schemaVersion": WORKFLOW_SCHEMA_VERSION,
                     "workflowId": target_workflow_id,
                     "name": target_workflow_name,
                     "specLayeringMode": "strategy_v3",
@@ -122,8 +124,10 @@ def build_workflow_llm_contract(
         "research_generate": {
             "shape": {
                 "workflow": {
+                    "schemaVersion": WORKFLOW_SCHEMA_VERSION,
                     "workflowId": target_workflow_id,
                     "name": target_workflow_name,
+                    "specLayeringMode": "strategy_v3",
                     "nodes": "<complete generated Workflow nodes>",
                     "edges": "<complete generated Workflow edges>",
                     "outputNodeId": "<execution.trade_signal_batch nodeId>",
@@ -249,6 +253,7 @@ def _workflow_rules() -> dict[str, Any]:
     return {
         "identityAndVersioning": [
             "The canonical protocol object and wrapper name is workflow. Strategy is a UI display label only; never return a top-level strategy property or rename workflow, workflowId, workflowConfig, or other protocol fields.",
+            f"Every complete workflow object must include schemaVersion={WORKFLOW_SCHEMA_VERSION}; never omit it even when the JSON Schema or baseline is also attached.",
             "Preserve workflowId for revisions; one strategy identity uses one Workflow and Workflow versions.",
             "Every new executable Workflow uses specLayeringMode=strategy_v3; never emit legacy_v2, risk.v2, ee.v2, order.v2, or simulation.v2.",
             "A generated workflow object must include workflowId and name exactly as declared in target; workflowName is context-only and must never appear inside the returned workflow object.",
