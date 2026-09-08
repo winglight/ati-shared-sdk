@@ -19,6 +19,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ati_shared_sdk.common.market_data.api import MarketDataBarPayload, MarketDataServiceClient
+from ati_shared_sdk.common.market_hours import is_market_open, is_us_equity_holiday
 from ati_shared_sdk.common.history_requirements import HistoryCoveragePlanner, HistoryRequirement
 from ati_shared_sdk.common.ee_engine import EEContext, EEMarketSnapshot, EEPosition, EERiskState, EEStateMetrics, evaluate_ee
 from ati_shared_sdk.common.node_semantics_registry import (
@@ -447,7 +448,47 @@ def _bars_are_current_for_realtime(
     )
     if latest_closed_end is None:
         return False
-    return now - latest_closed_end < timedelta(seconds=max(interval_seconds, 1))
+    interval_seconds = max(interval_seconds, 1)
+    if now - latest_closed_end < timedelta(seconds=interval_seconds):
+        return True
+    return not _market_open_time_reaches_interval(
+        latest_closed_end,
+        now,
+        interval_seconds=interval_seconds,
+        symbol=symbol,
+    )
+
+
+def _market_open_time_reaches_interval(
+    start: datetime,
+    end: datetime,
+    *,
+    interval_seconds: int,
+    symbol: str | None,
+) -> bool:
+    """Return whether one bar interval elapsed while the market was open.
+
+    Wall-clock gaps across nights, maintenance windows, weekends, and holidays
+    do not make an intraday subscription stale. Sampling at no more than one
+    minute is sufficient for the supported session calendars and the result is
+    capped as soon as one expected bar interval has elapsed.
+    """
+
+    if end <= start:
+        return False
+    required_seconds = max(int(interval_seconds), 1)
+    step = timedelta(seconds=min(required_seconds, 60))
+    cursor = start
+    open_seconds = 0.0
+    while cursor < end:
+        next_cursor = min(cursor + step, end)
+        probe = cursor + (next_cursor - cursor) / 2
+        if is_market_open(probe, symbol=symbol):
+            open_seconds += (next_cursor - cursor).total_seconds()
+            if open_seconds >= required_seconds:
+                return True
+        cursor = next_cursor
+    return False
 
 
 _CME_INDEX_FUTURE_ROOTS = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K"}
@@ -468,7 +509,11 @@ def _latest_cme_daily_close_before(now: datetime) -> datetime:
     candidate_close = datetime.combine(candidate_day, time(17, 0), tzinfo=market_tz)
     if current < candidate_close:
         candidate_day -= timedelta(days=1)
-    while candidate_day.weekday() >= 5:
+    # IB's CME index-futures daily history follows the US trading-date
+    # calendar: no daily record is emitted for weekends or full US market
+    # holidays even though an abbreviated futures session may trade on some
+    # of those dates.  Do not demand a bar that the provider will never emit.
+    while candidate_day.weekday() >= 5 or is_us_equity_holiday(candidate_day):
         candidate_day -= timedelta(days=1)
     return datetime.combine(candidate_day, time(17, 0), tzinfo=market_tz).astimezone(UTC)
 
@@ -3653,11 +3698,31 @@ class StrategyStudioWorkflowEngine:
         # node's warmup is a minimum requirement within that same history, not
         # an additional window to append to it.
         lookback_bars = max(configured_lookback, required_lookback)
-        end = datetime.now(UTC)
-        interval_seconds = _interval_seconds(timeframe)
         runtime_mode = str(
             context.variables.get("runtimeMode") or context.workflow.execution_profile.mode or ""
         ).strip().lower()
+        event_timestamp = _parse_timestamp(context.variables.get("eventTimestamp"))
+        end = (
+            event_timestamp
+            if runtime_mode == "realtime" and event_timestamp is not None
+            else datetime.now(UTC)
+        )
+        interval_seconds = _interval_seconds(timeframe)
+        trigger_timeframe = normalize_workflow_timeframe_token(
+            context.variables.get("triggerTimeframe")
+        )
+        node_timeframe = normalize_workflow_timeframe_token(timeframe)
+        # A realtime multi-timeframe workflow is evaluated as-of the bar that
+        # woke it. Only that source must be current at the trigger boundary;
+        # higher/lower timeframe context intentionally retains its latest
+        # closed bar until its own next close. Requiring all sources to be
+        # current against wall-clock time deadlocks otherwise healthy
+        # deployments around weekends, holidays, and slow recovery passes.
+        require_realtime_current = runtime_mode == "realtime" and (
+            trigger_timeframe is None
+            or node_timeframe is None
+            or node_timeframe == trigger_timeframe
+        )
         inline_coverage = None
         if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
             normalized_bars = _sort_bars_chronologically([dict(item) for item in bars if isinstance(item, Mapping)])
@@ -3696,7 +3761,7 @@ class StrategyStudioWorkflowEngine:
                     "requiredHistory": required_history.as_dict(),
                 }
             inline_current = True
-            if runtime_mode == "realtime":
+            if require_realtime_current:
                 inline_current = _bars_are_current_for_realtime(
                     normalized_bars,
                     symbol=symbol,
@@ -3751,7 +3816,7 @@ class StrategyStudioWorkflowEngine:
                 end=end,
             )
             api_result = _sort_bars_chronologically(api_result)
-            api_current = runtime_mode != "realtime" or _bars_are_current_for_realtime(
+            api_current = not require_realtime_current or _bars_are_current_for_realtime(
                 api_result,
                 symbol=symbol,
                 timeframe=timeframe,
@@ -3779,7 +3844,7 @@ class StrategyStudioWorkflowEngine:
             use_latest_cached_history=runtime_mode in {"", "research"},
         )
         local_result = _sort_bars_chronologically(local_result)
-        local_current = runtime_mode != "realtime" or _bars_are_current_for_realtime(
+        local_current = not require_realtime_current or _bars_are_current_for_realtime(
             local_result,
             symbol=symbol,
             timeframe=timeframe,
@@ -3817,7 +3882,7 @@ class StrategyStudioWorkflowEngine:
             source="ib",
         )
         api_result = _sort_bars_chronologically(api_result)
-        api_current = runtime_mode != "realtime" or _bars_are_current_for_realtime(
+        api_current = not require_realtime_current or _bars_are_current_for_realtime(
             api_result,
             symbol=symbol,
             timeframe=timeframe,

@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from ati_shared_sdk.common.market_data.api import MarketDataRangeResponse
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import (
     StrategyStudioWorkflowEngine,
     WorkflowExecutionContext,
+    _bars_are_current_for_realtime,
 )
 from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 
@@ -158,6 +161,207 @@ def test_backtest_indicator_pack_propagates_empty_higher_timeframe_until_first_c
     assert output["data"]["latest"] == {}
     assert output["data"]["featureRows"] == []
     assert output["trace"]["reasons"] == ["awaiting_first_closed_source_bar"]
+
+
+def _closed_bars_ending_at(
+    end_at: datetime,
+    *,
+    count: int,
+    interval: timedelta,
+) -> list[dict[str, object]]:
+    return [
+        {
+            "timestamp": (end_at - interval * (count - index)).isoformat(),
+            "end": (end_at - interval * (count - index - 1)).isoformat(),
+            "is_closed": True,
+            "open": 100.0 + index,
+            "high": 101.0 + index,
+            "low": 99.0 + index,
+            "close": 100.5 + index,
+            "volume": 1000 + index,
+        }
+        for index in range(count)
+    ]
+
+
+def test_realtime_trigger_uses_event_time_instead_of_wall_clock_for_freshness() -> None:
+    trigger_at = datetime(2026, 9, 7, 17, 0, tzinfo=UTC)
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "realtime-trigger-clock",
+            "name": "Realtime trigger clock",
+            "executionProfile": {"mode": "live", "symbol": "MNQ", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "bars-5m",
+                    "type": "source.market_bars",
+                    "title": "MNQ 5m",
+                    "config": {"symbol": "MNQ", "timeframe": "5m", "lookbackBars": 50},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    bars = _closed_bars_ending_at(trigger_at, count=50, interval=timedelta(minutes=5))
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={"bars-5m": bars},
+        variables={
+            "runtimeMode": "realtime",
+            "eventTimestamp": trigger_at.isoformat(),
+            "triggerTimeframe": "5m",
+        },
+    )
+
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_market_bars(
+            workflow.nodes[0], {}, context
+        )
+    )
+
+    assert output["source"] == "inline"
+    assert output["effectiveBars"] == 50
+
+
+def test_realtime_non_trigger_timeframe_accepts_latest_closed_asof_bars() -> None:
+    trigger_at = datetime(2026, 9, 8, 5, 45, tzinfo=UTC)
+    last_daily_close = datetime(2026, 9, 5, 0, 0, tzinfo=UTC)
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "realtime-multi-timeframe-asof",
+            "name": "Realtime multi-timeframe ASOF",
+            "executionProfile": {"mode": "live", "symbol": "MNQ", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "bars-1d",
+                    "type": "source.market_bars",
+                    "title": "MNQ daily",
+                    "config": {"symbol": "MNQ", "timeframe": "1d", "lookbackBars": 50},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    bars = _closed_bars_ending_at(last_daily_close, count=50, interval=timedelta(days=1))
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={"bars-1d": bars},
+        variables={
+            "runtimeMode": "realtime",
+            "eventTimestamp": trigger_at.isoformat(),
+            "triggerTimeframe": "5m",
+        },
+    )
+
+    output = asyncio.run(
+        StrategyStudioWorkflowEngine()._execute_market_bars(
+            workflow.nodes[0], {}, context
+        )
+    )
+
+    assert output["source"] == "inline"
+    assert output["bars"][-1]["end"] == last_daily_close.isoformat()
+
+
+def test_cme_daily_freshness_skips_weekend_and_labor_day() -> None:
+    now = datetime(2026, 9, 8, 5, 45, tzinfo=UTC)
+    friday_daily_boundary = datetime(2026, 9, 5, 0, 0, tzinfo=UTC)
+    bars = _closed_bars_ending_at(
+        friday_daily_boundary,
+        count=50,
+        interval=timedelta(days=1),
+    )
+
+    assert (
+        _bars_are_current_for_realtime(
+            bars,
+            symbol="MNQ",
+            timeframe="1d",
+            interval_seconds=86400,
+            now=now,
+        )
+        is True
+    )
+
+
+def test_intraday_freshness_ignores_weekend_closed_time() -> None:
+    friday_close = datetime(2026, 1, 2, 22, 0, tzinfo=UTC)
+    sunday_before_open = datetime(2026, 1, 4, 22, 30, tzinfo=UTC)
+    bars = _closed_bars_ending_at(
+        friday_close,
+        count=50,
+        interval=timedelta(minutes=5),
+    )
+
+    assert (
+        _bars_are_current_for_realtime(
+            bars,
+            symbol="MNQ",
+            timeframe="5m",
+            interval_seconds=300,
+            now=sunday_before_open,
+        )
+        is True
+    )
+
+
+def test_intraday_freshness_detects_a_missing_open_session() -> None:
+    thursday_close = datetime(2026, 1, 8, 22, 0, tzinfo=UTC)
+    friday_close = datetime(2026, 1, 9, 22, 0, tzinfo=UTC)
+    bars = _closed_bars_ending_at(
+        thursday_close,
+        count=50,
+        interval=timedelta(minutes=5),
+    )
+
+    assert (
+        _bars_are_current_for_realtime(
+            bars,
+            symbol="MNQ",
+            timeframe="5m",
+            interval_seconds=300,
+            now=friday_close,
+        )
+        is False
+    )
+
+
+def test_realtime_trigger_timeframe_still_rejects_stale_bars() -> None:
+    last_close = datetime(2026, 9, 8, 5, 35, tzinfo=UTC)
+    trigger_at = datetime(2026, 9, 8, 5, 45, tzinfo=UTC)
+    workflow = StrategyStudioWorkflowDefinition.model_validate(
+        {
+            "workflowId": "realtime-stale-trigger",
+            "name": "Realtime stale trigger",
+            "executionProfile": {"mode": "live", "symbol": "MNQ", "timeframe": "5m"},
+            "nodes": [
+                {
+                    "nodeId": "bars-5m",
+                    "type": "source.market_bars",
+                    "title": "MNQ 5m",
+                    "config": {"symbol": "MNQ", "timeframe": "5m", "lookbackBars": 50},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    bars = _closed_bars_ending_at(last_close, count=50, interval=timedelta(minutes=5))
+    context = WorkflowExecutionContext(
+        workflow=workflow,
+        inputs={"bars-5m": bars},
+        variables={
+            "runtimeMode": "realtime",
+            "eventTimestamp": trigger_at.isoformat(),
+            "triggerTimeframe": "5m",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="market data service is not configured"):
+        asyncio.run(
+            StrategyStudioWorkflowEngine()._execute_market_bars(
+                workflow.nodes[0], {}, context
+            )
+        )
 
 
 def test_source_lookback_uses_declarative_features_and_rolling_window() -> None:
