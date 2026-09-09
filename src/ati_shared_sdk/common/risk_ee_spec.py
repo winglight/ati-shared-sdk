@@ -1480,13 +1480,11 @@ def build_exit_scenario_ee_spec(
         raise ValueError("atrMultiple must be greater than 0")
     if activate_at_rr < 0:
         raise ValueError("activateAtRR must be greater than or equal to 0")
-    if scenario == "trail_atr" and activate_at_rr != 0:
-        raise ValueError("trail_atr requires activateAtRR=0")
 
     normalized_symbols = [str(item).strip().upper() for item in symbols if str(item).strip()]
     risk_rule = (
         None
-        if scenario == "trail_atr"
+        if scenario == "trail_atr" and activate_at_rr == 0
         else (
             {
                 "ruleId": "hard_stop.fixed_points",
@@ -1520,7 +1518,7 @@ def build_exit_scenario_ee_spec(
     )
     profit_rules: list[dict[str, Any]] = (
         []
-        if scenario == "trail_atr"
+        if scenario == "trail_atr" and activate_at_rr == 0
         else [
             {
                 "ruleId": "take_profit.rr",

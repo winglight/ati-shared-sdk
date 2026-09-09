@@ -1496,6 +1496,52 @@ class LlmService:
         self._provider_states[provider_id] = _LlmProviderRuntimeState()
         return self.runtime_status()
 
+    async def render_request_prompt(
+        self,
+        *,
+        module: str,
+        variables: Mapping[str, Any],
+        template_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Render the exact configured prompt without invoking a provider.
+
+        External-LLM/manual-input flows must use the same live template and
+        prompt guards as ``run``.  Keeping that preparation here prevents a
+        Studio or MCP adapter from maintaining a second prompt implementation.
+        Attachment bodies remain in ``variables``; the returned attachment
+        descriptors intentionally contain metadata only.
+        """
+
+        await self._template_store.refresh()
+        template = self._template_store.find_template(module, template_id)
+        if template is None:
+            raise ValueError(f"No enabled template configured for module '{module}'")
+        attachments, rendered_files = _extract_attachments_from_variables(variables)
+        rendered_variables = dict(variables)
+        if rendered_files is not None:
+            rendered_variables["files"] = rendered_files
+        prompt = render_prompt(template.template, rendered_variables)
+        prompt = apply_attachment_governed_prompt(prompt, module, rendered_variables)
+        prompt = apply_module_output_guard(prompt, module, rendered_variables)
+        prompt = apply_prompt_language_instruction(prompt, rendered_variables)
+        prompt = prompt.strip() or (
+            "请根据附件和上下文生成结构化结果。"
+            if _resolve_prompt_language(rendered_variables) == "zh"
+            else "Generate a structured result from the attachments and context."
+        )
+        return {
+            "module": module,
+            "templateId": template.id,
+            "prompt": prompt,
+            "attachments": [
+                {
+                    "name": item.get("name"),
+                    "mimeType": item.get("mime_type"),
+                }
+                for item in attachments
+            ],
+        }
+
     async def run(
         self,
         *,
