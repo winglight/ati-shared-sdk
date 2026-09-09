@@ -634,9 +634,16 @@ class BrokerRunnerClient:
         keep_up_to_date: bool = True,
         emit_history: bool = False,
     ) -> AsyncIterator[HistoricalBar]:
+        # The runner can publish the bootstrap bar immediately after creating
+        # the stream.  Activate it only after this client has attached its
+        # Redis listener, otherwise that first bar is lost and long-period
+        # subscriptions can appear idle until the next close.
+        owner_id = f"broker-runner-client:{uuid4().hex}"
         handle = await self._post(
             "/broker/streams/historical-bars",
             {
+                "owner_id": owner_id,
+                "heartbeat_timeout_seconds": 90.0,
                 "contract": _contract_payload(contract),
                 "end_datetime": _datetime_payload(end_datetime),
                 "duration": duration,
