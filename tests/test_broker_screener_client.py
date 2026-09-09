@@ -50,6 +50,50 @@ def _request() -> ScreenerDiscoveryRequest:
 
 
 @pytest.mark.asyncio
+async def test_historical_bar_stream_activates_after_redis_listener_is_attached() -> None:
+    listener = _Listener([])
+    pubsub = _PubSub(listener)
+    client = BrokerRunnerClient(object())  # type: ignore[arg-type]
+    client._pubsub = pubsub  # type: ignore[assignment]  # noqa: SLF001
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def post(path: str, payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        calls.append((path, payload))
+        if path == "/broker/streams/historical-bars":
+            return {
+                "stream_id": "bars-stream-1",
+                "channel": "broker_runner.stream.bars-stream-1",
+                "req_id": 17,
+                "owner_id": payload["owner_id"],
+                "heartbeat_timeout_seconds": payload["heartbeat_timeout_seconds"],
+                "activation_required": True,
+            }
+        return {"accepted": True}
+
+    async def delete(_path: str) -> dict[str, Any]:
+        return {"stopped": True}
+
+    client._post = post  # type: ignore[method-assign]  # noqa: SLF001
+    client._delete = delete  # type: ignore[method-assign]  # noqa: SLF001
+
+    stream = await client.stream_historical_bars(
+        {"symbol": "MNQ", "secType": "FUT", "exchange": "CME"},
+        bar_size="1 hour",
+        emit_history=False,
+    )
+
+    assert calls[0][0] == "/broker/streams/historical-bars"
+    assert calls[0][1]["owner_id"].startswith("broker-runner-client:")
+    assert calls[0][1]["heartbeat_timeout_seconds"] == 90.0
+    assert pubsub.channel == "broker_runner.stream.bars-stream-1"
+    assert calls[1] == (
+        "/broker/streams/bars-stream-1/heartbeat",
+        {"owner_id": calls[0][1]["owner_id"]},
+    )
+    await stream.aclose()  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
 async def test_scanner_parameters_are_fetched_only_through_runner_rest() -> None:
     client = BrokerRunnerClient(object())  # type: ignore[arg-type]
 
