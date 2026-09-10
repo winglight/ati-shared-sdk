@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import time
 from types import SimpleNamespace
 
@@ -1143,6 +1144,25 @@ def _test_llm_service(
         ),
         log_store=SimpleNamespace(log_request=lambda **_kwargs: "log-1"),
     )
+
+
+@pytest.mark.asyncio
+async def test_render_request_prompt_identifies_the_exact_live_template() -> None:
+    service = _test_llm_service(
+        LlmProviderConfig(
+            provider_id="openai-main",
+            provider="openai_compatible",
+            url="https://api.openai.example/v1",
+            model="model-a",
+        )
+    )
+
+    rendered = await service.render_request_prompt(module="test_module", variables={})
+
+    assert rendered["templateId"] == "template-1"
+    assert rendered["templateUpdatedAt"] is None
+    assert rendered["templateContentHash"] == hashlib.sha256(b"Hello").hexdigest()
+    assert rendered["prompt"].endswith("Hello")
 
 
 @pytest.mark.asyncio

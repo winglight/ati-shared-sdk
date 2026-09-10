@@ -11,6 +11,7 @@ import re
 import time
 import base64
 import gzip
+import hashlib
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
@@ -1532,6 +1533,10 @@ class LlmService:
         return {
             "module": module,
             "templateId": template.id,
+            "templateUpdatedAt": template.updated_at,
+            "templateContentHash": hashlib.sha256(
+                template.template.encode("utf-8")
+            ).hexdigest(),
             "prompt": prompt,
             "attachments": [
                 {
