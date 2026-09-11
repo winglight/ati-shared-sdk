@@ -485,9 +485,9 @@ class ComputationCompiler:
             alias = ref.removeprefix("feature.") if ref.startswith("feature.") else ""
             raw_field = ref.split(".", 1)[1] if ref.startswith(("bar.", "source.")) else ""
             symbol_types[f"__input_{name}"] = (
-                alias_types.get(alias, "number")
+                alias_types.get(alias, "unknown")
                 if alias
-                else formula_feature_field_type(raw_field) or "number"
+                else formula_feature_field_type(raw_field) or "unknown"
             )
         config = {
             "features": [{"outputs": sorted(all_aliases | set(symbols))}],
