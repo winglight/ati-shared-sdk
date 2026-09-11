@@ -150,6 +150,8 @@ def test_strategy_intent_templates_delegate_all_rules_and_output_format_to_one_a
         assert "{{attachment_context_hint}}" in item.template
         assert "来源已明确给出 entry 时必须逐条原样保留" in item.template
         assert "不得建议、补写或替换开仓条件" in item.template
+        assert "`workflow` 只包含 `dataSources`" in item.template
+        assert "`runtimeGoals`、`semanticRequirements`、`runtimeSpecs` 等均与其同级" in item.template
         assert "Risk/EE/Order 只写入 `runtimeGoals`" in item.template
         assert "跨全部 `roleBindings` 必须恰好一个 `role=decision_clock`" in item.template
         assert "禁止旧字段 `sourceId/symbol/temporalRole`" in item.template
@@ -322,6 +324,23 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     assert "禁止输出计划、状态说明、前言、Markdown 或工具调用文字" in prompt
     assert "input.time >= '09:40'" in prompt
     assert "禁止嵌入未转义双引号" in prompt
+    assert "若 EXACT 的 stateful_lifecycle 只给出阶段语义" in prompt
+    assert "AI inferred completion/assumption" in prompt
+    assert "每个 computation.id 必须匹配 ^[a-z][a-z0-9_]*$" in prompt
+    assert "time 不是隐含变量" in prompt
+    assert "Risk Spec 的 `time_window_gate`" in prompt
+    assert "不得重选节点、扩大语义或重判重要性" not in prompt
+
+
+def test_workflow_generation_prompt_allows_inferred_completion_but_forbids_replacement() -> None:
+    template = next(
+        item
+        for item in _builtin_prompt_templates()
+        if item.id == "agents-strategy-studio-v2-workflow-generation-default"
+    )
+
+    assert "替换、弱化、改写用户已明确的条件、阈值、公式、顺序、状态转移和计算" in template.template
+    assert "摆点/转折、lookback、确认、状态赋值、边界" in template.template
 
 
 def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None:

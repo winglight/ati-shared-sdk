@@ -198,6 +198,60 @@ def test_v3_formula_preserves_raw_time_as_string_for_session_comparisons() -> No
     ]
 
 
+def test_computation_transform_preserves_boolean_types_from_external_feature_rows() -> None:
+    config = {
+        "version": "computation_transform.v1",
+        "computations": [
+            {
+                "id": "hard_entry_conditions",
+                "kind": "formula",
+                "implementation": {"name": "feature_formula", "version": "2.0.0"},
+                "inputs": {
+                    "isSecondPullback": {"type": "series", "ref": "source.isSecondPullback"},
+                    "retracement2": {"type": "series", "ref": "source.retracement2"},
+                    "pullback2NoCloseBelowVwap": {
+                        "type": "series",
+                        "ref": "source.pullback2NoCloseBelowVwap",
+                    },
+                    "reboundCandle": {"type": "series", "ref": "source.reboundCandle"},
+                },
+                "parameters": {
+                    "expression": (
+                        "input.isSecondPullback and input.retracement2 < 0.50 and "
+                        "input.pullback2NoCloseBelowVwap and input.reboundCandle"
+                    ),
+                    "language": "feature_formula.v2",
+                },
+                "condition": {"type": "always"},
+                "outputs": {"value": "hardConditions"},
+            }
+        ],
+    }
+    rows = [
+        {
+            "symbol": "SPY",
+            "timestamp": "2026-09-11T14:30:00Z",
+            "isSecondPullback": True,
+            "retracement2": 0.25,
+            "pullback2NoCloseBelowVwap": True,
+            "reboundCandle": True,
+        },
+        {
+            "symbol": "SPY",
+            "timestamp": "2026-09-11T14:35:00Z",
+            "isSecondPullback": True,
+            "retracement2": 0.60,
+            "pullback2NoCloseBelowVwap": True,
+            "reboundCandle": True,
+        },
+    ]
+
+    plan = ComputationCompiler().compile(config)
+    result = ComputationExecutor().execute(plan, rows, variables={}, node_config=config)
+
+    assert [row["hardConditions"] for row in result.feature_rows] == [True, False]
+
+
 def test_v3_formula_rejects_string_time_passthrough_with_generation_error_path() -> None:
     config = {
         "version": "indicator_pack.v3",

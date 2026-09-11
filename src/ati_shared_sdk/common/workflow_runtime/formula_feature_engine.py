@@ -565,24 +565,24 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
         return _infer_type(node.value, symbol_types, feature_name)
     if isinstance(node, ast.BinOp):
         types = {_infer_type(node.left, symbol_types, feature_name), _infer_type(node.right, symbol_types, feature_name)}
-        if types != {"number"}:
+        if not types <= {"number", "unknown"}:
             fail("Arithmetic operands must be numeric.")
         return "number"
     if isinstance(node, ast.UnaryOp):
         operand_type = _infer_type(node.operand, symbol_types, feature_name)
         required = "boolean" if isinstance(node.op, ast.Not) else "number"
-        if operand_type != required:
+        if operand_type not in {required, "unknown"}:
             fail(f"Unary operator requires a {required} operand.")
         return required
     if isinstance(node, ast.BoolOp):
-        if any(_infer_type(item, symbol_types, feature_name) != "boolean" for item in node.values):
+        if any(_infer_type(item, symbol_types, feature_name) not in {"boolean", "unknown"} for item in node.values):
             fail("Boolean operators require boolean operands.")
         return "boolean"
     if isinstance(node, ast.Compare):
         operands = [node.left, *node.comparators]
         types = [_infer_type(item, symbol_types, feature_name) for item in operands]
         for left_type, right_type in zip(types, types[1:], strict=False):
-            if left_type != right_type:
+            if "unknown" not in {left_type, right_type} and left_type != right_type:
                 fail("Comparison operands must have compatible types.")
         return "boolean"
     if isinstance(node, ast.Call):
@@ -594,7 +594,7 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
                 if declared == "positive_integer_literal":
                     continue
                 required = declared.removesuffix("_series")
-                if _infer_type(item, symbol_types, feature_name) != required:
+                if _infer_type(item, symbol_types, feature_name) not in {required, "unknown"}:
                     fail(f"{node.func.id} requires {required} value arguments.")
             return runtime.definition.result_type
     fail("Unable to infer formula output type.")
@@ -681,7 +681,7 @@ def compile_formula_features(
             {
                 str(name).strip(): str(value).strip()
                 for name, value in configured_types.items()
-                if str(name).strip() and str(value).strip() in {"number", "boolean", "string"}
+                if str(name).strip() and str(value).strip() in {"number", "boolean", "string", "unknown"}
             }
         )
     for name in ordered:

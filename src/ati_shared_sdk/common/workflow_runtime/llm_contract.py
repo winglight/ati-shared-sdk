@@ -289,6 +289,7 @@ def _workflow_rules() -> dict[str, Any]:
             "exitOwner=exit_engine_spec requires an enabled complete EE Spec after normalization.",
             "Do not enable graph Risk/Exit owners and Runtime Spec owners for the same responsibility.",
             "Feature-only revisions preserve existing Risk/EE ownership and omit unrelated runtimeSpecs from the patch.",
+            "Entry eligibility by local market-time windows belongs to the Risk Spec time_window_gate, which supports a timezone and multiple windows; do not duplicate that gate in the Workflow graph.",
         ],
         "runtimeSpecResponsibility": [
             "Entry signal discovery belongs in the Workflow graph; order placement policy belongs in orderSpec; position exits belong in eeSpec; strategy entry, order-intent, and position guardrails belong in riskSpec.",
@@ -351,6 +352,8 @@ def _workflow_rules() -> dict[str, Any]:
             "Chain multiple lifecycle state machines on the same causal feature path before the decision (or losslessly merge them), and put side-specific long/short rules in the one resulting featureSets group. Never create parallel long-only and short-only groups under featureSetCombine.entry=all; groups without an enabled rule applicable to the evaluated side do not participate in that side's aggregation.",
             "An enabled state machine requires the canonical runtimeSemanticsSpec.statefulFeatureRuntime contract.",
             "Every window, transition, assignment, store expression, and export must reference only exact upstream declared fields, declared window outputs, the current machine's variables in transition scope, or documented parameters/machine/barIndex scope names.",
+            "time is not an implicit state-machine variable. Use a time/session field only when the selected upstream contract explicitly declares it for that state-machine path; do not invent a session-reset predicate or replace it with timestamp as a proxy.",
+            "Every computation id must match ^[a-z][a-z0-9_]*$; output aliases may preserve downstream-required casing, but computation ids are lowercase snake_case.",
         ],
         "signalRuleEngine": [
             "Use only DSL versions and operands supported by nodeRegistry.",
