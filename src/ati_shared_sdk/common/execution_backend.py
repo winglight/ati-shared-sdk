@@ -57,6 +57,9 @@ class ExecutionHandle(ExecutionContract):
     execution_id: str = Field(alias="executionId", min_length=1)
     upstream_task_ref: str = Field(alias="upstreamTaskRef", min_length=1)
     state: ExecutionState
+    attempt: int = Field(default=0, ge=0)
+    assigned_worker_id: str | None = Field(default=None, alias="assignedWorkerId")
+    error: dict[str, Any] | None = None
 
 
 class PlacementDecision(ExecutionContract):
@@ -189,6 +192,9 @@ class OrchestratorExecutionBackend:
             executionId=task["taskId"],
             upstreamTaskRef=task["spec"]["upstreamTaskRef"],
             state=_ORCHESTRATOR_STATES[task["state"]],
+            attempt=int(task.get("attempt") or 0),
+            assignedWorkerId=task.get("assignedWorkerId"),
+            error=dict(task["error"]) if isinstance(task.get("error"), dict) else None,
         )
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
