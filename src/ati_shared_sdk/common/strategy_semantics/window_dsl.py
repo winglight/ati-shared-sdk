@@ -58,7 +58,6 @@ def compile_expression(source: str, *, path: str = "expression") -> CompiledExpr
     except SyntaxError as exc:
         raise WindowDslError(str(exc), code="window_expression_syntax", path=path) from exc
     names: set[str] = set()
-    lookback = 0
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise WindowDslError(
@@ -75,19 +74,16 @@ def compile_expression(source: str, *, path: str = "expression") -> CompiledExpr
                 amount = _literal_int(node.args[1], path)
                 if amount < 0:
                     raise WindowDslError("Negative shift is forbidden.", code="window_future_reference", path=path)
-                lookback = max(lookback, amount)
             elif node.func.id.startswith("rolling_") and len(node.args) >= 2:
                 window = _literal_int(node.args[1], path)
                 if window < 1:
                     raise WindowDslError("Rolling window must be positive.", code="window_invalid_size", path=path)
-                lookback = max(lookback, window - 1)
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub):
-            amount = _literal_int(node.slice.operand, path)
-            lookback = max(lookback, amount)
+            _literal_int(node.slice.operand, path)
         elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
             if node.slice.value > 0:
                 raise WindowDslError("Future row references are forbidden.", code="window_future_reference", path=path)
-            lookback = max(lookback, abs(node.slice.value))
+    lookback = _required_lookback(tree.body, path)
     return CompiledExpression(source=source.strip(), tree=tree, names=frozenset(names), required_lookback=lookback)
 
 
@@ -172,7 +168,7 @@ def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: M
         return base.get(node.attr) if isinstance(base, Mapping) else None
     if isinstance(node, ast.Subscript):
         offset = _subscript_offset(node.slice)
-        if offset is not None and isinstance(node.value, (ast.Name, ast.Attribute)):
+        if offset is not None:
             target = index + offset
             return None if target < 0 else _eval(node.value, rows, target, extra)
         base = _eval(node.value, rows, index, extra)
@@ -264,6 +260,23 @@ def _literal_int(node: ast.AST, path: str) -> int:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, int):
         return -node.operand.value
     raise WindowDslError("Window sizes and shifts must be integer literals.", code="window_argument_invalid", path=path)
+
+
+def _required_lookback(node: ast.AST, path: str) -> int:
+    child_lookback = max(
+        (_required_lookback(child, path) for child in ast.iter_child_nodes(node)),
+        default=0,
+    )
+    if isinstance(node, ast.Subscript):
+        offset = _subscript_offset(node.slice)
+        if offset is not None:
+            return abs(offset) + _required_lookback(node.value, path)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if node.func.id == "shift" and len(node.args) >= 2:
+            return _literal_int(node.args[1], path) + _required_lookback(node.args[0], path)
+        if node.func.id.startswith("rolling_") and len(node.args) >= 2:
+            return _literal_int(node.args[1], path) - 1 + _required_lookback(node.args[0], path)
+    return child_lookback
 
 
 def _subscript_offset(node: ast.AST) -> int | None:

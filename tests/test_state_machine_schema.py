@@ -259,6 +259,34 @@ def test_state_machine_consumes_decimal_string_features_as_numbers() -> None:
     assert result.checkpoints["SPY"]["machines"]["position"]["variables"]["smoothed"] == pytest.approx(0.75)
 
 
+def test_state_machine_window_can_lag_a_rolling_aggregate() -> None:
+    config = _valid_config()
+    config["windows"] = {
+        "prior_low_3": {"expression": "rolling_min(low, 3)[-1]"},
+    }
+    config["machines"][0]["transitions"][0]["when"] = "prior_low_3 == 8"
+    rows = [
+        {
+            "symbol": "SPY",
+            "timestamp": f"2026-08-21T00:0{index}:00Z",
+            "timeframe": "1m",
+            "open": 10.0,
+            "high": 11.0,
+            "low": low,
+            "close": 10.5,
+            "volume": 1000.0,
+        }
+        for index, low in enumerate((10.0, 9.0, 8.0, 12.0))
+    ]
+
+    compiled = compile_state_machine_config(config)
+    result = scan_state_machine(rows, compiled)
+
+    assert compiled.required_lookback == 3
+    assert result.feature_rows[-1]["is_long"] is True
+    assert [item["transitionId"] for item in result.transition_trace] == ["enter"]
+
+
 def test_chained_state_machines_consume_only_new_incremental_row() -> None:
     config = _valid_config()
     first = StrategyStudioWorkflowNode(
