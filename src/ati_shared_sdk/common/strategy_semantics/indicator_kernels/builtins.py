@@ -14,6 +14,7 @@ from .decimal_scale import KERNEL as DECIMAL_SCALE
 from .dmi import KERNEL as DMI
 from .ema import KERNEL as EMA
 from .hma import KERNEL as HMA
+from .intraday_noise_area import KERNEL as INTRADAY_NOISE_AREA
 from .keltner_channels import KERNEL as KELTNER_CHANNELS
 from .linear_regression import KERNEL as LINEAR_REGRESSION
 from .liquidity_sweep import KERNEL as LIQUIDITY_SWEEP
@@ -73,6 +74,7 @@ BUILTIN_INDICATOR_KERNELS = (
     ROLLING_PERCENTILE_RANK,
     SESSION_TIME_QUANTILE,
     HMA,
+    INTRADAY_NOISE_AREA,
 )
 
 
