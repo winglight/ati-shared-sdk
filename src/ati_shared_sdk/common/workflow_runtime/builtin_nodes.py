@@ -108,7 +108,7 @@ class SourceMarketBarsNode(_RunnerBackedNode):
             "properties": {
                 "symbol": {"type": "string"},
                 "timeframe": {"type": "string"},
-                "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
             },
         },
         uiSchema={"fields": [

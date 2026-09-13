@@ -893,7 +893,7 @@ class StrategyStudioWorkflowEngine:
                     "properties": {
                         "symbol": {"type": "string"},
                         "timeframe": {"type": "string"},
-                        "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                        "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
                     },
                 },
                 uiSchema={"fields": [
@@ -917,7 +917,7 @@ class StrategyStudioWorkflowEngine:
                     "properties": {
                         "symbol": {"type": "string"},
                         "timeframe": {"type": "string"},
-                        "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                        "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
                     },
                 },
                 uiSchema={"fields": [
@@ -3181,14 +3181,14 @@ class StrategyStudioWorkflowEngine:
             if source_node.type not in {"source.market_bars", "input.market_bars"}:
                 continue
             required_history = self._required_lookback_for_node(workflow, source_node.node_id)
-            if required_history > 1000:
+            if required_history > 5000:
                 issues.append(
                     StrategyStudioWorkflowValidationIssue(
                         severity="error",
                         path=f"nodes[{source_index}].config.lookbackBars",
                         message=(
                             f"Source `{source_node.node_id}` requires {required_history} bars, exceeding the "
-                            "runtime history limit of 1000. Increase the distribution timeframe or shorten the window."
+                            "runtime history limit of 5000. Increase the distribution timeframe or shorten the window."
                         ),
                         code="workflow_history_requirement_exceeded",
                         nodeId=source_node.node_id,
