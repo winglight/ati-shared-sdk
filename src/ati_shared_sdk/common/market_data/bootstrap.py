@@ -703,6 +703,13 @@ class MarketDataSubscriptionBootstrapper:
         throttle_map = throttles or {}
         channel_map = channels or {}
         metadata_map = dict(metadata) if isinstance(metadata, Mapping) else None
+        raw_bar_use_rth = metadata_map.get("bar_use_rth") if metadata_map else None
+        if isinstance(raw_bar_use_rth, str):
+            bar_use_rth = raw_bar_use_rth.strip().lower() in {"1", "true", "yes", "on"}
+        elif isinstance(raw_bar_use_rth, bool):
+            bar_use_rth = raw_bar_use_rth
+        else:
+            bar_use_rth = None
         return MarketDataSubscriptionStartRequest(
             subscription_id=subscription_id,
             owner_id=owner_id,
@@ -721,6 +728,7 @@ class MarketDataSubscriptionBootstrapper:
             bar_channel=channel_map.get("bar"),
             bar_timeframe=bar_timeframe,
             bar_duration=bar_duration,
+            bar_use_rth=bar_use_rth,
             metadata=metadata_map,
             force_restart=force_restart,
         )

@@ -461,6 +461,11 @@ class EETemplate:
 
 
 EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
+    "ee_template.strategy_signal_close": EETemplate(
+        template_id="ee_template.strategy_signal_close",
+        rules=("reverse_signal.reduce_then_close",),
+        params={"mode": "close_immediately", "policy": "close_only", "ownershipScope": "any_route"},
+    ),
     "ee_template.fixed_rr": EETemplate(
         template_id="ee_template.fixed_rr",
         rules=("hard_stop.fixed_points", "take_profit.rr"),
@@ -1585,6 +1590,69 @@ def build_exit_scenario_ee_spec(
                     "risk": [risk_rule] if risk_rule is not None else [],
                     "profit": profit_rules,
                     "state": [],
+                },
+                "arbitration": {
+                    "decisionPolicy": "highest_priority",
+                    "profitLayerMayOnlyTightenRisk": True,
+                    "oneCloseActionPerEvaluation": True,
+                },
+                "telemetry": {"emitDecisionTrace": True, "emitStateSnapshot": True},
+            },
+        }
+    )
+
+
+def build_strategy_signal_exit_engine_spec(
+    *,
+    workflow_id: str,
+    symbols: list[str],
+    timeframe: str,
+    ownership_scope: str = "any_route",
+) -> ExitEngineSpec:
+    """Build the canonical EE contract that closes only on an opposing strategy signal."""
+
+    normalized_scope = str(ownership_scope or "any_route").strip().lower()
+    if normalized_scope not in {"any_route", "entry_route_only"}:
+        raise ValueError("ownershipScope must be any_route or entry_route_only")
+    normalized_symbols = [str(item).strip().upper() for item in symbols if str(item).strip()]
+    return ExitEngineSpec.model_validate(
+        {
+            "schemaVersion": "ee.v2",
+            "eeSpecId": _spec_identity("ee", f"{workflow_id}:scenario:strategy_signal_close"),
+            "enabled": True,
+            "mode": "strategy_first",
+            "strategyEESpec": {
+                "templateId": "ee_template.strategy_signal_close",
+                "scope": "strategy_position",
+                "target": {
+                    "workflowId": workflow_id,
+                    "strategyId": workflow_id,
+                    "symbols": normalized_symbols,
+                    "positionScope": "strategy_symbol_position",
+                },
+                "runtime": {
+                    "evaluationFrequency": "on_bar_close",
+                    "timeframe": timeframe,
+                    "priceSource": "close",
+                    "allowIntrabarRiskExit": True,
+                    "allowIntrabarProfitUpdate": False,
+                },
+                "layers": {
+                    "risk": [],
+                    "profit": [],
+                    "state": [
+                        {
+                            "ruleId": "reverse_signal.reduce_then_close",
+                            "layer": "state",
+                            "type": "reverseSignal",
+                            "enabled": True,
+                            "params": {
+                                "mode": "close_immediately",
+                                "policy": "close_only",
+                                "ownershipScope": normalized_scope,
+                            },
+                        }
+                    ],
                 },
                 "arbitration": {
                     "decisionPolicy": "highest_priority",
