@@ -4763,6 +4763,14 @@ class StrategyStudioWorkflowEngine:
             "reason": latest_signal.get("reason") if latest_signal else "signal_rule_engine_no_signal",
             **(dict(latest_signal) if latest_signal else {}),
         }
+        # Publish the vectorized signal contract inside `data` as well as on
+        # the node envelope. Strategy graphs commonly connect the decision
+        # node to execution.trade_signal_batch with `fromPath=$.data`; without
+        # this projection the execution node only sees the latest scalar
+        # decision and silently replays one final-bar signal.
+        data["signals"] = evaluation.signals if runtime_mode in {"backtest", "research", "replay"} else []
+        data["runtimeSignals"] = evaluation.runtime_signals
+        data["latestSignal"] = evaluation.latest_signal
         return {
             "type": "decision_result",
             "data": data,
