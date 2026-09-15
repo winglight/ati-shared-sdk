@@ -187,10 +187,15 @@ def _is_cme_open(local: datetime) -> bool:
     return True
 
 
-def _is_us_equity_open(local: datetime) -> bool:
+def _is_us_equity_open(local: datetime, *, extended_hours: bool = False) -> bool:
     day = local.date()
     if not is_us_equity_trading_day(day):
         return False
+    if extended_hours:
+        # IBKR's US-equity extended session is conventionally represented as
+        # 04:00–20:00 ET.  Keep the exchange holiday/weekend calendar intact,
+        # but allow strategy bars and latency checks to use that session.
+        return time(4, 0) <= local.time() < time(20, 0)
     close_time = time(13, 0) if _is_us_equity_early_close(day) else time(16, 0)
     return time(9, 30) <= local.time() < close_time
 
@@ -224,6 +229,7 @@ def is_market_open(
     symbol: str | None = None,
     exchange: str | None = None,
     sec_type: str | None = None,
+    extended_hours: bool = False,
 ) -> bool:
     local = _to_market_time(moment)
     kind = _market_kind(symbol=symbol, exchange=exchange, sec_type=sec_type)
@@ -232,7 +238,7 @@ def is_market_open(
     if kind == "cme_index_future":
         return _is_cme_open(local)
     if kind == "us_equity":
-        return _is_us_equity_open(local)
+        return _is_us_equity_open(local, extended_hours=extended_hours)
     return local.weekday() < 5
 
 
@@ -242,6 +248,7 @@ def next_market_open(
     symbol: str | None = None,
     exchange: str | None = None,
     sec_type: str | None = None,
+    extended_hours: bool = False,
 ) -> datetime:
     local = _to_market_time(moment)
     kind = _market_kind(symbol=symbol, exchange=exchange, sec_type=sec_type)
@@ -267,13 +274,14 @@ def next_market_open(
 
     if kind == "us_equity":
         candidate_day = local.date()
-        if is_us_equity_trading_day(candidate_day) and local.time() < time(9, 30):
-            return datetime.combine(candidate_day, time(9, 30), tzinfo=_market_tz())
+        session_open = time(4, 0) if extended_hours else time(9, 30)
+        if is_us_equity_trading_day(candidate_day) and local.time() < session_open:
+            return datetime.combine(candidate_day, session_open, tzinfo=_market_tz())
         # Find next trading day open.
         candidate_day += timedelta(days=1)
         while not is_us_equity_trading_day(candidate_day):
             candidate_day += timedelta(days=1)
-        return datetime.combine(candidate_day, time(9, 30), tzinfo=_market_tz())
+        return datetime.combine(candidate_day, session_open, tzinfo=_market_tz())
 
     # Generic weekday fallback
     if local.weekday() < 5:
