@@ -148,9 +148,6 @@ class RedisHistoryBarCache:
         key = history_cache_bar_key(normalized_symbol, normalized_timeframe)
         slice_start = -max(1, int(limit)) if limit is not None and int(limit) > 0 else 0
         payloads = await client.lrange(key, slice_start, -1)
-        if payloads:
-            await client.expire(key, self._ttl_seconds)
-
         start_utc = _parse_timestamp(start) if start is not None else None
         end_utc = _parse_timestamp(end) if end is not None else None
         bars: list[dict[str, Any]] = []

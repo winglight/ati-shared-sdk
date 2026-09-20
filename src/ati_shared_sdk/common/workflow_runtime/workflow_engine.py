@@ -3735,6 +3735,7 @@ class StrategyStudioWorkflowEngine:
             or node_timeframe == trigger_timeframe
         )
         inline_coverage = None
+        normalized_bars: list[dict[str, Any]] = []
         if isinstance(bars, Sequence) and not isinstance(bars, (str, bytes)):
             normalized_bars = _sort_bars_chronologically([dict(item) for item in bars if isinstance(item, Mapping)])
             if not normalized_bars:
@@ -3816,6 +3817,30 @@ class StrategyStudioWorkflowEngine:
                 int((end - calendar_start).total_seconds()),
             )
         start = datetime.fromtimestamp(end.timestamp() - requested_window_seconds, UTC)
+
+        # Live runners must be fed from their startup-warmed, incrementally
+        # maintained cache. A cache miss is a startup/runtime readiness error;
+        # synchronously querying historical data here would block every bar
+        # trigger and can repeatedly hit the broker for the same window.
+        if runtime_mode == "realtime":
+            coverage = (
+                HistoryCoveragePlanner().evaluate(tuple(normalized_bars), required_history)
+                if isinstance(bars, Sequence)
+                and not isinstance(bars, (str, bytes))
+                and normalized_bars
+                else None
+            )
+            coverage_suffix = (
+                f", coverage={coverage.as_dict()}"
+                if coverage is not None and not coverage.ready
+                else ""
+            )
+            available = len(normalized_bars)
+            raise RuntimeError(
+                "history_cache_not_ready: Realtime market bars must be loaded from the "
+                f"startup Redis cache; required {lookback_bars}, got {available}"
+                f"{coverage_suffix}."
+            )
 
         # Small windows use the market-data API only when a service endpoint is available.
         # Cloud Studio can run from mounted local cache data without depending on that service.

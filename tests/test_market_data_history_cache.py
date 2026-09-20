@@ -43,12 +43,11 @@ class _Manager:
         return self.client
 
 
-def test_reader_extends_history_bar_ttl_after_successful_read() -> None:
+def test_reader_does_not_expire_runtime_history_after_successful_read() -> None:
     redis = _Redis()
     reader = RedisHistoryBarCache(_Manager(redis), ttl_seconds=2_592_000)  # type: ignore[arg-type]
 
     bars = asyncio.run(reader.read_bars(symbol="MNQ", timeframe="5m"))
 
-    key = history_cache_bar_key("MNQ", "bar_5m")
     assert len(bars) == 1
-    assert redis.expirations == [(key, 86_400)]
+    assert redis.expirations == []
