@@ -356,7 +356,7 @@ def test_realtime_trigger_timeframe_still_rejects_stale_bars() -> None:
         },
     )
 
-    with pytest.raises(RuntimeError, match="market data service is not configured"):
+    with pytest.raises(RuntimeError, match="history_cache_not_ready"):
         asyncio.run(
             StrategyStudioWorkflowEngine()._execute_market_bars(
                 workflow.nodes[0], {}, context

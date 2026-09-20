@@ -1895,6 +1895,9 @@ class MarketDataSubscription:
 _TIMEFRAME_ALIAS_PATTERN = re.compile(r"^\s*(?:bar_)?(?P<value>\d+)\s*(?P<unit>[a-zA-Z]+)\s*$")
 _NORMALISED_TIMEFRAME_PATTERN = re.compile(r"^bar_(?P<value>\d+)(?P<unit>s|m|h|d|w|mo|y)$", re.IGNORECASE)
 _BAR_LOOKBACK_PATTERN = re.compile(r"^\s*(?P<value>\d+)\s*bars?\s*$", re.IGNORECASE)
+_DURATION_LOOKBACK_PATTERN = re.compile(
+    r"^\s*(?P<value>\d+)\s*(?P<unit>[a-zA-Z]+)\s*$"
+)
 
 
 def _coerce_supported_bar_timeframe(value: str | None) -> str | None:
@@ -2005,6 +2008,30 @@ def _coerce_bar_lookback_duration(raw: str | None, timeframe: str | None) -> str
         return raw
     match = _BAR_LOOKBACK_PATTERN.match(raw)
     if not match:
+        duration_match = _DURATION_LOOKBACK_PATTERN.match(raw)
+        if not duration_match:
+            return raw
+        value = max(1, int(duration_match.group("value")))
+        raw_unit = duration_match.group("unit")
+        # Normalize compact Strategy Spec values (for example ``10d``) to
+        # the shared broker wire contract before strict adapters receive it.
+        if raw_unit == "M":
+            return f"{value} M"
+        unit = raw_unit.lower()
+        if unit in {"s", "sec", "secs", "second", "seconds"}:
+            return f"{value} S"
+        if unit in {"m", "min", "mins", "minute", "minutes"}:
+            return f"{value * 60} S"
+        if unit in {"h", "hr", "hrs", "hour", "hours"}:
+            return f"{value * 3600} S"
+        if unit in {"d", "day", "days", "session", "sessions"}:
+            return f"{value} D"
+        if unit in {"w", "week", "weeks"}:
+            return f"{value} W"
+        if unit in {"mo", "month", "months"}:
+            return f"{value} M"
+        if unit in {"y", "yr", "yrs", "year", "years"}:
+            return f"{value} Y"
         return raw
     if not timeframe:
         return raw
