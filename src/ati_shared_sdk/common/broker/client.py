@@ -326,13 +326,18 @@ class BrokerRunnerClient:
     async def place_stock_order(self, request: StockOrderRequest) -> OrderResult:
         return dataclass_from_payload(
             OrderResult,
-            await self._post("/broker/orders/stock", dataclass_to_payload(request)),
+            await self._post_order("/broker/orders/stock", dataclass_to_payload(request), timeout=request.adapter_parameters.get("executionRequestTimeoutSeconds")),
         )
 
-    async def place_order_v2(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def place_order_v2(self, payload: Mapping[str, Any], *, execution_context: Mapping[str, str] | None = None,
+                             timeout: float | None = None) -> Mapping[str, Any]:
         """Submit a broker-neutral V2 order through the active Runner."""
 
-        result = await self._post("/broker/v2/orders", payload)
+        headers = None if execution_context is None else {
+            "X-Expected-Profile-Id": execution_context["profileId"],
+            "X-Expected-Account-Id": execution_context["accountId"],
+        }
+        result = await self._post_order("/broker/v2/orders", payload, headers=headers, timeout=timeout)
         if not isinstance(result, Mapping):
             raise BrokerContractError("Broker Runner returned an invalid V2 order update")
         return dict(result)
@@ -411,13 +416,13 @@ class BrokerRunnerClient:
     async def place_future_order(self, request: FutureOrderRequest) -> OrderResult:
         return dataclass_from_payload(
             OrderResult,
-            await self._post("/broker/orders/future", dataclass_to_payload(request)),
+            await self._post_order("/broker/orders/future", dataclass_to_payload(request), timeout=request.adapter_parameters.get("executionRequestTimeoutSeconds")),
         )
 
     async def place_option_order(self, request: OptionOrderRequest) -> OrderResult:
         return dataclass_from_payload(
             OrderResult,
-            await self._post("/broker/orders/option", dataclass_to_payload(request)),
+            await self._post_order("/broker/orders/option", dataclass_to_payload(request), timeout=request.adapter_parameters.get("executionRequestTimeoutSeconds")),
         )
 
     async def cancel_order(self, order_id: int | str) -> None:
@@ -841,18 +846,35 @@ class BrokerRunnerClient:
         response = await client.get(path, params=_filter_params(params))
         return self._handle_response(response)
 
+    async def _post_order(self, path: str, payload: Mapping[str, Any], *, timeout: float | None = None,
+                          headers: Mapping[str, str] | None = None) -> Any:
+        kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if headers is not None:
+            kwargs["headers"] = headers
+        try:
+            return await self._post(path, payload, **kwargs)
+        except httpx.TransportError as exc:
+            # A lost HTTP response cannot prove that the broker rejected the order.
+            # The persisted client order id must be reconciled before any retry.
+            raise BrokerOrderError("Broker order outcome is unknown; reconcile before retrying",
+                                   code="broker_order_outcome_unknown") from exc
+
     async def _post(
         self,
         path: str,
         payload: Mapping[str, Any],
         *,
         timeout: float | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> Any:
         client = await self._ensure_client()
         response = await client.post(
             path,
             json=dataclass_to_payload(payload),
             timeout=timeout if timeout is not None else self._timeout,
+            **({"headers": headers} if headers else {}),
         )
         return self._handle_response(response)
 

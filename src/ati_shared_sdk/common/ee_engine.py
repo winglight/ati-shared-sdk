@@ -11,6 +11,12 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price, resolve_min_price_increment
+from ati_shared_sdk.common.exit_protection import (
+    MainProtectionPlan,
+    MainProtectionState,
+    ProtectionBar,
+    advance_main_protection,
+)
 from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
 from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec
 
@@ -31,6 +37,7 @@ SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
         "partial_take_profit.rr_ladder",
         "break_even.after_rr",
         "trailing_stop.atr",
+        "protection.staged",
         "profit_giveback.percent",
         "reverse_signal.reduce_then_close",
         "trend_invalidation.close_confirmed",
@@ -96,6 +103,7 @@ class EEContext(BaseModel):
     state_metrics: EEStateMetrics = Field(default_factory=EEStateMetrics, alias="stateMetrics")
     triggered_rules: dict[str, dict[str, Any]] = Field(default_factory=dict, alias="triggeredRules")
     orders: dict[str, Any] = Field(default_factory=dict)
+    protection_states: dict[str, MainProtectionState] = Field(default_factory=dict, alias="protectionStates")
     account_risk_exit_intent: bool = Field(
         default=False, alias="accountRiskExitIntent"
     )
@@ -105,11 +113,14 @@ class EEMarketSnapshot(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     price: float
+    open: float | None = None
     high: float | None = None
     low: float | None = None
     timestamp: str | None = None
     timeframe: str | None = None
     atr: float | None = None
+    volume: float | None = None
+    average_volume: float | None = Field(default=None, alias="averageVolume")
     bar_index: int | None = Field(default=None, alias="barIndex")
     is_bar_close: bool = Field(default=False, alias="isBarClose")
     confirmed_timeframes: list[str] = Field(default_factory=list, alias="confirmedTimeframes")
@@ -137,6 +148,21 @@ def ee_signal_context_from_action(action: Any = None, side: Any = None) -> tuple
     if action_text == "HOLD":
         return "HOLD", None
     return None, None
+
+
+def ee_completed_bar_fields(bar: Mapping[str, Any]) -> dict[str, float | None]:
+    """Carry actual OHLC into every replay path without inventing missing bars."""
+    result: dict[str, float | None] = {}
+    for name in ("open", "high", "low", "volume", "averageVolume"):
+        raw = bar.get(name)
+        if raw is None:
+            result[name] = None
+            continue
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(f"EE completed bar {name} must be finite")
+        result[name] = value
+    return result
 
 
 def extract_ee_atr_period(ee_spec: ExitEngineSpec) -> int:
@@ -942,6 +968,8 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
     )
     if not context.risk.initial_risk_points and semantic != "take_profit.percent" and not immediate_trailing:
         return None
+    if semantic == "protection.staged":
+        return _evaluate_main_protection(spec, context, market, rule)
     if semantic == "take_profit.rr":
         if not _rule_trigger_due(spec, rule, market):
             return None
@@ -1154,6 +1182,60 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                     },
                 )
     return None
+
+
+def _evaluate_main_protection(
+    spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot, rule: EERuleSpec
+) -> EEDecision | None:
+    plan = MainProtectionPlan.model_validate(rule.params)
+    if plan.update_on == "on_bar_close" and not market.is_bar_close:
+        return None
+    timeframe = _rule_monitor_timeframe(spec, rule)
+    if plan.update_on == "on_bar_close" and timeframe is not None:
+        available = {_normalize_timeframe_token(market.timeframe)} | {
+            _normalize_timeframe_token(value) for value in market.confirmed_timeframes
+        }
+        if timeframe not in available:
+            return None
+    if not _rule_trigger_due(spec, rule, market):
+        return None
+    watermark = (
+        context.state_metrics.high_watermark if context.position.side == "long"
+        else context.state_metrics.low_watermark
+    )
+    if watermark is None:
+        return None
+    bar = None
+    key = market.timestamp or (str(market.bar_index) if market.bar_index is not None else None)
+    if market.is_bar_close and key is not None and all(
+        value is not None for value in (market.open, market.high, market.low)
+    ):
+        bar = ProtectionBar(
+            key=key, open=market.open, high=market.high, low=market.low, close=market.price,
+            atr=market.atr if market.atr is not None and market.atr > 0 else None,
+            volume=market.volume,
+            averageVolume=market.average_volume,
+        )
+    state = context.protection_states.setdefault(rule.rule_id, MainProtectionState())
+    previous_stage = state.stage_id
+    stop = advance_main_protection(
+        plan, state, side=context.position.side, entry_price=context.position.entry_price,
+        profit_r=context.risk.current_rr,
+        mfe_r=context.state_metrics.mfe_points / context.risk.initial_risk_points,
+        mfe_points=context.state_metrics.mfe_points, watermark=watermark,
+        holding_bars=context.state_metrics.holding_bars, atr=market.atr, completed_bar=bar,
+    )
+    if stop is None:
+        return None
+    decision = _move_stop_if_tighter(spec, context, rule, stop, "profit", 30)
+    if decision is not None:
+        decision.explanation.update({
+            "protectionStageId": state.stage_id,
+            "previousProtectionStageId": previous_stage,
+            "protectionReference": plan.stages[state.stage_index].reference.mode,
+            "protectionUpdateOn": plan.update_on,
+        })
+    return decision
 
 
 def _parse_local_clock(value: Any) -> time | None:

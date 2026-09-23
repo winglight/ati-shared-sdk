@@ -5678,9 +5678,15 @@ class StrategyStudioWorkflowEngine:
                 else {}
             ),
             orders=dict(state_payload.get("orders")) if isinstance(state_payload.get("orders"), Mapping) else {},
+            protectionStates=state_payload.get("protectionStates") or {},
         )
         market = EEMarketSnapshot(
             price=price,
+            open=_coerce_float(market_payload.get("open")),
+            high=_coerce_float(market_payload.get("high")),
+            low=_coerce_float(market_payload.get("low")),
+            volume=_coerce_float(market_payload.get("volume")),
+            averageVolume=_coerce_float(market_payload.get("averageVolume")),
             timestamp=market_payload.get("timestamp") or market_payload.get("time"),
             timeframe=market_payload.get("timeframe") or market_payload.get("interval"),
             atr=_coerce_float(market_payload.get("atr")),
