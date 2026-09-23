@@ -211,6 +211,16 @@ class EERuleSpec(BaseModel):
     enabled: bool = True
     params: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def validate_main_protection(self) -> "EERuleSpec":
+        if self.type.replace("_", "").lower() == "mainprotection":
+            from ati_shared_sdk.common.exit_protection import MainProtectionPlan
+
+            if self.layer != "profit":
+                raise ValueError("mainProtection belongs to the profit layer")
+            self.params = MainProtectionPlan.model_validate(self.params).model_dump(by_alias=True)
+        return self
+
 
 class EELayersSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
@@ -218,6 +228,19 @@ class EELayersSpec(BaseModel):
     risk: list[EERuleSpec] = Field(default_factory=list)
     profit: list[EERuleSpec] = Field(default_factory=list)
     state: list[EERuleSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_one_main_protection(self) -> "EELayersSpec":
+        enabled = [rule for rule in self.profit if rule.enabled]
+        staged = [rule for rule in enabled if rule.type.replace("_", "").lower() == "mainprotection"]
+        if staged and (
+            len(staged) > 1 or any(
+                rule.type.replace("_", "").lower() in {"trailingstop", "profitgiveback"}
+                for rule in enabled
+            )
+        ):
+            raise ValueError("mainProtection owns the single active tracker; configure successors as stages")
+        return self
 
     @model_validator(mode="before")
     @classmethod

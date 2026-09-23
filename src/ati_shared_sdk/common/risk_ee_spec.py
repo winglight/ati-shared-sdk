@@ -39,6 +39,7 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "partial_take_profit.rr_ladder": {"layer": "profit", "type": "partialTakeProfit"},
     "break_even.after_rr": {"layer": "profit", "type": "breakEven"},
     "trailing_stop.atr": {"layer": "profit", "type": "trailingStop"},
+    "protection.staged": {"layer": "profit", "type": "mainProtection"},
     "profit_giveback.percent": {"layer": "profit", "type": "profitGiveback"},
     "reverse_signal.reduce_then_close": {"layer": "state", "type": "reverseSignal"},
     "trend_invalidation.close_confirmed": {"layer": "state", "type": "trendInvalidation"},
@@ -411,6 +412,7 @@ def resolve_ee_rule_semantic(
         "partialtakeprofit": "partial_take_profit.rr_ladder",
         "breakeven": "break_even.after_rr",
         "trailingstop": "trailing_stop.atr",
+        "mainprotection": "protection.staged",
         "profitgiveback": "profit_giveback.percent",
         "reversesignal": "reverse_signal.reduce_then_close",
         "trendinvalidation": "trend_invalidation.close_confirmed",
@@ -1958,6 +1960,7 @@ def _validate_supported_ee_rules(
                     "partial_take_profit.",
                     "break_even.",
                     "trailing_stop.",
+                    "protection.",
                     "profit_giveback.",
                 )
             )

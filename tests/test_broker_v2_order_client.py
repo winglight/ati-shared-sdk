@@ -1,8 +1,42 @@
 from __future__ import annotations
 
 import pytest
+import httpx
 
 from ati_shared_sdk.common.broker.client import BrokerRunnerClient
+from ati_shared_sdk.common.broker.errors import BrokerOrderError
+
+
+@pytest.mark.asyncio
+async def test_prepared_account_context_is_sent_as_transport_headers(monkeypatch):
+    client = BrokerRunnerClient(object())
+    calls = []
+
+    async def fake_post(path, payload, *, headers=None):
+        calls.append((path, payload, headers))
+        return {'schemaVersion': 'broker-order-update.v2'}
+
+    monkeypatch.setattr(client, '_post', fake_post)
+    await client.place_order_v2({'commandId': 'one'}, execution_context={'profileId': 'profile-A', 'accountId': 'account-A'})
+    assert calls == [('/broker/v2/orders', {'commandId': 'one'}, {
+        'X-Expected-Profile-Id': 'profile-A', 'X-Expected-Account-Id': 'account-A',
+    })]
+
+
+@pytest.mark.asyncio
+async def test_submission_timeout_is_unknown_outcome_and_keeps_configured_timeout(monkeypatch):
+    client = BrokerRunnerClient(object())
+    calls = []
+
+    async def fake_post(path, payload, *, timeout=None):
+        calls.append(timeout)
+        raise httpx.ReadTimeout('response lost')
+
+    monkeypatch.setattr(client, '_post', fake_post)
+    with pytest.raises(BrokerOrderError) as caught:
+        await client.place_order_v2({'commandId': 'one'}, timeout=7)
+    assert caught.value.code == 'broker_order_outcome_unknown'
+    assert calls == [7], 'never retry a submission whose outcome is unknown'
 
 
 @pytest.mark.asyncio
