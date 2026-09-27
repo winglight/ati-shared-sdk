@@ -1603,14 +1603,6 @@ class StrategyStudioWorkflowEngine:
                     message="Risk spec is empty. SPEC V2 packages should provide explicit riskSpec configuration.",
                 )
             )
-        if not workflow.runtime_specs.order_spec:
-            issues.append(
-                StrategyStudioWorkflowValidationIssue(
-                    severity="warning",
-                    path="runtimeSpecs.orderSpec",
-                    message="Order spec is empty. SPEC V2 packages should provide explicit orderSpec configuration.",
-                )
-            )
         if not workflow.runtime_specs.ee_spec:
             issues.append(
                 StrategyStudioWorkflowValidationIssue(

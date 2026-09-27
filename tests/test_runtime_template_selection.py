@@ -1,3 +1,5 @@
+import pytest
+
 from ati_shared_sdk.common.risk_ee_spec import (
     build_order_template,
     get_order_template_registry,
@@ -7,6 +9,7 @@ from ati_shared_sdk.common.runtime_template_selection import (
     materialize_runtime_template_selection,
     select_runtime_templates,
 )
+from ati_shared_sdk.common.spec_layering import validate_strategy_v3_specs
 from ati_shared_sdk.common.strategy_prompt_profiles import (
     STRATEGY_MECHANISMS,
     get_strategy_prompt_profile,
@@ -41,7 +44,6 @@ def test_runtime_template_selection_materializes_valid_v3_specs_with_no_pyramid(
         runtime_goals={
             "risk": ["do not pyramid"],
             "exit": ["prefer bounded holding time"],
-            "order": ["avoid unbounded slippage"],
         },
         timeframe="5m",
         asset_class="future",
@@ -54,13 +56,59 @@ def test_runtime_template_selection_materializes_valid_v3_specs_with_no_pyramid(
 
     assert selection["risk"]["templateId"] == "risk_template.conservative_intraday"
     assert selection["ee"]["templateId"] == "ee_template.mean_reversion_time_stop"
-    assert selection["order"]["templateId"] == "order_template.marketable_limit"
+    assert "order" not in selection
     risk_rules = materialized["runtimeSpecs"]["riskSpec"]["rules"]
     no_pyramid = next(item for item in risk_rules if item["ruleType"] == "max_open_positions")
     assert no_pyramid["params"] == {"maxOpenPositions": 1}
     assert materialized["runtimeSpecs"]["eeSpec"]["schemaVersion"] == "strategy-exit-lifecycle.v3"
-    assert materialized["runtimeSpecs"]["orderSpec"]["preferences"][0]["value"] == "marketable_limit"
+    assert set(materialized["runtimeSpecs"]) == {"riskSpec", "eeSpec"}
     assert materialized["selection"]["schemaVersion"] == "runtime-template-selection.v1"
+
+
+def test_trend_template_uses_one_sequential_main_protection_without_fixed_target() -> None:
+    selection = select_runtime_templates(
+        primary_mechanism="TREND_MOMENTUM",
+        timeframe="5m",
+        asset_class="equity",
+    )
+    materialized = materialize_runtime_template_selection(selection, symbols=["NVDA"])
+    rules = materialized["runtimeSpecs"]["eeSpec"]["rules"]
+    semantics = {item["semantic"] for item in rules if item["enabled"]}
+
+    assert semantics == {
+        "hard_stop.atr_multiple",
+        "break_even.after_rr",
+        "protection.staged",
+    }
+    staged = next(item for item in rules if item["semantic"] == "protection.staged")
+    assert [item["tracker"]["type"] for item in staged["triggerParams"]["stages"]] == [
+        "atr",
+        "bar_retrace",
+    ]
+
+
+def test_strategy_v3_rejects_parallel_main_protection_rules() -> None:
+    with pytest.raises(ValueError, match="only one main protection"):
+        validate_strategy_v3_specs(
+            risk_spec={"schemaVersion": "strategy-risk-overlay.v3", "rules": []},
+            ee_spec={
+                "schemaVersion": "strategy-exit-lifecycle.v3",
+                "rules": [
+                    {
+                        "ruleId": "trail",
+                        "layer": "profit",
+                        "semantic": "trailing_stop.atr",
+                        "triggerParams": {"activateAtRR": 1, "atrMultiple": 2},
+                    },
+                    {
+                        "ruleId": "giveback",
+                        "layer": "profit",
+                        "semantic": "profit_giveback.percent",
+                        "triggerParams": {"maxGivebackPercent": 40},
+                    },
+                ],
+            },
+        )
 
 
 def test_all_risk_templates_include_no_pyramid_safety_rule() -> None:

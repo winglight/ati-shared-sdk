@@ -38,13 +38,13 @@ def build_strategy_spec_identity(workflow_id: str, spec_kind: str) -> str:
     """Build an opaque, stable identity without encoding runtime behavior."""
     normalized_workflow_id = str(workflow_id or "").strip()
     normalized_kind = str(spec_kind or "").strip().lower()
-    if not normalized_workflow_id or normalized_kind not in {"risk", "ee", "order", "simulation"}:
+    if not normalized_workflow_id or normalized_kind not in {"risk", "ee"}:
         raise ValueError("workflow_id and a supported spec_kind are required")
     return f"{normalized_kind}-spec-{uuid5(NAMESPACE_URL, f'algo-trader:strategy-spec:{normalized_workflow_id}:{normalized_kind}')}"
 
 
 _SPEC_IDENTITY_PATTERN = re.compile(
-    r"^(risk|ee|order|simulation)-spec-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    r"^(risk|ee)-spec-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 
 
@@ -332,52 +332,6 @@ class ExitEngineSpec(BaseModel):
         return payload
 
 
-class OrderSpec(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="allow")
-
-    schema_version: str | None = Field(default=None, alias="schemaVersion")
-    order_spec_id: str | None = Field(default=None, alias="orderSpecId", min_length=1)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_legacy_id(cls, value: Any) -> Any:
-        if not isinstance(value, dict):
-            return value
-        migrated = dict(value)
-        legacy_id = migrated.pop("id", None)
-        if not migrated.get("orderSpecId") and not migrated.get("order_spec_id") and legacy_id:
-            migrated["orderSpecId"] = legacy_id
-        return migrated
-
-
-class SimulationProfileSpec(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="allow")
-
-    profile_id: str = Field(alias="profileId", min_length=1)
-    simulation_type: str | None = Field(default=None, alias="simulationType", min_length=1)
-
-
-class SimulationSpec(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="allow")
-
-    schema_version: str | None = Field(default=None, alias="schemaVersion")
-    simulation_spec_id: str | None = Field(default=None, alias="simulationSpecId", min_length=1)
-    enabled: bool = False
-    mode: str = "shadow"
-    enforcement_mode: str = Field(default="shadow", alias="enforcementMode")
-    default_profile_id: str | None = Field(default=None, alias="defaultProfileId", min_length=1)
-    profiles: list[SimulationProfileSpec] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _validate_profile_identity_references(self) -> "SimulationSpec":
-        profile_ids = [profile.profile_id for profile in self.profiles]
-        if len(profile_ids) != len(set(profile_ids)):
-            raise ValueError("simulation profileId values must be unique")
-        if self.default_profile_id and self.default_profile_id not in set(profile_ids):
-            raise ValueError("defaultProfileId must reference an existing profileId")
-        return self
-
-
 class StatefulFeatureRuntimeSpec(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -403,7 +357,6 @@ class RuntimeSemanticsSpec(BaseModel):
         default="risk_management_spec", alias="riskOwner"
     )
     exit_owner: Literal["exit_engine_spec"] = Field(default="exit_engine_spec", alias="exitOwner")
-    order_owner: Literal["order_spec"] = Field(default="order_spec", alias="orderOwner")
     stateful_feature_runtime: StatefulFeatureRuntimeSpec | None = Field(
         default=None, alias="statefulFeatureRuntime"
     )
@@ -472,8 +425,6 @@ class StrategySpecDocument(BaseModel):
         alias="riskManagementSpec",
     )
     exit_engine_spec: ExitEngineSpec | None = Field(default=None, alias="exitEngineSpec")
-    order_spec: OrderSpec = Field(default_factory=OrderSpec, alias="orderSpec")
-    simulation_spec: SimulationSpec = Field(default_factory=SimulationSpec, alias="simulationSpec")
     runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(
         default=None,
         alias="runtimeSemanticsSpec",
@@ -507,8 +458,6 @@ class StrategySpecDocument(BaseModel):
         field_specs = (
             ("riskManagementSpec", "risk_management_spec", "riskSpecId", "risk"),
             ("exitEngineSpec", "exit_engine_spec", "eeSpecId", "ee"),
-            ("orderSpec", "order_spec", "orderSpecId", "order"),
-            ("simulationSpec", "simulation_spec", "simulationSpecId", "simulation"),
         )
         for alias, name, identity_field, kind in field_specs:
             source_key = alias if alias in normalized else name
@@ -516,10 +465,6 @@ class StrategySpecDocument(BaseModel):
             if raw_spec is None and kind == "ee":
                 continue
             spec = dict(raw_spec) if isinstance(raw_spec, dict) else {}
-            if kind == "order" and not spec.get(identity_field):
-                legacy_id = spec.pop("id", None)
-                if legacy_id:
-                    spec[identity_field] = legacy_id
             if not is_opaque_strategy_spec_identity(spec.get(identity_field), kind):
                 spec[identity_field] = build_strategy_spec_identity(str(workflow_id), kind)
             normalized[source_key] = spec
@@ -532,10 +477,6 @@ class StrategySpecDocument(BaseModel):
             self.risk_management_spec.risk_spec_id = build_strategy_spec_identity(workflow_id, "risk")
         if self.exit_engine_spec is not None and not is_opaque_strategy_spec_identity(self.exit_engine_spec.ee_spec_id, "ee"):
             self.exit_engine_spec.ee_spec_id = build_strategy_spec_identity(workflow_id, "ee")
-        if not is_opaque_strategy_spec_identity(self.order_spec.order_spec_id, "order"):
-            self.order_spec.order_spec_id = build_strategy_spec_identity(workflow_id, "order")
-        if not is_opaque_strategy_spec_identity(self.simulation_spec.simulation_spec_id, "simulation"):
-            self.simulation_spec.simulation_spec_id = build_strategy_spec_identity(workflow_id, "simulation")
         if self.spec_layering_mode == "strategy_v3":
             if self.strategy_v3_projection is None:
                 raise ValueError("strategy_v3 requires strategyV3Projection")

@@ -1,4 +1,4 @@
-"""Deterministic Risk/EE/Order template selection for Strategy v3 workflows."""
+"""Deterministic Risk/EE template selection for Strategy v3 workflows."""
 
 from __future__ import annotations
 
@@ -6,13 +6,11 @@ import copy
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from typing import Any, Final
 
 from .risk_ee_spec import (
     get_ee_requirement_materialization_contract,
     get_ee_template_registry,
-    get_order_template_registry,
     get_strategy_risk_rule_registry,
     get_strategy_risk_template_registry,
     normalize_strategy_risk_rule_params,
@@ -68,11 +66,6 @@ def select_runtime_templates(
         get_ee_template_registry(),
         "ee_template.atr_rr",
     )
-    order_id = _first_registered(
-        profile.order_template_candidates,
-        get_order_template_registry(),
-        "order_template.market",
-    )
     timeframe_token = str(timeframe or "unspecified timeframe").strip()
     asset_token = str(asset_class or "unspecified asset class").strip()
     goals = runtime_goals if isinstance(runtime_goals, Mapping) else {}
@@ -104,13 +97,6 @@ def select_runtime_templates(
             reasons=(profile.hypothesis_shape, timeframe_token),
             confidence=0.78 if ee_uncovered else 0.9,
             uncovered_goals=ee_uncovered,
-        ),
-        "order": _selection_item(
-            order_id,
-            match="execution_sensitivity",
-            reasons=(asset_token, timeframe_token),
-            confidence=0.8,
-            uncovered_goals=tuple(str(item) for item in goals.get("order", ())),
         ),
     }
 
@@ -168,6 +154,8 @@ def _ee_trigger_params(semantic: str, params: Mapping[str, Any]) -> dict[str, An
         return {"activateAtRR": float(params.get("breakEvenAtRR", 1)), "offset": 0}
     if semantic == "trailing_stop.atr":
         return {"activateAtRR": float(params.get("trailActivateAtRR", params.get("activateAtRR", 0))), "atrMultiple": float(params.get("trailAtr", params.get("atrMultiple", 1))), "atrPeriod": int(params.get("atrPeriod", 14)), "monotonic": True}
+    if semantic == "protection.staged":
+        return {"stages": copy.deepcopy(params.get("stages", [])), "monotonic": True}
     if semantic == "time_stop.not_profitable":
         return {"maxHoldingBars": int(params.get("maxHoldingBars", 8)), "onlyWhenNotProfitable": True}
     if semantic == "max_unrealized_loss.points":
@@ -210,19 +198,6 @@ def _materialize_ee_v3(template_id: str) -> tuple[dict[str, Any], list[str]]:
     return {"schemaVersion": "strategy-exit-lifecycle.v3", "rules": rules}, omitted
 
 
-def _materialize_order_v3(template_id: str) -> dict[str, Any]:
-    template = get_order_template_registry()[template_id]
-    return {
-        "schemaVersion": "strategy-execution-preference.v3",
-        "preferences": [
-            {"preferenceType": "order_style", "sourcePath": "orderSpec.defaults.orderType", "value": template.order_style},
-            {"preferenceType": "time_in_force", "sourcePath": "orderSpec.defaults.timeInForce", "value": "DAY"},
-            {"preferenceType": "order_style", "sourcePath": "orderSpec.entry.mode", "value": template.entry_mode},
-            {"preferenceType": "order_style", "sourcePath": "orderSpec.exit.mode", "value": template.exit_mode},
-        ],
-    }
-
-
 def materialize_runtime_template_selection(
     selection: Mapping[str, Any],
     *,
@@ -231,21 +206,14 @@ def materialize_runtime_template_selection(
 ) -> dict[str, Any]:
     risk_id = str(selection["risk"]["templateId"])
     ee_id = str(selection["ee"]["templateId"])
-    order_id = str(selection["order"]["templateId"])
     ee_spec, omitted_ee = _materialize_ee_v3(ee_id)
     runtime_specs = {
         "riskSpec": _materialize_risk_v3(risk_id, symbols=symbols, asset_class=asset_class),
         "eeSpec": ee_spec,
-        "orderSpec": _materialize_order_v3(order_id),
     }
-    simulation_spec = copy.deepcopy(
-        strategy_v3_workflow_runtime_defaults()["simulationSpec"]
-    )
     validate_strategy_v3_specs(
         risk_spec=runtime_specs["riskSpec"],
         ee_spec=runtime_specs["eeSpec"],
-        order_spec=runtime_specs["orderSpec"],
-        simulation_spec=simulation_spec,
     )
     materialized_selection = copy.deepcopy(dict(selection))
     if omitted_ee:
@@ -253,7 +221,6 @@ def materialize_runtime_template_selection(
     materialized_selection["registryDigest"] = runtime_template_registry_digest()
     return {
         "runtimeSpecs": runtime_specs,
-        "simulationSpec": simulation_spec,
         "selection": materialized_selection,
     }
 
@@ -262,10 +229,6 @@ def runtime_template_registry_digest() -> str:
     payload = {
         "risk": sorted(get_strategy_risk_template_registry()),
         "ee": sorted(get_ee_template_registry()),
-        "order": {
-            key: asdict(value)
-            for key, value in sorted(get_order_template_registry().items())
-        },
     }
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
