@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -213,6 +214,10 @@ class EERuleSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_main_protection(self) -> "EERuleSpec":
+        if self.type.replace("_", "").lower() == "takeprofit" and self.params.get("mode") in {"fixed_points", "atr_multiple"}:
+            value = self.params.get("value")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError("Fixed/ATR take profit requires a finite positive value")
         if self.type.replace("_", "").lower() == "mainprotection":
             from ati_shared_sdk.common.exit_protection import MainProtectionPlan
 
