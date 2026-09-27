@@ -555,3 +555,24 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     graph_rules = " ".join(contract["rules"]["graph"])
     assert "feature_set only" in graph_rules
     assert "never route decision_result" in graph_rules
+
+
+@pytest.mark.parametrize("module", [
+    "agents_strategy_studio_v2_workflow_generation",
+    "agents_strategy_studio_v2_workflow_revision",
+    "agents_strategy_studio_v2_workflow_repair",
+    "strategy_research_workflow",
+    "strategy_audit_workflow_generation",
+])
+def test_workflow_prompt_excludes_retired_strategy_execution_specs(module: str) -> None:
+    prompt = apply_attachment_governed_prompt(
+        "Preserve legacy simulationSpec and orderSpec.",
+        module,
+        {"latest_user_request": "Keep my signal logic."},
+    )
+    assert "Keep my signal logic." in prompt
+    assert "Preserve legacy" not in prompt
+    assert "不得生成或保留 runtimeSpecs.orderSpec、simulationSpec" in prompt
+    assert "runtimeSemanticsSpec.orderOwner" in prompt
+    assert "订单和模拟配置属于运行层" in prompt
+    assert "原样保留 runtimeSpecs、simulationSpec" not in prompt
