@@ -446,7 +446,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 {{attachment_context_hint}}
 
 执行 `workflow_spec_contract.json` 定义的 operation。若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑，并逐项实例化或保留 plan.materializationSteps 的共享步骤；不得重新按需求名词选择节点、拆分共享步骤或扩大节点语义。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
-除非本轮明确编辑 Runtime 设置，否则原样保留已物化的 `runtimeSpecs`、`simulationSpec` 和 `runtimeTemplateSelection`，不得用 Profile 默认值覆盖用户自定义设置。
+除非本轮明确编辑 Runtime 设置，否则原样保留已物化的 `runtimeSpecs` 中的 Risk/EE 和 `runtimeTemplateSelection`，不得用 Profile 默认值覆盖用户自定义设置。
 状态机拓扑约定：同一因果路径的多个生命周期状态机必须串联，最终输出以一个 alias 接入决策，多空规则放在同一 featureSets 分组；禁止在 featureSetCombine.entry=all 下生成并行 long-only/short-only 分组。
 """.strip()
     workflow_repair_template = """
@@ -457,7 +457,7 @@ def _builtin_prompt_templates() -> list[LlmPromptTemplate]:
 {{attachment_context_hint}}
 
 执行 `workflow_spec_contract.json` 定义的 operation。修复必须保持现有语义绑定以及 semantic_binding_plan.v2 materializationSteps 的共享拓扑；如果修复需要改变策略语义、binding status 或重新规划共享步骤，返回 `binding_recompile_required`，不得自行重选节点。该附件是 Workflow 规格、约束和输出格式的唯一权威来源；其他附件只提供任务事实。
-验证修复不得改写已物化的 `runtimeSpecs`、`simulationSpec` 和 `runtimeTemplateSelection`，除非对应验证错误的 path 明确位于该 Runtime Spec 内。
+验证修复不得改写已物化的 `runtimeSpecs` 中的 Risk/EE 和 `runtimeTemplateSelection`，除非对应验证错误的 path 明确位于该 Runtime Spec 内。
 状态机拓扑约定：同一因果路径的多个生命周期状态机必须串联，最终输出以一个 alias 接入决策，多空规则放在同一 featureSets 分组；禁止在 featureSetCombine.entry=all 下生成并行 long-only/short-only 分组。
 """.strip()
     research_evaluation_markdown_en_template = """
@@ -2470,7 +2470,7 @@ def apply_attachment_governed_prompt(
             "状态机只能引用上游明确声明的字段、当前 machine 变量、已声明 window 输出、parameters、machine 或 barIndex；time 不是隐含变量。允许开仓的本地市场时间段应由 Risk Spec 的 `time_window_gate` 表达，不要在 Workflow 图中重复生成时段门禁；只有选定合同明确支持的信号计算或状态语义才能使用 time/session。"
             "只有选定合同无法表达，或任务事实不足以形成可执行实现时，才返回 failure。"
             "只使用附件 selected node/computation contracts，禁止引用未附加合同或旧格式。不要输出 runtimeSpecs 或"
-            "simulationSpec；它们由服务端按 strategyProfile 确定性选择模板并物化。"
+            "simulationSpec；Risk/EE 由服务端按 strategyProfile 确定性选择模板并物化，策略不再包含 Order/Simulation Spec。"
         )
     elif normalized_module == "strategy_audit_workflow_generation":
         operation_instruction = (
@@ -2484,7 +2484,7 @@ def apply_attachment_governed_prompt(
             "若附件包含 `semantic_binding_plan.json`，只允许修改本轮 requirement diff 影响的绑定与依赖拓扑；"
             "逐项实例化或保留 semantic_binding_plan.v2 materializationSteps 的共享步骤；"
             "不得重新按需求名词选择节点、拆分共享步骤或扩大节点语义。"
-            "除非本轮明确编辑 Runtime 设置，否则原样保留 runtimeSpecs、simulationSpec 和"
+            "除非本轮明确编辑 Runtime 设置，否则原样保留 runtimeSpecs 中的 Risk/EE 和"
             "runtimeTemplateSelection，不得以 Profile 默认值覆盖用户自定义设置。"
         )
     else:
@@ -2492,10 +2492,13 @@ def apply_attachment_governed_prompt(
             "修复必须保持现有语义绑定以及 semantic_binding_plan.v2 materializationSteps 的共享拓扑；"
             "如果修复需要改变策略语义、binding status 或重新规划共享步骤，"
             "返回 `binding_recompile_required`，不得自行重选节点。"
-            "不得改写 runtimeSpecs、simulationSpec 或 runtimeTemplateSelection，"
+            "不得改写 runtimeSpecs 中的 Risk/EE 或 runtimeTemplateSelection，"
             "除非对应 validation error 的 path 明确位于该 Runtime Spec 内。"
         )
-    risk_v3_instruction = ""
+    risk_v3_instruction = (
+        "策略定义仅保留 Risk/EE，不得生成或保留 runtimeSpecs.orderSpec、simulationSpec "
+        "或 runtimeSemanticsSpec.orderOwner；订单和模拟配置属于运行层。"
+    )
     return (
         f"用户输入：\n{user_input}\n\n"
         f"附件说明：\n{attachment_hint}\n\n"
