@@ -277,35 +277,6 @@ def strategy_v3_workflow_runtime_defaults() -> dict[str, Any]:
                     },
                 ],
             },
-            "orderSpec": {
-                "schemaVersion": "strategy-execution-preference.v3",
-                "preferences": [
-                    {
-                        "preferenceType": "order_style",
-                        "sourcePath": "orderSpec.defaults.orderType",
-                        "value": "market",
-                    },
-                    {
-                        "preferenceType": "time_in_force",
-                        "sourcePath": "orderSpec.defaults.timeInForce",
-                        "value": "DAY",
-                    },
-                    {
-                        "preferenceType": "order_style",
-                        "sourcePath": "orderSpec.entry.mode",
-                        "value": "MARKET",
-                    },
-                    {
-                        "preferenceType": "order_style",
-                        "sourcePath": "orderSpec.exit.mode",
-                        "value": "MARKET",
-                    },
-                ],
-            },
-        },
-        "simulationSpec": {
-            "schemaVersion": "strategy-validation-requirements.v3",
-            "requirements": [],
         },
     }
 
@@ -394,93 +365,6 @@ def migrate_exit_lifecycle_to_v3(value: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def migrate_order_preference_to_v3(
-    value: Mapping[str, Any],
-    *,
-    migration_warnings: list[str] | None = None,
-) -> dict[str, Any]:
-    """Migrate bounded legacy entry/exit order shapes emitted by prompts."""
-
-    payload = copy.deepcopy(dict(value))
-    schema_version = str(payload.get("schemaVersion") or "").strip()
-    if schema_version == "strategy-execution-preference.v3":
-        return payload
-    if schema_version not in {
-        "",
-        "order.v2",
-        "order_spec.v3",
-        "strategy-order-policy.v1",
-    }:
-        return payload
-
-    preferences: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-
-    def add(preference_type: str, source_path: str, raw_value: Any) -> None:
-        if raw_value in (None, "") or source_path in seen_paths:
-            return
-        seen_paths.add(source_path)
-        preferences.append(
-            {
-                "preferenceType": preference_type,
-                "sourcePath": source_path,
-                "value": raw_value,
-            }
-        )
-
-    defaults = payload.get("defaults")
-    if isinstance(defaults, Mapping):
-        add("order_style", "orderSpec.defaults.orderType", defaults.get("orderType"))
-        add("time_in_force", "orderSpec.defaults.timeInForce", defaults.get("timeInForce"))
-    for section_name in ("entry", "exit"):
-        section = payload.get(section_name)
-        if not isinstance(section, Mapping):
-            continue
-        add(
-            "order_style",
-            f"orderSpec.{section_name}.mode",
-            section.get("mode", section.get("orderType")),
-        )
-        add(
-            "time_in_force",
-            f"orderSpec.{section_name}.timeInForce",
-            section.get("timeInForce"),
-        )
-    if migration_warnings is not None:
-        migration_warnings.append(
-            f"Migrated legacy {schema_version or 'unversioned'} order settings; "
-            "non-execution metadata was omitted."
-        )
-    return {
-        "schemaVersion": "strategy-execution-preference.v3",
-        "preferences": preferences,
-    }
-
-
-def migrate_validation_requirements_to_v3(
-    value: Mapping[str, Any],
-    *,
-    migration_warnings: list[str] | None = None,
-) -> dict[str, Any]:
-    """Normalize early generated simulation metadata to the v3 requirement envelope."""
-
-    payload = copy.deepcopy(dict(value))
-    schema_version = str(payload.get("schemaVersion") or "").strip()
-    if schema_version == "strategy-validation-requirements.v3":
-        return payload
-    if schema_version not in {"", "simulation.v2", "simulation_spec.v3"}:
-        return payload
-    if migration_warnings is not None:
-        migration_warnings.append(
-            f"Migrated legacy {schema_version or 'unversioned'} simulation settings; "
-            "the registered Research Plan remains authoritative."
-        )
-    return {
-        "schemaVersion": "strategy-validation-requirements.v3",
-        "requirements": [],
-    }
-
-
 def materialize_strategy_v3_runtime_specs(
     workflow: Mapping[str, Any],
     *,
@@ -502,7 +386,7 @@ def materialize_strategy_v3_runtime_specs(
         raise ValueError("Canonical Workflow defaults are missing runtimeSpecs.")
     supplied_runtime = materialized.get("runtimeSpecs")
     runtime = copy.deepcopy(dict(supplied_runtime)) if isinstance(supplied_runtime, Mapping) else {}
-    for key in ("riskSpec", "eeSpec", "orderSpec"):
+    for key in ("riskSpec", "eeSpec"):
         supplied = runtime.get(key)
         if not isinstance(supplied, Mapping) or not supplied:
             fallback = default_runtime.get(key)
@@ -518,29 +402,13 @@ def materialize_strategy_v3_runtime_specs(
     if migration_warnings:
         normalized_metadata["workflowGenerationMigrationWarnings"] = migration_warnings
     runtime["eeSpec"] = migrate_exit_lifecycle_to_v3(runtime["eeSpec"])
-    runtime["orderSpec"] = migrate_order_preference_to_v3(
-        runtime["orderSpec"], migration_warnings=migration_warnings
-    )
     materialized["runtimeSpecs"] = runtime
-
-    simulation = materialized.get("simulationSpec")
-    if not isinstance(simulation, Mapping) or not simulation:
-        default_simulation = defaults.get("simulationSpec")
-        if not isinstance(default_simulation, Mapping) or not default_simulation:
-            raise ValueError("Canonical Workflow defaults are missing simulationSpec.")
-        materialized["simulationSpec"] = copy.deepcopy(dict(default_simulation))
-    else:
-        materialized["simulationSpec"] = migrate_validation_requirements_to_v3(
-            simulation, migration_warnings=migration_warnings
-        )
     if migration_warnings:
         normalized_metadata["workflowGenerationMigrationWarnings"] = migration_warnings
 
     validate_strategy_v3_specs(
         risk_spec=runtime["riskSpec"],
         ee_spec=runtime["eeSpec"],
-        order_spec=runtime["orderSpec"],
-        simulation_spec=materialized["simulationSpec"],
     )
     return materialized
 
@@ -559,11 +427,10 @@ def merge_generated_workflow_with_template(
         merged[key] = copy.deepcopy(value)
     merged["workflowId"] = workflow_id
     merged["name"] = workflow_name
-    # Risk/EE/Order are server-owned for a new Workflow.  The LLM emits the core
+    # Risk/EE are server-owned for a new Workflow.  The LLM emits the core
     # graph only; accepting same-named generated fields would reintroduce schema
     # drift and make prompt text an undeclared runtime authority.
     merged["runtimeSpecs"] = copy.deepcopy(dict(template["runtimeSpecs"]))
-    merged["simulationSpec"] = copy.deepcopy(dict(template["simulationSpec"]))
     return materialize_strategy_v3_runtime_specs(merged, defaults=template)
 
 
@@ -575,8 +442,6 @@ __all__ = [
     "materialize_strategy_v3_runtime_specs",
     "merge_generated_workflow_with_template",
     "migrate_exit_lifecycle_to_v3",
-    "migrate_order_preference_to_v3",
     "migrate_risk_overlay_to_v3",
-    "migrate_validation_requirements_to_v3",
     "strategy_v3_workflow_runtime_defaults",
 ]

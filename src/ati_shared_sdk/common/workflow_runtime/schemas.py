@@ -837,11 +837,10 @@ class StrategyStudioDataSubscriptionSpec(BaseModel):
 
 
 class StrategyStudioRuntimeSpecs(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     risk_spec: dict[str, Any] = Field(default_factory=dict, alias="riskSpec")
     ee_spec: dict[str, Any] = Field(default_factory=dict, alias="eeSpec")
-    order_spec: dict[str, Any] = Field(default_factory=dict, alias="orderSpec")
 
 
 class StrategyStudioWorkflowOrigin(BaseModel):
@@ -971,7 +970,6 @@ class StrategyStudioWorkflowDefinition(BaseModel):
         alias="specLayeringMode",
     )
     runtime_semantics_spec: RuntimeSemanticsSpec | None = Field(default=None, alias="runtimeSemanticsSpec")
-    simulation_spec: dict[str, Any] = Field(default_factory=dict, alias="simulationSpec")
     metrics_spec: dict[str, Any] = Field(default_factory=dict, alias="metricsSpec")
     trade_plan: dict[str, Any] = Field(default_factory=dict, alias="tradePlan")
     runtime_bindings: dict[str, Any] = Field(default_factory=dict, alias="runtimeBindings")
@@ -1081,37 +1079,6 @@ class StrategyStudioWorkflowDefinition(BaseModel):
                     self.data_subscription_spec.subscriptions[0].model_dump(by_alias=True, mode="json")
                 )
             ]
-
-        signal_settings = self.settings.get("signal") if isinstance(self.settings, Mapping) else None
-        if isinstance(signal_settings, Mapping):
-            order_spec = dict(self.runtime_specs.order_spec)
-            raw_order_mode = signal_settings.get("orderMode") or signal_settings.get("order_mode")
-            raw_order_modes = signal_settings.get("orderModes") or signal_settings.get("order_modes")
-            if raw_order_mode and "orderMode" not in order_spec:
-                order_spec["orderMode"] = raw_order_mode
-            if raw_order_modes and "orderModes" not in order_spec:
-                order_spec["orderModes"] = raw_order_modes
-            if signal_settings.get("defaultQuantity") is not None and "defaultQuantity" not in order_spec:
-                order_spec["defaultQuantity"] = signal_settings.get("defaultQuantity")
-            if signal_settings.get("channel") is not None and "channel" not in order_spec:
-                order_spec["channel"] = signal_settings.get("channel")
-            if signal_settings.get("requireManualReview") is not None and "requireManualReview" not in order_spec:
-                order_spec["requireManualReview"] = signal_settings.get("requireManualReview")
-            self.runtime_specs.order_spec = order_spec
-        elif self.runtime_specs.order_spec:
-            next_settings = dict(self.settings)
-            normalized_signal_settings = dict(next_settings.get("signal") or {})
-            for source_key, target_key in (
-                ("orderMode", "orderMode"),
-                ("orderModes", "orderModes"),
-                ("defaultQuantity", "defaultQuantity"),
-                ("channel", "channel"),
-                ("requireManualReview", "requireManualReview"),
-            ):
-                if self.runtime_specs.order_spec.get(source_key) is not None:
-                    normalized_signal_settings[target_key] = self.runtime_specs.order_spec.get(source_key)
-            next_settings["signal"] = normalized_signal_settings
-            self.settings = next_settings
 
         nodes_by_id = {node.node_id: node for node in self.nodes}
         bars_source_node_ids = {
@@ -1433,8 +1400,6 @@ class StrategyStudioEffectiveRuntimePreviewResponse(BaseModel):
     spec_hash: str = Field(alias="specHash")
     risk_management_spec: dict[str, Any] = Field(alias="riskManagementSpec")
     exit_engine_spec: dict[str, Any] | None = Field(default=None, alias="exitEngineSpec")
-    order_spec: dict[str, Any] = Field(alias="orderSpec")
-    simulation_spec: dict[str, Any] = Field(alias="simulationSpec")
     issues: list[StrategyStudioWorkflowValidationIssue] = Field(default_factory=list)
 
 

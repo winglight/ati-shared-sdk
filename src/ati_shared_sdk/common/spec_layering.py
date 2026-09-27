@@ -1,4 +1,4 @@
-"""U4 field-level ownership compiler for the four legacy Workflow specs."""
+"""Field-level ownership compiler for strategy Risk and Exit Engine specs."""
 
 from __future__ import annotations
 
@@ -25,18 +25,14 @@ from .schemas.unified_runtime import (
 )
 
 WorkflowSpecLayeringMode = Literal["legacy_v2", "strategy_v3"]
-SpecSource = Literal["riskSpec", "eeSpec", "orderSpec", "simulationSpec"]
+SpecSource = Literal["riskSpec", "eeSpec"]
 SpecOwner = Literal[
     "strategy_risk_overlay",
     "portfolio_risk_policy",
     "asset_risk_policy",
     "strategy_exit_lifecycle",
     "asset_exit_policy",
-    "strategy_execution_preference",
-    "strategy_validation_requirements",
     "account_execution_policy",
-    "execution_quality_policy",
-    "simulation_environment_profile",
     "deployment_binding",
     "migration_metadata",
     "unresolved",
@@ -51,8 +47,6 @@ OWNER_POLICY_TYPES: dict[SpecOwner, str] = {
     "strategy_exit_lifecycle": "strategy_exit",
     "asset_exit_policy": "asset_exit",
     "account_execution_policy": "account_execution",
-    "execution_quality_policy": "execution_quality",
-    "simulation_environment_profile": "simulation_environment",
 }
 
 _STRATEGY_RISK_SCOPES = {"strategy_portfolio", "position_group", "order_intent"}
@@ -125,8 +119,6 @@ class WorkflowSpecLayeringInputV1(UnifiedRuntimeModel):
     layering_mode: WorkflowSpecLayeringMode = Field(alias="layeringMode")
     risk_spec: dict[str, Any] = Field(default_factory=dict, alias="riskSpec")
     ee_spec: dict[str, Any] = Field(default_factory=dict, alias="eeSpec")
-    order_spec: dict[str, Any] = Field(default_factory=dict, alias="orderSpec")
-    simulation_spec: dict[str, Any] = Field(default_factory=dict, alias="simulationSpec")
     risk_migration_selections: list[LegacyRiskMigrationSelectionV1] = Field(
         default_factory=list, alias="riskMigrationSelections"
     )
@@ -335,88 +327,24 @@ class StrategyExitLifecycleV3(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError(
                 "Asset/session/emergency EE semantics are forbidden in strategy lifecycle v3"
             )
-        return self
-
-
-class StrategyExecutionPreferenceItemV3(UnifiedRuntimeModel):
-    preference_type: Literal[
-        "order_style",
-        "time_in_force",
-        "urgency",
-        "deadline",
-        "participation",
-        "rebalance_tolerance",
-    ] = Field(alias="preferenceType")
-    source_path: str = Field(alias="sourcePath")
-    value: Any
-
-    @field_validator("source_path")
-    @classmethod
-    def _validate_path(cls, value: str) -> str:
-        return _require_text(value, "sourcePath")
-
-    @field_validator("value", mode="before")
-    @classmethod
-    def _normalize_value(cls, value: Any) -> Any:
-        return canonicalize_legacy_spec_value(value)
-
-
-class StrategyExecutionPreferenceV3(UnifiedRuntimeModel):
-    schema_version: Literal["strategy-execution-preference.v3"] = Field(alias="schemaVersion")
-    preferences: list[StrategyExecutionPreferenceItemV3] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _validate_preferences(self) -> "StrategyExecutionPreferenceV3":
-        paths = [item.source_path for item in self.preferences]
-        if len(paths) != len(set(paths)):
-            raise UnifiedRuntimeContractError("execution preference paths must be unique")
-        return self
-
-
-class StrategyValidationRequirementV3(UnifiedRuntimeModel):
-    requirement_type: Literal[
-        "profile",
-        "window",
-        "cost_stress",
-        "monte_carlo",
-        "promotion_threshold",
-        "validation_mode",
-    ] = Field(alias="requirementType")
-    source_path: str = Field(alias="sourcePath")
-    value: Any
-
-    @field_validator("source_path")
-    @classmethod
-    def _validate_path(cls, value: str) -> str:
-        return _require_text(value, "sourcePath")
-
-    @field_validator("value", mode="before")
-    @classmethod
-    def _normalize_value(cls, value: Any) -> Any:
-        return canonicalize_legacy_spec_value(value)
-
-
-class StrategyValidationRequirementsV3(UnifiedRuntimeModel):
-    schema_version: Literal["strategy-validation-requirements.v3"] = Field(
-        alias="schemaVersion"
-    )
-    requirements: list[StrategyValidationRequirementV3] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _validate_requirements(self) -> "StrategyValidationRequirementsV3":
-        paths = [item.source_path for item in self.requirements]
-        if len(paths) != len(set(paths)):
-            raise UnifiedRuntimeContractError("validation requirement paths must be unique")
+        main_protectors = [
+            item.semantic
+            for item in self.rules
+            if item.enabled
+            and item.semantic
+            in {"protection.staged", "trailing_stop.atr", "profit_giveback.percent"}
+        ]
+        if len(main_protectors) > 1:
+            raise UnifiedRuntimeContractError(
+                "Exit lifecycle may enable only one main protection rule: "
+                + ", ".join(main_protectors)
+            )
         return self
 
 
 class StrategySpecV3ProjectionV1(UnifiedRuntimeModel):
     risk_overlay: StrategyRiskOverlayV3 = Field(alias="riskOverlay")
     exit_lifecycle: StrategyExitLifecycleV3 = Field(alias="exitLifecycle")
-    execution_preference: StrategyExecutionPreferenceV3 = Field(alias="executionPreference")
-    validation_requirements: StrategyValidationRequirementsV3 = Field(
-        alias="validationRequirements"
-    )
 
 
 class SpecOwnershipMigrationPreviewV1(UnifiedRuntimeModel):
@@ -1137,259 +1065,6 @@ def _compile_ee_spec(
     return sorted(projected, key=lambda item: item.rule_id)
 
 
-def _order_leaf_owner(path: str) -> tuple[SpecOwner, str, SpecDisposition, SpecBehavior, str | None]:
-    token = path.lower().replace("_", "")
-    if any(
-        item in token
-        for item in (
-            "allowlive",
-            "requirehuman",
-            "requireshuman",
-            "manualreview",
-            "channel",
-            "capabilit",
-            "brokersupport",
-            "allowedordertype",
-            "executiontarget",
-            "adapterid",
-            "killswitch",
-            "exitprotection",
-            "retry",
-            "fallback",
-            "failurepolicy",
-            "cancelbeforereplace",
-        )
-    ):
-        return (
-            "account_execution_policy",
-            "execution_authority_or_mechanics",
-            "move",
-            "REQUIRES_EXPLICIT_POLICY",
-            None,
-        )
-    if any(item in token for item in ("slippage", "stalequote", "fillprobability", "lossprobability")):
-        return (
-            "execution_quality_policy",
-            "runtime_execution_quality",
-            "move",
-            "REQUIRES_EXPLICIT_POLICY",
-            None,
-        )
-    if "defaultquantity" in token or "quantitysizing" in token:
-        return (
-            "strategy_risk_overlay",
-            "strategy_position_sizing",
-            "move",
-            "REQUIRES_EXPLICIT_POLICY",
-            None,
-        )
-    preference_type: str | None = None
-    if any(
-        item in token
-        for item in (
-            "ordertype",
-            "ordermode",
-            "limitformula",
-            ".entry.mode",
-            ".exit.mode",
-        )
-    ):
-        preference_type = "order_style"
-    elif "timeinforce" in token:
-        preference_type = "time_in_force"
-    elif "urgency" in token:
-        preference_type = "urgency"
-    elif "deadline" in token or "maxage" in token:
-        preference_type = "deadline"
-    elif "participation" in token:
-        preference_type = "participation"
-    elif "rebalance" in token and "tolerance" in token:
-        preference_type = "rebalance_tolerance"
-    if preference_type is not None:
-        return (
-            "strategy_execution_preference",
-            "strategy_execution_preference",
-            "retain",
-            "PRESERVED",
-            preference_type,
-        )
-    if token in {
-        "orderspec.schemaversion",
-        "orderspec.orderspecid",
-        "orderspec.templateid",
-        "orderspec.enabled",
-        "orderspec.mode",
-        "orderspec.type",
-    }:
-        return "migration_metadata", "spec_metadata", "metadata", "PRESERVED", None
-    return "unresolved", "unknown_order_field", "move", "UNSUPPORTED", None
-
-
-def _compile_order_spec(
-    order_spec: Mapping[str, Any],
-    assignments: list[SpecOwnershipAssignmentV1],
-    issues: list[SpecMigrationIssueV1],
-) -> list[StrategyExecutionPreferenceItemV3]:
-    preferences: list[StrategyExecutionPreferenceItemV3] = []
-    if not order_spec:
-        return preferences
-    for path, value in _walk_leaves(order_spec, "orderSpec"):
-        owner, family, disposition, behavior, preference_type = _order_leaf_owner(path)
-        assignments.append(
-            _assignment(
-                source_spec="orderSpec",
-                source_path=path,
-                field_family=family,
-                value=value,
-                disposition=disposition,
-                owner=owner,
-                behavior=behavior,
-                reason="U4 OrderSpec field-family registry",
-            )
-        )
-        if owner == "unresolved":
-            issues.append(
-                SpecMigrationIssueV1(
-                    severity="blocking",
-                    code="UNCLASSIFIED_ORDER_FIELD",
-                    sourcePath=path,
-                    message="OrderSpec field has no single authoritative U4 owner.",
-                )
-            )
-        elif preference_type is not None:
-            preferences.append(
-                StrategyExecutionPreferenceItemV3(
-                    preferenceType=preference_type,
-                    sourcePath=path,
-                    value=value,
-                )
-            )
-    return sorted(preferences, key=lambda item: item.source_path)
-
-
-def _simulation_leaf_owner(
-    path: str,
-) -> tuple[SpecOwner, str, SpecDisposition, SpecBehavior, str | None]:
-    token = path.lower().replace("_", "")
-    leaf = token.rsplit(".", 1)[-1]
-    if any(
-        item in token
-        for item in (
-            "fillmodel",
-            "costmodel",
-            "commission",
-            "slippage",
-            "latency",
-            "spread",
-            "impact",
-            "initialcash",
-            "feeprofile",
-            "executionmodel",
-            "datasource",
-        )
-    ):
-        return (
-            "simulation_environment_profile",
-            "simulation_model",
-            "move",
-            "REQUIRES_EXPLICIT_POLICY",
-            None,
-        )
-    if any(
-        item in token
-        for item in (
-            ".runtime.",
-            "enforcementmode",
-            "orderflow",
-            "fillprobability",
-            "lossprobability",
-            "degrade",
-            "block",
-        )
-    ):
-        return (
-            "execution_quality_policy",
-            "runtime_orderflow_gate",
-            "move",
-            "REQUIRES_EXPLICIT_POLICY",
-            None,
-        )
-    requirement_type: str | None = None
-    if "profileid" in token or (".profiles[" in token and leaf == "name"):
-        requirement_type = "profile"
-    elif "window" in token or "duration" in token:
-        requirement_type = "window"
-    elif "coststress" in token:
-        requirement_type = "cost_stress"
-    elif "montecarlo" in token:
-        requirement_type = "monte_carlo"
-    elif "promotion" in token or "threshold" in token:
-        requirement_type = "promotion_threshold"
-    elif "targetsignals" in token:
-        requirement_type = "promotion_threshold"
-    elif leaf in {"useeespec", "useorderspec", "useriskspec"}:
-        requirement_type = "validation_mode"
-    elif leaf in {"mode", "simulationtype", "target", "targets"}:
-        requirement_type = "validation_mode"
-    if requirement_type is not None:
-        return (
-            "strategy_validation_requirements",
-            "strategy_validation_requirement",
-            "retain",
-            "PRESERVED",
-            requirement_type,
-        )
-    if token in {
-        "simulationspec.schemaversion",
-        "simulationspec.simulationspecid",
-        "simulationspec.enabled",
-    }:
-        return "migration_metadata", "spec_metadata", "metadata", "PRESERVED", None
-    return "unresolved", "unknown_simulation_field", "move", "UNSUPPORTED", None
-
-
-def _compile_simulation_spec(
-    simulation_spec: Mapping[str, Any],
-    assignments: list[SpecOwnershipAssignmentV1],
-    issues: list[SpecMigrationIssueV1],
-) -> list[StrategyValidationRequirementV3]:
-    requirements: list[StrategyValidationRequirementV3] = []
-    if not simulation_spec:
-        return requirements
-    for path, value in _walk_leaves(simulation_spec, "simulationSpec"):
-        owner, family, disposition, behavior, requirement_type = _simulation_leaf_owner(path)
-        assignments.append(
-            _assignment(
-                source_spec="simulationSpec",
-                source_path=path,
-                field_family=family,
-                value=value,
-                disposition=disposition,
-                owner=owner,
-                behavior=behavior,
-                reason="U4 SimulationSpec field-family registry",
-            )
-        )
-        if owner == "unresolved":
-            issues.append(
-                SpecMigrationIssueV1(
-                    severity="blocking",
-                    code="UNCLASSIFIED_SIMULATION_FIELD",
-                    sourcePath=path,
-                    message="SimulationSpec field has no single authoritative U4 owner.",
-                )
-            )
-        elif requirement_type is not None:
-            requirements.append(
-                StrategyValidationRequirementV3(
-                    requirementType=requirement_type,
-                    sourcePath=path,
-                    value=value,
-                )
-            )
-    return sorted(requirements, key=lambda item: item.source_path)
-
-
 def _compile_v3_assignments(
     projection: StrategySpecV3ProjectionV1,
 ) -> list[SpecOwnershipAssignmentV1]:
@@ -1400,18 +1075,6 @@ def _compile_v3_assignments(
             projection.exit_lifecycle,
             "strategy_exit_lifecycle",
             "strategy_exit",
-        ),
-        (
-            "orderSpec",
-            projection.execution_preference,
-            "strategy_execution_preference",
-            "strategy_execution_preference",
-        ),
-        (
-            "simulationSpec",
-            projection.validation_requirements,
-            "strategy_validation_requirements",
-            "strategy_validation_requirements",
         ),
     )
     assignments: list[SpecOwnershipAssignmentV1] = []
@@ -1445,8 +1108,6 @@ def compile_spec_ownership_migration_preview(
         projection = validate_strategy_v3_specs(
             risk_spec=source.risk_spec,
             ee_spec=source.ee_spec,
-            order_spec=source.order_spec,
-            simulation_spec=source.simulation_spec,
             strict_risk_contract=False,
         )
         assignments = _compile_v3_assignments(projection)
@@ -1476,8 +1137,6 @@ def compile_spec_ownership_migration_preview(
     selections = {item.source_path: item for item in source.risk_migration_selections}
     risk_rules = _compile_risk_spec(source.risk_spec, selections, assignments, issues)
     exit_rules = _compile_ee_spec(source.ee_spec, assignments, issues)
-    preferences = _compile_order_spec(source.order_spec, assignments, issues)
-    requirements = _compile_simulation_spec(source.simulation_spec, assignments, issues)
     assignments.sort(key=lambda item: (item.source_spec, item.source_path))
     issues.sort(key=lambda item: (item.severity, item.source_path, item.code))
     projection = StrategySpecV3ProjectionV1(
@@ -1486,12 +1145,6 @@ def compile_spec_ownership_migration_preview(
         ),
         exitLifecycle=StrategyExitLifecycleV3(
             schemaVersion="strategy-exit-lifecycle.v3", rules=exit_rules
-        ),
-        executionPreference=StrategyExecutionPreferenceV3(
-            schemaVersion="strategy-execution-preference.v3", preferences=preferences
-        ),
-        validationRequirements=StrategyValidationRequirementsV3(
-            schemaVersion="strategy-validation-requirements.v3", requirements=requirements
         ),
     )
     required_policy_types = sorted(
@@ -1521,8 +1174,6 @@ def validate_strategy_v3_specs(
     *,
     risk_spec: Mapping[str, Any],
     ee_spec: Mapping[str, Any],
-    order_spec: Mapping[str, Any],
-    simulation_spec: Mapping[str, Any],
     strict_risk_contract: bool = True,
 ) -> StrategySpecV3ProjectionV1:
     return StrategySpecV3ProjectionV1(
@@ -1531,8 +1182,6 @@ def validate_strategy_v3_specs(
             context={"strict_risk_contract": strict_risk_contract},
         ),
         exitLifecycle=StrategyExitLifecycleV3.model_validate(ee_spec),
-        executionPreference=StrategyExecutionPreferenceV3.model_validate(order_spec),
-        validationRequirements=StrategyValidationRequirementsV3.model_validate(simulation_spec),
     )
 
 
@@ -1594,11 +1243,9 @@ __all__ = [
     "SpecLayeringParityArtifactV1",
     "SpecOwnershipAssignmentV1",
     "SpecOwnershipMigrationPreviewV1",
-    "StrategyExecutionPreferenceV3",
     "StrategyExitLifecycleV3",
     "StrategyRiskOverlayV3",
     "StrategySpecV3ProjectionV1",
-    "StrategyValidationRequirementsV3",
     "WorkflowSpecLayeringInputV1",
     "WorkflowSpecLayeringMode",
     "canonicalize_legacy_spec_value",

@@ -474,8 +474,14 @@ class EETemplate:
 EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
     "ee_template.strategy_signal_close": EETemplate(
         template_id="ee_template.strategy_signal_close",
-        rules=("reverse_signal.reduce_then_close",),
-        params={"mode": "close_immediately", "policy": "close_only", "ownershipScope": "any_route"},
+        rules=("hard_stop.atr_multiple", "reverse_signal.reduce_then_close"),
+        params={
+            "hardStopAtr": 2.0,
+            "atrPeriod": 14,
+            "mode": "close_immediately",
+            "policy": "close_only",
+            "ownershipScope": "any_route",
+        },
     ),
     "ee_template.fixed_rr": EETemplate(
         template_id="ee_template.fixed_rr",
@@ -506,23 +512,35 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
         template_id="ee_template.intraday_trend_atr_trailing",
         rules=(
             "hard_stop.atr_multiple",
-            "take_profit.rr",
             "break_even.after_rr",
-            "trailing_stop.atr",
-            "profit_giveback.percent",
-            "stale_data.freeze_or_exit",
+            "protection.staged",
         ),
         params={
             "timeframe": "5m",
             "atrPeriod": 14,
             "hardStopAtr": 2.0,
-            "takeProfitRR": 2.0,
-            "breakEvenAtRR": 1.0,
-            "trailActivateAtRR": 1.5,
-            "trailAtr": 2.0,
-            "riskRatio": 2.0,
-            "maxGivebackPercent": 45,
-            "minMfeAtrMultiple": 1.0,
+            "breakEvenAtRR": 1.2,
+            "stages": [
+                {
+                    "stageId": "trend-atr",
+                    "activation": {"type": "profit_r", "value": 1.8},
+                    "tracker": {
+                        "type": "atr",
+                        "atrPeriod": 14,
+                        "atrMultiple": 2.2,
+                    },
+                },
+                {
+                    "stageId": "impulse-bar-retrace",
+                    "activation": {"type": "mfe_r", "value": 3.0},
+                    "tracker": {
+                        "type": "bar_retrace",
+                        "retracePercent": 50,
+                        "barOffset": 1,
+                        "impulse": {"minRangeATR": 1.5, "minCloseLocation": 0.75},
+                    },
+                },
+            ],
         },
     ),
     "ee_template.breakout_partial_profit": EETemplate(
@@ -1877,6 +1895,7 @@ def _validate_exit_engine_spec(
     _validate_canonical_ee_rule_params(rules, issues)
     _validate_timeframes(spec, ee, rules, issues)
     _validate_initial_risk(rules, issues)
+    _validate_main_protection_exclusive(rules, issues)
     _validate_profit_monotonic(ee, rules, issues)
     _validate_trailing_atr_dependencies(rules, issues)
 
@@ -2112,6 +2131,27 @@ def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationI
         )
 
 
+def _validate_main_protection_exclusive(
+    rules: list[EERuleSpec], issues: list[SpecValidationIssue]
+) -> None:
+    main_protectors = [
+        resolve_ee_rule_semantic(rule.type, rule.params)
+        for rule in rules
+        if rule.enabled
+        and resolve_ee_rule_semantic(rule.type, rule.params)
+        in {"protection.staged", "trailing_stop.atr", "profit_giveback.percent"}
+    ]
+    if len(main_protectors) > 1:
+        issues.append(
+            SpecValidationIssue(
+                severity="error",
+                path="exitEngineSpec.strategyEESpec.layers.profit",
+                message=(
+                    "only one main protection rule may be enabled; use staged protection "
+                    "for sequential takeover"
+                ),
+            )
+        )
 def _validate_profit_monotonic(
     ee: ExitEngineSpec, rules: list[EERuleSpec], issues: list[SpecValidationIssue]
 ) -> None:
