@@ -36,6 +36,8 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "stale_data.freeze_or_exit": {"layer": "risk", "type": "staleDataExit"},
     "take_profit.rr": {"layer": "profit", "type": "takeProfit"},
     "take_profit.percent": {"layer": "profit", "type": "takeProfit"},
+    "take_profit.fixed_points": {"layer": "profit", "type": "takeProfit"},
+    "take_profit.atr_multiple": {"layer": "profit", "type": "takeProfit"},
     "partial_take_profit.rr_ladder": {"layer": "profit", "type": "partialTakeProfit"},
     "break_even.after_rr": {"layer": "profit", "type": "breakEven"},
     "trailing_stop.atr": {"layer": "profit", "type": "trailingStop"},
@@ -209,6 +211,7 @@ def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[
         for index, (label, start, end) in enumerate(_SESSION_LOCAL_WINDOWS[session]):
             suffix = "" if len(_SESSION_LOCAL_WINDOWS[session]) == 1 else f".{index + 1}"
             local_windows.append((f"{session}{suffix}", label, start, end))
+    custom_windows_supplied = "customWindows" in values
     raw_custom = values.get("customWindows")
     if isinstance(raw_custom, Sequence) and not isinstance(raw_custom, (str, bytes)):
         for index, item in enumerate(raw_custom):
@@ -234,7 +237,11 @@ def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[
             local_windows.append((window_id, label, start, end))
     # Already-canonical custom UTC windows survive a load/save cycle without
     # storing local threshold clocks.
-    if isinstance(existing_windows, Sequence) and not isinstance(existing_windows, (str, bytes)):
+    if (
+        not custom_windows_supplied
+        and isinstance(existing_windows, Sequence)
+        and not isinstance(existing_windows, (str, bytes))
+    ):
         known_ids = {window_id for window_id, *_ in local_windows}
         for item in existing_windows:
             if not isinstance(item, Mapping):
@@ -387,6 +394,8 @@ def resolve_ee_rule_semantic(
             return "hard_stop.reference_price"
         return None
     if type_token == "takeprofit":
+        if mode in {"fixed_points", "atr_multiple"}:
+            return f"take_profit.{mode}"
         if mode in {"percent", "percentage", "pct"}:
             return "take_profit.percent"
         if mode in {"risk_reward", "rr", "r_multiple"} or values.get("rr") is not None:
@@ -1745,12 +1754,10 @@ def build_percent_exit_engine_spec(
 
 
 def validate_strategy_spec_risk_ee(spec: StrategySpecDocument) -> list[SpecValidationIssue]:
-    """Validate runtime contracts for all four strategy SPEC sections."""
+    """Validate strategy risk and exit rules; execution and acceptance have separate owners."""
     issues: list[SpecValidationIssue] = []
     _validate_risk_spec(spec, issues)
     _validate_exit_engine_spec(spec, issues)
-    _validate_order_spec(spec, issues)
-    _validate_simulation_spec(spec, issues)
     return issues
 
 
@@ -1764,7 +1771,10 @@ def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationI
                 message="risk SPEC requires a stable riskSpecId",
             )
         )
-    if risk.schema_version and risk.schema_version != "risk.v2":
+    supported = {"risk.v2"}
+    if spec.spec_layering_mode == "strategy_v3":
+        supported.add("strategy-risk-runtime.v3")
+    if risk.schema_version and risk.schema_version not in supported:
         issues.append(
             SpecValidationIssue(
                 severity="error",
@@ -1869,48 +1879,6 @@ def _validate_exit_engine_spec(
     _validate_initial_risk(rules, issues)
     _validate_profit_monotonic(ee, rules, issues)
     _validate_trailing_atr_dependencies(rules, issues)
-
-
-def _validate_order_spec(spec: StrategySpecDocument, issues: list[SpecValidationIssue]) -> None:
-    order = spec.order_spec
-    if order.schema_version and order.schema_version != "order.v2":
-        issues.append(
-            SpecValidationIssue(
-                severity="error",
-                path="orderSpec.schemaVersion",
-                message="unsupported order schemaVersion",
-            )
-        )
-    if not str(order.order_spec_id or "").strip():
-        issues.append(
-            SpecValidationIssue(
-                severity="error",
-                path="orderSpec.orderSpecId",
-                message="order SPEC requires a stable orderSpecId",
-            )
-        )
-
-
-def _validate_simulation_spec(
-    spec: StrategySpecDocument, issues: list[SpecValidationIssue]
-) -> None:
-    simulation = spec.simulation_spec
-    if simulation.schema_version and simulation.schema_version != "simulation.v2":
-        issues.append(
-            SpecValidationIssue(
-                severity="error",
-                path="simulationSpec.schemaVersion",
-                message="unsupported simulation schemaVersion",
-            )
-        )
-    if not str(simulation.simulation_spec_id or "").strip():
-        issues.append(
-            SpecValidationIssue(
-                severity="error",
-                path="simulationSpec.simulationSpecId",
-                message="simulation SPEC requires a stable simulationSpecId",
-            )
-        )
 
 
 def _iter_ee_rules(ee: ExitEngineSpec) -> list[EERuleSpec]:
@@ -2100,6 +2068,9 @@ def _validate_initial_risk(rules: list[EERuleSpec], issues: list[SpecValidationI
             except (TypeError, ValueError):
                 return False
         return semantic in {
+            "protection.staged",
+            "take_profit.fixed_points",
+            "take_profit.atr_multiple",
             "take_profit.rr",
             "take_profit.percent",
             "partial_take_profit.rr_ladder",

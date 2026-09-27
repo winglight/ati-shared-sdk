@@ -34,6 +34,8 @@ SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
         "stale_data.freeze_or_exit",
         "take_profit.rr",
         "take_profit.percent",
+        "take_profit.fixed_points",
+        "take_profit.atr_multiple",
         "partial_take_profit.rr_ladder",
         "break_even.after_rr",
         "trailing_stop.atr",
@@ -71,6 +73,7 @@ class EEPosition(BaseModel):
 class EERiskState(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
+    initial_atr: float | None = Field(default=None, alias="initialAtr", gt=0, allow_inf_nan=False)
     initial_stop_price: float | None = Field(default=None, alias="initialStopPrice")
     initial_risk_points: float | None = Field(default=None, alias="initialRiskPoints")
     current_stop_price: float | None = Field(default=None, alias="currentStopPrice")
@@ -387,6 +390,10 @@ class EEDecision(BaseModel):
 def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot) -> EEDecision:
     if spec.strategy_ee_spec is None:
         return _decision(spec, context, "NO_ACTION", "none", None, 0, "strategy_ee_missing")
+    # Freeze the initialization observation once. Recovered active positions
+    # must carry this value; a later quote may not reconstruct entry volatility.
+    if context.state == "NEW" and context.risk.initial_atr is None and market.atr is not None and math.isfinite(market.atr) and market.atr > 0:
+        context.risk.initial_atr = market.atr
     context.ee_id = spec.ee_spec_id
     _update_context_metrics(context, market)
     rules = spec.strategy_ee_spec.layers
@@ -426,6 +433,8 @@ def initialize_ee_entry_protection(
 ) -> dict[str, Any]:
     """Seed entry protection through EE V2 and return its executable price targets."""
 
+    if context.risk.initial_atr is None and atr is not None and math.isfinite(atr) and atr > 0:
+        context.risk.initial_atr = atr
     decision = evaluate_ee(
         spec,
         context,
@@ -448,7 +457,16 @@ def initialize_ee_entry_protection(
     strategy_spec = spec.strategy_ee_spec
     if strategy_spec is not None and initial_risk is not None and initial_risk > 0:
         for rule in strategy_spec.layers.profit:
-            if not rule.enabled or resolve_ee_rule_semantic(rule.type, rule.params) != "take_profit.rr":
+            if not rule.enabled:
+                continue
+            semantic = resolve_ee_rule_semantic(rule.type, rule.params)
+            if semantic in {"take_profit.fixed_points", "take_profit.atr_multiple"}:
+                distance = _fixed_take_profit_distance(context, rule)
+                take_profit_price = _price_at_profit_points(context, distance)
+                context.risk.current_take_profit_price = take_profit_price
+                take_profit_rule_id = rule.rule_id
+                break
+            if semantic != "take_profit.rr":
                 continue
             rr = _first_positive_float_param(rule.params, "rr")
             if rr > 0:
@@ -957,6 +975,15 @@ def _evaluate_emergency_exit_rule(
     )
 
 
+def _fixed_take_profit_distance(context: EEContext, rule: EERuleSpec) -> float:
+    value = float(rule.params["value"])
+    if rule.params["mode"] == "atr_multiple":
+        if context.risk.initial_atr is None:
+            raise ValueError("ATR take profit requires the persisted entry ATR; current ATR cannot replace it")
+        return value * context.risk.initial_atr
+    return value
+
+
 def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot, rule: EERuleSpec) -> EEDecision | None:
     if not rule.enabled:
         return None
@@ -970,6 +997,20 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         return None
     if semantic == "protection.staged":
         return _evaluate_main_protection(spec, context, market, rule)
+    if semantic in {"take_profit.fixed_points", "take_profit.atr_multiple"}:
+        if semantic == "take_profit.atr_multiple" and context.risk.initial_atr is None:
+            # Report the missing target input without blocking a valid hard-stop
+            # or emergency close candidate in the same evaluation.
+            return _decision(spec, context, "NOTIFY", "profit", rule.rule_id, 1,
+                             "take_profit_missing_entry_atr", extra_explanation={"missingInput": "initialAtr"})
+        distance = _fixed_take_profit_distance(context, rule)
+        target = _price_at_profit_points(context, distance)
+        if _rule_trigger_due(spec, rule, market) and _take_profit_already_crossed(context, market, target):
+            return _decision(spec, context, "EXIT_POSITION", "profit", rule.rule_id, 40,
+                             semantic.replace(".", "_"), target_price=target, order_type=params.get("orderType"),
+                             extra_explanation={"takeProfitPoints": distance, "takeProfitThresholdPrice": target,
+                                                "initialAtr": context.risk.initial_atr})
+        return None
     if semantic == "take_profit.rr":
         if not _rule_trigger_due(spec, rule, market):
             return None
