@@ -106,6 +106,38 @@ def test_unrelated_timeframe_cannot_advance_protection():
     assert ctx.protection_states["main"].stage_id is None
 
 
+def test_price_updates_advance_distance_stage_while_bar_stage_waits():
+    raw = payload()
+    stages = raw["strategyEESpec"]["layers"]["profit"][0]["params"]["stages"]
+    stages[0]["updateOn"] = "on_price_update"
+    stages[1]["updateOn"] = "on_bar_close"
+    spec = ExitEngineSpec.model_validate(raw)
+    ctx = context()
+    evaluate_ee(spec, ctx, EEMarketSnapshot(price=100, atr=.5))
+    first = evaluate_ee(spec, ctx, EEMarketSnapshot(price=101.5, atr=.5))
+    assert first.explanation["protectionStageId"] == "follow"
+    assert first.explanation["protectionUpdateOn"] == "on_price_update"
+    assert first.action.target_price == pytest.approx(100.5)
+    tick = evaluate_ee(spec, ctx, EEMarketSnapshot(price=103.5, atr=.5))
+    assert tick.explanation["protectionStageId"] == "follow"
+    assert tick.action.target_price == pytest.approx(102.5)
+    assert ctx.protection_states["main"].stage_id == "follow"
+    takeover = evaluate_ee(spec, ctx, bar(1, 3.5, 4.5))
+    assert takeover.explanation["protectionStageId"] == "accelerate"
+    assert takeover.explanation["protectionUpdateOn"] == "on_bar_close"
+    held = evaluate_ee(spec, ctx, EEMarketSnapshot(price=104.7, atr=.01))
+    assert held.action.type == "NO_ACTION"
+    assert ctx.protection_states["main"].stage_id == "accelerate"
+
+
+def test_legacy_plan_update_timing_is_copied_to_each_stage():
+    plan = deepcopy(payload()["strategyEESpec"]["layers"]["profit"][0]["params"])
+    plan["updateOn"] = "on_bar_close"
+    parsed = MainProtectionPlan.model_validate(plan)
+    assert [stage.update_on for stage in parsed.stages] == ["on_bar_close", "on_bar_close"]
+    assert "updateOn" not in parsed.model_dump(by_alias=True)
+
+
 def test_structure_waits_for_right_hand_confirmation():
     raw = payload()
     raw["strategyEESpec"]["layers"]["profit"][0]["params"]["stages"] = [{
@@ -156,6 +188,7 @@ def test_conflicting_tracker_is_rejected_at_parse_boundary(tracker_type):
     lambda p: p["stages"][1].update(stageId="follow"),
     lambda p: p["stages"][1]["activation"].update(threshold=.5),
     lambda p: p.update(updateOn="on_price_update"),
+    lambda p: p["stages"][1].update(updateOn="on_price_update"),
     lambda p: p["stages"][1]["reference"].update(fraction=1.5),
     lambda p: p["stages"][0]["reference"].update(distance=float("nan")),
     lambda p: p["stages"][0]["reference"].update(unknown=True),

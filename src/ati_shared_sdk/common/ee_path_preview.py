@@ -1,7 +1,7 @@
 """Deterministic synthetic event paths evaluated by the production EE engine.
 
-No order execution is simulated. Evaluation stops at the first close request,
-including partial closes, until an actual fill model is supplied by a replay.
+Full exits stop evaluation. A partial exit assumes an immediate fill solely to
+illustrate how the remaining position would be managed; this is not a fill model.
 """
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -45,10 +45,15 @@ def preview_ee_path(spec: ExitEngineSpec, scenario: EEPathScenario) -> dict[str,
                         quantity=scenario.quantity, entryPrice=scenario.entry_price))
     initialize_ee_entry_protection(spec, context, atr=scenario.atr, timeframe=timeframe,
                                    timestamp=start.isoformat())
-    if not context.risk.initial_risk_points:
+    signal_only = (
+        not any(rule.enabled for rule in (*spec.strategy_ee_spec.layers.risk, *spec.strategy_ee_spec.layers.profit))
+        and any(rule.enabled and rule.type == "reverseSignal" for rule in spec.strategy_ee_spec.layers.state)
+    )
+    if not context.risk.initial_risk_points and not signal_only:
         raise ValueError("The plan cannot establish initial protection from the supplied scenario")
     points = []
     stopped = False
+    signal_index = 10 if scenario.scenario == "trend_pullback" else None
     for index, price in enumerate(prices):
         before_stop = context.risk.current_stop_price
         before_target = context.risk.current_take_profit_price
@@ -65,10 +70,20 @@ def preview_ee_path(spec: ExitEngineSpec, scenario: EEPathScenario) -> dict[str,
                 price=price, open=previous, high=max(previous, price), low=min(previous, price),
                 atr=scenario.atr, timestamp=timestamp, barIndex=index, timeframe=timeframe,
                 isBarClose=True, confirmedTimeframes=[timeframe], volume=200, averageVolume=100,
+                signalSide=("short" if scenario.side == "long" else "long") if index == signal_index else None,
             ))
         was_stopped = stopped
-        if decision is not None and decision.action.type in {"EXIT_POSITION", "PARTIAL_EXIT"}:
-            stopped = True
+        assumed_partial_fill = False
+        if decision is not None:
+            if decision.action.type == "EXIT_POSITION":
+                stopped = True
+            elif decision.action.type == "PARTIAL_EXIT":
+                close_fraction = float(decision.action.close_percent or 0)
+                if close_fraction > 1:
+                    close_fraction /= 100
+                if 0 < close_fraction < 1:
+                    context.position.quantity *= 1 - close_fraction
+                    assumed_partial_fill = True
         active_stages = {key: state.stage_id for key, state in context.protection_states.items()}
         points.append({
             "index": index, "elapsedSeconds": index * interval, "price": price,
@@ -80,12 +95,17 @@ def preview_ee_path(spec: ExitEngineSpec, scenario: EEPathScenario) -> dict[str,
             "state": "AWAITING_FILL" if stopped else context.state,
             "quantity": context.position.quantity,
             "action": decision.action.model_dump(mode="json", by_alias=True) if decision else None,
+            "actionSource": decision.source.model_dump(mode="json", by_alias=True) if decision else None,
+            "signalEvent": index == signal_index,
+            "assumedPartialFill": assumed_partial_fill,
             "explanation": decision.explanation if decision else {},
         })
     return {"kind": "synthetic_ee_event_preview", "isBacktest": False,
             "scenario": scenario.model_dump(mode="json", by_alias=True),
             "initialRiskPoints": context.risk.initial_risk_points,
             "assumptions": ["Synthetic observations; constant ATR; volume is twice its synthetic average.",
+                            "A confirmed opposite signal is emitted during the trend pullback scenario.",
                             "Stops update after testing the previous protection at each observation.",
-                            "A close action is a request, not a fill. Evaluation pauses at the first close request; subsequent prices are context only."],
+                            "Partial exits assume immediate fills only to show the remaining plan; real fills are not simulated.",
+                            "A full close action is a request, not a fill. Evaluation pauses there; subsequent prices are context only."],
             "points": points}

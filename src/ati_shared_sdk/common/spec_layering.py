@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Literal, Mapping, Sequence
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from .portfolio_risk import (
     RiskEvaluationPhase,
@@ -113,6 +113,8 @@ class LegacyRiskMigrationSelectionV1(UnifiedRuntimeModel):
 
 
 class WorkflowSpecLayeringInputV1(UnifiedRuntimeModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore", use_enum_values=True)
+
     schema_version: Literal["workflow-spec-layering-input.v1"] = Field(alias="schemaVersion")
     workflow_id: str = Field(alias="workflowId")
     workflow_version: int = Field(alias="workflowVersion", ge=1)
@@ -343,6 +345,8 @@ class StrategyExitLifecycleV3(UnifiedRuntimeModel):
 
 
 class StrategySpecV3ProjectionV1(UnifiedRuntimeModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore", use_enum_values=True)
+
     risk_overlay: StrategyRiskOverlayV3 = Field(alias="riskOverlay")
     exit_lifecycle: StrategyExitLifecycleV3 = Field(alias="exitLifecycle")
 

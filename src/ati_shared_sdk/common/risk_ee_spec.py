@@ -474,10 +474,8 @@ class EETemplate:
 EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
     "ee_template.strategy_signal_close": EETemplate(
         template_id="ee_template.strategy_signal_close",
-        rules=("hard_stop.atr_multiple", "reverse_signal.reduce_then_close"),
+        rules=("reverse_signal.reduce_then_close",),
         params={
-            "hardStopAtr": 2.0,
-            "atrPeriod": 14,
             "mode": "close_immediately",
             "policy": "close_only",
             "ownershipScope": "any_route",
@@ -554,15 +552,25 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
         ),
         params={
             "hardStopAtr": 2.5,
-            "takeProfitRR": 2.0,
+            "takeProfitRR": 5.0,
             "partialLevels": [
                 {"atRR": 1.25, "closePercent": 0.33},
-                {"atRR": 2.0, "closePercent": 0.33},
             ],
             "breakEvenAtRR": 1.0,
-            "trailActivateAtRR": 2.0,
-            "trailAtr": 2.5,
+            "trailActivateAtRR": 1.5,
+            "trailAtr": 2.2,
             "riskRatio": 2.0,
+        },
+    ),
+    "ee_template.trend_reversal": EETemplate(
+        template_id="ee_template.trend_reversal",
+        rules=("hard_stop.atr_multiple", "take_profit.rr", "reverse_signal.reduce_then_close"),
+        params={
+            "hardStopAtr": 2.0,
+            "atrPeriod": 14,
+            "takeProfitRR": 4.0,
+            "policy": "close_only",
+            "ownershipScope": "any_route",
         },
     ),
     "ee_template.mean_reversion_time_stop": EETemplate(

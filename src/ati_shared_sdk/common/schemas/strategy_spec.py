@@ -346,7 +346,7 @@ class StatefulFeatureRuntimeSpec(BaseModel):
 
 
 class RuntimeSemanticsSpec(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     schema_version: Literal["runtime_semantics.v1"] = Field(
         default="runtime_semantics.v1", alias="schemaVersion"
@@ -395,7 +395,7 @@ class ExecutionWiringSpec(BaseModel):
 
 
 class StrategySpecDocument(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     api_version: str = Field(default="winglight.trade/v0", alias="apiVersion")
     kind: Literal["StrategySpec"] = "StrategySpec"

@@ -41,7 +41,7 @@ def test_initial_distance_changes_exit_and_target_is_engine_seeded():
     assert exit_at(tight) < exit_at(wide)
 
 
-def test_partial_exit_is_a_request_not_a_simulated_fill():
+def test_partial_exit_preview_continues_for_assumed_remaining_position():
     compiled = spec(staged=False)
     raw = compiled.model_dump(by_alias=True)
     raw["strategyEESpec"]["layers"]["profit"].append({"ruleId": "partial", "type": "partialTakeProfit", "layer": "profit",
@@ -49,6 +49,7 @@ def test_partial_exit_is_a_request_not_a_simulated_fill():
     from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
     result = preview_ee_path(ExitEngineSpec.model_validate(raw), EEPathScenario())
     close = next(point for point in result["points"] if point["action"] and point["action"]["type"] == "PARTIAL_EXIT")
-    assert close["quantity"] == 100
-    assert close["state"] == "AWAITING_FILL"
-    assert all(point["action"] is None for point in result["points"][close["index"] + 1:])
+    assert close["quantity"] == 50
+    assert close["assumedPartialFill"] is True
+    assert any(point["stopAfter"] is not None for point in result["points"][close["index"] + 1:])
+    assert sum(point["action"] is not None and point["action"]["type"] == "PARTIAL_EXIT" for point in result["points"]) == 1
