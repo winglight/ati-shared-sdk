@@ -43,7 +43,8 @@ def test_missing_runtime_specs_use_one_canonical_baseline() -> None:
     )
 
     assert workflow["runtimeSpecs"] == strategy_v3_workflow_runtime_defaults()["runtimeSpecs"]
-    assert workflow["simulationSpec"] == strategy_v3_workflow_runtime_defaults()["simulationSpec"]
+    assert "simulationSpec" not in workflow
+    assert "orderSpec" not in workflow["runtimeSpecs"]
     assert (
         workflow["metadata"]["workflowGenerationContractVersion"]
         == WORKFLOW_GENERATION_CONTRACT_VERSION
@@ -352,144 +353,19 @@ def test_ambiguous_single_position_rule_is_not_guessed_as_one_unit() -> None:
         )
 
 
-def test_early_generated_runtime_envelopes_are_migrated_together() -> None:
-    defaults = strategy_v3_workflow_runtime_defaults()
-    workflow = materialize_strategy_v3_runtime_specs(
-        {
-            "specLayeringMode": "strategy_v3",
-            "runtimeSpecs": {
-                "riskSpec": defaults["runtimeSpecs"]["riskSpec"],
-                "eeSpec": {
-                    "schemaVersion": "exit_engine_spec.v3",
-                    "enabled": True,
-                    "rules": [
-                        {
-                            "ruleId": "reverse",
-                            "type": "reverse_signal.close_position",
-                            "enabled": True,
-                            "params": {"side": "long"},
-                        },
-                        {
-                            "ruleId": "atr_stop",
-                            "type": "hard_stop.reference_price",
-                            "enabled": True,
-                            "params": {
-                                "referencePrice": "entry_price",
-                                "offsetFeature": "atr14",
-                                "offsetMultiplier": 2,
-                                "trigger": "stop_market",
-                            },
-                        },
-                    ],
-                },
-                "orderSpec": {
-                    "schemaVersion": "order_spec.v3",
-                    "enabled": True,
-                    "entry": {"orderType": "market", "timeInForce": "day"},
-                    "exit": {"orderType": "market", "timeInForce": "day"},
-                },
-            },
-            "simulationSpec": {"enabled": True, "mode": "research"},
-        },
-        defaults=defaults,
-    )
-
-    assert [item["semantic"] for item in workflow["runtimeSpecs"]["eeSpec"]["rules"]] == [
-        "reverse_signal.reduce_then_close",
-        "hard_stop.atr_multiple",
-    ]
-    assert workflow["runtimeSpecs"]["eeSpec"]["rules"][1]["triggerParams"] == {
-        "mode": "atr_multiple",
-        "unit": "atr",
-        "value": 2,
-        "atrPeriod": 14,
-        "orderType": "stop_market",
-    }
-    assert workflow["runtimeSpecs"]["orderSpec"] == {
-        "schemaVersion": "strategy-execution-preference.v3",
-        "preferences": [
-            {
-                "preferenceType": "order_style",
-                "sourcePath": "orderSpec.entry.mode",
-                "value": "market",
-            },
-            {
-                "preferenceType": "time_in_force",
-                "sourcePath": "orderSpec.entry.timeInForce",
-                "value": "day",
-            },
-            {
-                "preferenceType": "order_style",
-                "sourcePath": "orderSpec.exit.mode",
-                "value": "market",
-            },
-            {
-                "preferenceType": "time_in_force",
-                "sourcePath": "orderSpec.exit.timeInForce",
-                "value": "day",
-            },
-        ],
-    }
-    assert workflow["simulationSpec"] == {
-        "schemaVersion": "strategy-validation-requirements.v3",
-        "requirements": [],
-    }
-
-
-def test_prompt_order_policy_v1_is_migrated_without_owning_risk_or_sizing() -> None:
-    defaults = strategy_v3_workflow_runtime_defaults()
-    workflow = materialize_strategy_v3_runtime_specs(
-        {
-            "specLayeringMode": "strategy_v3",
-            "runtimeSpecs": {
-                **defaults["runtimeSpecs"],
-                "orderSpec": {
-                    "schemaVersion": "strategy-order-policy.v1",
-                    "entry": {
-                        "orderType": "market",
-                        "timeInForce": "day",
-                        "positionSizing": {"mode": "fixed", "quantity": 1},
-                    },
-                    "exit": {"orderType": "market", "timeInForce": "day"},
-                    "protectiveStop": {
-                        "orderType": "stop",
-                        "distancePercent": 2,
-                    },
-                    "liveTradingEnabled": False,
-                },
-            },
-            "simulationSpec": defaults["simulationSpec"],
-        },
-        defaults=defaults,
-    )
-
-    assert workflow["runtimeSpecs"]["orderSpec"] == {
-        "schemaVersion": "strategy-execution-preference.v3",
-        "preferences": [
-            {
-                "preferenceType": "order_style",
-                "sourcePath": "orderSpec.entry.mode",
-                "value": "market",
-            },
-            {
-                "preferenceType": "time_in_force",
-                "sourcePath": "orderSpec.entry.timeInForce",
-                "value": "day",
-            },
-            {
-                "preferenceType": "order_style",
-                "sourcePath": "orderSpec.exit.mode",
-                "value": "market",
-            },
-            {
-                "preferenceType": "time_in_force",
-                "sourcePath": "orderSpec.exit.timeInForce",
-                "value": "day",
-            },
-        ],
-    }
-    warnings = workflow["metadata"]["workflowGenerationMigrationWarnings"]
-    assert any("strategy-order-policy.v1" in item for item in warnings)
+@pytest.mark.parametrize(
+    ("retired_fields", "message"),
+    [
+        ({"runtimeSpecs": {"orderSpec": {"schemaVersion": "order_spec.v3"}}}, "runtimeSpecs.orderSpec"),
+        ({"simulationSpec": {"enabled": True}}, "simulationSpec"),
+    ],
+)
+def test_new_strategy_generation_rejects_retired_specs(retired_fields: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        materialize_strategy_v3_runtime_specs(
+            {"specLayeringMode": "strategy_v3", **retired_fields},
+            defaults=strategy_v3_workflow_runtime_defaults(),
+        )
 
 
 def test_reverse_signal_close_alias_is_canonicalized_before_validation() -> None:

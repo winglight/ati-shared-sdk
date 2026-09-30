@@ -476,6 +476,12 @@ def test_workflow_contract_covers_all_previously_observed_generation_failures() 
     assert "producerRequirementId inputs" in runtime_rules
     assert "Only opening signals" in runtime_rules
     assert "never fail solely" in runtime_rules
+    retired_spec_rules = [
+        rule for group in contract["rules"].values() if isinstance(group, list)
+        for rule in group if isinstance(rule, str) and ("orderSpec" in rule or "simulationSpec" in rule)
+    ]
+    assert retired_spec_rules
+    assert all("never emit" in rule.lower() for rule in retired_spec_rules)
     assert {
         "vwap_misclassified_as_unavailable",
         "cvd_proxy_semantic_substitution",

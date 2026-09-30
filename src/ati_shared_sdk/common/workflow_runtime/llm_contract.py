@@ -12,7 +12,7 @@ from ati_shared_sdk.common.risk_ee_spec import (
 
 
 WORKFLOW_LLM_CONTRACT_ID = "strategy_studio.workflow_llm_contract"
-WORKFLOW_LLM_CONTRACT_VERSION = "2026-09-08.13"
+WORKFLOW_LLM_CONTRACT_VERSION = "2026-09-30.1"
 WORKFLOW_LLM_CONTRACT_FILENAME = "workflow_spec_contract.json"
 WORKFLOW_SCHEMA_VERSION = "strategy-studio-workflow.v3"
 
@@ -258,7 +258,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Every new executable Workflow uses specLayeringMode=strategy_v3; never emit legacy_v2, risk.v2, ee.v2, order.v2, or simulation.v2.",
             "A generated workflow object must include workflowId and name exactly as declared in target; workflowName is context-only and must never appear inside the returned workflow object.",
             "Use a concise descriptive noun phrase for the Workflow title, typically 3 to 10 words, combining the primary market or symbol, timeframe context, and strategy concept.",
-            "riskSpecId, eeSpecId, orderSpecId, and simulationSpecId are server-owned opaque identities.",
+            "riskSpecId and eeSpecId are server-owned opaque identities. Order and simulation settings are not part of the Workflow strategy definition.",
             "Never derive behavior from a SPEC ID and never replace an existing SPEC ID during a revision.",
             "Internal Risk/EE ruleId values are stable readable semantic identifiers, never UUIDs.",
         ],
@@ -277,10 +277,10 @@ def _workflow_rules() -> dict[str, Any]:
             "Node names and recommended topology are implementation facts, not strategy identity. A node may be mandatory only because semantic_binding_plan.json selected it for an identity requirement.",
         ],
         "generationDefaults": [
-            "Emit only runtime-spec fields exposed by workflowSchema. For core_graph, the model materializes runtimeSpecs.riskSpec and the server supplies the non-exposed EE, Order, and Simulation defaults from systemRequiredDefaults.",
+            "Emit only runtime-spec fields exposed by workflowSchema. For core_graph, the model materializes runtimeSpecs.riskSpec and the server supplies the non-exposed EE default from systemRequiredDefaults. Never emit runtimeSpecs.orderSpec or simulationSpec.",
             "If no supported Risk binding is selected, copy the strategy-risk-overlay.v3 value at systemRequiredDefaults.runtimeSpecs.riskSpec exactly; never omit Risk or invent a legacy shape.",
             "When workflowSchema exposes EE, it must be non-empty and executable. When it does not, leave EE to server defaults; strategy EXIT/CLOSE signals are never an EE fallback.",
-            "Never emit identity-only or legacy-shaped Risk, EE, Order, or Simulation specs.",
+            "Never emit identity-only or legacy-shaped Risk or EE specs.",
             "Never generate an empty or identity-only Risk/EE object as business configuration.",
             "runtimeSemanticsSpec is not server-inferred for enabled stateful nodes and must follow the registry contract.",
         ],
@@ -292,16 +292,16 @@ def _workflow_rules() -> dict[str, Any]:
             "Entry eligibility by local market-time windows belongs to the Risk Spec time_window_gate, which supports a timezone and multiple windows; do not duplicate that gate in the Workflow graph.",
         ],
         "runtimeSpecResponsibility": [
-            "Entry signal discovery belongs in the Workflow graph; order placement policy belongs in orderSpec; position exits belong in eeSpec; strategy entry, order-intent, and position guardrails belong in riskSpec.",
-            "Only opening signals and causal graph dependencies are identity. Risk/EE/Order are optional: keep supported EXACT bindings; disclose DEGRADED/OMITTED and never fail solely for their absence.",
+            "Entry signal discovery belongs in the Workflow graph; position exits belong in eeSpec; strategy entry, order-intent, and position guardrails belong in riskSpec. Order placement policy belongs to the separate execution plan.",
+            "Only opening signals and causal graph dependencies are identity. Risk/EE semantic bindings are optional: keep supported EXACT bindings; disclose DEGRADED/OMITTED and never fail solely for their absence.",
             "Workflow EXIT/CLOSE/reverse signals are diagnostic inputs to EE. They may close a position only through an explicitly enabled reverse_signal.* EE rule and never bypass EE directly.",
             "Do not force stop loss, take profit, break-even, trailing protection, or account loss halts into graph nodes when registered Runtime Spec semantics can represent them.",
             "EE supports exactly the semantics enumerated by workflowSchema; never use a hand-maintained subset.",
             "runtimeSpecs.eeSpec is static: omit and disclose feature-dependent EE bindings classified OMITTED; never force producerRequirementId inputs into a similarly named rule.",
             "partial_take_profit.rr_ladder accepts only static levels[{atRR,closePercent}]; hard_stop.reference_price reads authoritative position/entry state, not graph-input names.",
             "Risk V3 rules require ruleType/subjectScope/phase/action/hardConstraint/params and forbid type/enabled. max_open_positions(maxOpenPositions=1) owns no-pyramid/no-open-position; Signal has no runtime_state operand. max_symbol_position limits quantity.",
-            "Order Spec owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
-            "Assess capability against the union of graph nodes and registered Risk/EE/Order semantics.",
+            "The execution policy owns entry/exit order type, time in force, protective-order execution, OCO preference, slippage bounds, and live-order permissions; it does not define the business condition that triggers an exit.",
+            "Assess strategy capability against the union of graph nodes and registered Risk/EE semantics.",
             "Disclose partial coverage; it does not block a registered runtime rule.",
             "Binding-plan importance is authoritative; other graph requirements are optional only when their binding says so.",
         ],
@@ -380,9 +380,9 @@ def _workflow_rules() -> dict[str, Any]:
         "riskExitOrderSimulation": [
             "Risk and EE behavior comes from type plus params; params are local to each rule.",
             "A standard Trail ATR owns trailingStop with activateAtRR=0, atrMultiple=1, and riskRatio=2.",
-            "Order Spec controls live slippage. Backtest/simulation costs and fill ordering use task execution settings; validation_requirement bindings are external_configuration and emit no Workflow fields.",
-            "next_bar_open and historical fill models never belong to Order Spec or EE.",
-            "Workflow simulationSpec contains only enabled, optional targets.targetSignalsPerDay, and optional runtime mode/thresholds/degrade.",
+            "Live slippage, backtest/simulation costs, and fill ordering use task execution settings; validation_requirement bindings are external_configuration and emit no Workflow fields.",
+            "next_bar_open and historical fill models belong to the execution plan, never EE or the Workflow strategy definition.",
+            "Simulation validation belongs to the research policy and validation plan; never emit simulationSpec in a Workflow.",
         ],
         "revisionAndRepair": [
             "Revision output contains only requested changed paths; the server preserves omitted fields.",
@@ -520,7 +520,7 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         },
         {
             "failure": "order_simulation_exit_semantics_mixed",
-            "prevention": "Keep live Order Spec, task execution models, EE, and simulation runtime fields in their owning contracts.",
+            "prevention": "Keep task execution models and simulation validation in the execution/research policy; keep only Risk/EE strategy semantics in the Workflow.",
         },
         {
             "failure": "market_regime_lossy_v3_migration",

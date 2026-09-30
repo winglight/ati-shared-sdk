@@ -375,6 +375,8 @@ def materialize_strategy_v3_runtime_specs(
     materialized = copy.deepcopy(dict(workflow))
     if str(materialized.get("specLayeringMode") or "").strip() != "strategy_v3":
         return materialized
+    if "simulationSpec" in materialized:
+        raise ValueError("simulationSpec is not part of a strategy_v3 Workflow; configure simulation in the research policy")
 
     metadata = materialized.get("metadata")
     normalized_metadata = copy.deepcopy(dict(metadata)) if isinstance(metadata, Mapping) else {}
@@ -386,6 +388,8 @@ def materialize_strategy_v3_runtime_specs(
         raise ValueError("Canonical Workflow defaults are missing runtimeSpecs.")
     supplied_runtime = materialized.get("runtimeSpecs")
     runtime = copy.deepcopy(dict(supplied_runtime)) if isinstance(supplied_runtime, Mapping) else {}
+    if "orderSpec" in runtime:
+        raise ValueError("runtimeSpecs.orderSpec is not part of a strategy_v3 Workflow; configure orders in the execution policy")
     for key in ("riskSpec", "eeSpec"):
         supplied = runtime.get(key)
         if not isinstance(supplied, Mapping) or not supplied:
