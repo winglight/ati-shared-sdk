@@ -7,7 +7,7 @@ Only explicitly completed bars can enter the persisted reference history.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -58,14 +58,37 @@ class ProtectionStage(ProtectionModel):
     stage_id: str = Field(alias="stageId", min_length=1)
     activation: ProtectionActivation
     reference: ProtectionReference
+    update_on: Literal["on_bar_close", "on_price_update"] = Field(
+        default="on_bar_close", alias="updateOn"
+    )
+
+    @model_validator(mode="after")
+    def check_update_timing(self) -> "ProtectionStage":
+        needs_bar = (
+            self.reference.mode in {"bar_retrace", "structure"}
+            or self.activation.impulse is not None
+        )
+        if needs_bar and self.update_on != "on_bar_close":
+            raise ValueError("bar references and impulse activation require on_bar_close")
+        return self
 
 
 class MainProtectionPlan(ProtectionModel):
     stages: list[ProtectionStage] = Field(min_length=1, max_length=12)
-    update_on: Literal["on_bar_close", "on_price_update"] = Field(
-        default="on_bar_close", alias="updateOn"
-    )
     atr_period: int = Field(default=14, alias="atrPeriod", ge=1, le=500)
+
+    @model_validator(mode="before")
+    @classmethod
+    def move_legacy_update_timing_to_stages(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or "updateOn" not in value:
+            return value
+        result = dict(value)
+        timing = result.pop("updateOn")
+        result["stages"] = [
+            {**stage, "updateOn": stage.get("updateOn", timing)} if isinstance(stage, dict) else stage
+            for stage in result.get("stages", [])
+        ]
+        return result
 
     @model_validator(mode="after")
     def check_stages(self) -> "MainProtectionPlan":
@@ -73,12 +96,6 @@ class MainProtectionPlan(ProtectionModel):
         if len(set(ids)) != len(ids):
             raise ValueError("protection stageId must be unique")
         for index, stage in enumerate(self.stages):
-            needs_bar = (
-                stage.reference.mode in {"bar_retrace", "structure"}
-                or stage.activation.impulse is not None
-            )
-            if needs_bar and self.update_on != "on_bar_close":
-                raise ValueError("bar references and impulse activation require on_bar_close")
             if index:
                 previous = self.stages[index - 1].activation
                 if stage.activation.metric == previous.metric and stage.activation.threshold < previous.threshold:
@@ -144,6 +161,7 @@ def advance_main_protection(
     holding_bars: int,
     atr: float | None,
     completed_bar: ProtectionBar | None,
+    bar_due: bool,
 ) -> float | None:
     """Advance only when the successor's condition *and reference* are available.
 
@@ -200,6 +218,8 @@ def advance_main_protection(
 
     for index in range(state.stage_index + 1, len(plan.stages)):
         stage = plan.stages[index]
+        if stage.update_on == "on_bar_close" and not bar_due:
+            break
         activation = stage.activation
         metric = profit_r if activation.metric == "profit_r" else mfe_r
         if metric < activation.threshold or holding_bars < activation.minimum_bars:
@@ -213,7 +233,11 @@ def advance_main_protection(
         state.stage_id = stage.stage_id
     if state.stage_index < 0:
         return None
-    candidate = reference_price(plan.stages[state.stage_index].reference)
+    active_stage = plan.stages[state.stage_index]
+    candidate = (
+        reference_price(active_stage.reference)
+        if active_stage.update_on == "on_price_update" or bar_due else None
+    )
     if candidate is not None:
         previous = state.candidate_price
         state.candidate_price = (

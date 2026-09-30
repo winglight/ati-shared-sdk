@@ -173,3 +173,40 @@ class RedisHistoryBarCache:
         if limit is not None and int(limit) > 0:
             return bars[-int(limit) :]
         return bars
+
+    async def read_summary(self, *, symbol: str, timeframe: str) -> dict[str, Any]:
+        """Read cache size and endpoints without transferring every historical bar."""
+        empty = {"count": 0, "firstBarAt": None, "lastBarAt": None}
+        if self._redis_manager is None:
+            return empty
+        normalized_symbol = symbol.strip().upper()
+        normalized_timeframe = normalize_history_cache_timeframe(timeframe)
+        if not normalized_symbol or normalized_timeframe is None:
+            return empty
+        client = await self._redis_manager.get_client()
+        key = history_cache_bar_key(normalized_symbol, normalized_timeframe)
+        count = int(await client.llen(key))
+        if count <= 0:
+            return empty
+        first, last = await client.lrange(key, 0, 0), await client.lrange(key, -1, -1)
+
+        def timestamp(payloads: Any) -> str | None:
+            if not payloads:
+                return None
+            try:
+                decoded = deserialize_message(payloads[0])
+            except Exception:
+                return None
+            if not isinstance(decoded, Mapping):
+                return None
+            bar = _normalise_bar(decoded, symbol=normalized_symbol)
+            if bar is None:
+                return None
+            effective_time = _parse_timestamp(decoded.get("end") or bar["timestamp"])
+            return effective_time.isoformat() if effective_time is not None else None
+
+        return {
+            "count": count,
+            "firstBarAt": timestamp(first),
+            "lastBarAt": timestamp(last),
+        }

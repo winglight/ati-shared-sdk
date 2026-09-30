@@ -1229,15 +1229,13 @@ def _evaluate_main_protection(
     spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot, rule: EERuleSpec
 ) -> EEDecision | None:
     plan = MainProtectionPlan.model_validate(rule.params)
-    if plan.update_on == "on_bar_close" and not market.is_bar_close:
-        return None
     timeframe = _rule_monitor_timeframe(spec, rule)
-    if plan.update_on == "on_bar_close" and timeframe is not None:
+    bar_due = market.is_bar_close
+    if bar_due and timeframe is not None:
         available = {_normalize_timeframe_token(market.timeframe)} | {
             _normalize_timeframe_token(value) for value in market.confirmed_timeframes
         }
-        if timeframe not in available:
-            return None
+        bar_due = timeframe in available
     if not _rule_trigger_due(spec, rule, market):
         return None
     watermark = (
@@ -1248,7 +1246,7 @@ def _evaluate_main_protection(
         return None
     bar = None
     key = market.timestamp or (str(market.bar_index) if market.bar_index is not None else None)
-    if market.is_bar_close and key is not None and all(
+    if bar_due and key is not None and all(
         value is not None for value in (market.open, market.high, market.low)
     ):
         bar = ProtectionBar(
@@ -1265,6 +1263,7 @@ def _evaluate_main_protection(
         mfe_r=context.state_metrics.mfe_points / context.risk.initial_risk_points,
         mfe_points=context.state_metrics.mfe_points, watermark=watermark,
         holding_bars=context.state_metrics.holding_bars, atr=market.atr, completed_bar=bar,
+        bar_due=bar_due,
     )
     if stop is None:
         return None
@@ -1274,7 +1273,7 @@ def _evaluate_main_protection(
             "protectionStageId": state.stage_id,
             "previousProtectionStageId": previous_stage,
             "protectionReference": plan.stages[state.stage_index].reference.mode,
-            "protectionUpdateOn": plan.update_on,
+            "protectionUpdateOn": plan.stages[state.stage_index].update_on,
         })
     return decision
 
@@ -1586,6 +1585,12 @@ def _post_update_context(context: EEContext, decision: EEDecision) -> None:
         context.orders[f"{decision.source.rule_id}:lastProtectionAction"] = "take_profit"
     if decision.source.rule_id:
         context.triggered_rules[decision.source.rule_id] = {"triggered": True, "triggeredAt": decision.timestamp}
+        if decision.action.type == "PARTIAL_EXIT" and decision.action.reason == "partial_take_profit":
+            at_rr = decision.explanation.get("atRR")
+            if at_rr is not None:
+                context.triggered_rules[f"{decision.source.rule_id}:{float(at_rr)}"] = {
+                    "triggered": True, "triggeredAt": decision.timestamp,
+                }
     if decision.action.type == "FREEZE_EE":
         context.state = "FROZEN"
     elif decision.action.type == "EXIT_POSITION":
