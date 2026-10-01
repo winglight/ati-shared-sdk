@@ -155,7 +155,7 @@ def _ee_trigger_params(semantic: str, params: Mapping[str, Any]) -> dict[str, An
     if semantic == "trailing_stop.atr":
         return {"activateAtRR": float(params.get("trailActivateAtRR", params.get("activateAtRR", 0))), "atrMultiple": float(params.get("trailAtr", params.get("atrMultiple", 1))), "atrPeriod": int(params.get("atrPeriod", 14)), "monotonic": True}
     if semantic == "protection.staged":
-        return {"stages": copy.deepcopy(params.get("stages", [])), "monotonic": True}
+        return {"stages": copy.deepcopy(params.get("stages", [])), "atrPeriod": int(params.get("atrPeriod", 14))}
     if semantic == "time_stop.not_profitable":
         return {"maxHoldingBars": int(params.get("maxHoldingBars", 8)), "onlyWhenNotProfitable": True}
     if semantic == "max_unrealized_loss.points":

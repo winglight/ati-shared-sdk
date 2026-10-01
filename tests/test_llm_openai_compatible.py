@@ -248,6 +248,7 @@ async def test_openai_responses_request_uses_previous_response_id(
             provider="openai_compatible",
             url="https://provider.example/v1",
             model="test-model",
+            stream=False,
         ),
         prompt="Continue.",
         previous_response_id="resp-previous",
@@ -346,8 +347,9 @@ async def test_compatible_provider_without_responses_uses_stateless_chat(
 
 
 @pytest.mark.asyncio
-async def test_health_falls_back_to_configured_endpoint_and_accepts_any_http_200(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("status,ready", [("unhealthy", False), ("ok", True), ("", True)])
+async def test_health_falls_back_to_configured_endpoint_and_respects_explicit_readiness(
+    monkeypatch: pytest.MonkeyPatch, status: str, ready: bool,
 ) -> None:
     requested_urls: list[str] = []
 
@@ -369,7 +371,7 @@ async def test_health_falls_back_to_configured_endpoint_and_accepts_any_http_200
             return httpx.Response(
                 200,
                 request=request,
-                json={"status": "unhealthy", "note": "endpoint is reachable"},
+                json={"status": status, "note": "endpoint is reachable"},
             )
 
     monkeypatch.setattr("ati_shared_sdk.llm.service.httpx.AsyncClient", Client)
@@ -392,7 +394,7 @@ async def test_health_falls_back_to_configured_endpoint_and_accepts_any_http_200
         "https://provider.example/api/healthz",
         "https://provider.example/api",
     ]
-    assert result["ok"] is True
+    assert result["ok"] is ready
     assert result["status_code"] == 200
     assert result["url"] == "https://provider.example/api"
 
@@ -429,7 +431,7 @@ async def test_provider_test_prompt_sends_real_minimal_generation_request(
 
     result = await service.test_prompt(prompt="hi")
 
-    assert requests == [{"config": config, "prompt": "hi", "max_attempts": 1}]
+    assert requests == [{"config": config, "prompt": "hi", "max_attempts": 1, "dispatch_guard": None}]
     assert result["ok"] is True
     assert result["response"] == "Hello!"
     assert result["model"] == "test-model"

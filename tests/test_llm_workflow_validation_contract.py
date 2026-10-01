@@ -349,25 +349,25 @@ def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None
         for item in _builtin_prompt_templates()
         if item.module == "strategy_audit_workflow_generation"
     )
-    assert "workflow_spec_contract.json" in template.template
-    assert "唯一权威来源" in template.template
+    assert "workflow_generation_context.json" in template.template
+    assert "只生成 Core Graph" in template.template
     assert "feature.state_machine" not in template.template
     prompt = apply_attachment_governed_prompt(
         template.template,
         template.module,
         {
             "latest_user_request": "Build an MNQ 5m strategy.",
-            "attachment_context_hint": "Read workflow_spec_contract.json.",
+            "attachment_context_hint": "Read workflow_generation_context.json.",
         },
     )
 
-    assert "workflow_spec_contract.json" in prompt
-    assert "执行附件定义的 generate operation" in prompt
+    assert "workflow_generation_context.json" in prompt
+    assert "bindingProjection" in prompt
     assert "附件是生成规则、约束和输出格式的唯一权威来源" in prompt
     assert "内联 contract" not in prompt
     assert "taskFacts" not in prompt
-    assert "workflow_generation_context.json" not in prompt
-    assert "operationContract.response" not in prompt
+    assert "workflow_spec_contract.json" not in prompt
+    assert "operationContract.response" in prompt
     assert "formulaComputationContract" not in prompt
     assert "feature.state_machine" not in prompt
 
@@ -582,3 +582,27 @@ def test_workflow_prompt_excludes_retired_strategy_execution_specs(module: str) 
     assert "runtimeSemanticsSpec.orderOwner" in prompt
     assert "订单和模拟配置属于运行层" in prompt
     assert "原样保留 runtimeSpecs、simulationSpec" not in prompt
+
+
+def test_studio_and_audit_core_generation_use_identical_attachment_contract_instructions():
+    variables = {'latest_user_request': 'Generate the confirmed Core Graph.',
+                 'attachment_context_hint': 'Read workflow_generation_context.json.'}
+    studio = apply_attachment_governed_prompt('old Studio template', 'agents_strategy_studio_v2_workflow_generation', variables)
+    audit = apply_attachment_governed_prompt('old Audit template', 'strategy_audit_workflow_generation', variables)
+    assert audit == studio
+    assert 'workflow_generation_context.json' in audit
+    assert 'workflow_spec_contract.json' not in audit
+    assert 'bindingProjection' in audit and '不要输出 runtimeSpecs' in audit
+    assert '非空顶层字符串字段 summary' in audit
+
+
+@pytest.mark.parametrize("module", [
+    "agents_strategy_studio_v2_workflow_generation",
+    "strategy_audit_workflow_generation",
+    "strategy_research_workflow",
+])
+def test_retired_complete_generation_packet_requires_replanning(module):
+    with pytest.raises(ValueError, match="STRATEGY_GENERATION_MINIMAL_CONTRACT_REQUIRED"):
+        apply_attachment_governed_prompt('', module, {
+            'files': [{'name': 'workflow_spec_contract.json', 'content': '{}'}],
+            'attachment_context_hint': 'Read workflow_spec_contract.json.'})
