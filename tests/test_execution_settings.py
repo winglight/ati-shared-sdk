@@ -87,3 +87,11 @@ def test_save_validation_checks_unselected_asset_exceptions():
     }])
     with pytest.raises(ValueError, match='fallback'):
         validate_account_execution_limits(GlobalExecutionSettings(), account)
+
+
+def test_account_discovery_is_not_required_for_execution_settings():
+    result = resolve(account_id=None)
+    assert result.account_id is None
+    assert result.preferences.entry_order_type == "MKT"
+    assert result.preferences.time_in_force == "DAY"
+    assert result.fingerprint == resolve(account_id=None).fingerprint

@@ -120,7 +120,7 @@ class ExecutionCapabilities(ExecutionSettingsModel):
 
 
 class ResolvedExecutionSettings(ExecutionSettingsModel):
-    account_id: str = Field(alias="accountId", min_length=1)
+    account_id: str | None = Field(default=None, alias="accountId", min_length=1)
     preferences: OrderPreferences
     sources: dict[str, str]
     global_revision: int = Field(alias="globalRevision", ge=0)
@@ -139,7 +139,7 @@ def resolve_execution_settings(
     global_settings: GlobalExecutionSettings,
     account_settings: AccountOrderSettings,
     *,
-    account_id: str,
+    account_id: str | None,
     asset_class: str,
     instrument_id: str,
     capabilities: ExecutionCapabilities,
@@ -147,8 +147,8 @@ def resolve_execution_settings(
     global_revision: int = 0,
     account_revision: int = 0,
 ) -> ResolvedExecutionSettings:
-    if not account_id or account_id != account_id.strip():
-        raise ValueError("a verified account identity is required for execution settings")
+    if account_id is not None and (not account_id or account_id != account_id.strip()):
+        raise ValueError("account identity must be nonempty and trimmed")
     values = global_settings.defaults.model_dump(by_alias=True)
     sources = {key: "global" for key in values}
 
