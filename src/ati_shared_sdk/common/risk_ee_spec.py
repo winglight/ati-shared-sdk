@@ -521,21 +521,15 @@ EE_TEMPLATE_REGISTRY: dict[str, EETemplate] = {
             "stages": [
                 {
                     "stageId": "trend-atr",
-                    "activation": {"type": "profit_r", "value": 1.8},
-                    "tracker": {
-                        "type": "atr",
-                        "atrPeriod": 14,
-                        "atrMultiple": 2.2,
-                    },
+                    "activation": {"metric": "profit_r", "threshold": 1.8},
+                    "reference": {"mode": "atr", "distance": 2.2},
                 },
                 {
                     "stageId": "impulse-bar-retrace",
-                    "activation": {"type": "mfe_r", "value": 3.0},
-                    "tracker": {
-                        "type": "bar_retrace",
-                        "retracePercent": 50,
-                        "barOffset": 1,
-                        "impulse": {"minRangeATR": 1.5, "minCloseLocation": 0.75},
+                    "activation": {"metric": "mfe_r", "threshold": 3.0},
+                    "reference": {
+                        "mode": "bar_retrace", "fraction": 0.5,
+                        "impulse": {"minRangeAtr": 1.5, "minCloseLocation": 0.75},
                     },
                 },
             ],

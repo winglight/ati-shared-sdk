@@ -81,7 +81,7 @@ def test_trend_template_uses_one_sequential_main_protection_without_fixed_target
         "protection.staged",
     }
     staged = next(item for item in rules if item["semantic"] == "protection.staged")
-    assert [item["tracker"]["type"] for item in staged["triggerParams"]["stages"]] == [
+    assert [item["reference"]["mode"] for item in staged["triggerParams"]["stages"]] == [
         "atr",
         "bar_retrace",
     ]
@@ -116,3 +116,11 @@ def test_all_risk_templates_include_no_pyramid_safety_rule() -> None:
         "max_open_positions" in template.enabled_rules
         for template in get_strategy_risk_template_registry().values()
     )
+
+
+@pytest.mark.parametrize("mechanism", sorted(STRATEGY_MECHANISMS))
+def test_selected_runtime_templates_compile_to_executable_v3(mechanism):
+    from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_exit
+    selected = select_runtime_templates(primary_mechanism=mechanism, timeframe="5m", asset_class="futures")
+    materialized = materialize_runtime_template_selection(selected, symbols=["MNQ"])
+    compile_strategy_v3_exit(materialized["runtimeSpecs"]["eeSpec"], timeframe="5m")
