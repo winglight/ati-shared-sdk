@@ -3269,6 +3269,8 @@ async def _request_chat_completion_once(
 ) -> tuple[str, dict[str, int] | None]:
     target_url = _resolve_upstream_chat_url(config.url, provider=config.provider)
     headers = _build_upstream_headers(token=config.token)
+    if _is_openai_compatible_provider(config.provider):
+        headers["Accept"] = "text/event-stream" if config.stream else "application/json"
     request_payload = _build_chat_request_payload(
         config=config,
         prompt=prompt,
