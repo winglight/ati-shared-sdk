@@ -129,6 +129,28 @@ async def test_glm_uses_chat_parameters_without_responses_probe(monkeypatch):
     assert calls[0].url.path.endswith("/chat/completions")
     payload = json.loads(calls[0].content)
     assert payload["thinking"] == {"type": "disabled"} and payload["max_tokens"] == 256 and payload["stream"] is False
+    assert calls[0].headers["accept"] == "application/json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_negotiates_the_configured_response_format(monkeypatch, stream):
+    real_client = httpx.AsyncClient
+    calls = []
+    def respond(request):
+        calls.append(request)
+        expected = "text/event-stream" if stream else "application/json"
+        if request.headers["accept"] != expected:
+            return httpx.Response(406)
+        if stream:
+            body = CONTENT + USAGE + event({"choices": [{"delta": {}, "finish_reason": "stop"}]}) + "data: [DONE]\n\n"
+            return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}})
+    monkeypatch.setattr("ati_shared_sdk.llm.service.httpx.AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs))
+    result, usage = await _request_chat_completion_once(config=LlmProviderConfig(provider="openai_compatible",
+        url="https://open.bigmodel.cn/api/paas/v4", model="glm-4.7-flash", stream=stream), prompt="JSON")
+    assert result == '{"ok":true}' and usage["totalTokens"] == 7 and len(calls) == 1
 
 
 @pytest.mark.asyncio
