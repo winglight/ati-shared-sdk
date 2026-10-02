@@ -11,7 +11,7 @@ from .risk_ee_spec import (
     normalize_strategy_risk_rule_params,
     require_executable_exit_engine_spec,
 )
-from .spec_layering import StrategyRiskOverlayV3
+from .spec_layering import StrategyRiskOverlayV3, StrategyExitLifecycleV3
 
 
 _EE_TYPES_BY_SEMANTIC = {
@@ -150,6 +150,7 @@ def compile_strategy_v3_exit(raw: Mapping[str, Any], *, timeframe: str) -> ExitE
         raise ValueError("Exit execution requires runtimeSpecs.eeSpec.")
     if raw.get("schemaVersion") != "strategy-exit-lifecycle.v3":
         raise ValueError("Exit execution requires strategy-exit-lifecycle.v3.")
+    StrategyExitLifecycleV3.model_validate(raw)
     layers: dict[str, list[dict[str, Any]]] = {"risk": [], "profit": [], "state": []}
     rows = raw.get("rules")
     if not isinstance(rows, list):

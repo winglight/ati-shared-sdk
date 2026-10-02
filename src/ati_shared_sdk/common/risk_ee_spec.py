@@ -970,6 +970,7 @@ def build_strategy_exit_lifecycle_v3_json_schema() -> dict[str, Any]:
     """
 
     registry = get_ee_rule_registry()
+    static_contracts = get_ee_requirement_materialization_contract()["staticRuleContracts"]
     strategy_registry = {
         semantic: metadata
         for semantic, metadata in registry.items()
@@ -1018,6 +1019,11 @@ def build_strategy_exit_lifecycle_v3_json_schema() -> dict[str, Any]:
                             "then": {
                                 "properties": {
                                     "layer": {"const": metadata["layer"]},
+                                    **({"triggerParams": {
+                                        "type": "object",
+                                        "properties": {key: {} for key in static_contracts[semantic]["supportedParams"]},
+                                        "additionalProperties": False,
+                                    }} if "supportedParams" in static_contracts.get(semantic, {}) else {}),
                                 }
                             },
                         }

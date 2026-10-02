@@ -13,7 +13,7 @@ from .portfolio_risk import (
     RiskSubjectScope,
     migrate_legacy_runtime_risk_rule,
 )
-from .risk_ee_spec import get_strategy_risk_rule_registry, resolve_ee_rule_semantic
+from .risk_ee_spec import get_strategy_risk_rule_registry, resolve_ee_rule_semantic, get_ee_requirement_materialization_contract
 from .schemas.unified_runtime import (
     UnifiedRuntimeContractError,
     UnifiedRuntimeModel,
@@ -314,6 +314,18 @@ class StrategyExitRuleV3(UnifiedRuntimeModel):
         if not isinstance(normalized, dict):
             raise UnifiedRuntimeContractError("exit trigger params must be an object")
         return normalized
+
+    @model_validator(mode="after")
+    def _validate_registered_params(self) -> "StrategyExitRuleV3":
+        contract = get_ee_requirement_materialization_contract()["staticRuleContracts"].get(self.semantic, {})
+        supported = contract.get("supportedParams")
+        if supported is not None:
+            unknown = sorted(set(self.trigger_params) - set(supported))
+            if unknown:
+                raise UnifiedRuntimeContractError(
+                    f"{self.semantic} contains unsupported trigger parameter(s): {', '.join(unknown)}"
+                )
+        return self
 
 
 class StrategyExitLifecycleV3(UnifiedRuntimeModel):
