@@ -174,3 +174,35 @@ def test_compile_strategy_v3_risk_requires_max_symbol_position_parameter_name() 
                 ],
             }
         )
+
+@pytest.mark.parametrize('params', [
+    {'maxHoldingBars': 2}, {'maxHoldingSeconds': 120},
+    {'maxHoldingBars': 2, 'maxHoldingSeconds': 120},
+])
+def test_v3_max_holding_parameters_match_runtime_and_catalog(params):
+    from jsonschema import validate
+    from ati_shared_sdk.common.risk_ee_spec import build_strategy_exit_lifecycle_v3_json_schema
+    from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_exit
+    raw = {'schemaVersion': 'strategy-exit-lifecycle.v3', 'rules': [{
+        'ruleId': 'holding', 'layer': 'risk', 'semantic': 'time_stop.max_holding',
+        'enabled': True, 'triggerParams': params,
+    }]}
+    validate(raw, build_strategy_exit_lifecycle_v3_json_schema())
+    assert compile_strategy_v3_exit(raw, timeframe='1d').strategy_ee_spec.layers.risk[0].params == params
+
+
+def test_unknown_v3_max_holding_parameter_rejected_at_all_boundaries():
+    from jsonschema import validate, ValidationError
+    from ati_shared_sdk.common.risk_ee_spec import build_strategy_exit_lifecycle_v3_json_schema
+    from ati_shared_sdk.common.spec_layering import StrategyExitLifecycleV3
+    from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_exit
+    raw = {'schemaVersion': 'strategy-exit-lifecycle.v3', 'rules': [{
+        'ruleId': 'holding', 'layer': 'risk', 'semantic': 'time_stop.max_holding',
+        'enabled': True, 'triggerParams': {'maxHoldingBars': 2, 'unknownAcceptanceField': 3},
+    }]}
+    with pytest.raises(ValueError, match='unsupported trigger parameter'):
+        StrategyExitLifecycleV3.model_validate(raw)
+    with pytest.raises(ValueError, match='unsupported trigger parameter'):
+        compile_strategy_v3_exit(raw, timeframe='1d')
+    with pytest.raises(ValidationError):
+        validate(raw, build_strategy_exit_lifecycle_v3_json_schema())
