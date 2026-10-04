@@ -120,6 +120,17 @@ def parse_dt(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def utc_trade_day_key(value: Any) -> str | None:
+    """Canonical key for existing UTC-calendar-day trade-limit counters.
+
+    Input representation must never change the limit bucket. Naive legacy
+    signal timestamps are UTC, consistent with parse_dt. Exchange trading-day
+    rollovers and report-local dates are separate contracts.
+    """
+    parsed = parse_dt(value)
+    return parsed.astimezone(UTC).date().isoformat() if parsed is not None else None
+
+
 def timestamp_iso(value: Any) -> str | None:
     parsed = parse_dt(value)
     if parsed is not None:
@@ -962,15 +973,20 @@ def evaluate_daily_trade_limit_rule(
         params.get("maxTradesPerDay", params.get("max_trades_per_day", params.get("value"))),
         0.0,
     ) or 0.0
-    day_key = str(signal.get("timestamp") or "")[:10]
-    used = trade_count_by_day.get(day_key, 0)
-    blocked = max_trades > 0 and used >= max_trades
+    day_key = utc_trade_day_key(signal.get("timestamp"))
+    used = trade_count_by_day.get(day_key, 0) if day_key is not None else 0
+    missing_timestamp = max_trades > 0 and day_key is None
+    blocked = missing_timestamp or (max_trades > 0 and used >= max_trades)
     return {
         "ruleId": rule_id,
         "type": rule_type,
         "scope": scope,
         "decision": "block" if blocked else "allow",
-        "reason": f"daily trade count {used + 1:g} exceeds max {max_trades:g}" if blocked else "daily trade limit passed",
+        "reason": (
+            "daily trade limit requires a valid signal timestamp" if missing_timestamp
+            else f"daily trade count {used + 1:g} exceeds max {max_trades:g}" if blocked
+            else "daily trade limit passed"
+        ),
         "metrics": {"currentTradesForDay": used, "maxTradesPerDay": max_trades, "day": day_key},
     }
 
@@ -2078,3 +2094,4 @@ def recent_order_state_hit(
         "windowSeconds": window_seconds,
         "lastTimestamp": timestamp_iso(last_timestamp),
     }
+
