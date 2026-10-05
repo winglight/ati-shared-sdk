@@ -9,7 +9,7 @@ from __future__ import annotations
 from decimal import Decimal, localcontext
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer
 
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .errors import require
@@ -155,12 +155,22 @@ class OrdersOwnershipEvidence(EvidenceModel):
     allocated_lifecycle_refs: list[Hash] = Field(max_length=10000)
     unresolved_order_refs: list[Identifier] = Field(max_length=10000)
     owned_order_refs: list[Identifier] = Field(default_factory=list, max_length=10000)
+    quality_reasons: list[Identifier] = Field(default_factory=list, max_length=1000)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_wire(self, handler):
+        wire = handler(self)
+        if not self.quality_reasons:
+            wire.pop("quality_reasons", None)
+        return wire
 
     @model_validator(mode="after")
     def validate_evidence(self):
         utc_datetime(self.as_of)
         require(len({lot.lot_id for lot in self.lots}) == len(self.lots), "OWNERSHIP_CONFLICT", "Duplicate owned lot ID.")
         require(len(set(self.owned_order_refs)) == len(self.owned_order_refs), "OWNERSHIP_CONFLICT", "Duplicate owned order reference.")
+        require(not self.complete or not (self.quality_reasons or self.unresolved_order_refs),
+                "OWNERSHIP_CONFLICT", "Unresolved ownership cannot claim completeness.")
         return self
 
 
@@ -238,6 +248,7 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
     for lot in ownership.lots:
         lots.setdefault(lot.contract_id, []).append(lot)
     reasons = set(observation.quality_reasons)
+    reasons.update(ownership.quality_reasons)
     for complete, reason in ((observation.positions_complete, "POSITIONS_INCOMPLETE"),
                             (observation.orders_complete, "ORDERS_INCOMPLETE"),
                             (observation.executions_complete, "EXECUTIONS_INCOMPLETE"),
