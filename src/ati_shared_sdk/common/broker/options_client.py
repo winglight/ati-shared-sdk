@@ -17,17 +17,10 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
-    async def _options_read(self, path, request, request_type, response_type):
+    async def _options_http(self, path, payload):
         token = self._options_service_token
         if not token:
             raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "An explicit options service credential is required.", status=503)
-        # Revalidate even DTO instances supplied by callers; never coerce old dictionaries.
-        if type(request) is not request_type:
-            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", "Expected the operation's typed options request.")
-        try:
-            payload = dataclass_to_payload(option_from_payload(request_type, dataclass_to_payload(request)))
-        except BrokerContractError as exc:
-            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", str(exc)) from exc
         client = await self._ensure_client()
         try:
             response = await client.post("/broker/options/v1" + path, content=canonical_bytes(payload),
@@ -45,6 +38,20 @@ class OptionsReadClientMixin:
             raise OptionDomainError(error["code"], error["message"], status=response.status_code)
         if response.status_code != 200:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Unexpected options read response status.", status=502)
+        return body
+
+    async def _options_read(self, path, request, request_type, response_type):
+        token = self._options_service_token
+        if not token:
+            raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "An explicit options service credential is required.", status=503)
+        # Revalidate even DTO instances supplied by callers; never coerce old dictionaries.
+        if type(request) is not request_type:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", "Expected the operation's typed options request.")
+        try:
+            payload = dataclass_to_payload(option_from_payload(request_type, dataclass_to_payload(request)))
+        except BrokerContractError as exc:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", str(exc)) from exc
+        body = await self._options_http(path, payload)
         if response_type is None:
             if body != {"scope": payload, "verified": True}:
                 raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner did not verify the requested context.", status=502)
@@ -88,3 +95,17 @@ class OptionsReadClientMixin:
 
     async def option_lifecycle_events(self, request: ActivityQuery) -> OptionActivityPage:
         return await self._options_read("/lifecycle/query", request, ActivityQuery, OptionActivityPage)
+
+    async def option_journal_events(self, request):
+        from ..options.broker_journal import JournalPage, JournalQuery
+        if type(request) is not JournalQuery:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", "Expected a typed journal query.")
+        request = JournalQuery.model_validate(request.model_dump(mode="json"))
+        body = await self._options_http("/events/query", request.model_dump(mode="json"))
+        try:
+            page = JournalPage.model_validate(body)
+            if page.context != request.context or page.after_sequence != request.after_sequence or len(page.events) > request.limit:
+                raise ValueError("Journal page changed the requested scope, cursor or limit")
+            return page
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid journal page.", status=502) from exc
