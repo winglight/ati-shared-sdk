@@ -50,6 +50,7 @@ from .errors import (
     BrokerOrderError,
     options_trading_not_supported,
 )
+from .options_client import OptionsReadClientMixin
 
 
 LOGGER = logging.getLogger(__name__)
@@ -175,7 +176,7 @@ class _RemoteStream:
             await self._client._delete(f"/broker/streams/{self._stream_id}")
 
 
-class BrokerRunnerClient:
+class BrokerRunnerClient(OptionsReadClientMixin):
     """REST/pubsub client exposing the broker adapter surface to services."""
 
     def __init__(
@@ -186,10 +187,15 @@ class BrokerRunnerClient:
         timeout: float = 20.0,
         market_data_timeout: float | None = None,
         explicit_channels: Mapping[str, str] | None = None,
+        options_service_token: str | None = None,
     ) -> None:
         self._resolver = resolver
         self._redis_manager = redis_manager
         self._timeout = timeout
+        if options_service_token is not None and (len(options_service_token) < 32 or
+                any(ord(char) <= 32 or ord(char) >= 127 for char in options_service_token)):
+            raise ValueError("Options service token must contain at least 32 visible ASCII characters")
+        self._options_service_token = options_service_token
         self._market_data_timeout = (
             max(float(market_data_timeout), float(timeout))
             if market_data_timeout is not None
