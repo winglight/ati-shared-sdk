@@ -27,6 +27,17 @@ def client_order_reference(target, group_id: str) -> str:
     return "atiopt_" + digest([account_key(target), group_id])[:40]
 
 
+def native_order_reference(target, session_key: str, native_id: str) -> str:
+    """Account evidence reference; native IDs are never detached from their session.
+
+    Account adapters must supply the same reference for an observed open order.
+    A client reference alone does not prove that a broker accepted that order.
+    """
+    correlation = BrokerCorrelation(client_order_ref=None, broker_order_id=native_id,
+                                    broker_order_session_key=session_key)
+    return "order_" + digest([account_key(target), correlation.broker_order_session_key, correlation.broker_order_id])
+
+
 class BrokerCorrelation(EvidenceModel):
     client_order_ref: Annotated[str, Field(min_length=1, max_length=48)] | None
     broker_order_id: Reference | None
