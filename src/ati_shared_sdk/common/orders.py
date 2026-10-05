@@ -39,6 +39,7 @@ class OrderSource(str, Enum):
     STRATEGY = "strategy"
     RISK = "risk"
     SYSTEM = "system"
+    OPTIONS = "options"
 
 class PositionEffect(str, Enum):
     """Machine-readable effect an order has on the current position."""
