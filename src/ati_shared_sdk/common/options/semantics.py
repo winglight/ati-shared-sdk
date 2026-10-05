@@ -7,14 +7,13 @@ calendar availability, account admission, or authority to dispatch an order.
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
 from functools import reduce
 from math import gcd
 from zoneinfo import ZoneInfo
 
 from .canonical import decimal_value as D, digest, exact_sum, utc_datetime
 from .contract import content_hash
-from .errors import require
+from .errors import OptionDomainError, require
 
 P0_STRUCTURES = frozenset({"LONG_CALL", "LONG_PUT", "CALL_DEBIT_VERTICAL", "PUT_DEBIT_VERTICAL",
                            "CALL_CREDIT_VERTICAL", "PUT_CREDIT_VERTICAL"})
@@ -80,6 +79,18 @@ def validate_bindings(legs: list[dict], bindings: list[dict], target: dict) -> N
         require(binding["generation"] == target["expected_generation"], "GENERATION_MISMATCH", "Binding generation differs.", "/bindings")
         if "contract" in leg:
             require(binding["metadata_hash"] == digest(leg["contract"]), "CONTRACT_MISMATCH", "Binding metadata hash differs.", "/bindings")
+
+
+def structure_family(legs: list[dict]) -> str:
+    """Recognize topology, independently of broker/account certification."""
+    validate_legs(legs)
+    for family in sorted(P0_STRUCTURES | {"CALL_BUTTERFLY", "IRON_CONDOR", "IRON_BUTTERFLY", "LONG_STRADDLE", "LONG_STRANGLE"}):
+        try:
+            validate_legs(legs, family)
+            return family
+        except OptionDomainError:
+            continue
+    raise OptionDomainError("UNSUPPORTED_STRUCTURE", "Naked short and unrecognized option structures are forbidden.", "/legs")
 
 
 def validate_command_for_spec(command: dict, spec: dict) -> None:
@@ -152,7 +163,7 @@ def validate_semantics(name: str, p: dict) -> None:
             if p["closed_at"]:
                 require(utc_datetime(p["closed_at"]) >= utc_datetime(p["opened_at"]), "SPEC_INVALID", "Closed time precedes opening.")
             if p["fees_status"] == "FINAL" and p["status"] == "CLOSED":
-                require(p["net_pnl"] is not None and D(p["net_pnl"]) == exact_sum([D(p["entry_cashflow"]), D(p["exit_cashflow"]), -D(p["fees_cash"])]),
+                require(p["net_pnl"] is not None and D(p["net_pnl"]) == exact_sum([D(p["entry_cashflow"]), D(p["exit_cashflow"]), D(p["fees_cash"]).copy_negate()]),
                         "CASHFLOW_MISMATCH", "Net result differs from cash flows less fees.")
     elif name == "OptionEntryPolicy":
         require(utc_datetime(p["valid_from"]) < utc_datetime(p["entry_deadline"]), "SPEC_INVALID", "Entry window is reversed.")
@@ -166,7 +177,7 @@ def validate_semantics(name: str, p: dict) -> None:
             require(p["trailing_activation_profit"] is not None and p["trailing_distance"] is not None and D(p["trailing_distance"]) > 0,
                     "SPEC_INVALID", "Trailing requires activation and positive distance.")
     elif name == "OptionExecutionSpec":
-        validate_legs(p["legs"])
+        structure_family(p["legs"])
         validate_bindings(p["legs"], p["bindings"], p["execution_target"])
         require(utc_datetime(p["entry_policy"]["entry_deadline"]) < utc_datetime(p["exit_policy"]["due_at"]), "SPEC_INVALID", "Entry deadline must precede exit deadline.")
         require(sum(abs(leg["ratio"]) for leg in p["legs"]) * p["groups"] <= p["risk_policy"]["max_contracts"], "QUANTITY_EXCEEDED", "Plan exceeds max contracts.")

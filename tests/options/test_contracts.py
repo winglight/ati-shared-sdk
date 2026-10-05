@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from ati_shared_sdk.common.options import models
 from ati_shared_sdk.common.options.canonical import (canonical_bytes, decimal_string, decimal_value,
                                                     strict_json_loads)
-from ati_shared_sdk.common.options.contract import content_hash, validate_wire
+from ati_shared_sdk.common.options.contract import content_hash
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.semantics import validate_command_for_spec
 from ati_shared_sdk.common.schemas.strategy_spec import StrategySpecDocument
@@ -156,6 +156,14 @@ def test_option_hash_cannot_authorize_unknown_fields(golden):
     plan["spec"]["start_grant"] = "from-cloud"
     with pytest.raises(OptionDomainError):
         content_hash("PlanVersion", plan)
+
+
+def test_naked_short_cannot_be_installed_by_claiming_allow_naked_false(golden):
+    spec = golden["plan"]["spec"]
+    spec["legs"] = spec["legs"][1:]
+    spec["bindings"] = spec["bindings"][1:]
+    with pytest.raises(ValidationError, match="UNSUPPORTED_STRUCTURE"):
+        models.OptionExecutionSpec.model_validate(spec)
 
 
 def test_generated_contracts_are_current():
