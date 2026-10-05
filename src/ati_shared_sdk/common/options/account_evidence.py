@@ -154,11 +154,13 @@ class OrdersOwnershipEvidence(EvidenceModel):
     lots: list[OwnedLotEvidence] = Field(max_length=10000)
     allocated_lifecycle_refs: list[Hash] = Field(max_length=10000)
     unresolved_order_refs: list[Identifier] = Field(max_length=10000)
+    owned_order_refs: list[Identifier] = Field(default_factory=list, max_length=10000)
 
     @model_validator(mode="after")
     def validate_evidence(self):
         utc_datetime(self.as_of)
         require(len({lot.lot_id for lot in self.lots}) == len(self.lots), "OWNERSHIP_CONFLICT", "Duplicate owned lot ID.")
+        require(len(set(self.owned_order_refs)) == len(self.owned_order_refs), "OWNERSHIP_CONFLICT", "Duplicate owned order reference.")
         return self
 
 
@@ -225,6 +227,7 @@ class AccountReconciliationEvidence(EvidenceModel):
     complete: bool
     position_diffs: list[PositionDifference]
     unallocated_lifecycle: list[Hash]
+    unowned_order_refs: list[Identifier]
     blocking_reasons: list[str]
 
 
@@ -244,7 +247,8 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
             reasons.add(reason)
     if observation.bp_semantics == "UNKNOWN" or observation.option_buying_power is None:
         reasons.add("BP_SEMANTICS_UNKNOWN")
-    if observation.unowned_order_refs:
+    unowned_orders = sorted(set(observation.unowned_order_refs) | (set(observation.open_order_refs) - set(ownership.owned_order_refs)))
+    if unowned_orders:
         reasons.add("UNOWNED_ORDERS")
     if observation.unresolved_positions:
         reasons.add("UNRESOLVED_POSITION_IDENTITY")
@@ -284,7 +288,8 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
         reasons.add("UNALLOCATED_LIFECYCLE")
     evidence_hash = digest({"broker": observation.model_dump(mode="json"), "orders": ownership.model_dump(mode="json")})
     return AccountReconciliationEvidence(observation=observation, ownership=ownership, checkpoint=evidence_hash,
-        complete=not reasons, position_diffs=diffs, unallocated_lifecycle=unallocated, blocking_reasons=sorted(reasons))
+        complete=not reasons, position_diffs=diffs, unallocated_lifecycle=unallocated,
+        unowned_order_refs=unowned_orders, blocking_reasons=sorted(reasons))
 
 
 def normalize_position_cost(raw: str | None, *, unit: str, signed_contracts: int, multiplier: int) -> tuple[str | None, str | None]:

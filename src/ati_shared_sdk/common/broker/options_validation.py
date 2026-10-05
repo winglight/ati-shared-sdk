@@ -8,6 +8,7 @@ from algo_trader_broker_sdk.options import (
     OptionHistoryPage, OptionMarketSnapshot, OptionScope, QualificationBatch,
 )
 from algo_trader_broker_sdk.options_capabilities import OptionCapabilities
+from algo_trader_broker_sdk.options_account import OptionAccountPermissions, OptionAccountState
 from algo_trader_broker_sdk import dataclass_to_payload
 from ..options.account_evidence import account_key
 from ..options.canonical import digest
@@ -45,6 +46,8 @@ def validate_read_response(request, result, *, adapter_id=None):
         _valid(result.scope.execution_target == account_key(target), "Context account identity hash differs.")
         return
     scope = scope_of(request)
+    if isinstance(result, (OptionAccountPermissions, OptionAccountState)):
+        _valid(result.scope == scope, "Account response changed execution context.")
     for binding in nested(result, BrokerOptionBinding):
         _valid(binding.account_scope == scope.account and binding.environment == scope.environment and
                (adapter_id is None or binding.adapter_id == adapter_id), "Broker response binding changed execution target.")

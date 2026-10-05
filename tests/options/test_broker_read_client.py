@@ -13,6 +13,7 @@ from ati_shared_sdk.common.broker.options import (
     OptionContract, OptionContractKey, OptionContractQuery, OptionHistoryPage, OptionHistoryRequest,
     OptionMarketSnapshot, OptionQuote, OptionReconciliation, OptionScope, QualificationBatch,
     QualificationRequest, QualificationResult, ReconcileOptionsRequest, SnapshotRequest,
+    NativeBuyingPower, OptionAccountPermissions, OptionAccountState,
 )
 from ati_shared_sdk.common.broker.options_validation import validate_read_response
 from ati_shared_sdk.common.options.canonical import digest, strict_json_loads
@@ -52,6 +53,10 @@ async def client(handler, token="m" * 32):
     ("establish_option_context", "/context", SELECT, CONTEXT),
     ("guard_option_context", "/guard", SCOPE, None),
     ("option_capabilities", "/capabilities", SCOPE, CAPABILITIES),
+    ("option_account_permissions", "/account/permissions", SCOPE, OptionAccountPermissions(SCOPE, "UNKNOWN", None, (),
+        "UNKNOWN", "UNKNOWN", "UNSUPPORTED", "UNKNOWN", TIME, "2026-10-05T14:00:05Z", "fixture", ())),
+    ("option_account_state", "/account/state", SCOPE, OptionAccountState(SCOPE, "snapshot", TIME, TIME, "USD", "1", "1", None,
+        (NativeBuyingPower("fixture_native", "1"),), "UNKNOWN", "checkpoint", (), (), (), (), False, False, False, False, ())),
     ("list_option_contracts", "/contracts/query", QUERY, ContractPage((CONTRACT,), None, True, TIME)),
     ("qualify_option_contracts", "/contracts/qualify", QUALIFY, QualificationBatch((QualificationResult(CONTRACT.canonical_id, "EXACT", BINDING, CONTRACT, ()),), TIME)),
     ("option_snapshot", "/snapshots", SNAPSHOT, OptionMarketSnapshot("snap", (), (CONTRACT.canonical_id,), False, 0, TIME)),
