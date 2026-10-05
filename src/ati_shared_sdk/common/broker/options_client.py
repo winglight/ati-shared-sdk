@@ -109,3 +109,17 @@ class OptionsReadClientMixin:
             return page
         except (ValidationError, OptionDomainError, ValueError) as exc:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid journal page.", status=502) from exc
+
+    async def backfill_option_activities(self, request):
+        from ..options.activity_backfill import ActivityBackfillRequest, ActivityBackfillProgress
+        if type(request) is not ActivityBackfillRequest:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", "Expected a typed activity backfill request.")
+        request = ActivityBackfillRequest.model_validate(request.model_dump(mode="json"))
+        body = await self._options_http("/activities/backfill", request.model_dump(mode="json"))
+        try:
+            result = ActivityBackfillProgress.model_validate(body)
+            if result.context != request.context or result.scan_id != request.scan_id:
+                raise ValueError("Activity progress changed its requested scope or scan")
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned invalid activity progress.", status=502) from exc
