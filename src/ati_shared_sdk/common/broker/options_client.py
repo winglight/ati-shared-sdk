@@ -1,0 +1,83 @@
+"""Typed options read transport; explicit credentials, strict wire, no retries."""
+
+import httpx
+from pydantic import ValidationError
+
+from algo_trader_broker_sdk import dataclass_to_payload, BrokerContractError
+from .options import (
+    ActivityQuery, ContractPage, OptionActivityPage, OptionCapabilities, OptionConnectionContext,
+    OptionContextRequest, OptionContractQuery, OptionHistoryPage, OptionHistoryRequest,
+    OptionMarketSnapshot, OptionReconciliation, OptionScope, QualificationBatch,
+    QualificationRequest, ReconcileOptionsRequest, SnapshotRequest, option_from_payload,
+)
+from .options_validation import validate_read_response
+from ..options.canonical import canonical_bytes, strict_json_loads
+from ..options.errors import OptionDomainError
+
+
+class OptionsReadClientMixin:
+    async def _options_read(self, path, request, request_type, response_type):
+        token = self._options_service_token
+        if not token:
+            raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "An explicit options service credential is required.", status=503)
+        # Revalidate even DTO instances supplied by callers; never coerce old dictionaries.
+        if type(request) is not request_type:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", "Expected the operation's typed options request.")
+        try:
+            payload = dataclass_to_payload(option_from_payload(request_type, dataclass_to_payload(request)))
+        except BrokerContractError as exc:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", str(exc)) from exc
+        client = await self._ensure_client()
+        try:
+            response = await client.post("/broker/options/v1" + path, content=canonical_bytes(payload),
+                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, timeout=self._timeout)
+        except httpx.TransportError as exc:
+            raise OptionDomainError("BROKER_OPTIONS_TRANSPORT_UNAVAILABLE", "Options read transport is unavailable.", status=503) from exc
+        try:
+            body = strict_json_loads(response.content)
+        except OptionDomainError as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner did not return strict options JSON.", status=502) from exc
+        if response.status_code >= 400:
+            error = body.get("error") if isinstance(body, dict) else None
+            if not isinstance(error, dict) or not isinstance(error.get("code"), str) or not isinstance(error.get("message"), str):
+                raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid options error envelope.", status=502)
+            raise OptionDomainError(error["code"], error["message"], status=response.status_code)
+        if response.status_code != 200:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Unexpected options read response status.", status=502)
+        if response_type is None:
+            if body != {"scope": payload, "verified": True}:
+                raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner did not verify the requested context.", status=502)
+            return None
+        try:
+            result = option_from_payload(response_type, body)
+            validate_read_response(request, result)
+        except (BrokerContractError, ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid options response.", status=502) from exc
+        return result
+
+    async def establish_option_context(self, request: OptionContextRequest) -> OptionConnectionContext:
+        return await self._options_read("/context", request, OptionContextRequest, OptionConnectionContext)
+
+    async def guard_option_context(self, request: OptionScope) -> None:
+        await self._options_read("/guard", request, OptionScope, None)
+
+    async def option_capabilities(self, request: OptionScope) -> OptionCapabilities:
+        return await self._options_read("/capabilities", request, OptionScope, OptionCapabilities)
+
+    async def list_option_contracts(self, request: OptionContractQuery) -> ContractPage:
+        return await self._options_read("/contracts/query", request, OptionContractQuery, ContractPage)
+
+    async def qualify_option_contracts(self, request: QualificationRequest) -> QualificationBatch:
+        return await self._options_read("/contracts/qualify", request, QualificationRequest, QualificationBatch)
+
+    async def option_snapshot(self, request: SnapshotRequest) -> OptionMarketSnapshot:
+        return await self._options_read("/snapshots", request, SnapshotRequest, OptionMarketSnapshot)
+
+    async def option_history(self, request: OptionHistoryRequest) -> OptionHistoryPage:
+        return await self._options_read("/history", request, OptionHistoryRequest, OptionHistoryPage)
+
+    async def reconcile_options(self, request: ReconcileOptionsRequest) -> OptionReconciliation:
+        return await self._options_read("/reconciliation", request, ReconcileOptionsRequest, OptionReconciliation)
+
+    async def option_lifecycle_events(self, request: ActivityQuery) -> OptionActivityPage:
+        return await self._options_read("/lifecycle/query", request, ActivityQuery, OptionActivityPage)
