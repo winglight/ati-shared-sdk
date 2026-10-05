@@ -1,0 +1,19 @@
+"""Compatibility exports; options transport definitions belong to broker-sdk."""
+
+# ruff: noqa: F401
+from algo_trader_broker_sdk.adapter import BrokerOptionsExtension
+from algo_trader_broker_sdk.options import (
+    ActivityQuery, BrokerOptionBinding, ContractPage, ExerciseInstruction, InstructionReceipt,
+    OptionActivityPage, OptionBar, OptionCancelRequest, OptionContract, OptionContractKey,
+    OptionContractQuery, OptionExecutionEvent, OptionExecutionRequest, OptionHistoryPage,
+    OptionHistoryRequest, OptionLegIntent, OptionLegOrderState, OptionLifecycleEvent,
+    OptionMarketSnapshot, OptionOrderState, OptionPosition, OptionQuote, OptionReconciliation,
+    OptionReplaceRequest, OptionScope, OptionTrade, OrderPreview, QualificationBatch,
+    QualificationRequest, QualificationResult, QuoteSubscription, ReconcileOptionsRequest,
+    SnapshotRequest, option_from_payload,
+)
+from algo_trader_broker_sdk.options_capabilities import (
+    OptionCapabilities, OptionCapability, OptionShapeCapability, require_options_extension,
+)
+
+__all__ = [name for name in globals() if not name.startswith("_")]
