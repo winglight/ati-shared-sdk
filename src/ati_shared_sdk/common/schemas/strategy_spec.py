@@ -448,6 +448,8 @@ class StrategySpecDocument(BaseModel):
     def _assign_stable_spec_identities(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
+        if str(value.get("protocol", "")).startswith("option-execution/"):
+            raise ValueError("OptionExecutionSpec must use the independent options execution API")
         normalized = dict(value)
         metadata = normalized.get("metadata")
         if not isinstance(metadata, dict):
