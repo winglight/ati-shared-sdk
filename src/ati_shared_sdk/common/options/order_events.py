@@ -1,0 +1,173 @@
+"""Private broker-fact envelopes and conservative order-state projection.
+
+Raw bytes must be retained before constructing these normalized facts. These
+objects do not grant submission authority or prove reconciliation completeness.
+Native session keys come from the broker adapter, never a reconnect generation.
+"""
+
+from dataclasses import dataclass
+from typing import Annotated, Literal, Mapping
+
+from pydantic import Field, TypeAdapter, field_validator, model_validator
+
+from .account_evidence import EvidenceModel, account_key
+from .canonical import decimal_string, decimal_value, digest, utc_datetime
+from .errors import require
+
+
+Reference = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^\S(?:[\s\S]*\S)?$")]
+ContractId = Annotated[str, Field(pattern=r"^opt_[0-9a-f]{64}$")]
+Positive = Annotated[int, Field(ge=1, le=2**53 - 1)]
+BrokerStatus = Literal["ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCEL_PENDING", "CANCELED", "REJECTED", "EXPIRED"]
+
+
+def client_order_reference(target, group_id: str) -> str:
+    require(type(group_id) is str and 0 < len(group_id) <= 128 and group_id == group_id.strip(),
+            "GROUP_ID_INVALID", "An exact group ID is required.")
+    return "atiopt_" + digest([account_key(target), group_id])[:40]
+
+
+class BrokerCorrelation(EvidenceModel):
+    client_order_ref: Annotated[str, Field(min_length=1, max_length=48)] | None
+    broker_order_id: Reference | None
+    broker_order_session_key: Reference | None
+
+    @model_validator(mode="after")
+    def exact_references(self):
+        require(self.client_order_ref is None or self.client_order_ref == self.client_order_ref.strip(),
+                "BROKER_CORRELATION_REQUIRED", "Client references cannot contain surrounding whitespace.")
+        require((self.broker_order_id is None) == (self.broker_order_session_key is None),
+                "BROKER_SESSION_REQUIRED", "A native order ID requires its exact native session namespace.")
+        require(self.client_order_ref is not None or self.broker_order_id is not None,
+                "BROKER_CORRELATION_REQUIRED", "An exact client or native order reference is required.")
+        return self
+
+
+class LegExecutionFact(EvidenceModel):
+    kind: Literal["EXECUTION"]
+    correlation: BrokerCorrelation
+    broker_execution_id: Reference
+    contract_id: ContractId
+    leg_id: Reference | None
+    revision: Positive
+    side: Literal["BUY", "SELL"]
+    contracts: Positive | None
+    price: str | None
+    multiplier: Positive
+    effective_at: str
+    is_bust: bool
+
+    @field_validator("price")
+    @classmethod
+    def exact_price(cls, value):
+        if value is None:
+            return None
+        price = decimal_value(value)
+        require(price >= 0, "PRICE_INVALID", "Executed premium cannot be negative.")
+        return decimal_string(price)
+
+    @model_validator(mode="after")
+    def execution_evidence(self):
+        utc_datetime(self.effective_at)
+        require((self.contracts is None) == (self.price is None) and (self.is_bust or self.contracts is not None),
+                "EXECUTION_EVIDENCE_REQUIRED", "A fill needs quantity and premium; a bust may reference prior execution evidence.")
+        return self
+
+
+class LegFeeFact(EvidenceModel):
+    kind: Literal["FEE"]
+    correlation: BrokerCorrelation
+    broker_execution_id: Reference
+    contract_id: ContractId
+    leg_id: Reference | None
+    revision: Positive
+    fee_cash: str
+    currency: Literal["USD"]
+    status: Literal["PROVISIONAL", "FINAL"]
+    effective_at: str
+
+    @field_validator("fee_cash")
+    @classmethod
+    def exact_fee(cls, value):
+        return decimal_string(decimal_value(value))
+
+    @field_validator("effective_at")
+    @classmethod
+    def exact_time(cls, value):
+        utc_datetime(value)
+        return value
+
+
+class BrokerOrderStatusFact(EvidenceModel):
+    kind: Literal["STATUS"]
+    correlation: BrokerCorrelation
+    status: BrokerStatus
+    effective_at: str
+
+    @field_validator("effective_at")
+    @classmethod
+    def exact_time(cls, value):
+        utc_datetime(value)
+        return value
+
+
+class BrokerOrderLinkFact(EvidenceModel):
+    kind: Literal["LINK"]
+    correlation: BrokerCorrelation
+    leg_id: Reference | None
+
+    @model_validator(mode="after")
+    def complete_link(self):
+        require(self.correlation.client_order_ref is not None and self.correlation.broker_order_id is not None,
+                "BROKER_LINK_EVIDENCE_REQUIRED", "A link requires both durable client and native references.")
+        return self
+
+
+BrokerFact = Annotated[LegExecutionFact | LegFeeFact | BrokerOrderStatusFact | BrokerOrderLinkFact, Field(discriminator="kind")]
+BROKER_FACT = TypeAdapter(BrokerFact)
+
+
+@dataclass(frozen=True)
+class GroupProgress:
+    status: str
+    reasons: frozenset[str]
+
+
+def project_group_progress(current_status: str, targets: Mapping[str, int], actual: Mapping[str, int],
+                           broker_statuses: set[str]) -> GroupProgress:
+    """Native status is nonfinancial evidence, irrespective of arrival order.
+
+    Terminal observations never release lots or the close slot. Contradictory
+    terminal facts require reconciliation. Corrections may reduce actual fills.
+    """
+    require(bool(targets) and set(actual) <= set(targets) and all(type(n) is int and n > 0 for n in targets.values()) and
+            all(type(n) is int and n >= 0 for n in actual.values()), "GROUP_QUANTITY_INVALID", "Progress requires exact leg quantities.")
+    require(broker_statuses <= {"ACKNOWLEDGED", "PARTIALLY_FILLED", "FILLED", "CANCEL_PENDING", "CANCELED", "REJECTED", "EXPIRED"},
+            "BROKER_STATUS_INVALID", "Unknown native state cannot become group authority.")
+    reasons = set()
+    complete = all(actual.get(leg, 0) >= qty for leg, qty in targets.items())
+    partial = any(actual.values())
+    terminals = broker_statuses & {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
+    if len(terminals) > 1:
+        reasons.add("BROKER_TERMINAL_CONFLICT")
+    if any(actual.get(leg, 0) > qty for leg, qty in targets.items()):
+        reasons.add("ORDER_OVERFILLED")
+    if "FILLED" in broker_statuses and not complete:
+        reasons.add("ALLOCATION_PENDING")
+    if "PARTIALLY_FILLED" in broker_statuses and not partial:
+        reasons.add("ALLOCATION_PENDING")
+    if complete:
+        status = "FILLED"
+    elif len(terminals - {"FILLED"}) == 1:
+        status = next(iter(terminals - {"FILLED"}))
+    elif len(terminals - {"FILLED"}) > 1:
+        status = "SUBMISSION_UNKNOWN"
+    elif "CANCEL_PENDING" in broker_statuses or current_status == "CANCEL_PENDING":
+        status = "CANCEL_PENDING"
+    elif partial:
+        status = "PARTIALLY_FILLED"
+    elif broker_statuses or current_status in {"FILLED", "PARTIALLY_FILLED"}:
+        status = "ACKNOWLEDGED"
+    else:
+        status = current_status
+    return GroupProgress(status, frozenset(reasons))
