@@ -16,5 +16,8 @@ from algo_trader_broker_sdk.options import (
 from algo_trader_broker_sdk.options_capabilities import (
     OptionCapabilities, OptionCapability, OptionShapeCapability, require_options_extension,
 )
+from algo_trader_broker_sdk.options_account import (
+    NativeBuyingPower, OptionAccountPermissions, OptionAccountPosition, OptionAccountState, UnresolvedOptionPosition,
+)
 
 __all__ = [name for name in globals() if not name.startswith("_")]

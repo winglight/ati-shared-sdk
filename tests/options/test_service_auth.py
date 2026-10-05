@@ -29,3 +29,11 @@ def test_unconfigured_auth_is_unavailable():
 def test_invalid_or_shared_service_credentials_rejected(tokens):
     with pytest.raises(ValueError):
         OptionServiceAuth(tokens)
+
+
+def test_outbound_wiring_has_no_default_or_fallback_service_identity():
+    auth = OptionServiceAuth({"account": "a" * 32})
+    assert auth.outbound_token("account") == "a" * 32
+    assert auth.outbound_token("orders") is None
+    with pytest.raises(ValueError):
+        auth.outbound_token("browser")

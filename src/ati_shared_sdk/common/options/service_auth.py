@@ -24,6 +24,12 @@ class OptionServiceAuth:
     def from_json(cls, value: str | None):
         return cls(strict_json_loads(value) if value else {})
 
+    def outbound_token(self, service: str) -> str | None:
+        """Deployment wiring only. Never select the outbound role from HTTP input."""
+        if service not in SERVICE_NAMES:
+            raise ValueError("Unknown options service identity")
+        return self._tokens.get(service)
+
     def authenticate(self, authorization: str | None, *, allowed: frozenset[str]) -> str:
         if not self._tokens:
             raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "Options service authentication is not configured.", status=503)

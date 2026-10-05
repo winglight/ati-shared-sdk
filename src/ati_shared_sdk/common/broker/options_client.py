@@ -9,6 +9,7 @@ from .options import (
     OptionContextRequest, OptionContractQuery, OptionHistoryPage, OptionHistoryRequest,
     OptionMarketSnapshot, OptionReconciliation, OptionScope, QualificationBatch,
     QualificationRequest, ReconcileOptionsRequest, SnapshotRequest, option_from_payload,
+    OptionAccountPermissions, OptionAccountState,
 )
 from .options_validation import validate_read_response
 from ..options.canonical import canonical_bytes, strict_json_loads
@@ -63,6 +64,12 @@ class OptionsReadClientMixin:
 
     async def option_capabilities(self, request: OptionScope) -> OptionCapabilities:
         return await self._options_read("/capabilities", request, OptionScope, OptionCapabilities)
+
+    async def option_account_permissions(self, request: OptionScope) -> OptionAccountPermissions:
+        return await self._options_read("/account/permissions", request, OptionScope, OptionAccountPermissions)
+
+    async def option_account_state(self, request: OptionScope) -> OptionAccountState:
+        return await self._options_read("/account/state", request, OptionScope, OptionAccountState)
 
     async def list_option_contracts(self, request: OptionContractQuery) -> ContractPage:
         return await self._options_read("/contracts/query", request, OptionContractQuery, ContractPage)
