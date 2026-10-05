@@ -36,3 +36,17 @@ class ActivityBackfillProgress(EvidenceModel):
     # Acquisition cannot by itself certify financial/lifecycle reconciliation.
     source_complete: Literal[False]
     unresolved_refs: list[Identifier] = Field(min_length=1, max_length=10)
+
+
+class ActivityInterpretRequest(EvidenceModel):
+    context: ExecutionTarget
+    limit: Annotated[int, Field(ge=1, le=10)]
+
+
+class ActivityInterpretProgress(EvidenceModel):
+    context: ExecutionTarget
+    attempted: Annotated[int, Field(ge=0, le=10)]
+    published: Sequence
+    non_option: Sequence
+    pending: Sequence
+    source_complete: Literal[False]
