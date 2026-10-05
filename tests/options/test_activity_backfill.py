@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from ati_shared_sdk.common.broker.client import BrokerRunnerClient
 from ati_shared_sdk.common.options.activity_backfill import ActivityBackfillRequest, ActivityBackfillProgress
+from ati_shared_sdk.common.options.activity_backfill import ActivityInterpretRequest
 from ati_shared_sdk.common.options.canonical import canonical_bytes
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.models import ExecutionTarget
@@ -52,4 +53,29 @@ def test_authenticated_backfill_client_rejects_false_completeness_scope_changes_
             else:
                 with pytest.raises(OptionDomainError): await client.backfill_option_activities(query())
         assert len(calls) == (0 if case == "no-auth" else 1)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["good", "scope", "limit", "complete", "transport"])
+def test_typed_interpretation_client_limits_authority_and_does_not_retry(case):
+    async def scenario():
+        calls = []
+        body = dict(context=TARGET.model_dump(mode="json"), attempted=1, published=1, non_option=0, pending=2, source_complete=False)
+        if case == "scope": body["context"]["account_id"] = "other"
+        if case == "limit": body["attempted"] = 2
+        if case == "complete": body["source_complete"] = True
+        def handler(request):
+            calls.append(request)
+            assert request.url.path == "/broker/options/v1/activities/interpret"
+            if case == "transport": raise httpx.ReadTimeout("fixture lost response")
+            return httpx.Response(200, content=canonical_bytes(body))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://runner") as http:
+            client = BrokerRunnerClient(object(), options_service_token="d" * 32)
+            async def connected(): return http
+            client._ensure_client = connected
+            request = ActivityInterpretRequest(context=TARGET, limit=1)
+            if case == "good": assert (await client.interpret_option_activities(request)).published == 1
+            else:
+                with pytest.raises(OptionDomainError): await client.interpret_option_activities(request)
+        assert len(calls) == 1
     asyncio.run(scenario())

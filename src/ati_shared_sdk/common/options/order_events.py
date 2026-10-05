@@ -8,7 +8,7 @@ Native session keys come from the broker adapter, never a reconnect generation.
 from dataclasses import dataclass
 from typing import Annotated, Literal, Mapping
 
-from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic import Field, TypeAdapter, field_validator, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, account_key
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
@@ -43,6 +43,20 @@ class BrokerCorrelation(EvidenceModel):
         return self
 
 
+class AlpacaExecutionOrigin(EvidenceModel):
+    source: Literal["ALPACA_TRADE_UPDATES", "ALPACA_ACTIVITY_FILL"]
+    order_id: Reference
+    native_contract_id: Reference
+    local_symbol: Reference
+
+    @field_validator("order_id", "native_contract_id")
+    @classmethod
+    def canonical_uuid(cls, value):
+        from uuid import UUID
+        require(str(UUID(value)) == value, "EXECUTION_ALIAS_INVALID", "Native identity must be a canonical UUID.")
+        return value
+
+
 class LegExecutionFact(EvidenceModel):
     kind: Literal["EXECUTION"]
     correlation: BrokerCorrelation
@@ -56,6 +70,13 @@ class LegExecutionFact(EvidenceModel):
     multiplier: Positive
     effective_at: str
     is_bust: bool
+    native_evidence: AlpacaExecutionOrigin | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_wire(self, handler):
+        wire = handler(self)
+        if self.native_evidence is None: wire.pop("native_evidence", None)
+        return wire
 
     @field_validator("price")
     @classmethod
@@ -71,6 +92,9 @@ class LegExecutionFact(EvidenceModel):
         utc_datetime(self.effective_at)
         require((self.contracts is None) == (self.price is None) and (self.is_bust or self.contracts is not None),
                 "EXECUTION_EVIDENCE_REQUIRED", "A fill needs quantity and premium; a bust may reference prior execution evidence.")
+        require(self.native_evidence is None or (self.revision == 1 and not self.is_bust and
+            self.correlation.broker_order_id == self.native_evidence.order_id and self.correlation.broker_order_session_key == "ALPACA_ORDER_UUID"),
+            "EXECUTION_ALIAS_INVALID", "Original Alpaca execution evidence requires its exact order namespace and first revision.")
         return self
 
 

@@ -21,10 +21,12 @@ def native_event_facts(value: OptionNativeInterpretation) -> BrokerFactBatch:
     legs = {leg.order_id: leg for leg in value.legs}
     for execution in value.executions:
         leg = legs[execution.order_id]
-        facts.append(dict(kind="EXECUTION", correlation=correlation(leg.order_id),
+        fact = dict(kind="EXECUTION", correlation=correlation(leg.order_id),
             broker_execution_id=execution.execution_id, contract_id=leg.contract_id, leg_id=None,
             revision=1, side=leg.side, contracts=execution.contracts, price=execution.price,
-            multiplier=leg.multiplier, effective_at=execution.effective_at, is_bust=False))
+            multiplier=leg.multiplier, effective_at=execution.effective_at, is_bust=False)
+        if execution.origin is not None: fact["native_evidence"] = dataclass_to_payload(execution.origin)
+        facts.append(fact)
     if value.status is not None:
         fact = dict(kind="STATUS", correlation=correlation(value.order_id), status=value.status, effective_at=value.effective_at)
         if value.status_contract_id is not None:

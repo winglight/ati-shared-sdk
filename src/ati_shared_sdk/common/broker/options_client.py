@@ -123,3 +123,17 @@ class OptionsReadClientMixin:
             return result
         except (ValidationError, OptionDomainError, ValueError) as exc:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned invalid activity progress.", status=502) from exc
+
+    async def interpret_option_activities(self, request):
+        from ..options.activity_backfill import ActivityInterpretRequest, ActivityInterpretProgress
+        if type(request) is not ActivityInterpretRequest:
+            raise OptionDomainError("OPTIONS_CONTRACT_INVALID", "Expected typed activity interpretation request.")
+        request = ActivityInterpretRequest.model_validate(request.model_dump(mode="json"))
+        body = await self._options_http("/activities/interpret", request.model_dump(mode="json"))
+        try:
+            result = ActivityInterpretProgress.model_validate(body)
+            if result.context != request.context or result.attempted > request.limit:
+                raise ValueError("Activity interpretation changed scope or limit")
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned invalid interpretation progress.", status=502) from exc
