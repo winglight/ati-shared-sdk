@@ -1,0 +1,319 @@
+"""Account-owned evidence and comparison against Orders-owned lots.
+
+These API envelopes complement the frozen execution schema. They never create
+lots, infer fills from position changes, or net different baskets together.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, localcontext
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .canonical import decimal_string, decimal_value, digest, utc_datetime
+from .errors import require
+from .models import CanonicalContract, ExecutionTarget
+
+Identifier = Annotated[str, Field(min_length=1, max_length=128)]
+Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Quantity = Annotated[int, Field(ge=-(2**53 - 1), le=2**53 - 1)]
+
+
+class EvidenceModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+
+def account_key(target: ExecutionTarget) -> str:
+    return digest([target.broker, target.environment, target.account_id])
+
+
+class OptionAccountCapabilities(EvidenceModel):
+    execution_target: ExecutionTarget
+    approval_status: Literal["ALLOWED", "DENIED", "UNKNOWN"]
+    approval_level: str | None
+    permitted_structures: list[str] = Field(max_length=32)
+    trading_entitlement: Literal["ALLOWED", "DENIED", "UNKNOWN"]
+    data_entitlement: Literal["ALLOWED", "DENIED", "UNKNOWN"]
+    lifecycle_support: Literal["SUPPORTED", "UNSUPPORTED", "UNKNOWN"]
+    bp_semantics: Literal["OPTIONS_BUYING_POWER", "AVAILABLE_FUNDS", "UNKNOWN"]
+    snapshot_at: str
+    valid_until: str
+    source_ref: Identifier
+    readiness_reasons: list[str] = Field(max_length=100)
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        require(utc_datetime(self.snapshot_at) < utc_datetime(self.valid_until), "CAPABILITY_EXPIRED", "Account capability validity must be bounded.")
+        require(self.approval_status == "ALLOWED" or not self.permitted_structures,
+                "ACCOUNT_PERMISSION_INVALID", "Unknown or denied approval cannot permit structures.")
+        return self
+
+
+class BrokerPositionEvidence(EvidenceModel):
+    contract: CanonicalContract
+    broker_binding_id: Identifier
+    broker_position_ref: Identifier
+    signed_contracts: Quantity
+    cost_basis_cash: str | None
+    cost_basis_unit: Literal["CASH_TOTAL", "UNKNOWN"]
+    average_premium_per_unit: str | None
+    deliverable_hash: Hash
+    raw_cost_ref: Identifier
+    broker_as_of: str
+    received_at: str
+
+    @field_validator("cost_basis_cash", "average_premium_per_unit")
+    @classmethod
+    def exact_decimal(cls, value):
+        return None if value is None else decimal_string(decimal_value(value))
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        require(utc_datetime(self.broker_as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Position observation cannot precede broker time.")
+        if self.cost_basis_unit == "UNKNOWN":
+            require(self.cost_basis_cash is None and self.average_premium_per_unit is None,
+                    "COST_BASIS_UNIT_UNKNOWN", "Unknown raw units cannot fabricate normalized costs.")
+        else:
+            require(self.cost_basis_cash is not None, "COST_BASIS_UNAVAILABLE", "CASH_TOTAL needs an exact cash value.")
+            cash = decimal_value(self.cost_basis_cash)
+            require((self.signed_contracts != 0 or cash == 0) and cash * self.signed_contracts >= 0,
+                    "COST_BASIS_INVALID", "Carrying cost must have the sign of the actual position.")
+            if self.average_premium_per_unit is not None:
+                premium = decimal_value(self.average_premium_per_unit)
+                require(premium >= 0, "COST_BASIS_INVALID", "Average premium must be nonnegative.")
+                with localcontext() as ctx:
+                    ctx.prec = 160
+                    expected = premium * self.signed_contracts * self.contract.multiplier
+                require(expected == decimal_value(self.cost_basis_cash), "COST_BASIS_INVALID", "Signed cost cash disagrees with contracts and multiplier.")
+        return self
+
+
+class OwnedLotEvidence(EvidenceModel):
+    lot_id: Identifier
+    basket_id: Identifier
+    round_id: Identifier
+    contract_id: Identifier
+    signed_remaining_contracts: Quantity
+    source_ref: Identifier
+
+
+class UnresolvedPositionEvidence(EvidenceModel):
+    """Retain unsupported/adjusted/external contracts without guessing identity."""
+    broker_position_ref: Identifier
+    provider_contract_id: Identifier
+    asset_type: str = Field(min_length=1, max_length=32)
+    signed_quantity: str
+    raw_ref: Identifier
+    raw_payload_hash: Hash
+    reason_codes: list[str] = Field(min_length=1, max_length=100)
+
+    @field_validator("signed_quantity")
+    @classmethod
+    def exact_quantity(cls, value):
+        return decimal_string(decimal_value(value))
+
+
+class LifecycleEvidence(EvidenceModel):
+    source: Identifier
+    activity_id: Identifier
+    revision: int = Field(ge=1, le=2**53 - 1)
+    kind: Literal["EXERCISE", "ASSIGNMENT", "EXPIRATION", "DELIVERY", "CASH_ADJUSTMENT", "CORPORATE_ACTION"]
+    contract_id: Identifier
+    signed_option_contracts_delta: Quantity
+    underlying: str = Field(min_length=1, max_length=64)
+    delivered_shares: Quantity
+    cash_delta: str
+    currency: Literal["USD"]
+    effective_at: str
+    correction_of_revision: int | None = Field(ge=1)
+    raw_ref: Identifier
+
+    @field_validator("cash_delta")
+    @classmethod
+    def exact_decimal(cls, value):
+        return decimal_string(decimal_value(value))
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        utc_datetime(self.effective_at)
+        require(self.correction_of_revision is None or self.correction_of_revision < self.revision,
+                "LIFECYCLE_LINEAGE_INVALID", "Correction must reference an earlier revision.")
+        return self
+
+    @property
+    def revision_ref(self) -> str:
+        return digest([self.source, self.activity_id, self.revision])
+
+
+class OrdersOwnershipEvidence(EvidenceModel):
+    execution_target: ExecutionTarget
+    checkpoint: Identifier
+    as_of: str
+    complete: bool
+    lots: list[OwnedLotEvidence] = Field(max_length=10000)
+    allocated_lifecycle_refs: list[Hash] = Field(max_length=10000)
+    unresolved_order_refs: list[Identifier] = Field(max_length=10000)
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        utc_datetime(self.as_of)
+        require(len({lot.lot_id for lot in self.lots}) == len(self.lots), "OWNERSHIP_CONFLICT", "Duplicate owned lot ID.")
+        return self
+
+
+class BrokerAccountObservation(EvidenceModel):
+    execution_target: ExecutionTarget
+    snapshot_id: Identifier
+    as_of: str
+    received_at: str
+    currency: Literal["USD"]
+    equity_cash: str
+    cash_available: str
+    option_buying_power: str | None
+    raw_broker_buying_power: dict[str, str]
+    bp_semantics: Literal["OPTIONS_BUYING_POWER", "AVAILABLE_FUNDS", "UNKNOWN"]
+    source_checkpoint: Identifier
+    positions: list[BrokerPositionEvidence] = Field(max_length=10000)
+    unresolved_positions: list[UnresolvedPositionEvidence] = Field(max_length=10000)
+    open_order_refs: list[Identifier] = Field(max_length=10000)
+    unowned_order_refs: list[Identifier] = Field(max_length=10000)
+    lifecycle_events: list[LifecycleEvidence] = Field(max_length=10000)
+    positions_complete: bool
+    orders_complete: bool
+    executions_complete: bool
+    lifecycle_complete: bool
+    quality_reasons: list[str] = Field(max_length=1000)
+
+    @field_validator("equity_cash", "cash_available", "option_buying_power")
+    @classmethod
+    def exact_decimal(cls, value):
+        return None if value is None else decimal_string(decimal_value(value))
+
+    @field_validator("raw_broker_buying_power")
+    @classmethod
+    def raw_fields(cls, value):
+        require(0 < len(value) <= 100, "BP_SEMANTICS_UNKNOWN", "Native buying-power evidence is required.")
+        return {key: decimal_string(decimal_value(amount)) for key, amount in value.items()}
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        require(utc_datetime(self.as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Account observation cannot precede broker time.")
+        ids = [p.contract.contract_id for p in self.positions]
+        require(len(set(ids)) == len(ids), "POSITION_IDENTITY_CONFLICT", "Account positions must be net facts per complete contract.")
+        for position in self.positions:
+            require(utc_datetime(position.received_at) <= utc_datetime(self.received_at), "TIME_INVALID", "Position is newer than its enclosing observation.")
+        require(self.bp_semantics != "UNKNOWN" or self.option_buying_power is None,
+                "BP_SEMANTICS_UNKNOWN", "Do not infer option buying power from unknown native fields.")
+        require(set(self.unowned_order_refs) <= set(self.open_order_refs), "ORDER_EVIDENCE_INVALID", "Unowned orders must reference observed open orders.")
+        return self
+
+
+class PositionDifference(EvidenceModel):
+    contract_id: Identifier
+    broker_signed_contracts: Quantity | None
+    owned_signed_contracts: Quantity
+    unallocated_signed_contracts: Quantity | None
+    owned_lot_refs: list[Identifier]
+    blocking_reasons: list[str]
+
+
+class AccountReconciliationEvidence(EvidenceModel):
+    observation: BrokerAccountObservation
+    ownership: OrdersOwnershipEvidence
+    checkpoint: Hash
+    complete: bool
+    position_diffs: list[PositionDifference]
+    unallocated_lifecycle: list[Hash]
+    blocking_reasons: list[str]
+
+
+def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence) -> AccountReconciliationEvidence:
+    require(observation.execution_target == ownership.execution_target, "EXECUTION_TARGET_CHANGED", "Broker and Orders evidence scopes must match exactly.")
+    broker = {p.contract.contract_id: p for p in observation.positions}
+    lots: dict[str, list[OwnedLotEvidence]] = {}
+    for lot in ownership.lots:
+        lots.setdefault(lot.contract_id, []).append(lot)
+    reasons = set(observation.quality_reasons)
+    for complete, reason in ((observation.positions_complete, "POSITIONS_INCOMPLETE"),
+                            (observation.orders_complete, "ORDERS_INCOMPLETE"),
+                            (observation.executions_complete, "EXECUTIONS_INCOMPLETE"),
+                            (observation.lifecycle_complete, "LIFECYCLE_INCOMPLETE"),
+                            (ownership.complete, "OWNERSHIP_INCOMPLETE")):
+        if not complete:
+            reasons.add(reason)
+    if observation.bp_semantics == "UNKNOWN" or observation.option_buying_power is None:
+        reasons.add("BP_SEMANTICS_UNKNOWN")
+    if observation.unowned_order_refs:
+        reasons.add("UNOWNED_ORDERS")
+    if observation.unresolved_positions:
+        reasons.add("UNRESOLVED_POSITION_IDENTITY")
+    if ownership.unresolved_order_refs:
+        reasons.add("UNRESOLVED_ORDERS")
+    diffs = []
+    for contract_id in sorted(broker.keys() | lots.keys()):
+        position, owned = broker.get(contract_id), lots.get(contract_id, [])
+        broker_qty = position.signed_contracts if position else (0 if observation.positions_complete else None)
+        owned_qty = sum(lot.signed_remaining_contracts for lot in owned)
+        difference = None if broker_qty is None else broker_qty - owned_qty
+        blocking = []
+        if difference is None:
+            blocking.append("BROKER_QUANTITY_UNKNOWN")
+        elif difference != 0:
+            blocking.append("UNALLOCATED_POSITION")
+        signs = {1 if lot.signed_remaining_contracts > 0 else -1 for lot in owned if lot.signed_remaining_contracts}
+        if len(signs) > 1:
+            blocking.append("OPPOSING_OWNED_LOTS")
+        if position and position.cost_basis_unit == "UNKNOWN":
+            blocking.append("COST_BASIS_UNIT_UNKNOWN")
+        reasons.update(blocking)
+        diffs.append(PositionDifference(contract_id=contract_id, broker_signed_contracts=broker_qty,
+            owned_signed_contracts=owned_qty, unallocated_signed_contracts=difference,
+            owned_lot_refs=sorted(lot.lot_id for lot in owned), blocking_reasons=blocking))
+    latest, revisions = {}, {}
+    for event in observation.lifecycle_events:
+        key = (event.source, event.activity_id)
+        revision_key = (*key, event.revision)
+        require(revisions.setdefault(revision_key, event.model_dump(mode="json")) == event.model_dump(mode="json"),
+                "LIFECYCLE_REVISION_CONFLICT", "Same lifecycle revision has conflicting contents.")
+        previous = latest.get(key)
+        if previous is None or event.revision > previous.revision:
+            latest[key] = event
+    unallocated = sorted(event.revision_ref for event in latest.values() if event.revision_ref not in ownership.allocated_lifecycle_refs)
+    if unallocated:
+        reasons.add("UNALLOCATED_LIFECYCLE")
+    evidence_hash = digest({"broker": observation.model_dump(mode="json"), "orders": ownership.model_dump(mode="json")})
+    return AccountReconciliationEvidence(observation=observation, ownership=ownership, checkpoint=evidence_hash,
+        complete=not reasons, position_diffs=diffs, unallocated_lifecycle=unallocated, blocking_reasons=sorted(reasons))
+
+
+def normalize_position_cost(raw: str | None, *, unit: str, signed_contracts: int, multiplier: int) -> tuple[str | None, str | None]:
+    """Return signed total carrying cost and exact premium; unknown stays unknown.
+
+    Adapters must explicitly declare a documented source unit. CASH_TOTAL is
+    already signed; per-contract/per-unit average costs are positive prices.
+    A repeating average is omitted, never rounded into authoritative evidence.
+    """
+    require(type(signed_contracts) is int and type(multiplier) is int and multiplier > 0,
+            "COST_BASIS_INVALID", "Cost normalization requires explicit quantity and multiplier.")
+    require(unit in {"CASH_TOTAL", "CASH_PER_CONTRACT", "PREMIUM_PER_UNIT", "UNKNOWN"}, "COST_BASIS_UNIT_UNKNOWN", "Unsupported cost unit.")
+    if raw is None or unit == "UNKNOWN":
+        return None, None
+    value = decimal_value(raw)
+    with localcontext() as ctx:
+        ctx.prec = 160
+        if unit != "CASH_TOTAL":
+            require(value >= 0, "COST_BASIS_INVALID", "Per-unit average cost must be nonnegative.")
+        total = value if unit == "CASH_TOTAL" else value * signed_contracts * (multiplier if unit == "PREMIUM_PER_UNIT" else 1)
+        total_text = decimal_string(total)
+        if not signed_contracts:
+            require(total == 0, "COST_BASIS_INVALID", "A flat position cannot retain carrying cost.")
+            return total_text, None
+        denominator = Decimal(signed_contracts * multiplier)
+        premium = total / denominator
+        require(premium >= 0, "COST_BASIS_INVALID", "Signed cost must follow position direction.")
+        # Test divisibility at protocol precision without rounding the total.
+        units = (total * Decimal(10**12)) / denominator
+        if units != units.to_integral_value():
+            return total_text, None
+        return total_text, decimal_string(premium)
