@@ -68,3 +68,19 @@ def test_status_event_order_does_not_revive_cancelled_order_and_full_late_fills_
     assert project_group_progress("FILLED", targets, {"long": 3, "short": 2}, {"FILLED"}).reasons == {"ORDER_OVERFILLED"}
     assert project_group_progress("CANCELED", targets, {}, {"CANCELED", "REJECTED"}).status == "SUBMISSION_UNKNOWN"
     assert project_group_progress("SUBMISSION_UNKNOWN", targets, {}, set()).status == "SUBMISSION_UNKNOWN"
+
+
+@pytest.mark.parametrize("facts", [[], [EXECUTION] * 17, [EXECUTION, EXECUTION],
+    [dict(kind="BATCH", facts=[EXECUTION])],
+    [dict(kind="STATUS", correlation=CORRELATION, status=status, effective_at=EXECUTION["effective_at"]) for status in ("FILLED", "CANCELED")]])
+def test_batch_is_bounded_nonrecursive_and_has_only_one_parent_status(facts):
+    with pytest.raises((ValidationError, OptionDomainError)):
+        BROKER_FACT.validate_python(dict(kind="BATCH", facts=facts))
+
+
+def test_child_link_has_canonical_contract_and_requires_parent_client_reference():
+    fact = dict(kind="LEG_LINK", contract_id=EXECUTION["contract_id"],
+        correlation=dict(client_order_ref="atiopt_parent", broker_order_id="child", broker_order_session_key="native-uuid"))
+    assert BROKER_FACT.validate_python(fact).contract_id == EXECUTION["contract_id"]
+    fact["correlation"]["client_order_ref"] = None
+    with pytest.raises((ValidationError, OptionDomainError)): BROKER_FACT.validate_python(fact)

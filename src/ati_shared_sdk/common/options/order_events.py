@@ -123,7 +123,43 @@ class BrokerOrderLinkFact(EvidenceModel):
         return self
 
 
-BrokerFact = Annotated[LegExecutionFact | LegFeeFact | BrokerOrderStatusFact | BrokerOrderLinkFact, Field(discriminator="kind")]
+class BrokerLegLinkFact(EvidenceModel):
+    kind: Literal["LEG_LINK"]
+    correlation: BrokerCorrelation
+    contract_id: ContractId
+
+    @model_validator(mode="after")
+    def complete_link(self):
+        require(self.correlation.client_order_ref is not None and self.correlation.broker_order_id is not None,
+                "BROKER_LINK_EVIDENCE_REQUIRED", "A child link requires parent client and native child references.")
+        return self
+
+
+class BrokerLegStatusFact(BrokerOrderStatusFact):
+    kind: Literal["LEG_STATUS"]
+    contract_id: ContractId
+
+
+AtomicBrokerFact = Annotated[LegExecutionFact | LegFeeFact | BrokerOrderStatusFact | BrokerOrderLinkFact | BrokerLegLinkFact | BrokerLegStatusFact,
+                            Field(discriminator="kind")]
+
+
+class BrokerFactBatch(EvidenceModel):
+    """One immutable interpretation of one native frame, applied atomically."""
+    kind: Literal["BATCH"]
+    facts: list[AtomicBrokerFact] = Field(min_length=1, max_length=16)
+
+    @model_validator(mode="after")
+    def bounded_frame(self):
+        require(sum(fact.kind == "STATUS" for fact in self.facts) <= 1,
+                "BROKER_BATCH_INVALID", "A frame may carry at most one parent status.")
+        hashes = [digest(fact.model_dump(mode="json")) for fact in self.facts]
+        require(len(hashes) == len(set(hashes)), "BROKER_BATCH_INVALID", "Duplicate components in one native frame.")
+        return self
+
+
+BrokerFact = Annotated[LegExecutionFact | LegFeeFact | BrokerOrderStatusFact | BrokerOrderLinkFact | BrokerLegLinkFact | BrokerLegStatusFact | BrokerFactBatch,
+                      Field(discriminator="kind")]
 BROKER_FACT = TypeAdapter(BrokerFact)
 
 
