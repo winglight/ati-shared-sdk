@@ -111,8 +111,15 @@ def build_simulation_runtime_baseline_artifact(
     signal = _nested(payload, "signalDiagnostics")
     signal_metrics = _nested(signal, "metrics")
     order = _nested(payload, "orderDiagnostics")
+    trades = _nested(payload, "tradeDiagnostics", "baseline")
     baseline: dict[str, Any] = {}
-    _put_number(baseline, "tradeCount", signal_metrics.get("signalCount"))
+    # Replay signals include non-entry actions and unfilled candidates. Only
+    # the persisted native trade ledger can establish closed trades/economics.
+    _put_number(baseline, "tradeCount", trades.get("closedTrades"))
+    _put_number(baseline, "totalPnl", trades.get("totalPnl"))
+    _put_number(baseline, "netPnl", trades.get("totalPnl"))
+    _put_number(baseline, "commission", trades.get("commission"))
+    _put_number(baseline, "signalCount", signal_metrics.get("signalCount"))
     _put_number(baseline, "signalFrequency", signal_metrics.get("avgSignalsPerDay"))
     _put_number(baseline, "targetSignalFrequency", signal_metrics.get("targetSignalsPerDay"))
     _put_number(baseline, "trendFlipRate", signal_metrics.get("trendFlipRate"))
@@ -131,6 +138,7 @@ def build_simulation_runtime_baseline_artifact(
             "confidenceScore": payload.get("confidenceScore"),
             "signalMetrics": dict(signal_metrics),
             "orderMetrics": dict(order),
+            "tradeMetrics": dict(trades),
         },
     }
 
