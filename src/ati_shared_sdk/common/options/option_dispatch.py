@@ -26,6 +26,9 @@ class OptionDispatchApproval(EvidenceModel):
     def check(self, command, now):
         require(self.command_hash == command.payload_hash, "DISPATCH_AUTHORIZATION_INVALID", "Orders authorized another command.")
         validate_command_for_spec(command.model_dump(mode="json"), self.spec.model_dump(mode="json"))
+        if command.order_group.action == "OPEN":
+            require(utc_datetime(self.spec.entry_policy.valid_from) <= now < utc_datetime(self.spec.entry_policy.entry_deadline),
+                    "ENTRY_WINDOW_CLOSED", "The confirmed entry window closed before native dispatch.")
         require(self.market.snapshot_hash == command.quote_snapshot_hash and self.market.query.context == command.order_group.execution_target,
                 "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
         checked, expiry = utc_datetime(self.checked_at), utc_datetime(self.valid_until)

@@ -18,6 +18,7 @@ from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, Ord
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
+from .entry_authorization import ProtectionEntryAuthorization, OptionEntryClaim
 
 
 class ProtectionCommand(EvidenceModel):
@@ -137,6 +138,14 @@ class ProtectionDetails(EvidenceModel):
     last_evaluation: ProtectionEvaluation | None = None
     trailing_active: bool = False
     close_authorization: ProtectionCloseAuthorization | None = None
+    entry_authorization: ProtectionEntryAuthorization | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_wire(self, handler):
+        wire = handler(self)
+        if self.entry_authorization is None:
+            wire.pop("entry_authorization", None)
+        return wire
 
 
 def opening_premium(spec, orders):
@@ -285,6 +294,29 @@ def reconcile_protection(details, orders, account, *, now):
 
 class OptionProtectionClient(OptionServiceHttpClient):
     error_prefix = "PROTECTION"
+
+    async def entry_reservation(self, command):
+        from .exposure_client import ExposureClient
+        group = command.order_group
+        payload = await self._response("/internal/options/v1/reservations/" + quote(group.reservation_id, safe=""), group.execution_target)
+        return ExposureClient._checked(payload, group.execution_target, group.reservation_id)
+
+    async def claim_entry(self, command, *, expected_version):
+        from .exposure_client import ExposureClient
+        group = command.order_group
+        request = OptionEntryClaim(command=command, expected_version=expected_version)
+        payload = await self._response("/internal/options/v1/reservations/" + quote(group.reservation_id, safe="") + "/claim",
+            group.execution_target, request.model_dump(mode="json"))
+        result = ExposureClient._checked(payload, group.execution_target, group.reservation_id)
+        require(result.status == "COMMITTED" and result.bound_order_group_id == group.order_group_id,
+                "ENTRY_CLAIM_INVALID", "Risk did not commit this exact opening group.")
+        return result
+
+    async def authorize_entry(self, command):
+        from .option_dispatch import OptionDispatchApproval
+        result = OptionDispatchApproval.model_validate(await self._response("/internal/options/v1/reservations/authorize-dispatch",
+            command.order_group.execution_target, command.model_dump(mode="json")))
+        return result
 
     async def close_permit(self, intent_id, permit_id, target):
         result = ClosePermit.model_validate(await self._response(
