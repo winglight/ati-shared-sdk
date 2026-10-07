@@ -10,6 +10,7 @@ from .canonical import digest, utc_datetime
 from .errors import require
 from .models import ContractBinding, EconomicLeg, ExecutionTarget, Quote
 from .service_http import OptionServiceHttpClient
+from .market_reads import OptionMarketReadsClient
 
 
 class OptionMarketContracts(EvidenceModel):
@@ -81,7 +82,7 @@ class OptionMarketEvidence(EvidenceModel):
         return self
 
 
-class OptionMarketClient(OptionServiceHttpClient):
+class OptionMarketClient(OptionMarketReadsClient, OptionServiceHttpClient):
     error_prefix = "OPTION_MARKET"
 
     async def calendar(self, request):
