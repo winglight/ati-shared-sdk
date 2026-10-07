@@ -68,6 +68,15 @@ class OptionOrdersClient(OptionServiceHttpClient):
         from .cancel import OptionCancelClient
         return await OptionCancelClient.request_cancel(self, group_id, request)
 
+    async def reconcile_allocations(self, request):
+        from .allocation_reconciliation import ProtectionAllocationReceipt
+        request = ProtectionTerminalRequest.model_validate(request.model_dump(mode="json"))
+        wire = await self._response("/internal/options/v1/order-groups/allocation-reconciliation",
+            request.query.context, request.model_dump(mode="json"))
+        result = ProtectionAllocationReceipt.model_validate(wire) if wire is not None else None
+        require(result is None or result.request == request, "ALLOCATION_SCOPE_CONFLICT", "Orders reconciled another allocation scope.")
+        return result
+
     async def reconcile_replacement(self, request: ProtectionReplacementRequest) -> ProtectionReplacementReceipt:
         request = ProtectionReplacementRequest.model_validate(request.model_dump(mode="json"))
         result = ProtectionReplacementReceipt.model_validate(await self._response(
