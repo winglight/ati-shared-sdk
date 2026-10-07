@@ -7,6 +7,7 @@ lots, infer fills from position changes, or net different baskets together.
 from __future__ import annotations
 
 from decimal import Decimal, localcontext
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer
@@ -239,6 +240,41 @@ class AccountReconciliationEvidence(EvidenceModel):
     unallocated_lifecycle: list[Hash]
     unowned_order_refs: list[Identifier]
     blocking_reasons: list[str]
+
+
+def account_readiness_reasons(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence,
+                              capabilities: OptionAccountCapabilities, now: datetime) -> set[str]:
+    """Permission and freshness reasons shared by Account and its consumers.
+
+    This complements inventory reconciliation. Historical lineage reasons can
+    require additional Account-owned records and must not be removed here.
+    """
+    require(now.tzinfo is not None, "TIME_INVALID", "Account clock must be timezone aware.")
+    require(observation.execution_target == ownership.execution_target == capabilities.execution_target,
+            "EXECUTION_TARGET_CHANGED", "Account evidence sources disagree on context.")
+    require(all(utc_datetime(value) <= now for value in
+                (observation.received_at, ownership.as_of, capabilities.snapshot_at)),
+            "TIME_INVALID", "Account evidence is in the future.")
+    reasons = set(capabilities.readiness_reasons)
+    if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
+        reasons.add("ACCOUNT_SNAPSHOT_STALE")
+    if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
+        reasons.add("POSITION_SNAPSHOT_STALE")
+    if (now - utc_datetime(ownership.as_of)).total_seconds() > 5:
+        reasons.add("OWNERSHIP_STALE")
+    if now >= utc_datetime(capabilities.valid_until):
+        reasons.add("ACCOUNT_CAPABILITIES_EXPIRED")
+    for value, allowed, reason in (
+        (capabilities.approval_status, "ALLOWED", "OPTIONS_APPROVAL_"),
+        (capabilities.trading_entitlement, "ALLOWED", "TRADING_ENTITLEMENT_"),
+        (capabilities.data_entitlement, "ALLOWED", "DATA_ENTITLEMENT_"),
+        (capabilities.lifecycle_support, "SUPPORTED", "LIFECYCLE_"),
+    ):
+        if value != allowed:
+            reasons.add(reason + value)
+    if capabilities.bp_semantics != observation.bp_semantics:
+        reasons.add("BP_SEMANTICS_MISMATCH")
+    return reasons
 
 
 def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence) -> AccountReconciliationEvidence:

@@ -1,0 +1,77 @@
+"""Shared account admission envelopes independent of strategy and option SPEC."""
+
+from typing import Annotated, Literal
+
+from pydantic import Field, field_validator, model_validator
+
+from .account_evidence import EvidenceModel, Hash, Identifier
+from .canonical import decimal_string, decimal_value, utc_datetime
+from .errors import require
+from .models import ExecutionTarget
+
+
+class ExposureDelta(EvidenceModel):
+    instrument_id: Identifier
+    asset_class: Literal["US_EQUITY", "US_OPTION", "FUTURE", "CRYPTO_SPOT", "CRYPTO_PERPETUAL"]
+    signed_quantity: str
+
+    @field_validator("signed_quantity")
+    @classmethod
+    def nonzero_quantity(cls, value):
+        require(decimal_value(value) != 0, "EXPOSURE_ESTIMATE_INVALID", "A contract delta cannot be zero.")
+        return decimal_string(decimal_value(value))
+
+
+class AccountExposureClaim(EvidenceModel):
+    execution_target: ExecutionTarget
+    owner_domain: Literal["LEGACY", "OPTIONS", "MANUAL"]
+    owner_id: Identifier
+    command_id: Identifier
+    opening_or_reducing: Literal["OPENING", "REDUCING"]
+    required_cash: str
+    required_buying_power: str
+    incremental_max_loss_cash: str
+    contract_deltas: list[ExposureDelta] = Field(min_length=1, max_length=16)
+    estimation_source: Identifier
+    estimation_as_of: str
+    broker_snapshot_id: Identifier
+    expires_at: str
+
+    @field_validator("required_cash", "required_buying_power", "incremental_max_loss_cash")
+    @classmethod
+    def nonnegative_cash(cls, value):
+        require(decimal_value(value) >= 0, "EXPOSURE_ESTIMATE_INVALID", "Exposure amounts cannot be negative.")
+        return decimal_string(decimal_value(value))
+
+    @model_validator(mode="after")
+    def validate_claim(self):
+        require(utc_datetime(self.estimation_as_of) < utc_datetime(self.expires_at),
+                "EXPOSURE_ESTIMATE_EXPIRED", "An estimate requires bounded validity.")
+        require(len({item.instrument_id for item in self.contract_deltas}) == len(self.contract_deltas),
+                "EXPOSURE_ESTIMATE_INVALID", "Aggregate each exact instrument once.")
+        if self.opening_or_reducing == "OPENING":
+            require(any(decimal_value(value) > 0 for value in (self.required_cash, self.required_buying_power, self.incremental_max_loss_cash)),
+                    "EXPOSURE_ESTIMATE_UNAVAILABLE", "Opening exposure cannot use an all-zero estimate.")
+        return self
+
+
+class ExposureReserve(EvidenceModel):
+    claim: AccountExposureClaim
+    account_checkpoint: Hash
+    order_payload_hash: Hash
+
+
+class ExposureCommit(EvidenceModel):
+    context: ExecutionTarget
+    command_id: Identifier
+    order_id: Identifier
+    order_payload_hash: Hash
+    expected_version: Annotated[int, Field(ge=1, le=2**53 - 1)]
+
+
+class ExposureRelease(EvidenceModel):
+    context: ExecutionTarget
+    command_id: Identifier
+    expected_version: Annotated[int, Field(ge=1, le=2**53 - 1)]
+    reason: Identifier
+    orders_evidence_ref: Identifier | None
