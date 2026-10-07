@@ -38,6 +38,7 @@ class ProtectionEntryAuthorization(EvidenceModel):
     def check(self, spec, now):
         command, market = self.command, self.market
         group = command.order_group
+        terms = self.risk_evidence.request.replacement if self.risk_evidence is not None else None
         if self.risk_evidence is not None:
             evidence = self.risk_evidence
             request = evidence.request
@@ -47,7 +48,7 @@ class ProtectionEntryAuthorization(EvidenceModel):
                     and now < utc_datetime(evidence.expires_at) and utc_datetime(command.expires_at) <= utc_datetime(evidence.expires_at),
                     "ENTRY_COMMAND_MISMATCH", "Opening differs from its retained Risk evaluation or validity.")
         validate_command_for_spec(command.model_dump(mode="json"), spec.model_dump(mode="json"))
-        require(group.action == "OPEN" and command.bindings == spec.bindings and group.groups == spec.groups
+        require(group.action == "OPEN" and command.bindings == spec.bindings and group.groups == (terms.remaining_groups if terms else spec.groups)
                 and group.time_in_force == spec.order_policy.time_in_force,
                 "ENTRY_COMMAND_MISMATCH", "Opening must use the exact confirmed plan and bindings.")
         require(utc_datetime(spec.entry_policy.valid_from) <= now < utc_datetime(spec.entry_policy.entry_deadline)
@@ -73,7 +74,9 @@ class ProtectionEntryAuthorization(EvidenceModel):
         with localcontext() as context:
             context.prec = 160
             limit = decimal_value(group.signed_limit)
-            require(value.value <= limit <= decimal_value(spec.order_policy.entry_signed_limit)
+            require((terms is None or group.signed_limit == terms.signed_limit)
+                    and value.value <= limit <= decimal_value(spec.order_policy.entry_signed_limit)
+                        + (decimal_value(spec.order_policy.max_adverse_slippage) if terms else 0)
                     and limit % decimal_value(shape.net_tick) == 0 and (limit != 0 or shape.zero_net_price),
                     "PRICE_POLICY_EXCEEDED", "Opening limit violates the current quote, tick or confirmed policy.")
 

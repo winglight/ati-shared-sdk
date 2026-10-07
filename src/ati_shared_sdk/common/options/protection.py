@@ -58,10 +58,13 @@ class ProtectionGroupEvidence(EvidenceModel):
     active_close: bool
     progress_reasons: list[Identifier]
     dispatch_attempted: bool = False
+    reprice_request: OptionReplaceRequest | None = None
 
     @model_serializer(mode="wrap")
     def preserve_earlier_wire(self, handler):
         wire = handler(self)
+        if self.reprice_request is None:
+            wire.pop("reprice_request", None)
         if not self.dispatch_attempted:
             wire.pop("dispatch_attempted", None)
         return wire
@@ -234,7 +237,7 @@ class ProtectionTerminalReceipt(EvidenceModel):
 
 class ProtectionReplacementRequest(ProtectionTerminalRequest):
     order_group_id: Identifier
-    purpose: Literal["REPLACE", "FLATTEN"] = "REPLACE"
+    purpose: Literal["REPLACE", "FLATTEN", "OPEN_REPLACE"] = "REPLACE"
 
     @model_serializer(mode="wrap")
     def preserve_replace_wire(self, handler):
@@ -281,6 +284,14 @@ class ProtectionReplacementReceipt(EvidenceModel):
 
     @property
     def remaining_groups(self):
+        if self.previous_group.action == "OPEN":
+            previous = self.previous_group
+            filled = {leg.leg_id: sum(fill.contracts for fill in self.orders.opening_fills
+                if not fill.is_bust and fill.order_group_id == previous.order_group_id and fill.leg_id == leg.leg_id) for leg in previous.legs}
+            quantities = {filled[leg.leg_id] // leg.ratio_qty for leg in previous.legs}
+            require(len(quantities) == 1 and all(filled[leg.leg_id] % leg.ratio_qty == 0 for leg in previous.legs),
+                    "RESIDUAL_EXPOSURE", "Opening replacement requires matched actual executions.")
+            return previous.groups - quantities.pop()
         return min(sum(item.contracts - item.consumed_contracts for item in self.allocations if item.leg_id == leg.leg_id) // leg.ratio_qty
             for leg in self.previous_group.legs)
 
@@ -291,10 +302,13 @@ class ProtectionReplacementReceipt(EvidenceModel):
         require_terminal_orders(self.orders, self.account, now=utc_datetime(self.checked_at))
         previous = self.previous_group
         if self.reprice_request is not None:
-            require(self.reprice_request.context == self.request.query.context and self.request.purpose == "REPLACE",
+            require(self.reprice_request.context == self.request.query.context and self.request.purpose in {"REPLACE", "OPEN_REPLACE"},
                     "REPLACEMENT_SCOPE_CONFLICT", "A manual price belongs to this exact normal-close reconciliation.")
         flatten = self.request.purpose == "FLATTEN"
-        require((flatten or previous.action == "CLOSE")
+        opening = self.request.purpose == "OPEN_REPLACE"
+        require(not opening or (self.reprice_request is not None and previous.action == "OPEN"),
+                "REPLACEMENT_NOT_READY", "Opening replacement needs a retained price instruction.")
+        require((flatten or previous.action == ("OPEN" if opening else "CLOSE"))
                 and previous.status in ({"FILLED", "CANCELED", "REJECTED", "EXPIRED"} if flatten else {"CANCELED", "REJECTED", "EXPIRED"})
                 and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} ==
                     (set() if previous.action == "OPEN" else {previous.order_group_id}),
@@ -471,6 +485,10 @@ def reconcile_protection(details, orders, account, *, now):
         reasons.add("RESIDUAL_RECONCILIATION_REQUIRED")
     elif unresolved:
         status = "RECOVERING"
+    elif (not nonzero and details.active_close_intent_id is None
+            and now < utc_datetime(spec.entry_policy.entry_deadline)
+            and any(item.order_group.action == "OPEN" and item.reprice_request is not None for item in orders.groups)):
+        status = "PREPARED"
     elif not nonzero and (orders.lots or any(leg.signed_contracts for leg in state.actual_legs)
             or (orders.groups and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
                 for item in orders.groups))):

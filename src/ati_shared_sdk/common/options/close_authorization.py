@@ -57,6 +57,8 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     spec, state = details.spec, details.session
     orders, account, market = details.orders_evidence, details.account_evidence, details.market_evidence
     replacement = details.replacement_receipt
+    if replacement is not None and replacement.request.purpose == "OPEN_REPLACE":
+        replacement = None
     previous_id = replacement.request.order_group_id if replacement is not None else None
     residual = replacement is not None and replacement.request.purpose == "FLATTEN"
     market = market_override or market
