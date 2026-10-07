@@ -6,7 +6,7 @@ from typing import Literal
 
 from algo_trader_broker_sdk.options import option_from_payload
 from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator, model_serializer
 
 from .account_client import AccountEvidenceSnapshot
 from .account_evidence import EvidenceModel, Hash, Identifier
@@ -17,6 +17,7 @@ from .errors import require
 from .market import OptionMarketEvidence
 from .market_calendar import OptionMarketCalendarEvidence
 from .models import ExecutionTarget, OptionExecutionSpec
+from .reprice import OptionEntryReplacementTerms
 from .semantics import P0_STRUCTURES, structure_family
 
 
@@ -64,6 +65,14 @@ class OptionEntryRequest(EvidenceModel):
     order_group_id: Identifier
     intent_id: Identifier
     spec: OptionExecutionSpec
+    replacement: OptionEntryReplacementTerms | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_initial_entry(self, handler):
+        wire = handler(self)
+        if self.replacement is None:
+            wire.pop("replacement", None)
+        return wire
 
     @model_validator(mode="after")
     def scope(self):
@@ -137,7 +146,17 @@ def assess_entry(request, account, market, calendar, policy, *, now):
     quoted = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY", max_age_ms=spec.entry_policy.max_quote_age_ms,
         max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}))
     require(quoted.value is not None and not quoted.reasons, "ENTRY_QUOTE_INVALID", "Entry prices are not executable.")
-    price = decimal_value(spec.order_policy.entry_signed_limit)
+    terms = request.replacement
+    price = decimal_value(terms.signed_limit if terms else spec.order_policy.entry_signed_limit)
+    risk_price = decimal_value(terms.conservative_price) if terms else price
+    if terms is not None:
+        with localcontext() as context:
+            context.prec = 160
+            require(terms.remaining_groups <= spec.groups and terms.opening_attempts <= spec.order_policy.max_attempts
+                    and price <= decimal_value(spec.order_policy.entry_signed_limit) + decimal_value(spec.order_policy.max_adverse_slippage)
+                    and decimal_value(terms.prior_fee_bound_cash) >= 0
+                    and risk_price >= max(price, decimal_value(spec.order_policy.entry_signed_limit)),
+                    "PRICE_POLICY_EXCEEDED", "Replacement assessment must cover the whole confirmed round and original bounds.")
     require(quoted.value <= price, "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the confirmed signed limit.")
     require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Entry needs certified native routing evidence.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
@@ -158,11 +177,13 @@ def assess_entry(request, account, market, calendar, policy, *, now):
             "GREEKS_LIMIT_EXCEEDED", "Actual contract quantities exceed confirmed Greek limits.")
     with localcontext() as context:
         context.prec = 160
-        fees = decimal_value(policy.opening_fee_cash) + decimal_value(policy.closing_fee_cash)
-        payoff = expiry_risk(spec.legs, entry_signed_price=spec.order_policy.entry_signed_limit, groups=spec.groups,
+        fees = decimal_value(policy.opening_fee_cash) * (terms.opening_attempts if terms else 1) + decimal_value(policy.closing_fee_cash)
+        if terms:
+            fees = max(fees, decimal_value(terms.prior_fee_bound_cash) + decimal_value(policy.opening_fee_cash))
+        payoff = expiry_risk(spec.legs, entry_signed_price=decimal_string(risk_price), groups=spec.groups,
             total_fee_bound_cash=decimal_string(fees))
         require(not payoff.unbounded and payoff.max_loss_cash is not None, "UNBOUNDED_RISK", "Opening risk must be bounded.")
-        cashflow = -price * spec.groups * spec.legs[0].contract.multiplier
+        cashflow = -risk_price * spec.groups * spec.legs[0].contract.multiplier
         cash = max(decimal_value(policy.required_cash_bound), max(0, -cashflow) + decimal_value(policy.assignment_cash_requirement) + fees)
         bp = max(decimal_value(policy.required_buying_power_bound), payoff.max_loss_cash)
         incremental = max(decimal_value(policy.incremental_risk_cash_bound), payoff.max_loss_cash)
