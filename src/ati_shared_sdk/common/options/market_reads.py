@@ -1,0 +1,75 @@
+"""Typed Local market reads and existing Runner quote lease forwarding."""
+
+from algo_trader_broker_sdk import dataclass_to_payload, BrokerContractError
+from algo_trader_broker_sdk.options import (
+    OptionScope, OptionContractQuery, ContractPage, QualificationRequest, QualificationBatch,
+    OptionHistoryRequest, OptionHistoryPage, option_from_payload,
+)
+from algo_trader_broker_sdk.options_capabilities import OptionCapabilities
+from ..broker.options_validation import scope_of, validate_read_response
+from .account_evidence import EvidenceModel, account_key
+from .errors import OptionDomainError, require
+from .models import ExecutionTarget
+
+
+class OptionMarketRead(EvidenceModel):
+    context: ExecutionTarget
+    payload: dict
+
+    def parse(self, request_type):
+        try:
+            request = option_from_payload(request_type, self.payload)
+        except BrokerContractError as exc:
+            raise OptionDomainError("MARKET_REQUEST_INVALID", "A typed option market payload is required.") from exc
+        require(scope_of(request) == market_scope(self.context), "EXECUTION_TARGET_CHANGED",
+                "Market payload differs from its full execution context.")
+        return request
+
+
+def market_scope(target):
+    return OptionScope(protocol_version="options/1.0", execution_target=account_key(target),
+        profile_id=target.profile_id, expected_generation=target.expected_generation,
+        account=target.account_id, environment=target.environment.lower())
+
+
+class OptionMarketReadsClient:
+    async def _market_read(self, path, context, request, request_type, response_type):
+        require(type(request) is request_type, "MARKET_REQUEST_INVALID", "Use the operation's exact typed request.")
+        body = OptionMarketRead(context=context, payload=dataclass_to_payload(request))
+        request = body.parse(request_type)
+        raw = await self._response("/internal/options/v1" + path, context, body.model_dump(mode="json"))
+        try:
+            result = option_from_payload(response_type, raw)
+            validate_read_response(request, result)
+        except BrokerContractError as exc:
+            raise OptionDomainError("MARKET_RESPONSE_INVALID", "Invalid typed market response.", status=502) from exc
+        return result
+
+    async def capabilities(self, context):
+        return await self._market_read("/capabilities", context, market_scope(context), OptionScope, OptionCapabilities)
+
+    async def contracts(self, context, request):
+        return await self._market_read("/contracts/query", context, request, OptionContractQuery, ContractPage)
+
+    async def resolve(self, context, request):
+        return await self._market_read("/contracts/resolve", context, request, QualificationRequest, QualificationBatch)
+
+    async def history(self, context, request):
+        return await self._market_read("/history", context, request, OptionHistoryRequest, OptionHistoryPage)
+
+    async def stream_quotes(self, context, request, *, pubsub):
+        from ..broker.option_stream_client import open_quotes
+        return await open_quotes(_MarketQuoteTransport(self, context, pubsub), request)
+
+
+class _MarketQuoteTransport:
+    """Reuse the existing listener, envelope validation, heartbeat and stop."""
+    def __init__(self, client, context, pubsub):
+        self.client, self.context, self._pubsub = client, context, pubsub
+
+    async def _options_http(self, path, payload, *, expected_status=200):
+        from algo_trader_broker_sdk.options import QuoteSubscription, OptionQuoteLeaseControl
+        body = OptionMarketRead(context=self.context, payload=payload)
+        body.parse(QuoteSubscription if path == "/quotes/subscriptions" else OptionQuoteLeaseControl)
+        return await self.client._response("/internal/options/v1" + path, self.context,
+            body.model_dump(mode="json"), expected_status=expected_status)
