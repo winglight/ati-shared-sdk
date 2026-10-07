@@ -44,7 +44,7 @@ class OptionUnsentCancellation(EvidenceModel):
     kind: Literal["NOT_SENT"] = "NOT_SENT"
     request: OptionCancelRequest
     original: OptionOrderGroupCommand
-    issuer: Literal["options", "risk"]
+    issuer: Literal["options", "risk", "EMERGENCY"]
     guardian_instance_id: Identifier
     guardian_epoch: int = Field(ge=1)
     canceled_at: str
@@ -52,7 +52,7 @@ class OptionUnsentCancellation(EvidenceModel):
     @model_validator(mode="after")
     def scope(self):
         require(self.request.context == self.original.order_group.execution_target
-                and (self.issuer == "risk" or self.original.order_group.action == "OPEN"),
+                and (self.issuer in {"risk", "EMERGENCY"} or self.original.order_group.action == "OPEN"),
                 "UNSENT_CANCELLATION_INVALID", "Local cancellation must retain the exact order and authorized issuer.")
         utc_datetime(self.canceled_at)
         return self
