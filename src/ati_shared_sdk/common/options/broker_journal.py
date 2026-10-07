@@ -26,6 +26,16 @@ class JournalSyncRequest(EvidenceModel):
     limit: Annotated[int, Field(ge=1, le=100)]
 
 
+class JournalSyncReceipt(EvidenceModel):
+    context: ExecutionTarget
+    consumed_sequence: Sequence
+    observed_runner_head: Sequence
+    has_more: bool
+    replayed_receipts: Sequence
+    unresolved_receipts: Sequence
+    replay_sequence: Sequence
+
+
 class RawBrokerReceipt(EvidenceModel):
     receipt_id: Identifier
     source: Identifier
