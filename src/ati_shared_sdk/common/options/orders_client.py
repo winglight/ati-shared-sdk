@@ -16,6 +16,26 @@ from .service_http import OptionServiceHttpClient
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
 
+    async def emergency_close(self, session_id, request):
+        from .emergency import OptionEmergencyRequest, OptionEmergencyState
+        request = OptionEmergencyRequest.model_validate(request.model_dump(mode="json"))
+        result = OptionEmergencyState.model_validate(await self._response(
+            "/internal/options/v1/order-groups/protection-leases/" + quote(session_id, safe="") + "/emergency-close",
+            request.context, request.model_dump(mode="json"), expected_status=202))
+        require(result.request == request and result.lease.protection_session_id == session_id,
+                "EMERGENCY_SCOPE_CONFLICT", "Orders accepted another emergency request.")
+        return result
+
+    async def emergency_status(self, session_id, target):
+        from .emergency import OptionEmergencyState
+        wire = await self._response(
+            "/internal/options/v1/order-groups/protection-leases/" + quote(session_id, safe="") + "/emergency-status",
+            target, {"context": target.model_dump(mode="json")})
+        result = OptionEmergencyState.model_validate(wire) if wire is not None else None
+        require(result is None or (result.request.context == target and result.lease.protection_session_id == session_id),
+                "EMERGENCY_SCOPE_CONFLICT", "Orders returned another emergency scope.")
+        return result
+
     async def recoveries(self, target):
         from .recovery import OptionRecoveryPage
         result = OptionRecoveryPage.model_validate(await self._response(
