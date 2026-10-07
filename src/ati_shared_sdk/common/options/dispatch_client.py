@@ -32,6 +32,10 @@ class OrdersDispatchClient(DispatchAuthorityClient):
     authority = "ORDERS"
     path = "/internal/exposure/v1/orders/authorize"
 
+    async def authorize_option(self, command):
+        from .option_dispatch import OptionDispatchAuthorityClient
+        return await OptionDispatchAuthorityClient.authorize_option(self, command)
+
 
 class RiskDispatchClient(DispatchAuthorityClient):
     authority = "RISK"
