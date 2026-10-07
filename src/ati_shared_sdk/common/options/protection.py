@@ -8,6 +8,7 @@ from decimal import Decimal, localcontext
 
 from .account_evidence import EvidenceModel, Hash, Identifier, OrdersOwnershipEvidence, Quantity, account_key
 from .account_client import AccountEvidenceSnapshot
+from .cancel import OptionUnsentCancellation
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .economics import split_inventory
 from .economics import quote_value, signed_net
@@ -164,7 +165,28 @@ class ProtectionTerminalGroup(EvidenceModel):
     group_id: Identifier
     status: Literal["FILLED", "CANCELED", "REJECTED", "EXPIRED"]
     effective_at: str
-    raw_receipt_id: Identifier
+    raw_receipt_id: Identifier | None = None
+    unsent_cancellation: OptionUnsentCancellation | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_native_wire(self, handler):
+        wire = handler(self)
+        if self.unsent_cancellation is None:
+            wire.pop("unsent_cancellation", None)
+        if self.raw_receipt_id is None:
+            wire.pop("raw_receipt_id", None)
+        return wire
+
+    @model_validator(mode="after")
+    def terminal_source(self):
+        require((self.raw_receipt_id is None) != (self.unsent_cancellation is None),
+                "TERMINAL_EVIDENCE_INVALID", "Terminal evidence needs exactly one native fact or local no-send proof.")
+        if self.unsent_cancellation is not None:
+            proof = self.unsent_cancellation
+            require((self.group_id, self.status, self.effective_at) ==
+                    (proof.original.order_group.order_group_id, "CANCELED", proof.canceled_at),
+                    "UNSENT_CANCELLATION_INVALID", "Local terminal identity differs from its no-send proof.")
+        return self
 
 
 class ProtectionTerminalReceipt(EvidenceModel):
@@ -399,7 +421,9 @@ def reconcile_protection(details, orders, account, *, now):
         reasons.add("RESIDUAL_RECONCILIATION_REQUIRED")
     elif unresolved:
         status = "RECOVERING"
-    elif not nonzero and (orders.lots or any(leg.signed_contracts for leg in state.actual_legs)):
+    elif not nonzero and (orders.lots or any(leg.signed_contracts for leg in state.actual_legs)
+            or (orders.groups and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
+                for item in orders.groups))):
         status = "FLAT_PENDING_RECONCILE"
         reasons.add("TERMINAL_RECONCILIATION_REQUIRED")
     elif active:
