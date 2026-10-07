@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from .account_evidence import OrdersOwnershipEvidence, account_key
 from .broker_journal import JournalSyncRequest, JournalSyncReceipt
 from .errors import OptionDomainError, require
-from .models import ExecutionTarget
+from .models import CommandAccepted, ExecutionTarget, OptionOrderGroupCommand
 from .orders_control import WriterLease, WriterLeaseClaim, WriterLeaseRenew
 from .protection import ProtectionOrdersEvidence, ProtectionOrdersQuery
 from .service_http import OptionServiceHttpClient
@@ -15,6 +15,14 @@ from .service_http import OptionServiceHttpClient
 
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
+
+    async def submit_group(self, command: OptionOrderGroupCommand) -> CommandAccepted:
+        command = OptionOrderGroupCommand.model_validate(command.model_dump(mode="json"))
+        result = CommandAccepted.model_validate(await self._response("/internal/options/v1/order-groups",
+            command.order_group.execution_target, command.model_dump(mode="json"), expected_status=202))
+        require((result.command_id, result.resource_id) == (command.order_group.command_id, command.order_group.order_group_id),
+                "ORDERS_CONTROL_RESPONSE_INVALID", "Orders accepted another command.")
+        return result
 
     async def sync_events(self, target: ExecutionTarget) -> JournalSyncReceipt:
         request = JournalSyncRequest(context=target, limit=100)
