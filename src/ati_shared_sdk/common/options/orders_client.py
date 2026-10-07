@@ -5,14 +5,34 @@ from urllib.parse import quote
 from pydantic import ValidationError
 
 from .account_evidence import OrdersOwnershipEvidence, account_key
+from .broker_journal import JournalSyncRequest, JournalSyncReceipt
 from .errors import OptionDomainError, require
 from .models import ExecutionTarget
 from .orders_control import WriterLease, WriterLeaseClaim, WriterLeaseRenew
+from .protection import ProtectionOrdersEvidence, ProtectionOrdersQuery
 from .service_http import OptionServiceHttpClient
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
+
+    async def sync_events(self, target: ExecutionTarget) -> JournalSyncReceipt:
+        request = JournalSyncRequest(context=target, limit=100)
+        result = JournalSyncReceipt.model_validate(await self._response(
+            "/internal/options/v1/order-groups/broker-events/sync", target, request.model_dump(mode="json")))
+        require(result.context == target, "EXECUTION_TARGET_CHANGED", "Orders returned another event collection scope.")
+        return result
+
+    async def protection_snapshot(self, request: ProtectionOrdersQuery) -> ProtectionOrdersEvidence:
+        checked = ProtectionOrdersQuery.model_validate(request.model_dump(mode="json"))
+        payload = await self._response("/internal/options/v1/order-groups/protection-snapshot", checked.context,
+                                       checked.model_dump(mode="json"))
+        try:
+            result = ProtectionOrdersEvidence.model_validate(payload)
+            require(result.query == checked, "PROTECTION_SCOPE_CONFLICT", "Orders returned another protection scope.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("ORDERS_CONTROL_RESPONSE_INVALID", "Orders protection evidence is invalid.", status=502) from exc
+        return result
 
     async def _request(self, session_id, target, operation=None, request=None):
         require(type(session_id) is str and 0 < len(session_id) <= 128 and session_id == session_id.strip(),
