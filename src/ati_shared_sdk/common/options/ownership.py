@@ -47,7 +47,8 @@ class OwnershipProjection:
 
 def project_owned_lots(target: ExecutionTarget, groups: Mapping[str, OrderGroup], fills: Sequence[Fill], *,
                        allocations: Mapping[str, Sequence[ClosingLotAllocation]],
-                       released_groups: frozenset[str] = frozenset()) -> OwnershipProjection:
+                       released_groups: frozenset[str] = frozenset(),
+                       released_consumed: Mapping[tuple[str, str], int] | None = None) -> OwnershipProjection:
     result = OwnershipProjection()
     require(len({fill.fill_id for fill in fills}) == len(fills), "FILL_IDENTITY_CONFLICT", "Ownership needs one current revision per fill.")
     require(len({(fill.source, fill.broker_execution_id, fill.contract_id) for fill in fills}) == len(fills),
@@ -98,7 +99,7 @@ def project_owned_lots(target: ExecutionTarget, groups: Mapping[str, OrderGroup]
                 lot.closed_contracts += consumed
                 if group_id not in released_groups:
                     lot.reserved_contracts += max(0, allocation.contracts - consumed)
-                elif consumed:
+                elif consumed != (released_consumed or {}).get((group_id, lot.lot_id), 0):
                     result.reasons.add("EXECUTION_AFTER_ALLOCATION_RELEASE")
     by_contract = {}
     for lot in result.lots.values():

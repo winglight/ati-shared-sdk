@@ -9,12 +9,20 @@ from .broker_journal import JournalSyncRequest, JournalSyncReceipt
 from .errors import OptionDomainError, require
 from .models import CommandAccepted, ExecutionTarget, OptionOrderGroupCommand
 from .orders_control import WriterLease, WriterLeaseClaim, WriterLeaseRenew
-from .protection import ProtectionOrdersEvidence, ProtectionOrdersQuery, ProtectionTerminalRequest, ProtectionTerminalReceipt
+from .protection import ProtectionOrdersEvidence, ProtectionOrdersQuery, ProtectionTerminalRequest, ProtectionTerminalReceipt, ProtectionReplacementRequest, ProtectionReplacementReceipt
 from .service_http import OptionServiceHttpClient
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
+
+    async def reconcile_replacement(self, request: ProtectionReplacementRequest) -> ProtectionReplacementReceipt:
+        request = ProtectionReplacementRequest.model_validate(request.model_dump(mode="json"))
+        result = ProtectionReplacementReceipt.model_validate(await self._response(
+            "/internal/options/v1/order-groups/replacement-reconciliation", request.query.context, request.model_dump(mode="json")))
+        require(result.request.query == request.query and result.request.order_group_id == request.order_group_id,
+                "REPLACEMENT_SCOPE_CONFLICT", "Orders reconciled another prior group.")
+        return result
 
     async def reconcile_protection(self, request: ProtectionTerminalRequest) -> ProtectionTerminalReceipt:
         request = ProtectionTerminalRequest.model_validate(request.model_dump(mode="json"))

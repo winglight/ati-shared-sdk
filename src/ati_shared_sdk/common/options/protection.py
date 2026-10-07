@@ -55,6 +55,14 @@ class ProtectionGroupEvidence(EvidenceModel):
     resource_version: Epoch
     active_close: bool
     progress_reasons: list[Identifier]
+    dispatch_attempted: bool = False
+
+    @model_serializer(mode="wrap")
+    def preserve_earlier_wire(self, handler):
+        wire = handler(self)
+        if not self.dispatch_attempted:
+            wire.pop("dispatch_attempted", None)
+        return wire
 
 
 class ProtectionLotEvidence(EvidenceModel):
@@ -130,7 +138,7 @@ class ProtectionTerminalRequest(EvidenceModel):
     guardian_epoch: Epoch
 
 
-def require_terminal_flat(orders, account, *, now):
+def require_terminal_orders(orders, account, *, now):
     """Terminal financial quantities and independent, complete broker evidence."""
     require(orders.ownership.complete and not orders.ownership.unresolved_order_refs
             and 0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
@@ -138,14 +146,18 @@ def require_terminal_flat(orders, account, *, now):
     require(bool(orders.groups) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
             and not item.progress_reasons for item in orders.groups),
             "TERMINAL_ORDERS_UNRESOLVED", "Every group must have reached its reconciled terminal state.")
-    require(all(lot.signed_remaining_contracts == 0 and lot.reserved_close_contracts == 0 for lot in orders.lots),
-            "TERMINAL_EXPOSURE_REMAINS", "Actual owned lots or closing allocations remain.")
     require(account.observation.execution_target == orders.query.context and account.complete,
             "ACCOUNT_RECONCILIATION_REQUIRED", "Independent Account evidence must confirm reconciliation.")
     account.require_fresh(now)
     require({lot.lot_id: lot for lot in account.ownership.lots} == {lot.lot_id: lot for lot in orders.ownership.lots}
             and set(account.ownership.owned_order_refs) == set(orders.ownership.owned_order_refs),
             "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders must agree on current ownership.")
+
+
+def require_terminal_flat(orders, account, *, now):
+    require_terminal_orders(orders, account, now=now)
+    require(all(lot.signed_remaining_contracts == 0 and lot.reserved_close_contracts == 0 for lot in orders.lots),
+            "TERMINAL_EXPOSURE_REMAINS", "Actual owned lots or closing allocations remain.")
 
 
 class ProtectionTerminalGroup(EvidenceModel):
@@ -176,6 +188,61 @@ class ProtectionTerminalReceipt(EvidenceModel):
         return self
 
 
+class ProtectionReplacementRequest(ProtectionTerminalRequest):
+    order_group_id: Identifier
+
+
+class ReleasedCloseAllocation(EvidenceModel):
+    lot_id: Identifier
+    leg_id: Identifier
+    contracts: int = Field(ge=1)
+    consumed_contracts: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def quantities(self):
+        require(self.consumed_contracts <= self.contracts, "CLOSE_QUANTITY_EXCEEDED", "An overfill cannot authorize replacement.")
+        return self
+
+
+class ProtectionReplacementReceipt(EvidenceModel):
+    request: ProtectionReplacementRequest
+    orders: ProtectionOrdersEvidence
+    account: AccountEvidenceSnapshot
+    terminal_groups: list[ProtectionTerminalGroup]
+    allocations: list[ReleasedCloseAllocation]
+    checked_at: str
+    receipt_hash: Hash
+
+    @property
+    def previous_group(self):
+        return next(item.order_group for item in self.orders.groups if item.order_group.order_group_id == self.request.order_group_id)
+
+    @property
+    def remaining_groups(self):
+        return min(sum(item.contracts - item.consumed_contracts for item in self.allocations if item.leg_id == leg.leg_id) // leg.ratio_qty
+            for leg in self.previous_group.legs)
+
+    @model_validator(mode="after")
+    def verify(self):
+        require(self.request.query == self.orders.query and any(item.order_group.order_group_id == self.request.order_group_id
+                for item in self.orders.groups), "REPLACEMENT_SCOPE_CONFLICT", "Replacement proof belongs to another order group.")
+        require_terminal_orders(self.orders, self.account, now=utc_datetime(self.checked_at))
+        previous = self.previous_group
+        require(previous.action == "CLOSE" and previous.status in {"CANCELED", "REJECTED", "EXPIRED"}
+                and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} == {previous.order_group_id},
+                "REPLACEMENT_NOT_READY", "The terminal prior close must still own this session's slot.")
+        require([item.group_id for item in self.terminal_groups] == sorted({item.order_group.order_group_id for item in self.orders.groups})
+                and all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
+                "BROKER_TERMINAL_REQUIRED", "Every prior native order must be terminal before the Account observation.")
+        require(len({item.lot_id for item in self.allocations}) == len(self.allocations)
+                and {item.leg_id for item in self.allocations} == {leg.leg_id for leg in previous.legs}
+                and all(sum(item.contracts for item in self.allocations if item.leg_id == leg.leg_id) == previous.groups * leg.ratio_qty
+                    for leg in previous.legs), "ALLOCATION_AUTHORITY_CONFLICT", "Released allocations differ from the original close quantities.")
+        require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
+                "REPLACEMENT_EVIDENCE_INVALID", "Replacement receipt contents changed.")
+        return self
+
+
 class ProtectionDetails(EvidenceModel):
     session: ProtectionSession
     spec: OptionExecutionSpec
@@ -192,6 +259,7 @@ class ProtectionDetails(EvidenceModel):
     close_authorization: ProtectionCloseAuthorization | None = None
     entry_authorization: ProtectionEntryAuthorization | None = None
     terminal_receipt: ProtectionTerminalReceipt | None = None
+    replacement_receipt: ProtectionReplacementReceipt | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
@@ -200,6 +268,8 @@ class ProtectionDetails(EvidenceModel):
             wire.pop("entry_authorization", None)
         if self.terminal_receipt is None:
             wire.pop("terminal_receipt", None)
+        if self.replacement_receipt is None:
+            wire.pop("replacement_receipt", None)
         return wire
 
 
