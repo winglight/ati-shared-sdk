@@ -3,14 +3,18 @@
 from typing import Literal
 from urllib.parse import quote
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator, model_serializer
+from decimal import Decimal, localcontext
 
 from .account_evidence import EvidenceModel, Hash, Identifier, OrdersOwnershipEvidence, Quantity, account_key
 from .account_client import AccountEvidenceSnapshot
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .economics import split_inventory
+from .economics import quote_value, signed_net
+from .exit_evaluator import ExitState, evaluate_exit
+from .market import OptionMarketEvidence
 from .errors import OptionDomainError, require
-from .models import ExecutionTarget, OptionExecutionSpec, OrderGroup, ProtectionSession
+from .models import ExecutionTarget, Fill, OptionExecutionSpec, OrderGroup, ProtectionSession
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 
@@ -67,6 +71,14 @@ class ProtectionOrdersEvidence(EvidenceModel):
     groups: list[ProtectionGroupEvidence] = Field(max_length=10000)
     lots: list[ProtectionLotEvidence] = Field(max_length=10000)
     checkpoint: Hash
+    opening_fills: list[Fill] = Field(default_factory=list, max_length=10000)
+
+    @model_serializer(mode="wrap")
+    def preserve_earlier_snapshot(self, handler):
+        wire = handler(self)
+        if not self.opening_fills:
+            wire.pop("opening_fills", None)
+        return wire
 
     @model_validator(mode="after")
     def check_scope(self):
@@ -80,6 +92,14 @@ class ProtectionOrdersEvidence(EvidenceModel):
                     (group.basket_id, group.round_id, group.plan_hash, group.protection_session_id) ==
                     (query.basket_id, query.round_id, query.plan_hash, query.protection_session_id),
                     "PROTECTION_SCOPE_CONFLICT", "Orders group differs from the frozen protection scope.")
+        groups = {item.order_group.order_group_id: item.order_group for item in self.groups}
+        require(len({fill.fill_id for fill in self.opening_fills}) == len(self.opening_fills),
+                "FILL_IDENTITY_CONFLICT", "Opening premium requires current unique fill revisions.")
+        for fill in self.opening_fills:
+            group = groups.get(fill.order_group_id)
+            require(group is not None and group.action == "OPEN" and any(
+                (leg.leg_id, leg.contract_id, leg.side) == (fill.leg_id, fill.contract_id, fill.side) for leg in group.legs),
+                "FILL_IDENTITY_CONFLICT", "Opening premium fill differs from its original group.")
         selected = {lot.lot_id: lot for lot in self.ownership.lots if (lot.basket_id, lot.round_id) == (query.basket_id, query.round_id)}
         require(set(selected) == {lot.lot_id for lot in self.lots} and all(
             (selected[lot.lot_id].contract_id, selected[lot.lot_id].signed_remaining_contracts) ==
@@ -88,6 +108,18 @@ class ProtectionOrdersEvidence(EvidenceModel):
         require(self.checkpoint == digest(self.model_dump(mode="json", exclude={"checkpoint"})),
                 "PROTECTION_EVIDENCE_INVALID", "Protection snapshot contents changed.")
         return self
+
+
+class ProtectionEvaluation(EvidenceModel):
+    evaluated_at: str
+    action: Literal["HOLD", "CLOSE", "REDUCE_RESIDUAL", "RECONCILE"]
+    reason: str | None
+    liquidation_value: str | None
+    entry_signed_premium: str | None
+    market_snapshot_hash: Hash | None
+    orders_checkpoint: Identifier
+    account_checkpoint: Identifier
+    quality_reasons: list[str]
 
 
 class ProtectionDetails(EvidenceModel):
@@ -100,6 +132,82 @@ class ProtectionDetails(EvidenceModel):
     requested_groups: Epoch | None
     orders_evidence: ProtectionOrdersEvidence | None = None
     account_evidence: AccountEvidenceSnapshot | None = None
+    market_evidence: OptionMarketEvidence | None = None
+    last_evaluation: ProtectionEvaluation | None = None
+    trailing_active: bool = False
+
+
+def opening_premium(spec, orders):
+    if orders is None:
+        return None
+    quantities = {leg.leg_id: 0 for leg in spec.legs}
+    cash = {leg.leg_id: Decimal(0) for leg in spec.legs}
+    with localcontext() as context:
+        context.prec = 160
+        for fill in orders.opening_fills:
+            if not fill.is_bust:
+                quantities[fill.leg_id] += fill.contracts
+                cash[fill.leg_id] += decimal_value(fill.price) * fill.contracts
+        prices = {}
+        for leg in spec.legs:
+            if not quantities[leg.leg_id]:
+                return None
+            try:
+                prices[leg.contract.contract_id] = decimal_string(cash[leg.leg_id] / quantities[leg.leg_id])
+            except OptionDomainError:
+                return None  # An unrepresentable average is unknown, never rounded.
+        return decimal_string(signed_net(spec.legs, prices))
+
+
+def evaluate_protection(details, market, *, now, global_halt=False):
+    spec, state = details.spec, details.session
+    value, reasons = None, []
+    if market is not None:
+        require(market.query.context == state.execution_target and market.query.legs == spec.legs and
+                market.query.bindings == spec.bindings and market.query.purpose == "PROTECTION",
+                "PROTECTION_SCOPE_CONFLICT", "Market evidence differs from the frozen protection plan.")
+        reasons.extend(market.quality_reasons)
+        if not market.executable or now >= utc_datetime(market.expires_at):
+            reasons.append("MARKET_DATA_UNAVAILABLE")
+        else:
+            priced = quote_value(spec.legs, market.quotes, now=now, purpose="LIQUIDATION",
+                max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
+                allowed_sources=frozenset({(state.execution_target.broker, market.feed)}))
+            reasons.extend(priced.reasons)
+            if priced.value is not None:
+                value = decimal_string(priced.value)
+    else:
+        reasons.append("MARKET_DATA_UNAVAILABLE")
+    if details.account_evidence is None:
+        value = None
+        reasons.append("ACCOUNT_EVIDENCE_UNAVAILABLE")
+    else:
+        try:
+            details.account_evidence.require_fresh(now)
+            require(details.account_evidence.capabilities.data_entitlement == "ALLOWED", "DATA_ENTITLEMENT_DENIED", "Current account data permission is required.")
+        except OptionDomainError as exc:
+            value = None
+            reasons.append(exc.code)
+    premium = opening_premium(spec, details.orders_evidence)
+    residual = bool(split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs}).residual)
+    residual |= "DELIVERY_REVIEW" in details.health_reasons
+    if not any(leg.signed_contracts for leg in state.actual_legs):
+        value = None
+        reasons.append("NO_MATCHED_EXPOSURE")
+    exit_state = ExitState(decimal_value(state.effective_stop_value),
+        decimal_value(state.highwater_value) if state.highwater_value is not None else None, details.trailing_active)
+    # Missing actual entry premium only suspends trailing advancement, not a
+    # confirmed static stop, take-profit, deadline or manual/emergency close.
+    policy = spec.exit_policy
+    if policy.trailing_enabled and premium is None:
+        reasons.append("ENTRY_PREMIUM_UNKNOWN")
+        policy = type(policy).model_validate({**policy.model_dump(mode="json"), "trailing_enabled": False,
+            "trailing_activation_profit": None, "trailing_distance": None})
+    decision = evaluate_exit(policy, exit_state, now=now, liquidation_value=value,
+        actual_entry_signed_premium=premium, residual_exposure=residual,
+        emergency_reason="GLOBAL_HALT" if global_halt else None,
+        manual_close=details.close_reason == "USER")
+    return decision, value, premium, sorted(set(reasons))
 
 
 def reconcile_protection(details, orders, account, *, now):
