@@ -1,7 +1,7 @@
 from dataclasses import replace
 
 from algo_trader_broker_sdk.options import OptionScope
-from algo_trader_broker_sdk.options_events import OptionNativeExecution, OptionNativeInterpretation, OptionNativeLeg
+from algo_trader_broker_sdk.options_events import OptionExecutionRevision, OptionNativeExecution, OptionNativeFee, OptionNativeInterpretation, OptionNativeLeg
 from ati_shared_sdk.common.broker.options_events import native_event_facts
 
 
@@ -20,6 +20,14 @@ def test_conversion_preserves_native_identity_and_never_generates_parent_cash_or
     assert execution.broker_execution_id == "full::id" and execution.contracts == 2 and execution.price == "1.123456789012"
     assert execution.correlation.broker_order_id == "child" and execution.leg_id is None
     assert native_event_facts(replace(value, scope=replace(value.scope, profile_id="other", expected_generation=9))) == batch
+    revised = replace(value, session_key="IBKR_PERM_ID", executions=(replace(value.executions[0],
+        execution_id="0001.abc.01.02", revision=OptionExecutionRevision("IB_EXECUTION_ID", "0001.abc.01.01", 2)),),
+        fees=(OptionNativeFee("child", "0001.abc.01.02", "0.6", "USD", value.effective_at,
+              OptionExecutionRevision("IB_EXECUTION_ID", "0001.abc.01.01", 2)),))
+    corrected = native_event_facts(revised).facts
+    assert [(fact.broker_execution_id, fact.revision) for fact in corrected if fact.kind in {"EXECUTION", "FEE"}] == [
+        ("0001.abc.01.01", 2), ("0001.abc.01.01", 2)]
+    assert next(fact for fact in corrected if fact.kind == "FEE").status == "PROVISIONAL"
 
 
 def test_single_order_links_once_and_child_only_execution_uses_native_correlation():
