@@ -1,0 +1,96 @@
+"""Typed Orders-to-Risk admission client with scoped, immutable command receipts."""
+
+from urllib.parse import quote
+
+from pydantic import ValidationError
+
+from .canonical import decimal_value, digest, utc_datetime
+from .errors import OptionDomainError, require
+from .exposure import ExposureCommit, ExposureRelease, ExposureReserve
+from .models import ExecutionTarget, Reservation
+from .service_http import OptionServiceHttpClient
+
+
+class ExposureClient(OptionServiceHttpClient):
+    error_prefix = "EXPOSURE"
+    _base = "/internal/exposure/v1/reservations"
+
+    @classmethod
+    def _path_for(cls, reservation_id):
+        require(type(reservation_id) is str and 0 < len(reservation_id) <= 128 and reservation_id == reservation_id.strip(),
+                "EXPOSURE_REQUEST_INVALID", "A bounded reservation ID is required.")
+        return cls._base + "/" + quote(reservation_id, safe="")
+
+    @staticmethod
+    def _checked(payload, target, reservation_id=None):
+        result = Reservation.model_validate(payload)
+        require(result.execution_target == target and (reservation_id is None or result.reservation_id == reservation_id),
+                "EXECUTION_TARGET_CHANGED", "Risk returned another reservation context.")
+        require(decimal_value(result.held_bp_cash) >= decimal_value(result.remaining_bp_cash) >= 0 and decimal_value(result.held_risk_cash) >= 0,
+                "EXPOSURE_RECEIPT_CONFLICT", "Reservation has inconsistent financial amounts.")
+        if result.status == "HELD":
+            require(result.expires_at is not None and utc_datetime(result.expires_at) > utc_datetime(result.created_at) and
+                    result.bound_order_group_id is None and result.bound_legacy_order_id is None,
+                    "EXPOSURE_RECEIPT_CONFLICT", "Held reservation has no order binding and requires bounded validity.")
+        if result.status in {"COMMITTED", "REFLECTED"}:
+            bound, other = ((result.bound_order_group_id, result.bound_legacy_order_id) if result.owner_domain == "OPTIONS"
+                            else (result.bound_legacy_order_id, result.bound_order_group_id))
+            require(bound is not None and other is None and result.expires_at is None and result.resource_version >= 2,
+                    "EXPOSURE_RECEIPT_CONFLICT", "Committed reservation requires a unique order binding.")
+        if result.status in {"REFLECTED", "RELEASED", "EXPIRED"}:
+            require(decimal_value(result.remaining_bp_cash) == 0, "EXPOSURE_RECEIPT_CONFLICT", "Final or reflected reservation cannot retain buying power.")
+        return result
+
+    @staticmethod
+    def _invalid():
+        return OptionDomainError("EXPOSURE_RESPONSE_INVALID", "Risk returned an invalid or mismatched reservation receipt.", status=502)
+
+    async def reserve(self, request: ExposureReserve) -> Reservation:
+        checked = ExposureReserve.model_validate(request.model_dump(mode="json"))
+        claim, target = checked.claim, checked.claim.execution_target
+        payload = await self._response(self._base, target, checked.model_dump(mode="json"))
+        try:
+            result = self._checked(payload, target)
+            require((result.command_id, result.owner_domain, result.owner_id, result.claim_hash, result.account_checkpoint) ==
+                    (claim.command_id, claim.owner_domain, claim.owner_id, digest(claim.model_dump(mode="json")), checked.account_checkpoint),
+                    "CONTENT_HASH_CONFLICT", "Risk receipt differs from the reserved claim.")
+            require(result.status == "HELD" and result.bound_order_group_id is None and result.bound_legacy_order_id is None and
+                    result.expires_at is not None and result.resource_version == 1 and
+                    utc_datetime(result.expires_at) <= utc_datetime(claim.expires_at) and
+                    decimal_value(result.held_bp_cash) == decimal_value(claim.required_buying_power) == decimal_value(result.remaining_bp_cash) and
+                    decimal_value(result.held_risk_cash) == decimal_value(claim.incremental_max_loss_cash),
+                    "EXPOSURE_RECEIPT_CONFLICT", "Reserve must return its original held receipt.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise self._invalid() from exc
+        return result
+
+    async def get(self, reservation_id: str, target: ExecutionTarget) -> Reservation:
+        target = ExecutionTarget.model_validate(target.model_dump(mode="json"))
+        payload = await self._response(self._path_for(reservation_id), target)
+        try:
+            return self._checked(payload, target, reservation_id)
+        except (ValidationError, OptionDomainError) as exc:
+            raise self._invalid() from exc
+
+    async def claim(self, reservation_id: str, request: ExposureCommit) -> Reservation:
+        checked = ExposureCommit.model_validate(request.model_dump(mode="json"))
+        payload = await self._response(self._path_for(reservation_id) + "/claim", checked.context, checked.model_dump(mode="json"))
+        try:
+            result = self._checked(payload, checked.context, reservation_id)
+            bound = result.bound_order_group_id if result.owner_domain == "OPTIONS" else result.bound_legacy_order_id
+            require(result.status in {"COMMITTED", "REFLECTED"} and bound == checked.order_id and result.expires_at is None,
+                    "EXPOSURE_RECEIPT_CONFLICT", "Risk did not bind the requested order.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise self._invalid() from exc
+        return result
+
+    async def release(self, reservation_id: str, request: ExposureRelease) -> Reservation:
+        checked = ExposureRelease.model_validate(request.model_dump(mode="json"))
+        payload = await self._response(self._path_for(reservation_id) + "/release", checked.context, checked.model_dump(mode="json"))
+        try:
+            result = self._checked(payload, checked.context, reservation_id)
+            require(result.status in {"RELEASED", "EXPIRED"} and decimal_value(result.remaining_bp_cash) == 0,
+                    "EXPOSURE_RECEIPT_CONFLICT", "Risk did not release the reservation.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise self._invalid() from exc
+        return result
