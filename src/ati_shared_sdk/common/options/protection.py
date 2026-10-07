@@ -15,7 +15,7 @@ from .economics import quote_value, signed_net
 from .exit_evaluator import ExitState, evaluate_exit
 from .market import OptionMarketEvidence
 from .errors import OptionDomainError, require
-from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, OrderGroup, ProtectionSession
+from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, OptionOrderGroupCommand, OrderGroup, ProtectionSession
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
@@ -137,14 +137,31 @@ class ProtectionTerminalRequest(EvidenceModel):
     query: ProtectionOrdersQuery
     guardian_instance_id: Identifier
     guardian_epoch: Epoch
+    unaccepted_command: OptionOrderGroupCommand | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_accepted_wire(self, handler):
+        wire = handler(self)
+        if self.unaccepted_command is None:
+            wire.pop("unaccepted_command", None)
+        return wire
+
+    @model_validator(mode="after")
+    def unaccepted_scope(self):
+        if self.unaccepted_command is not None:
+            group, query = self.unaccepted_command.order_group, self.query
+            require(group.action == "OPEN" and (group.execution_target, group.protection_session_id, group.basket_id,
+                    group.round_id, group.plan_hash) == (query.context, query.protection_session_id, query.basket_id,
+                    query.round_id, query.plan_hash), "TERMINAL_SCOPE_CONFLICT", "Unaccepted opening must belong to the exact prepared round.")
+        return self
 
 
-def require_terminal_orders(orders, account, *, now):
+def require_terminal_orders(orders, account, *, now, allow_unaccepted=False):
     """Terminal financial quantities and independent, complete broker evidence."""
     require(orders.ownership.complete and not orders.ownership.unresolved_order_refs
             and 0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
             "TERMINAL_ORDERS_UNRESOLVED", "Terminal reconciliation requires current complete Orders evidence.")
-    require(bool(orders.groups) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
+    require((bool(orders.groups) or allow_unaccepted) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
             and not item.progress_reasons for item in orders.groups),
             "TERMINAL_ORDERS_UNRESOLVED", "Every group must have reached its reconciled terminal state.")
     require(account.observation.execution_target == orders.query.context and account.complete,
@@ -155,8 +172,11 @@ def require_terminal_orders(orders, account, *, now):
             "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders must agree on current ownership.")
 
 
-def require_terminal_flat(orders, account, *, now):
-    require_terminal_orders(orders, account, now=now)
+def require_terminal_flat(orders, account, *, now, allow_unaccepted=False):
+    require_terminal_orders(orders, account, now=now, allow_unaccepted=allow_unaccepted)
+    if allow_unaccepted:
+        require(not orders.groups and not orders.lots and not orders.opening_fills,
+                "OPENING_ALREADY_ACCEPTED", "An unaccepted preparation cannot have Orders groups or executions.")
     require(all(lot.signed_remaining_contracts == 0 and lot.reserved_close_contracts == 0 for lot in orders.lots),
             "TERMINAL_EXPOSURE_REMAINS", "Actual owned lots or closing allocations remain.")
 
@@ -204,7 +224,8 @@ class ProtectionTerminalReceipt(EvidenceModel):
                 "TERMINAL_SCOPE_CONFLICT", "Broker terminal evidence must cover every group in this session.")
         require(all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
                 "ACCOUNT_SNAPSHOT_STALE", "Account must observe the broker after the terminal order events.")
-        require_terminal_flat(self.orders, self.account, now=utc_datetime(self.checked_at))
+        require_terminal_flat(self.orders, self.account, now=utc_datetime(self.checked_at),
+            allow_unaccepted=self.request.unaccepted_command is not None)
         require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
                 "TERMINAL_EVIDENCE_INVALID", "Terminal receipt contents changed.")
         return self
@@ -246,7 +267,7 @@ class ProtectionReplacementReceipt(EvidenceModel):
 
     @model_validator(mode="after")
     def verify(self):
-        require(self.request.query == self.orders.query and any(item.order_group.order_group_id == self.request.order_group_id
+        require(self.request.unaccepted_command is None and self.request.query == self.orders.query and any(item.order_group.order_group_id == self.request.order_group_id
                 for item in self.orders.groups), "REPLACEMENT_SCOPE_CONFLICT", "Replacement proof belongs to another order group.")
         require_terminal_orders(self.orders, self.account, now=utc_datetime(self.checked_at))
         previous = self.previous_group
