@@ -12,14 +12,10 @@ from .models import ContractBinding, EconomicLeg, ExecutionTarget, Quote
 from .service_http import OptionServiceHttpClient
 
 
-class OptionMarketQuery(EvidenceModel):
+class OptionMarketContracts(EvidenceModel):
     context: ExecutionTarget
     legs: list[EconomicLeg] = Field(min_length=1, max_length=4)
     bindings: list[ContractBinding] = Field(min_length=1, max_length=4)
-    purpose: Literal["ENTRY", "PROTECTION", "RESEARCH"]
-    feed: Identifier | None = None
-    max_age_ms: int = Field(ge=1, le=5000)
-    max_leg_skew_ms: int = Field(ge=0, le=5000)
 
     @model_validator(mode="after")
     def exact_bindings(self):
@@ -27,11 +23,18 @@ class OptionMarketQuery(EvidenceModel):
         require(len(legs) == len(self.legs) and len(set(legs.values())) == len(legs)
                 and len({binding.leg_id for binding in self.bindings}) == len(self.bindings)
                 and legs == {binding.leg_id: binding.contract_id for binding in self.bindings},
-                "CONTRACT_MISMATCH", "A snapshot needs one exact binding per economic leg.")
+                "CONTRACT_MISMATCH", "A market query needs one exact binding per economic leg.")
         require(all((binding.broker, binding.environment, binding.profile_id, binding.generation) ==
             (self.context.broker, self.context.environment, self.context.profile_id, self.context.expected_generation)
-            for binding in self.bindings), "EXECUTION_TARGET_CHANGED", "Snapshot bindings differ from execution context.")
+            for binding in self.bindings), "EXECUTION_TARGET_CHANGED", "Market bindings differ from execution context.")
         return self
+
+
+class OptionMarketQuery(OptionMarketContracts):
+    purpose: Literal["ENTRY", "PROTECTION", "RESEARCH"]
+    feed: Identifier | None = None
+    max_age_ms: int = Field(ge=1, le=5000)
+    max_leg_skew_ms: int = Field(ge=0, le=5000)
 
 
 class OptionMarketEvidence(EvidenceModel):
@@ -80,6 +83,14 @@ class OptionMarketEvidence(EvidenceModel):
 
 class OptionMarketClient(OptionServiceHttpClient):
     error_prefix = "OPTION_MARKET"
+
+    async def calendar(self, request):
+        from .market_calendar import OptionMarketCalendarEvidence, OptionMarketCalendarQuery
+        request = OptionMarketCalendarQuery.model_validate(request.model_dump(mode="json"))
+        result = OptionMarketCalendarEvidence.model_validate(await self._response(
+            "/internal/options/v1/calendar", request.context, request.model_dump(mode="json")))
+        require(result.query == request, "CALENDAR_RESPONSE_INVALID", "Market returned another calendar request.")
+        return result
 
     async def snapshot(self, request: OptionMarketQuery) -> OptionMarketEvidence:
         request = OptionMarketQuery.model_validate(request.model_dump(mode="json"))

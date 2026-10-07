@@ -9,6 +9,7 @@ from algo_trader_broker_sdk.options import (
 )
 from algo_trader_broker_sdk.options_capabilities import OptionCapabilities
 from algo_trader_broker_sdk.options_account import OptionAccountPermissions, OptionAccountState
+from algo_trader_broker_sdk.options_calendar import OptionCalendar
 from algo_trader_broker_sdk import dataclass_to_payload
 from ..options.account_evidence import account_key
 from ..options.canonical import digest
@@ -46,6 +47,10 @@ def validate_read_response(request, result, *, adapter_id=None):
         _valid(result.scope.execution_target == account_key(target), "Context account identity hash differs.")
         return
     scope = scope_of(request)
+    if isinstance(result, OptionCalendar):
+        _valid(result.scope == scope and result.trade_date == request.trade_date
+               and {row.canonical_id for row in result.sessions} == {binding.canonical_id for binding in request.bindings},
+               "Calendar changed scope, date or exact contract set.")
     if isinstance(result, (OptionAccountPermissions, OptionAccountState)):
         _valid(result.scope == scope, "Account response changed execution context.")
     for binding in nested(result, BrokerOptionBinding):
