@@ -1,0 +1,220 @@
+"""Deterministic option entry assessment from independently sourced evidence."""
+
+from decimal import localcontext
+from datetime import timedelta
+from typing import Literal
+
+from algo_trader_broker_sdk.options import option_from_payload
+from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
+from pydantic import Field, field_validator, model_validator
+
+from .account_client import AccountEvidenceSnapshot
+from .account_evidence import EvidenceModel, Hash, Identifier
+from .canonical import decimal_string, decimal_value, digest, utc_datetime
+from .contract import content_hash
+from .economics import expiry_risk, portfolio_greeks, quote_value
+from .errors import require
+from .market import OptionMarketEvidence
+from .market_calendar import OptionMarketCalendarEvidence
+from .models import ExecutionTarget, OptionExecutionSpec
+from .semantics import P0_STRUCTURES, structure_family
+
+
+class OptionEntryPolicyEvidence(EvidenceModel):
+    """Server-provisioned certified bounds for one exact plan and account.
+
+    This is not a user risk limit or a browser-supplied estimate. The source
+    must cover interim assignment/funding and all fees, not just expiry payoff.
+    """
+    context: ExecutionTarget
+    plan_hash: Hash
+    policy_id: Identifier
+    revision: int = Field(ge=1)
+    source_ref: Identifier
+    method: Literal["BROKER_WHAT_IF", "CERTIFIED_CONSERVATIVE"]
+    certification: Literal["PAPER_CERTIFIED", "LIVE_CERTIFIED"]
+    required_cash_bound: str
+    required_buying_power_bound: str
+    incremental_risk_cash_bound: str
+    assignment_cash_requirement: str
+    opening_fee_cash: str | None
+    closing_fee_cash: str | None
+    as_of: str
+    expires_at: str
+
+    @field_validator("required_cash_bound", "required_buying_power_bound", "incremental_risk_cash_bound",
+                     "assignment_cash_requirement", "opening_fee_cash", "closing_fee_cash")
+    @classmethod
+    def cash(cls, value):
+        if value is None:
+            return None
+        require(decimal_value(value) >= 0, "EXPOSURE_ESTIMATE_INVALID", "Certified bounds cannot be negative.")
+        return decimal_string(decimal_value(value))
+
+    @model_validator(mode="after")
+    def dates(self):
+        require(utc_datetime(self.as_of) < utc_datetime(self.expires_at), "EXPOSURE_ESTIMATE_EXPIRED", "Policy evidence needs bounded validity.")
+        return self
+
+
+class OptionEntryRequest(EvidenceModel):
+    context: ExecutionTarget
+    command_id: Identifier
+    round_id: Identifier
+    order_group_id: Identifier
+    intent_id: Identifier
+    spec: OptionExecutionSpec
+
+    @model_validator(mode="after")
+    def scope(self):
+        require(self.context == self.spec.execution_target, "EXECUTION_TARGET_CHANGED", "Entry request differs from the confirmed plan.")
+        return self
+
+
+class OptionEntryMetrics(EvidenceModel):
+    signed_entry_price: str
+    entry_cashflow: str
+    total_fee_bound_cash: str
+    max_loss_cash: str
+    required_cash: str
+    required_buying_power: str
+    incremental_max_loss_cash: str
+    assignment_cash_requirement: str
+    delta_shares: str
+    gamma_shares_per_dollar: str
+    vega_cash_per_vol_point: str
+    theta_cash_per_day: str
+
+
+def entry_evidence_expiry(request, account, market, calendar, policy):
+    spec = request.spec
+    quote_age = timedelta(milliseconds=spec.entry_policy.max_quote_age_ms)
+    account_age = timedelta(milliseconds=min(5000, spec.risk_policy.account_snapshot_max_age_ms))
+    limits = [utc_datetime(market.expires_at), utc_datetime(calendar.expires_at), utc_datetime(policy.expires_at),
+        utc_datetime(spec.entry_policy.entry_deadline), utc_datetime(calendar.entry_deadline),
+        utc_datetime(account.capabilities.valid_until),
+        *(utc_datetime(value) + account_age for value in (account.observation.as_of, account.ownership.as_of,
+            *(position.broker_as_of for position in account.observation.positions))),
+        *(utc_datetime(value) + quote_age for quote in market.quotes for value in (quote.as_of, quote.greeks_as_of) if value is not None)]
+    if policy.method == "BROKER_WHAT_IF":
+        limits.append(utc_datetime(policy.as_of) + timedelta(seconds=5))
+    return min(limits)
+
+
+def assess_entry(request, account, market, calendar, policy, *, now):
+    spec, target = request.spec, request.context
+    plan_hash = content_hash("OptionExecutionSpec", spec.model_dump(mode="json"))
+    certified = "LIVE_CERTIFIED" if target.environment == "LIVE" else "PAPER_CERTIFIED"
+    require(policy.context == target and policy.plan_hash == plan_hash and policy.certification == certified
+            and utc_datetime(policy.as_of) <= now < utc_datetime(policy.expires_at),
+            "EXPOSURE_POLICY_UNAVAILABLE", "No current certified funding/fee policy covers this exact plan.")
+    require(policy.method != "BROKER_WHAT_IF" or now - utc_datetime(policy.as_of) <= timedelta(seconds=5),
+            "EXPOSURE_ESTIMATE_EXPIRED", "Broker what-if results require a fresh funding estimate.")
+    require(policy.opening_fee_cash is not None and policy.closing_fee_cash is not None,
+            "FEE_ESTIMATE_UNAVAILABLE", "Opening and emergency closing fee bounds are required.")
+    require(account.observation.execution_target == target and account.complete,
+            "ACCOUNT_RECONCILIATION_REQUIRED", "Entry needs independent reconciled account evidence.")
+    account.require_fresh(now)
+    require(all(0 <= (now - utc_datetime(value)).total_seconds() * 1000 <= spec.risk_policy.account_snapshot_max_age_ms
+                for value in (account.observation.as_of, account.ownership.as_of,
+                    *(position.broker_as_of for position in account.observation.positions))),
+            "ACCOUNT_SNAPSHOT_STALE", "Account evidence exceeds the confirmed age limit.")
+    family = structure_family([leg.model_dump(mode="json") for leg in spec.legs])
+    require(family in P0_STRUCTURES and family in account.capabilities.permitted_structures,
+            "ACCOUNT_PERMISSION_DENIED", "The account has not approved this supported structure.")
+    require(calendar.query.context == target and calendar.query.legs == spec.legs and calendar.query.bindings == spec.bindings
+            and calendar.query.trade_date == spec.entry_policy.trade_date and not calendar.reason_codes
+            and now < utc_datetime(calendar.expires_at) and calendar.due_at is not None and calendar.entry_deadline is not None,
+            "CALENDAR_UNAVAILABLE", "The exact trading day's current calendar is required.")
+    require(utc_datetime(spec.entry_policy.valid_from) <= now < min(utc_datetime(spec.entry_policy.entry_deadline), utc_datetime(calendar.entry_deadline))
+            and utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at)
+            and all(utc_datetime(row["session_open_at"]) <= now < utc_datetime(row["broker_entry_cutoff_at"])
+                    for row in calendar.calendar["sessions"]),
+            "ENTRY_WINDOW_CLOSED", "The plan exceeds the current entry or closing deadline.")
+    require(market.query.context == target and market.query.legs == spec.legs and market.query.bindings == spec.bindings
+            and market.query.purpose == "ENTRY" and market.executable and market.capability_status == certified
+            and now < utc_datetime(market.expires_at), "ENTRY_QUOTE_INVALID", "A current executable ENTRY snapshot is required.")
+    quoted = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY", max_age_ms=spec.entry_policy.max_quote_age_ms,
+        max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}))
+    require(quoted.value is not None and not quoted.reasons, "ENTRY_QUOTE_INVALID", "Entry prices are not executable.")
+    price = decimal_value(spec.order_policy.entry_signed_limit)
+    require(quoted.value <= price, "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the confirmed signed limit.")
+    require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Entry needs certified native routing evidence.")
+    shape = option_from_payload(OptionShapeCapability, market.execution_shape)
+    require(shape.structure == family and shape.route == "NATIVE" and shape.capability.status == certified
+            and shape.net_tick is not None and len(spec.legs) <= shape.max_legs
+            and all(abs(leg.ratio) <= shape.max_ratio for leg in spec.legs)
+            and (len(spec.legs) == 1 or shape.native_combo), "CAPABILITY_NOT_CERTIFIED", "Native route cannot execute the confirmed plan.")
+    with localcontext() as context:
+        context.prec = 160
+        require(price % decimal_value(shape.net_tick) == 0 and (price != 0 or shape.zero_net_price),
+                "PRICE_OFF_TICK", "The confirmed signed limit is not executable on this native route.")
+    greeks = portfolio_greeks(spec.legs, {leg.leg_id: spec.groups * leg.ratio for leg in spec.legs}, market.quotes,
+        now=now, max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms)
+    risk = spec.risk_policy
+    require(abs(greeks.delta_shares) <= decimal_value(risk.max_abs_net_delta_shares)
+            and abs(greeks.gamma_shares_per_dollar) <= decimal_value(risk.max_abs_gamma_shares_per_dollar)
+            and abs(greeks.vega_cash_per_vol_point) <= decimal_value(risk.max_abs_vega_cash_per_vol_point),
+            "GREEKS_LIMIT_EXCEEDED", "Actual contract quantities exceed confirmed Greek limits.")
+    with localcontext() as context:
+        context.prec = 160
+        fees = decimal_value(policy.opening_fee_cash) + decimal_value(policy.closing_fee_cash)
+        payoff = expiry_risk(spec.legs, entry_signed_price=spec.order_policy.entry_signed_limit, groups=spec.groups,
+            total_fee_bound_cash=decimal_string(fees))
+        require(not payoff.unbounded and payoff.max_loss_cash is not None, "UNBOUNDED_RISK", "Opening risk must be bounded.")
+        cashflow = -price * spec.groups * spec.legs[0].contract.multiplier
+        cash = max(decimal_value(policy.required_cash_bound), max(0, -cashflow) + decimal_value(policy.assignment_cash_requirement) + fees)
+        bp = max(decimal_value(policy.required_buying_power_bound), payoff.max_loss_cash)
+        incremental = max(decimal_value(policy.incremental_risk_cash_bound), payoff.max_loss_cash)
+        require(incremental <= decimal_value(risk.max_loss_cash) and bp <= decimal_value(risk.max_bp_claim),
+                "PLAN_RISK_LIMIT_EXCEEDED", "Estimated loss or buying power exceeds the confirmed limits.")
+        require(decimal_value(policy.assignment_cash_requirement) <= decimal_value(risk.assignment_cash_bound),
+                "ASSIGNMENT_CASH_EXCEEDED", "Interim delivery funding exceeds the confirmed assignment bound.")
+        require(account.observation.option_buying_power is not None and bp <= decimal_value(account.observation.option_buying_power)
+                and cash <= decimal_value(account.observation.cash_available),
+                "ACCOUNT_BP_EXCEEDED", "Current account funds cannot cover this opening.")
+    return OptionEntryMetrics(signed_entry_price=decimal_string(price), entry_cashflow=decimal_string(cashflow),
+        total_fee_bound_cash=decimal_string(fees), max_loss_cash=decimal_string(payoff.max_loss_cash),
+        required_cash=decimal_string(cash), required_buying_power=decimal_string(bp), incremental_max_loss_cash=decimal_string(incremental),
+        assignment_cash_requirement=policy.assignment_cash_requirement, delta_shares=decimal_string(greeks.delta_shares),
+        gamma_shares_per_dollar=decimal_string(greeks.gamma_shares_per_dollar), vega_cash_per_vol_point=decimal_string(greeks.vega_cash_per_vol_point),
+        theta_cash_per_day=decimal_string(greeks.theta_cash_per_day))
+
+
+class OptionEntryEvidence(EvidenceModel):
+    request: OptionEntryRequest
+    account: AccountEvidenceSnapshot
+    market: OptionMarketEvidence
+    calendar: OptionMarketCalendarEvidence
+    policy: OptionEntryPolicyEvidence
+    metrics: OptionEntryMetrics
+    evaluated_at: str
+    expires_at: str
+    evidence_hash: Hash
+
+    @model_validator(mode="after")
+    def verify(self):
+        now = utc_datetime(self.evaluated_at)
+        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now),
+                "EXPOSURE_ESTIMATE_INVALID", "Entry calculations differ from their retained inputs.")
+        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy)
+        require(now < utc_datetime(self.expires_at) <= expiry, "EXPOSURE_ESTIMATE_EXPIRED", "Risk evidence validity was extended.")
+        require(self.evidence_hash == digest(self.model_dump(mode="json", exclude={"evidence_hash"})),
+                "CONTENT_HASH_CONFLICT", "Risk evidence contents changed.")
+        return self
+
+
+class OptionEntryDecision(EvidenceModel):
+    request_hash: Hash
+    allowed: bool
+    reasons: list[Identifier]
+    evidence: OptionEntryEvidence | None
+
+    @model_validator(mode="after")
+    def status(self):
+        require(self.allowed == (self.evidence is not None and not self.reasons), "EXPOSURE_ESTIMATE_INVALID", "Decision and evidence disagree.")
+        require(self.allowed or bool(self.reasons), "EXPOSURE_ESTIMATE_INVALID", "A blocked decision requires a reason.")
+        if self.evidence is not None:
+            require(self.request_hash == digest(self.evidence.request.model_dump(mode="json")),
+                    "CONTENT_HASH_CONFLICT", "Risk decision belongs to another entry request.")
+        return self

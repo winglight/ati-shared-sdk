@@ -4,7 +4,7 @@ from decimal import localcontext
 
 from algo_trader_broker_sdk.options import option_from_payload
 from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
-from pydantic import Field
+from pydantic import Field, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, account_key
 from .canonical import decimal_value, digest, utc_datetime
@@ -13,6 +13,7 @@ from .errors import require
 from .market import OptionMarketEvidence
 from .models import OptionOrderGroupCommand
 from .semantics import structure_family, validate_command_for_spec
+from .entry_risk import OptionEntryEvidence
 
 
 def option_reservation_id(target, command_id):
@@ -25,10 +26,26 @@ class ProtectionEntryAuthorization(EvidenceModel):
     command: OptionOrderGroupCommand
     claim_hash: Hash
     market: OptionMarketEvidence
+    risk_evidence: OptionEntryEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_internal_preparation(self, handler):
+        wire = handler(self)
+        if self.risk_evidence is None:
+            wire.pop("risk_evidence", None)
+        return wire
 
     def check(self, spec, now):
         command, market = self.command, self.market
         group = command.order_group
+        if self.risk_evidence is not None:
+            evidence = self.risk_evidence
+            request = evidence.request
+            require(request.spec == spec and evidence.market == market
+                    and (request.context, request.command_id, request.round_id, request.order_group_id, request.intent_id) ==
+                    (group.execution_target, group.command_id, group.round_id, group.order_group_id, group.intent_id)
+                    and now < utc_datetime(evidence.expires_at) and utc_datetime(command.expires_at) <= utc_datetime(evidence.expires_at),
+                    "ENTRY_COMMAND_MISMATCH", "Opening differs from its retained Risk evaluation or validity.")
         validate_command_for_spec(command.model_dump(mode="json"), spec.model_dump(mode="json"))
         require(group.action == "OPEN" and command.bindings == spec.bindings and group.groups == spec.groups
                 and group.time_in_force == spec.order_policy.time_in_force,
