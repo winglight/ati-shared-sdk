@@ -27,6 +27,11 @@ def native_event_facts(value: OptionNativeInterpretation) -> BrokerFactBatch:
             multiplier=leg.multiplier, effective_at=execution.effective_at, is_bust=False)
         if execution.origin is not None: fact["native_evidence"] = dataclass_to_payload(execution.origin)
         facts.append(fact)
+    for fee in value.fees:
+        leg = legs[fee.order_id]
+        facts.append(dict(kind="FEE", correlation=correlation(leg.order_id),
+            broker_execution_id=fee.execution_id, contract_id=leg.contract_id, leg_id=None,
+            revision=1, fee_cash=fee.fee_cash, currency=fee.currency, status="PROVISIONAL", effective_at=fee.effective_at))
     if value.status is not None:
         fact = dict(kind="STATUS", correlation=correlation(value.order_id), status=value.status, effective_at=value.effective_at)
         if value.status_contract_id is not None:
