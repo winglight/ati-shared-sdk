@@ -44,7 +44,7 @@ class OptionServiceHttpClient:
             raise OptionDomainError(self.error_prefix + "_TRANSPORT_UNAVAILABLE", "Service discovery is unavailable.", status=503) from exc
         return str(url).rstrip("/") + path
 
-    async def _response(self, path, target, body=None):
+    async def _response(self, path, target, body=None, *, expected_status=200):
         path = await self._path(path)
         headers = {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"}
         try:
@@ -64,7 +64,6 @@ class OptionServiceHttpClient:
             if not isinstance(error, dict) or not isinstance(error.get("code"), str) or not isinstance(error.get("message"), str):
                 raise OptionDomainError(self.error_prefix + "_RESPONSE_INVALID", "Service returned an invalid error envelope.", status=502)
             raise OptionDomainError(error["code"], error["message"], status=response.status_code)
-        if response.status_code != 200:
+        if response.status_code != expected_status:
             raise OptionDomainError(self.error_prefix + "_RESPONSE_INVALID", "Unexpected Service control response status.", status=502)
         return payload
-
