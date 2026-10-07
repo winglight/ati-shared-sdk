@@ -17,6 +17,13 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def place_guarded_stock_order(self, request):
+        from ..options.dispatch_client import RunnerDispatchClient
+        client = await self._ensure_client()
+        remote = RunnerDispatchClient(str(client.base_url), service_token=self._options_service_token,
+                                      client=client, timeout=self._timeout)
+        return await remote.submit(request)
+
     async def _options_http(self, path, payload):
         token = self._options_service_token
         if not token:
