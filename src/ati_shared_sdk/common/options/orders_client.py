@@ -16,6 +16,10 @@ from .service_http import OptionServiceHttpClient
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
 
+    async def cancel_group(self, group_id, request):
+        from .cancel import OptionCancelClient
+        return await OptionCancelClient.request_cancel(self, group_id, request)
+
     async def reconcile_replacement(self, request: ProtectionReplacementRequest) -> ProtectionReplacementReceipt:
         request = ProtectionReplacementRequest.model_validate(request.model_dump(mode="json"))
         result = ProtectionReplacementReceipt.model_validate(await self._response(
