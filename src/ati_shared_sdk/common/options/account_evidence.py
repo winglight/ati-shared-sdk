@@ -190,6 +190,38 @@ class OrdersOwnershipEvidence(EvidenceModel):
         return self
 
 
+class AccountFeeEvidence(EvidenceModel):
+    source: Identifier
+    activity_id: Identifier
+    fee_subtype: Identifier | None
+    fee_cash: str
+    currency: Literal["USD"]
+    effective_at: str | None
+    effective_date: str | None
+    broker_execution_id: Identifier | None
+    raw_ref: Identifier
+
+    @field_validator("fee_cash")
+    @classmethod
+    def exact_cash(cls, value):
+        return decimal_string(decimal_value(value))
+
+    @model_validator(mode="after")
+    def validate_time(self):
+        from datetime import date
+        require((self.effective_at is None) != (self.effective_date is None),
+                "FEE_TIME_INVALID", "Retain the native fee time or date.")
+        if self.effective_at is not None: utc_datetime(self.effective_at)
+        if self.effective_date is not None:
+            require(date.fromisoformat(self.effective_date).isoformat() == self.effective_date,
+                    "FEE_TIME_INVALID", "Invalid broker fee date.")
+        return self
+
+    @property
+    def fee_key(self):
+        return digest([self.source, self.activity_id])
+
+
 class BrokerAccountObservation(EvidenceModel):
     execution_target: ExecutionTarget
     snapshot_id: Identifier
@@ -212,6 +244,18 @@ class BrokerAccountObservation(EvidenceModel):
     executions_complete: bool
     lifecycle_complete: bool
     quality_reasons: list[str] = Field(max_length=1000)
+    fees: list[AccountFeeEvidence] = Field(default_factory=list, max_length=10000)
+    fees_complete: bool = False
+    fee_quality_reasons: list[Identifier] = Field(default_factory=list, max_length=1000)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_wire(self, handler):
+        wire = handler(self)
+        if not self.fees and not self.fees_complete and not self.fee_quality_reasons:
+            wire.pop("fees", None)
+            wire.pop("fees_complete", None)
+            wire.pop("fee_quality_reasons", None)
+        return wire
 
     @field_validator("equity_cash", "cash_available", "option_buying_power")
     @classmethod
@@ -234,6 +278,9 @@ class BrokerAccountObservation(EvidenceModel):
         require(self.bp_semantics != "UNKNOWN" or self.option_buying_power is None,
                 "BP_SEMANTICS_UNKNOWN", "Do not infer option buying power from unknown native fields.")
         require(set(self.unowned_order_refs) <= set(self.open_order_refs), "ORDER_EVIDENCE_INVALID", "Unowned orders must reference observed open orders.")
+        require(len({fee.fee_key for fee in self.fees}) == len(self.fees), "FEE_EVIDENCE_INVALID", "Duplicate native fee activity.")
+        require(not self.fees_complete or not self.fee_quality_reasons,
+                "FEE_EVIDENCE_INVALID", "Unresolved fees cannot claim source completeness.")
         return self
 
 
