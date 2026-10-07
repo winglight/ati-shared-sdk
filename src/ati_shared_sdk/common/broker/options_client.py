@@ -18,6 +18,28 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def current_option_context(self):
+        """Read the explicitly established context; never select an account."""
+        from ..options.models import ExecutionTarget
+        body = await self._options_http("/context/current", {})
+        try:
+            return ExecutionTarget.model_validate(body)
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid current context.", status=502) from exc
+
+    async def qualify_cash_stock(self, request):
+        from ..options.cash_exposure import CashQualificationRequest, CashInstrumentEvidence
+        request = CashQualificationRequest.model_validate(request.model_dump(mode="json"))
+        body = await self._options_http("/cash/qualify", request.model_dump(mode="json"))
+        try:
+            result = CashInstrumentEvidence.model_validate(body)
+            if (result.context, result.symbol, result.currency, result.asset_class) != (
+                    request.context, request.symbol, request.currency, "US_EQUITY"):
+                raise ValueError("Qualification differs from the requested stock")
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid cash qualification.", status=502) from exc
+
     async def cancel_option_group(self, command, *, recover=False):
         from ..options.cancel import OptionCancelClient
         client = await self._ensure_client()

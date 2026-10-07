@@ -14,6 +14,20 @@ from .models import ExecutionTarget
 SOURCE = "cash-limit-v1"
 
 
+class CashQualificationRequest(EvidenceModel):
+    context: ExecutionTarget
+    symbol: Identifier
+    exchange: Identifier
+    currency: Literal["USD"]
+    limit_price: str
+
+    @field_validator("limit_price")
+    @classmethod
+    def positive_price(cls, value):
+        require(decimal_value(value) > 0, "EXPOSURE_ESTIMATE_INVALID", "Qualification requires a positive limit price.")
+        return decimal_string(decimal_value(value))
+
+
 class CashOrderInput(EvidenceModel):
     context: ExecutionTarget
     order_payload_hash: Hash
