@@ -124,6 +124,58 @@ class ProtectionEvaluation(EvidenceModel):
     quality_reasons: list[str]
 
 
+class ProtectionTerminalRequest(EvidenceModel):
+    query: ProtectionOrdersQuery
+    guardian_instance_id: Identifier
+    guardian_epoch: Epoch
+
+
+def require_terminal_flat(orders, account, *, now):
+    """Terminal financial quantities and independent, complete broker evidence."""
+    require(orders.ownership.complete and not orders.ownership.unresolved_order_refs
+            and 0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
+            "TERMINAL_ORDERS_UNRESOLVED", "Terminal reconciliation requires current complete Orders evidence.")
+    require(bool(orders.groups) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
+            and not item.progress_reasons for item in orders.groups),
+            "TERMINAL_ORDERS_UNRESOLVED", "Every group must have reached its reconciled terminal state.")
+    require(all(lot.signed_remaining_contracts == 0 and lot.reserved_close_contracts == 0 for lot in orders.lots),
+            "TERMINAL_EXPOSURE_REMAINS", "Actual owned lots or closing allocations remain.")
+    require(account.observation.execution_target == orders.query.context and account.complete,
+            "ACCOUNT_RECONCILIATION_REQUIRED", "Independent Account evidence must confirm reconciliation.")
+    account.require_fresh(now)
+    require({lot.lot_id: lot for lot in account.ownership.lots} == {lot.lot_id: lot for lot in orders.ownership.lots}
+            and set(account.ownership.owned_order_refs) == set(orders.ownership.owned_order_refs),
+            "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders must agree on current ownership.")
+
+
+class ProtectionTerminalGroup(EvidenceModel):
+    group_id: Identifier
+    status: Literal["FILLED", "CANCELED", "REJECTED", "EXPIRED"]
+    effective_at: str
+    raw_receipt_id: Identifier
+
+
+class ProtectionTerminalReceipt(EvidenceModel):
+    request: ProtectionTerminalRequest
+    orders: ProtectionOrdersEvidence
+    account: AccountEvidenceSnapshot
+    terminal_groups: list[ProtectionTerminalGroup]
+    checked_at: str
+    receipt_hash: Hash
+
+    @model_validator(mode="after")
+    def verify(self):
+        require(self.orders.query == self.request.query
+                and [item.group_id for item in self.terminal_groups] == sorted({item.order_group.order_group_id for item in self.orders.groups}),
+                "TERMINAL_SCOPE_CONFLICT", "Broker terminal evidence must cover every group in this session.")
+        require(all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
+                "ACCOUNT_SNAPSHOT_STALE", "Account must observe the broker after the terminal order events.")
+        require_terminal_flat(self.orders, self.account, now=utc_datetime(self.checked_at))
+        require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
+                "TERMINAL_EVIDENCE_INVALID", "Terminal receipt contents changed.")
+        return self
+
+
 class ProtectionDetails(EvidenceModel):
     session: ProtectionSession
     spec: OptionExecutionSpec
@@ -139,12 +191,15 @@ class ProtectionDetails(EvidenceModel):
     trailing_active: bool = False
     close_authorization: ProtectionCloseAuthorization | None = None
     entry_authorization: ProtectionEntryAuthorization | None = None
+    terminal_receipt: ProtectionTerminalReceipt | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
         if self.entry_authorization is None:
             wire.pop("entry_authorization", None)
+        if self.terminal_receipt is None:
+            wire.pop("terminal_receipt", None)
         return wire
 
 
