@@ -16,6 +16,14 @@ from .service_http import OptionServiceHttpClient
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
 
+    async def admission_readiness(self, target):
+        from .admission_activation import OrdersAdmissionEvidence
+        target = ExecutionTarget.model_validate(target.model_dump(mode="json"))
+        result = OrdersAdmissionEvidence.model_validate(await self._response(
+            "/internal/exposure/v1/orders/readiness", target, target.model_dump(mode="json")))
+        require(result.context == target, "EXECUTION_TARGET_CHANGED", "Orders returned another account's admission readiness.")
+        return result
+
     async def emergency_close(self, session_id, request):
         from .emergency import OptionEmergencyRequest, OptionEmergencyState
         request = OptionEmergencyRequest.model_validate(request.model_dump(mode="json"))

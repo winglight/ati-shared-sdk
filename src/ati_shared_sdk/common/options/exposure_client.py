@@ -15,6 +15,16 @@ class ExposureClient(OptionServiceHttpClient):
     error_prefix = "EXPOSURE"
     _base = "/internal/exposure/v1/reservations"
 
+    async def activate_account(self, request):
+        from .admission_activation import AccountAdmissionActivate, AccountAdmissionReceipt
+        request = AccountAdmissionActivate.model_validate(request.model_dump(mode="json"))
+        body = request.model_dump(mode="json")
+        result = AccountAdmissionReceipt.model_validate(await self._response(
+            "/internal/exposure/v1/accounts/activate", request.context, body))
+        require((result.context, result.command_id, result.request_hash) == (request.context, request.command_id, digest(body)),
+                "ADMISSION_RECEIPT_CONFLICT", "Risk activated another account or command.")
+        return result
+
     @classmethod
     def _path_for(cls, reservation_id):
         require(type(reservation_id) is str and 0 < len(reservation_id) <= 128 and reservation_id == reservation_id.strip(),
