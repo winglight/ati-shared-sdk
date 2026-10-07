@@ -11,9 +11,31 @@ from .models import CommandAccepted, ExecutionTarget, OptionOrderGroupCommand
 from .orders_control import WriterLease, WriterLeaseClaim, WriterLeaseRenew
 from .protection import ProtectionOrdersEvidence, ProtectionOrdersQuery, ProtectionTerminalRequest, ProtectionTerminalReceipt, ProtectionReplacementRequest, ProtectionReplacementReceipt
 from .service_http import OptionServiceHttpClient
+from .lifecycle_allocation import LifecycleAllocationRequest, LifecycleAllocationReceipt, LifecycleAllocationQuery, LifecycleAllocationPage
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
+    async def lifecycle_allocations(self, query: LifecycleAllocationQuery) -> LifecycleAllocationPage:
+        checked = LifecycleAllocationQuery.model_validate(query.model_dump(mode="json"))
+        payload = await self._response("/internal/options/v1/lifecycle/query", checked.context, checked.model_dump(mode="json"))
+        try:
+            result = LifecycleAllocationPage.model_validate(payload)
+            require(result.query == checked, "LIFECYCLE_ALLOCATION_RESPONSE_INVALID", "Orders returned another lifecycle query.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("LIFECYCLE_ALLOCATION_RESPONSE_INVALID", "Orders returned a malformed lifecycle page.", status=502) from exc
+        return result
+
+    async def allocate_lifecycle(self, request: LifecycleAllocationRequest) -> LifecycleAllocationReceipt:
+        checked = LifecycleAllocationRequest.model_validate(request.model_dump(mode="json"))
+        payload = await self._response("/internal/options/v1/lifecycle/allocate", checked.context,
+            checked.model_dump(mode="json"))
+        try:
+            result = LifecycleAllocationReceipt.model_validate(payload)
+            require(result.request == checked, "LIFECYCLE_ALLOCATION_RESPONSE_INVALID", "Orders returned another allocation receipt.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("LIFECYCLE_ALLOCATION_RESPONSE_INVALID", "Orders returned a malformed or mismatched allocation receipt.", status=502) from exc
+        return result
+
     error_prefix = "ORDERS_CONTROL"
 
     async def admission_readiness(self, target):

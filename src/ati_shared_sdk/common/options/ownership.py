@@ -43,6 +43,7 @@ class OwnershipProjection:
     leg_fills: dict[tuple[str, str], int] = field(default_factory=dict)
     consumed: dict[tuple[str, str], int] = field(default_factory=dict)
     reasons: set[str] = field(default_factory=set)
+    allocated_lifecycle_refs: set[str] = field(default_factory=set)
 
 
 def project_owned_lots(target: ExecutionTarget, groups: Mapping[str, OrderGroup], fills: Sequence[Fill], *,
