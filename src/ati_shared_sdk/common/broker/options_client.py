@@ -31,7 +31,7 @@ class OptionsReadClientMixin:
                                       client=client, timeout=self._timeout)
         return await remote.submit(request)
 
-    async def _options_http(self, path, payload):
+    async def _options_http(self, path, payload, *, expected_status=200):
         token = self._options_service_token
         if not token:
             raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "An explicit options service credential is required.", status=503)
@@ -50,7 +50,7 @@ class OptionsReadClientMixin:
             if not isinstance(error, dict) or not isinstance(error.get("code"), str) or not isinstance(error.get("message"), str):
                 raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid options error envelope.", status=502)
             raise OptionDomainError(error["code"], error["message"], status=response.status_code)
-        if response.status_code != 200:
+        if response.status_code != expected_status:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Unexpected options read response status.", status=502)
         return body
 
@@ -100,6 +100,10 @@ class OptionsReadClientMixin:
 
     async def option_snapshot(self, request: SnapshotRequest) -> OptionMarketSnapshot:
         return await self._options_read("/snapshots", request, SnapshotRequest, OptionMarketSnapshot)
+
+    async def stream_option_quotes(self, request):
+        from .option_stream_client import open_quotes
+        return await open_quotes(self, request)
 
     async def option_history(self, request: OptionHistoryRequest) -> OptionHistoryPage:
         return await self._options_read("/history", request, OptionHistoryRequest, OptionHistoryPage)
