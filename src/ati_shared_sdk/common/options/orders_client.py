@@ -16,6 +16,16 @@ from .service_http import OptionServiceHttpClient
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
 
+    async def replace_group(self, group_id, request):
+        from .reprice import OptionReplaceRequest
+        request = OptionReplaceRequest.model_validate(request.model_dump(mode="json"))
+        result = CommandAccepted.model_validate(await self._response(
+            "/internal/options/v1/order-groups/" + quote(group_id, safe="") + "/replace",
+            request.context, request.model_dump(mode="json"), expected_status=202))
+        require((result.command_id, result.resource_id) == (request.command_id, group_id),
+                "REPLACEMENT_SCOPE_CONFLICT", "Orders accepted another replacement request.")
+        return result
+
     async def cancel_group(self, group_id, request):
         from .cancel import OptionCancelClient
         return await OptionCancelClient.request_cancel(self, group_id, request)

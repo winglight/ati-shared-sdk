@@ -9,6 +9,7 @@ from decimal import Decimal, localcontext
 from .account_evidence import EvidenceModel, Hash, Identifier, OrdersOwnershipEvidence, Quantity, account_key
 from .account_client import AccountEvidenceSnapshot
 from .cancel import OptionUnsentCancellation
+from .reprice import OptionReplaceRequest
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .economics import split_inventory
 from .economics import quote_value, signed_net
@@ -259,12 +260,20 @@ class ReleasedCloseAllocation(EvidenceModel):
 
 class ProtectionReplacementReceipt(EvidenceModel):
     request: ProtectionReplacementRequest
+    reprice_request: OptionReplaceRequest | None = None
     orders: ProtectionOrdersEvidence
     account: AccountEvidenceSnapshot
     terminal_groups: list[ProtectionTerminalGroup]
     allocations: list[ReleasedCloseAllocation]
     checked_at: str
     receipt_hash: Hash
+
+    @model_serializer(mode="wrap")
+    def preserve_automatic_replace(self, handler):
+        wire = handler(self)
+        if self.reprice_request is None:
+            wire.pop("reprice_request", None)
+        return wire
 
     @property
     def previous_group(self):
@@ -281,6 +290,9 @@ class ProtectionReplacementReceipt(EvidenceModel):
                 for item in self.orders.groups), "REPLACEMENT_SCOPE_CONFLICT", "Replacement proof belongs to another order group.")
         require_terminal_orders(self.orders, self.account, now=utc_datetime(self.checked_at))
         previous = self.previous_group
+        if self.reprice_request is not None:
+            require(self.reprice_request.context == self.request.query.context and self.request.purpose == "REPLACE",
+                    "REPLACEMENT_SCOPE_CONFLICT", "A manual price belongs to this exact normal-close reconciliation.")
         flatten = self.request.purpose == "FLATTEN"
         require((flatten or previous.action == "CLOSE")
                 and previous.status in ({"FILLED", "CANCELED", "REJECTED", "EXPIRED"} if flatten else {"CANCELED", "REJECTED", "EXPIRED"})
@@ -530,6 +542,15 @@ class OptionProtectionClient(OptionServiceHttpClient):
     async def tighten(self, session_id: str, request: ProtectionTighten) -> ProtectionDetails:
         checked = ProtectionTighten.model_validate(request.model_dump(mode="json"))
         return await self._read(session_id, checked.context, "tighten", checked)
+
+    async def replace_close(self, session_id, group_id, request):
+        from .models import CommandAccepted
+        result = CommandAccepted.model_validate(await self._response(
+            "/internal/options/v1/protection-sessions/" + quote(session_id, safe="") + "/replace/" + quote(group_id, safe=""),
+            request.context, request.model_dump(mode="json"), expected_status=202))
+        require((result.command_id, result.resource_id) == (request.command_id, group_id),
+                "REPLACEMENT_SCOPE_CONFLICT", "Risk accepted another replacement request.")
+        return result
 
     async def request_close(self, session_id: str, request: ProtectionCloseRequest) -> ProtectionDetails:
         checked = ProtectionCloseRequest.model_validate(request.model_dump(mode="json"))

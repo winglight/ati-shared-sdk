@@ -6,7 +6,7 @@ from decimal import localcontext
 from pydantic import model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Identifier, Hash
-from .canonical import decimal_string, utc_datetime, utc_string
+from .canonical import decimal_string, decimal_value, utc_datetime, utc_string
 from .contract import content_hash
 from .economics import quote_boundary_limit, quote_value
 from .errors import require
@@ -102,6 +102,11 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
         context.prec = 160
         limit = quote_boundary_limit(decimal_string(-value.value), adverse_buffer=spec.exit_policy.max_exit_slippage,
             certified_net_tick=shape.net_tick)
+    if replacement is not None and replacement.reprice_request is not None:
+        requested = decimal_value(replacement.reprice_request.new_signed_limit)
+        require(requested <= limit and requested % decimal_value(shape.net_tick) == 0,
+                "PRICE_POLICY_EXCEEDED", "Requested replacement price exceeds current exit slippage or the native tick.")
+        limit = requested
     require(limit != 0 or shape.zero_net_price, "ZERO_NET_PRICE_UNSUPPORTED", "The route does not accept zero net limits.")
     allocations = []
     for leg in legs:
