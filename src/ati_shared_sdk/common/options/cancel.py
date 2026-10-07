@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from urllib.parse import quote
+from typing import Literal
 
 from algo_trader_broker_sdk.options import OptionCancelAcknowledgement, option_from_payload
 from pydantic import Field, model_validator
@@ -31,6 +32,29 @@ class OptionCancelCommand(EvidenceModel):
     def scope(self):
         require(self.request.context == self.original.order_group.execution_target,
                 "EXECUTION_TARGET_CHANGED", "Cancellation belongs to another order account.")
+        return self
+
+    @property
+    def command_hash(self):
+        return digest(self.model_dump(mode="json"))
+
+
+class OptionUnsentCancellation(EvidenceModel):
+    """Orders' durable local abort; it is not a broker cancellation receipt."""
+    kind: Literal["NOT_SENT"] = "NOT_SENT"
+    request: OptionCancelRequest
+    original: OptionOrderGroupCommand
+    issuer: Literal["options", "risk"]
+    guardian_instance_id: Identifier
+    guardian_epoch: int = Field(ge=1)
+    canceled_at: str
+
+    @model_validator(mode="after")
+    def scope(self):
+        require(self.request.context == self.original.order_group.execution_target
+                and (self.issuer == "risk" or self.original.order_group.action == "OPEN"),
+                "UNSENT_CANCELLATION_INVALID", "Local cancellation must retain the exact order and authorized issuer.")
+        utc_datetime(self.canceled_at)
         return self
 
     @property
