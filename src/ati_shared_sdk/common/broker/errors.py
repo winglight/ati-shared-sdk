@@ -52,6 +52,10 @@ class IBConnectionError(IBError):
 class IBOrderError(IBError):
     """Raised for order submission failures."""
 
+    def __init__(self, message: str, *, code: str = "broker_order_error") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class IBMarketDataError(BrokerError):
     """Raised when market data subscriptions cannot be established."""
