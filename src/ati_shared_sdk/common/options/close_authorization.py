@@ -60,7 +60,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     if replacement is not None and replacement.request.purpose == "OPEN_REPLACE":
         replacement = None
     previous_id = replacement.request.order_group_id if replacement is not None else None
-    residual = replacement is not None and replacement.request.purpose == "FLATTEN"
+    residual = (replacement is not None and replacement.request.purpose == "FLATTEN") or (details.recovery is not None and details.residual_exit)
     market = market_override or market
     legs, groups, action = close_selection(details, residual=residual)
     bindings = [binding for binding in spec.bindings if binding.leg_id in {leg.leg_id for leg in legs}]

@@ -10,6 +10,7 @@ from .account_evidence import EvidenceModel, Hash, Identifier, OrdersOwnershipEv
 from .account_client import AccountEvidenceSnapshot
 from .cancel import OptionUnsentCancellation
 from .reprice import OptionReplaceRequest
+from .recovery import OptionRecovery
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .economics import split_inventory
 from .economics import quote_value, signed_net
@@ -344,6 +345,7 @@ class ProtectionDetails(EvidenceModel):
     terminal_receipt: ProtectionTerminalReceipt | None = None
     replacement_receipt: ProtectionReplacementReceipt | None = None
     residual_exit: bool = False
+    recovery: OptionRecovery | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
@@ -354,6 +356,8 @@ class ProtectionDetails(EvidenceModel):
             wire.pop("terminal_receipt", None)
         if self.replacement_receipt is None:
             wire.pop("replacement_receipt", None)
+        if self.recovery is None:
+            wire.pop("recovery", None)
         if not self.residual_exit:
             wire.pop("residual_exit", None)
         return wire

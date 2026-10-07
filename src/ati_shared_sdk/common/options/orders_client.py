@@ -16,6 +16,24 @@ from .service_http import OptionServiceHttpClient
 class OptionOrdersClient(OptionServiceHttpClient):
     error_prefix = "ORDERS_CONTROL"
 
+    async def recoveries(self, target):
+        from .recovery import OptionRecoveryPage
+        result = OptionRecoveryPage.model_validate(await self._response(
+            "/internal/options/v1/order-groups/protection-recoveries/query", target, {"context": target.model_dump(mode="json")}))
+        require(result.context == target and all(item.context == target for item in result.items),
+                "RECOVERY_SCOPE_CONFLICT", "Orders returned another recovery scope.")
+        return result
+
+    async def activate_recovery(self, request):
+        from .recovery import OptionRecovery, OptionRecoveryActivate
+        request = OptionRecoveryActivate.model_validate(request.model_dump(mode="json"))
+        result = OptionRecovery.model_validate(await self._response(
+            "/internal/options/v1/order-groups/protection-recoveries/activate", request.context, request.model_dump(mode="json")))
+        require(result.context == request.context and result.recovery_id == request.recovery_id
+                and result.close_intent_id == request.close_intent_id and result.phase == "ACTIVE",
+                "RECOVERY_SCOPE_CONFLICT", "Orders activated another recovery intent.")
+        return result
+
     async def replace_group(self, group_id, request):
         from .reprice import OptionReplaceRequest
         request = OptionReplaceRequest.model_validate(request.model_dump(mode="json"))
