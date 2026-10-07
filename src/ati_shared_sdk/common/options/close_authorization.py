@@ -3,9 +3,9 @@
 from datetime import timedelta
 from decimal import localcontext
 
-from pydantic import model_validator
+from pydantic import model_validator, model_serializer
 
-from .account_evidence import EvidenceModel, Identifier
+from .account_evidence import EvidenceModel, Identifier, Hash
 from .canonical import decimal_string, utc_datetime, utc_string
 from .contract import content_hash
 from .economics import quote_boundary_limit, quote_value, split_inventory
@@ -18,10 +18,22 @@ class ProtectionCloseAuthorization(EvidenceModel):
     command: OptionOrderGroupCommand
     permit: ClosePermit
     guardian_instance_id: Identifier
+    replaces_group_id: Identifier | None = None
+    reconciliation_hash: Hash | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_earlier_wire(self, handler):
+        wire = handler(self)
+        if self.replaces_group_id is None:
+            wire.pop("replaces_group_id", None)
+            wire.pop("reconciliation_hash", None)
+        return wire
 
     @model_validator(mode="after")
     def exact_command(self):
         group, permit = self.command.order_group, self.permit
+        require((self.replaces_group_id is None) == (self.reconciliation_hash is None)
+                and self.replaces_group_id != group.order_group_id, "REPLACEMENT_SCOPE_CONFLICT", "Replacement needs a distinct prior group and its reconciliation proof.")
         require(group.action != "OPEN" and
             (group.close_permit_id, group.protection_session_id, group.round_id, group.order_group_id,
              group.guardian_epoch, group.execution_target, self.command.closing_lot_allocations, self.command.payload_hash) ==
@@ -39,14 +51,18 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
 
     spec, state = details.spec, details.session
     orders, account, market = details.orders_evidence, details.account_evidence, details.market_evidence
-    require(details.active_close_intent_id is not None and state.active_close_group_id is None,
+    replacement = details.replacement_receipt
+    previous_id = replacement.request.order_group_id if replacement is not None else None
+    require(details.active_close_intent_id is not None and state.active_close_group_id in {None, previous_id},
             "ACTIVE_CLOSE_EXISTS", "A pending intent without an active close group is required.")
     require(orders is not None and orders.ownership.complete and
             0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
             "ORDERS_EVIDENCE_STALE", "Closing needs complete current Orders ownership.")
     require(all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"} for item in orders.groups)
-            and not any(item.active_close or item.progress_reasons for item in orders.groups),
+            and not any((item.active_close and item.order_group.order_group_id != previous_id) or item.progress_reasons for item in orders.groups),
             "ORDER_RECONCILIATION_REQUIRED", "Prior orders must be reconciled before another close.")
+    require(sum(item.dispatch_attempted for item in orders.groups if item.order_group.intent_id == details.active_close_intent_id)
+            < spec.order_policy.max_attempts, "MAX_ORDER_ATTEMPTS", "The exit intent exhausted its confirmed native attempt limit.")
     require(account is not None and account.complete, "ACCOUNT_RECONCILIATION_REQUIRED", "Closing needs reconciled independent Account evidence.")
     account.require_fresh(now)
     require(account.capabilities.trading_entitlement == "ALLOWED" and account.capabilities.data_entitlement == "ALLOWED",
@@ -55,6 +71,12 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
     inventory = split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs})
     require(not inventory.residual and inventory.matched_groups > 0, "RESIDUAL_RECONCILIATION_REQUIRED", "Normal closes require actual matched groups.")
     groups = min(inventory.matched_groups, details.requested_groups or inventory.matched_groups)
+    if replacement is not None:
+        require(replacement.orders.query == orders.query and replacement.previous_group.intent_id == details.active_close_intent_id
+                and replacement.orders.financial_sequence == orders.financial_sequence,
+                "REPLACEMENT_EVIDENCE_CHANGED", "Replacement must use the current reconciled financial quantities.")
+        groups = min(groups, replacement.remaining_groups)
+        require(groups > 0, "REPLACEMENT_NOT_REQUIRED", "No original closing quantity remains to replace.")
     require(market is not None and market.executable and utc_datetime(market.observed_at) <= now < utc_datetime(market.expires_at)
             and market.query.context == state.execution_target and market.query.legs == spec.legs and market.query.bindings == spec.bindings,
             "EXIT_BLOCKED_PRICE", "Closing needs a fresh executable snapshot for the frozen legs.")
@@ -106,4 +128,5 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
     permit = ClosePermit(permit_id=permit_id, protection_session_id=state.protection_session_id, round_id=state.round_id,
         order_group_id=group_id, guardian_epoch=state.guardian_epoch, execution_target=state.execution_target,
         closing_lot_allocations=command.closing_lot_allocations, payload_hash=command.payload_hash, expires_at=utc_string(expiry))
-    return ProtectionCloseAuthorization(command=command, permit=permit, guardian_instance_id=state.guardian_owner)
+    return ProtectionCloseAuthorization(command=command, permit=permit, guardian_instance_id=state.guardian_owner,
+        replaces_group_id=previous_id, reconciliation_hash=replacement.receipt_hash if replacement is not None else None)
