@@ -18,6 +18,19 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def admission_fence(self, target, *, enforce=False):
+        from ..options.admission_activation import RunnerAdmissionFence
+        from ..options.models import ExecutionTarget
+        target = ExecutionTarget.model_validate(target.model_dump(mode="json"))
+        body = await self._options_http("/admission/enforce" if enforce else "/admission/status", target.model_dump(mode="json"))
+        try:
+            result = RunnerAdmissionFence.model_validate(body)
+            if result.context != target or (enforce and not result.required):
+                raise ValueError("Runner did not enforce the requested account")
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned invalid admission enforcement evidence.", status=502) from exc
+
     async def current_option_context(self):
         """Read the explicitly established context; never select an account."""
         from ..options.models import ExecutionTarget
