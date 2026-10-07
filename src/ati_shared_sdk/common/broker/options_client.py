@@ -18,6 +18,12 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def cancel_option_group(self, command, *, recover=False):
+        from ..options.cancel import OptionCancelClient
+        client = await self._ensure_client()
+        return await OptionCancelClient(str(client.base_url), service_token=self._options_service_token,
+            client=client, timeout=self._timeout).dispatch(command, recover=recover)
+
     async def submit_option_group(self, command, *, recover=False):
         from ..options.option_dispatch import OptionRunnerDispatchClient
         client = await self._ensure_client()

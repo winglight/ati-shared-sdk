@@ -57,6 +57,10 @@ class OptionDispatchReceipt(EvidenceModel):
 
 
 class OptionDispatchAuthorityClient(OptionServiceHttpClient):
+    async def authorize_cancel(self, command):
+        from .cancel import OptionCancelClient
+        return await OptionCancelClient.authorize(self, command)
+
     async def authorize_option(self, command):
         result = OptionDispatchApproval.model_validate(await self._response("/internal/options/v1/order-groups/authorize-dispatch",
             command.order_group.execution_target, command.model_dump(mode="json")))
