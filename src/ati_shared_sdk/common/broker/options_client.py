@@ -10,7 +10,7 @@ from .options import (
     OptionMarketSnapshot, OptionReconciliation, OptionScope, QualificationBatch,
     QualificationRequest, ReconcileOptionsRequest, SnapshotRequest, option_from_payload,
     OptionAccountPermissions, OptionAccountState,
-    OptionCalendar, OptionCalendarQuery,
+    OptionCalendar, OptionCalendarQuery, OptionExecutionRequest, OrderPreview,
 )
 from .options_validation import validate_read_response
 from ..options.canonical import canonical_bytes, strict_json_loads
@@ -120,6 +120,9 @@ class OptionsReadClientMixin:
 
     async def reconcile_options(self, request: ReconcileOptionsRequest) -> OptionReconciliation:
         return await self._options_read("/reconciliation", request, ReconcileOptionsRequest, OptionReconciliation)
+
+    async def preview_option_order(self, request: OptionExecutionRequest) -> OrderPreview:
+        return await self._options_read("/orders/preview", request, OptionExecutionRequest, OrderPreview)
 
     async def option_lifecycle_events(self, request: ActivityQuery) -> OptionActivityPage:
         return await self._options_read("/lifecycle/query", request, ActivityQuery, OptionActivityPage)
