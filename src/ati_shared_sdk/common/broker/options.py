@@ -12,6 +12,7 @@ from algo_trader_broker_sdk.options import (
     QualificationRequest, QualificationResult, QuoteSubscription, ReconcileOptionsRequest,
     SnapshotRequest, option_from_payload,
     OptionContextRequest, OptionConnectionContext, OptionVerifiedAccount,
+    OptionQuoteUpdate, OptionQuoteLease, OptionQuoteLeaseControl,
 )
 from algo_trader_broker_sdk.options_capabilities import (
     OptionCapabilities, OptionCapability, OptionShapeCapability, require_options_extension,

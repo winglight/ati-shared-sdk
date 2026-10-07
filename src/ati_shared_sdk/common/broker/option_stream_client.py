@@ -1,0 +1,93 @@
+"""Typed quote streams using the existing Runner/Redis owner lease transport."""
+
+import asyncio
+from contextlib import suppress
+
+from algo_trader_broker_sdk import dataclass_to_payload
+from algo_trader_broker_sdk.options import OptionQuoteLease, OptionQuoteLeaseControl, OptionQuoteUpdate, QuoteSubscription, option_from_payload
+from .options_validation import scope_of
+from ..options.errors import OptionDomainError, require
+
+
+class OptionRemoteQuotes:
+    def __init__(self, client, request, lease, listener):
+        self.client, self.request, self.lease, self.listener = client, request, lease, listener
+        self.closed, self.sequence = False, 0
+        self._heartbeat = asyncio.create_task(self._renew())
+
+    def __aiter__(self):
+        return self
+
+    async def _control(self, operation):
+        return await control(self.client, self.lease, operation)
+
+    async def _renew(self):
+        while not self.closed:
+            await asyncio.sleep(max(0.1, self.request.lease_seconds / 3))
+            await self._control("heartbeat")
+
+    async def __anext__(self):
+        if self.closed: raise StopAsyncIteration
+        pending = asyncio.create_task(anext(self.listener))
+        try:
+            done, _ = await asyncio.wait({pending, self._heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+            if self._heartbeat in done:
+                self._heartbeat.result()
+                raise OptionDomainError("OPTION_STREAM_LEASE_LOST", "Quote lease renewal stopped.")
+            message = pending.result()
+            require(type(message) is dict and message.get("stream_id") == self.lease.subscription_id
+                and message.get("stream_type") == "option_quotes" and type(message.get("sequence")) is int
+                and message["sequence"] == self.sequence + 1, "OPTION_STREAM_GAP", "Quote stream sequence or identity changed.")
+            self.sequence = message["sequence"]
+            if message.get("event_kind") == "status":
+                payload = message.get("payload", {})
+                if payload.get("status") == "CANCELLED": raise StopAsyncIteration
+                raise OptionDomainError("OPTION_STREAM_GAP", "Native quote stream ended; a new subscription is required.")
+            require(message.get("event_kind") == "data", "OPTION_STREAM_INVALID", "Unsupported quote stream event.")
+            update = option_from_payload(OptionQuoteUpdate, message["payload"])
+            require(update.scope == self.lease.scope and update.quote.canonical_id in {binding.canonical_id for binding in self.request.bindings}
+                and update.quote.feed == self.request.feed and update.quote.entitlement_scope == self.lease.scope.account,
+                "OPTION_STREAM_INVALID", "Quote differs from its requested scope, feed or contract.")
+            return update.quote
+        except BaseException:
+            if not pending.done(): pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            await self.aclose()
+            raise
+        finally:
+            if not pending.done(): pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    async def aclose(self):
+        if self.closed: return
+        self.closed = True
+        self._heartbeat.cancel()
+        await asyncio.gather(self._heartbeat, return_exceptions=True)
+        with suppress(Exception): await self.listener.aclose()
+        with suppress(Exception): await self._control("stop")
+
+
+async def control(client, lease, operation):
+    request = OptionQuoteLeaseControl(**dataclass_to_payload(lease.scope), subscription_id=lease.subscription_id, owner_id=lease.owner_id)
+    response = await client._options_http("/quotes/subscriptions/" + lease.subscription_id + "/" + operation, dataclass_to_payload(request))
+    if operation == "heartbeat":
+        require(response == {"accepted": True, "subscription_id": lease.subscription_id}, "OPTION_STREAM_LEASE_LOST", "Quote lease was not renewed.")
+    return response
+
+
+async def open_quotes(client, request):
+    request = option_from_payload(QuoteSubscription, dataclass_to_payload(request))
+    require(client._pubsub is not None, "OPTION_STREAM_UNAVAILABLE", "Quote subscriptions require the existing Redis pub/sub transport.")
+    body = await client._options_http("/quotes/subscriptions", dataclass_to_payload(request), expected_status=201)
+    lease = option_from_payload(OptionQuoteLease, body)
+    require(lease.scope == scope_of(request) and lease.owner_id == request.owner_id, "OPTION_STREAM_INVALID", "Quote lease changed its owner or scope.")
+    listener = None
+    try:
+        listener = await client._pubsub.listen(lease.stream_ref)
+        await control(client, lease, "heartbeat")
+        return OptionRemoteQuotes(client, request, lease, listener)
+    except BaseException:
+        if listener is not None:
+            with suppress(Exception): await listener.aclose()
+        with suppress(Exception): await control(client, lease, "stop")
+        raise
