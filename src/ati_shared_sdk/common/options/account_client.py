@@ -6,6 +6,7 @@ from urllib.parse import quote
 from pydantic import Field, ValidationError, model_validator
 
 from .account_evidence import AccountReconciliationEvidence, OptionAccountCapabilities, account_readiness_reasons, reconcile_account
+from .account_fees import AccountFeePage
 from .canonical import digest, utc_datetime
 from .errors import OptionDomainError, require
 from .models import ExecutionTarget
@@ -56,6 +57,22 @@ class OptionAccountClient(OptionServiceHttpClient):
     @staticmethod
     def _base(target):
         return "/internal/options/v1/accounts/" + quote(target.account_id, safe="")
+
+    async def fees(self, target: ExecutionTarget, *, after_cursor: int = 0, limit: int = 100) -> AccountFeePage:
+        require(type(after_cursor) is int and after_cursor >= 0 and type(limit) is int and 1 <= limit <= 200,
+                "CURSOR_INVALID", "Use a nonnegative fee cursor and a limit from 1 to 200.")
+        checked = ExecutionTarget.model_validate(target.model_dump(mode="json"))
+        payload = await self._response(self._base(checked) + "/fees", checked,
+            query_params={"after_cursor": after_cursor, "limit": limit})
+        try:
+            result = AccountFeePage.model_validate(payload)
+            require(result.execution_target == checked, "EXECUTION_TARGET_CHANGED", "Account returned another fee context.")
+            require(len(result.fees) <= limit and all(row.cursor > after_cursor for row in result.fees) and
+                    (bool(result.fees) or result.next_cursor == after_cursor),
+                    "FEE_EVIDENCE_INVALID", "Account returned fees outside the requested page.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("ACCOUNT_EVIDENCE_RESPONSE_INVALID", "Account fees are malformed or mismatched.", status=502) from exc
+        return result
 
     async def capabilities(self, target: ExecutionTarget) -> OptionAccountCapabilities:
         checked = ExecutionTarget.model_validate(target.model_dump(mode="json"))
