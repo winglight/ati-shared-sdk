@@ -14,9 +14,10 @@ from .economics import quote_value, signed_net
 from .exit_evaluator import ExitState, evaluate_exit
 from .market import OptionMarketEvidence
 from .errors import OptionDomainError, require
-from .models import ExecutionTarget, Fill, OptionExecutionSpec, OrderGroup, ProtectionSession
+from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, OrderGroup, ProtectionSession
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
+from .close_authorization import ProtectionCloseAuthorization
 
 
 class ProtectionCommand(EvidenceModel):
@@ -135,6 +136,7 @@ class ProtectionDetails(EvidenceModel):
     market_evidence: OptionMarketEvidence | None = None
     last_evaluation: ProtectionEvaluation | None = None
     trailing_active: bool = False
+    close_authorization: ProtectionCloseAuthorization | None = None
 
 
 def opening_premium(spec, orders):
@@ -283,6 +285,14 @@ def reconcile_protection(details, orders, account, *, now):
 
 class OptionProtectionClient(OptionServiceHttpClient):
     error_prefix = "PROTECTION"
+
+    async def close_permit(self, intent_id, permit_id, target):
+        result = ClosePermit.model_validate(await self._response(
+            "/internal/options/v1/close-intents/" + quote(intent_id, safe="") + "/permit", target,
+            query_params={"close_permit_id": permit_id}))
+        require(result.permit_id == permit_id and result.execution_target == target,
+                "CLOSE_PERMIT_MISMATCH", "Risk returned another close permit.")
+        return result
 
     async def _read(self, session_id, target, operation=None, request=None):
         require(type(session_id) is str and 0 < len(session_id) <= 128,

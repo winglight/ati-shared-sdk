@@ -3,7 +3,7 @@
 from typing import Literal
 from datetime import timedelta
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest, utc_datetime
@@ -47,9 +47,21 @@ class OptionMarketEvidence(EvidenceModel):
     executable: bool
     quality_reasons: list[str]
     snapshot_hash: Hash
+    execution_shape: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_quote_only_snapshot(self, handler):
+        wire = handler(self)
+        if self.execution_shape is None:
+            wire.pop("execution_shape", None)
+        return wire
 
     @model_validator(mode="after")
     def verify(self):
+        if self.execution_shape is not None:
+            from algo_trader_broker_sdk.options import option_from_payload
+            from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
+            option_from_payload(OptionShapeCapability, self.execution_shape)
         wanted = {leg.contract.contract_id for leg in self.query.legs}
         quoted = {quote.contract_id for quote in self.quotes}
         missing = set(self.missing_contract_ids)

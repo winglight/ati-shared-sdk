@@ -1,0 +1,109 @@
+"""Construct a normal owned-group close from Guardian's authoritative evidence."""
+
+from datetime import timedelta
+from decimal import localcontext
+
+from pydantic import model_validator
+
+from .account_evidence import EvidenceModel, Identifier
+from .canonical import decimal_string, utc_datetime, utc_string
+from .contract import content_hash
+from .economics import quote_boundary_limit, quote_value, split_inventory
+from .errors import require
+from .models import ClosePermit, OptionOrderGroupCommand
+from .semantics import structure_family, validate_command_for_spec
+
+
+class ProtectionCloseAuthorization(EvidenceModel):
+    command: OptionOrderGroupCommand
+    permit: ClosePermit
+    guardian_instance_id: Identifier
+
+    @model_validator(mode="after")
+    def exact_command(self):
+        group, permit = self.command.order_group, self.permit
+        require(group.action != "OPEN" and
+            (group.close_permit_id, group.protection_session_id, group.round_id, group.order_group_id,
+             group.guardian_epoch, group.execution_target, self.command.closing_lot_allocations, self.command.payload_hash) ==
+            (permit.permit_id, permit.protection_session_id, permit.round_id, permit.order_group_id,
+             permit.guardian_epoch, permit.execution_target, permit.closing_lot_allocations, permit.payload_hash)
+            and utc_datetime(permit.expires_at) <= utc_datetime(self.command.expires_at),
+            "CLOSE_PERMIT_MISMATCH", "Close authority must bind its exact command and expiry.")
+        return self
+
+
+def build_close_authorization(details, *, now, group_id, command_id, permit_id):
+    """Whole matched groups; residual liquidation follows its separate policy."""
+    from algo_trader_broker_sdk.options import option_from_payload
+    from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
+
+    spec, state = details.spec, details.session
+    orders, account, market = details.orders_evidence, details.account_evidence, details.market_evidence
+    require(details.active_close_intent_id is not None and state.active_close_group_id is None,
+            "ACTIVE_CLOSE_EXISTS", "A pending intent without an active close group is required.")
+    require(orders is not None and orders.ownership.complete and
+            0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
+            "ORDERS_EVIDENCE_STALE", "Closing needs complete current Orders ownership.")
+    require(all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"} for item in orders.groups)
+            and not any(item.active_close or item.progress_reasons for item in orders.groups),
+            "ORDER_RECONCILIATION_REQUIRED", "Prior orders must be reconciled before another close.")
+    require(account is not None and account.complete, "ACCOUNT_RECONCILIATION_REQUIRED", "Closing needs reconciled independent Account evidence.")
+    account.require_fresh(now)
+    require(account.capabilities.trading_entitlement == "ALLOWED" and account.capabilities.data_entitlement == "ALLOWED",
+            "ACCOUNT_PERMISSION_DENIED", "Current trading and data permissions are required.")
+    require(account.ownership.lots == orders.ownership.lots, "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders ownership must agree.")
+    inventory = split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs})
+    require(not inventory.residual and inventory.matched_groups > 0, "RESIDUAL_RECONCILIATION_REQUIRED", "Normal closes require actual matched groups.")
+    groups = min(inventory.matched_groups, details.requested_groups or inventory.matched_groups)
+    require(market is not None and market.executable and utc_datetime(market.observed_at) <= now < utc_datetime(market.expires_at)
+            and market.query.context == state.execution_target and market.query.legs == spec.legs and market.query.bindings == spec.bindings,
+            "EXIT_BLOCKED_PRICE", "Closing needs a fresh executable snapshot for the frozen legs.")
+    require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Closing needs a certified native execution shape.")
+    shape = option_from_payload(OptionShapeCapability, market.execution_shape)
+    certified = "LIVE_CERTIFIED" if state.execution_target.environment == "LIVE" else "PAPER_CERTIFIED"
+    require(shape.structure == structure_family([leg.model_dump(mode="json") for leg in spec.legs]) and shape.route == "NATIVE"
+            and shape.capability.status == certified and shape.net_tick is not None
+            and len(spec.legs) <= shape.max_legs and all(abs(leg.ratio) <= shape.max_ratio for leg in spec.legs)
+            and (len(spec.legs) == 1 or shape.native_combo), "CAPABILITY_NOT_CERTIFIED", "The native shape cannot execute this close.")
+    value = quote_value(spec.legs, market.quotes, now=now, purpose="LIQUIDATION",
+        max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
+        allowed_sources=frozenset({(state.execution_target.broker, market.feed)}))
+    require(value.value is not None and not value.reasons, "EXIT_BLOCKED_PRICE", "Closing quotes are not executable.")
+    with localcontext() as context:
+        context.prec = 160
+        limit = quote_boundary_limit(decimal_string(-value.value), adverse_buffer=spec.exit_policy.max_exit_slippage,
+            certified_net_tick=shape.net_tick)
+    require(limit != 0 or shape.zero_net_price, "ZERO_NET_PRICE_UNSUPPORTED", "The route does not accept zero net limits.")
+    allocations = []
+    for leg in spec.legs:
+        remaining = groups * abs(leg.ratio)
+        for lot in sorted(orders.lots, key=lambda item: item.lot_id):
+            if lot.leg_id != leg.leg_id:
+                continue
+            require(lot.signed_remaining_contracts * leg.ratio >= 0, "CLOSE_OWNERSHIP_CONFLICT", "A lot has the wrong original direction.")
+            take = min(remaining, abs(lot.signed_remaining_contracts) - lot.reserved_close_contracts)
+            require(take >= 0, "CLOSE_OWNERSHIP_CONFLICT", "A lot has more reserved than owned quantity.")
+            if take:
+                allocations.append(dict(lot_id=lot.lot_id, leg_id=leg.leg_id, contracts=take))
+                remaining -= take
+        require(remaining == 0, "CLOSE_QUANTITY_EXCEEDED", "The close exceeds unreserved owned quantities.")
+    expiry = min(now + timedelta(seconds=10), utc_datetime(market.expires_at),
+        utc_datetime(state.lease_expires_at), utc_datetime(orders.ownership.as_of) + timedelta(seconds=5))
+    group = dict(order_group_id=group_id, intent_id=details.active_close_intent_id, command_id=command_id,
+        basket_id=spec.basket_id, round_id=state.round_id, plan_hash=state.plan_hash,
+        execution_target=state.execution_target.model_dump(mode="json"), action="CLOSE", groups=groups,
+        legs=[dict(leg_id=leg.leg_id, contract_id=leg.contract.contract_id, ratio_qty=abs(leg.ratio),
+            side="SELL" if leg.ratio > 0 else "BUY", position_intent="SELL_TO_CLOSE" if leg.ratio > 0 else "BUY_TO_CLOSE") for leg in spec.legs],
+        signed_limit=decimal_string(limit), time_in_force="DAY", reservation_id=None,
+        protection_session_id=state.protection_session_id, guardian_epoch=state.guardian_epoch,
+        close_permit_id=permit_id, status="PENDING")
+    wire = dict(order_group=group, bindings=[binding.model_dump(mode="json") for binding in spec.bindings],
+        quote_snapshot_hash=market.snapshot_hash, expires_at=utc_string(expiry), closing_lot_allocations=allocations,
+        payload_hash="0" * 64)
+    wire["payload_hash"] = content_hash("OptionOrderGroupCommand", wire)
+    command = OptionOrderGroupCommand.model_validate(wire)
+    validate_command_for_spec(wire, spec.model_dump(mode="json"))
+    permit = ClosePermit(permit_id=permit_id, protection_session_id=state.protection_session_id, round_id=state.round_id,
+        order_group_id=group_id, guardian_epoch=state.guardian_epoch, execution_target=state.execution_target,
+        closing_lot_allocations=command.closing_lot_allocations, payload_hash=command.payload_hash, expires_at=utc_string(expiry))
+    return ProtectionCloseAuthorization(command=command, permit=permit, guardian_instance_id=state.guardian_owner)
