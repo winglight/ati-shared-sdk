@@ -1,4 +1,4 @@
-"""Construct a normal owned-group close from Guardian's authoritative evidence."""
+"""Construct owned exits from Guardian authority and reconciled quantities."""
 
 from datetime import timedelta
 from decimal import localcontext
@@ -8,10 +8,12 @@ from pydantic import model_validator, model_serializer
 from .account_evidence import EvidenceModel, Identifier, Hash
 from .canonical import decimal_string, utc_datetime, utc_string
 from .contract import content_hash
-from .economics import quote_boundary_limit, quote_value, split_inventory
+from .economics import quote_boundary_limit, quote_value
 from .errors import require
 from .models import ClosePermit, OptionOrderGroupCommand
-from .semantics import structure_family, validate_command_for_spec
+from .semantics import validate_command_for_spec
+from .market import OptionMarketEvidence
+from .residual import close_selection, execution_structure
 
 
 class ProtectionCloseAuthorization(EvidenceModel):
@@ -20,6 +22,7 @@ class ProtectionCloseAuthorization(EvidenceModel):
     guardian_instance_id: Identifier
     replaces_group_id: Identifier | None = None
     reconciliation_hash: Hash | None = None
+    market: OptionMarketEvidence | None = None
 
     @model_serializer(mode="wrap")
     def preserve_earlier_wire(self, handler):
@@ -27,6 +30,8 @@ class ProtectionCloseAuthorization(EvidenceModel):
         if self.replaces_group_id is None:
             wire.pop("replaces_group_id", None)
             wire.pop("reconciliation_hash", None)
+        if self.market is None:
+            wire.pop("market", None)
         return wire
 
     @model_validator(mode="after")
@@ -44,8 +49,8 @@ class ProtectionCloseAuthorization(EvidenceModel):
         return self
 
 
-def build_close_authorization(details, *, now, group_id, command_id, permit_id):
-    """Whole matched groups; residual liquidation follows its separate policy."""
+def build_close_authorization(details, *, now, group_id, command_id, permit_id, market_override=None):
+    """Normal closes or a proven next step of residual liquidation."""
     from algo_trader_broker_sdk.options import option_from_payload
     from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
 
@@ -53,6 +58,10 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
     orders, account, market = details.orders_evidence, details.account_evidence, details.market_evidence
     replacement = details.replacement_receipt
     previous_id = replacement.request.order_group_id if replacement is not None else None
+    residual = replacement is not None and replacement.request.purpose == "FLATTEN"
+    market = market_override or market
+    legs, groups, action = close_selection(details, residual=residual)
+    bindings = [binding for binding in spec.bindings if binding.leg_id in {leg.leg_id for leg in legs}]
     require(details.active_close_intent_id is not None and state.active_close_group_id in {None, previous_id},
             "ACTIVE_CLOSE_EXISTS", "A pending intent without an active close group is required.")
     require(orders is not None and orders.ownership.complete and
@@ -68,26 +77,24 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
     require(account.capabilities.trading_entitlement == "ALLOWED" and account.capabilities.data_entitlement == "ALLOWED",
             "ACCOUNT_PERMISSION_DENIED", "Current trading and data permissions are required.")
     require(account.ownership.lots == orders.ownership.lots, "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders ownership must agree.")
-    inventory = split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs})
-    require(not inventory.residual and inventory.matched_groups > 0, "RESIDUAL_RECONCILIATION_REQUIRED", "Normal closes require actual matched groups.")
-    groups = min(inventory.matched_groups, details.requested_groups or inventory.matched_groups)
     if replacement is not None:
-        require(replacement.orders.query == orders.query and replacement.previous_group.intent_id == details.active_close_intent_id
+        require(replacement.orders.query == orders.query and (residual or replacement.previous_group.intent_id == details.active_close_intent_id)
                 and replacement.orders.financial_sequence == orders.financial_sequence,
                 "REPLACEMENT_EVIDENCE_CHANGED", "Replacement must use the current reconciled financial quantities.")
-        groups = min(groups, replacement.remaining_groups)
+        if not residual:
+            groups = min(groups, replacement.remaining_groups)
         require(groups > 0, "REPLACEMENT_NOT_REQUIRED", "No original closing quantity remains to replace.")
     require(market is not None and market.executable and utc_datetime(market.observed_at) <= now < utc_datetime(market.expires_at)
-            and market.query.context == state.execution_target and market.query.legs == spec.legs and market.query.bindings == spec.bindings,
+            and market.query.context == state.execution_target and market.query.legs == legs and market.query.bindings == bindings,
             "EXIT_BLOCKED_PRICE", "Closing needs a fresh executable snapshot for the frozen legs.")
     require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Closing needs a certified native execution shape.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
     certified = "LIVE_CERTIFIED" if state.execution_target.environment == "LIVE" else "PAPER_CERTIFIED"
-    require(shape.structure == structure_family([leg.model_dump(mode="json") for leg in spec.legs]) and shape.route == "NATIVE"
+    require(shape.structure == execution_structure(legs, closing=True) and shape.route == "NATIVE"
             and shape.capability.status == certified and shape.net_tick is not None
-            and len(spec.legs) <= shape.max_legs and all(abs(leg.ratio) <= shape.max_ratio for leg in spec.legs)
-            and (len(spec.legs) == 1 or shape.native_combo), "CAPABILITY_NOT_CERTIFIED", "The native shape cannot execute this close.")
-    value = quote_value(spec.legs, market.quotes, now=now, purpose="LIQUIDATION",
+            and len(legs) <= shape.max_legs and all(abs(leg.ratio) <= shape.max_ratio for leg in legs)
+            and (len(legs) == 1 or shape.native_combo), "CAPABILITY_NOT_CERTIFIED", "The native shape cannot execute this close.")
+    value = quote_value(legs, market.quotes, now=now, purpose="LIQUIDATION",
         max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
         allowed_sources=frozenset({(state.execution_target.broker, market.feed)}))
     require(value.value is not None and not value.reasons, "EXIT_BLOCKED_PRICE", "Closing quotes are not executable.")
@@ -97,7 +104,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
             certified_net_tick=shape.net_tick)
     require(limit != 0 or shape.zero_net_price, "ZERO_NET_PRICE_UNSUPPORTED", "The route does not accept zero net limits.")
     allocations = []
-    for leg in spec.legs:
+    for leg in legs:
         remaining = groups * abs(leg.ratio)
         for lot in sorted(orders.lots, key=lambda item: item.lot_id):
             if lot.leg_id != leg.leg_id:
@@ -113,13 +120,13 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
         utc_datetime(state.lease_expires_at), utc_datetime(orders.ownership.as_of) + timedelta(seconds=5))
     group = dict(order_group_id=group_id, intent_id=details.active_close_intent_id, command_id=command_id,
         basket_id=spec.basket_id, round_id=state.round_id, plan_hash=state.plan_hash,
-        execution_target=state.execution_target.model_dump(mode="json"), action="CLOSE", groups=groups,
+        execution_target=state.execution_target.model_dump(mode="json"), action=action, groups=groups,
         legs=[dict(leg_id=leg.leg_id, contract_id=leg.contract.contract_id, ratio_qty=abs(leg.ratio),
-            side="SELL" if leg.ratio > 0 else "BUY", position_intent="SELL_TO_CLOSE" if leg.ratio > 0 else "BUY_TO_CLOSE") for leg in spec.legs],
+            side="SELL" if leg.ratio > 0 else "BUY", position_intent="SELL_TO_CLOSE" if leg.ratio > 0 else "BUY_TO_CLOSE") for leg in legs],
         signed_limit=decimal_string(limit), time_in_force="DAY", reservation_id=None,
         protection_session_id=state.protection_session_id, guardian_epoch=state.guardian_epoch,
         close_permit_id=permit_id, status="PENDING")
-    wire = dict(order_group=group, bindings=[binding.model_dump(mode="json") for binding in spec.bindings],
+    wire = dict(order_group=group, bindings=[binding.model_dump(mode="json") for binding in bindings],
         quote_snapshot_hash=market.snapshot_hash, expires_at=utc_string(expiry), closing_lot_allocations=allocations,
         payload_hash="0" * 64)
     wire["payload_hash"] = content_hash("OptionOrderGroupCommand", wire)
@@ -129,4 +136,5 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id):
         order_group_id=group_id, guardian_epoch=state.guardian_epoch, execution_target=state.execution_target,
         closing_lot_allocations=command.closing_lot_allocations, payload_hash=command.payload_hash, expires_at=utc_string(expiry))
     return ProtectionCloseAuthorization(command=command, permit=permit, guardian_instance_id=state.guardian_owner,
-        replaces_group_id=previous_id, reconciliation_hash=replacement.receipt_hash if replacement is not None else None)
+        replaces_group_id=previous_id, reconciliation_hash=replacement.receipt_hash if replacement is not None else None,
+        market=market_override)

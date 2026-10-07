@@ -233,6 +233,16 @@ class ProtectionTerminalReceipt(EvidenceModel):
 
 class ProtectionReplacementRequest(ProtectionTerminalRequest):
     order_group_id: Identifier
+    purpose: Literal["REPLACE", "FLATTEN"] = "REPLACE"
+
+    @model_serializer(mode="wrap")
+    def preserve_replace_wire(self, handler):
+        wire = handler(self)
+        if self.unaccepted_command is None:
+            wire.pop("unaccepted_command", None)
+        if self.purpose == "REPLACE":
+            wire.pop("purpose", None)
+        return wire
 
 
 class ReleasedCloseAllocation(EvidenceModel):
@@ -271,16 +281,20 @@ class ProtectionReplacementReceipt(EvidenceModel):
                 for item in self.orders.groups), "REPLACEMENT_SCOPE_CONFLICT", "Replacement proof belongs to another order group.")
         require_terminal_orders(self.orders, self.account, now=utc_datetime(self.checked_at))
         previous = self.previous_group
-        require(previous.action == "CLOSE" and previous.status in {"CANCELED", "REJECTED", "EXPIRED"}
-                and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} == {previous.order_group_id},
-                "REPLACEMENT_NOT_READY", "The terminal prior close must still own this session's slot.")
+        flatten = self.request.purpose == "FLATTEN"
+        require((flatten or previous.action == "CLOSE")
+                and previous.status in ({"FILLED", "CANCELED", "REJECTED", "EXPIRED"} if flatten else {"CANCELED", "REJECTED", "EXPIRED"})
+                and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} ==
+                    (set() if previous.action == "OPEN" else {previous.order_group_id}),
+                "REPLACEMENT_NOT_READY", "The terminal predecessor must own the close slot, or be the reconciled opening.")
         require([item.group_id for item in self.terminal_groups] == sorted({item.order_group.order_group_id for item in self.orders.groups})
                 and all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
                 "BROKER_TERMINAL_REQUIRED", "Every prior native order must be terminal before the Account observation.")
-        require(len({item.lot_id for item in self.allocations}) == len(self.allocations)
+        require((not self.allocations if previous.action == "OPEN" else
+                len({item.lot_id for item in self.allocations}) == len(self.allocations)
                 and {item.leg_id for item in self.allocations} == {leg.leg_id for leg in previous.legs}
                 and all(sum(item.contracts for item in self.allocations if item.leg_id == leg.leg_id) == previous.groups * leg.ratio_qty
-                    for leg in previous.legs), "ALLOCATION_AUTHORITY_CONFLICT", "Released allocations differ from the original close quantities.")
+                    for leg in previous.legs)), "ALLOCATION_AUTHORITY_CONFLICT", "Released allocations differ from the original close quantities.")
         require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
                 "REPLACEMENT_EVIDENCE_INVALID", "Replacement receipt contents changed.")
         return self
@@ -303,6 +317,7 @@ class ProtectionDetails(EvidenceModel):
     entry_authorization: ProtectionEntryAuthorization | None = None
     terminal_receipt: ProtectionTerminalReceipt | None = None
     replacement_receipt: ProtectionReplacementReceipt | None = None
+    residual_exit: bool = False
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
@@ -313,6 +328,8 @@ class ProtectionDetails(EvidenceModel):
             wire.pop("terminal_receipt", None)
         if self.replacement_receipt is None:
             wire.pop("replacement_receipt", None)
+        if not self.residual_exit:
+            wire.pop("residual_exit", None)
         return wire
 
 
