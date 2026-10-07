@@ -126,9 +126,17 @@ class LifecycleEvidence(EvidenceModel):
     delivered_shares: Quantity
     cash_delta: str
     currency: Literal["USD"]
-    effective_at: str
+    effective_at: str | None
     correction_of_revision: int | None = Field(ge=1)
     raw_ref: Identifier
+    effective_date: str | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_timestamp_wire(self, handler):
+        wire = handler(self)
+        if self.effective_date is None:
+            wire.pop("effective_date", None)
+        return wire
 
     @field_validator("cash_delta")
     @classmethod
@@ -137,7 +145,14 @@ class LifecycleEvidence(EvidenceModel):
 
     @model_validator(mode="after")
     def validate_evidence(self):
-        utc_datetime(self.effective_at)
+        from datetime import date
+        require((self.effective_at is None) != (self.effective_date is None),
+                "LIFECYCLE_TIME_INVALID", "Use the broker's exact time or date without inventing a timestamp.")
+        if self.effective_at is not None:
+            utc_datetime(self.effective_at)
+        if self.effective_date is not None:
+            require(date.fromisoformat(self.effective_date).isoformat() == self.effective_date,
+                    "LIFECYCLE_TIME_INVALID", "Lifecycle broker date is invalid.")
         require(self.correction_of_revision is None or self.correction_of_revision < self.revision,
                 "LIFECYCLE_LINEAGE_INVALID", "Correction must reference an earlier revision.")
         return self
