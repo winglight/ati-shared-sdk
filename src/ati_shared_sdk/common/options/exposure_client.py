@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from .canonical import decimal_value, digest, utc_datetime
 from .errors import OptionDomainError, require
-from .exposure import ExposureCommit, ExposureRelease, ExposureReserve
+from .exposure import ExposureCommit, ExposureRelease, ExposureReserve, ExposureReflect
 from .models import ExecutionTarget, Reservation
 from .service_http import OptionServiceHttpClient
 
@@ -101,6 +101,16 @@ class ExposureClient(OptionServiceHttpClient):
             result = self._checked(payload, checked.context, reservation_id)
             require(result.status in {"RELEASED", "EXPIRED"} and decimal_value(result.remaining_bp_cash) == 0,
                     "EXPOSURE_RECEIPT_CONFLICT", "Risk did not release the reservation.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise self._invalid() from exc
+        return result
+
+    async def reflect(self, reservation_id: str, request: ExposureReflect) -> Reservation:
+        checked = ExposureReflect.model_validate(request.model_dump(mode="json"))
+        payload = await self._response(self._path_for(reservation_id) + "/reflect", checked.context, checked.model_dump(mode="json"))
+        try:
+            result = self._checked(payload, checked.context, reservation_id)
+            require(result.status == "REFLECTED", "EXPOSURE_RECEIPT_CONFLICT", "Risk did not reconcile duplicate cash occupancy.")
         except (ValidationError, OptionDomainError) as exc:
             raise self._invalid() from exc
         return result

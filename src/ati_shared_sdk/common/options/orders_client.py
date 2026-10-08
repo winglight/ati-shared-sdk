@@ -46,6 +46,14 @@ class OptionOrdersClient(OptionServiceHttpClient):
         require(result.query == query, "EXPOSURE_TERMINAL_INVALID", "Orders returned another terminal query.")
         return result
 
+    async def exposure_reflection(self, query):
+        from .stock_control import StockTerminalQuery, StockReflectionEvidence
+        query = StockTerminalQuery.model_validate(query.model_dump(mode="json"))
+        result = StockReflectionEvidence.model_validate(await self._response(
+            "/internal/exposure/v1/orders/reflection-evidence", query.context, query.model_dump(mode="json")))
+        require(result.query == query, "EXPOSURE_TERMINAL_INVALID", "Orders returned another reflection query.")
+        return result
+
     async def admission_readiness(self, target):
         from .admission_activation import OrdersAdmissionEvidence
         target = ExecutionTarget.model_validate(target.model_dump(mode="json"))
