@@ -168,6 +168,10 @@ class OptionsReadClientMixin:
     async def option_history(self, request: OptionHistoryRequest) -> OptionHistoryPage:
         return await self._options_read("/history", request, OptionHistoryRequest, OptionHistoryPage)
 
+    async def underlying_history(self, request):
+        from ..options.underlying_client import history, RunnerTransport
+        return await history(RunnerTransport(self), request)
+
     async def option_calendar(self, request: OptionCalendarQuery) -> OptionCalendar:
         return await self._options_read("/calendar", request, OptionCalendarQuery, OptionCalendar)
 

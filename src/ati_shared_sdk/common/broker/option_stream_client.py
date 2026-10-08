@@ -10,6 +10,7 @@ from ..options.errors import OptionDomainError, require
 
 
 class OptionRemoteQuotes:
+    stream_type = "option_quotes"
     def __init__(self, client, request, lease, listener):
         self.client, self.request, self.lease, self.listener = client, request, lease, listener
         self.closed, self.sequence = False, 0
@@ -36,7 +37,7 @@ class OptionRemoteQuotes:
                 raise OptionDomainError("OPTION_STREAM_LEASE_LOST", "Quote lease renewal stopped.")
             message = pending.result()
             require(type(message) is dict and message.get("stream_id") == self.lease.subscription_id
-                and message.get("stream_type") == "option_quotes" and type(message.get("sequence")) is int
+                and message.get("stream_type") == self.stream_type and type(message.get("sequence")) is int
                 and message["sequence"] == self.sequence + 1, "OPTION_STREAM_GAP", "Quote stream sequence or identity changed.")
             self.sequence = message["sequence"]
             if message.get("event_kind") == "status":
@@ -44,11 +45,7 @@ class OptionRemoteQuotes:
                 if payload.get("status") == "CANCELLED": raise StopAsyncIteration
                 raise OptionDomainError("OPTION_STREAM_GAP", "Native quote stream ended; a new subscription is required.")
             require(message.get("event_kind") == "data", "OPTION_STREAM_INVALID", "Unsupported quote stream event.")
-            update = option_from_payload(OptionQuoteUpdate, message["payload"])
-            require(update.scope == self.lease.scope and update.quote.canonical_id in {binding.canonical_id for binding in self.request.bindings}
-                and update.quote.feed == self.request.feed and update.quote.entitlement_scope == self.lease.scope.account,
-                "OPTION_STREAM_INVALID", "Quote differs from its requested scope, feed or contract.")
-            return update.quote
+            return self._decode_update(message["payload"])
         except BaseException:
             if not pending.done(): pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
@@ -65,6 +62,13 @@ class OptionRemoteQuotes:
         await asyncio.gather(self._heartbeat, return_exceptions=True)
         with suppress(Exception): await self.listener.aclose()
         with suppress(Exception): await self._control("stop")
+
+    def _decode_update(self, payload):
+        update = option_from_payload(OptionQuoteUpdate, payload)
+        require(update.scope == self.lease.scope and update.quote.canonical_id in {binding.canonical_id for binding in self.request.bindings}
+            and update.quote.feed == self.request.feed and update.quote.entitlement_scope == self.lease.scope.account,
+            "OPTION_STREAM_INVALID", "Quote differs from its requested scope, feed or contract.")
+        return update.quote
 
 
 async def control(client, lease, operation):
