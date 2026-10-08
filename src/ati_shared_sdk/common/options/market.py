@@ -52,12 +52,15 @@ class OptionMarketEvidence(EvidenceModel):
     quality_reasons: list[str]
     snapshot_hash: Hash
     execution_shape: dict | None = None
+    native_greeks: list[dict] = Field(default_factory=list, max_length=4)
 
     @model_serializer(mode="wrap")
     def preserve_quote_only_snapshot(self, handler):
         wire = handler(self)
         if self.execution_shape is None:
             wire.pop("execution_shape", None)
+        if not self.native_greeks:
+            wire.pop("native_greeks", None)
         return wire
 
     @model_validator(mode="after")
@@ -68,6 +71,12 @@ class OptionMarketEvidence(EvidenceModel):
             option_from_payload(OptionShapeCapability, self.execution_shape)
         wanted = {leg.contract.contract_id for leg in self.query.legs}
         quoted = {quote.contract_id for quote in self.quotes}
+        from algo_trader_broker_sdk.options import NativeGreekObservation, option_from_payload
+        native = [option_from_payload(NativeGreekObservation, item) for item in self.native_greeks]
+        require(len({item.canonical_id for item in native}) == len(native) and
+                all(item.canonical_id in quoted and item.provider == self.query.context.broker
+                    and utc_datetime(item.observed_at) <= utc_datetime(self.observed_at) for item in native),
+                "MARKET_RESPONSE_INVALID", "Native Greeks differ from the observed contracts or source.")
         missing = set(self.missing_contract_ids)
         require(len(quoted) == len(self.quotes) and len(missing) == len(self.missing_contract_ids)
                 and not quoted & missing and quoted | missing == wanted,
