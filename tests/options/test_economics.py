@@ -197,3 +197,13 @@ def test_cash_arithmetic_is_independent_of_process_decimal_context():
     with localcontext() as ctx:
         ctx.prec = 6
         assert order_cashflow("12345678901234567890.123456789012", 2) == Decimal("-2469135780246913578024.6913578024")
+
+
+def test_actual_inventory_uses_owned_direction_and_needs_no_quote_for_flat_legs(golden):
+    legs = spy(golden)
+    actual = {legs[0].leg_id: 3, legs[1].leg_id: 0}
+    result = quote_value(legs, [quote(legs[0])], now=NOW, purpose='LIQUIDATION', actual=actual, allowed_sources=SOURCES)
+    assert result.value == Decimal('6.9') and not result.reasons
+    actual[legs[0].leg_id] = -3
+    assert quote_value(legs, [quote(legs[0])], now=NOW, purpose='LIQUIDATION', actual=actual, allowed_sources=SOURCES).value == Decimal('-7.2')
+    assert quote_value(legs, [quote(legs[0],quality='STALE')], now=NOW, purpose='LIQUIDATION', actual=actual, allowed_sources=SOURCES).value is None

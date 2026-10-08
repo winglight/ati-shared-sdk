@@ -76,22 +76,31 @@ class QuoteValue:
 def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: datetime,
                 purpose: Literal["ENTRY", "LIQUIDATION", "RESEARCH"],
                 max_age_ms: int = 3000, max_leg_skew_ms: int = 1000,
-                allowed_sources: frozenset[tuple[str, str]]) -> QuoteValue:
+                allowed_sources: frozenset[tuple[str, str]], actual: Mapping[str, int] | None = None) -> QuoteValue:
     """Price all legs from one coherent, authorized source; missing stays missing.
 
     Entitlement is independently checked by the caller. The explicit source
     allowlist prevents an indicative/research quote being silently upgraded.
     Zero bids are allowed only as conservative liquidation/research values.
+    When actual is supplied, value is the liquidation premium for owned contract
+    quantities, including residual/opposite exposure; flat legs need no quote.
+    Multiply by the common contract multiplier to obtain liquidation cash.
     """
     require(now.tzinfo is not None, "TIME_INVALID", "Valuation clock must be timezone-aware.")
     require(purpose in ("ENTRY", "LIQUIDATION", "RESEARCH"), "SPEC_INVALID", "Unknown valuation purpose.")
     require(max_age_ms > 0 and max_leg_skew_ms >= 0, "SPEC_INVALID", "Invalid quote age limits.")
     legs = _legs(legs)
+    if actual is not None:
+        require(purpose == "LIQUIDATION", "SPEC_INVALID", "Actual inventory is a liquidation input only.")
+        split_inventory(legs, actual)
     quotes = tuple(quotes)
     by_id = {q.contract_id: q for q in quotes}
     require(len(by_id) == len(quotes), "QUOTE_CONFLICT", "Duplicate quote identity.")
     reasons, warnings, times, sources, prices = [], [], [], set(), {}
     for leg in legs:
+        ratio = leg.ratio if actual is None else actual.get(leg.leg_id, 0)
+        if ratio == 0:
+            continue
         q = by_id.get(leg.contract.contract_id)
         if q is None:
             reasons.append(f"QUOTE_MISSING:{leg.leg_id}")
@@ -123,13 +132,21 @@ def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: da
                                        (bid > 0 and q.bid_size <= 0)):
             reasons.append(f"QUOTE_SIZE_MISSING:{leg.leg_id}")
         opening = purpose in ("ENTRY", "RESEARCH")
-        price = ask if (leg.ratio > 0 if opening else leg.ratio < 0) else bid
+        price = ask if (ratio > 0 if opening else ratio < 0) else bid
         prices[q.contract_id] = decimal_string(price)
     if len(sources) > 1:
         reasons.append("QUOTE_SOURCE_MISMATCH")
     if times and max(times) - min(times) > timedelta(milliseconds=max_leg_skew_ms):
         reasons.append("QUOTE_LEG_SKEW")
-    value = None if reasons else signed_net(legs, prices)
+    value = None
+    if not reasons:
+        if actual is None:
+            value = signed_net(legs, prices)
+        else:
+            with localcontext() as ctx:
+                ctx.prec = 160
+                value = _exact(sum((actual.get(leg.leg_id, 0) * D(prices[leg.contract.contract_id])
+                    for leg in legs if actual.get(leg.leg_id, 0)), ZERO))
     return QuoteValue(value, tuple(sorted(set(reasons))), tuple(sorted(set(warnings))), min(times) if times else None)
 
 
