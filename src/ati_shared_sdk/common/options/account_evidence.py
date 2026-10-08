@@ -226,6 +226,36 @@ class AccountFeeEvidence(EvidenceModel):
         return digest([self.source, self.activity_id])
 
 
+class CashExecutionEvidence(EvidenceModel):
+    source: Literal["ALPACA_ACCOUNT_FILL"]
+    activity_id: Identifier
+    execution_id: Identifier
+    broker_order_id: Identifier
+    instrument_id: Identifier
+    symbol: Identifier
+    side: Literal["BUY", "SELL"]
+    quantity: str
+    price: str
+    currency: Literal["USD"]
+    effective_at: str
+    activity_ref: Hash
+    order_ref: Hash
+
+    @model_validator(mode="after")
+    def exact_execution(self):
+        from uuid import UUID
+        quantity = decimal_value(self.quantity)
+        require(quantity > 0 and quantity == quantity.to_integral_value() and decimal_value(self.price) >= 0,
+                "EXPOSURE_FILLS_INVALID", "Account execution requires exact whole-share economics.")
+        require(str(UUID(self.execution_id)) == self.execution_id and
+                self.activity_id.endswith("::" + self.execution_id) and
+                str(UUID(self.broker_order_id)) == self.broker_order_id and
+                self.instrument_id == "ALPACA:" + str(UUID(self.instrument_id.removeprefix("ALPACA:"))),
+                "EXPOSURE_FILLS_INVALID", "Retain the full activity ID and exact native identities.")
+        utc_datetime(self.effective_at)
+        return self
+
+
 class BrokerAccountObservation(EvidenceModel):
     execution_target: ExecutionTarget
     snapshot_id: Identifier
@@ -251,10 +281,13 @@ class BrokerAccountObservation(EvidenceModel):
     fees: list[AccountFeeEvidence] = Field(default_factory=list, max_length=10000)
     fees_complete: bool = False
     fee_quality_reasons: list[Identifier] = Field(default_factory=list, max_length=1000)
+    cash_executions: list[CashExecutionEvidence] = Field(default_factory=list, max_length=10000)
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        if not self.cash_executions:
+            wire.pop("cash_executions", None)
         if not self.fees and not self.fees_complete and not self.fee_quality_reasons:
             wire.pop("fees", None)
             wire.pop("fees_complete", None)
@@ -285,6 +318,11 @@ class BrokerAccountObservation(EvidenceModel):
         require(len({fee.fee_key for fee in self.fees}) == len(self.fees), "FEE_EVIDENCE_INVALID", "Duplicate native fee activity.")
         require(not self.fees_complete or not self.fee_quality_reasons,
                 "FEE_EVIDENCE_INVALID", "Unresolved fees cannot claim source completeness.")
+        require(len({item.activity_id for item in self.cash_executions}) == len(self.cash_executions),
+                "EXPOSURE_FILLS_INVALID", "Account cash activities must be unique.")
+        for item in self.cash_executions:
+            require(self.execution_target.broker == "ALPACA" and utc_datetime(item.effective_at) <= utc_datetime(self.as_of),
+                    "EXPOSURE_FILLS_INVALID", "Account funds must follow the same broker's booked execution.")
         return self
 
 
