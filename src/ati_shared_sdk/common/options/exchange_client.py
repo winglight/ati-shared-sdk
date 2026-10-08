@@ -85,6 +85,32 @@ class OptionExchangeClient:
         require(len(response.content) <= 1024 * 1024, "EXCHANGE_ACK_INVALID", "Peer ACK is too large.")
         return ImportReceiptAck.model_validate(strict_json_loads(response.content)).check(receipt)
 
+    async def research_consent(self, consent):
+        from .canonical import digest
+        from .research_exchange import ResearchConsent, ResearchConsentAck
+        consent = ResearchConsent.model_validate(consent.model_dump(mode="json"))
+        body = consent.model_dump(mode="json")
+        response = await self.client.post(self.base_url + "/strategy-studio/options/v1/exchange/consent",
+            headers={"Authorization": "Bearer " + self.pairing_token, "Idempotency-Key": "consent_" + digest(body)},
+            json=body, follow_redirects=False)
+        require(response.status_code == 200 and len(response.content) <= 1024 * 1024,
+            "EXCHANGE_DELIVERY_UNAVAILABLE", "Peer has not acknowledged research consent.")
+        ack = ResearchConsentAck.model_validate(strict_json_loads(response.content))
+        require((ack.instance_id, ack.environment, ack.revision, ack.content_hash) ==
+                (consent.instance_id, consent.environment, consent.revision, digest(body)),
+                "RESEARCH_ACK_MISMATCH", "Peer acknowledged another consent version/hash.")
+        return ack
+
+    async def deliver_research(self, batch):
+        from .research_exchange import ResearchBatch, ResearchBatchAck
+        batch = ResearchBatch.model_validate(batch.model_dump(mode="json", by_alias=True))
+        response = await self.client.post(self.base_url + "/strategy-studio/options/v1/exchange/execution-samples",
+            headers={"Authorization": "Bearer " + self.pairing_token, "Idempotency-Key": batch.batch_id},
+            json=batch.model_dump(mode="json", by_alias=True), follow_redirects=False)
+        require(response.status_code == 200 and len(response.content) <= 1024 * 1024,
+            "EXCHANGE_DELIVERY_UNAVAILABLE", "Peer has not acknowledged research samples.")
+        return ResearchBatchAck.model_validate(strict_json_loads(response.content)).check(batch)
+
     async def aclose(self):
         if self.owns_client:
             await self.client.aclose()
