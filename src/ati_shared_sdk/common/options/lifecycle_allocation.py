@@ -21,7 +21,7 @@ class LifecycleAllocationRequest(EvidenceModel):
     command_id: Identifier
     event_ref: Hash
     previous_event_ref: Hash | None
-    allocations: list[LifecycleLotChoice] = Field(min_length=1, max_length=1000)
+    allocations: list[LifecycleLotChoice] = Field(max_length=1000)
 
     @model_validator(mode="after")
     def unique_lots(self):
@@ -46,7 +46,7 @@ class LifecycleAllocationReceipt(EvidenceModel):
     request_hash: Hash
     event: LifecycleEvidence
     account_checkpoint: Hash
-    attributions: list[LifecycleLotAttribution] = Field(min_length=1, max_length=1000)
+    attributions: list[LifecycleLotAttribution] = Field(max_length=1000)
     financial_sequence: int = Field(ge=1, le=2**53 - 1)
     disposition: Literal["REVIEW_ONLY"]
     review_required: bool
@@ -61,8 +61,14 @@ class LifecycleAllocationReceipt(EvidenceModel):
         choices = {item.lot_id: item.contracts for item in self.request.allocations}
         require(len(self.attributions) == len(choices) and {item.lot_id for item in self.attributions} == set(choices),
                 "LIFECYCLE_ALLOCATION_INVALID", "Attribution must cover the requested lots exactly.")
-        require(event.kind in {"EXERCISE", "ASSIGNMENT", "EXPIRATION"} and event.signed_option_contracts_delta != 0,
-                "LIFECYCLE_ALLOCATION_UNSUPPORTED", "Only explicit option retirement events can change owned option lots.")
+        require(event.kind in {"EXERCISE", "ASSIGNMENT", "EXPIRATION"},
+                "LIFECYCLE_ALLOCATION_UNSUPPORTED", "Only explicit option retirement revisions can change owned option lots.")
+        if event.signed_option_contracts_delta == 0:
+            require(event.correction_of_revision is not None and self.request.previous_event_ref is not None
+                    and not choices and event.delivered_shares == 0 and decimal_value(event.cash_delta) == 0,
+                    "LIFECYCLE_ALLOCATION_INVALID", "Zero retirement must explicitly replace a previous allocation with zero option, stock and cash effects.")
+        else:
+            require(bool(choices), "LIFECYCLE_ALLOCATION_INVALID", "Nonzero retirement requires owned lots.")
         sign = 1 if event.signed_option_contracts_delta > 0 else -1
         require(all(item.contract_id == event.contract_id and
                     item.signed_option_contracts_delta == sign * choices[item.lot_id] for item in self.attributions),
