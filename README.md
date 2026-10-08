@@ -15,3 +15,11 @@ Market/Runner infrastructure. They validate the full execution context, raw
 history window, stream owner/sequence and display source. They do not extend
 OptionExecutionSpec/Selection exchange contracts or authorize stock/option
 orders; underlying reference prices are independent of liquidation economics.
+
+Private `common.options.delivery_close` contracts bind a manually approved
+physical-delivery lot/revision to an ordinary reduce-only stock order and its
+quantity reservation. Orders and Risk exchange independent delivery proofs;
+`OwnedDeliveryLot` exposes separately proven closed/reserved share balances.
+The dedicated cash estimator covers long sells and full-cash short buybacks.
+These contracts preserve the existing option exchange spec and Account
+checkpoint; only attributed delivery-stock review can accompany an exact proof.

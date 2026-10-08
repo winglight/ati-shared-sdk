@@ -114,7 +114,7 @@ class CashExposureEstimate(EvidenceModel):
     required_cash: str
     required_buying_power: str
     incremental_max_loss_cash: str
-    estimation_source: Literal["cash-limit-v1", "cash-owned-close-v1"]
+    estimation_source: Literal["cash-limit-v1", "cash-owned-close-v1", "delivery-owned-close-v1"]
     estimation_as_of: str
     expires_at: str
 
@@ -181,15 +181,22 @@ def estimate_cash_opening(order: CashOrderInput, instrument: CashInstrumentEvide
         estimation_source=SOURCE, estimation_as_of=utc_string(start), expires_at=utc_string(end))
 
 
-def estimate_cash_order(order, instrument, fees, *, now):
-    if order.side != "SELL" or order.position_effect != "CLOSE":
+def estimate_cash_order(order, instrument, fees, *, now, delivery_close=False):
+    if not delivery_close and (order.side != "SELL" or order.position_effect != "CLOSE"):
         return estimate_cash_opening(order, instrument, fees, now=now)
+    require(not delivery_close or (order.reduce_only and order.position_effect == 'CLOSE'),
+            'DELIVERY_CLOSE_INVALID', 'Delivery exits require an explicit reducing stock close.')
     require(order.asset_class == "US_EQUITY", "EXPOSURE_ESTIMATE_UNAVAILABLE", "Owned cash closes currently require stocks.")
     # Reuse identical qualification, increments, currency and policy coverage;
     # ownership is independently reserved by Orders and verified by Risk.
     opening = CashOrderInput.model_validate({**order.model_dump(mode="json"),
         "side": "BUY", "position_effect": "OPEN", "reduce_only": False})
     checked = estimate_cash_opening(opening, instrument, fees, now=now)
+    with localcontext() as context:
+        context.prec = 160
+        cash = decimal_value(fees.closing_fee_cash)
+        if delivery_close and order.side == 'BUY':
+            cash += decimal_value(checked.notional_cash)
     return CashExposureEstimate.model_validate({**checked.model_dump(mode="json"), "order": order.model_dump(mode="json"),
-        "required_cash": fees.closing_fee_cash, "required_buying_power": fees.closing_fee_cash,
-        "incremental_max_loss_cash": "0", "estimation_source": "cash-owned-close-v1"})
+        "required_cash": decimal_string(cash), "required_buying_power": decimal_string(cash),
+        "incremental_max_loss_cash": "0", "estimation_source": "delivery-owned-close-v1" if delivery_close else "cash-owned-close-v1"})

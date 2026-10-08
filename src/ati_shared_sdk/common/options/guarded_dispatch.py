@@ -60,7 +60,7 @@ class StockDispatchPayload(EvidenceModel):
 
     @model_validator(mode="after")
     def runtime_parameters(self):
-        require((self.side == "BUY" and self.position_effect in {None, "OPEN"}) or
+        require((self.side == "BUY" and self.position_effect in {None, "OPEN", "CLOSE"}) or
                 (self.side == "SELL" and self.position_effect == "CLOSE"),
                 "DISPATCH_REQUEST_INVALID", "Cash sells require an explicit owned close.")
         canonical_bytes(self.adapter_parameters)

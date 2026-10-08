@@ -15,6 +15,29 @@ from .lifecycle_allocation import LifecycleAllocationRequest, LifecycleAllocatio
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
+    async def close_delivery(self, request):
+        return await self._delivery_close_call('/delivery-close', request)
+
+    async def delivery_close_result(self, request):
+        return await self._delivery_close_call('/delivery-close-result', request)
+
+    async def _delivery_close_call(self, path, request):
+        from .delivery_close import DeliveryCloseRequest, DeliveryCloseReceipt
+        checked = DeliveryCloseRequest.model_validate(request.model_dump(mode='json'))
+        result = DeliveryCloseReceipt.model_validate(await self._response('/internal/options/v1/lifecycle' + path,
+            checked.context, checked.model_dump(mode='json')))
+        require(result.request == checked, 'DELIVERY_CLOSE_INVALID', 'Orders returned another delivery exit result.')
+        return result
+
+    async def delivery_reduction(self, query):
+        from .cash_reduction import CashReductionQuery
+        from .delivery_close import DeliveryReductionEvidence
+        checked = CashReductionQuery.model_validate(query.model_dump(mode='json'))
+        result = DeliveryReductionEvidence.model_validate(await self._response('/internal/options/v1/lifecycle/delivery-reduction',
+            checked.context, checked.model_dump(mode='json')))
+        require(result.query == checked, 'DELIVERY_CLOSE_INVALID', 'Orders returned another delivery quantity proof.')
+        return result
+
     async def delivery_lots(self, query):
         from .delivery_lots import DeliveryLotQuery, DeliveryLotPage
         checked=DeliveryLotQuery.model_validate(query.model_dump(mode='json'))
