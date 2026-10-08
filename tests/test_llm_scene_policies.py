@@ -24,7 +24,9 @@ def test_provider_migration_and_roundtrip_preserve_settings():
 
 def test_one_strategy_scene_contains_both_stages_and_aliases():
     policy = LlmAiPolicy(routing_enabled=True)
-    assert len(policy.scenes) == 22
+    assert len(policy.scenes) == 24
+    assert policy.resolve("studio_options_recommendation")[0].scene_id == "options.recommend"
+    assert policy.resolve("studio_options_validity_review")[0].scene_id == "options.review"
     scene, prepare = policy.resolve("agents_strategy_studio_v2_intent_with_algorithm")
     generate_scene, generate = policy.resolve("strategy_audit_workflow_generation")
     assert scene == generate_scene and prepare.level == "L1" and generate.level == "L2"
