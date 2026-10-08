@@ -70,6 +70,22 @@ class ExposureReserve(EvidenceModel):
     order_payload_hash: Hash
 
 
+class ExposureAdjust(EvidenceModel):
+    context: ExecutionTarget
+    command_id: Identifier
+    expected_version: Annotated[int, Field(ge=1, le=2**53 - 1)]
+    previous_claim_hash: Hash
+    replacement: ExposureReserve
+
+    @model_validator(mode="after")
+    def scope(self):
+        require(self.context == self.replacement.claim.execution_target
+                and self.replacement.claim.owner_domain in {"LEGACY", "MANUAL"}
+                and self.replacement.claim.opening_or_reducing == "OPENING",
+                "EXPOSURE_ADJUSTMENT_INVALID", "Unsent adjustment requires the same cash opening context.")
+        return self
+
+
 class ExposureCommit(EvidenceModel):
     context: ExecutionTarget
     command_id: Identifier
