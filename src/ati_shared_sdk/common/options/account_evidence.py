@@ -169,6 +169,7 @@ class OrdersOwnershipEvidence(EvidenceModel):
     complete: bool
     lots: list[OwnedLotEvidence] = Field(max_length=10000)
     allocated_lifecycle_refs: list[Hash] = Field(max_length=10000)
+    allocated_fee_refs: list[Hash] = Field(default_factory=list, max_length=10000)
     unresolved_order_refs: list[Identifier] = Field(max_length=10000)
     owned_order_refs: list[Identifier] = Field(default_factory=list, max_length=10000)
     quality_reasons: list[Identifier] = Field(default_factory=list, max_length=1000)
@@ -178,6 +179,8 @@ class OrdersOwnershipEvidence(EvidenceModel):
         wire = handler(self)
         if not self.quality_reasons:
             wire.pop("quality_reasons", None)
+        if not self.allocated_fee_refs:
+            wire.pop("allocated_fee_refs", None)
         return wire
 
     @model_validator(mode="after")
@@ -185,6 +188,7 @@ class OrdersOwnershipEvidence(EvidenceModel):
         utc_datetime(self.as_of)
         require(len({lot.lot_id for lot in self.lots}) == len(self.lots), "OWNERSHIP_CONFLICT", "Duplicate owned lot ID.")
         require(len(set(self.owned_order_refs)) == len(self.owned_order_refs), "OWNERSHIP_CONFLICT", "Duplicate owned order reference.")
+        require(len(set(self.allocated_fee_refs)) == len(self.allocated_fee_refs), "OWNERSHIP_CONFLICT", "Duplicate allocated fee reference.")
         require(not self.complete or not (self.quality_reasons or self.unresolved_order_refs),
                 "OWNERSHIP_CONFLICT", "Unresolved ownership cannot claim completeness.")
         return self
