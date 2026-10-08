@@ -13,7 +13,7 @@ class AccountFeeEntry(EvidenceModel):
     cursor: int = Field(ge=1, le=2**53 - 1)
     fee_key: Hash
     fee: AccountFeeEvidence
-    allocation_status: Literal["UNALLOCATED"]
+    allocation_status: Literal["UNALLOCATED", "ALLOCATED"]
 
     @model_validator(mode="after")
     def verify_identity(self):
