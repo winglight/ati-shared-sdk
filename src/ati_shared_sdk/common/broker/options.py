@@ -18,7 +18,8 @@ from algo_trader_broker_sdk.options_capabilities import (
     OptionCapabilities, OptionCapability, OptionShapeCapability, require_options_extension,
 )
 from algo_trader_broker_sdk.options_account import (
-    NativeAccountFee, NativeBuyingPower, NativeOrderReference, OptionAccountPermissions, OptionAccountPosition, OptionAccountState, UnresolvedOptionPosition,
+    NativeAccountFee, NativeBuyingPower, NativeOrderReference, NativeStockInventory, NativeStockPosition,
+    OptionAccountPermissions, OptionAccountPosition, OptionAccountState, UnresolvedOptionPosition,
 )
 from algo_trader_broker_sdk.options_calendar import (
     OptionCalendar, OptionCalendarQuery, OptionCalendarSource, OptionTradingSession,

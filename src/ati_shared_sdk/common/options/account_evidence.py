@@ -267,6 +267,52 @@ class CashExecutionEvidence(EvidenceModel):
         return self
 
 
+class StockPositionEvidence(EvidenceModel):
+    instrument_id: Identifier
+    symbol: Identifier
+    signed_quantity: str
+    currency: Literal["USD"]
+    raw_ref: Hash
+    broker_as_of: str
+    received_at: str
+
+    @field_validator('signed_quantity')
+    @classmethod
+    def exact_quantity(cls,value):
+        return decimal_string(decimal_value(value))
+
+    @model_validator(mode='after')
+    def exact_native(self):
+        import re
+        require(re.fullmatch(r'(?:ALPACA:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|IBKR:[1-9][0-9]*)',self.instrument_id) is not None,
+            'STOCK_INVENTORY_INVALID','Stock inventory needs native asset identity.')
+        require(utc_datetime(self.broker_as_of)<=utc_datetime(self.received_at),
+            'TIME_INVALID','Stock received before observation.')
+        return self
+
+
+class StockInventoryEvidence(EvidenceModel):
+    source: Literal['ALPACA_POSITIONS','IB_POSITION_MULTI']
+    positions: list[StockPositionEvidence] = Field(max_length=10000)
+    complete: bool
+    reason_codes: list[Identifier] = Field(max_length=1000)
+    as_of: str
+    received_at: str
+    raw_ref: Hash
+
+    @model_validator(mode='after')
+    def exact_collection(self):
+        require(len({item.instrument_id for item in self.positions})==len(self.positions)
+            and (not self.complete or not self.reason_codes),'STOCK_INVENTORY_INVALID',
+            'Stock inventory must retain unique native assets and unresolved source status.')
+        require(utc_datetime(self.as_of)<=utc_datetime(self.received_at),'TIME_INVALID','Stock inventory received before observation.')
+        prefix='ALPACA:' if self.source=='ALPACA_POSITIONS' else 'IBKR:'
+        require(all(item.instrument_id.startswith(prefix) and utc_datetime(item.received_at)<=utc_datetime(self.received_at)
+            and utc_datetime(item.broker_as_of)<=utc_datetime(self.as_of) for item in self.positions),
+            'STOCK_INVENTORY_INVALID','Stock positions differ from enclosing native inventory.')
+        return self
+
+
 class BrokerAccountObservation(EvidenceModel):
     execution_target: ExecutionTarget
     snapshot_id: Identifier
@@ -293,10 +339,13 @@ class BrokerAccountObservation(EvidenceModel):
     fees_complete: bool = False
     fee_quality_reasons: list[Identifier] = Field(default_factory=list, max_length=1000)
     cash_executions: list[CashExecutionEvidence] = Field(default_factory=list, max_length=10000)
+    stock_inventory: StockInventoryEvidence | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        if self.stock_inventory is None:
+            wire.pop('stock_inventory',None)
         if not self.cash_executions:
             wire.pop("cash_executions", None)
         if not self.fees and not self.fees_complete and not self.fee_quality_reasons:
@@ -319,6 +368,10 @@ class BrokerAccountObservation(EvidenceModel):
     @model_validator(mode="after")
     def validate_evidence(self):
         require(utc_datetime(self.as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Account observation cannot precede broker time.")
+        if self.stock_inventory is not None:
+            expected='ALPACA_POSITIONS' if self.execution_target.broker=='ALPACA' else 'IB_POSITION_MULTI'
+            require(self.stock_inventory.source==expected and utc_datetime(self.stock_inventory.received_at)<=utc_datetime(self.received_at),
+                'STOCK_INVENTORY_INVALID','Stock inventory must come from the same broker and enclosing observation.')
         ids = [p.contract.contract_id for p in self.positions]
         require(len(set(ids)) == len(ids), "POSITION_IDENTITY_CONFLICT", "Account positions must be net facts per complete contract.")
         for position in self.positions:
