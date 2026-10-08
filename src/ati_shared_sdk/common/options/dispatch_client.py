@@ -32,6 +32,14 @@ class OrdersDispatchClient(DispatchAuthorityClient):
     authority = "ORDERS"
     path = "/internal/exposure/v1/orders/authorize"
 
+    async def authorize_cash_cancel(self, command):
+        from .stock_control import StockControlCommand, StockControlAuthorization
+        command = StockControlCommand.model_validate(command.model_dump(mode="json"))
+        result = StockControlAuthorization.model_validate(await self._response(
+            "/internal/exposure/v1/orders/authorize-cancel", command.context, command.model_dump(mode="json")))
+        result.check(command, self.clock())
+        return result
+
     async def authorize_option(self, command):
         from .option_dispatch import OptionDispatchAuthorityClient
         return await OptionDispatchAuthorityClient.authorize_option(self, command)
@@ -44,6 +52,15 @@ class RiskDispatchClient(DispatchAuthorityClient):
 
 class RunnerDispatchClient(OptionServiceHttpClient):
     error_prefix = "RUNNER_DISPATCH"
+
+    async def control(self, command, *, cancel=False):
+        from .stock_control import StockControlCommand, StockControlEvidence
+        command = StockControlCommand.model_validate(command.model_dump(mode="json"))
+        result = StockControlEvidence.model_validate(await self._response(
+            "/broker/exposure/v1/stock/control/" + ("cancel" if cancel else "observe"),
+            command.context, command.model_dump(mode="json")))
+        require(result.command == command, "CASH_ORDER_RESPONSE_INVALID", "Runner returned another control command's evidence.")
+        return result
 
     async def submit(self, request):
         checked = StockDispatchCommand.model_validate(request.model_dump(mode="json"))

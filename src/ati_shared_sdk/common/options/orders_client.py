@@ -38,6 +38,14 @@ class OptionOrdersClient(OptionServiceHttpClient):
 
     error_prefix = "ORDERS_CONTROL"
 
+    async def exposure_terminal(self, query):
+        from .stock_control import StockTerminalQuery, StockTerminalEvidence
+        query = StockTerminalQuery.model_validate(query.model_dump(mode="json"))
+        result = StockTerminalEvidence.model_validate(await self._response(
+            "/internal/exposure/v1/orders/terminal-evidence", query.context, query.model_dump(mode="json")))
+        require(result.query == query, "EXPOSURE_TERMINAL_INVALID", "Orders returned another terminal query.")
+        return result
+
     async def admission_readiness(self, target):
         from .admission_activation import OrdersAdmissionEvidence
         target = ExecutionTarget.model_validate(target.model_dump(mode="json"))
