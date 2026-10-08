@@ -49,6 +49,17 @@ class OptionOrdersClient(OptionServiceHttpClient):
             raise OptionDomainError("LIFECYCLE_ALLOCATION_RESPONSE_INVALID", "Orders returned a malformed lifecycle page.", status=502) from exc
         return result
 
+    async def review_lifecycle(self, query):
+        from .lifecycle_review import LifecycleReviewQuery, LifecycleReviewEvidence
+        checked = LifecycleReviewQuery.model_validate(query.model_dump(mode="json"))
+        payload = await self._response("/internal/options/v1/lifecycle/review", checked.context, checked.model_dump(mode="json"))
+        try:
+            result = LifecycleReviewEvidence.model_validate(payload)
+            require(result.query == checked, "LIFECYCLE_REVIEW_INVALID", "Orders returned another lifecycle review.")
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("LIFECYCLE_REVIEW_INVALID", "Orders returned a malformed lifecycle review.", status=502) from exc
+        return result
+
     async def allocate_lifecycle(self, request: LifecycleAllocationRequest) -> LifecycleAllocationReceipt:
         checked = LifecycleAllocationRequest.model_validate(request.model_dump(mode="json"))
         payload = await self._response("/internal/options/v1/lifecycle/allocate", checked.context,
