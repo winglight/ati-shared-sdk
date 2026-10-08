@@ -21,6 +21,17 @@ def test_spy_actual_cash_and_contract_count(golden):
     assert (result.entry_cashflow, result.exit_cashflow, result.fees_cash, result.net_cashflow) == (Decimal(-260), Decimal(340), Decimal("5.2"), Decimal("74.8"))
     assert result.total_traded_contracts == 8 and result.fill_count == 4
     assert set(result.quantities.values()) == {0} and result.fees_final
+    from ati_shared_sdk.common.options.contract import content_hash
+    from ati_shared_sdk.common.options.models import IngestExecutionSample, OptionSelection
+    from ati_shared_sdk.common.options.research_exchange import sample_projection
+    sample = {**golden["sample"], "environment": "PAPER"}
+    sample["content_hash"] = content_hash("OptionExecutionSample", sample)
+    details = deepcopy(golden["sample_details"])
+    details["sample_ref"]["content_hash"] = sample["content_hash"]
+    for fill in details["actual_fills"]:
+        fill["source"] = "ALPACA"
+    assert sample_projection(IngestExecutionSample.model_validate(dict(sample=sample, details=details)),
+        OptionSelection.model_validate(golden["selection"])) == result
 
 
 def test_duplicate_execution_and_late_fee_revision_do_not_add_rounds_or_contracts(golden):
