@@ -80,3 +80,76 @@ class CashReductionEvidence(EvidenceModel):
                     "CASH_OWNERSHIP_INVALID", "Reduction must consume the exact original entry execution.")
         utc_datetime(self.checked_at)
         return self
+
+
+class CashFlatQuery(EvidenceModel):
+    context: ExecutionTarget
+    entry_order_id: int = Field(ge=1)
+
+
+class CashCloseSettlement(EvidenceModel):
+    allocation: CashReductionAllocation
+    closing: StockReflectionEvidence
+
+    @model_validator(mode="after")
+    def exact_close(self):
+        native = self.closing.native_evidence.state
+        require(self.closing.query.context == self.allocation.context
+                and self.closing.query.order_id == self.allocation.order_id
+                and self.closing.order_payload_hash == self.allocation.order_payload_hash
+                and native.query.side == "SELL" and native.query.instrument_id == self.allocation.instrument_id
+                and native.query.symbol == self.allocation.symbol
+                and decimal_value(native.query.quantity) == self.allocation.quantity,
+                "CASH_OWNERSHIP_INVALID", "Terminal close must retain its exact allocation and native order.")
+        return self
+
+    def consumed(self):
+        remaining = decimal_value(self.closing.native_evidence.state.filled_quantity)
+        result = []
+        with localcontext() as context:
+            context.prec = 160
+            for lot in self.allocation.lots:
+                quantity = min(remaining, decimal_value(lot.quantity))
+                result.append((lot, quantity))
+                remaining -= quantity
+        require(remaining == 0, "CASH_OWNERSHIP_INVALID", "Close cannot consume more than its allocation.")
+        return result
+
+
+class CashFlatEvidence(EvidenceModel):
+    query: CashFlatQuery
+    entry: StockReflectionEvidence
+    settlements: list[CashCloseSettlement] = Field(min_length=1, max_length=10000)
+    checked_at: str
+
+    @property
+    def evidence_ref(self):
+        return digest(self.model_dump(mode="json", exclude={"checked_at"}))
+
+    @model_validator(mode="after")
+    def closed_owned_position(self):
+        require(self.entry.query.order_id == self.query.entry_order_id and
+                account_key(self.entry.query.context) == account_key(self.query.context)
+                and self.entry.native_evidence.state.query.side == "BUY"
+                and len({item.closing.query.order_id for item in self.settlements}) == len(self.settlements),
+                "CASH_OWNERSHIP_INVALID", "Flat proof needs one original entry and unique terminal closes.")
+        totals = {item.fill_id: Decimal(0) for item in self.entry.fills}
+        with localcontext() as context:
+            context.prec = 160
+            for settlement in self.settlements:
+                require(account_key(settlement.allocation.context) == account_key(self.query.context),
+                        "CASH_OWNERSHIP_INVALID", "Flat proof changed its financial account.")
+                contributes = False
+                for lot, quantity in settlement.consumed():
+                    if lot.entry_order_id != self.query.entry_order_id:
+                        continue
+                    require(lot.fill_id in totals and lot.entry_reflection_ref == self.entry.query.evidence_ref
+                            and settlement.allocation.instrument_id == self.entry.native_evidence.state.query.instrument_id,
+                            "CASH_OWNERSHIP_INVALID", "Close does not consume the original entry execution.")
+                    totals[lot.fill_id] += quantity
+                    contributes = contributes or quantity > 0
+                require(contributes, "CASH_OWNERSHIP_INVALID", "Unrelated closes cannot enter a flat proof.")
+        require(all(totals[item.fill_id] == decimal_value(item.quantity) for item in self.entry.fills),
+                "CASH_POSITION_NOT_FLAT", "Every original owned share must have a terminal closing execution.")
+        utc_datetime(self.checked_at)
+        return self

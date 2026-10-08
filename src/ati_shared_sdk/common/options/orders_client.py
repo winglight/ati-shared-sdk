@@ -62,6 +62,14 @@ class OptionOrdersClient(OptionServiceHttpClient):
         require(result.query == query, "CASH_OWNERSHIP_INVALID", "Orders returned another closing allocation.")
         return result
 
+    async def cash_flat(self, query):
+        from .cash_reduction import CashFlatQuery, CashFlatEvidence
+        query = CashFlatQuery.model_validate(query.model_dump(mode="json"))
+        result = CashFlatEvidence.model_validate(await self._response(
+            "/internal/exposure/v1/orders/flat-evidence", query.context, query.model_dump(mode="json")))
+        require(result.query == query, "CASH_OWNERSHIP_INVALID", "Orders returned another position's flat proof.")
+        return result
+
     async def admission_readiness(self, target):
         from .admission_activation import OrdersAdmissionEvidence
         target = ExecutionTarget.model_validate(target.model_dump(mode="json"))
