@@ -82,6 +82,24 @@ class ExposureClient(OptionServiceHttpClient):
         except (ValidationError, OptionDomainError) as exc:
             raise self._invalid() from exc
 
+    async def adjust(self, reservation_id, request):
+        from .exposure import ExposureAdjust
+        checked = ExposureAdjust.model_validate(request.model_dump(mode="json"))
+        payload = await self._response(self._path_for(reservation_id) + "/adjust", checked.context, checked.model_dump(mode="json"))
+        try:
+            result = self._checked(payload, checked.context, reservation_id)
+            claim = checked.replacement.claim
+            require(result.status == "HELD" and result.resource_version == checked.expected_version + 1
+                    and (result.command_id, result.owner_domain, result.owner_id, result.claim_hash, result.account_checkpoint) ==
+                    (claim.command_id, claim.owner_domain, claim.owner_id, digest(claim.model_dump(mode="json")), checked.replacement.account_checkpoint)
+                    and result.expires_at is not None and utc_datetime(result.expires_at) <= utc_datetime(claim.expires_at)
+                    and decimal_value(result.held_bp_cash) == decimal_value(result.remaining_bp_cash) == decimal_value(claim.required_buying_power)
+                    and decimal_value(result.held_risk_cash) == decimal_value(claim.incremental_max_loss_cash),
+                    "EXPOSURE_RECEIPT_CONFLICT", "Adjustment must return its original unclaimed replacement receipt.")
+            return result
+        except (ValidationError, OptionDomainError) as exc:
+            raise self._invalid() from exc
+
     async def claim(self, reservation_id: str, request: ExposureCommit) -> Reservation:
         checked = ExposureCommit.model_validate(request.model_dump(mode="json"))
         payload = await self._response(self._path_for(reservation_id) + "/claim", checked.context, checked.model_dump(mode="json"))
