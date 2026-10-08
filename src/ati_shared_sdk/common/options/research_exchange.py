@@ -8,7 +8,7 @@ from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import decimal_value as D, digest, exact_sum, utc_datetime
 from .errors import require
 from .ledger import project_cashflows
-from .models import IngestExecutionSample, ResearchAck
+from .models import IngestExecutionSample, ResearchAck, OptionExecutionSampleDetailsV2
 
 
 class ResearchConsent(EvidenceModel):
@@ -95,12 +95,20 @@ def sample_projection(event, selection):
         action = "OPEN" if (fill.side == "BUY") == (leg.ratio > 0) else "CLOSE"
         require(actions.setdefault(fill.order_group_id, action) == action,
                 "SAMPLE_GROUP_MISMATCH", "An order group cannot mix opening and closing directions.")
-    projection = project_cashflows(details.actual_fills, details.fee_revisions, group_actions=actions)
+    lifecycle = sample.schema_ == 'option.execution-sample/v2'
+    require(lifecycle == isinstance(details, OptionExecutionSampleDetailsV2),
+            'SAMPLE_VERSION_MISMATCH', 'Sample and details must use the same explicit contract version.')
+    if lifecycle:
+        from .research_lifecycle import lifecycle_projection, validate_lifecycle_sample
+        projection = lifecycle_projection(details, selection, actions)
+        validate_lifecycle_sample(sample, projection)
+    else:
+        projection = project_cashflows(details.actual_fills, details.fee_revisions, group_actions=actions)
     fees = {}
     for fee in details.fee_revisions:
         if fee.fill_id not in fees or fee.revision > fees[fee.fill_id].revision:
             fees[fee.fill_id] = fee
-    known_fees = exact_sum(D(fee.fee_cash) for fee in fees.values())
+    known_fees = projection.known_fees_cash if lifecycle else exact_sum(D(fee.fee_cash) for fee in fees.values())
     require((D(sample.entry_cashflow), D(sample.exit_cashflow), D(sample.fees_cash)) ==
             (projection.entry_cashflow, projection.exit_cashflow, known_fees),
             "CASHFLOW_MISMATCH", "Sample cash flows or known fees differ from actual execution revisions.")
@@ -111,7 +119,7 @@ def sample_projection(event, selection):
                 "CASHFLOW_MISMATCH", "Net result requires all fee facts and their exact cash projection.")
     if sample.status == "CLOSED":
         require(not any(projection.quantities.values()), "SAMPLE_NOT_FLAT", "A closed sample must have zero remaining contracts.")
-    opening_times = [utc_datetime(fill.effective_at) for fill in details.actual_fills if actions[fill.order_group_id] == "OPEN"]
+    opening_times = [utc_datetime(fill.effective_at) for fill in details.actual_fills if not fill.is_bust and actions[fill.order_group_id] == "OPEN"]
     require(bool(opening_times) and utc_datetime(sample.opened_at) == min(opening_times),
             "SAMPLE_TIME_MISMATCH", "Opened time must match the first opening execution.")
     require(utc_datetime(sample.opened_at) >= utc_datetime(selection.created_at),

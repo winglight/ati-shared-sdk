@@ -163,3 +163,42 @@ def test_time_and_emergency_exit_do_not_depend_on_quote(golden):
 def test_residuals_never_use_whole_group_trailing(golden):
     result = evaluate(policy(golden), ExitState(Decimal("1")), "2", residual_exposure=True)
     assert result.action == "RECONCILE" and result.reason == "RESIDUAL_EXPOSURE"
+
+
+def test_lifecycle_research_v2_recomputes_cash_and_keeps_date_only_closure(golden):
+    from ati_shared_sdk.common.options.canonical import digest, decimal_string
+    from ati_shared_sdk.common.options.contract import content_hash
+    from ati_shared_sdk.common.options.models import IngestExecutionSample, OptionSelection
+    from ati_shared_sdk.common.options.research_exchange import sample_projection
+    fills = deepcopy(golden['fills'][:2])
+    for fill in fills:
+        fill['source'] = 'ALPACA'
+    long, short = fills
+    effects = [dict(source='ALPACA_ACTIVITIES', activity_id=digest('exercise'), revision=1, kind='EXERCISE',
+        effective_at=None, effective_date='2026-10-09', attributions=[dict(opening_fill_id=long['fill_id'],
+            leg_id=long['leg_id'], contract_id=long['contract_id'], signed_option_contracts_delta=-2,
+            delivered_shares=200, cash_delta='-120000')]),
+        dict(source='ALPACA_ACTIVITIES', activity_id=digest('expiry'), revision=1, kind='EXPIRATION',
+        effective_at=None, effective_date='2026-10-09', attributions=[dict(opening_fill_id=short['fill_id'],
+            leg_id=short['leg_id'], contract_id=short['contract_id'], signed_option_contracts_delta=2,
+            delivered_shares=0, cash_delta='0')])]
+    stock = dict(fill_id='stock-1', broker_execution_id='native-stock-1', quantity=200, price='601',
+        effective_at='2026-10-09T20:00:00Z', fee_cash='0.123456789012', fee_status='PROVISIONAL')
+    sample = dict(golden['sample'], schema='option.execution-sample/v2', environment='PAPER', closed_at=None,
+        closed_ny_date='2026-10-09', option_exit_cashflow='0', lifecycle_cashflow='-120000', delivery_exit_cashflow='120200',
+        exit_cashflow='200', fees_cash='2.723456789012', net_pnl='-62.723456789012', fees_status='PROVISIONAL',
+        stock_fill_count=1, closed_stock_shares=200)
+    sample['content_hash'] = content_hash('OptionExecutionSampleV2', sample)
+    details = dict(sample_ref={key:sample[key] for key in ('instance_id','source_event_id','revision','content_hash')},
+        actual_fills=fills, fee_revisions=deepcopy(golden['fees'][:2]), interventions=[], lifecycle_effects=effects,
+        delivery_exits=[dict(exit_id=digest('exit'), source='ALPACA_ACTIVITIES', activity_id=effects[0]['activity_id'],
+            opening_fill_id=long['fill_id'], side='SELL', executions=[stock])], delivery_reserved_shares=0, pending_delivery_exit=False)
+    event = IngestExecutionSample.model_validate(dict(sample=sample, details=details))
+    result = sample_projection(event, OptionSelection.model_validate(golden['selection']))
+    assert result.net_cashflow == Decimal('-62.723456789012') and result.delivery_flat
+    assert result.closing_at is None and result.closing_ny_date == '2026-10-09'
+    assert result.fill_count == 2 and result.stock_fill_count == 1 and not any(result.quantities.values())
+    forged = event.model_dump(mode='json', by_alias=True)
+    forged['details']['delivery_exits'][0]['executions'][0]['price'] = '602'
+    with pytest.raises(OptionDomainError, match='CASHFLOW_MISMATCH'):
+        sample_projection(IngestExecutionSample.model_validate(forged), OptionSelection.model_validate(golden['selection']))

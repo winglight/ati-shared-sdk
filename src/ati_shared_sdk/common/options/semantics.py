@@ -146,7 +146,7 @@ def validate_semantics(name: str, p: dict) -> None:
         if p["direction"] == "RANGE":
             require(p["target_low"] is not None and p["target_high"] is not None and
                     D(p["target_low"]) < D(p["target_high"]), "SPEC_INVALID", "Range view needs ordered price bounds.")
-    elif name in ("OptionStrategyVersion", "OptionSelection", "PlanVersion", "OptionExecutionSample", "ImportReceipt"):
+    elif name in ("OptionStrategyVersion", "OptionSelection", "PlanVersion", "OptionExecutionSample", "OptionExecutionSampleV2", "ImportReceipt"):
         require(p["content_hash"] == content_hash(name, p), "CONTENT_HASH_CONFLICT", "Content hash differs from canonical definition.", "/content_hash")
         if name == "OptionSelection":
             validate_legs(p["legs"], p["structure"])
@@ -158,8 +158,16 @@ def validate_semantics(name: str, p: dict) -> None:
                 require(target_date <= date.fromisoformat(p["legs"][0]["contract"]["expiry"]), "TARGET_AFTER_EXPIRY", "View target exceeds expiry.")
         elif name == "PlanVersion":
             require(p["version"] == p["spec"]["plan_version"] and p["basket_id"] == p["spec"]["basket_id"], "SPEC_INVALID", "Plan wrapper and SPEC differ.")
-        elif name == "OptionExecutionSample":
-            require((p["status"] == "CLOSED") == (p["closed_at"] is not None), "SPEC_INVALID", "Closed status and time differ.")
+        elif name in ("OptionExecutionSample", "OptionExecutionSampleV2"):
+            if name == "OptionExecutionSample":
+                require((p["status"] == "CLOSED") == (p["closed_at"] is not None), "SPEC_INVALID", "Closed status and time differ.")
+            else:
+                require((p["status"] == "CLOSED") == (p["closed_ny_date"] is not None)
+                    and (p["closed_at"] is None or p["status"] == "CLOSED"),
+                    "SPEC_INVALID", "A closed lifecycle sample retains its New York date and optional exact time.")
+                if p["closed_at"]:
+                    require(utc_datetime(p["closed_at"]).astimezone(ZoneInfo("America/New_York")).date().isoformat() == p["closed_ny_date"],
+                        "SAMPLE_TIME_MISMATCH", "Exact close time and New York date differ.")
             if p["closed_at"]:
                 require(utc_datetime(p["closed_at"]) >= utc_datetime(p["opened_at"]), "SPEC_INVALID", "Closed time precedes opening.")
             if p["fees_status"] == "FINAL" and p["status"] == "CLOSED":

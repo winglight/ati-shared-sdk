@@ -4314,14 +4314,535 @@
       ],
       "additionalProperties": false
     },
+    "ExecutionLifecycleAttribution": {
+      "type": "object",
+      "properties": {
+        "opening_fill_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leg_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "contract_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "signed_option_contracts_delta": {
+          "type": "integer"
+        },
+        "delivered_shares": {
+          "type": "integer"
+        },
+        "cash_delta": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        }
+      },
+      "required": [
+        "opening_fill_id",
+        "leg_id",
+        "contract_id",
+        "signed_option_contracts_delta",
+        "delivered_shares",
+        "cash_delta"
+      ],
+      "additionalProperties": false
+    },
+    "ExecutionLifecycleEffect": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "activity_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "EXERCISE",
+            "ASSIGNMENT",
+            "EXPIRATION"
+          ]
+        },
+        "effective_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_date": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attributions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExecutionLifecycleAttribution"
+          },
+          "minItems": 1,
+          "maxItems": 1000
+        }
+      },
+      "required": [
+        "source",
+        "activity_id",
+        "revision",
+        "kind",
+        "effective_at",
+        "effective_date",
+        "attributions"
+      ],
+      "additionalProperties": false
+    },
+    "DeliveryExitExecution": {
+      "type": "object",
+      "properties": {
+        "fill_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "broker_execution_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "price": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "effective_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "fee_cash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 42
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fee_status": {
+          "type": "string",
+          "enum": [
+            "UNKNOWN",
+            "PROVISIONAL",
+            "FINAL"
+          ]
+        }
+      },
+      "required": [
+        "fill_id",
+        "broker_execution_id",
+        "quantity",
+        "price",
+        "effective_at",
+        "fee_cash",
+        "fee_status"
+      ],
+      "additionalProperties": false
+    },
+    "ExecutionDeliveryExit": {
+      "type": "object",
+      "properties": {
+        "exit_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "activity_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "opening_fill_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "BUY",
+            "SELL"
+          ]
+        },
+        "executions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveryExitExecution"
+          },
+          "minItems": 0,
+          "maxItems": 10000
+        }
+      },
+      "required": [
+        "exit_id",
+        "source",
+        "activity_id",
+        "opening_fill_id",
+        "side",
+        "executions"
+      ],
+      "additionalProperties": false
+    },
+    "OptionExecutionSampleV2": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "option.execution-sample/v2"
+        },
+        "instance_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "PAPER",
+            "LIVE"
+          ]
+        },
+        "source_event_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "selection_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "round_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "plan_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "CLOSED",
+            "OPEN",
+            "RESIDUAL_EXPOSURE"
+          ]
+        },
+        "opened_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "closed_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry_cashflow": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "exit_cashflow": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "fees_cash": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "net_pnl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 42
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fees_status": {
+          "type": "string",
+          "enum": [
+            "PROVISIONAL",
+            "FINAL"
+          ]
+        },
+        "consent_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "closed_ny_date": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "option_exit_cashflow": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "lifecycle_cashflow": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "delivery_exit_cashflow": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "stock_fill_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "closed_stock_shares": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "schema",
+        "instance_id",
+        "environment",
+        "source_event_id",
+        "revision",
+        "selection_id",
+        "round_id",
+        "plan_hash",
+        "status",
+        "opened_at",
+        "closed_at",
+        "entry_cashflow",
+        "exit_cashflow",
+        "fees_cash",
+        "net_pnl",
+        "fees_status",
+        "consent_revision",
+        "content_hash",
+        "closed_ny_date",
+        "option_exit_cashflow",
+        "lifecycle_cashflow",
+        "delivery_exit_cashflow",
+        "stock_fill_count",
+        "closed_stock_shares"
+      ],
+      "additionalProperties": false
+    },
+    "OptionExecutionSampleDetailsV2": {
+      "type": "object",
+      "properties": {
+        "sample_ref": {
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "source_event_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "content_hash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "instance_id",
+            "source_event_id",
+            "revision",
+            "content_hash"
+          ],
+          "additionalProperties": false
+        },
+        "actual_fills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Fill"
+          },
+          "minItems": 0
+        },
+        "fee_revisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FeeRevision"
+          },
+          "minItems": 0
+        },
+        "interventions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "MANUAL_CLOSE",
+                  "STOP_TIGHTEN",
+                  "RECOVERY",
+                  "ASSIGNMENT_REVIEW"
+                ]
+              },
+              "effective_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "Z$"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
+            "required": [
+              "event_id",
+              "kind",
+              "effective_at",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0
+        },
+        "lifecycle_effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExecutionLifecycleEffect"
+          },
+          "minItems": 0,
+          "maxItems": 10000
+        },
+        "delivery_exits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExecutionDeliveryExit"
+          },
+          "minItems": 0,
+          "maxItems": 10000
+        },
+        "delivery_reserved_shares": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_delivery_exit": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sample_ref",
+        "actual_fills",
+        "fee_revisions",
+        "interventions",
+        "lifecycle_effects",
+        "delivery_exits",
+        "delivery_reserved_shares",
+        "pending_delivery_exit"
+      ],
+      "additionalProperties": false
+    },
     "IngestExecutionSample": {
       "type": "object",
       "properties": {
         "sample": {
-          "$ref": "#/$defs/OptionExecutionSample"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OptionExecutionSample"
+            },
+            {
+              "$ref": "#/$defs/OptionExecutionSampleV2"
+            }
+          ]
         },
         "details": {
-          "$ref": "#/$defs/OptionExecutionSampleDetails"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OptionExecutionSampleDetails"
+            },
+            {
+              "$ref": "#/$defs/OptionExecutionSampleDetailsV2"
+            }
+          ]
         }
       },
       "required": [

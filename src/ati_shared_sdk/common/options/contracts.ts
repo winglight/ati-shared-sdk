@@ -744,9 +744,95 @@ export type OptionExecutionSampleDetails = {
 }>;
 };
 
+export type ExecutionLifecycleAttribution = {
+  readonly "opening_fill_id": string;
+  readonly "leg_id": string;
+  readonly "contract_id": string;
+  readonly "signed_option_contracts_delta": number;
+  readonly "delivered_shares": number;
+  readonly "cash_delta": DecimalString;
+};
+
+export type ExecutionLifecycleEffect = {
+  readonly "source": string;
+  readonly "activity_id": string;
+  readonly "revision": number;
+  readonly "kind": "EXERCISE" | "ASSIGNMENT" | "EXPIRATION";
+  readonly "effective_at": string | null;
+  readonly "effective_date": string | null;
+  readonly "attributions": ReadonlyArray<ExecutionLifecycleAttribution>;
+};
+
+export type DeliveryExitExecution = {
+  readonly "fill_id": string;
+  readonly "broker_execution_id": string;
+  readonly "quantity": number;
+  readonly "price": DecimalString;
+  readonly "effective_at": string;
+  readonly "fee_cash": DecimalString | null;
+  readonly "fee_status": "UNKNOWN" | "PROVISIONAL" | "FINAL";
+};
+
+export type ExecutionDeliveryExit = {
+  readonly "exit_id": string;
+  readonly "source": string;
+  readonly "activity_id": string;
+  readonly "opening_fill_id": string;
+  readonly "side": "BUY" | "SELL";
+  readonly "executions": ReadonlyArray<DeliveryExitExecution>;
+};
+
+export type OptionExecutionSampleV2 = {
+  readonly "schema": "option.execution-sample/v2";
+  readonly "instance_id": string;
+  readonly "environment": "PAPER" | "LIVE";
+  readonly "source_event_id": string;
+  readonly "revision": number;
+  readonly "selection_id": string;
+  readonly "round_id": string;
+  readonly "plan_hash": string;
+  readonly "status": "CLOSED" | "OPEN" | "RESIDUAL_EXPOSURE";
+  readonly "opened_at": string;
+  readonly "closed_at": string | null;
+  readonly "entry_cashflow": DecimalString;
+  readonly "exit_cashflow": DecimalString;
+  readonly "fees_cash": DecimalString;
+  readonly "net_pnl": DecimalString | null;
+  readonly "fees_status": "PROVISIONAL" | "FINAL";
+  readonly "consent_revision": number;
+  readonly "content_hash": string;
+  readonly "closed_ny_date": string | null;
+  readonly "option_exit_cashflow": DecimalString;
+  readonly "lifecycle_cashflow": DecimalString;
+  readonly "delivery_exit_cashflow": DecimalString;
+  readonly "stock_fill_count": number;
+  readonly "closed_stock_shares": number;
+};
+
+export type OptionExecutionSampleDetailsV2 = {
+  readonly "sample_ref": {
+  readonly "instance_id": string;
+  readonly "source_event_id": string;
+  readonly "revision": number;
+  readonly "content_hash": string;
+};
+  readonly "actual_fills": ReadonlyArray<Fill>;
+  readonly "fee_revisions": ReadonlyArray<FeeRevision>;
+  readonly "interventions": ReadonlyArray<{
+  readonly "event_id": string;
+  readonly "kind": "MANUAL_CLOSE" | "STOP_TIGHTEN" | "RECOVERY" | "ASSIGNMENT_REVIEW";
+  readonly "effective_at": string;
+  readonly "reason": string;
+}>;
+  readonly "lifecycle_effects": ReadonlyArray<ExecutionLifecycleEffect>;
+  readonly "delivery_exits": ReadonlyArray<ExecutionDeliveryExit>;
+  readonly "delivery_reserved_shares": number;
+  readonly "pending_delivery_exit": boolean;
+};
+
 export type IngestExecutionSample = {
-  readonly "sample": OptionExecutionSample;
-  readonly "details": OptionExecutionSampleDetails;
+  readonly "sample": OptionExecutionSample | OptionExecutionSampleV2;
+  readonly "details": OptionExecutionSampleDetails | OptionExecutionSampleDetailsV2;
 };
 
 export type SelectionBundlePayload = {
