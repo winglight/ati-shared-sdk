@@ -1,0 +1,123 @@
+"""Private scoped stock chart reads; separate from option execution evidence."""
+from datetime import timedelta
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+
+from .account_evidence import EvidenceModel, Identifier
+from .canonical import decimal_string, decimal_value, utc_datetime
+from .errors import require
+from .models import ExecutionTarget
+
+
+class UnderlyingScope(EvidenceModel):
+    context: ExecutionTarget
+    underlying: Literal['SPY', 'QQQ']
+
+
+class UnderlyingHistoryQuery(UnderlyingScope):
+    time_from: str
+    time_to: str
+    timeframe: Literal['1Min', '5Min', '15Min', '30Min'] = '1Min'
+
+    @model_validator(mode='after')
+    def window(self):
+        require(timedelta(0) < utc_datetime(self.time_to) - utc_datetime(self.time_from) <= timedelta(hours=25),
+                'UNDERLYING_WINDOW_INVALID', 'Stock charts cover one New York trading date at most.')
+        return self
+
+
+class UnderlyingBar(EvidenceModel):
+    time: str
+    open: str
+    high: str
+    low: str
+    close: str
+    volume: str | None
+
+    @field_validator('open', 'high', 'low', 'close', 'volume')
+    @classmethod
+    def price(cls, value):
+        if value is None: return value
+        parsed = decimal_value(value)
+        require(parsed >= 0, 'UNDERLYING_DATA_INVALID', 'Stock chart values must be nonnegative.')
+        return decimal_string(parsed)
+
+    @model_validator(mode='after')
+    def shape(self):
+        utc_datetime(self.time)
+        require(Decimal(self.low) <= min(Decimal(self.open), Decimal(self.close))
+                <= max(Decimal(self.open), Decimal(self.close)) <= Decimal(self.high),
+                'UNDERLYING_DATA_INVALID', 'Stock OHLC values are inconsistent.')
+        return self
+
+
+class UnderlyingHistoryPage(UnderlyingHistoryQuery):
+    bars: list[UnderlyingBar] = Field(max_length=1500)
+    source: Literal['ALPACA:native_stock_market', 'IBKR:native_stock_market']
+    observed_at: str
+    coverage: Literal['PARTIAL', 'UNAVAILABLE']
+    display_only: Literal[True] = True
+
+    @model_validator(mode='after')
+    def range(self):
+        utc_datetime(self.observed_at)
+        start, end = utc_datetime(self.time_from), utc_datetime(self.time_to)
+        times = [utc_datetime(bar.time) for bar in self.bars]
+        require(all(start <= time < end for time in times) and times == sorted(set(times)),
+                'UNDERLYING_DATA_INVALID', 'Stock chart times must be ordered, unique and in the requested window.')
+        require(self.source == self.context.broker + ':native_stock_market',
+                'EXECUTION_TARGET_CHANGED', 'Stock chart source differs from the requested broker.')
+        return self
+
+
+class UnderlyingQuote(UnderlyingScope):
+    bid: str | None
+    ask: str | None
+    last: str | None
+    as_of: str
+    observed_at: str
+    source: Literal['ALPACA:native_stock_market', 'IBKR:native_stock_market']
+    display_only: Literal[True] = True
+
+    @field_validator('bid', 'ask', 'last')
+    @classmethod
+    def price(cls, value):
+        if value is None: return value
+        require(decimal_value(value) >= 0, 'UNDERLYING_DATA_INVALID', 'Stock quote prices must be nonnegative.')
+        return decimal_string(decimal_value(value))
+
+    @model_validator(mode='after')
+    def times(self):
+        require(utc_datetime(self.as_of) <= utc_datetime(self.observed_at), 'UNDERLYING_DATA_INVALID', 'Stock quote time is in the future.')
+        require(self.source == self.context.broker + ':native_stock_market',
+                'EXECUTION_TARGET_CHANGED', 'Stock quote source differs from the requested broker.')
+        return self
+
+
+class UnderlyingSubscription(UnderlyingScope):
+    owner_id: Identifier
+    lease_seconds: int = Field(default=15, ge=5, le=60)
+
+
+class UnderlyingLease(UnderlyingSubscription):
+    subscription_id: Identifier
+    stream_ref: Identifier
+    expires_at: str
+
+    @model_validator(mode='after')
+    def expiry(self):
+        utc_datetime(self.expires_at)
+        return self
+
+
+class UnderlyingControl(UnderlyingScope):
+    owner_id: Identifier
+    subscription_id: Identifier
+
+
+def validate_history(query, page):
+    require(all(page.model_dump()[name] == value for name, value in query.model_dump().items()),
+            'UNDERLYING_RESPONSE_INVALID', 'Stock chart response differs from the requested scope/window.')
+    return page

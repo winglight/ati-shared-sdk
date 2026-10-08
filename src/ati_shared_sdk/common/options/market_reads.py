@@ -65,6 +65,14 @@ class OptionMarketReadsClient:
         from ..broker.option_stream_client import open_quotes
         return await open_quotes(_MarketQuoteTransport(self, context, pubsub), request)
 
+    async def underlying_history(self, query):
+        from .underlying_client import history, MarketTransport
+        return await history(MarketTransport(self, query.context), query)
+
+    async def stream_underlying_quotes(self, query, *, pubsub):
+        from .underlying_client import open_quotes, MarketTransport
+        return await open_quotes(MarketTransport(self, query.context), query, pubsub)
+
 
 class _MarketQuoteTransport:
     """Reuse the existing listener, envelope validation, heartbeat and stop."""
