@@ -15,6 +15,14 @@ from .lifecycle_allocation import LifecycleAllocationRequest, LifecycleAllocatio
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
+    async def research_snapshot(self, query):
+        from .research_evidence import ResearchRoundEvidence
+        query = ProtectionOrdersQuery.model_validate(query.model_dump(mode="json"))
+        result = ResearchRoundEvidence.model_validate(await self._response(
+            "/internal/options/v1/order-groups/research-snapshot", query.context, query.model_dump(mode="json")))
+        require(result.protection.query == query, "RESEARCH_EVIDENCE_CHANGED", "Orders returned another research round.")
+        return result
+
     async def pending_fees(self, query):
         from .fee_allocation import PendingFeeQuery, PendingFeePage
         query = PendingFeeQuery.model_validate(query.model_dump(mode="json"))
