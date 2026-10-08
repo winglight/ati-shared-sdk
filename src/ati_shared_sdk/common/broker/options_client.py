@@ -66,6 +66,12 @@ class OptionsReadClientMixin:
             client=client, timeout=self._timeout)
         return await remote.submit(command, recover=recover)
 
+    async def control_admitted_stock(self, command, *, cancel=False):
+        from ..options.dispatch_client import RunnerDispatchClient
+        client = await self._ensure_client()
+        return await RunnerDispatchClient(str(client.base_url), service_token=self._options_service_token,
+            client=client, timeout=self._timeout).control(command, cancel=cancel)
+
     async def place_guarded_stock_order(self, request):
         from ..options.dispatch_client import RunnerDispatchClient
         client = await self._ensure_client()
