@@ -54,6 +54,19 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
 class OptionAccountClient(OptionServiceHttpClient):
     error_prefix = "ACCOUNT_EVIDENCE"
 
+    async def import_flex_statement(self, request):
+        from .flex import FlexStatementImport, FlexStatementReceipt
+        request = FlexStatementImport.model_validate(request.model_dump(mode="json"))
+        payload = await self._response(self._base(request.context) + "/lifecycle/flex/import", request.context,
+            request.model_dump(mode="json"))
+        try:
+            result = FlexStatementReceipt.model_validate(payload)
+            require(result.context == request.context and result.file_hash == request.file_hash,
+                    "ACCOUNT_EVIDENCE_RESPONSE_INVALID", "Flex import receipt changed context or file.")
+            return result
+        except (ValidationError, OptionDomainError) as exc:
+            raise OptionDomainError("ACCOUNT_EVIDENCE_RESPONSE_INVALID", "Invalid Flex import receipt.", status=502) from exc
+
     @staticmethod
     def _base(target):
         return "/internal/options/v1/accounts/" + quote(target.account_id, safe="")

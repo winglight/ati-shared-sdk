@@ -18,6 +18,18 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def import_option_flex_statement(self, request):
+        from ..options.flex import FlexStatementImport, FlexStatementReceipt
+        request = FlexStatementImport.model_validate(request.model_dump(mode="json"))
+        body = await self._options_http("/lifecycle/flex/import", request.model_dump(mode="json"))
+        try:
+            result = FlexStatementReceipt.model_validate(body)
+            if result.context != request.context or result.file_hash != request.file_hash:
+                raise ValueError("Flex receipt changed context or file")
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Invalid Flex import receipt.", status=502) from exc
+
     async def admission_fence(self, target, *, enforce=False):
         from ..options.admission_activation import RunnerAdmissionFence
         from ..options.models import ExecutionTarget
