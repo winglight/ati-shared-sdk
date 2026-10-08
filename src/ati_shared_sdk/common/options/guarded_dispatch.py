@@ -129,7 +129,8 @@ class DispatchAuthorization(EvidenceModel):
         require(self.authority == authority and self.request_hash == request.request_hash,
                 "DISPATCH_AUTHORIZATION_INVALID", "Authority returned another dispatch proof.")
         require(utc_datetime(self.checked_at) <= now < utc_datetime(self.valid_until) <= utc_datetime(request.intent.expires_at),
-                "DISPATCH_AUTHORIZATION_EXPIRED", "Dispatch authority is not current.")
+                "DISPATCH_AUTHORIZATION_EXPIRED", f"{authority} authority is not current: checked={self.checked_at}, "
+                f"now={now.isoformat()}, until={self.valid_until}, intent_until={request.intent.expires_at}.")
 
 
 class StockDispatchReceipt(EvidenceModel):
