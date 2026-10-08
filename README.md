@@ -32,3 +32,16 @@ combines actual option/native/stock cash, verifies remaining quantity agreement,
 keeps missing fees unknown and preserves date-only lifecycle precision. This
 private evidence extension does not itself extend the Cloud execution-sample
 exchange contract or certify native broker connectivity.
+
+
+`option.execution-sample/v2` adds consent-filtered, opening-fill-linked native
+lifecycle attributions and actual delivery-stock exits. V1 wire fields remain
+frozen; IngestExecutionSample accepts either explicit version. Public facts omit
+private execution context, account, approval and raw lifecycle identifiers.
+Native activity and exit identities are scoped hashes. The same
+project_execution_cashflows algorithm recomputes Local and Cloud economics;
+Cloud checks native retirement ownership, actual stock quantity/direction,
+remaining exposure, cash components and fee quality. Closed date-only events
+retain closed_ny_date with closed_at=null. Known fees stay separate from missing
+fees, which leave net unknown. Corrections update the existing round revision;
+existing pairing, consent scopes, digest and exact batch ACK semantics apply.

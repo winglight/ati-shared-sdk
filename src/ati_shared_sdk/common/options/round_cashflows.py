@@ -108,21 +108,30 @@ class RoundCashProjection:
     quantities_agree: bool
     closing_at: str | None
     closing_ny_date: str | None
+    known_fees_cash: Decimal
 
 
 def project_round_cashflows(evidence):
     actions = {item.order_group.order_group_id: item.order_group.action for item in evidence.protection.groups}
-    options = project_cashflows(evidence.fills, evidence.fee_revisions, group_actions=actions)
+    return project_execution_cashflows(evidence.fills, evidence.fee_revisions, actions=actions,
+        lifecycle_effects=evidence.lifecycle_effects, delivery_exits=evidence.delivery_exits,
+        delivery_lots=evidence.delivery_lots, owned_lots=evidence.protection.lots)
+
+
+def project_execution_cashflows(fills, fee_revisions, *, actions, lifecycle_effects, delivery_exits,
+                               delivery_lots, owned_lots=None):
+    """One monetary algorithm for private Orders facts and public research facts."""
+    options = project_cashflows(fills, fee_revisions, group_actions=actions)
     quantities = dict(options.quantities)
     lifecycle, stock_cash, stock_fees = Decimal(0), Decimal(0), Decimal(0)
     missing = list(options.missing_fee_fill_ids)
     final = options.fees_final
-    times = [fill.effective_at for fill in evidence.fills if not fill.is_bust and actions[fill.order_group_id] != 'OPEN']
+    times = [fill.effective_at for fill in fills if not fill.is_bust and actions[fill.order_group_id] != 'OPEN']
     dates = []
     stock_count = shares = 0
     with localcontext() as ctx:
         ctx.prec = 160
-        for effect in evidence.lifecycle_effects:
+        for effect in lifecycle_effects:
             for item in effect.attributions:
                 quantities[item.contract_id] = quantities.get(item.contract_id, 0) + item.signed_option_contracts_delta
                 lifecycle += D(item.cash_delta)
@@ -130,7 +139,7 @@ def project_round_cashflows(evidence):
                 times.append(effect.effective_at)
             else:
                 dates.append(effect.effective_date)
-        for exit in evidence.delivery_exits:
+        for exit in delivery_exits:
             direction = 1 if exit.lot.signed_delivered_shares > 0 else -1
             for fill in exit.executions:
                 stock_cash += direction * fill.quantity * D(fill.price)
@@ -143,15 +152,20 @@ def project_round_cashflows(evidence):
                 else:
                     stock_fees += D(fill.fee_cash)
                     final &= fill.fee_status == 'FINAL'
+        latest_fees = {}
+        for fee in fee_revisions:
+            if fee.fill_id not in latest_fees or fee.revision > latest_fees[fee.fill_id].revision:
+                latest_fees[fee.fill_id] = fee
+        known_fees = sum((D(fee.fee_cash) for fee in latest_fees.values()), Decimal(0)) + stock_fees
         exit_cash = options.exit_cashflow + lifecycle + stock_cash
         fees = options.fees_cash + stock_fees if not missing else None
         net = options.entry_cashflow + exit_cash - fees if fees is not None else None
     owned = {}
-    for lot in evidence.protection.lots:
+    for lot in owned_lots or []:
         owned[lot.contract_id] = owned.get(lot.contract_id, 0) + lot.signed_remaining_contracts
-    agree = all(quantities.get(key, 0) == owned.get(key, 0) for key in quantities.keys() | owned.keys())
-    delivery_flat = not any(lot.signed_remaining_shares or lot.reserved_close_shares for lot in evidence.delivery_lots)
-    delivery_flat &= all(item.phase == 'SETTLED' for item in evidence.delivery_exits)
+    agree = owned_lots is None or all(quantities.get(key, 0) == owned.get(key, 0) for key in quantities.keys() | owned.keys())
+    delivery_flat = not any(lot.signed_remaining_shares or lot.reserved_close_shares for lot in delivery_lots)
+    delivery_flat &= all(item.phase == 'SETTLED' for item in delivery_exits)
     ny = ZoneInfo('America/New_York')
     exact = max(times, key=utc_datetime) if times else None
     exact_day = utc_datetime(exact).astimezone(ny).date().isoformat() if exact else None
@@ -161,4 +175,4 @@ def project_round_cashflows(evidence):
     closing_at = exact if exact_day and all(day < exact_day for day in dates) else None
     return RoundCashProjection(options.entry_cashflow, options.exit_cashflow, lifecycle, stock_cash, exit_cash,
         fees, net, final, tuple(sorted(missing)), quantities, options.fill_count, options.total_traded_contracts,
-        stock_count, shares, delivery_flat, agree, closing_at, closing_day)
+        stock_count, shares, delivery_flat, agree, closing_at, closing_day, known_fees)

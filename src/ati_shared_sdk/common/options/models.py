@@ -676,10 +676,92 @@ class OptionExecutionSampleDetails(OptionModel):
     interventions: list[OptionExecutionSampleDetailsInterventionsItem]
 
 
+class ExecutionLifecycleAttribution(OptionModel):
+    _definition: ClassVar[str | None] = 'ExecutionLifecycleAttribution'
+    opening_fill_id: str
+    leg_id: str
+    contract_id: str
+    signed_option_contracts_delta: int
+    delivered_shares: int
+    cash_delta: str
+
+
+class ExecutionLifecycleEffect(OptionModel):
+    _definition: ClassVar[str | None] = 'ExecutionLifecycleEffect'
+    source: str
+    activity_id: str
+    revision: int
+    kind: Literal['EXERCISE', 'ASSIGNMENT', 'EXPIRATION']
+    effective_at: str | None
+    effective_date: str | None
+    attributions: list[ExecutionLifecycleAttribution]
+
+
+class DeliveryExitExecution(OptionModel):
+    _definition: ClassVar[str | None] = 'DeliveryExitExecution'
+    fill_id: str
+    broker_execution_id: str
+    quantity: int
+    price: str
+    effective_at: str
+    fee_cash: str | None
+    fee_status: Literal['UNKNOWN', 'PROVISIONAL', 'FINAL']
+
+
+class ExecutionDeliveryExit(OptionModel):
+    _definition: ClassVar[str | None] = 'ExecutionDeliveryExit'
+    exit_id: str
+    source: str
+    activity_id: str
+    opening_fill_id: str
+    side: Literal['BUY', 'SELL']
+    executions: list[DeliveryExitExecution]
+
+
+class OptionExecutionSampleV2(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionExecutionSampleV2'
+    schema_: Literal['option.execution-sample/v2'] = Field(alias='schema')
+    instance_id: str
+    environment: Literal['PAPER', 'LIVE']
+    source_event_id: str
+    revision: int
+    selection_id: str
+    round_id: str
+    plan_hash: str
+    status: Literal['CLOSED', 'OPEN', 'RESIDUAL_EXPOSURE']
+    opened_at: str
+    closed_at: str | None
+    entry_cashflow: str
+    exit_cashflow: str
+    fees_cash: str
+    net_pnl: str | None
+    fees_status: Literal['PROVISIONAL', 'FINAL']
+    consent_revision: int
+    content_hash: str
+    closed_ny_date: str | None
+    option_exit_cashflow: str
+    lifecycle_cashflow: str
+    delivery_exit_cashflow: str
+    stock_fill_count: int
+    closed_stock_shares: int
+
+
+class OptionExecutionSampleDetailsV2(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionExecutionSampleDetailsV2'
+    sample_ref: OptionExecutionSampleDetailsV2SampleRef
+    actual_fills: list[Fill]
+    fee_revisions: list[FeeRevision]
+    interventions: list[OptionExecutionSampleDetailsV2InterventionsItem]
+    lifecycle_effects: list[ExecutionLifecycleEffect]
+    delivery_exits: list[ExecutionDeliveryExit]
+    delivery_reserved_shares: int
+    pending_delivery_exit: bool
+
+
 class IngestExecutionSample(OptionModel):
     _definition: ClassVar[str | None] = 'IngestExecutionSample'
-    sample: OptionExecutionSample
-    details: OptionExecutionSampleDetails
+    sample: OptionExecutionSample | OptionExecutionSampleV2
+    details: OptionExecutionSampleDetails | OptionExecutionSampleDetailsV2
 
 
 class SelectionBundlePayload(OptionModel):
@@ -937,6 +1019,22 @@ class OptionExecutionSampleDetailsInterventionsItem(OptionModel):
     reason: str
 
 
+class OptionExecutionSampleDetailsV2SampleRef(OptionModel):
+    _definition: ClassVar[str | None] = None
+    instance_id: str
+    source_event_id: str
+    revision: int
+    content_hash: str
+
+
+class OptionExecutionSampleDetailsV2InterventionsItem(OptionModel):
+    _definition: ClassVar[str | None] = None
+    event_id: str
+    kind: Literal['MANUAL_CLOSE', 'STOP_TIGHTEN', 'RECOVERY', 'ASSIGNMENT_REVIEW']
+    effective_at: str
+    reason: str
+
+
 class SelectionBundlePayloadRights(OptionModel):
     _definition: ClassVar[str | None] = None
     license_reference: str
@@ -1033,6 +1131,12 @@ ValidateVersion.model_rebuild()
 PublishVersion.model_rebuild()
 OptionExperimentProtocol.model_rebuild()
 OptionExecutionSampleDetails.model_rebuild()
+ExecutionLifecycleAttribution.model_rebuild()
+ExecutionLifecycleEffect.model_rebuild()
+DeliveryExitExecution.model_rebuild()
+ExecutionDeliveryExit.model_rebuild()
+OptionExecutionSampleV2.model_rebuild()
+OptionExecutionSampleDetailsV2.model_rebuild()
 IngestExecutionSample.model_rebuild()
 SelectionBundlePayload.model_rebuild()
 JWSProtectedHeader.model_rebuild()
@@ -1060,6 +1164,8 @@ OptionExperimentProtocolBudget.model_rebuild()
 OptionExperimentProtocolReproducibility.model_rebuild()
 OptionExecutionSampleDetailsSampleRef.model_rebuild()
 OptionExecutionSampleDetailsInterventionsItem.model_rebuild()
+OptionExecutionSampleDetailsV2SampleRef.model_rebuild()
+OptionExecutionSampleDetailsV2InterventionsItem.model_rebuild()
 SelectionBundlePayloadRights.model_rebuild()
 ImportReceiptResultsItem.model_rebuild()
 OptionSelectionSpecContractFiltersDteCalendar.model_rebuild()

@@ -30,7 +30,14 @@ def normalize_node(node: dict, value: Any) -> Any:
     if "anyOf" in node:
         if value is None:
             return None
-        return normalize_node(next(part for part in node["anyOf"] if part.get("type") != "null"), value)
+        candidates = [part for part in node["anyOf"] if part.get("type") != "null"]
+        if len(candidates) == 1:
+            return normalize_node(candidates[0], value)
+        matching = [part for part in candidates if Draft202012Validator(
+            {**SCHEMA, **part}, format_checker=FormatChecker()).is_valid(value)]
+        if len(matching) != 1:
+            raise OptionDomainError("SPEC_INVALID", "Wire value must match one explicit contract version.")
+        return normalize_node(matching[0], value)
     if isinstance(value, dict):
         return {key: normalize_node(node["properties"][key], child) for key, child in value.items()}
     if isinstance(value, list):
