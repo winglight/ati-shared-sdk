@@ -1,4 +1,4 @@
-"""Current attributed delivery effects; independent stock exits remain separate."""
+"""Attributed delivery effects with independently proven stock-exit balances."""
 from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
@@ -44,6 +44,8 @@ class OwnedDeliveryLot(EvidenceModel):
     allocated_at: str
     financial_sequence: int = Field(ge=1,le=2**53-1)
     disposition: Literal['REVIEW_ONLY']='REVIEW_ONLY'
+    closed_shares: int = Field(default=0, ge=0, le=2**53-1)
+    reserved_close_shares: int = Field(default=0, ge=0, le=2**53-1)
 
     @field_validator('cash_delta')
     @classmethod
@@ -60,7 +62,18 @@ class OwnedDeliveryLot(EvidenceModel):
             require(date.fromisoformat(self.effective_date).isoformat()==self.effective_date,
                 'DELIVERY_LOT_INVALID','Delivery date must retain its native ISO date.')
         utc_datetime(self.allocated_at)
+        require(self.closed_shares + self.reserved_close_shares <= abs(self.signed_delivered_shares),
+            'DELIVERY_QUANTITY_CONFLICT','Stock exits exceed the latest attributed delivery quantity.')
         return self
+
+    @property
+    def signed_remaining_shares(self):
+        remaining=abs(self.signed_delivered_shares)-self.closed_shares
+        return remaining if self.signed_delivered_shares>0 else -remaining
+
+    @property
+    def available_shares(self):
+        return abs(self.signed_remaining_shares)-self.reserved_close_shares
 
 
 def project_delivery_lots(receipts):
