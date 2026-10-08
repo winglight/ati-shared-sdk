@@ -109,6 +109,8 @@ def default_scene_policies() -> tuple[LlmScenePolicy, ...]:
         ("agent.sample", "历史 Agent 信号样本", "strategy_studio_agent_signal_sample", "L2"),
         ("agent.review", "Agent 阶段评审", "strategy_studio_agent_stage_review", "L1"),
         ("research.hosted", "Research V3 Hosted Assessment", "research_v3_hosted_assessment", "L2"),
+        ("options.recommend", "期权方案推荐", "studio_options_recommendation", "L2"),
+        ("options.review", "期权方案有效性复核", "studio_options_validity_review", "L2"),
         ("ipo.research", "IPO 招股书分析", "strategy_ipo_research", "L2"),
         ("runtime.daily", "Runtime 日报", "strategy_spec_runtime_daily_report", "L1"),
         ("runtime.periodic", "Runtime 周期报告", "strategy_spec_runtime_periodic_report", "L1"),

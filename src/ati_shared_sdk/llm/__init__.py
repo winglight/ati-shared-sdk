@@ -2,6 +2,8 @@
 
 from ati_shared_sdk.common.llm_types import LlmRunResult
 
+from .execution_budget import LlmExecutionBudget, llm_execution_budget
+
 from .policies import LlmAiPolicy, LlmScenePolicy, LlmStagePolicy, LlmRoutingSubject, llm_routing_context
 
 from .governor import (
@@ -32,6 +34,7 @@ from .service import (
 )
 
 __all__ = [
+    "LlmExecutionBudget", "llm_execution_budget",
     "LlmAiPolicy", "LlmScenePolicy", "LlmStagePolicy", "LlmRoutingSubject", "llm_routing_context",
     "LlmProviderConfig",
     "LlmFailoverPolicy",

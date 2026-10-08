@@ -32,6 +32,7 @@ from ati_shared_sdk.common.user_preferences import (
 from ati_shared_sdk.database import BaseRepository
 from ati_shared_sdk.llm.policies import LlmAiPolicy, LlmRoutingSubject, current_llm_routing_subject
 from ati_shared_sdk.llm.credentials import ProviderCredentialCodec, ProviderCredentialError
+from ati_shared_sdk.llm.execution_budget import current_execution_budget, bound_request_payload, mark_execution_dispatched
 
 
 from ati_shared_sdk.llm.governor import (
@@ -1993,6 +1994,18 @@ class LlmService:
                               "effectiveLevel": level, "policyVersion": ai_policy.version}
         else:
             candidates = self._eligible_provider_candidates(policy)
+        budget = current_execution_budget()
+        if budget is not None:
+            allowed = routed if ai_policy.routing_enabled or ai_policy.free_members_l1_only else self._list_configured_providers()
+            pinned = [item for item in allowed if item.enabled and item.provider_id == budget.provider_id and item.model == budget.model
+                and _is_openai_compatible_provider(item.provider)]
+            candidates = self._eligible_provider_candidates(policy, routed=pinned)
+            if candidates:
+                active_config = candidates[0]
+            route_metadata["executionBudget"] = {"providerId": budget.provider_id, "model": budget.model,
+                "maxTotalTokens": budget.max_total_tokens}
+            max_attempts = 1
+            max_providers = 1
         if max_providers is not None:
             candidates = candidates[:max(1, int(max_providers))]
         run_timeout_seconds = max(1, int(timeout_seconds)) if timeout_seconds is not None else None
@@ -3344,6 +3357,7 @@ async def _request_chat_completion_once(
     # delivered separately from the initiating HTTP request. Do not turn a
     # slow model response into a synthetic failure at the transport layer.
     async with httpx.AsyncClient(timeout=None, http2=False, limits=limits) as client:
+        mark_execution_dispatched()
         try:
             async with client.stream(
                 "POST", target_url, headers=headers, json=request_payload
@@ -3480,10 +3494,12 @@ async def _request_openai_response_once(
     if previous_response_id:
         payload["previous_response_id"] = previous_response_id
     from ati_shared_sdk.llm.request_budget import validate_request_budget
-    validate_request_budget(payload, model=config.model, output_tokens=config.max_output_tokens)
+    output_limit = bound_request_payload(payload, model=config.model, parameter="max_output_tokens")
+    validate_request_budget(payload, model=config.model, output_tokens=output_limit)
     headers = _build_upstream_headers(token=config.token)
     headers["Accept"] = "text/event-stream" if config.stream else "application/json"
     async with httpx.AsyncClient(timeout=None, http2=False) as client:
+        mark_execution_dispatched()
         if not config.stream:
             response = await client.post(target_url, headers=headers, json=payload)
             response.raise_for_status()
@@ -4082,7 +4098,8 @@ def _build_chat_request_payload(
                 {"type": "image_url", "image_url": {"url": url}} for url in images
             ]]
         from ati_shared_sdk.llm.request_budget import validate_request_budget
-        validate_request_budget(payload, model=config.model, output_tokens=config.max_output_tokens)
+        output_limit = bound_request_payload(payload, model=config.model, parameter=config.output_token_parameter)
+        validate_request_budget(payload, model=config.model, output_tokens=output_limit)
         return payload
     if attachments:
         message["attachments"] = [dict(item) for item in attachments]
@@ -4090,7 +4107,8 @@ def _build_chat_request_payload(
         config.is_new_session if is_new_session is None else is_new_session
     )
     from ati_shared_sdk.llm.request_budget import validate_request_budget
-    validate_request_budget(payload, model=config.model, output_tokens=config.max_output_tokens)
+    output_limit = bound_request_payload(payload, model=config.model, parameter=config.output_token_parameter, native=False)
+    validate_request_budget(payload, model=config.model, output_tokens=output_limit)
     return payload
 
 
