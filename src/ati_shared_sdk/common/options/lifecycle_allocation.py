@@ -3,7 +3,7 @@
 from decimal import Decimal, localcontext
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier, LifecycleEvidence, Quantity, account_key
 from .canonical import decimal_value, digest, utc_datetime
@@ -92,15 +92,38 @@ class LifecycleAllocationQuery(EvidenceModel):
     limit: int = Field(ge=1, le=200)
 
 
+class LifecycleLotIdentity(EvidenceModel):
+    lot_id: Identifier
+    basket_id: Identifier
+    round_id: Identifier
+    leg_id: Identifier
+    contract_id: Identifier
+
+
 class LifecycleAllocationPage(EvidenceModel):
     query: LifecycleAllocationQuery
     receipts: list[LifecycleAllocationReceipt] = Field(max_length=200)
     next_sequence: int = Field(ge=0, le=2**53 - 1)
     has_more: bool
+    affected_lots: dict[Hash, list[LifecycleLotIdentity]] = Field(default_factory=dict, max_length=200)
+
+    @model_serializer(mode='wrap')
+    def preserve_existing_wire(self, handler):
+        value=handler(self)
+        if not self.affected_lots:
+            value.pop('affected_lots',None)
+        return value
 
     @model_validator(mode="after")
     def page_bounds(self):
         sequences = [item.financial_sequence for item in self.receipts]
+        reversals={item.event.revision_ref for item in self.receipts if not item.attributions
+            and item.event.signed_option_contracts_delta==0 and item.request.previous_event_ref is not None}
+        contracts={item.event.revision_ref:item.event.contract_id for item in self.receipts}
+        require(set(self.affected_lots)<=reversals and all(len(lots)<=1000 and
+            len({lot.lot_id for lot in lots})==len(lots) and all(lot.contract_id==contracts[ref] for lot in lots)
+            for ref,lots in self.affected_lots.items()),
+            'LIFECYCLE_ALLOCATION_RESPONSE_INVALID','Affected identities must describe returned zero revisions only.')
         require(len(sequences) <= self.query.limit and sequences == sorted(set(sequences))
                 and all(value > self.query.after_sequence for value in sequences)
                 and self.next_sequence == (sequences[-1] if sequences else self.query.after_sequence)
