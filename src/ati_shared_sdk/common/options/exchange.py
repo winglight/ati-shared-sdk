@@ -113,7 +113,7 @@ class SelectionExchangeVerifier:
         now = self.clock()
         require(now.tzinfo is not None, "TIME_INVALID", "Verifier clock must be timezone aware.")
         seconds, skew = now.timestamp(), self.skew_seconds
-        require(0 <= payload.iat <= payload.nbf < payload.exp and payload.iat <= seconds + skew
+        require(0 <= payload.iat < payload.exp and 0 <= payload.nbf < payload.exp and payload.iat <= seconds + skew
                 and payload.nbf <= seconds + skew and seconds < payload.exp + skew,
                 "BUNDLE_EXPIRED", "Bundle is not currently valid.")
         require([item.selection_id for item in payload.selections] == sorted(item.selection_id for item in payload.selections),
