@@ -23,3 +23,12 @@ quantity reservation. Orders and Risk exchange independent delivery proofs;
 The dedicated cash estimator covers long sells and full-cash short buybacks.
 These contracts preserve the existing option exchange spec and Account
 checkpoint; only attributed delivery-stock review can accompany an exact proof.
+
+
+Options round cash now supports private owner-scoped native lifecycle effects
+and proven delivery stock-exit executions in ResearchRoundEvidence. Empty extras
+are omitted to preserve prior option-only snapshots. project_round_cashflows
+combines actual option/native/stock cash, verifies remaining quantity agreement,
+keeps missing fees unknown and preserves date-only lifecycle precision. This
+private evidence extension does not itself extend the Cloud execution-sample
+exchange contract or certify native broker connectivity.

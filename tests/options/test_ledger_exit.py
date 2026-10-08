@@ -34,6 +34,36 @@ def test_spy_actual_cash_and_contract_count(golden):
         OptionSelection.model_validate(golden["selection"])) == result
 
 
+def test_expiration_cash_uses_native_retirement_without_inventing_a_closing_fill_or_time(golden):
+    from types import SimpleNamespace as N
+    from ati_shared_sdk.common.options.canonical import digest
+    from ati_shared_sdk.common.options.models import OptionExecutionSpec
+    from ati_shared_sdk.common.options.round_cashflows import RoundLifecycleEffect, project_round_cashflows
+    spec = OptionExecutionSpec.model_validate(golden['plan']['spec'])
+    opening = [Fill.model_validate(fill) for fill in golden['fills'][:2]]
+    effects = []
+    for fill in opening:
+        activity = 'expiry-' + fill.leg_id
+        effects.append(RoundLifecycleEffect(context=spec.execution_target, source='IB_ACCOUNT', activity_id=activity,
+            event_ref=digest(['IB_ACCOUNT', activity, 1]), revision=1, kind='EXPIRATION', effective_at=None,
+            effective_date='2026-10-09', attributions=[dict(lot_id='lot-' + fill.leg_id, basket_id=spec.basket_id,
+                round_id='expiry-round', leg_id=fill.leg_id, contract_id=fill.contract_id,
+                signed_option_contracts_delta=-fill.contracts if fill.side=='BUY' else fill.contracts,
+                delivered_shares=0, cash_delta='0')]))
+    evidence = N(fills=opening, fee_revisions=[FeeRevision.model_validate(fee) for fee in golden['fees'][:2]],
+        lifecycle_effects=effects, delivery_lots=[], delivery_exits=[], protection=N(
+            groups=[N(order_group=N(order_group_id=g['order_group_id'], action=g['action'])) for g in golden['order_groups']],
+            lots=[N(contract_id=fill.contract_id, signed_remaining_contracts=0) for fill in opening]))
+    result = project_round_cashflows(evidence)
+    assert result.quantities_agree and not any(result.quantities.values()) and result.delivery_flat
+    assert result.entry_cashflow == -260 and result.exit_cashflow == 0 and result.net_cashflow == Decimal('-262.6')
+    assert result.fill_count == 2 and result.total_traded_contracts == 4
+    assert result.closing_at is None and result.closing_ny_date == '2026-10-09'
+    evidence.fee_revisions = []
+    unknown = project_round_cashflows(evidence)
+    assert unknown.fees_cash is None and unknown.net_cashflow is None and not unknown.fees_final
+
+
 def test_duplicate_execution_and_late_fee_revision_do_not_add_rounds_or_contracts(golden):
     fills = golden["fills"] * 3
     fees = golden["fees"] * 2
