@@ -227,7 +227,7 @@ class AccountFeeEvidence(EvidenceModel):
 
 
 class CashExecutionEvidence(EvidenceModel):
-    source: Literal["ALPACA_ACCOUNT_FILL"]
+    source: Literal["ALPACA_ACCOUNT_FILL", "IB_ACCOUNT_EXECUTION"]
     activity_id: Identifier
     execution_id: Identifier
     broker_order_id: Identifier
@@ -247,11 +247,22 @@ class CashExecutionEvidence(EvidenceModel):
         quantity = decimal_value(self.quantity)
         require(quantity > 0 and quantity == quantity.to_integral_value() and decimal_value(self.price) >= 0,
                 "EXPOSURE_FILLS_INVALID", "Account execution requires exact whole-share economics.")
-        require(str(UUID(self.execution_id)) == self.execution_id and
-                self.activity_id.endswith("::" + self.execution_id) and
-                str(UUID(self.broker_order_id)) == self.broker_order_id and
-                self.instrument_id == "ALPACA:" + str(UUID(self.instrument_id.removeprefix("ALPACA:"))),
-                "EXPOSURE_FILLS_INVALID", "Retain the full activity ID and exact native identities.")
+        if self.source == "ALPACA_ACCOUNT_FILL":
+            require(str(UUID(self.execution_id)) == self.execution_id and
+                    self.activity_id.endswith("::" + self.execution_id) and
+                    str(UUID(self.broker_order_id)) == self.broker_order_id and
+                    self.instrument_id == "ALPACA:" + str(UUID(self.instrument_id.removeprefix("ALPACA:"))),
+                    "EXPOSURE_FILLS_INVALID", "Retain the full activity ID and exact native identities.")
+        else:
+            import re
+            from algo_trader_broker_sdk.options_events import OptionExecutionRevision
+            family, _, suffix = self.execution_id.rpartition(".")
+            require(re.fullmatch(r"[^\s.]+(?:\.[^\s.]+)+\.[0-9]+", self.execution_id) is not None
+                    and self.activity_id == self.execution_id
+                    and re.fullmatch(r"IBKR_PERM_ID:[1-9][0-9]*", self.broker_order_id) is not None
+                    and re.fullmatch(r"IBKR:[1-9][0-9]*", self.instrument_id) is not None,
+                    "EXPOSURE_FILLS_INVALID", "IB requires the full execId, permanent order identity and conId.")
+            OptionExecutionRevision("IB_EXECUTION_ID", family + ".01", int(suffix)).check_native_id(self.execution_id)
         utc_datetime(self.effective_at)
         return self
 
@@ -321,7 +332,8 @@ class BrokerAccountObservation(EvidenceModel):
         require(len({item.activity_id for item in self.cash_executions}) == len(self.cash_executions),
                 "EXPOSURE_FILLS_INVALID", "Account cash activities must be unique.")
         for item in self.cash_executions:
-            require(self.execution_target.broker == "ALPACA" and utc_datetime(item.effective_at) <= utc_datetime(self.as_of),
+            broker = "ALPACA" if item.source == "ALPACA_ACCOUNT_FILL" else "IBKR"
+            require(self.execution_target.broker == broker and utc_datetime(item.effective_at) <= utc_datetime(self.as_of),
                     "EXPOSURE_FILLS_INVALID", "Account funds must follow the same broker's booked execution.")
         return self
 
