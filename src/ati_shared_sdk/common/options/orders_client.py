@@ -15,6 +15,17 @@ from .lifecycle_allocation import LifecycleAllocationRequest, LifecycleAllocatio
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
+    async def delivery_lots(self, query):
+        from .delivery_lots import DeliveryLotQuery, DeliveryLotPage
+        checked=DeliveryLotQuery.model_validate(query.model_dump(mode='json'))
+        payload=await self._response('/internal/options/v1/lifecycle/delivery-lots',checked.context,checked.model_dump(mode='json'))
+        try:
+            result=DeliveryLotPage.model_validate(payload)
+            require(result.query==checked,'DELIVERY_PAGE_INVALID','Orders returned another delivery scope.')
+        except (ValidationError,OptionDomainError) as exc:
+            raise OptionDomainError('DELIVERY_PAGE_INVALID','Orders returned a malformed delivery page.',status=502) from exc
+        return result
+
     async def research_snapshot(self, query):
         from .research_evidence import ResearchRoundEvidence
         query = ProtectionOrdersQuery.model_validate(query.model_dump(mode="json"))
