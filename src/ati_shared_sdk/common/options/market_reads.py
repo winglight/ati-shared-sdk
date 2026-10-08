@@ -4,6 +4,7 @@ from algo_trader_broker_sdk import dataclass_to_payload, BrokerContractError
 from algo_trader_broker_sdk.options import (
     OptionScope, OptionContractQuery, ContractPage, QualificationRequest, QualificationBatch,
     OptionHistoryRequest, OptionHistoryPage, option_from_payload,
+    SnapshotRequest, OptionMarketSnapshot,
 )
 from algo_trader_broker_sdk.options_capabilities import OptionCapabilities
 from ..broker.options_validation import scope_of, validate_read_response
@@ -53,6 +54,9 @@ class OptionMarketReadsClient:
 
     async def resolve(self, context, request):
         return await self._market_read("/contracts/resolve", context, request, QualificationRequest, QualificationBatch)
+
+    async def raw_snapshot(self, context, request):
+        return await self._market_read("/quotes/raw-snapshot", context, request, SnapshotRequest, OptionMarketSnapshot)
 
     async def history(self, context, request):
         return await self._market_read("/history", context, request, OptionHistoryRequest, OptionHistoryPage)
