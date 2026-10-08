@@ -1,6 +1,10 @@
 """Options-to-Risk evaluation and atomic reservation/preparation client."""
 
-from .account_evidence import EvidenceModel, Hash
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest
 from .entry_risk import OptionEntryDecision, OptionEntryRequest
 from .errors import require
@@ -29,8 +33,48 @@ class OptionEntryPrepared(EvidenceModel):
         return self
 
 
+class OptionEntryOutcome(EvidenceModel):
+    """Prepared receipt or permanent proof that this exact entry was fenced."""
+    request: OptionEntryRequest
+    state: Literal["PREPARED", "REJECTED", "CANCELED"]
+    preparation: OptionEntryPrepared | None
+    reasons: list[Identifier] = Field(max_length=100)
+    resolution_hash: Hash
+
+    @model_validator(mode="after")
+    def validate_resolution(self):
+        require((self.state == "PREPARED") == (self.preparation is not None)
+                and bool(self.reasons) == (self.state != "PREPARED"),
+                "ENTRY_OUTCOME_INVALID", "Preparation and terminal reasons differ from the resolution state.")
+        if self.preparation is not None:
+            self.preparation.check(self.request)
+        require(self.resolution_hash == digest(self.model_dump(mode="json", exclude={"resolution_hash"})),
+                "ENTRY_OUTCOME_INVALID", "Entry resolution hash differs from its retained evidence.")
+        return self
+
+    @classmethod
+    def create(cls, request, state, *, preparation=None, reasons=None):
+        wire = dict(request=request.model_dump(mode="json"), state=state,
+            preparation=preparation.model_dump(mode="json") if preparation is not None else None, reasons=reasons or [])
+        return cls.model_validate({**wire, "resolution_hash": digest(wire)})
+
+
 class OptionEntryClient(OptionServiceHttpClient):
     error_prefix = "OPTION_ENTRY"
+
+    async def _outcome(self, request, *, cancel=False):
+        request = OptionEntryRequest.model_validate(request.model_dump(mode="json"))
+        path = "/internal/options/v1/entry-preparations" + ("/cancel" if cancel else "")
+        result = OptionEntryOutcome.model_validate(await self._response(path,
+            request.context, request.model_dump(mode="json")))
+        require(result.request == request, "ENTRY_OUTCOME_INVALID", "Risk resolved another entry request.")
+        return result
+
+    async def prepare_outcome(self, request):
+        return await self._outcome(request)
+
+    async def cancel_preparation(self, request):
+        return await self._outcome(request, cancel=True)
 
     async def replace(self, request):
         from .reprice import OptionEntryReplacementRequest, opening_terms
