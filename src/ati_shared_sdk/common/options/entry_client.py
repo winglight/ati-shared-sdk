@@ -62,6 +62,21 @@ class OptionEntryOutcome(EvidenceModel):
 class OptionEntryClient(OptionServiceHttpClient):
     error_prefix = "OPTION_ENTRY"
 
+    async def account_limits(self, target):
+        from .account_limits import AccountLimitsView
+        result = AccountLimitsView.model_validate(await self._response('/internal/exposure/v1/accounts/limits', target))
+        require(result.context == target, 'EXECUTION_TARGET_CHANGED', 'Risk returned limits for another execution context.')
+        return result
+
+    async def update_account_limits(self, request):
+        from .account_limits import AccountLimitsUpdate, AccountLimitsView
+        request = AccountLimitsUpdate.model_validate(request.model_dump(mode='json'))
+        result = AccountLimitsView.model_validate(await self._response('/internal/exposure/v1/accounts/limits',
+            request.context, request.model_dump(mode='json')))
+        require(result.context == request.context and result.resource_version == request.expected_version + 1,
+            'ACCOUNT_LIMIT_RECEIPT_INVALID', 'Risk returned another limit update receipt.')
+        return result
+
     async def _outcome(self, request, *, cancel=False):
         request = OptionEntryRequest.model_validate(request.model_dump(mode="json"))
         path = "/internal/options/v1/entry-preparations" + ("/cancel" if cancel else "")
