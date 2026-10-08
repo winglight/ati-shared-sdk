@@ -130,6 +130,22 @@ class StockReflectionEvidence(EvidenceModel):
     fills: list[StockExecutionEvidence] = Field(min_length=1, max_length=10000)
     checked_at: str
 
+    def require_account_executions(self, observation):
+        state = self.native_evidence.state
+        booked = [item for item in observation.cash_executions if item.broker_order_id == state.broker_order_id]
+        require(len(booked) == len(self.fills), "ACCOUNT_EXECUTIONS_UNREFLECTED",
+                "Every local fill needs an independent booked Account activity.")
+        matched = set()
+        for fill in self.fills:
+            candidates = [item for item in booked if fill.broker_execution_id in {item.activity_id, item.execution_id}
+                and item.instrument_id == state.query.instrument_id and item.symbol == state.query.symbol
+                and item.side == state.query.side and item.currency == fill.currency
+                and decimal_value(item.quantity) == decimal_value(fill.quantity)
+                and decimal_value(item.price) == decimal_value(fill.price)]
+            require(len(candidates) == 1 and candidates[0].activity_id not in matched,
+                    "ACCOUNT_EXECUTIONS_UNREFLECTED", "Account activity must match the exact native order, asset and execution economics.")
+            matched.add(candidates[0].activity_id)
+
     @model_validator(mode="after")
     def filled_order(self):
         command, state = self.native_evidence.command, self.native_evidence.state
