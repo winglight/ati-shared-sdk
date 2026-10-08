@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from ati_shared_sdk.common.options.account_evidence import (
     BrokerAccountObservation, BrokerPositionEvidence, LifecycleEvidence, OrdersOwnershipEvidence,
-    OwnedLotEvidence, account_key, normalize_position_cost, reconcile_account,
+    OwnedLotEvidence, StockInventoryEvidence, StockPositionEvidence, account_key, normalize_position_cost, reconcile_account,
 )
 from ati_shared_sdk.common.options.canonical import digest
 from ati_shared_sdk.common.options.errors import OptionDomainError
@@ -65,6 +65,23 @@ def test_exact_inventory_and_stable_account_key(pair):
     assert account_key(changed) == account_key(observation.execution_target)
     with pytest.raises(OptionDomainError, match="EXECUTION_TARGET_CHANGED"):
         reconcile_account(observation, copy(ownership, execution_target=changed))
+
+
+def test_native_stock_inventory_preserves_unknown_empty_and_signed_quantity(pair):
+    observation,_ = pair
+    assert observation.stock_inventory is None and 'stock_inventory' not in observation.model_dump(mode='json')
+    empty=StockInventoryEvidence(source='IB_POSITION_MULTI',positions=[],complete=True,reason_codes=[],
+        as_of=observation.as_of,received_at=observation.received_at,raw_ref='e'*64)
+    assert copy(observation,stock_inventory=empty.model_dump(mode='json')).stock_inventory.positions == []
+    position=StockPositionEvidence(instrument_id='IBKR:100',symbol='SPY',signed_quantity='-100.125',currency='USD',
+        raw_ref='f'*64,broker_as_of=observation.as_of,received_at=observation.received_at)
+    stock=copy(empty,positions=[position.model_dump(mode='json')])
+    assert copy(observation,stock_inventory=stock.model_dump(mode='json')).stock_inventory.positions[0].signed_quantity == '-100.125'
+    for values in (dict(positions=[position.model_dump(mode='json')]*2),dict(reason_codes=['UNRESOLVED'])):
+        with pytest.raises(ValidationError,match='STOCK_INVENTORY_INVALID'):
+            copy(empty,**values)
+    with pytest.raises(ValidationError,match='STOCK_INVENTORY_INVALID'):
+        copy(observation,stock_inventory=copy(empty,source='ALPACA_POSITIONS').model_dump(mode='json'))
 
 
 def test_external_inventory_is_not_auto_assigned(pair):
