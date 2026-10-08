@@ -1,6 +1,7 @@
 """Control and retained native evidence for a previously admitted stock order."""
 
 from datetime import timedelta
+from decimal import Decimal, localcontext
 
 from pydantic import Field, model_validator
 
@@ -102,5 +103,52 @@ class StockTerminalEvidence(EvidenceModel):
                 and self.native_evidence.evidence_hash == self.query.evidence_ref,
                 "EXPOSURE_TERMINAL_INVALID", "Terminal proof must retain its order, reservation and payload.")
         self.native_evidence.require_zero_terminal()
+        utc_datetime(self.checked_at)
+        return self
+
+
+class StockExecutionEvidence(EvidenceModel):
+    fill_id: int = Field(ge=1)
+    broker_execution_id: Identifier
+    quantity: str
+    price: str
+    currency: str
+
+    @model_validator(mode="after")
+    def exact_execution(self):
+        quantity = decimal_value(self.quantity)
+        require(quantity > 0 and quantity == quantity.to_integral_value() and
+                decimal_value(self.price) >= 0 and self.currency == "USD",
+                "EXPOSURE_FILLS_INVALID", "Cash reflection requires actual whole-share USD executions.")
+        return self
+
+
+class StockReflectionEvidence(EvidenceModel):
+    query: StockTerminalQuery
+    native_evidence: StockControlEvidence
+    order_payload_hash: Hash
+    fills: list[StockExecutionEvidence] = Field(min_length=1, max_length=10000)
+    checked_at: str
+
+    @model_validator(mode="after")
+    def filled_order(self):
+        command, state = self.native_evidence.command, self.native_evidence.state
+        require(command.context == self.query.context and command.original.intent.order_id == self.query.order_id
+                and command.original.intent.reservation_id == self.query.reservation_id
+                and command.original.intent.order_payload_hash == self.order_payload_hash,
+                "EXPOSURE_TERMINAL_INVALID", "Reflection must retain its order, reservation and payload.")
+        require(state.status in {"FILLED", "CANCELLED", "EXPIRED", "REJECTED"} and state.filled_quantity is not None,
+                "EXPOSURE_UNRESOLVED", "Reflection requires an explicit native terminal quantity.")
+        require(len({item.fill_id for item in self.fills}) == len(self.fills) and
+                len({item.broker_execution_id for item in self.fills}) == len(self.fills),
+                "EXPOSURE_FILLS_INVALID", "Executions cannot be counted twice.")
+        with localcontext() as context:
+            context.prec = 160
+            filled = sum((decimal_value(item.quantity) for item in self.fills), Decimal(0))
+        require(0 < filled == decimal_value(state.filled_quantity) <= decimal_value(state.query.quantity),
+                "EXPOSURE_FILLS_INCOMPLETE", "Local executions must exactly match native terminal fills.")
+        require(self.query.evidence_ref == digest(dict(native=self.native_evidence.model_dump(mode="json"),
+                    fills=[item.model_dump(mode="json") for item in self.fills])),
+                "CONTENT_HASH_CONFLICT", "Reflection proof changed its native observation or executions.")
         utc_datetime(self.checked_at)
         return self

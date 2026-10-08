@@ -75,3 +75,10 @@ class ExposureRelease(EvidenceModel):
     expected_version: Annotated[int, Field(ge=1, le=2**53 - 1)]
     reason: Identifier
     orders_evidence_ref: Identifier | None
+
+
+class ExposureReflect(EvidenceModel):
+    context: ExecutionTarget
+    command_id: Identifier
+    expected_version: Annotated[int, Field(ge=1, le=2**53 - 1)]
+    orders_evidence_ref: Hash
