@@ -33,7 +33,7 @@ def broker_number(value):
 
 class StockDispatchPayload(EvidenceModel):
     symbol: Identifier
-    side: Literal["BUY"]
+    side: Literal["BUY", "SELL"]
     quantity: str
     order_type: Literal["LMT"]
     limit_price: str
@@ -47,7 +47,7 @@ class StockDispatchPayload(EvidenceModel):
     tif: Literal["DAY", "GTC"] = "DAY"
     client_order_id: Identifier
     outside_rth: bool | None = None
-    position_effect: Literal["OPEN"] | None = None
+    position_effect: Literal["OPEN", "CLOSE"] | None = None
     adapter_order_id: None = None
     adapter_parameters: dict = Field(default_factory=dict)
 
@@ -60,6 +60,9 @@ class StockDispatchPayload(EvidenceModel):
 
     @model_validator(mode="after")
     def runtime_parameters(self):
+        require((self.side == "BUY" and self.position_effect in {None, "OPEN"}) or
+                (self.side == "SELL" and self.position_effect == "CLOSE"),
+                "DISPATCH_REQUEST_INVALID", "Cash sells require an explicit owned close.")
         canonical_bytes(self.adapter_parameters)
         require(set(self.adapter_parameters) <= {"executionContext", "executionRequestTimeoutSeconds"},
                 "DISPATCH_REQUEST_INVALID", "Guarded stock requests do not accept arbitrary adapter overrides.")

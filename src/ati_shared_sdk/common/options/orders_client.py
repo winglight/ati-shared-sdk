@@ -54,6 +54,14 @@ class OptionOrdersClient(OptionServiceHttpClient):
         require(result.query == query, "EXPOSURE_TERMINAL_INVALID", "Orders returned another reflection query.")
         return result
 
+    async def cash_reduction(self, query):
+        from .cash_reduction import CashReductionQuery, CashReductionEvidence
+        query = CashReductionQuery.model_validate(query.model_dump(mode="json"))
+        result = CashReductionEvidence.model_validate(await self._response(
+            "/internal/exposure/v1/orders/reduction-evidence", query.context, query.model_dump(mode="json")))
+        require(result.query == query, "CASH_OWNERSHIP_INVALID", "Orders returned another closing allocation.")
+        return result
+
     async def admission_readiness(self, target):
         from .admission_activation import OrdersAdmissionEvidence
         target = ExecutionTarget.model_validate(target.model_dump(mode="json"))

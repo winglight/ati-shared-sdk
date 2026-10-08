@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import decimal_string, decimal_value, utc_datetime
@@ -36,6 +36,14 @@ class AccountExposureClaim(EvidenceModel):
     estimation_as_of: str
     broker_snapshot_id: Identifier
     expires_at: str
+    reduction_ref: Hash | None = None
+
+    @model_serializer(mode="wrap")
+    def original_wire(self, handler):
+        wire = handler(self)
+        if self.reduction_ref is None:
+            wire.pop("reduction_ref", None)
+        return wire
 
     @field_validator("required_cash", "required_buying_power", "incremental_max_loss_cash")
     @classmethod
@@ -50,6 +58,7 @@ class AccountExposureClaim(EvidenceModel):
         require(len({item.instrument_id for item in self.contract_deltas}) == len(self.contract_deltas),
                 "EXPOSURE_ESTIMATE_INVALID", "Aggregate each exact instrument once.")
         if self.opening_or_reducing == "OPENING":
+            require(self.reduction_ref is None, "EXPOSURE_ESTIMATE_INVALID", "Opening cannot claim closing ownership.")
             require(any(decimal_value(value) > 0 for value in (self.required_cash, self.required_buying_power, self.incremental_max_loss_cash)),
                     "EXPOSURE_ESTIMATE_UNAVAILABLE", "Opening exposure cannot use an all-zero estimate.")
         return self
