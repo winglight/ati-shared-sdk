@@ -7,6 +7,19 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 
+class ContractScopeBindingMismatch(ValueError):
+    """Bounded contract identities only; no source text or provider secrets."""
+
+    def __init__(self, *, expected: set[str], proposed: set[str]) -> None:
+        self.diagnostics = {
+            "code": "CONTRACT_SCOPE_BINDING_MISMATCH",
+            "expectedNodeIds": sorted(expected),
+            "proposedNodeIds": sorted(proposed),
+            "missingNodeIds": sorted(expected - proposed),
+        }
+        super().__init__("CONTRACT_SCOPE_BINDING_MISMATCH: missingFromProposal=" + ",".join(self.diagnostics["missingNodeIds"]))
+
+
 def canonical_contract_json(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -96,7 +109,7 @@ def compile_contract_scope(*, context: Mapping[str, Any],
             if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in ids for ref in refs):
                 raise ValueError(f"CONTRACT_SCOPE_UNKNOWN_REF: {key}")
         if required.difference(proposed_scope.get("nodeContractIds", [])):
-            raise ValueError("CONTRACT_SCOPE_BINDING_MISMATCH")
+            raise ContractScopeBindingMismatch(expected=required, proposed=set(proposed_scope.get("nodeContractIds", [])))
     body = canonical_contract_json(context)
     if len(body) > max_bytes:
         raise ValueError(f"CONTRACT_BUDGET_EXCEEDED: {len(body)} > {max_bytes}")
@@ -104,3 +117,4 @@ def compile_contract_scope(*, context: Mapping[str, Any],
             "contentHash": hashlib.sha256(body).hexdigest(), "bytes": len(body),
             "estimatedTokens": (len(body) + 2) // 3,
             "tokenEstimateMethod": "utf8-bytes-divided-by-3; not billing usage"}
+
