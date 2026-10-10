@@ -15,7 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 def build_subscription_item_id(stream: str, symbol: str, timeframe: str | None = None) -> str:
     normalized_stream = str(stream or "").strip().lower()
     normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = str(timeframe or "").strip().lower()
+    from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token
+
+    normalized_timeframe = normalize_workflow_timeframe_token(timeframe) or str(timeframe or "").strip().lower()
     if normalized_stream == "bars":
         timeframe_token = normalized_timeframe or "unknown"
         if not timeframe_token.startswith("bar_"):
@@ -400,6 +402,7 @@ class StrategySpecDocument(BaseModel):
     api_version: str = Field(default="winglight.trade/v0", alias="apiVersion")
     kind: Literal["StrategySpec"] = "StrategySpec"
     metadata: StrategySpecMetadata
+    primary_timeframe: str | None = Field(default=None, alias="primaryTimeframe")
     data_subscription_spec: DataSubscriptionSpec = Field(
         default_factory=DataSubscriptionSpec,
         alias="dataSubscriptionSpec",
@@ -488,3 +491,4 @@ class StrategySpecDocument(BaseModel):
         elif self.strategy_v3_projection is not None:
             raise ValueError("strategyV3Projection requires specLayeringMode=strategy_v3")
         return self
+

@@ -15,6 +15,11 @@ def normalise_bar_timeframe(value: str | None) -> str:
     if value is None:
         raise ValueError("timeframe must be provided")
     value = value.strip()
+    from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token
+
+    canonical = normalize_workflow_timeframe_token(value)
+    if canonical is not None:
+        return f"bar_{canonical}"
     if not value:
         raise ValueError("timeframe must be a non-empty string")
     if value.lower().startswith("bar_"):
@@ -64,5 +69,8 @@ def normalise_bar_timeframe(value: str | None) -> str:
         if unit is None:
             raise ValueError(f"Unsupported timeframe unit: {unit_alias}")
 
-    numeric = match.group("value")
+    numeric = int(match.group("value"))
+    if numeric <= 0:
+        raise ValueError("timeframe must be positive")
     return f"bar_{numeric}{unit}"
+

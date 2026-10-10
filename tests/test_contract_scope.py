@@ -63,3 +63,20 @@ def test_schema_reference_dependencies_are_checked_without_expansion():
     context["nodeContracts"][0]["configSchema"]["$ref"] = "https://untrusted/schema"
     with pytest.raises(ValueError, match="REF_UNRESOLVED"):
         compile_contract_scope(context=context, node_registry=nodes)
+
+
+
+def test_binding_mismatch_has_safe_required_proposed_missing_diagnostic():
+    from ati_shared_sdk.common.contract_scope import ContractScopeBindingMismatch
+    nodes, context = fixture()
+    scope = compile_contract_scope(context=context, node_registry=nodes)['scope']
+    proposed = {**scope, 'nodeContractIds': ['source.market_bars', 'execution.trade_signal_batch']}
+    with pytest.raises(ContractScopeBindingMismatch) as captured:
+        compile_contract_scope(context=context, node_registry=nodes, proposed_scope=proposed)
+    assert captured.value.diagnostics == {
+        'code': 'CONTRACT_SCOPE_BINDING_MISMATCH',
+        'expectedNodeIds': ['execution.trade_signal_batch', 'feature.indicator_pack', 'source.market_bars'],
+        'proposedNodeIds': ['execution.trade_signal_batch', 'source.market_bars'],
+        'missingNodeIds': ['feature.indicator_pack'],
+    }
+    assert str(captured.value) == 'CONTRACT_SCOPE_BINDING_MISMATCH: missingFromProposal=feature.indicator_pack'
