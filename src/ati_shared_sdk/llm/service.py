@@ -2801,6 +2801,8 @@ class LlmService:
             }
 
         normalized_prompt = str(prompt or "").strip() or "hi"
+        if config.output_mode == "json_object" and "json" not in normalized_prompt.lower():
+            normalized_prompt += '\nReturn only a JSON object, for example {"reply":"ok"}.'
         timeout_seconds = max(1, min(int(config.timeout_seconds or 10), 600))
         permit = None
         outcome = "failed"
@@ -2834,7 +2836,7 @@ class LlmService:
             return {
                 "ok": True,
                 "status_code": 200,
-                "url": _resolve_upstream_chat_url(config.url, provider=config.provider),
+                "url": _diagnostic_request_url(config),
                 "message": "AI provider returned a response",
                 "response": response_text,
                 "token_usage": getattr(completion, "token_usage", None),
@@ -2844,10 +2846,10 @@ class LlmService:
         except Exception as exc:  # noqa: BLE001
             if _upstream_http_status_code(exc) == 429:
                 outcome = "rate_limited"
-            error_message = str(exc).strip() or exc.__class__.__name__
+            error_message = _diagnostic_llm_error(exc, config=config)
             return {
                 "ok": False, "status_code": _upstream_http_status_code(exc),
-                "url": _resolve_upstream_chat_url(config.url, provider=config.provider),
+                "url": _diagnostic_request_url(config),
                 "message": error_message, "response": None, "token_usage": None,
                 "model": config.model or None,
             }
@@ -2914,7 +2916,8 @@ class LlmService:
             receipt = getattr(exc, "token_usage", None)
             if receipt is not None:
                 result["usage"] = {"known": True, "source": "provider", "counts": receipt}
-            result["message"] = str(exc).strip() or type(exc).__name__
+            result["message"] = _diagnostic_llm_error(exc, config=config)
+            result["status_code"] = _upstream_http_status_code(exc)
         finally:
             if lock_acquired:
                 self._run_lock.release()
@@ -3192,9 +3195,10 @@ async def _request_chat_completion(
         return await adapter(**kwargs)
     for attempt in range(1, attempts + 1):
         try:
-            if _is_openai_compatible_provider(config.provider) and urlsplit(config.url).hostname == "open.bigmodel.cn":
-                # GLM's configured thinking/token parameters belong to Chat
-                # Completions; do not probe an incompatible Responses endpoint.
+            if _uses_chat_completion_adapter(config):
+                # GLM uses Chat Completions; Qwen structured output is also a
+                # Chat contract. Never send silently ignored Responses text.format.
+                # Respect an explicitly configured Qwen Chat endpoint.
                 result = await invoke(_request_chat_completion_once, config=config, prompt=prompt, attachments=attachments)
             elif _is_openai_compatible_provider(config.provider):
                 previous_response_id = (
@@ -3210,6 +3214,11 @@ async def _request_chat_completion(
                         previous_response_id=previous_response_id,
                     )
                 except httpx.HTTPStatusError as exc:
+                    if _is_dashscope_qwen(config):
+                        # This dialect supports Responses. Its 400/404 may be a
+                        # balance, model or region error, not protocol discovery.
+                        # Never obscure it by replaying the diagnostic elsewhere.
+                        raise
                     status_code = exc.response.status_code
                     if previous_response_id and status_code in {400, 404}:
                         # A stored response can expire or be unavailable at a
@@ -3251,6 +3260,10 @@ async def _request_chat_completion(
                 raise RuntimeError("No response found from upstream AI service")
             return _LlmCompletionText(result[0], result[1], result[2] if len(result) > 2 else None)
         except Exception as exc:  # noqa: BLE001
+            if _is_dashscope_qwen(config) and isinstance(exc, (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError)):
+                # A synchronous response may fail while reading a generated body.
+                # Its server-side outcome is unknown; do not replay paid work.
+                raise LlmIncompleteResponseError("Qwen response interrupted") from exc
             last_error = exc
             if attempt >= attempts or not _should_retry_llm_request(exc):
                 raise
@@ -3360,6 +3373,8 @@ async def _request_chat_completion_once(
                     )
                     if unavailable_error is not None:
                         raise unavailable_error
+                if response.status_code >= 400:
+                    await response.aread()
                 response.raise_for_status()
                 if not config.stream:
                     body = await response.aread()
@@ -3385,14 +3400,14 @@ async def _request_chat_completion_once(
                         _consume_unterminated_terminal_event()
                         if terminal_holder["value"]:
                             break
-                except httpx.RemoteProtocolError as exc:
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as exc:
                     if not raw_segments and not text_buffer and not chunks:
                         raise
                     LOGGER.warning(
                         "LLM stream ended with remote protocol error after partial body",
                         extra={"event": "llm.stream.remote_protocol_error", "error": str(exc)},
                     )
-        except httpx.RemoteProtocolError:
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout):
             if not raw_segments and not text_buffer and not chunks:
                 raise
 
@@ -3435,6 +3450,52 @@ async def _request_chat_completion_once(
     return result, _normalize_token_usage(usage_holder)
 
 
+def _uses_chat_completion_adapter(config: LlmProviderConfig) -> bool:
+    if not _is_openai_compatible_provider(config.provider):
+        return False
+    if urlsplit(config.url).hostname == "open.bigmodel.cn":
+        return True
+    path = urlsplit(config.url).path.rstrip("/")
+    return _is_dashscope_qwen(config) and (
+        path.endswith("/chat/completions")
+        or (config.output_mode != "text" and not path.endswith("/responses"))
+    )
+
+
+def _diagnostic_request_url(config: LlmProviderConfig) -> str:
+    if _is_dashscope_qwen(config) and not _uses_chat_completion_adapter(config):
+        return _resolve_upstream_response_url(config.url)
+    return _resolve_upstream_chat_url(config.url, provider=config.provider)
+
+
+def _is_dashscope_qwen(config: LlmProviderConfig) -> bool:
+    """Recognize the documented Alibaba wire dialect, never just a model label.
+
+    Model/region availability is still validated by the provider. A successful
+    text probe does not establish that reasoning was performed.
+    """
+    host = (urlsplit(config.url).hostname or "").lower()
+    official_host = host in {
+        "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+    } or bool(re.fullmatch(
+        r"[a-z0-9-]+\.(?:cn-beijing|ap-southeast-1|us-east-1|eu-central-1|ap-northeast-1|cn-hongkong)\.maas\.aliyuncs\.com",
+        host,
+    ))
+    return official_host and config.model.lower().startswith("qwen")
+
+
+def _resolve_upstream_response_url(raw_url: str) -> str:
+    parsed = urlsplit(raw_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    elif path.endswith("/responses"):
+        path = path[: -len("/responses")]
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, f"{path or '/v1'}/responses", parsed.query, parsed.fragment)
+    )
+
+
 async def _request_openai_response_once(
     *,
     config: LlmProviderConfig,
@@ -3442,15 +3503,7 @@ async def _request_openai_response_once(
     attachments: Sequence[Mapping[str, Any]] | None = None,
     previous_response_id: str | None = None,
 ) -> tuple[str, dict[str, int] | None, str | None]:
-    parsed = urlsplit(config.url)
-    path = parsed.path.rstrip("/")
-    if path.endswith("/chat/completions"):
-        path = path[: -len("/chat/completions")]
-    elif path.endswith("/responses"):
-        path = path[: -len("/responses")]
-    target_url = urlunsplit(
-        (parsed.scheme, parsed.netloc, f"{path or '/v1'}/responses", parsed.query, parsed.fragment)
-    )
+    target_url = _resolve_upstream_response_url(config.url)
     content = prompt
     attachment_text = _render_openai_compatible_attachments(attachments)
     if attachment_text:
@@ -3474,9 +3527,14 @@ async def _request_openai_response_once(
     if config.temperature is not None:
         payload["temperature"] = config.temperature
     if config.output_mode != "text":
+        if _is_dashscope_qwen(config):
+            raise ValueError("Qwen structured output requires the Chat Completions adapter; use the compatible-mode/v1 base URL or /chat/completions endpoint")
         payload["text"] = {"format": {"type": config.output_mode}}
     if config.thinking != "default":
-        raise ValueError("Thinking mode is unsupported by the Responses adapter")
+        if _is_dashscope_qwen(config):
+            payload["enable_thinking"] = config.thinking == "enabled"
+        else:
+            raise ValueError("Thinking mode is unsupported by the Responses adapter; configure a supported provider endpoint")
     if previous_response_id:
         payload["previous_response_id"] = previous_response_id
     from ati_shared_sdk.llm.request_budget import validate_request_budget
@@ -3493,6 +3551,8 @@ async def _request_openai_response_once(
             last_document: Mapping[str, Any] = {}
             delta_parts: list[str] = []
             async with client.stream("POST", target_url, headers=headers, json=payload) as response:
+                if response.status_code >= 400:
+                    await response.aread()
                 response.raise_for_status()
                 try:
                     async for line in response.aiter_lines():
@@ -3517,7 +3577,7 @@ async def _request_openai_response_once(
                             break
                         elif event_type in {"response.failed", "response.incomplete", "error"}:
                             raise LlmIncompleteResponseError(str(event_type), _response_token_usage(last_document))
-                except httpx.RemoteProtocolError as exc:
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as exc:
                     raise LlmIncompleteResponseError("Responses stream interrupted", _response_token_usage(last_document)) from exc
             if data is None:
                 raise LlmIncompleteResponseError("Responses stream ended before completion", _response_token_usage(last_document))
@@ -3592,6 +3652,38 @@ def _upstream_http_status_code(exc: Exception) -> int | None:
     return None
 
 
+def _diagnostic_llm_error(exc: Exception, *, config: LlmProviderConfig) -> str:
+    """Report provider status/code without echoing response bodies or credentials."""
+    if isinstance(exc, LlmProviderRateLimitError):
+        return "HTTP 429; error_code=AI_PROVIDER_RATE_LIMITED. Provider rate limit reached; retry later."
+    if isinstance(exc, LlmProviderUnavailableError):
+        return "HTTP 503. Provider is unavailable; generation was not verified."
+    if isinstance(exc, LlmIncompleteResponseError):
+        return "AI_OUTPUT_INCOMPLETE: Provider did not return a complete usable response; generation was not verified."
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = ""
+        try:
+            body = exc.response.json()
+            error = body.get("error", body) if isinstance(body, Mapping) else {}
+            candidate = error.get("code", "") if isinstance(error, Mapping) else ""
+            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", candidate):
+                code = candidate
+        except (ValueError, httpx.ResponseNotRead):
+            pass
+        if config.token and config.token in code:
+            code = ""
+        reason = _classify_llm_failure(exc).reason
+        advice = {
+            "quota_exhausted": "Provider balance or quota is exhausted; generation was not verified.",
+            "authentication_failed": "Check the provider key, region and model permissions.",
+            "provider_configuration_error": "Check the provider endpoint and model availability.",
+            "rate_limited": "Provider rate limit reached; retry later.",
+        }.get(reason, "Provider rejected the configured request; check its model and parameter requirements.")
+        return f"HTTP {exc.response.status_code}" + (f"; provider_code={code}" if code else "") + f". {advice}"
+    message = _actionable_llm_error(exc, config=config)
+    return message.replace(config.token, "[redacted]") if config.token else message
+
+
 def _actionable_llm_error(exc: Exception, *, config: LlmProviderConfig) -> str:
     """Turn low-level transport failures into safe, operator-actionable diagnostics."""
 
@@ -3653,6 +3745,8 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
             pass
 
     quota_fragments = (
+        "arrearage",
+        "insufficientbalance",
         "insufficient_credits",
         "insufficient credits",
         "insufficient_quota",
@@ -4068,9 +4162,12 @@ def _build_chat_request_payload(
         if config.output_mode != "text":
             payload["response_format"] = {"type": config.output_mode}
         if config.thinking != "default":
-            if urlsplit(config.url).hostname != "open.bigmodel.cn":
+            if _is_dashscope_qwen(config):
+                payload["enable_thinking"] = config.thinking == "enabled"
+            elif urlsplit(config.url).hostname == "open.bigmodel.cn":
+                payload["thinking"] = {"type": config.thinking}
+            else:
                 raise ValueError("Thinking mode requires a supported provider adapter")
-            payload["thinking"] = {"type": config.thinking}
         attachment_text = _render_openai_compatible_attachments(attachments)
         if attachment_text:
             message["content"] = f"{prompt.rstrip()}\n\n{attachment_text}"
