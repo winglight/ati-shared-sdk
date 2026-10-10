@@ -203,6 +203,10 @@ class KernelExecutionContext:
 class IndicatorKernel:
     definition: IndicatorDefinition
 
+    def catalog_metadata(self) -> Mapping[str, Any]:
+        """Optional implementation-owned version, clock and quality contract."""
+        return {}
+
     def validate_configuration(
         self,
         inputs: Mapping[str, Any],
@@ -308,3 +312,4 @@ __all__ = [
     "ParameterDefinition",
     "validate_and_materialize_parameters",
 ]
+

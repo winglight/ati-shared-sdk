@@ -227,6 +227,14 @@ class ComputationCompiler:
         except ValueError as exc:
             raise ComputationConfigError("indicator_implementation_unknown", str(exc), path=f"computations[{index}].implementation", computation_id=computation_id) from exc
         supplied_parameters = raw.get("parameters") if isinstance(raw.get("parameters"), Mapping) else {}
+        supported_sources = kernel.catalog_metadata().get("supportedSourceVersions")
+        if supported_sources and source_version not in supported_sources:
+            raise ComputationConfigError("computation_source_version_unsupported", "This kernel requires the typed v3 computation contract with mandatory evidence ports; migrate the configuration first.", path=f"computations[{index}].implementation", computation_id=computation_id)
+        for field in kernel.catalog_metadata().get("requiredExplicitParameters", []):
+            if field not in supplied_parameters:
+                raise ComputationConfigError("computation_parameter_invalid", f"Parameter `{field}` must be explicitly supplied.", path=f"computations[{index}].parameters.{field}", computation_id=computation_id)
+        if kernel.catalog_metadata().get("conditionPolicy") == "always" and dict(raw.get("condition") or {}).get("type") != "always":
+            raise ComputationConfigError("computation_condition_invalid", "This kernel preserves evidence at every bar and requires an always condition; filter its value downstream.", path=f"computations[{index}].condition", computation_id=computation_id)
         try:
             parameters = validate_and_materialize_parameters(kernel.definition, supplied_parameters, apply_defaults=source_version == INDICATOR_PACK_V2 or bool(raw.get("legacyAdapter")))
         except ValueError as exc:
@@ -243,7 +251,11 @@ class ComputationCompiler:
         try:
             kernel.validate_configuration(inputs, parameters)
         except ValueError as exc:
-            raise ComputationConfigError("computation_configuration_invalid", str(exc), path=f"computations[{index}]", computation_id=computation_id) from exc
+            detail_path = getattr(exc, "path", "")
+            if detail_path and not detail_path.startswith("parameters."):
+                detail_path = "parameters." + detail_path
+            error_path = f"computations[{index}]" + ("." + detail_path if detail_path else "")
+            raise ComputationConfigError("computation_configuration_invalid", str(exc), path=error_path, computation_id=computation_id) from exc
         output_mapping = {str(key): str(value) for key, value in dict(raw.get("outputs") or {}).items()}
         registered_ports = {item.name for item in kernel.definition.output_ports}
         if not set(output_mapping) <= registered_ports or (source_version != INDICATOR_PACK_V2 and set(output_mapping) != registered_ports):
@@ -538,3 +550,4 @@ class ComputationCompiler:
 
 
 __all__ = ["ComputationCompiler"]
+

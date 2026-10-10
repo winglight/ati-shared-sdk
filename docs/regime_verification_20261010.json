@@ -1,0 +1,157 @@
+{
+  "date": "2026-10-10",
+  "python": "3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+  "platform": "Linux-6.18.44-x86_64-with-glibc2.41",
+  "baselineSdkCommit": "74505b5a822c517339b85e993c32b14d0febacb2",
+  "brokerDependencyCommit": "4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e",
+  "baseline": {
+    "passed": 790,
+    "failed": 36
+  },
+  "feature": {
+    "passed": 1060,
+    "failed": 36
+  },
+  "newFailures": [],
+  "unchangedBaselineFailures": [
+    "FAILED tests/test_conditional_routing_workflow.py::test_compact_internal_replay_requires_trusted_caller",
+    "FAILED tests/test_conditional_routing_workflow.py::test_compact_internal_replay_retains_only_final_output",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_branch_rejects_multiple_controlling_routers",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_edge_requires_explicit_workflow_capability",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_allows_generic_multi_symbol_universe",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_executes_only_selected_route",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_pins_open_position_to_owner_route",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_supports_four_configured_routes_without_fixed_branch_count",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_topology_validation_is_fail_closed[missing_merge-conditional_router_merge_invalid]",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_topology_validation_is_fail_closed[missing_route_edge-conditional_router_route_edge_missing]",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_topology_validation_is_fail_closed[unknown_path-conditional_edge_path_invalid]",
+    "FAILED tests/test_conditional_routing_workflow.py::test_conditional_router_topology_validation_is_fail_closed[unknown_route-conditional_router_edge_route_unknown]",
+    "FAILED tests/test_conditional_routing_workflow.py::test_entry_fill_route_requires_matching_ownership_gate",
+    "FAILED tests/test_conditional_routing_workflow.py::test_entry_fill_route_requires_position_context_edge",
+    "FAILED tests/test_conditional_routing_workflow.py::test_generic_routing_golden_sequence_has_unique_router_and_branch_outcomes",
+    "FAILED tests/test_conditional_routing_workflow.py::test_internal_replay_uses_precomputed_prefix_without_events_or_revalidation",
+    "FAILED tests/test_conditional_routing_workflow.py::test_open_position_with_unresolved_owner_fails_closed_without_running_a_route",
+    "FAILED tests/test_effective_runtime_plan.py::test_effective_plan_rejects_blocked_spec_ownership_preview",
+    "FAILED tests/test_feature_composition_and_history.py::test_complete_row_merge_feature_frame_is_accepted_before_state_machine",
+    "FAILED tests/test_feature_composition_and_history.py::test_composition_chain_is_identical_across_runtime_modes[backtest]",
+    "FAILED tests/test_feature_composition_and_history.py::test_composition_chain_is_identical_across_runtime_modes[live]",
+    "FAILED tests/test_feature_composition_and_history.py::test_composition_chain_is_identical_across_runtime_modes[paper]",
+    "FAILED tests/test_feature_composition_and_history.py::test_composition_chain_is_identical_across_runtime_modes[replay]",
+    "FAILED tests/test_feature_composition_and_history.py::test_composition_chain_is_identical_across_runtime_modes[research]",
+    "FAILED tests/test_feature_composition_and_history.py::test_composition_chain_is_identical_across_runtime_modes[simulation]",
+    "FAILED tests/test_feature_composition_and_history.py::test_rvp_far_golden_executes_complete_feature_state_decision_chain_in_every_runtime_mode",
+    "FAILED tests/test_feature_composition_and_history.py::test_transform_validation_checks_exact_upstream_projection_and_output_collisions",
+    "FAILED tests/test_feature_composition_and_history.py::test_validation_rejects_incomplete_row_merge_feature_frame_before_state_machine",
+    "FAILED tests/test_fixed_take_profit.py::test_invalid_distance_is_rejected[inf]",
+    "FAILED tests/test_fixed_take_profit.py::test_invalid_distance_is_rejected[nan]",
+    "FAILED tests/test_spec_layering.py::test_legacy_and_strategy_v3_projection_parity_is_exact_and_policy_bound",
+    "FAILED tests/test_spec_layering.py::test_legacy_preview_assigns_every_field_family_to_one_owner",
+    "FAILED tests/test_spec_layering.py::test_persisted_local_v2_field_families_have_deterministic_v3_owners",
+    "FAILED tests/test_spec_layering.py::test_spec_layering_parity_blocks_when_moved_policy_is_not_bound",
+    "FAILED tests/test_spec_layering.py::test_strategy_v3_native_fields_have_explicit_authoritative_owners",
+    "FAILED tests/test_spec_layering.py::test_unknown_legacy_field_blocks_promotion_without_guessing_owner"
+  ],
+  "command": "PYTHONPATH=../deps:../runtime-dependency/packages/broker-sdk/src:src python3 -m pytest -q",
+  "scope": "complete SDK suite with official broker SDK dependency; Python3.12 on cloud host rather than recommended3.11",
+  "acceptance": {
+    "mathematicalDefinition": "passed independent Fraction/Decimal goldens",
+    "runtimeConsistency": "passed batch, incremental, chunk, replay, recovery, causal regressions",
+    "contractIntegration": "local real SDK node and MCP transport tests; see Cloud report",
+    "performanceBudget": "measured benchmark supplied separately; no SLA or budget approval asserted",
+    "endToEndResearchDependencies": "not cleared: connected live execution.risk schema mismatch and no production deployment authorized"
+  },
+  "notes": [
+    "No production deployment, broker or trading call performed",
+    "Legacy v2 computations unchanged; new regime kernels require typed v3 evidence outputs",
+    "Strict caller-supplied calendar/session/adjacency metadata is required; no speculative calendar inference"
+  ],
+  "independentReview": {
+    "mathematicalContract": "passed; independent Fraction/Decimal reference and causal semantics review",
+    "retrospectiveBridge": "passed; 137 combined tests then 35 post-fix tests and 2000 independent ASOF oracle comparisons",
+    "actualPITInvariant": "retrospective false is not caller-overridable; rejected PIT source remains false",
+    "providerProjection": "passed; per-file identity and legacy-compatible optional projection reviewed separately"
+  },
+  "rootConsumer": {
+    "repository": "winglight/algo-trader",
+    "commit": "4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e",
+    "existingTestsPassed": 7,
+    "scope": "Original root compiler/filter/shared-workflow consumer smoke only; full root suite and live services not run",
+    "sourceManifest": [
+      {
+        "path": "agents.md",
+        "sha": "79c75a7c1a8e72b602bcfada6d64f5f681a32d19",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/agents.md"
+      },
+      {
+        "path": "src/__init__.py",
+        "sha": "030adb2d8ef64127f41092c8835312c6c3bb460f",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/src/__init__.py"
+      },
+      {
+        "path": "src/ib_log_filter.py",
+        "sha": "6f3b10e2c46371876cb46d31b789468b03137ee6",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/src/ib_log_filter.py"
+      },
+      {
+        "path": "src/screeners/__init__.py",
+        "sha": "647c824784909a647c04c382306d52e5cf91b9a6",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/src/screeners/__init__.py"
+      },
+      {
+        "path": "src/screeners/compiler.py",
+        "sha": "c342099fafc86205ef54293fabef3c610788c5b8",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/src/screeners/compiler.py"
+      },
+      {
+        "path": "src/screeners/capabilities.py",
+        "sha": "7ab38c35ed3980b3b1269d27be36375b5eda0336",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/src/screeners/capabilities.py"
+      },
+      {
+        "path": "tests/common/test_formula_window_runtime_parity.py",
+        "sha": "ab29fe84c4e809eaded7ef8add8e6fdcd4c444c6",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/tests/common/test_formula_window_runtime_parity.py"
+      },
+      {
+        "path": "tests/test_strategy_runtime_simulation.py",
+        "sha": "2b90143986512a1fac20ab763384c07d7bdb4e2f",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/tests/test_strategy_runtime_simulation.py"
+      },
+      {
+        "path": "src/screeners/runtime.py",
+        "sha": "148b51bc652e1e26cbffb0093d2d9d05dec71b0a",
+        "source": "https://github.com/winglight/algo-trader/blob/4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e/src/screeners/runtime.py"
+      }
+    ],
+    "smokeResults": {
+      "status": "passed",
+      "sourceCommit": "4a9bf9017afaf346d5cb2fc0cb13ffe89974cb3e",
+      "scope": "original root ScreenersCompiler import/compile and original evaluate_filters consumer smoke",
+      "sdkModulePath": "/workspace/scratch/6be06bf72bb6/market-state-20261010/ati-shared-sdk/src/ati_shared_sdk/common/workflow_runtime/__init__.py",
+      "rootCompilerPath": "/workspace/scratch/6be06bf72bb6/market-state-20261010/runtime-dependency/src/screeners/compiler.py",
+      "sharedCompilerIdentity": true,
+      "compiledRequiredBars": [
+        1,
+        2
+      ],
+      "expressionVersion": "formula_safe_log.v1",
+      "invalidInputCasesRejected": 3,
+      "postFormulaFilterStatuses": [
+        "PASS",
+        "PENDING",
+        "PASS"
+      ],
+      "liveServiceOrBrokerStarted": false,
+      "rootImportedWorkflowNode": {
+        "status": "completed",
+        "indicators": [
+          "variance_ratio_population_v1",
+          "autocorrelation_common_mean_v1",
+          "hurst_dfa1_returns_v1"
+        ],
+        "firstValidPricePosition": 121,
+        "rowCount": 125
+      }
+    }
+  }
+}
