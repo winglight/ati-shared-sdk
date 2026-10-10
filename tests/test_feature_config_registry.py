@@ -240,6 +240,8 @@ def test_formula_contract_is_explicitly_causal_and_executable() -> None:
         "max",
         "count_true",
         "abs",
+        "ln",
+        "log",
         "floor",
         "ceil",
         "clamp",
@@ -357,3 +359,4 @@ def test_formula_analysis_rejects_noncausal_or_unsupported_syntax() -> None:
             assert exc.code == expected_code
         else:
             raise AssertionError(f"{expression} should be rejected")
+

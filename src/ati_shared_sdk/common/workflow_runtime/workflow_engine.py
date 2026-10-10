@@ -4199,6 +4199,11 @@ class StrategyStudioWorkflowEngine:
             raise RuntimeError("Indicator pack requires market_bars input.")
         try:
             plan = ComputationCompiler().compile(node.config)
+            if any(item.kernel is not None and item.kernel.catalog_metadata().get("inputOrderPolicy") == "preserve_event_stream" for item in plan.computations):
+                # Causal event kernels must observe duplicates and unresolved
+                # disorder themselves; sorting silently changes the event stream
+                # and breaks alignment with externally supplied signal masks.
+                rows = self._extract_bars_rows(bars_payload, preserve_event_order=True)
             result = ComputationExecutor().execute(
                 plan,
                 rows,
@@ -6530,7 +6535,7 @@ class StrategyStudioWorkflowEngine:
             "stats": {"positions": 0 if is_flat else 1, "ownerResolved": bool(data["ownerResolved"])},
         }
 
-    def _extract_bars_rows(self, payload: Any) -> list[dict[str, Any]]:
+    def _extract_bars_rows(self, payload: Any, *, preserve_event_order: bool = False) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
             rows = [dict(item) for item in payload if isinstance(item, Mapping)]
@@ -6551,7 +6556,7 @@ class StrategyStudioWorkflowEngine:
             payload_rows = payload.get("bars")
             if not rows and isinstance(payload_rows, Sequence) and not isinstance(payload_rows, (str, bytes)):
                 rows = [dict(item) for item in payload_rows if isinstance(item, Mapping)]
-        return _sort_bars_chronologically(rows)
+        return rows if preserve_event_order else _sort_bars_chronologically(rows)
 
     def _extract_feature_latest(self, payload: Any) -> dict[str, Any]:
         if isinstance(payload, Mapping):
@@ -7204,3 +7209,4 @@ class StrategyStudioWorkflowEngine:
             source_payload = inputs.get(source_key) if isinstance(source_key, str) and source_key.strip() else source_envelope
             mapped[target_key] = _json_path_get(source_payload, source_path)
         return mapped
+

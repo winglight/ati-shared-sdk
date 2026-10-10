@@ -38,6 +38,7 @@ from .ucb_regime_threshold import KERNEL as UCB_REGIME_THRESHOLD
 from .wavetrend import KERNEL as WAVETREND
 from .weighted_quadratic_regression import KERNEL as WEIGHTED_QUADRATIC_REGRESSION
 from .wma import KERNEL as WMA
+from .regime import KERNELS as REGIME_KERNELS
 
 
 BUILTIN_INDICATOR_KERNELS = (
@@ -75,7 +76,9 @@ BUILTIN_INDICATOR_KERNELS = (
     SESSION_TIME_QUANTILE,
     HMA,
     INTRADAY_NOISE_AREA,
+    *REGIME_KERNELS,
 )
 
 
 __all__ = ["BUILTIN_INDICATOR_KERNELS"]
+

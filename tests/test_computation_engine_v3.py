@@ -40,9 +40,9 @@ def test_computation_catalog_is_projected_from_all_executable_definitions() -> N
     catalog = get_computation_catalog()
 
     assert catalog["schemaVersion"] == "computation_catalog.v2"
-    assert len(catalog["items"]) == 33
+    assert len(catalog["items"]) == 36
     assert len(catalog["fingerprint"]) == 64
-    assert len(INDICATOR_REGISTRY.definitions()) == 33
+    assert len(INDICATOR_REGISTRY.definitions()) == 36
     assert {
         "rolling_mean", "rolling_stddev", "rolling_zscore", "rolling_median",
         "rolling_quantile", "rolling_percentile_rank", "session_time_quantile",
@@ -576,3 +576,4 @@ def test_new_kernel_runs_by_registry_mapping_without_engine_dispatch_changes() -
     result = ComputationExecutor().execute(plan, _bars(3), variables={}, node_config={})
 
     assert [row["doubled"] for row in result.feature_rows] == [202.0, 204.0, 206.0]
+
