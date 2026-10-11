@@ -68,6 +68,7 @@ class OptionEntryRequest(EvidenceModel):
     spec: OptionExecutionSpec
     replacement: OptionEntryReplacementTerms | None = None
     model_policy: OptionModelEntryPolicy | None = None
+    assessment_phase: Literal["ENTRY","PLAN_REVIEW"] = "ENTRY"
 
     @model_serializer(mode="wrap")
     def preserve_initial_entry(self, handler):
@@ -76,6 +77,8 @@ class OptionEntryRequest(EvidenceModel):
             wire.pop("replacement", None)
         if self.model_policy is None:
             wire.pop("model_policy", None)
+        if self.assessment_phase=="ENTRY":
+            wire.pop("assessment_phase",None)
         return wire
 
     @model_validator(mode="after")
@@ -83,6 +86,8 @@ class OptionEntryRequest(EvidenceModel):
         require(self.context == self.spec.execution_target, "EXECUTION_TARGET_CHANGED", "Entry request differs from the confirmed plan.")
         require((self.spec.algorithm_versions.entry==MODEL_ENTRY_VERSION)==(self.model_policy is not None),
             "MODEL_POLICY_REQUIRED","The model entry algorithm requires its exact frozen companion policy.")
+        require(self.assessment_phase=="ENTRY" or self.model_policy is not None,
+            "MODEL_POLICY_REQUIRED","Plan-only model assessment needs its frozen policy.")
         if self.model_policy is not None:
             self.model_policy.check_spec(self.spec)
         return self
@@ -179,7 +184,7 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
                     and decimal_value(terms.prior_fee_bound_cash) >= 0
                     and risk_price >= max(price, decimal_value(spec.order_policy.entry_signed_limit)),
                     "PRICE_POLICY_EXCEEDED", "Replacement assessment must cover the whole confirmed round and original bounds.")
-    require(quoted.value <= price, "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the confirmed signed limit.")
+    require(request.assessment_phase=="PLAN_REVIEW" or quoted.value <= price, "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the confirmed signed limit.")
     require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Entry needs certified native routing evidence.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
     require(shape.structure == family and shape.route == "NATIVE" and shape.capability.status == certified
