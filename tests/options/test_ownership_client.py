@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from ati_shared_sdk.common.options.account_evidence import OrdersOwnershipEvidence, account_key
-from ati_shared_sdk.common.options.canonical import canonical_bytes
+from ati_shared_sdk.common.options.canonical import canonical_bytes, digest
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.order_events import native_order_reference
 from ati_shared_sdk.common.options.orders_client import OptionOrdersClient
@@ -87,3 +87,25 @@ def test_empty_quality_extension_does_not_change_old_evidence_wire():
     value = EVIDENCE.model_dump(mode="json")
     del value["quality_reasons"]
     assert OrdersOwnershipEvidence.model_validate(value).model_dump(mode="json") == value
+
+
+def test_order_identity_transport_retains_exact_scope_and_rejects_foreign_echo():
+    from ati_shared_sdk.common.options.order_identity import OrderIdentityQuery
+    async def scenario():
+        query = OrderIdentityQuery(context=TARGET, protection_session_id='session', basket_id='basket',
+            round_id='round', plan_hash='a'*64, order_group_id='group')
+        foreign = False
+        def handle(request):
+            assert request.method == 'POST' and request.url.path == '/internal/options/v1/order-groups/identity'
+            assert request.content == canonical_bytes(query.model_dump(mode='json'))
+            wire = dict(query=query.model_dump(mode='json'), client_order_ref=None, links=[], as_of='2026-10-05T14:00:00Z')
+            if foreign:
+                wire['query']['order_group_id'] = 'foreign'
+            return httpx.Response(200, content=canonical_bytes(dict(wire, checkpoint=digest(wire))))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url='http://orders') as http:
+            client = OptionOrdersClient('http://orders', service_token='o'*32, client=http)
+            assert (await client.order_identity(query)).query == query
+            foreign = True
+            with pytest.raises(OptionDomainError, match='ORDER_IDENTITY_RESPONSE_INVALID'):
+                await client.order_identity(query)
+    asyncio.run(scenario())
