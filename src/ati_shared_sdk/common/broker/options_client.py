@@ -18,6 +18,18 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def option_flex_coverage(self, request):
+        from ..options.flex import FlexCoverageQuery, FlexCoverage
+        request = FlexCoverageQuery.model_validate(request.model_dump(mode="json"))
+        body = await self._options_http("/lifecycle/flex/coverage", request.model_dump(mode="json"))
+        try:
+            result = FlexCoverage.model_validate(body)
+            if (result.context, result.from_date, result.to_date) != (request.context, request.from_date, request.to_date):
+                raise ValueError("Flex coverage changed context or date range")
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Invalid Flex coverage response.", status=502) from exc
+
     async def import_option_flex_statement(self, request):
         from ..options.flex import FlexStatementImport, FlexStatementReceipt
         request = FlexStatementImport.model_validate(request.model_dump(mode="json"))
