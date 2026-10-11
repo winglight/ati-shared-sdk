@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .canonical import decimal_string, decimal_value
 from .errors import require
 from .models import OptionEntryPolicy, OptionExitPolicy, OptionExperimentSpec, OptionOrderPolicy
+from .model_pricing import UnderlyingThreshold, TargetProfitCap
 
 class OptionsModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -18,6 +19,13 @@ EDITABLE = {
     "EXPERIMENT_PROTOCOL": {"experiment_spec.protocol.budget.max_cases", "experiment_spec.protocol.budget.max_runtime_seconds",
         "experiment_spec.protocol.metric_protocol.top_k", "experiment_spec.protocol.metric_protocol.min_closed_samples"},
 }
+QUOTE_PRICING_EDITABLE = frozenset(EDITABLE["PRICING"])
+MODEL_PRICING_EDITABLE = {
+    "T03": {"threshold." + field for field in UnderlyingThreshold.model_fields},
+    "T05": {"profit_cap." + field for field in TargetProfitCap.model_fields
+            if field not in {"target_prices", "cash_basis"}},
+}
+EDITABLE["PRICING"] |= set().union(*MODEL_PRICING_EDITABLE.values())
 
 
 class PolicyTemplateMetadata(OptionsModel):
@@ -30,7 +38,10 @@ class PolicyTemplateMetadata(OptionsModel):
     @model_validator(mode="after")
     def editable(self):
         kind = SCHEMA_KINDS[self.schema_]
-        require(set(self.editable_parameters) <= EDITABLE[kind], "PARAMETER_NOT_EDITABLE", "Template declares an unsupported parameter path.")
+        allowed = EDITABLE[kind]
+        if kind == "PRICING":
+            allowed = QUOTE_PRICING_EDITABLE | MODEL_PRICING_EDITABLE.get(getattr(self.defaults, "proposal_kind", None), set())
+        require(set(self.editable_parameters) <= allowed, "PARAMETER_NOT_EDITABLE", "Template declares an unsupported parameter path.")
         require(len(set(self.editable_parameters)) == len(self.editable_parameters), "SPEC_INVALID", "Editable parameter paths must be unique.")
         require(len(set(self.underlying_scope)) == len(self.underlying_scope), "SPEC_INVALID", "Underlying scope must be unique.")
         return self
@@ -60,10 +71,35 @@ class ExperimentDefaults(OptionsModel):
     experiment_spec: OptionExperimentSpec
 
 
+class ThresholdPricingDefaults(PricingDefaults):
+    proposal_kind: Literal["T03"] = "T03"
+    model_version: Literal["american_escrowed_crr.v1"] = "american_escrowed_crr.v1"
+    threshold: UnderlyingThreshold
+
+
+class ProfitCapPricingDefaults(PricingDefaults):
+    proposal_kind: Literal["T05"] = "T05"
+    model_version: Literal["american_escrowed_crr.v1"] = "american_escrowed_crr.v1"
+    profit_cap: TargetProfitCap
+
+
 class PricingTemplateDefinition(PolicyTemplateMetadata):
     schema_: Literal["option.pricing-template/v1"] = Field(alias="schema")
-    algorithm_version: Literal["quote-boundary/1"] = "quote-boundary/1"
-    defaults: PricingDefaults
+    algorithm_version: Literal["quote-boundary/1", "model-pricing/1"] = "quote-boundary/1"
+    defaults: PricingDefaults | ThresholdPricingDefaults | ProfitCapPricingDefaults
+
+    @model_validator(mode="after")
+    def algorithm_matches(self):
+        model = isinstance(self.defaults, (ThresholdPricingDefaults, ProfitCapPricingDefaults))
+        require(model == (self.algorithm_version == "model-pricing/1"), "TEMPLATE_ALGORITHM_MISMATCH",
+                "Model pricing requires T03/T05 terms and the pinned model-pricing algorithm.")
+        return self
+
+
+def require_execution_template(definition):
+    """Publication/signature integrity does not certify a model for execution."""
+    require(not isinstance(definition, PricingTemplateDefinition) or definition.algorithm_version == "quote-boundary/1",
+            "MODEL_NOT_CERTIFIED_FOR_ENTRY", "T03/T05 templates remain research-only until model execution is certified.")
 
 
 class TimingTemplateDefinition(PolicyTemplateMetadata):
