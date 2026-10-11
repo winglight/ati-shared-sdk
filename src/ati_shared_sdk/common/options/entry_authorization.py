@@ -42,6 +42,8 @@ class ProtectionEntryAuthorization(EvidenceModel):
         if self.risk_evidence is not None:
             evidence = self.risk_evidence
             request = evidence.request
+            require(request.assessment_phase=="ENTRY","PLAN_REVIEW_READ_ONLY",
+                "Plan-only assessment cannot authorize an opening command.")
             if request.model_policy is not None:
                 require(group.signed_limit==evidence.metrics.signed_entry_price,"MODEL_CALCULATION_CHANGED",
                     "Opening must use the exact independently calculated model limit.")

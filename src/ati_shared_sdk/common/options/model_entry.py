@@ -125,7 +125,7 @@ class OptionModelEntryEvidence(EvidenceModel):
         require(variant['calculation_available'],next((code for code in variant['reason_codes']
             if code!='MODEL_NOT_CERTIFIED_FOR_ENTRY'),'MODEL_NOT_CONVERGED'),'Current model entry calculation is unavailable.')
         require(variant['calculation']==self.calculation,'MODEL_CALCULATION_CHANGED','Model price changed from its retained inputs.')
-        require(terms.kind!='T03' or (variant['trigger_met'] is True and
+        require(request.assessment_phase=='PLAN_REVIEW' or terms.kind!='T03' or (variant['trigger_met'] is True and
             utc_datetime(terms.threshold.valid_from)<=now<utc_datetime(terms.threshold.valid_until)),
             'ENTRY_UNDERLYING_TRIGGER_NOT_MET','Current underlying quote has not reached the fixed trigger.')
         return D(variant['entry_signed_limit'])

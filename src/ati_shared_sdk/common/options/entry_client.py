@@ -34,9 +34,9 @@ class OptionEntryPrepared(EvidenceModel):
 
 
 class OptionEntryOutcome(EvidenceModel):
-    """Prepared receipt or permanent proof that this exact entry was fenced."""
+    """Prepared receipt, permanent fence, or nonterminal model-trigger wait."""
     request: OptionEntryRequest
-    state: Literal["PREPARED", "REJECTED", "CANCELED"]
+    state: Literal["PREPARED", "REJECTED", "CANCELED", "WAITING"]
     preparation: OptionEntryPrepared | None
     reasons: list[Identifier] = Field(max_length=100)
     resolution_hash: Hash
