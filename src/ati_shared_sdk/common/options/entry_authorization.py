@@ -42,6 +42,9 @@ class ProtectionEntryAuthorization(EvidenceModel):
         if self.risk_evidence is not None:
             evidence = self.risk_evidence
             request = evidence.request
+            if request.model_policy is not None:
+                require(group.signed_limit==evidence.metrics.signed_entry_price,"MODEL_CALCULATION_CHANGED",
+                    "Opening must use the exact independently calculated model limit.")
             require(request.spec == spec and evidence.market == market
                     and (request.context, request.command_id, request.round_id, request.order_group_id, request.intent_id) ==
                     (group.execution_target, group.command_id, group.round_id, group.order_group_id, group.intent_id)

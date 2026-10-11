@@ -30,6 +30,17 @@ from ati_shared_sdk.common.schemas.strategy_spec import StrategySpecDocument
 def test_golden_lifecycle_parses_production_models(golden, key, name):
     parsed = getattr(models, name).model_validate(golden[key])
     assert parsed.model_dump(mode="json", by_alias=True) == golden[key]
+    if key == "plan":
+        from ati_shared_sdk.common.options.entry_risk import OptionEntryRequest
+        from ati_shared_sdk.common.options.model_entry import MODEL_ENTRY_VERSION
+        spec=parsed.spec.model_dump(mode="json")
+        wire=dict(context=spec["execution_target"],command_id="golden-entry",round_id="golden-round",
+            order_group_id="golden-group",intent_id="golden-intent",spec=spec)
+        assert OptionEntryRequest.model_validate(wire).model_dump(mode="json")==wire
+        changed=deepcopy(wire)
+        changed["spec"]["algorithm_versions"]["entry"]=MODEL_ENTRY_VERSION
+        with pytest.raises(ValidationError,match="MODEL_POLICY_REQUIRED"):
+            OptionEntryRequest.model_validate(changed)
 
 
 @pytest.mark.parametrize("key,name", [("order_commands", "OptionOrderGroupCommand"),
