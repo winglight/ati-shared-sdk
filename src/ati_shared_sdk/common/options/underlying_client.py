@@ -75,9 +75,20 @@ class MarketTransport:
     def __init__(self, client, context): self.client, self.context = client, context
 
     async def http(self, path, payload, *, expected_status=200):
-        query_type = UnderlyingHistoryQuery if path == '/underlying/history' else (
-            UnderlyingSubscription if path == '/underlying/subscriptions' else UnderlyingControl)
+        from .underlying_market import UnderlyingScope
+        query_type = UnderlyingScope if path == '/underlying/snapshot' else (
+            UnderlyingHistoryQuery if path == '/underlying/history' else (
+                UnderlyingSubscription if path == '/underlying/subscriptions' else UnderlyingControl))
         query = query_type.model_validate(payload)
         require(query.context == self.context, 'EXECUTION_TARGET_CHANGED', 'Stock market request context changed.')
         return await self.client._response('/internal/options/v1' + path, self.context,
             query.model_dump(mode='json'), expected_status=expected_status)
+
+
+async def snapshot(client, query):
+    from .underlying_market import UnderlyingScope, UnderlyingSnapshot
+    require(type(query) is UnderlyingScope, 'UNDERLYING_REQUEST_INVALID', 'Use a typed scoped underlying query.')
+    result = parsed(UnderlyingSnapshot, await client.http('/underlying/snapshot', query.model_dump(mode='json')))
+    require(result.context == query.context and result.underlying == query.underlying,
+            'UNDERLYING_RESPONSE_INVALID', 'Underlying snapshot differs from the requested scope.')
+    return result
