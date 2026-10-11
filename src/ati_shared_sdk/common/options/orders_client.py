@@ -15,6 +15,17 @@ from .lifecycle_allocation import LifecycleAllocationRequest, LifecycleAllocatio
 
 
 class OptionOrdersClient(OptionServiceHttpClient):
+    async def order_identity(self, query):
+        from .order_identity import OrderIdentityQuery, OrderIdentityEvidence
+        checked = OrderIdentityQuery.model_validate(query.model_dump(mode='json'))
+        payload = await self._response('/internal/options/v1/order-groups/identity',checked.context,checked.model_dump(mode='json'))
+        try:
+            result = OrderIdentityEvidence.model_validate(payload)
+            require(result.query == checked,'ORDER_IDENTITY_RESPONSE_INVALID','Orders returned another original group.')
+        except (ValidationError,OptionDomainError) as exc:
+            raise OptionDomainError('ORDER_IDENTITY_RESPONSE_INVALID','Orders returned invalid broker identity evidence.',status=502) from exc
+        return result
+
     async def close_delivery(self, request):
         return await self._delivery_close_call('/delivery-close', request)
 
