@@ -34,3 +34,26 @@ def test_signed_template_scope_hash_algorithm_and_expiry():
     from pydantic import ValidationError
     tampered['definition']['algorithm_version']='arbitrary-code/1'
     with pytest.raises(ValidationError):TemplatePackage.model_validate(tampered)
+
+
+def test_model_templates_keep_original_terms_and_execution_gate():
+    from ati_shared_sdk.common.options.policy_templates import PricingTemplateDefinition, require_execution_template
+    from pydantic import ValidationError
+    spec=json.loads((Path(__file__).parent/'fixtures/golden-lifecycle.json').read_text())['plan']['spec']
+    common=dict(adverse_buffer='0',order_policy=dict(spec['order_policy'],max_adverse_slippage='0'))
+    cases=[('T03',dict(threshold=dict(level='600',direction='AT_OR_ABOVE',valid_from=spec['entry_policy']['valid_from'],valid_until=spec['entry_policy']['entry_deadline'])), 'threshold.level'),
+        ('T05',dict(profit_cap=dict(target_prices=['603'],iv_shift_decimal='0',minimum_profit_cash='10',round_trip_fee_bound_cash='4',exit_spread_bound_cash='2',cash_basis='TOTAL_GROUPS')), 'profit_cap.minimum_profit_cash')]
+    for kind,terms,path in cases:
+        definition=dict(schema='option.pricing-template/v1',algorithm_version='model-pricing/1',
+            economic_hypothesis='Original model research',falsification_conditions=['Unqualified model inputs'],underlying_scope=['SPY'],
+            required_data=['CONTRACT_MASTER','QUOTE','RATES','DIVIDENDS','CALENDAR'],editable_parameters=[path],
+            defaults=dict(common,proposal_kind=kind,model_version='american_escrowed_crr.v1',**terms))
+        parsed=PricingTemplateDefinition.model_validate(definition)
+        assert parsed.model_dump(mode='json',by_alias=True)==definition
+        with pytest.raises(OptionDomainError,match='MODEL_NOT_CERTIFIED_FOR_ENTRY'):require_execution_template(parsed)
+        with pytest.raises(ValidationError,match='TEMPLATE_ALGORITHM_MISMATCH'):
+            PricingTemplateDefinition.model_validate(dict(definition,algorithm_version='quote-boundary/1'))
+        with pytest.raises(ValidationError,match='PARAMETER_NOT_EDITABLE'):
+            PricingTemplateDefinition.model_validate(dict(definition,editable_parameters=['profit_cap.iv_shift_decimal' if kind=='T03' else 'threshold.level']))
+        with pytest.raises(ValidationError):
+            PricingTemplateDefinition.model_validate(dict(definition,defaults=dict(definition['defaults'],model_version='untrusted/1')))
