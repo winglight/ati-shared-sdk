@@ -1,0 +1,57 @@
+{
+  "referenceVersion": "fraction_decimal70_v1",
+  "fixtureSha256": "c870462beefc81bde5923e4cb361aa5ddb6049cd39dbee758c85e2dfd3f28f5d",
+  "maxAbsoluteError": 3.3306690738754696e-15,
+  "maxRelativeError": 3.75720572492338e-15,
+  "cases": [
+    {
+      "case": "VR",
+      "actual": 0.5925925925925927,
+      "expected": 0.5925925925925926,
+      "absoluteError": 1.1102230246251565e-16,
+      "relativeError": 1.8735013540549517e-16
+    },
+    {
+      "case": "ACF1",
+      "actual": 0.25,
+      "expected": 0.25,
+      "absoluteError": 0.0,
+      "relativeError": 0.0
+    },
+    {
+      "case": "ACF2",
+      "actual": -0.3,
+      "expected": -0.3,
+      "absoluteError": 0.0,
+      "relativeError": 0.0
+    },
+    {
+      "case": "DFA",
+      "actual": 0.016694846522561157,
+      "expected": 0.016694846522561153,
+      "absoluteError": 3.469446951953614e-18,
+      "relativeError": 2.078154445603952e-16
+    },
+    {
+      "case": "DFA R2",
+      "actual": 0.8864750343004918,
+      "expected": 0.8864750343004951,
+      "absoluteError": 3.3306690738754696e-15,
+      "relativeError": 3.75720572492338e-15
+    },
+    {
+      "case": "return1",
+      "actual": 0.09531017980432487,
+      "expected": 0.09531017980432487,
+      "absoluteError": 0.0,
+      "relativeError": 0.0
+    },
+    {
+      "case": "return2",
+      "actual": 0.09531017980432487,
+      "expected": 0.09531017980432487,
+      "absoluteError": 0.0,
+      "relativeError": 0.0
+    }
+  ]
+}

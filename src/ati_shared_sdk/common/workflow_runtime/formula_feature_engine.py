@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import ast
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from numbers import Real
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,11 @@ from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timefra
 
 FORMULA_FEATURE_DSL_VERSION = "formula_feature_expression.v1"
 FORMULA_COMPUTATION_LANGUAGE_VERSION = "feature_formula.v2"
+# Additive, opt-in expression semantics; legacy language/version identifiers stay stable.
+FORMULA_SAFE_LOG_EXPRESSION_VERSION = "formula_safe_log.v1"
+FORMULA_SAFE_LOG_DEFINITION_VERSION = "safe_ln_v1"
+_SAFE_LOG_FUNCTIONS = frozenset({"ln", "log"})
+
 FORMULA_FEATURE_MARKET_TIMEZONE = "America/New_York"
 
 _MARKET_TZ = ZoneInfo(FORMULA_FEATURE_MARKET_TIMEZONE)
@@ -90,6 +96,8 @@ class FormulaFeatureFunctionDefinition:
     argument_types: tuple[str, ...]
     result_type: str
     arguments: str | None = None
+    definition_version: str | None = None
+    canonical_name: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result = {
@@ -102,6 +110,20 @@ class FormulaFeatureFunctionDefinition:
         }
         if self.arguments:
             result["arguments"] = self.arguments
+        if self.definition_version:
+            from ati_shared_sdk.common.strategy_semantics.regime_indicators import NUMERIC_POLICY
+
+            result.update({
+                "definitionVersion": self.definition_version,
+                "numericPolicy": NUMERIC_POLICY,
+                "canonicalName": self.canonical_name or self.name,
+                "expressionVersion": FORMULA_SAFE_LOG_EXPRESSION_VERSION,
+                "inputDomain": "finite real x > 0; null propagates",
+                "nullable": True,
+                "nullPolicy": "null_with_row_quality_reason",
+                "history": {"additionalBars": 0, "supportsOutputOffset": True},
+                "requiredBars": 1,
+            })
         return result
 
 
@@ -127,7 +149,16 @@ _WINDOW_ARGUMENTS = (
     "highest(high, 5)[-1] or lowest(low, 5)[-1]. Never write highest(high[-1], 5) or "
     "lowest(low[-1], 5)."
 )
+_SAFE_LOG_ARGUMENTS = (
+    "Exactly one numeric argument; natural logarithm (base e). Strings and booleans are rejected. "
+    "Null, non-positive and non-finite values return null with missing_input, domain_error "
+    "or non_finite_input diagnostics. No epsilon, absolute-value or clipping substitution is used. "
+    "ln(close)[-1] is causal and needs two price positions. Ordinary formulas are not rewritten "
+    "as stable log returns; use the versioned log-return kernel for return calculations."
+)
 _FUNCTION_DEFINITIONS = (
+    FormulaFeatureFunctionDefinition("ln", "ln", "Safe natural logarithm of a positive finite number.", "ln(value)", ("number",), "number", _SAFE_LOG_ARGUMENTS, FORMULA_SAFE_LOG_DEFINITION_VERSION, "ln"),
+    FormulaFeatureFunctionDefinition("log", "log", "Alias of ln; the natural logarithm, not a base-10 or two-argument logarithm.", "log(value)", ("number",), "number", _SAFE_LOG_ARGUMENTS, FORMULA_SAFE_LOG_DEFINITION_VERSION, "ln"),
     FormulaFeatureFunctionDefinition("min", "min", "Minimum of all supplied numeric values.", "min(value, ...)", ("number", "...number"), "number"),
     FormulaFeatureFunctionDefinition("max", "max", "Maximum of all supplied numeric values.", "max(value, ...)", ("number", "...number"), "number"),
     FormulaFeatureFunctionDefinition(
@@ -218,6 +249,8 @@ class FormulaFeatureAnalysis:
     required_lookback_sessions: int
     output_type: str
     ast_nodes: int
+    expression_version: str | None = None
+    function_versions: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         result = {
@@ -231,6 +264,9 @@ class FormulaFeatureAnalysis:
         }
         if self.required_lookback_sessions:
             result["requiredLookbackSessions"] = self.required_lookback_sessions
+        if self.expression_version:
+            result["expressionVersion"] = self.expression_version
+            result["functionVersions"] = list(self.function_versions)
         return result
 
 
@@ -255,6 +291,16 @@ class FormulaFeatureCompilationError(ValueError):
         super().__init__(message)
         self.feature_name = feature_name
         self.code = code
+        self.path = f"derivedFeatures.{feature_name}"
+
+
+class FormulaFeatureInputError(ValueError):
+    """A malformed runtime value, as opposed to a valid number outside ln's domain."""
+
+    def __init__(self, message: str, *, path: str) -> None:
+        super().__init__(message)
+        self.code = "derived_feature_input_type_invalid"
+        self.path = path
 
 
 def _optional_text(value: Any) -> str | None:
@@ -306,6 +352,12 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
     return {
         "schemaVersion": FORMULA_FEATURE_DSL_VERSION,
         "languageVersion": FORMULA_COMPUTATION_LANGUAGE_VERSION,
+        "expressionExtensions": [{
+            "version": FORMULA_SAFE_LOG_EXPRESSION_VERSION,
+            "functions": ["ln", "log"],
+            "definitionVersion": FORMULA_SAFE_LOG_DEFINITION_VERSION,
+            "nullLiteral": "null",
+        }],
         "rawFields": [item.key for item in _FIELD_DEFINITIONS],
         "fields": list_formula_feature_fields(),
         "functions": list_formula_feature_functions(),
@@ -327,6 +379,9 @@ def get_formula_feature_dsl_contract() -> dict[str, Any]:
             "maxLookbackSessions": DEFAULT_FORMULA_FEATURE_LIMITS.max_lookback_sessions,
         },
         "examples": [
+            {"name": "logClose", "expression": "ln(close)"},
+            {"name": "priorLogClose", "expression": "log(close)[-1]"},
+            {"name": "nullLog", "expression": "ln(null)"},
             {"name": "typicalPrice", "expression": "(high + low + close) / 3"},
             {"name": "candleRange", "expression": "high - low"},
             {
@@ -382,7 +437,7 @@ def _history_offset(node: ast.AST) -> int | None:
         and node.operand.value > 0
     ):
         return node.operand.value
-    if isinstance(node, ast.Constant) and node.value == 0 and not isinstance(node.value, bool):
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value == 0 and not isinstance(node.value, bool):
         return 0
     return None
 
@@ -423,10 +478,12 @@ def _analyze_tree(
             visit(node.body)
             return
         if isinstance(node, ast.Constant):
-            if not isinstance(node.value, (bool, int, float, str)):
-                fail("Only boolean, number, and string literals are supported.")
+            if node.value is not None and not isinstance(node.value, (bool, int, float, str)):
+                fail("Only null, boolean, number, and string literals are supported.")
             return
         if isinstance(node, ast.Name):
+            if node.id == "null" and node.id not in allowed_names:
+                return
             if node.id not in allowed_names:
                 fail(f"Unknown feature `{node.id}` in derived expression.")
             if not function_position and node.id not in _FUNCTIONS and node.id != "bar":
@@ -552,13 +609,15 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
     if isinstance(node, ast.Expression):
         return _infer_type(node.body, symbol_types, feature_name)
     if isinstance(node, ast.Constant):
+        if node.value is None:
+            return "null"
         if isinstance(node.value, bool):
             return "boolean"
         if isinstance(node.value, (int, float)):
             return "number"
         return "string"
     if isinstance(node, ast.Name):
-        return symbol_types.get(node.id, "number")
+        return "null" if node.id == "null" and node.id not in symbol_types else symbol_types.get(node.id, "number")
     if isinstance(node, ast.Attribute):
         return symbol_types.get(node.attr, "number")
     if isinstance(node, ast.Subscript):
@@ -594,7 +653,10 @@ def _infer_type(node: ast.AST, symbol_types: Mapping[str, str], feature_name: st
                 if declared == "positive_integer_literal":
                     continue
                 required = declared.removesuffix("_series")
-                if _infer_type(item, symbol_types, feature_name) not in {required, "unknown"}:
+                accepted = {required, "unknown"}
+                if node.func.id in _SAFE_LOG_FUNCTIONS:
+                    accepted.add("null")
+                if _infer_type(item, symbol_types, feature_name) not in accepted:
                     fail(f"{node.func.id} requires {required} value arguments.")
             return runtime.definition.result_type
     fail("Unable to infer formula output type.")
@@ -684,16 +746,49 @@ def compile_formula_features(
                 if str(name).strip() and str(value).strip() in {"number", "boolean", "string", "unknown"}
             }
         )
+    exact_histories: dict[str, int] = {}
     for name in ordered:
+        exact_histories[name] = _required_bar_history(trees[name], exact_histories)
         inferred = _infer_type(trees[name], symbol_types, name)
         if inferred != analyses[name].output_type:
             raise FormulaFeatureCompilationError(name, "Formula output type is inconsistent with its expression.", code="derived_feature_type_invalid")
         symbol_types[name] = inferred
+        # Only the new extension opts into cumulative/transitive history accounting.
+        # Existing expression metadata and numerical results remain unchanged.
+        uses_safe_log = any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in _SAFE_LOG_FUNCTIONS for node in ast.walk(trees[name])
+        ) or any(analyses[dependency].expression_version for dependency in dependencies[name])
+        if uses_safe_log:
+            history = exact_histories[name]
+            if history + 1 > limits.max_lookback_bars:
+                raise FormulaFeatureCompilationError(
+                    name, "Formula total retained price history exceeds the configured limit.",
+                    code="derived_feature_lookback_limit_exceeded",
+                )
+            analyses[name] = replace(
+                analyses[name], minimum_warmup_bars=history,
+                expression_version=FORMULA_SAFE_LOG_EXPRESSION_VERSION,
+                function_versions=(FORMULA_SAFE_LOG_DEFINITION_VERSION,),
+            )
 
     return tuple(
         CompiledFormulaFeature(name, expressions[name], trees[name], _compile_arithmetic(trees[name]), dependencies[name], analyses[name])
         for name in ordered
     )
+
+
+def _required_bar_history(node: ast.AST, histories: Mapping[str, int]) -> int:
+    if isinstance(node, ast.Subscript):
+        return int(_history_offset(node.slice) or 0) + _required_bar_history(node.value, histories)
+    if isinstance(node, ast.Name):
+        return histories.get(node.id, 0)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        runtime = _FORMULA_FUNCTION_RUNTIMES.get(node.func.id)
+        if runtime is not None and runtime.history_unit == "bars":
+            return int(node.args[1].value) - 1 + _required_bar_history(node.args[0], histories)
+        return max((_required_bar_history(item, histories) for item in node.args), default=0)
+    return max((_required_bar_history(item, histories) for item in ast.iter_child_nodes(node)), default=0)
 
 
 def analyze_formula_feature(
@@ -748,6 +843,14 @@ def mean_by_session_time(
     return sum(selected) / sessions
 
 
+def _safe_log_value(arguments: Sequence[Any], *_: Any) -> float | None:
+    # The mathematical implementation and error mapping are shared by both aliases
+    # and the regime kernels. Import lazily so legacy-only startup stays unchanged.
+    from ati_shared_sdk.common.strategy_semantics.regime_indicators import safe_ln
+
+    return safe_ln(arguments[0])["value"]
+
+
 def _safe_floor(arguments: Sequence[Any], *_: Any) -> int | None:
     try:
         return math.floor(arguments[0])
@@ -790,6 +893,8 @@ def _function_definition(name: str) -> FormulaFeatureFunctionDefinition:
 
 
 _FORMULA_FUNCTION_RUNTIMES: dict[str, FormulaFunctionRuntime] = {
+    "ln": FormulaFunctionRuntime(_function_definition("ln"), "safe_numeric", 1, 1, None, False, _safe_log_value),
+    "log": FormulaFunctionRuntime(_function_definition("log"), "safe_numeric", 1, 1, None, False, _safe_log_value),
     "min": FormulaFunctionRuntime(_function_definition("min"), "scalar", 1, None, None, False, lambda values, *_: min(values)),
     "max": FormulaFunctionRuntime(_function_definition("max"), "scalar", 1, None, None, False, lambda values, *_: max(values)),
     "count_true": FormulaFunctionRuntime(
@@ -822,27 +927,89 @@ def evaluate_formula_expression(
     series: Mapping[str, Sequence[Any]] | None = None,
     index: int | None = None,
     session_context: FormulaSessionContext | None = None,
+    quality_events: list[dict[str, Any]] | None = None,
+    input_observations: list[tuple[str, int | None]] | None = None,
+    source_quality: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> Any:
+    """Evaluate a validated expression; optionally retain each safe-log row diagnostic.
+
+    ``quality_events`` is append-only and includes the actual source indices and
+    source availability, so a completed function's history offset moves evidence
+    with the result. No diagnostics are inserted into legacy result rows.
+    """
+    observed: list[tuple[str, int | None]] = input_observations if input_observations is not None else []
+    safe_numeric_depth = 0
+    safe_log_invalid = False
+
     def value_for_name(name: str, at_index: int | None) -> Any:
+        nonlocal safe_log_invalid
+        if name == "null" and name not in values and (series is None or name not in series):
+            return None
+        if quality_events is not None or input_observations is not None:
+            observed.append((name, at_index))
         if at_index is not None and series is not None and name in series:
             items = series[name]
-            return items[at_index] if 0 <= at_index < len(items) else None
-        if name not in values:
+            value = items[at_index] if 0 <= at_index < len(items) else None
+        elif at_index is not None and at_index < 0:
+            value = None
+        elif name in values:
+            value = values[name]
+        elif safe_numeric_depth and name in _RAW_BAR_FIELDS:
+            value = None
+        else:
             raise ValueError(f"Unknown feature `{name}` in formula expression.")
-        return values[name]
+        if source_quality is not None and name in source_quality:
+            history = source_quality[name]
+            position = at_index if at_index is not None else 0
+            evidence = history[position] if 0 <= position < len(history) else {
+                "status": "warmup", "reason": "insufficient_history",
+                "reasons": ["insufficient_history"], "availableAt": None,
+            }
+            inherited_reason = evidence.get("reason")
+            inherited_status = evidence.get("status", "invalid")
+            if inherited_reason is None and (value is None or inherited_status != "valid"):
+                inherited_reason = "insufficient_history"
+                inherited_status = "warmup"
+            inherited_reasons = list(evidence.get("reasons") or [])
+            if inherited_reason is not None and inherited_reason not in inherited_reasons:
+                inherited_reasons.append(inherited_reason)
+            safe_log_invalid = safe_log_invalid or inherited_reason is not None
+            if inherited_reason is not None:
+                value = None
+            if quality_events is not None:
+                from ati_shared_sdk.common.strategy_semantics.regime_indicators import NUMERIC_POLICY
+
+                quality_events.append({
+                    "function": "source_feature",
+                    "definitionVersion": evidence.get("definitionVersion") or next(iter(evidence.get("functionVersions") or []), None),
+                    "expressionVersion": evidence.get("expressionVersion"),
+                    "numericPolicy": evidence.get("numericPolicy", NUMERIC_POLICY),
+                    "value": value, "status": inherited_status,
+                    "reason": inherited_reason, "reasons": inherited_reasons,
+                    "rowIndex": index, "sourceIndex": at_index, "sourceIndices": [position],
+                    "dependencies": [name], "sourceFeature": name,
+                    "availableAt": evidence.get("availableAt"),
+                })
+        if safe_numeric_depth and value is not None and (isinstance(value, bool) or not isinstance(value, Real)):
+            raise FormulaFeatureInputError(
+                "Safe logarithm inputs must be numeric; strings and booleans are not coerced.",
+                path=f"rows[{at_index}].{name}" if at_index is not None else name,
+            )
+        return value
 
     tree = ast.parse(expression, mode="eval") if isinstance(expression, str) else expression
 
     def evaluate(node: ast.AST, at_index: int | None = index) -> Any:
+        nonlocal safe_numeric_depth, safe_log_invalid
         if isinstance(node, ast.Expression):
             return evaluate(node.body, at_index)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (bool, int, float, str)):
+        if isinstance(node, ast.Constant) and (node.value is None or isinstance(node.value, (bool, int, float, str))):
             return node.value
         if isinstance(node, ast.Name):
             return value_for_name(node.id, at_index)
         if isinstance(node, ast.Attribute):
             field = _source_name(node)
-            if field is None:
+            if field is None or field not in _RAW_BAR_FIELDS:
                 raise ValueError("Only bar.<field> attributes are supported.")
             return value_for_name(field, at_index)
         if isinstance(node, ast.Subscript):
@@ -851,6 +1018,8 @@ def evaluate_formula_expression(
                 raise ValueError("History offsets must be integer literals.")
             return evaluate(node.value, (at_index if at_index is not None else 0) - offset)
         if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                raise ValueError("Only +, -, *, and / arithmetic operators are supported.")
             left, right = evaluate(node.left, at_index), evaluate(node.right, at_index)
             if left is None or right is None:
                 return None
@@ -865,6 +1034,8 @@ def evaluate_formula_expression(
             except (TypeError, ZeroDivisionError):
                 return None
         if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
+                raise ValueError("Only unary +, -, and not operators are supported.")
             operand = evaluate(node.operand, at_index)
             if isinstance(node.op, ast.Not):
                 return not bool(operand)
@@ -899,6 +1070,50 @@ def evaluate_formula_expression(
                 runtime = _FORMULA_FUNCTION_RUNTIMES[function_name]
             except KeyError as exc:
                 raise ValueError(f"Unknown formula function `{function_name}`.") from exc
+            if node.keywords or len(node.args) < runtime.minimum_arguments or (
+                runtime.maximum_arguments is not None and len(node.args) > runtime.maximum_arguments
+            ):
+                raise ValueError(f"Invalid arguments for formula function `{function_name}`.")
+            if runtime.mode == "safe_numeric":
+                from ati_shared_sdk.common.strategy_semantics.regime_indicators import NUMERIC_POLICY, safe_ln
+
+                observed_start = len(observed)
+                safe_numeric_depth += 1
+                numeric_failure = False
+                try:
+                    argument = None if at_index is not None and at_index < 0 else evaluate(node.args[0], at_index)
+                except OverflowError:
+                    argument, numeric_failure = None, True
+                finally:
+                    safe_numeric_depth -= 1
+                if argument is not None and (isinstance(argument, bool) or not isinstance(argument, Real)):
+                    raise FormulaFeatureInputError(
+                        "Safe logarithm requires one numeric argument.",
+                        path=f"{function_name}.arguments[0]",
+                    )
+                outcome = {"value": None, "reason": "numeric_failure"} if numeric_failure else safe_ln(argument)
+                safe_log_invalid = safe_log_invalid or outcome["reason"] is not None
+                if quality_events is not None:
+                    reads = observed[observed_start:]
+                    source_indices = sorted({position for _, position in reads if position is not None})
+                    reason = outcome["reason"]
+                    if reason == "missing_input" and (
+                        (at_index is not None and at_index < 0) or any(position < 0 for position in source_indices)
+                    ):
+                        reason = "insufficient_history"
+                    quality_events.append({
+                        "function": "ln", "definitionVersion": FORMULA_SAFE_LOG_DEFINITION_VERSION,
+                        "expressionVersion": FORMULA_SAFE_LOG_EXPRESSION_VERSION,
+                        "numericPolicy": NUMERIC_POLICY,
+                        "value": outcome["value"],
+                        "status": "valid" if reason is None else "warmup" if reason == "insufficient_history" else "invalid",
+                        "reason": reason, "reasons": [] if reason is None else [reason],
+                        "rowIndex": index, "sourceIndex": at_index,
+                        "sourceIndices": source_indices,
+                        "dependencies": sorted({name for name, _ in reads}),
+                        "availableAt": _source_available_at(reads, values, series, source_quality),
+                    })
+                return outcome["value"]
             if runtime.mode in {"window", "session"}:
                 field = _source_name(node.args[0])
                 lookback = evaluate(node.args[1], at_index)
@@ -912,6 +1127,13 @@ def evaluate_formula_expression(
                 if runtime.mode == "session":
                     return runtime.evaluator(items, lookback, session_context, current_index)
                 raw_window = items[max(0, current_index - lookback + 1) : current_index + 1]
+                if source_quality is not None and field in source_quality:
+                    for position in range(current_index - lookback + 1, current_index + 1):
+                        value_for_name(field, position)
+                if quality_events is not None or input_observations is not None:
+                    observed.extend((field, position) for position in range(current_index - lookback + 1, current_index + 1))
+                if safe_numeric_depth and any(value is not None and (isinstance(value, bool) or not isinstance(value, Real)) for value in raw_window):
+                    raise FormulaFeatureInputError("Safe logarithm inputs must be numeric.", path=field)
                 window = [
                     float(value)
                     for value in raw_window
@@ -928,7 +1150,94 @@ def evaluate_formula_expression(
             return runtime.evaluator(arguments, None, session_context, at_index)
         raise ValueError("Unsupported syntax in formula expression.")
 
-    return evaluate(tree)
+    result = evaluate(tree)
+    return False if safe_log_invalid and isinstance(result, bool) else result
+
+
+def _source_available_at(
+    reads: Sequence[tuple[str, int | None]],
+    values: Mapping[str, Any],
+    series: Mapping[str, Sequence[Any]] | None,
+    source_quality: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> str | None:
+    """Use declared availability only; never infer closure from a bar start label."""
+    times: list[datetime] = []
+    for name, position in reads:
+        if source_quality is not None and name in source_quality:
+            history = source_quality[name]
+            selected = position if position is not None else 0
+            raw = history[selected].get("availableAt") if 0 <= selected < len(history) else None
+            if raw is None:
+                return None
+            try:
+                parsed = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if parsed.tzinfo is None or parsed.utcoffset() is None:
+                    return None
+                times.append(parsed.astimezone(UTC))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            continue
+        found = False
+        for field in ("availableAt", "revisionAvailableAt"):
+            items = series.get(field) if series is not None else None
+            raw = items[position] if items is not None and position is not None and 0 <= position < len(items) else (
+                values.get(field) if position is None else None
+            )
+            if raw is None:
+                continue
+            try:
+                parsed = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if parsed.tzinfo is None or parsed.utcoffset() is None:
+                    return None
+                times.append(parsed.astimezone(UTC))
+                found = True
+            except (TypeError, ValueError, OverflowError):
+                return None
+        if not found:
+            return None
+    return max(times).isoformat().replace("+00:00", "Z") if times else None
+
+
+def evaluate_formula_expression_with_quality(
+    expression: str | ast.Expression,
+    values: Mapping[str, Any],
+    *,
+    series: Mapping[str, Sequence[Any]] | None = None,
+    index: int | None = None,
+    session_context: FormulaSessionContext | None = None,
+    source_quality: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """JSON-safe safe-log evidence API for computation executors and exports."""
+    events: list[dict[str, Any]] = []
+    reads: list[tuple[str, int | None]] = []
+    value = evaluate_formula_expression(
+        expression, values, series=series, index=index,
+        session_context=session_context, quality_events=events, input_observations=reads, source_quality=source_quality,
+    )
+    priority = (
+        "non_finite_input", "domain_error", "non_positive_price", "previous_price_invalid",
+        "missing_input", "discontinuity_reset", "insufficient_history", "zero_variance",
+        "invalid_fluctuation", "numeric_failure",
+    )
+    reasons = sorted(
+        {reason for event in events for reason in event.get("reasons", [])},
+        key=lambda reason: (priority.index(reason) if reason in priority else len(priority), reason),
+    )
+    if value is None and not reasons:
+        reasons = ["insufficient_history"]
+    reason = reasons[0] if reasons else None
+    status = "valid" if reason is None else "warmup" if reason == "insufficient_history" else "invalid"
+    # An invalid log must not accidentally satisfy a negated/null-valued filter.
+    if reason is not None and isinstance(value, bool):
+        value = False
+    return {
+        "value": value, "status": status, "reason": reason, "reasons": reasons,
+        "expressionVersion": FORMULA_SAFE_LOG_EXPRESSION_VERSION if any(event.get("expressionVersion") == FORMULA_SAFE_LOG_EXPRESSION_VERSION for event in events) else FORMULA_FEATURE_DSL_VERSION,
+        "functionVersions": sorted({event["definitionVersion"] for event in events if event.get("definitionVersion")}),
+        "availableAt": _source_available_at(reads, values, series, source_quality),
+        "numericPolicy": events[0]["numericPolicy"] if events else None,
+        "functionDiagnostics": events,
+    }
 
 
 def evaluate_formula_features(
@@ -936,6 +1245,7 @@ def evaluate_formula_features(
     config: Mapping[str, Any],
     *,
     session_context: FormulaSessionContext | None = None,
+    diagnostics: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     result = [dict(row) for row in rows]
     if session_context is not None and len(session_context.session_ids) != len(result):
@@ -948,19 +1258,33 @@ def evaluate_formula_features(
         key: [row.get(key) for row in result]
         for key in {key for row in result for key in row}
     }
+    inherited_quality: dict[str, list[dict[str, Any]]] = {}
     for feature in compiled:
         computed: list[Any] = []
+        evidence_rows: list[dict[str, Any]] = []
+        if diagnostics is not None:
+            diagnostics[feature.name] = evidence_rows
         for index, row in enumerate(result):
-            value = evaluate_formula_expression(
-                feature.arithmetic_code or feature.tree,
-                row,
-                series=expression_series,
-                index=index,
-                session_context=session_context,
-            )
+            if diagnostics is not None or feature.analysis.expression_version:
+                evidence = evaluate_formula_expression_with_quality(
+                    feature.arithmetic_code or feature.tree, row, series=expression_series,
+                    index=index, session_context=session_context, source_quality=inherited_quality,
+                )
+                evidence_rows.append(evidence)
+                value = evidence["value"]
+            else:
+                value = evaluate_formula_expression(
+                    feature.arithmetic_code or feature.tree,
+                    row,
+                    series=expression_series,
+                    index=index,
+                    session_context=session_context,
+                )
             row[feature.name] = value
             computed.append(value)
         expression_series[feature.name] = computed
+        if feature.analysis.expression_version:
+            inherited_quality[feature.name] = evidence_rows
     return result
 
 
@@ -980,9 +1304,12 @@ __all__ = [
     "CompiledFormulaFeature",
     "DEFAULT_FORMULA_FEATURE_LIMITS",
     "FORMULA_FEATURE_DSL_VERSION",
+    "FORMULA_SAFE_LOG_EXPRESSION_VERSION",
+    "FORMULA_SAFE_LOG_DEFINITION_VERSION",
     "FORMULA_COMPUTATION_LANGUAGE_VERSION",
     "FormulaFeatureAnalysis",
     "FormulaFeatureCompilationError",
+    "FormulaFeatureInputError",
     "FormulaFeatureFieldDefinition",
     "FormulaFeatureFunctionDefinition",
     "FormulaFeatureLimits",
@@ -990,6 +1317,7 @@ __all__ = [
     "analyze_formula_feature",
     "compile_formula_features",
     "evaluate_formula_expression",
+    "evaluate_formula_expression_with_quality",
     "evaluate_formula_features",
     "formula_feature_field_type",
     "formula_feature_market_time",
@@ -998,3 +1326,4 @@ __all__ = [
     "list_formula_feature_functions",
     "mean_by_session_time",
 ]
+

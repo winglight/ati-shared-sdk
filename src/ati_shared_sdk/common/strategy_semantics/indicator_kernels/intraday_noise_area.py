@@ -8,7 +8,7 @@ import math
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from ati_shared_sdk.common.history_requirements import HistoryRequirement
+from ati_shared_sdk.common.history_requirements import HistoryRequirement, SessionTimeHistoryWindow
 
 from .base import (
     IndicatorDefinition,
@@ -17,6 +17,9 @@ from .base import (
     ParameterDefinition,
 )
 from .factory import CallableIndicatorKernel, numeric_series
+
+
+INTRADAY_NOISE_HISTORY_VERSION = "intraday-noise-session-history.v1"
 
 
 DEFINITION = IndicatorDefinition(
@@ -123,13 +126,20 @@ def _session_time(value: Any, name: str) -> time:
 
 
 def _required_history(parameters: Mapping[str, Any]) -> HistoryRequirement:
-    sessions = int(parameters["sessions"])
-    bucket_minutes = int(parameters["bucketMinutes"])
-    # The strategy evaluates regular-session buckets only.  Reserve one full
-    # RTH session per requested observation plus the current session; the
-    # kernel itself excludes the current session and enforces minimumPeriods.
-    return HistoryRequirement.bars(
-        (sessions + 1) * math.ceil(390 / bucket_minutes)
+    # Comparable exchange-local sessions cannot be estimated from a number of
+    # bars: ETH data, weekends and DST make that estimate non-causal at a new
+    # replay boundary. Use the shared calendar acquisition/readiness contract;
+    # the kernel still owns RTH filtering and the unchanged boundary formula.
+    return HistoryRequirement(
+        calendar_windows=(
+            SessionTimeHistoryWindow(
+                sessions=int(parameters["sessions"]),
+                session_timezone=str(parameters["sessionTimezone"]),
+                bucket_minutes=int(parameters["bucketMinutes"]),
+                include_current=False,
+                minimum_comparable_sessions=int(parameters["minimumPeriods"]),
+            ),
+        ),
     )
 
 

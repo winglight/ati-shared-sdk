@@ -9,7 +9,7 @@ from typing import Any
 DEFAULT_WORKFLOW_TIMEFRAME = "5m"
 MARKET_BARS_NODE_TYPES = {"source.market_bars", "input.market_bars"}
 
-_TIMEFRAME_PATTERN = re.compile(r"^\s*(?:bar_)?(?P<value>\d+)\s*(?P<unit>[A-Za-z]+)\s*$")
+_TIMEFRAME_PATTERN = re.compile(r"^\s*(?:(?i:bar_))?(?P<value>\d+)\s*(?P<unit>[A-Za-z]+)\s*$")
 _INVALID_TIMEFRAME_TOKENS = {
     "auto",
     "chart",
@@ -105,6 +105,23 @@ def workflow_timeframe_seconds(value: Any) -> int | None:
     if seconds is None:
         return None
     return int(match.group("value")) * seconds
+
+
+def require_fixed_bar_timeframe_seconds(value: Any) -> int:
+    """Resolve a fixed bar interval; calendar months require calendar-aware support.
+
+    Duration/lookback values (for example ``300 bars``) are a separate contract.
+    Unlike the legacy runtime parser, this never guesses a five-minute interval.
+    """
+    token = normalize_workflow_timeframe_token(value)
+    if token is None:
+        raise ValueError(f"Invalid bar timeframe: {value!r}; a concrete positive bar interval is required")
+    if token.endswith("mo"):
+        raise ValueError("Calendar-month bar timeframes require a calendar-aware runtime")
+    seconds = workflow_timeframe_seconds(token)
+    if seconds is None:
+        raise ValueError(f"Unsupported fixed bar timeframe: {value!r}")
+    return seconds
 
 
 def select_smallest_workflow_timeframe(
@@ -254,3 +271,4 @@ def _ensure_mapping(payload: dict[str, Any], key: str) -> dict[str, Any]:
         value = {}
         payload[key] = value
     return value
+

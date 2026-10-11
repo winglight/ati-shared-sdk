@@ -5,8 +5,9 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Literal, Mapping, Sequence
 
-from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_serializer, model_validator
 
+from .session_risk import normalize_no_overnight_params
 from .portfolio_risk import (
     RiskEvaluationPhase,
     RiskRuleAction,
@@ -70,6 +71,8 @@ _LEGACY_SCOPE_RISK_SELECTIONS: dict[
     tuple[str, str], tuple[RiskSubjectScope, RiskEvaluationPhase]
 ] = {
     ("market_close_protection", "preEntry"): ("asset", "pre_trade"),
+    ("no_overnight_positions", "preEntry"): ("strategy_portfolio", "pre_trade"),
+    ("no_overnight_positions", "position"): ("position_group", "continuous"),
     ("max_symbol_position", "position"): ("position_group", "pre_trade"),
     ("period_loss_budget", "account"): ("account_portfolio", "continuous"),
     ("reference_stop_distance_band", "preEntry"): (
@@ -194,6 +197,7 @@ class SpecMigrationIssueV1(UnifiedRuntimeModel):
 
 
 class StrategyRiskOverlayRuleV3(UnifiedRuntimeModel):
+    enabled: bool = True
     rule_id: str = Field(alias="ruleId")
     rule_type: str = Field(alias="ruleType")
     subject_scope: Literal["strategy_portfolio", "position_group", "order_intent"] = Field(
@@ -203,6 +207,15 @@ class StrategyRiskOverlayRuleV3(UnifiedRuntimeModel):
     action: RiskRuleAction
     hard_constraint: bool = Field(default=True, alias="hardConstraint")
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _serialize_optional_enabled(self, handler: Any) -> dict[str, Any]:
+        serialized = handler(self)
+        # Preserve hashes and serialized shape of existing V3 overlays that
+        # predate the optional switch, while retaining an explicit false.
+        if "enabled" not in self.model_fields_set:
+            serialized.pop("enabled", None)
+        return serialized
 
     @field_validator("rule_id", "rule_type")
     @classmethod
@@ -243,6 +256,14 @@ class StrategyRiskOverlayV3(UnifiedRuntimeModel):
         }
         for item in self.rules:
             contract = registry.get(item.rule_type)
+            if item.rule_type == "no_overnight_positions":
+                if item.subject_scope != "position_group" or item.phase != "continuous":
+                    raise UnifiedRuntimeContractError("Strategy Risk V3 no_overnight_positions requires position_group/continuous.")
+                if item.enabled:
+                    if not item.hard_constraint or item.action not in {"block", "halt", "mitigate"}:
+                        raise UnifiedRuntimeContractError("no_overnight_positions must be a hard blocking or mitigating Risk constraint")
+                    normalize_no_overnight_params(item.params)
+                continue
             if contract is not None:
                 # Position-count and position-quantity are distinct pre-trade
                 # contracts. Other historical v3 migration previews still

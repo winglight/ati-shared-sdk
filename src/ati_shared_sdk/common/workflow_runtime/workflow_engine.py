@@ -38,7 +38,7 @@ from ati_shared_sdk.common.basket_oms import (
 )
 from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_subscription_item_id
-from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token, workflow_timeframe_seconds
+from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token, workflow_timeframe_seconds, require_fixed_bar_timeframe_seconds
 from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
 from ati_shared_sdk.common.strategy_semantics import (
     DSL_VERSION,
@@ -582,24 +582,7 @@ def _timestamp_to_iso(value: Any) -> str | None:
 
 
 def _interval_seconds(timeframe: str) -> int:
-    normalized = (timeframe or "").strip().lower()
-    if not normalized:
-        return 300
-    if normalized.startswith("bar_"):
-        normalized = normalized[4:]
-    digits = "".join(char for char in normalized if char.isdigit())
-    unit = normalized[len(digits) :]
-    magnitude = int(digits or "1")
-    mapping = {
-        "s": 1,
-        "m": 60,
-        "h": 3600,
-        "d": 86400,
-        "w": 604800,
-        "mo": 2592000,
-        "y": 31536000,
-    }
-    return magnitude * mapping.get(unit, 300)
+    return require_fixed_bar_timeframe_seconds(timeframe)
 
 
 def _history_window_seconds_for_bars(lookback_bars: int, interval_seconds: int) -> int:
@@ -1688,6 +1671,15 @@ class StrategyStudioWorkflowEngine:
                     code="position_ownership_gate_config_invalid", nodeId=node.node_id,
                 ))
             if node.type in {"source.market_bars", "input.market_bars"}:
+                raw_timeframe = node.config.get("timeframe") or workflow.execution_profile.timeframe
+                if raw_timeframe is not None:
+                    try:
+                        require_fixed_bar_timeframe_seconds(raw_timeframe)
+                    except ValueError as exc:
+                        issues.append(StrategyStudioWorkflowValidationIssue(
+                            severity="error", path=f"nodes[{index}].config.timeframe",
+                            message=str(exc), code="workflow_bar_timeframe_invalid", nodeId=node.node_id,
+                        ))
                 node_symbol = str(node.config.get("symbol") or "").strip().upper()
                 if node_symbol and universe_symbols and node_symbol not in universe_symbols:
                     issues.append(
@@ -3635,7 +3627,7 @@ class StrategyStudioWorkflowEngine:
                 or context.variables.get("timeframe")
                 or context.inputs.get("timeframe")
                 or context.workflow.execution_profile.timeframe
-                or "5m"
+                or ""
             )
             .strip()
         )
@@ -3656,6 +3648,7 @@ class StrategyStudioWorkflowEngine:
             else datetime.now(UTC)
         )
         interval_seconds = _interval_seconds(timeframe)
+        timeframe = normalize_workflow_timeframe_token(timeframe)
         trigger_timeframe = normalize_workflow_timeframe_token(
             context.variables.get("triggerTimeframe")
         )
@@ -3887,8 +3880,9 @@ class StrategyStudioWorkflowEngine:
 
     def _build_market_bars_output(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         symbol = payload.get("symbol")
-        timeframe = payload.get("timeframe")
-        interval_seconds = _interval_seconds(str(timeframe or "5m"))
+        raw_timeframe = payload.get("timeframe")
+        interval_seconds = _interval_seconds(str(raw_timeframe or ""))
+        timeframe = normalize_workflow_timeframe_token(raw_timeframe)
         bars = _sort_bars_chronologically(
             [
                 {
@@ -4199,6 +4193,11 @@ class StrategyStudioWorkflowEngine:
             raise RuntimeError("Indicator pack requires market_bars input.")
         try:
             plan = ComputationCompiler().compile(node.config)
+            if any(item.kernel is not None and item.kernel.catalog_metadata().get("inputOrderPolicy") == "preserve_event_stream" for item in plan.computations):
+                # Causal event kernels must observe duplicates and unresolved
+                # disorder themselves; sorting silently changes the event stream
+                # and breaks alignment with externally supplied signal masks.
+                rows = self._extract_bars_rows(bars_payload, preserve_event_order=True)
             result = ComputationExecutor().execute(
                 plan,
                 rows,
@@ -6530,7 +6529,7 @@ class StrategyStudioWorkflowEngine:
             "stats": {"positions": 0 if is_flat else 1, "ownerResolved": bool(data["ownerResolved"])},
         }
 
-    def _extract_bars_rows(self, payload: Any) -> list[dict[str, Any]]:
+    def _extract_bars_rows(self, payload: Any, *, preserve_event_order: bool = False) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
             rows = [dict(item) for item in payload if isinstance(item, Mapping)]
@@ -6551,7 +6550,7 @@ class StrategyStudioWorkflowEngine:
             payload_rows = payload.get("bars")
             if not rows and isinstance(payload_rows, Sequence) and not isinstance(payload_rows, (str, bytes)):
                 rows = [dict(item) for item in payload_rows if isinstance(item, Mapping)]
-        return _sort_bars_chronologically(rows)
+        return rows if preserve_event_order else _sort_bars_chronologically(rows)
 
     def _extract_feature_latest(self, payload: Any) -> dict[str, Any]:
         if isinstance(payload, Mapping):
@@ -7204,3 +7203,4 @@ class StrategyStudioWorkflowEngine:
             source_payload = inputs.get(source_key) if isinstance(source_key, str) and source_key.strip() else source_envelope
             mapped[target_key] = _json_path_get(source_payload, source_path)
         return mapped
+

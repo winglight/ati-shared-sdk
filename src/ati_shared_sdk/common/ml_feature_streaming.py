@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from statistics import median
 from typing import Any, Mapping, Sequence
 
+from .h1_ml_features import H1_FEATURE_NAMES, stream_h1_candidate_features
+
 
 class MlFeatureStreamingError(ValueError):
     """Raised when an input cannot be evaluated without inventing a fallback."""
@@ -20,6 +22,7 @@ class MlFeatureStreamingError(ValueError):
 
 SUPPORTED_ML_STREAMING_FEATURES = frozenset(
     {
+        *H1_FEATURE_NAMES,
         "atr_percentile_60",
         "trend_slope_24",
         "session_progress",
@@ -54,6 +57,8 @@ def stream_registered_ml_features(
     *,
     members: Sequence[str],
     timeframe: str,
+    candidates: Sequence[Mapping[str, Any]] | None = None,
+    session_calendar: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, float | None]]:
     """Evaluate registered causal features incrementally over closed bars."""
 
@@ -67,6 +72,15 @@ def stream_registered_ml_features(
         raise MlFeatureStreamingError(
             f"feature_streaming_members_unsupported:{','.join(unsupported)}"
         )
+    if set(normalized_members).intersection(H1_FEATURE_NAMES):
+        if tuple(normalized_members) != H1_FEATURE_NAMES or timeframe != "1m":
+            raise MlFeatureStreamingError("h1_feature_profile_contract_invalid")
+        if candidates is None or session_calendar is None:
+            raise MlFeatureStreamingError("h1_candidate_context_and_calendar_required")
+        try:
+            return stream_h1_candidate_features(rows, candidates=candidates, session_calendar=session_calendar)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise MlFeatureStreamingError(str(exc)) from exc
     interval = _timeframe_seconds(timeframe)
     log_closes: list[float] = []
     volumes: list[float] = []

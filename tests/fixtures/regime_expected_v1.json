@@ -1,0 +1,55 @@
+{
+  "acf": {
+    "definitionVersion": "autocorrelation_common_mean_v1",
+    "lag1": 0.25,
+    "lag2": -0.3,
+    "status": "valid",
+    "validN": 4
+  },
+  "contractVersion": "regime_indicators.v1",
+  "dfa": {
+    "definitionVersion": "hurst_dfa1_returns_v1",
+    "rSquared": 0.8864750343004951,
+    "reason": null,
+    "scales": [
+      {
+        "fSquaredFraction": "5/21",
+        "scale": 8,
+        "segmentCount": 30
+      },
+      {
+        "fSquaredFraction": "35/143",
+        "scale": 12,
+        "segmentCount": 20
+      },
+      {
+        "fSquaredFraction": "33/133",
+        "scale": 20,
+        "segmentCount": 12
+      },
+      {
+        "fSquaredFraction": "224/899",
+        "scale": 30,
+        "segmentCount": 8
+      }
+    ],
+    "status": "valid",
+    "validN": 120,
+    "value": 0.016694846522561153
+  },
+  "fixtureSha256": "c870462beefc81bde5923e4cb361aa5ddb6049cd39dbee758c85e2dfd3f28f5d",
+  "logReturns": [
+    null,
+    0.09531017980432487,
+    0.09531017980432487
+  ],
+  "referenceVersion": "fraction_decimal70_v1",
+  "vr": {
+    "aggregateN": 3,
+    "definitionVersion": "variance_ratio_population_v1",
+    "reason": null,
+    "status": "valid",
+    "validN": 4,
+    "value": 0.5925925925925926
+  }
+}
