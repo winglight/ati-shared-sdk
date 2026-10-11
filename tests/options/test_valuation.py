@@ -87,6 +87,8 @@ def test_declared_american_numerical_surface(right,days,strike,rate,dividend):
     t=((days*86400 if days else 7200)/(365*86400))
     assert intrinsic-1e-9<=price<=(100 if right=='C' else k*max(1,math.exp(-float(rate)*t)))+1e-8
     assert result.input_hash==digest(request.model_dump(mode='json'))
+    if result.estimated_error is not None:
+        assert Decimal(result.estimated_cash_error)==Decimal(result.estimated_error)*request.contract.multiplier*request.tolerance.contract_quantity
     assert result.research_only and not result.execution_authority
     if result.convergence=='CONVERGED':
         assert float(result.estimated_error)<=.0025+1e-12

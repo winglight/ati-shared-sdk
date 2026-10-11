@@ -6,7 +6,7 @@ Decimal wire amounts are retained in the input hash; the tree uses binary64.
 from __future__ import annotations
 
 from datetime import timedelta
-from decimal import Decimal, ROUND_HALF_EVEN
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from functools import lru_cache
 import math
 from typing import Literal
@@ -275,9 +275,16 @@ def _value_option(request:OptionValuationRequest)->OptionValuationResult:
         if near_dividend or any(child['early']!=solution['early'] for child in children.values()):
             common['assumption_flags'].append('DISCONTINUOUS_SENSITIVITY')
     elif request.compute_greeks:reasons.append('GREEKS_NOT_CONVERGED')
+    reported_error=_wire(solution['error']) if solution['error'] is not None else None
+    # Cash reporting must be the exact unit conversion of the published error.
+    # A second binary64 multiplication can round differently on macOS/Linux
+    # even when the published per-unit error and all model prices agree.
+    with localcontext() as arithmetic:
+        arithmetic.prec=160
+        cash_error=decimal_string(D(reported_error)*request.contract.multiplier*request.tolerance.contract_quantity) if reported_error is not None else None
     return OptionValuationResult(**common,**greeks,fair_price=_wire(solution['price']),used_steps=solution['steps'],
-        estimated_error=_wire(solution['error']) if solution['error'] is not None else None,
-        estimated_cash_error=_wire(solution['error']*request.contract.multiplier*request.tolerance.contract_quantity) if solution['error'] is not None else None,
+        estimated_error=reported_error,
+        estimated_cash_error=cash_error,
         convergence='CONVERGED' if solution['converged'] else 'NOT_CONVERGED',reason_codes=reasons,
         dividend_grid_errors_seconds=[_wire(value) for value in solution['grid_errors']])
 
