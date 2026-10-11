@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_EVEN
+from functools import lru_cache
 import math
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .canonical import decimal_value as D, decimal_string, digest, utc_datetime, utc_string
+from .canonical import canonical_bytes, decimal_value as D, decimal_string, digest, strict_json_loads, utc_datetime, utc_string
 from .errors import OptionDomainError, require
 from .models import CanonicalContract
 
@@ -211,6 +212,21 @@ def _solve(request,spot,sigma,start):
 def value_option(request:OptionValuationRequest)->OptionValuationResult:
     """Return explicit approximate research evidence; never certify entry."""
     request=OptionValuationRequest.model_validate(request.model_dump(mode='json') if isinstance(request,OptionValuationRequest) else request)
+    # Evidence is independently checked at each service boundary. Reuse only
+    # pure numerical work for exactly identical normalized inputs, including all
+    # source versions, times, tolerances and requested sensitivities. Current
+    # source freshness, approvals and entry authority are checked by callers.
+    # Immutable bytes avoid sharing a mutable result across validators/callers.
+    return OptionValuationResult.model_validate(strict_json_loads(_cached_value(canonical_bytes(request.model_dump(mode='json')))))
+
+
+@lru_cache(maxsize=512)
+def _cached_value(request_wire:bytes)->bytes:
+    request=OptionValuationRequest.model_validate(strict_json_loads(request_wire))
+    return canonical_bytes(_value_option(request).model_dump(mode='json'))
+
+
+def _value_option(request:OptionValuationRequest)->OptionValuationResult:
     fingerprint=digest(request.model_dump(mode='json'))
     start,end=utc_datetime(request.target_at),utc_datetime(request.last_trade_at)
     spot=float(D(request.underlying_price))

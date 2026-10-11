@@ -74,6 +74,13 @@ def reference_tree(request,n=8192):
 def test_declared_american_numerical_surface(right,days,strike,rate,dividend):
     request=request_for(right,days,strike,rate,dividend)
     result=value_option(request)
+    original=result.model_dump(mode='json')
+    # Repeated evidence checks cannot share mutable cached result objects.
+    repeated=value_option(request)
+    repeated.reason_codes.append('caller-edit')
+    assert value_option(request).model_dump(mode='json')==original
+    revised=value_option(changed(request,calendar_version='synthetic-calendar-2'))
+    assert revised.input_hash!=result.input_hash and revised.fair_price==result.fair_price
     assert result.fair_price is not None
     price=float(result.fair_price);k=float(strike)
     intrinsic=max(0.,100-k if right=='C' else k-100)
