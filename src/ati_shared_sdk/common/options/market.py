@@ -94,6 +94,14 @@ class OptionMarketEvidence(EvidenceModel):
 class OptionMarketClient(OptionMarketReadsClient, OptionServiceHttpClient):
     error_prefix = "OPTION_MARKET"
 
+    async def model_inputs(self, request):
+        from .model_market import OptionModelInputQuery, OptionModelInputEvidence
+        request = OptionModelInputQuery.model_validate(request.model_dump(mode="json"))
+        result = OptionModelInputEvidence.model_validate(await self._response(
+            "/internal/options/v1/model-inputs",request.context,request.model_dump(mode="json")))
+        require(result.query==request,"MODEL_INPUT_SCOPE_MISMATCH","Market returned another model input query.")
+        return result
+
     async def calendar(self, request):
         from .market_calendar import OptionMarketCalendarEvidence, OptionMarketCalendarQuery
         request = OptionMarketCalendarQuery.model_validate(request.model_dump(mode="json"))
