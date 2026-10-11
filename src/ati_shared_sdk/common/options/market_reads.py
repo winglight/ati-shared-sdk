@@ -65,6 +65,10 @@ class OptionMarketReadsClient:
         from ..broker.option_stream_client import open_quotes
         return await open_quotes(_MarketQuoteTransport(self, context, pubsub), request)
 
+    async def underlying_snapshot(self, query):
+        from .underlying_client import snapshot, MarketTransport
+        return await snapshot(MarketTransport(self, query.context), query)
+
     async def underlying_history(self, query):
         from .underlying_client import history, MarketTransport
         return await history(MarketTransport(self, query.context), query)

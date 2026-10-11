@@ -96,6 +96,21 @@ class UnderlyingQuote(UnderlyingScope):
         return self
 
 
+class UnderlyingSnapshot(UnderlyingQuote):
+    feed: str = Field(min_length=1)
+    quote_time_basis: Literal['PROVIDER_QUOTE', 'PROVIDER_SNAPSHOT']
+    bid_size: str | None
+    ask_size: str | None
+    research_only: Literal[True] = True
+
+    @field_validator('bid_size', 'ask_size')
+    @classmethod
+    def size(cls, value):
+        if value is None: return None
+        require(decimal_value(value) >= 0, 'UNDERLYING_DATA_INVALID', 'Stock quote sizes must be nonnegative.')
+        return decimal_string(decimal_value(value))
+
+
 class UnderlyingSubscription(UnderlyingScope):
     owner_id: Identifier
     lease_seconds: int = Field(default=15, ge=5, le=60)
