@@ -18,6 +18,7 @@ from .market import OptionMarketEvidence
 from .market_calendar import OptionMarketCalendarEvidence
 from .models import ExecutionTarget, OptionExecutionSpec
 from .reprice import OptionEntryReplacementTerms
+from .model_entry import OptionModelEntryPolicy, OptionModelEntryEvidence, MODEL_ENTRY_VERSION
 from .semantics import P0_STRUCTURES, structure_family
 
 
@@ -66,17 +67,24 @@ class OptionEntryRequest(EvidenceModel):
     intent_id: Identifier
     spec: OptionExecutionSpec
     replacement: OptionEntryReplacementTerms | None = None
+    model_policy: OptionModelEntryPolicy | None = None
 
     @model_serializer(mode="wrap")
     def preserve_initial_entry(self, handler):
         wire = handler(self)
         if self.replacement is None:
             wire.pop("replacement", None)
+        if self.model_policy is None:
+            wire.pop("model_policy", None)
         return wire
 
     @model_validator(mode="after")
     def scope(self):
         require(self.context == self.spec.execution_target, "EXECUTION_TARGET_CHANGED", "Entry request differs from the confirmed plan.")
+        require((self.spec.algorithm_versions.entry==MODEL_ENTRY_VERSION)==(self.model_policy is not None),
+            "MODEL_POLICY_REQUIRED","The model entry algorithm requires its exact frozen companion policy.")
+        if self.model_policy is not None:
+            self.model_policy.check_spec(self.spec)
         return self
 
 
@@ -95,7 +103,7 @@ class OptionEntryMetrics(EvidenceModel):
     theta_cash_per_day: str
 
 
-def entry_evidence_expiry(request, account, market, calendar, policy):
+def entry_evidence_expiry(request, account, market, calendar, policy, model=None):
     spec = request.spec
     quote_age = timedelta(milliseconds=spec.entry_policy.max_quote_age_ms)
     account_age = timedelta(milliseconds=min(5000, spec.risk_policy.account_snapshot_max_age_ms))
@@ -107,10 +115,15 @@ def entry_evidence_expiry(request, account, market, calendar, policy):
         *(utc_datetime(value) + quote_age for quote in market.quotes for value in (quote.as_of, quote.greeks_as_of) if value is not None)]
     if policy.method == "BROKER_WHAT_IF":
         limits.append(utc_datetime(policy.as_of) + timedelta(seconds=5))
+    if model is not None:
+        limits.extend([utc_datetime(model.inputs.expires_at),utc_datetime(model.certificate.expires_at),
+            utc_datetime(request.model_policy.target_at)])
+        if request.model_policy.threshold is not None:
+            limits.append(utc_datetime(request.model_policy.threshold.valid_until))
     return min(limits)
 
 
-def assess_entry(request, account, market, calendar, policy, *, now):
+def assess_entry(request, account, market, calendar, policy, *, now, model=None):
     spec, target = request.spec, request.context
     plan_hash = content_hash("OptionExecutionSpec", spec.model_dump(mode="json"))
     certified = "LIVE_CERTIFIED" if target.environment == "LIVE" else "PAPER_CERTIFIED"
@@ -147,8 +160,17 @@ def assess_entry(request, account, market, calendar, policy, *, now):
         max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}))
     require(quoted.value is not None and not quoted.reasons, "ENTRY_QUOTE_INVALID", "Entry prices are not executable.")
     terms = request.replacement
+    require((request.model_policy is None)==(model is None),"MODEL_NOT_CERTIFIED_FOR_ENTRY",
+        "Model entries need independently sourced certified model evidence.")
     price = decimal_value(terms.signed_limit if terms else spec.order_policy.entry_signed_limit)
     risk_price = decimal_value(terms.conservative_price) if terms else price
+    if model is not None:
+        ceiling = model.price(request,market,policy,now=now)
+        require(terms is None or price<=ceiling,"MODEL_PRICE_POLICY_EXCEEDED",
+            "Replacement limit exceeds the independently recomputed model ceiling.")
+        if terms is None:
+            price = ceiling
+            risk_price = decimal_value(spec.order_policy.entry_signed_limit)
     if terms is not None:
         with localcontext() as context:
             context.prec = 160
@@ -212,13 +234,21 @@ class OptionEntryEvidence(EvidenceModel):
     evaluated_at: str
     expires_at: str
     evidence_hash: Hash
+    model: OptionModelEntryEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_quote_entry(self, handler):
+        wire=handler(self)
+        if self.model is None:
+            wire.pop("model",None)
+        return wire
 
     @model_validator(mode="after")
     def verify(self):
         now = utc_datetime(self.evaluated_at)
-        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now),
+        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model),
                 "EXPOSURE_ESTIMATE_INVALID", "Entry calculations differ from their retained inputs.")
-        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy)
+        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy,self.model)
         require(now < utc_datetime(self.expires_at) <= expiry, "EXPOSURE_ESTIMATE_EXPIRED", "Risk evidence validity was extended.")
         require(self.evidence_hash == digest(self.model_dump(mode="json", exclude={"evidence_hash"})),
                 "CONTENT_HASH_CONFLICT", "Risk evidence contents changed.")
