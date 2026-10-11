@@ -18,6 +18,28 @@ from .errors import OptionDomainError, require
 P0_STRUCTURES = frozenset({"LONG_CALL", "LONG_PUT", "CALL_DEBIT_VERTICAL", "PUT_DEBIT_VERTICAL",
                            "CALL_CREDIT_VERTICAL", "PUT_CREDIT_VERTICAL"})
 
+_LEG_PATTERNS = {
+    "LONG_CALL": (["C"], [1]), "LONG_PUT": (["P"], [1]),
+    "CALL_DEBIT_VERTICAL": (["C", "C"], [1, -1]),
+    "CALL_CREDIT_VERTICAL": (["C", "C"], [-1, 1]),
+    "PUT_DEBIT_VERTICAL": (["P", "P"], [-1, 1]),
+    "PUT_CREDIT_VERTICAL": (["P", "P"], [1, -1]),
+    "CALL_BUTTERFLY": (["C", "C", "C"], [1, -2, 1]),
+    "IRON_CONDOR": (["P", "P", "C", "C"], [1, -1, -1, 1]),
+    # Same-strike call sorts before put.
+    "IRON_BUTTERFLY": (["P", "C", "P", "C"], [1, -1, -1, 1]),
+    "LONG_STRADDLE": (["C", "P"], [1, 1]),
+    "LONG_STRANGLE": (["P", "C"], [1, 1]),
+}
+SUPPORTED_STRUCTURES = frozenset(_LEG_PATTERNS)
+
+
+def execution_structure_limits(family: str) -> tuple[int, int]:
+    """Exact leg/ratio bounds for a declared, fixed economic topology."""
+    require(family in SUPPORTED_STRUCTURES, "UNSUPPORTED_STRUCTURE", "Unknown structure.")
+    rights, ratios = _LEG_PATTERNS[family]
+    return len(rights), max(abs(value) for value in ratios)
+
 
 def unique(values, path: str):
     require(len(values) == len(set(values)), "SPEC_INVALID", "Values must be unique.", path)
@@ -37,21 +59,8 @@ def validate_legs(legs: list[dict], family: str | None = None) -> None:
     rights = [leg["contract"]["right"] for leg in legs]
     ratios = [leg["ratio"] for leg in legs]
     strikes = [D(leg["contract"]["strike"]) for leg in legs]
-    expected = {
-        "LONG_CALL": (["C"], [1]), "LONG_PUT": (["P"], [1]),
-        "CALL_DEBIT_VERTICAL": (["C", "C"], [1, -1]),
-        "CALL_CREDIT_VERTICAL": (["C", "C"], [-1, 1]),
-        "PUT_DEBIT_VERTICAL": (["P", "P"], [-1, 1]),
-        "PUT_CREDIT_VERTICAL": (["P", "P"], [1, -1]),
-        "CALL_BUTTERFLY": (["C", "C", "C"], [1, -2, 1]),
-        "IRON_CONDOR": (["P", "P", "C", "C"], [1, -1, -1, 1]),
-        # Same-strike call sorts before put.
-        "IRON_BUTTERFLY": (["P", "C", "P", "C"], [1, -1, -1, 1]),
-        "LONG_STRADDLE": (["C", "P"], [1, 1]),
-        "LONG_STRANGLE": (["P", "C"], [1, 1]),
-    }
-    require(family in expected, "UNSUPPORTED_STRUCTURE", "Unknown structure.", "/structure")
-    require((rights, ratios) == expected[family], "UNSUPPORTED_STRUCTURE",
+    require(family in SUPPORTED_STRUCTURES, "UNSUPPORTED_STRUCTURE", "Unknown structure.", "/structure")
+    require((rights, ratios) == _LEG_PATTERNS[family], "UNSUPPORTED_STRUCTURE",
             "Leg topology differs from the declared structure.", "/legs")
     if family == "LONG_STRADDLE":
         valid_strikes = strikes[0] == strikes[1]
@@ -84,7 +93,7 @@ def validate_bindings(legs: list[dict], bindings: list[dict], target: dict) -> N
 def structure_family(legs: list[dict]) -> str:
     """Recognize topology, independently of broker/account certification."""
     validate_legs(legs)
-    for family in sorted(P0_STRUCTURES | {"CALL_BUTTERFLY", "IRON_CONDOR", "IRON_BUTTERFLY", "LONG_STRADDLE", "LONG_STRANGLE"}):
+    for family in sorted(SUPPORTED_STRUCTURES):
         try:
             validate_legs(legs, family)
             return family
