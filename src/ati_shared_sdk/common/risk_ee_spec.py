@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict
 
 from ati_shared_sdk.common.risk_runtime import SUPPORTED_RUNTIME_RISK_RULE_TYPES
+from ati_shared_sdk.common.session_risk import NO_OVERNIGHT_DEFAULT_PARAMS, normalize_no_overnight_params
 from ati_shared_sdk.common.schemas.strategy_spec import (
     EERuleSpec,
     ExitEngineSpec,
@@ -52,6 +53,15 @@ _EE_RULES: dict[str, dict[str, Any]] = {
 
 _RISK_RULES: set[str] = set(SUPPORTED_RUNTIME_RISK_RULE_TYPES)
 STRATEGY_RISK_RULE_CONTRACTS: dict[str, dict[str, Any]] = {
+    "no_overnight_positions": {
+        "displayName": "No overnight positions",
+        "group": "position",
+        "subjectScope": "position_group",
+        "phase": "continuous",
+        "runtimeScopes": ["preEntry", "position"],
+        "params": dict(NO_OVERNIGHT_DEFAULT_PARAMS),
+        "requiredParam": "noEntryBeforeCloseMinutes",
+    },
     "time_window_gate": {
         "group": "preEntry",
         "subjectScope": "strategy_portfolio",
@@ -299,6 +309,8 @@ def normalize_strategy_risk_rule_params(
     rule_type: str, params: Mapping[str, Any] | None
 ) -> dict[str, Any]:
     values = dict(params or {})
+    if rule_type == "no_overnight_positions":
+        return normalize_no_overnight_params(values)
     if rule_type == "time_window_gate":
         return normalize_time_window_gate_params(values)
     if rule_type == "cooldown_after_realized_loss":
@@ -853,7 +865,17 @@ def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
     param_schemas: dict[str, dict[str, Any]] = {}
     for rule_type, metadata in registry.items():
         required_param = str(metadata["requiredParam"])
-        if rule_type == "time_window_gate":
+        if rule_type == "no_overnight_positions":
+            param_schemas[rule_type] = {
+                "type": "object", "additionalProperties": False,
+                "required": list(NO_OVERNIGHT_DEFAULT_PARAMS),
+                "description": "Use explicit exchange session windows from the runtime calendar; noEntry must be >= forceClose. Holidays, DST, early closes and RTH/ETH selection come from that calendar.",
+                "properties": {
+                    name: {"type": "number", "minimum": 0, "default": default}
+                    for name, default in NO_OVERNIGHT_DEFAULT_PARAMS.items()
+                },
+            }
+        elif rule_type == "time_window_gate":
             param_schemas[rule_type] = {
                 "type": "object",
                 "additionalProperties": False,
@@ -936,6 +958,7 @@ def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
                             "enum": ["allow", "degrade", "block", "halt", "mitigate"],
                         },
                         "hardConstraint": {"type": "boolean"},
+                        "enabled": {"type": "boolean", "default": True},
                         "params": {"type": "object"},
                     },
                     "allOf": [
@@ -949,6 +972,7 @@ def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
                                     "subjectScope": {"const": metadata["subjectScope"]},
                                     "phase": {"const": metadata["phase"]},
                                     "params": param_schemas[rule_type],
+                                    **({"hardConstraint": {"const": True}, "action": {"enum": ["block", "halt", "mitigate"]}} if rule_type == "no_overnight_positions" else {}),
                                 }
                             },
                         }
@@ -1843,7 +1867,7 @@ def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationI
             contract = STRATEGY_RISK_RULE_CONTRACTS.get(rule_type)
             if contract is None:
                 continue
-            if group != contract["group"]:
+            if group not in contract.get("runtimeScopes", [contract["group"]]):
                 issues.append(
                     SpecValidationIssue(
                         severity="error",
@@ -1854,6 +1878,12 @@ def _validate_risk_spec(spec: StrategySpecDocument, issues: list[SpecValidationI
             if rule.get("enabled") is False:
                 continue
             params = rule.get("params") if isinstance(rule.get("params"), Mapping) else {}
+            if rule_type == "no_overnight_positions":
+                try:
+                    normalize_no_overnight_params(rule.get("params"))
+                except ValueError as exc:
+                    issues.append(SpecValidationIssue(severity="error", path=f"{path}.params", message=str(exc)))
+                continue
             param_name = str(contract["requiredParam"])
             value = params.get(param_name)
             if rule_type == "time_window_gate":

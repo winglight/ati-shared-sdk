@@ -395,6 +395,7 @@ RISK_RULE_SEMANTICS: dict[str, RuleSemanticCoverage] = {
     "regime_filter_gate": RuleSemanticCoverage("regime_filter_gate", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "market_data_freshness_gate": RuleSemanticCoverage("market_data_freshness_gate", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "time_window_gate": RuleSemanticCoverage("time_window_gate", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
+    "no_overnight_positions": RuleSemanticCoverage("no_overnight_positions", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "market_close_protection": RuleSemanticCoverage("market_close_protection", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "daily_trade_limit": RuleSemanticCoverage("daily_trade_limit", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
     "loss_streak_gate": RuleSemanticCoverage("loss_streak_gate", "risk", "workflow_node", "risk.runtime_rule", "src/common/risk_runtime.py"),
