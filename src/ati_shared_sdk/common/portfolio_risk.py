@@ -200,6 +200,7 @@ LEGACY_RISK_RULE_CANDIDATES: dict[
     "daily_trade_limit": (("strategy_portfolio",), ("pre_trade",)),
     "time_window_gate": (("strategy_portfolio",), ("pre_trade",)),
     "market_close_protection": (("asset",), ("pre_trade", "continuous", "exit")),
+    "no_overnight_positions": (("strategy_portfolio", "position_group"), ("pre_trade", "continuous")),
     "loss_streak_gate": (("strategy_portfolio",), ("pre_trade",)),
     "event_blackout_gate": (("asset",), ("pre_trade",)),
     "cooldown_after_order": (

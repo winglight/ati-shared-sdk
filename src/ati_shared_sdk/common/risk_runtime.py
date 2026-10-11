@@ -7,6 +7,14 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .session_risk import (
+    SessionPolicyError,
+    historical_session_liquidation,
+    normalize_no_overnight_params,
+    session_calendar,
+    session_cutoff,
+    session_utc,
+)
 from .symbols import extract_known_symbol_root
 from .workflow_timeframes import workflow_timeframe_seconds
 
@@ -15,6 +23,7 @@ SUPPORTED_RUNTIME_RISK_RULE_SCOPES: dict[str, frozenset[str]] = {
     "daily_trade_limit": frozenset({"preEntry"}),
     "time_window_gate": frozenset({"preEntry"}),
     "market_close_protection": frozenset({"preEntry", "position"}),
+    "no_overnight_positions": frozenset({"preEntry", "position"}),
     "loss_streak_gate": frozenset({"preEntry"}),
     "event_blackout_gate": frozenset({"preEntry"}),
     "cooldown_after_order": frozenset({"preEntry", "order", "position", "account", "global"}),
@@ -153,6 +162,127 @@ def parse_local_time(value: Any) -> time | None:
         except ValueError:
             continue
     return None
+
+
+def no_overnight_positions_state(
+    timestamp: Any,
+    params: Mapping[str, Any],
+    *,
+    session_windows: Any,
+    position_entry: Any = None,
+    timeframe: str = "1m",
+    symbol: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate one authoritative exchange calendar without a wall-clock fallback.
+
+    Position callers pass the actual position entry timestamp, including after a
+    restart. This anchors liquidation to its original session rather than
+    incorrectly making an overnight position safe when a new session opens.
+    """
+    metrics: dict[str, Any] = {"symbol": symbol, "calendarSource": "explicit_session_windows"}
+    try:
+        values = normalize_no_overnight_params(params)
+        metrics.update(values)
+        moment = session_utc(timestamp)
+        metrics["timestamp"] = moment.isoformat()
+        calendar = session_calendar(session_windows, symbol=symbol)
+        if position_entry is not None and session_utc(position_entry) > moment:
+            raise SessionPolicyError("POSITION_TIMESTAMP_INVALID", "position entry is later than the current risk observation")
+        current = calendar.at(moment, timeframe)
+        session = calendar.at(position_entry, timeframe) if position_entry is not None else current
+        if session is None:
+            code = "POSITION_SESSION_MISSING" if position_entry is not None else "OUTSIDE_EXCHANGE_SESSION"
+            if position_entry is not None:
+                raise SessionPolicyError(code, "position entry has no frozen exchange session")
+            return {
+                "evaluated": True, "entryBlocked": True, "forceCloseDue": True,
+                "reason": "timestamp is outside the selected exchange sessions",
+                "reasonCode": code, "metrics": {**metrics, "reasonCode": code},
+            }
+        no_entry_cutoff = session_cutoff(session.closed, values["noEntryBeforeCloseMinutes"])
+        force_close_cutoff = session_cutoff(session.closed, values["forceCloseBeforeCloseMinutes"])
+        metrics.update({
+            "sessionOpen": session.opened.isoformat(),
+            "sessionClose": session.closed.isoformat(),
+            "noEntryCutoff": no_entry_cutoff.isoformat(),
+            "forceCloseCutoff": force_close_cutoff.isoformat(),
+            "positionEntry": session_utc(position_entry).isoformat() if position_entry is not None else None,
+        })
+        if force_close_cutoff < session.opened:
+            raise SessionPolicyError("SESSION_CUTOFF_INVALID", "force-close cutoff precedes this exchange session")
+        due = moment >= force_close_cutoff
+        outside = current is None or current != session
+        blocked = outside or moment >= no_entry_cutoff
+        code = "SESSION_LIQUIDATION_DUE" if due else "SESSION_ENTRY_CUTOFF" if blocked else "SESSION_ALLOWED"
+        return {
+            "evaluated": True,
+            "entryBlocked": blocked,
+            "forceCloseDue": due,
+            "reason": "position must be flattened by its exchange session cutoff" if due else "new entries are blocked by the exchange session cutoff" if blocked else "inside the selected exchange session",
+            "reasonCode": code,
+            "metrics": {**metrics, "reasonCode": code},
+        }
+    except SessionPolicyError as exc:
+        return {
+            "evaluated": False, "entryBlocked": True, "forceCloseDue": True,
+            "reason": str(exc), "reasonCode": exc.code,
+            "metrics": {**metrics, "reasonCode": exc.code},
+        }
+
+
+def historical_no_overnight_positions_exit(
+    bar: Mapping[str, Any],
+    timeframe: str,
+    params: Mapping[str, Any],
+    *,
+    session_windows: Any,
+    position_entry: Any,
+    symbol: str | None = None,
+) -> dict[str, Any] | None:
+    values = normalize_no_overnight_params(params)
+    return historical_session_liquidation(
+        session_windows, bar, timeframe, position_entry,
+        force_close_before_close_minutes=values["forceCloseBeforeCloseMinutes"],
+        symbol=symbol,
+    )
+
+
+def evaluate_no_overnight_positions_rule(
+    *, rule_id: str, scope: str, signal: Mapping[str, Any],
+    params: Mapping[str, Any], runtime_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    context = dict(runtime_context or {})
+    execution = context.get("execution")
+    rows = context.get("sessionWindows", context.get("noOvernightSessionWindows", context.get("researchSessionWindows")))
+    if rows is None and execution is not None:
+        if isinstance(execution, Mapping):
+            rows = execution.get("noOvernightSessionWindows", execution.get("researchSessionWindows"))
+        else:
+            rows = getattr(execution, "noOvernightSessionWindows", None)
+            if rows is None:
+                rows = getattr(execution, "researchSessionWindows", None)
+    entered = context.get("positionEntry", context.get("entryTimestamp", signal.get("positionEntry", signal.get("entryTimestamp"))))
+    entry_evaluation = scope == "preEntry" or context.get("hasOpenPosition") is False
+    state = no_overnight_positions_state(
+        signal.get("timestamp", context.get("timestamp")), params,
+        session_windows=rows, position_entry=None if entry_evaluation else entered,
+        timeframe=str(context.get("timeframe") or signal.get("timeframe") or "1m"),
+        symbol=str(signal.get("symbol") or context.get("symbol") or "").strip().upper() or None,
+    )
+    # A live position without a known entry session cannot be declared safe.
+    # Historical callers use the strict price helper, which raises instead of
+    # manufacturing a liquidation from an unknown or next-session bar.
+    if not entry_evaluation and entered is None and state.get("evaluated"):
+        state.update(evaluated=False, forceCloseDue=True, reason="position entry timestamp is required for session risk", reasonCode="POSITION_SESSION_MISSING")
+        state["metrics"]["reasonCode"] = "POSITION_SESSION_MISSING"
+    blocked = bool(state.get("entryBlocked" if entry_evaluation else "forceCloseDue"))
+    return {
+        "ruleId": rule_id, "type": "no_overnight_positions", "scope": scope,
+        "decision": "block" if blocked else "allow",
+        "reason": state["reason"], "reasonCode": state["reasonCode"],
+        "metrics": {**state["metrics"], "evaluated": bool(state.get("evaluated"))},
+        "action": "flatten" if not entry_evaluation and blocked else None,
+    }
 
 
 def market_close_protection_state(
@@ -343,6 +473,14 @@ def evaluate_runtime_risk_rule(
         "signal": dict(signal),
         **dict(runtime_context or {}),
     }
+    if scope in {"preEntry", "position"} and rule_type == "no_overnight_positions":
+        if rule.get("enabled") is False:
+            return None
+        return evaluate_no_overnight_positions_rule(
+            rule_id=rule_id, scope=scope, signal=signal,
+            params=rule.get("params", rule.get("config", {})),
+            runtime_context=runtime_context,
+        )
     if scope == "preEntry" and rule_type == "feature_predicate_gate":
         return evaluate_feature_predicate_gate(rule_id, rule_type, scope, context, params)
     if scope in {"preEntry", "order"} and rule_type == "reference_stop_distance_band":
