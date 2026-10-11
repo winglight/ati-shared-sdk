@@ -65,10 +65,11 @@ def normalize_persisted_strategy_v3_risk_overlay(raw: Mapping[str, Any]) -> dict
         if contract is not None:
             next_row["subjectScope"] = contract["subjectScope"]
             next_row["phase"] = contract["phase"]
-            next_row["params"] = normalize_strategy_risk_rule_params(
-                rule_type,
-                copy.deepcopy(dict(next_row.get("params") or {})),
-            )
+            if next_row.get("enabled") is not False:
+                next_row["params"] = normalize_strategy_risk_rule_params(
+                    rule_type,
+                    copy.deepcopy(dict(next_row.get("params") or {})),
+                )
         next_rows.append(next_row)
     normalized["rules"] = next_rows
     return normalized
@@ -133,12 +134,16 @@ def compile_strategy_v3_risk(raw: Mapping[str, Any]) -> dict[str, Any]:
             {
                 "ruleId": row.get("ruleId"),
                 "type": row.get("ruleType"),
-                "enabled": True,
+                "enabled": row.get("enabled", True),
                 "action": row.get("action", "block"),
                 "hardConstraint": row.get("hardConstraint", True),
-                "params": normalize_strategy_risk_rule_params(
-                    str(row.get("ruleType") or ""),
-                    copy.deepcopy(dict(row.get("params") or {})),
+                "params": (
+                    copy.deepcopy(dict(row.get("params") or {}))
+                    if row.get("enabled") is False
+                    else normalize_strategy_risk_rule_params(
+                        str(row.get("ruleType") or ""),
+                        copy.deepcopy(dict(row.get("params") or {})),
+                    )
                 ),
             }
         )

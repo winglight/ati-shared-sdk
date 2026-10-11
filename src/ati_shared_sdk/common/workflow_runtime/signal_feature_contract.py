@@ -9,6 +9,9 @@ from typing import Any
 from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import (
     DEFAULT_SIGNAL_RULE_FEATURES,
 )
+from ati_shared_sdk.common.strategy_semantics.volume_profile import (
+    VOLUME_PROFILE_DIAGNOSTICS,
+)
 
 INDICATOR_PACK_CONFIG_VERSION = "indicator_pack.v2"
 INDICATOR_PACK_V3_CONFIG_VERSION = "indicator_pack.v3"
@@ -47,6 +50,7 @@ CONFIGURED_FEATURE_TYPES_REQUIRING_OUTPUTS = SUPPORTED_CONFIGURED_FEATURE_TYPES
 CONFIGURED_FEATURE_FIELDS = frozenset({"id", "type", "inputs", "params", "outputs"})
 
 FIXED_SIGNAL_FEATURES_BY_NODE_TYPE: dict[str, frozenset[str]] = {
+    "feature.volume_profile": frozenset(VOLUME_PROFILE_DIAGNOSTICS),
     "feature.synthetic_spread": frozenset({"spreadDecimal", "spreadLegs"}),
     "feature.rolling_statistics": frozenset(
         {

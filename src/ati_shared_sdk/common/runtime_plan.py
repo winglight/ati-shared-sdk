@@ -82,6 +82,10 @@ def compile_strategy_runtime_plan(
     signal_rules: dict[str, Any] = {}
     feature_catalog = set(DEFAULT_SIGNAL_RULE_FEATURES)
     for node in enabled_nodes:
+        if node.type == "feature.volume_profile":
+            # Metrics are opt-in; diagnostics are always emitted and registered
+            # by the shared fixed-field contract below.
+            feature_catalog.update(compile_volume_profile_config(node.config).outputs)
         fixed_features = FIXED_SIGNAL_FEATURES_BY_NODE_TYPE.get(node.type)
         if fixed_features is not None:
             feature_catalog.update(fixed_features)
@@ -134,8 +138,6 @@ def compile_strategy_runtime_plan(
             ComputationCompiler().compile(node.config)
         elif node.type == "feature.row_merge":
             compile_row_merge_config(node.config)
-        elif node.type == "feature.volume_profile":
-            compile_volume_profile_config(node.config)
         elif node.type == "decision.signal_rule_engine":
             signal_rules[node.node_id] = compile_signal_rule_engine_config(node.config, available_features=feature_catalog, node_id=node.node_id)
     supported = _supported_capabilities(capabilities)

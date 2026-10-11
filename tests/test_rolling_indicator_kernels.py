@@ -151,5 +151,12 @@ def test_intraday_noise_area_uses_prior_sessions_and_gap_aware_anchors() -> None
     assert rows[7]["noiseUpper"] == pytest.approx(104.04 * 1.01)
     assert rows[7]["noiseLower"] == pytest.approx(101.0 * 0.99)
     history = run.output["meta"]["computationPlan"]["requiredHistory"]
-    assert history["barWarmup"] == 234
-    assert history["calendarWindows"] == []
+    assert history["barWarmup"] == 0
+    assert history["calendarWindows"] == [{
+        "type": "session_time",
+        "sessions": 2,
+        "sessionTimezone": "America/New_York",
+        "bucketMinutes": 5,
+        "includeCurrent": False,
+        "minimumComparableSessions": 2,
+    }]

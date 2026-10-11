@@ -149,6 +149,8 @@ def _legacy_risk_params(rule_type: str, rule: Mapping[str, Any]) -> dict[str, An
                 break
     params = normalize_strategy_risk_rule_params(rule_type, params)
     required_value = params.get(required_param)
+    if rule_type == "no_overnight_positions":
+        return params  # normalization validates both offsets, including zero
     if rule_type == "time_window_gate":
         if not isinstance(required_value, list) or not required_value:
             raise ValueError("Legacy time_window_gate requires at least one executable window.")

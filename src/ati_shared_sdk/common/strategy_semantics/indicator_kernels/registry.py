@@ -51,6 +51,7 @@ class IndicatorRegistry:
                 "batch": True,
                 "streaming": False,
             }
+            item.update(kernel.catalog_metadata())
             items.append(item)
         return items
 
@@ -75,3 +76,4 @@ def register_builtin_indicators() -> IndicatorRegistry:
 
 
 __all__ = ["INDICATOR_REGISTRY", "IndicatorRegistry", "register_builtin_indicators"]
+
