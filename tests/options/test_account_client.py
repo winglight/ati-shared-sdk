@@ -41,10 +41,27 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
         value.require_fresh(now - timedelta(microseconds=1))
     with pytest.raises(OptionDomainError, match="TIME_INVALID"):
         value.require_fresh(now.replace(tzinfo=None))
+    # The original IB account may submit without an approval field TWS never
+    # supplies. UNKNOWN stays visible; known denials and other brokers do not
+    # acquire permission through this rule.
+    wire = snapshot(pair)
+    wire['capabilities'].update(approval_status='UNKNOWN', approval_level=None,
+        permitted_structures=[], trading_entitlement='UNKNOWN',
+        readiness_reasons=['IB_OPTION_APPROVAL_UNOBSERVED'])
+    rehash(wire, reconcile_account(*pair).checkpoint)
+    native = AccountEvidenceSnapshot.model_validate(wire)
+    assert native.require_fresh(now).complete
+    assert native.capabilities.approval_status == 'UNKNOWN'
+    assert native.capabilities.permits_structure('LONG_CALL')
+    assert native.capabilities.trading_permission_available
+    denied = native.capabilities.model_copy(update=dict(approval_status='DENIED', trading_entitlement='DENIED'))
+    assert not denied.permits_structure('LONG_CALL') and not denied.trading_permission_available
+    alpaca = native.capabilities.model_copy(update=dict(execution_target=native.capabilities.execution_target.model_copy(update=dict(broker='ALPACA'))))
+    assert not alpaca.permits_structure('LONG_CALL') and not alpaca.trading_permission_available
 
 
 @pytest.mark.parametrize("field,changed", [
-    ("approval_status", "DENIED"), ("trading_entitlement", "UNKNOWN"), ("data_entitlement", "DENIED"),
+    ("approval_status", "DENIED"), ("trading_entitlement", "DENIED"), ("data_entitlement", "DENIED"),
     ("lifecycle_support", "UNSUPPORTED"), ("bp_semantics", "OPTIONS_BUYING_POWER"),
     ("readiness_reasons", ["BROKER_MAINTENANCE"]), ("valid_until", "2026-10-05T13:59:59Z"),
 ])

@@ -43,6 +43,25 @@ class OptionAccountCapabilities(EvidenceModel):
     source_ref: Identifier
     readiness_reasons: list[str] = Field(max_length=100)
 
+    @property
+    def broker_decides_approval(self) -> bool:
+        """IB does not expose option approval through TWS account reads.
+
+        Preserve UNKNOWN in evidence; the broker accepts or rejects the order.
+        This does not certify the adapter, structure, data or risk limits.
+        """
+        return self.execution_target.broker == "IBKR" and self.approval_status == "UNKNOWN"
+
+    @property
+    def trading_permission_available(self) -> bool:
+        return self.trading_entitlement == "ALLOWED" or (
+            self.execution_target.broker == "IBKR" and self.trading_entitlement == "UNKNOWN")
+
+    def permits_structure(self, structure: str) -> bool:
+        from .semantics import SUPPORTED_STRUCTURES
+        return structure in SUPPORTED_STRUCTURES and (self.broker_decides_approval or (
+            self.approval_status == "ALLOWED" and structure in self.permitted_structures))
+
     @model_validator(mode="after")
     def validate_evidence(self):
         require(utc_datetime(self.snapshot_at) < utc_datetime(self.valid_until), "CAPABILITY_EXPIRED", "Account capability validity must be bounded.")
@@ -425,6 +444,8 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
                 (observation.received_at, ownership.as_of, capabilities.snapshot_at)),
             "TIME_INVALID", "Account evidence is in the future.")
     reasons = set(capabilities.readiness_reasons)
+    if capabilities.broker_decides_approval:
+        reasons.discard("IB_OPTION_APPROVAL_UNOBSERVED")
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
     if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
@@ -439,6 +460,10 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
         (capabilities.data_entitlement, "ALLOWED", "DATA_ENTITLEMENT_"),
         (capabilities.lifecycle_support, "SUPPORTED", "LIFECYCLE_"),
     ):
+        if reason == "OPTIONS_APPROVAL_" and capabilities.broker_decides_approval:
+            continue
+        if reason == "TRADING_ENTITLEMENT_" and capabilities.trading_permission_available:
+            continue
         if value != allowed:
             reasons.add(reason + value)
     if capabilities.bp_semantics != observation.bp_semantics:
