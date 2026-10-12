@@ -98,7 +98,7 @@ def test_replay_rejects_atr_clock_that_changes_full_prefix_gap_semantics():
                                       node_config=cfg, replay_state={})
 
 
-@pytest.mark.parametrize('expression',['rolling_mean(close, 5)','close[1]','close[-100]','close[-length]'])
+@pytest.mark.parametrize('expression',['rolling_mean(ema50, 5)', 'highest(high, 64)[-2]', 'rolling_mean(close, 100)', 'close[1]','close[-100]','close[-length]'])
 def test_nonlocal_formulas_do_not_opt_in(expression):
     cfg=config();cfg['derivedFeatures']={'value':expression}
     try:
@@ -106,3 +106,26 @@ def test_nonlocal_formulas_do_not_opt_in(expression):
     except ValueError:
         return
     assert not supports_computation_replay(plan)
+
+
+@pytest.mark.parametrize('version', ['indicator_pack.v2', 'indicator_pack.v3'])
+def test_fixed_rolling_windows_and_lags_match_full_prefix(version):
+    cfg = config()
+    cfg['derivedFeatures'] = {'high7': 'highest(high, 7)', 'low7': 'lowest(low, 7)',
+        'relativeVolume': 'volume / rolling_mean(volume, 20)[-1]',
+        'previousRange': 'highest(high, 7)[-2] - lowest(low, 7)[-1]'}
+    if version.endswith('v3'):
+        from ati_shared_sdk.common.workflow_runtime.computation_migrations import migrate_indicator_pack_v2_to_v3
+        cfg = migrate_indicator_pack_v2_to_v3(cfg)
+    plan = ComputationCompiler().compile(cfg)
+    assert supports_computation_replay(plan)
+    executor = ComputationExecutor(); data = rows()
+    variables = {'symbol': 'TEST', 'timeframe': '1m', '__replayIntervalSeconds__': 60}
+    expected = executor.execute(plan, data, variables=variables, node_config=cfg).feature_rows
+    state = {}; actual = []
+    for start, end in [(0, 1), (1, 13), (13, 20), (20, 159), (159, 171), (171, 350)]:
+        result = executor.execute(plan, data[max(0, start-10):end], variables=variables,
+                                  node_config=cfg, replay_state=state)
+        actual.extend(result.feature_rows[-(end-start):])
+        assert len(state['previous_rows']) <= 20
+    assert tuple(actual) == expected
