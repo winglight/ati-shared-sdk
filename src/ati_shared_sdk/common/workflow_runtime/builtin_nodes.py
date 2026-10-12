@@ -1229,7 +1229,7 @@ class DecisionMlSignalScoreNode(_RunnerBackedNode):
             "type": "object",
             "required": ["version", "decisionContract"],
             "properties": {
-                "version": {"type": "string", "const": "ml_signal_score.v1"},
+                "version": {"type": "string", "enum": ["ml_signal_score.v1", "ml_signal_score.v2"]},
                 "decisionContract": {"type": "string", "const": "SIGNAL_SCORE"},
             },
             "additionalProperties": False,
