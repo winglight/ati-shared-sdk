@@ -210,7 +210,7 @@ def calculate_research_proposals(legs, inputs, *, valuation_at, target_at, group
             expiry_risk_cash=(dict(max_loss_cash=decimal_string(risk.max_loss_cash) if risk.max_loss_cash is not None else None,
                                   unbounded=risk.unbounded, assumed_fee_bound_cash=fee_bound) if risk else None),
             spec=None, available=False, research_only=True, requires_model=True,
-            valuation_at=valuation_at, target_at=target_at, reason_codes=sorted(set(reasons + ["MODEL_NOT_CERTIFIED_FOR_ENTRY"]))))
+            valuation_at=valuation_at, target_at=target_at, reason_codes=sorted(set(reasons))))
     return dict(algorithm_version=PRICING_VERSION, inputs_hash=digest(inputs.model_dump(mode="json")),
                 input_basis="DECLARED_RESEARCH_INPUTS", research_only=True, execution_authority=False,
                 assumption_flags=["MODEL_VALUES_ARE_NOT_EXECUTABLE_QUOTES", "CONDITIONAL_SCENARIOS_NOT_PROBABILITIES",

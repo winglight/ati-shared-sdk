@@ -97,9 +97,8 @@ class PricingTemplateDefinition(PolicyTemplateMetadata):
 
 
 def require_execution_template(definition):
-    """Publication/signature integrity does not certify a model for execution."""
-    require(not isinstance(definition, PricingTemplateDefinition) or definition.algorithm_version == "quote-boundary/1",
-            "MODEL_NOT_CERTIFIED_FOR_ENTRY", "T03/T05 templates remain research-only until model execution is certified.")
+    """Validated templates may be installed; actual inputs are checked at use."""
+    return definition
 
 
 class TimingTemplateDefinition(PolicyTemplateMetadata):

@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import decimal_value as D, decimal_string, digest, utc_datetime
@@ -75,31 +75,25 @@ class OptionModelExecutionCertificate(EvidenceModel):
             'MODEL_CERTIFICATE_INVALID','Model certification needs exact unique contracts and bounded validity.')
         return self
 
-    def check(self, request, inputs, now):
-        spec,terms=request.spec,request.model_policy
-        require(terms is not None and self.context==request.context and self.kind==terms.kind and
-            self.certification==('LIVE_CERTIFIED' if request.context.environment=='LIVE' else 'PAPER_CERTIFIED') and
-            self.structure==structure_family([leg.model_dump(mode='json') for leg in spec.legs]) and
-            set(self.contract_ids)=={leg.contract.contract_id for leg in spec.legs} and spec.groups<=self.max_groups and
-            utc_datetime(self.as_of)<=now<utc_datetime(self.expires_at),
-            'MODEL_NOT_CERTIFIED_FOR_ENTRY','Current model certification does not cover this exact entry scope.')
-        require(inputs.source.get('reference_file_sha256')==self.reference_file_sha256 and
-            inputs.underlying.feed==self.underlying_feed and inputs.underlying.quote_time_basis==self.quote_time_basis,
-            'MODEL_INPUT_NOT_CERTIFIED','Current reference version or underlying feed/time basis is not approved.')
-
-
 class OptionModelEntryEvidence(EvidenceModel):
     inputs: OptionModelInputEvidence
-    certificate: OptionModelExecutionCertificate
+    certificate: OptionModelExecutionCertificate | None = None
+    implementation_sha256: Hash | None = None
     policy_hash: Hash
     calculation: dict
+
+    @model_serializer(mode='wrap')
+    def source_wire(self, handler):
+        wire = handler(self)
+        if self.certificate is None: wire.pop('certificate', None)
+        if self.implementation_sha256 is None: wire.pop('implementation_sha256', None)
+        return wire
 
     def price(self, request, market, fee_policy, *, now: datetime):
         terms,spec=request.model_policy,request.spec
         require(terms is not None and self.policy_hash==digest(terms.model_dump(mode='json')),
             'MODEL_POLICY_CHANGED','Model evidence belongs to another frozen policy.')
         terms.check_spec(spec)
-        self.certificate.check(request,self.inputs,now)
         q=self.inputs.query
         require(self.inputs.market==market and q.context==request.context and q.legs==spec.legs and q.bindings==spec.bindings and
             q.purpose=='ENTRY' and q.groups==spec.groups and q.risk_budget_cash==spec.risk_policy.max_loss_cash and
@@ -108,12 +102,12 @@ class OptionModelEntryEvidence(EvidenceModel):
             now<min(utc_datetime(self.inputs.expires_at),utc_datetime(terms.target_at)),
             'MODEL_INPUT_CHANGED','Risk model inputs must belong to the same executable quote, plan and fixed terms.')
         require(market.execution_shape is not None and market.execution_shape.get('net_tick') is not None,
-            'PRICE_TICK_UNKNOWN','Model entry requires the current certified native net tick.')
+            'PRICE_TICK_UNKNOWN','Model entry requires the current supported native net tick.')
         require(fee_policy.opening_fee_cash is not None and fee_policy.closing_fee_cash is not None,
             'FEE_ESTIMATE_UNAVAILABLE','Model entry requires both independent fee bounds.')
         fees=round_trip_fee_bound(request,fee_policy)
         require(terms.profit_cap is None or D(terms.profit_cap.round_trip_fee_bound_cash)>=D(fees),
-            'TARGET_FEE_BOUND_TOO_SMALL','Frozen target-profit costs must cover current certified round-trip fees.')
+            'TARGET_FEE_BOUND_TOO_SMALL','Frozen target-profit costs must cover current round-trip fees.')
         spreads={quote.contract_id:decimal_string(D(quote.ask)-D(quote.bid)) for quote in market.quotes
             if quote.ask is not None and quote.bid is not None}
         calculated=calculate_research_proposals(spec.legs,self.inputs.model_inputs,valuation_at=self.inputs.observed_at,
@@ -123,7 +117,7 @@ class OptionModelEntryEvidence(EvidenceModel):
             max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,total_fee_bound_cash=fees)
         variant=next(item for item in calculated['variants'] if item['variant_id']==terms.kind)
         require(variant['calculation_available'],next((code for code in variant['reason_codes']
-            if code!='MODEL_NOT_CERTIFIED_FOR_ENTRY'),'MODEL_NOT_CONVERGED'),'Current model entry calculation is unavailable.')
+            if code!='MODEL_INPUT_MISSING'),'MODEL_NOT_CONVERGED'),'Current model entry calculation is unavailable.')
         require(variant['calculation']==self.calculation,'MODEL_CALCULATION_CHANGED','Model price changed from its retained inputs.')
         require(request.assessment_phase=='PLAN_REVIEW' or terms.kind!='T03' or (variant['trigger_met'] is True and
             utc_datetime(terms.threshold.valid_from)<=now<utc_datetime(terms.threshold.valid_until)),
