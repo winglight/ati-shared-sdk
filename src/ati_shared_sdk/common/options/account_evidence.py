@@ -446,6 +446,8 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     reasons = set(capabilities.readiness_reasons)
     if capabilities.broker_decides_approval:
         reasons.discard("IB_OPTION_APPROVAL_UNOBSERVED")
+    if capabilities.execution_target.broker == "IBKR" and capabilities.lifecycle_support == "UNKNOWN":
+        reasons.discard("LIFECYCLE_SOURCE_UNVERIFIED")
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
     if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
@@ -463,6 +465,8 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
         if reason == "OPTIONS_APPROVAL_" and capabilities.broker_decides_approval:
             continue
         if reason == "TRADING_ENTITLEMENT_" and capabilities.trading_permission_available:
+            continue
+        if reason == "LIFECYCLE_" and capabilities.execution_target.broker == "IBKR" and value == "UNKNOWN":
             continue
         if value != allowed:
             reasons.add(reason + value)
@@ -485,6 +489,14 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
                             (observation.lifecycle_complete, "LIFECYCLE_INCOMPLETE"),
                             (ownership.complete, "OWNERSHIP_INCOMPLETE")):
         if not complete:
+            # TWS exposes a bounded execution window; Flex supplies historical
+            # lifecycle reports later. Neither is full history. Current IB
+            # trading relies on the durable Orders ledger and exact broker
+            # positions/open orders below, including unresolved orders and
+            # every observed unallocated lifecycle event.
+            if observation.execution_target.broker == "IBKR" and reason in {
+                    "EXECUTIONS_INCOMPLETE", "LIFECYCLE_INCOMPLETE"}:
+                continue
             reasons.add(reason)
     if observation.bp_semantics == "UNKNOWN" or observation.option_buying_power is None:
         reasons.add("BP_SEMANTICS_UNKNOWN")

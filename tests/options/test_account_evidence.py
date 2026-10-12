@@ -61,6 +61,9 @@ def test_exact_inventory_and_stable_account_key(pair):
     evidence = reconcile_account(observation, ownership)
     assert evidence.complete and not evidence.blocking_reasons
     assert evidence.position_diffs[0].unallocated_signed_contracts == 0
+    current = copy(observation, executions_complete=False, lifecycle_complete=False)
+    assert reconcile_account(current, ownership).complete
+    assert not current.executions_complete and not current.lifecycle_complete
     changed = copy(observation.execution_target, profile_id="other", expected_generation=2)
     assert account_key(changed) == account_key(observation.execution_target)
     with pytest.raises(OptionDomainError, match="EXECUTION_TARGET_CHANGED"):
@@ -133,7 +136,7 @@ def test_lifecycle_revision_needs_exact_current_orders_allocation(pair):
         contract_id=observation.positions[0].contract.contract_id, signed_option_contracts_delta=1,
         underlying="SPY", delivered_shares=-100, cash_delta="60000", currency="USD", effective_at=observation.as_of,
         correction_of_revision=None, raw_ref="raw-assignment-1")
-    observation = copy(observation, lifecycle_events=[event])
+    observation = copy(observation, lifecycle_events=[event], lifecycle_complete=False, executions_complete=False)
     assert reconcile_account(observation, ownership).unallocated_lifecycle == [event.revision_ref]
     owned = copy(ownership, allocated_lifecycle_refs=[event.revision_ref])
     assert reconcile_account(observation, owned).complete

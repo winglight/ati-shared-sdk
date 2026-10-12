@@ -46,8 +46,8 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
     # acquire permission through this rule.
     wire = snapshot(pair)
     wire['capabilities'].update(approval_status='UNKNOWN', approval_level=None,
-        permitted_structures=[], trading_entitlement='UNKNOWN',
-        readiness_reasons=['IB_OPTION_APPROVAL_UNOBSERVED'])
+        permitted_structures=[], trading_entitlement='UNKNOWN', lifecycle_support='UNKNOWN',
+        readiness_reasons=['IB_OPTION_APPROVAL_UNOBSERVED', 'LIFECYCLE_SOURCE_UNVERIFIED'])
     rehash(wire, reconcile_account(*pair).checkpoint)
     native = AccountEvidenceSnapshot.model_validate(wire)
     assert native.require_fresh(now).complete
