@@ -147,8 +147,8 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
                     *(position.broker_as_of for position in account.observation.positions))),
             "ACCOUNT_SNAPSHOT_STALE", "Account evidence exceeds the confirmed age limit.")
     family = structure_family([leg.model_dump(mode="json") for leg in spec.legs])
-    require(family in SUPPORTED_STRUCTURES and family in account.capabilities.permitted_structures,
-            "ACCOUNT_PERMISSION_DENIED", "The account has not approved this supported structure.")
+    require(family in SUPPORTED_STRUCTURES and account.capabilities.permits_structure(family),
+            "ACCOUNT_PERMISSION_DENIED", "The broker reports that this supported structure is not permitted.")
     require(calendar.query.context == target and calendar.query.legs == spec.legs and calendar.query.bindings == spec.bindings
             and calendar.query.trade_date == spec.entry_policy.trade_date and not calendar.reason_codes
             and now < utc_datetime(calendar.expires_at) and calendar.due_at is not None and calendar.entry_deadline is not None,

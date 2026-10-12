@@ -76,7 +76,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
             < spec.order_policy.max_attempts, "MAX_ORDER_ATTEMPTS", "The exit intent exhausted its confirmed native attempt limit.")
     require(account is not None and account.complete, "ACCOUNT_RECONCILIATION_REQUIRED", "Closing needs reconciled independent Account evidence.")
     account.require_fresh(now)
-    require(account.capabilities.trading_entitlement == "ALLOWED" and account.capabilities.data_entitlement == "ALLOWED",
+    require(account.capabilities.trading_permission_available and account.capabilities.data_entitlement == "ALLOWED",
             "ACCOUNT_PERMISSION_DENIED", "Current trading and data permissions are required.")
     require(account.ownership.lots == orders.ownership.lots, "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders ownership must agree.")
     if replacement is not None:
