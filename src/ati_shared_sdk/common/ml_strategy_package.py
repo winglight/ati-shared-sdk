@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_serializer, model_validator
 
 _CONTENT_HASH_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -56,7 +56,7 @@ class MlInferenceRuntimeManifest(BaseModel):
         default="ml-inference-runtime.v1", alias="schemaVersion"
     )
     runtime_id: Literal["ati-ml-inference-runtime"] = Field(alias="runtimeId")
-    contract_version: Literal["ml-decision.v1"] = Field(alias="contractVersion")
+    contract_version: Literal["ml-decision.v1", "ml-decision.v2"] = Field(alias="contractVersion")
     image_digest: str = Field(alias="imageDigest", min_length=71, max_length=71)
     supported_contracts: list[
         Literal["CANDIDATE_FILTER", "SIGNAL_SCORE", "TARGET_POSITION"]
@@ -148,6 +148,16 @@ class MlObservationMetrics(BaseModel):
     vetoed: int = Field(default=0, ge=0)
     buys: int = Field(default=0, ge=0)
     sells: int = Field(default=0, ge=0)
+    signal_funnel: dict[str, StrictInt] | None = Field(default=None, alias="signalFunnel")
+
+    @model_serializer(mode="wrap")
+    def serialize_legacy_compatible(self, handler):
+        value = handler(self)
+        if self.signal_funnel is None:
+            value.pop("signalFunnel", None)
+            value.pop("signal_funnel", None)
+        return value
+
     no_scores: int = Field(default=0, alias="noScores", ge=0)
     short_positions: int = Field(default=0, alias="shortPositions", ge=0)
     flat_positions: int = Field(default=0, alias="flatPositions", ge=0)
@@ -213,41 +223,55 @@ class MlObservationReport(BaseModel):
             setattr(self, field_name, normalized.removeprefix("sha256:"))
         if self.first_event_id > self.last_event_id:
             raise ValueError("ml_observation_event_range_invalid")
-        if self.decision_contract == "CANDIDATE_FILTER":
-            partition = self.metrics.accepted + self.metrics.vetoed
-            forbidden = (
-                self.metrics.buys
-                + self.metrics.sells
-                + self.metrics.no_scores
-                + self.metrics.short_positions
-                + self.metrics.flat_positions
-                + self.metrics.long_positions
-            )
-        elif self.decision_contract == "SIGNAL_SCORE":
-            partition = self.metrics.buys + self.metrics.sells + self.metrics.no_scores
-            forbidden = (
-                self.metrics.accepted
-                + self.metrics.vetoed
-                + self.metrics.short_positions
-                + self.metrics.flat_positions
-                + self.metrics.long_positions
-            )
+        if self.runtime_attestation.get("contractVersion") == "ml-decision.v2":
+            funnel = self.metrics.signal_funnel
+            expected = {"BUY", "SELL", "MODEL_HOLD", "LOW_CONFIDENCE", "CONFIDENCE_PASSED", "ABSTAIN", "NOT_READY", "ERROR"}
+            if self.decision_contract == "TARGET_POSITION" or not isinstance(funnel, dict) or set(funnel) != expected or any(isinstance(value, bool) or value < 0 for value in funnel.values()):
+                raise ValueError("ml_observation_signal_funnel_invalid")
+            partition = sum(funnel[key] for key in expected - {"BUY", "SELL"})
+            if funnel["BUY"] + funnel["SELL"] != funnel["LOW_CONFIDENCE"] + funnel["CONFIDENCE_PASSED"]:
+                raise ValueError("ml_observation_signal_funnel_partition_invalid")
+            forbidden = self.metrics.accepted + self.metrics.vetoed + self.metrics.no_scores + self.metrics.short_positions + self.metrics.flat_positions + self.metrics.long_positions
         else:
-            partition = (
-                self.metrics.short_positions
-                + self.metrics.flat_positions
-                + self.metrics.long_positions
-            )
-            forbidden = (
-                self.metrics.accepted
-                + self.metrics.vetoed
-                + self.metrics.buys
-                + self.metrics.sells
-                + self.metrics.no_scores
-            )
+            if self.metrics.signal_funnel is not None:
+                raise ValueError("ml_observation_legacy_signal_funnel_forbidden")
+            if self.decision_contract == "CANDIDATE_FILTER":
+                partition = self.metrics.accepted + self.metrics.vetoed
+                forbidden = (
+                    self.metrics.buys
+                    + self.metrics.sells
+                    + self.metrics.no_scores
+                    + self.metrics.short_positions
+                    + self.metrics.flat_positions
+                    + self.metrics.long_positions
+                )
+            elif self.decision_contract == "SIGNAL_SCORE":
+                partition = self.metrics.buys + self.metrics.sells + self.metrics.no_scores
+                forbidden = (
+                    self.metrics.accepted
+                    + self.metrics.vetoed
+                    + self.metrics.short_positions
+                    + self.metrics.flat_positions
+                    + self.metrics.long_positions
+                )
+            else:
+                partition = (
+                    self.metrics.short_positions
+                    + self.metrics.flat_positions
+                    + self.metrics.long_positions
+                )
+                forbidden = (
+                    self.metrics.accepted
+                    + self.metrics.vetoed
+                    + self.metrics.buys
+                    + self.metrics.sells
+                    + self.metrics.no_scores
+                )
         if partition != self.metrics.decisions or forbidden != 0:
             raise ValueError("ml_observation_decision_partition_invalid")
         observed = self.metrics.decisions + self.metrics.missing_inputs + self.metrics.runtime_errors
+        if self.metrics.signal_funnel is not None:
+            observed -= self.metrics.signal_funnel["NOT_READY"] + self.metrics.signal_funnel["ERROR"]
         missing_rate = self.metrics.missing_inputs / observed if observed else 1.0
         error_rate = self.metrics.runtime_errors / observed if observed else 1.0
         expected_gate = (
@@ -627,6 +651,24 @@ class MlStrategyRuntimeSpec(BaseModel):
         policy = self.decision_policy.payload
         if policy is None or policy.get("decisionContract") != self.decision_contract:
             raise ValueError("ml_decision_policy_contract_mismatch")
+        if self.runtime_manifest.contract_version == "ml-decision.v2":
+            from .ml_signal import validate_signal_policy
+            if self.decision_contract == "TARGET_POSITION":
+                raise ValueError("ml_target_position_requires_independent_v1_protocol")
+            contract, _ = validate_signal_policy(policy)
+            model = (self.model_bundle.payload or {}).get("model") or {}
+            if self.research_track == "SUPERVISED_TABULAR":
+                if contract.raw_output_kind != "BINARY_PROBABILITY":
+                    raise ValueError("ml_tabular_output_adapter_not_registered")
+            elif self.research_track == "SUPERVISED_SEQUENCE":
+                declared = model.get("outputContract") or {}
+                if (contract.raw_output_kind != "BINARY_LOGIT"
+                        or declared.get("rawOutputKind") != contract.raw_output_kind
+                        or declared.get("rawOutputUnit") != contract.raw_output_unit
+                        or declared.get("eventContractRef") != contract.ref):
+                    raise ValueError("ml_sequence_output_contract_mismatch")
+        elif policy.get("schemaVersion") == "ml-decision-policy.v2":
+            raise ValueError("ml_output_protocol_version_mismatch")
         for artifact in (self.feature_graph, self.decision_policy, self.model_bundle):
             if artifact.payload is None:
                 raise ValueError("ml_executable_artifact_inline_payload_required")

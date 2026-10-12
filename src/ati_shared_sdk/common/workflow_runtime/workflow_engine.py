@@ -4463,6 +4463,8 @@ class StrategyStudioWorkflowEngine:
         the reserved variable below. Missing or malformed receipts fail closed.
         """
 
+        if node.config.get("version") == "ml_signal_score.v2":
+            return self._project_standard_ml_signal(node, inputs, context)
         if (
             node.config.get("version") != "ml_signal_score.v1"
             or node.config.get("decisionContract") != "SIGNAL_SCORE"
@@ -4528,6 +4530,51 @@ class StrategyStudioWorkflowEngine:
                 "score": score,
                 "signals": 0 if decision == "NO_SCORE" else 1,
             },
+        }
+
+    def _project_standard_ml_signal(self, node, inputs, context) -> dict[str, Any]:
+        from ati_shared_sdk.common.ml_signal import (
+            MlSignalReceipt, filter_signal, validate_signal_context, validate_signal_policy,
+        )
+        if node.config.get("decisionContract") != "SIGNAL_SCORE":
+            raise RuntimeError("ml_signal_node_contract_invalid")
+        outer = context.variables.get("__mlSignalScoreDecision__")
+        policy = context.variables.get("__mlSignalPolicy__")
+        if not isinstance(outer, Mapping) or outer.get("schemaVersion") != "ml-decision.v2":
+            raise RuntimeError("ml_standard_signal_verified_receipt_required")
+        try:
+            contract, confidence_policy = validate_signal_policy(policy)
+            receipt = MlSignalReceipt.model_validate(outer.get("signalReceipt"))
+            bars = self._extract_bars_rows(inputs.get("bars"))
+            if not bars:
+                raise ValueError("ml_standard_signal_closed_bar_required")
+            latest = dict(bars[-1])
+            clock = _timestamp_to_iso(latest.get("end") or latest.get("timestamp") or latest.get("time"))
+            consumed = context.variables.get("__mlSignalConsumedAt__")
+            if not clock or not consumed or not outer.get("modelStrategyId") or outer.get("decisionContract") != "SIGNAL_SCORE":
+                raise ValueError("ml_standard_signal_context_required")
+            validate_signal_context(
+                receipt, contract_ref=contract.ref, bundle_ref=outer["packageHash"],
+                symbol=str(latest.get("symbol") or context.workflow.execution_profile.symbol),
+                timeframe=context.workflow.execution_profile.timeframe,
+                decision_time=datetime.fromisoformat(clock.replace("Z", "+00:00")),
+                now=datetime.fromisoformat(str(consumed).replace("Z", "+00:00")),
+            )
+            result = filter_signal(receipt, confidence_policy)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise RuntimeError(f"ml_standard_signal_invalid:{exc}") from exc
+        action = result["effectiveAction"]
+        return {
+            "type": "decision_result",
+            "data": {"symbol": receipt.symbol, "action": action, "side": action,
+                     "timestamp": clock, "entryPrice": latest.get("close"),
+                     "confidence": receipt.signal.confidence if action != "HOLD" else None,
+                     "reason": result["reasonCode"], "mlDecision": dict(outer),
+                     "modelSignal": receipt.model_dump(by_alias=True, mode="json"), "confidenceFilter": result},
+            "meta": {"engine": "ml_signal_score.v2", "packageHash": receipt.bundle_ref,
+                     "modelStrategyId": outer["modelStrategyId"], "outputContractRef": contract.ref},
+            "trace": {"inferenceLatencyMs": outer.get("latencyMs")}, "artifacts": {},
+            "stats": {"signals": int(action != "HOLD"), "status": receipt.status, "filterReason": result["reasonCode"]},
         }
 
     async def _execute_ml_target_position(
