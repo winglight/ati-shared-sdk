@@ -16,6 +16,17 @@ _NATIVE_KERNELS = {"ema", "atr", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
+def formula_replay_history(tree: ast.AST) -> int:
+    """Include both the window and a lag on its result (mean(20)[-1])."""
+    history = max((formula_replay_history(child) for child in ast.iter_child_nodes(tree)), default=0)
+    if isinstance(tree, ast.Call) and len(tree.args) == 2 and isinstance(tree.args[1], ast.Constant):
+        history += max(int(tree.args[1].value) - 1, 0)
+    if (isinstance(tree, ast.Subscript) and isinstance(tree.slice, ast.UnaryOp)
+            and isinstance(tree.slice.operand, ast.Constant)):
+        history += int(tree.slice.operand.value)
+    return history
+
+
 def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
     for item in plan.computations:
         if item.condition.condition_type != "always":
@@ -30,12 +41,27 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
         elif item.kind == "formula":
             if item.formula_tree is None:
                 return False
-            # No rolling/session aggregates, runtime variables, positive/future
-            # offsets or dynamically sized history. The native AST evaluator is
-            # still responsible for every formula value.
+            if item.required_history.has_calendar_windows or item.required_history.bar_warmup > 64:
+                return False
+            # Fixed raw-bar windows use the executor's compiled history suffix.
+            # Session aggregates, nested windows and dynamic history remain on
+            # the ordinary batch path. Evaluation stays in the native AST engine.
             for part in ast.walk(item.formula_tree):
                 if isinstance(part, ast.Call):
-                    return False
+                    if (not isinstance(part.func, ast.Name)
+                            or part.func.id not in {"highest", "lowest", "rolling_mean"}
+                            or len(part.args) != 2 or part.keywords
+                            or not isinstance(part.args[1], ast.Constant)
+                            or type(part.args[1].value) is not int
+                            or not 1 <= part.args[1].value <= 64):
+                        return False
+                    source = part.args[0]
+                    if not ((isinstance(source, ast.Name)
+                             and source.id in {"open", "high", "low", "close", "volume"})
+                            or (isinstance(source, ast.Attribute)
+                                and isinstance(source.value, ast.Name) and source.value.id == "bar"
+                                and source.attr in {"open", "high", "low", "close", "volume"})):
+                        return False
                 if isinstance(part, ast.Name) and part.id in {"barIndex", "index"}:
                     return False
                 if isinstance(part, ast.Subscript):
@@ -44,6 +70,8 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
                             and isinstance(value.operand, ast.Constant)
                             and type(value.operand.value) is int and 1 <= value.operand.value <= 64):
                         return False
+            if formula_replay_history(item.formula_tree) > 64:
+                return False
         else:
             return False
     return True

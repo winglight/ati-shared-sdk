@@ -195,11 +195,13 @@ class ComputationExecutor:
                     for name, value in compatibility_row.items():
                         feature_rows[index].setdefault(name, value)
         if replay_state is not None and len(feature_rows) > replay_offset:
-            from .computation_replay import replay_timestamp
+            from .computation_replay import replay_timestamp, formula_replay_history
             replay_state["last_time"] = replay_timestamp(rows[-1])
             replay_state["count"] = replay_state.get("count", 0) + len(feature_rows) - replay_offset
-            keep = max(1, max((item.required_history.bar_warmup for item in plan.computations
-                               if item.kind == "formula"), default=0))
+            keep = max(1, max((
+                max(item.required_history.bar_warmup, formula_replay_history(item.formula_tree))
+                for item in plan.computations if item.kind == "formula"
+            ), default=0))
             replay_state["previous_rows"] = [dict(row) for row in feature_rows[-keep:]]
             replay_state["previous_source_rows"] = [dict(row) for row in rows[-keep:]]
         return ComputationExecutionResult(
