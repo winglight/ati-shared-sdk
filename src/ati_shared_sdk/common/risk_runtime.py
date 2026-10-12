@@ -528,6 +528,9 @@ def evaluate_runtime_risk_rule(
             signal=signal,
             params=params,
             trade_count_by_day=trade_count_by_day or {},
+            reserved_entry_count_by_day=context.get("reservedEntryCountsByDay") or {},
+            timezone_name=context.get("tradingTimezone") or "UTC",
+            session_day=context.get("dailyTradeDate"),
         )
     if scope == "preEntry" and rule_type == "time_window_gate":
         return evaluate_time_window_gate_rule(
@@ -1099,34 +1102,29 @@ def evaluate_payout_cycle_gate(rule_id: str, rule_type: str, scope: str, context
 
 
 def evaluate_daily_trade_limit_rule(
-    *,
-    rule_id: str,
-    rule_type: str,
-    scope: str,
-    signal: Mapping[str, Any],
-    params: Mapping[str, Any],
-    trade_count_by_day: Mapping[str, int],
+    *, rule_id: str, rule_type: str, scope: str,
+    signal: Mapping[str, Any], params: Mapping[str, Any], trade_count_by_day: Mapping[str, int],
+    reserved_entry_count_by_day: Mapping[str, int] | None = None,
+    timezone_name: str = "UTC", session_day: str | None = None,
 ) -> dict[str, Any]:
-    max_trades = coerce_float(
-        params.get("maxTradesPerDay", params.get("max_trades_per_day", params.get("value"))),
-        0.0,
-    ) or 0.0
-    day_key = utc_trade_day_key(signal.get("timestamp"))
-    used = trade_count_by_day.get(day_key, 0) if day_key is not None else 0
-    missing_timestamp = max_trades > 0 and day_key is None
-    blocked = missing_timestamp or (max_trades > 0 and used >= max_trades)
-    return {
-        "ruleId": rule_id,
-        "type": rule_type,
-        "scope": scope,
-        "decision": "block" if blocked else "allow",
-        "reason": (
-            "daily trade limit requires a valid signal timestamp" if missing_timestamp
-            else f"daily trade count {used + 1:g} exceeds max {max_trades:g}" if blocked
-            else "daily trade limit passed"
-        ),
-        "metrics": {"currentTradesForDay": used, "maxTradesPerDay": max_trades, "day": day_key},
-    }
+    from .filled_entry_budget import trading_day_key
+    max_trades=coerce_float(params.get("maxTradesPerDay",params.get("max_trades_per_day",params.get("value"))),0.0) or 0.0
+    day_key=trading_day_key(signal.get("timestamp"),timezone_name=timezone_name,session_day=session_day)
+    used=trade_count_by_day.get(day_key,0) if day_key is not None else 0
+    reserved=(reserved_entry_count_by_day or {}).get(day_key,0) if day_key is not None else 0
+    missing=max_trades>0 and day_key is None
+    filled_limit=max_trades>0 and used>=max_trades
+    pending_limit=max_trades>0 and not filled_limit and used+reserved>=max_trades
+    blocked=missing or filled_limit or pending_limit
+    code=("DAILY_ENTRY_TIME_UNAVAILABLE" if missing else "DAILY_ENTRY_FILL_LIMIT" if filled_limit
+          else "DAILY_ENTRY_CAPACITY_RESERVED" if pending_limit else "DAILY_ENTRY_FILL_ALLOWED")
+    reason=("daily trade limit requires a valid signal timestamp" if missing
+        else f"filled entry count {used:g} reached max {max_trades:g}" if filled_limit
+        else f"entry capacity reserved: {used:g} filled + {reserved:g} pending, max {max_trades:g}" if pending_limit
+        else "daily trade limit passed")
+    return {"ruleId":rule_id,"type":rule_type,"scope":scope,"decision":"block" if blocked else "allow",
+        "reason":reason,"reasonCode":code,"metrics":{"currentTradesForDay":used,"maxTradesPerDay":max_trades,
+        "day":day_key,"reservedEntrySlots":reserved,"countBasis":"CONFIRMED_ENTRY_FILLS"}}
 
 
 def evaluate_time_window_gate_rule(
