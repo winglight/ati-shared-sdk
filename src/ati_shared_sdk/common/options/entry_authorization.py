@@ -12,7 +12,7 @@ from .economics import quote_value
 from .errors import require
 from .market import OptionMarketEvidence
 from .models import OptionOrderGroupCommand
-from .semantics import structure_family, validate_command_for_spec
+from .semantics import structure_family, validate_command_for_spec, execution_status_available
 from .entry_risk import OptionEntryEvidence
 
 
@@ -65,13 +65,12 @@ class ProtectionEntryAuthorization(EvidenceModel):
                 and utc_datetime(market.observed_at) <= now and market.execution_shape is not None,
                 "ENTRY_QUOTE_INVALID", "Opening needs its exact executable entry snapshot.")
         shape = option_from_payload(OptionShapeCapability, market.execution_shape)
-        certified = "LIVE_CERTIFIED" if group.execution_target.environment == "LIVE" else "PAPER_CERTIFIED"
         require(shape.structure == structure_family([leg.model_dump(mode="json") for leg in spec.legs])
-                and shape.route == "NATIVE" and shape.capability.status == certified
-                and market.capability_status == certified and shape.net_tick is not None
+                and shape.route == "NATIVE" and execution_status_available(shape.capability.status, group.execution_target)
+                and execution_status_available(market.capability_status, group.execution_target) and shape.net_tick is not None
                 and len(spec.legs) <= shape.max_legs and all(abs(leg.ratio) <= shape.max_ratio for leg in spec.legs)
                 and (len(spec.legs) == 1 or shape.native_combo),
-                "CAPABILITY_NOT_CERTIFIED", "This account needs a certified native opening shape.")
+                "NATIVE_OPERATION_UNAVAILABLE", "This account needs a supported native opening shape.")
         value = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY",
             max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
             allowed_sources=frozenset({(group.execution_target.broker, market.feed)}))

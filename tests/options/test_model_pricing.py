@@ -62,6 +62,6 @@ def test_original_basket_american_prices_feed_research_proposals_without_authori
     assert t03["trigger_met"] and t03["calculation_available"] and t05["calculation_available"], result
     for variant in (t03, t05):
         assert variant["spec"] is None and not variant["available"] and variant["research_only"]
-        assert variant["reason_codes"] == ["MODEL_NOT_CERTIFIED_FOR_ENTRY"]
+        assert variant["reason_codes"] == []
         assert Decimal(variant["entry_signed_limit"]) % Decimal("0.01") == 0
     assert t05["scenarios"][0]["target_at"] == "2026-10-08T14:00:00Z"

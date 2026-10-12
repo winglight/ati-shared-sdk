@@ -11,7 +11,7 @@ from .contract import content_hash
 from .economics import quote_boundary_limit, quote_value
 from .errors import require
 from .models import ClosePermit, OptionOrderGroupCommand
-from .semantics import validate_command_for_spec
+from .semantics import validate_command_for_spec, execution_status_available
 from .market import OptionMarketEvidence
 from .residual import close_selection, execution_structure
 
@@ -89,13 +89,12 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     require(market is not None and market.executable and utc_datetime(market.observed_at) <= now < utc_datetime(market.expires_at)
             and market.query.context == state.execution_target and market.query.legs == legs and market.query.bindings == bindings,
             "EXIT_BLOCKED_PRICE", "Closing needs a fresh executable snapshot for the frozen legs.")
-    require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Closing needs a certified native execution shape.")
+    require(market.execution_shape is not None, "NATIVE_OPERATION_UNAVAILABLE", "Closing needs a supported native execution shape.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
-    certified = "LIVE_CERTIFIED" if state.execution_target.environment == "LIVE" else "PAPER_CERTIFIED"
     require(shape.structure == execution_structure(legs, closing=True) and shape.route == "NATIVE"
-            and shape.capability.status == certified and shape.net_tick is not None
+            and execution_status_available(shape.capability.status, state.execution_target) and shape.net_tick is not None
             and len(legs) <= shape.max_legs and all(abs(leg.ratio) <= shape.max_ratio for leg in legs)
-            and (len(legs) == 1 or shape.native_combo), "CAPABILITY_NOT_CERTIFIED", "The native shape cannot execute this close.")
+            and (len(legs) == 1 or shape.native_combo), "NATIVE_OPERATION_UNAVAILABLE", "The native shape cannot execute this close.")
     value = quote_value(legs, market.quotes, now=now, purpose="LIQUIDATION",
         max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
         allowed_sources=frozenset({(state.execution_target.broker, market.feed)}))

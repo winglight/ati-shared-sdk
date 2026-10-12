@@ -446,8 +446,11 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     reasons = set(capabilities.readiness_reasons)
     if capabilities.broker_decides_approval:
         reasons.discard("IB_OPTION_APPROVAL_UNOBSERVED")
-    if capabilities.execution_target.broker == "IBKR" and capabilities.lifecycle_support == "UNKNOWN":
-        reasons.discard("LIFECYCLE_SOURCE_UNVERIFIED")
+    # Quotes are checked from their actual response on the order path; a
+    # separate entitlement observation or historical activity capability is
+    # not current account/position reconciliation.
+    reasons.difference_update({"LIFECYCLE_SOURCE_UNVERIFIED", "LIFECYCLE_NOT_CERTIFIED",
+        "LIVE_DATA_ENTITLEMENT_UNOBSERVED", "OPRA_ENTITLEMENT_UNOBSERVED"})
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
     if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
@@ -459,14 +462,10 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     for value, allowed, reason in (
         (capabilities.approval_status, "ALLOWED", "OPTIONS_APPROVAL_"),
         (capabilities.trading_entitlement, "ALLOWED", "TRADING_ENTITLEMENT_"),
-        (capabilities.data_entitlement, "ALLOWED", "DATA_ENTITLEMENT_"),
-        (capabilities.lifecycle_support, "SUPPORTED", "LIFECYCLE_"),
     ):
         if reason == "OPTIONS_APPROVAL_" and capabilities.broker_decides_approval:
             continue
         if reason == "TRADING_ENTITLEMENT_" and capabilities.trading_permission_available:
-            continue
-        if reason == "LIFECYCLE_" and capabilities.execution_target.broker == "IBKR" and value == "UNKNOWN":
             continue
         if value != allowed:
             reasons.add(reason + value)
@@ -494,8 +493,7 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
             # trading relies on the durable Orders ledger and exact broker
             # positions/open orders below, including unresolved orders and
             # every observed unallocated lifecycle event.
-            if observation.execution_target.broker == "IBKR" and reason in {
-                    "EXECUTIONS_INCOMPLETE", "LIFECYCLE_INCOMPLETE"}:
+            if reason in {"EXECUTIONS_INCOMPLETE", "LIFECYCLE_INCOMPLETE"}:
                 continue
             reasons.add(reason)
     if observation.bp_semantics == "UNKNOWN" or observation.option_buying_power is None:

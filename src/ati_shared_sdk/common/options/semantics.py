@@ -34,6 +34,15 @@ _LEG_PATTERNS = {
 SUPPORTED_STRUCTURES = frozenset(_LEG_PATTERNS)
 
 
+def execution_status_available(status: str, target) -> bool:
+    """Software availability is independent of historical certification labels.
+
+    This is software availability only. Real account identity, quotes, risk
+    limits and the broker's formal order response remain authoritative.
+    """
+    return status in {"IMPLEMENTED", "FIXTURE_VERIFIED", "PAPER_CERTIFIED", "LIVE_CERTIFIED"}
+
+
 def execution_structure_limits(family: str) -> tuple[int, int]:
     """Exact leg/ratio bounds for a declared, fixed economic topology."""
     require(family in SUPPORTED_STRUCTURES, "UNSUPPORTED_STRUCTURE", "Unknown structure.")

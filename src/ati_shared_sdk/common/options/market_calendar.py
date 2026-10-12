@@ -12,6 +12,7 @@ from .canonical import digest, utc_datetime, utc_string
 from .economics import session_deadlines
 from .errors import OptionDomainError, require
 from .market import OptionMarketContracts
+from .semantics import execution_status_available
 
 
 class OptionMarketCalendarQuery(OptionMarketContracts):
@@ -57,8 +58,7 @@ class OptionMarketCalendarEvidence(EvidenceModel):
 
 def calendar_deadlines(query, calendar, capability_status):
     reasons = {reason for row in calendar.sessions for reason in row.reason_codes}
-    required = "LIVE_CERTIFIED" if query.context.environment == "LIVE" else "PAPER_CERTIFIED"
-    if capability_status != required: reasons.add("CALENDAR_CAPABILITY_NOT_CERTIFIED")
+    if not execution_status_available(capability_status, query.context): reasons.add("CALENDAR_NATIVE_OPERATION_UNAVAILABLE")
     # Evaluate evidence validity against its original observation. Runtime
     # consumers additionally check expires_at before authorizing any action.
     observed = utc_datetime(calendar.observed_at)

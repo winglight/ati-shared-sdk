@@ -61,8 +61,7 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
 
 
 @pytest.mark.parametrize("field,changed", [
-    ("approval_status", "DENIED"), ("trading_entitlement", "DENIED"), ("data_entitlement", "DENIED"),
-    ("lifecycle_support", "UNSUPPORTED"), ("bp_semantics", "OPTIONS_BUYING_POWER"),
+    ("approval_status", "DENIED"), ("trading_entitlement", "DENIED"), ("bp_semantics", "OPTIONS_BUYING_POWER"),
     ("readiness_reasons", ["BROKER_MAINTENANCE"]), ("valid_until", "2026-10-05T13:59:59Z"),
 ])
 def test_correct_digest_cannot_hide_permission_or_freshness_denial(pair, field, changed):

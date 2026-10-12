@@ -19,11 +19,11 @@ from .market_calendar import OptionMarketCalendarEvidence
 from .models import ExecutionTarget, OptionExecutionSpec
 from .reprice import OptionEntryReplacementTerms
 from .model_entry import OptionModelEntryPolicy, OptionModelEntryEvidence, MODEL_ENTRY_VERSION
-from .semantics import SUPPORTED_STRUCTURES, structure_family
+from .semantics import SUPPORTED_STRUCTURES, structure_family, execution_status_available
 
 
 class OptionEntryPolicyEvidence(EvidenceModel):
-    """Server-provisioned certified bounds for one exact plan and account.
+    """Server-provisioned bounds for one exact plan and account.
 
     This is not a user risk limit or a browser-supplied estimate. The source
     must cover interim assignment/funding and all fees, not just expiry payoff.
@@ -34,7 +34,7 @@ class OptionEntryPolicyEvidence(EvidenceModel):
     revision: int = Field(ge=1)
     source_ref: Identifier
     method: Literal["BROKER_WHAT_IF", "CERTIFIED_CONSERVATIVE"]
-    certification: Literal["PAPER_CERTIFIED", "LIVE_CERTIFIED"]
+    certification: Literal["PAPER_CERTIFIED", "LIVE_CERTIFIED"] | None = None
     required_cash_bound: str
     required_buying_power_bound: str
     incremental_risk_cash_bound: str
@@ -121,7 +121,7 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
     if policy.method == "BROKER_WHAT_IF":
         limits.append(utc_datetime(policy.as_of) + timedelta(seconds=5))
     if model is not None:
-        limits.extend([utc_datetime(model.inputs.expires_at),utc_datetime(model.certificate.expires_at),
+        limits.extend([utc_datetime(model.inputs.expires_at),
             utc_datetime(request.model_policy.target_at)])
         if request.model_policy.threshold is not None:
             limits.append(utc_datetime(request.model_policy.threshold.valid_until))
@@ -131,10 +131,9 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
 def assess_entry(request, account, market, calendar, policy, *, now, model=None):
     spec, target = request.spec, request.context
     plan_hash = content_hash("OptionExecutionSpec", spec.model_dump(mode="json"))
-    certified = "LIVE_CERTIFIED" if target.environment == "LIVE" else "PAPER_CERTIFIED"
-    require(policy.context == target and policy.plan_hash == plan_hash and policy.certification == certified
+    require(policy.context == target and policy.plan_hash == plan_hash
             and utc_datetime(policy.as_of) <= now < utc_datetime(policy.expires_at),
-            "EXPOSURE_POLICY_UNAVAILABLE", "No current certified funding/fee policy covers this exact plan.")
+            "EXPOSURE_POLICY_UNAVAILABLE", "No current funding/fee bounds cover this exact plan.")
     require(policy.method != "BROKER_WHAT_IF" or now - utc_datetime(policy.as_of) <= timedelta(seconds=5),
             "EXPOSURE_ESTIMATE_EXPIRED", "Broker what-if results require a fresh funding estimate.")
     require(policy.opening_fee_cash is not None and policy.closing_fee_cash is not None,
@@ -159,14 +158,14 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
                     for row in calendar.calendar["sessions"]),
             "ENTRY_WINDOW_CLOSED", "The plan exceeds the current entry or closing deadline.")
     require(market.query.context == target and market.query.legs == spec.legs and market.query.bindings == spec.bindings
-            and market.query.purpose == "ENTRY" and market.executable and market.capability_status == certified
+            and market.query.purpose == "ENTRY" and market.executable and execution_status_available(market.capability_status, target)
             and now < utc_datetime(market.expires_at), "ENTRY_QUOTE_INVALID", "A current executable ENTRY snapshot is required.")
     quoted = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY", max_age_ms=spec.entry_policy.max_quote_age_ms,
         max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}))
     require(quoted.value is not None and not quoted.reasons, "ENTRY_QUOTE_INVALID", "Entry prices are not executable.")
     terms = request.replacement
-    require((request.model_policy is None)==(model is None),"MODEL_NOT_CERTIFIED_FOR_ENTRY",
-        "Model entries need independently sourced certified model evidence.")
+    require((request.model_policy is None)==(model is None),"MODEL_INPUT_MISSING",
+        "Model entries need independently sourced inputs and a calculation.")
     price = decimal_value(terms.signed_limit if terms else spec.order_policy.entry_signed_limit)
     risk_price = decimal_value(terms.conservative_price) if terms else price
     if model is not None:
@@ -185,12 +184,12 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
                     and risk_price >= max(price, decimal_value(spec.order_policy.entry_signed_limit)),
                     "PRICE_POLICY_EXCEEDED", "Replacement assessment must cover the whole confirmed round and original bounds.")
     require(request.assessment_phase=="PLAN_REVIEW" or quoted.value <= price, "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the confirmed signed limit.")
-    require(market.execution_shape is not None, "CAPABILITY_NOT_CERTIFIED", "Entry needs certified native routing evidence.")
+    require(market.execution_shape is not None, "NATIVE_OPERATION_UNAVAILABLE", "Entry needs supported native routing evidence.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
-    require(shape.structure == family and shape.route == "NATIVE" and shape.capability.status == certified
+    require(shape.structure == family and shape.route == "NATIVE" and execution_status_available(shape.capability.status, target)
             and shape.net_tick is not None and len(spec.legs) <= shape.max_legs
             and all(abs(leg.ratio) <= shape.max_ratio for leg in spec.legs)
-            and (len(spec.legs) == 1 or shape.native_combo), "CAPABILITY_NOT_CERTIFIED", "Native route cannot execute the confirmed plan.")
+            and (len(spec.legs) == 1 or shape.native_combo), "NATIVE_OPERATION_UNAVAILABLE", "Native route cannot execute the confirmed plan.")
     with localcontext() as context:
         context.prec = 160
         require(price % decimal_value(shape.net_tick) == 0 and (price != 0 or shape.zero_net_price),
