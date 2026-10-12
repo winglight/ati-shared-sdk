@@ -3216,6 +3216,7 @@ class StrategyStudioWorkflowEngine:
         stop_before_node_types: frozenset[str] | None = None,
         trusted_internal_replay: bool = False,
         compact_internal_replay: bool = False,
+        computation_replay_states: dict[str, Any] | None = None,
     ) -> StrategyStudioWorkflowRunState:
         if compact_internal_replay and not trusted_internal_replay:
             raise ValueError("compact_internal_replay requires trusted_internal_replay")
@@ -3238,6 +3239,11 @@ class StrategyStudioWorkflowEngine:
             )
 
         runtime_variables = dict(variables or {})
+        runtime_variables.pop("__nativeComputationReplayStates__", None)
+        if computation_replay_states is not None:
+            if not trusted_internal_replay:
+                raise ValueError("computation_replay_states requires trusted_internal_replay")
+            runtime_variables["__nativeComputationReplayStates__"] = computation_replay_states
         workflow_stack = runtime_variables.get("__workflow_stack__")
         normalized_stack = list(workflow_stack) if isinstance(workflow_stack, Sequence) and not isinstance(workflow_stack, (str, bytes)) else []
         runtime_variables["__workflow_stack__"] = [*normalized_stack, workflow.workflow_id]
@@ -4207,10 +4213,14 @@ class StrategyStudioWorkflowEngine:
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
                 node_config=node.config,
+                replay_state=(context.variables["__nativeComputationReplayStates__"].setdefault(node.node_id, {})
+                              if "__nativeComputationReplayStates__" in context.variables else None),
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
             raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
+        if result.source_rows is not None:
+            rows = list(result.source_rows)
         feature_rows = [dict(row) for row in result.feature_rows]
         latest = dict(feature_rows[-1]) if feature_rows else {}
         return {
@@ -4756,6 +4766,20 @@ class StrategyStudioWorkflowEngine:
                 node_id=node.node_id,
                 compiled=compiled_signal_rules,
             )
+        if "__nativeComputationReplayStates__" in context.variables:
+            # The DSL evaluates a bounded frame locally. Keep the immutable
+            # source index in emitted receipts when that frame is continued.
+            receipts = [*evaluation.signals, *evaluation.runtime_signals]
+            if evaluation.latest_signal is not None:
+                receipts.append(evaluation.latest_signal)
+            seen_receipts = set()
+            for receipt in receipts:
+                if id(receipt) in seen_receipts:
+                    continue
+                seen_receipts.add(id(receipt))
+                local_index = receipt.get("barIndex")
+                if type(local_index) is int and 0 <= local_index < len(feature_rows):
+                    receipt["barIndex"] = feature_rows[local_index]["barIndex"]
         latest_feature = evaluation.feature_rows[-1] if evaluation.feature_rows else latest
         if contract_identity:
             latest_feature = {**latest_feature, **contract_identity}
