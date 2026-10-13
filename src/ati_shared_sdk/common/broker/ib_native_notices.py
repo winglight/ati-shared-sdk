@@ -22,8 +22,8 @@ def ib_pending_identity(raw, observed):
         return None
     value = native_json(raw['raw_payload'])
     if raw['source']=='IB_OPTION_CALLBACK':
-        if (value.get('kind')!='orderStatus' or value.get('state',{}).get('status')!='ApiPending'
-                or value.get('order',{}).get('permId')!=0):
+        if (value.get('kind') not in {'openOrder','orderStatus'}
+                or value.get('state',{}).get('status') not in {'ApiPending','PendingSubmit'}):
             return None
         native=value['order']
     else:
@@ -41,6 +41,8 @@ def ib_pending_identity(raw, observed):
     require(type(client) is int and client>=0 and type(order) is int and order>0
             and isinstance(reference,str) and re.fullmatch(r'atiopt_[0-9a-f]{40}',reference) is not None,
             'NATIVE_EVENT_INVALID','Pending IB identity needs its retained API client and order reference.')
+    permanent = native.get('permId', 0)
+    require(type(permanent) is int and permanent >= 0, 'NATIVE_EVENT_INVALID', 'Invalid native permanent identity.')
     return BrokerFactBatch(kind='BATCH',facts=[dict(kind='LINK',leg_id=None,correlation=dict(
-        client_order_ref=reference,broker_order_id=f'api:{client}:{order}',
-        broker_order_session_key=f'IBKR_API_GENERATION_{observed.expected_generation}'))])
+        client_order_ref=reference,broker_order_id=str(permanent) if permanent else f'api:{client}:{order}',
+        broker_order_session_key='IBKR_PERM_ID' if permanent else f'IBKR_API_GENERATION_{observed.expected_generation}'))])
