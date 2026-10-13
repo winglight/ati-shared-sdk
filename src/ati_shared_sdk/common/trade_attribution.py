@@ -84,6 +84,9 @@ def _account_match_priority(
 ) -> int | None:
     if target_account and lot_account:
         return 0 if target_account == lot_account else None
+    # Legacy order annotations may lack an account. Canonical financial reads
+    # use the fill ledger, which requires a proven account and never trusts this
+    # annotation as evidence for cross-account matching.
     if target_account is None or lot_account is None:
         return 1
     return None
@@ -96,7 +99,7 @@ def _find_matching_lot_index(
     account: str | None,
 ) -> int | None:
     fallback_index: int | None = None
-    for index in range(len(lots) - 1, -1, -1):
+    for index in range(len(lots)):
         lot = lots[index]
         lot_remaining = float(lot.get("remaining") or 0.0)
         if abs(lot_remaining) <= _EPSILON:

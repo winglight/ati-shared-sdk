@@ -298,6 +298,10 @@ class OrderServiceClient:
             params={"deployment_ids": [int(deployment_id) for deployment_id in deployment_ids]},
         )
 
+    async def get_performance_snapshot(self, params: Mapping[str, Any] | None = None) -> Any:
+        return await self._request("GET", "/orders/performance/v2/snapshot", params=dict(params or {}),
+                                   ensure_ready=False, retry_attempts=0)
+
     async def get_pnl_calendar_overview(self, params: Mapping[str, Any] | None = None) -> Any:
         """Fetch aggregated PnL calendar data from the downstream service."""
 
