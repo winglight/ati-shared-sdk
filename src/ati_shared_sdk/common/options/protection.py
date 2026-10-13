@@ -410,7 +410,6 @@ def evaluate_protection(details, market, *, now, global_halt=False):
     else:
         try:
             details.account_evidence.require_fresh(now)
-            require(details.account_evidence.capabilities.data_entitlement == "ALLOWED", "DATA_ENTITLEMENT_DENIED", "Current account data permission is required.")
         except OptionDomainError as exc:
             value = None
             reasons.append(exc.code)
