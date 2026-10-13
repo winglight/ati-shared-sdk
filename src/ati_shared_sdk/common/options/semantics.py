@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from .canonical import decimal_value as D, digest, exact_sum, utc_datetime
 from .contract import content_hash
 from .errors import OptionDomainError, require
+from .selection_expiry import selection_expiry_at
 
 P0_STRUCTURES = frozenset({"LONG_CALL", "LONG_PUT", "CALL_DEBIT_VERTICAL", "PUT_DEBIT_VERTICAL",
                            "CALL_CREDIT_VERTICAL", "PUT_CREDIT_VERTICAL"})
@@ -279,10 +280,10 @@ def validate_semantics(name: str, p: dict) -> None:
                     "SPEC_INVALID", "Execution variants must use fixed legs, not selection strategies.")
     elif name == "SelectionBundlePayload":
         require(p["payload_hash"] == content_hash(name, p), "CONTENT_HASH_CONFLICT", "Bundle payload hash differs.")
-        require(p["nbf"] < p["exp"] and p["iat"] <= p["exp"] and p["exp"] - p["iat"] <= 86400,
+        require(p["nbf"] < p["exp"] and p["iat"] <= p["exp"],
                 "BUNDLE_EXPIRED", "Invalid bundle validity interval.")
         unique([selection["selection_id"] for selection in p["selections"]], "/selections")
         require(p["exp"] <= utc_datetime(p["rights"]["retain_until"]).timestamp(), "DATA_ENTITLEMENT_DENIED", "Bundle exceeds retention rights.")
         for selection in p["selections"]:
-            if selection["target_at"]:
-                require(p["exp"] <= utc_datetime(selection["target_at"]).timestamp(), "BUNDLE_EXPIRED", "Bundle outlives research target.")
+            require(p["exp"] <= selection_expiry_at(selection).timestamp(),
+                    "BUNDLE_EXPIRED", "Bundle outlives its earliest option expiry.")
