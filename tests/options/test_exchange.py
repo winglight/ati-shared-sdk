@@ -14,6 +14,8 @@ from ati_shared_sdk.common.options.exchange import (
     ExchangeAudience, SelectionExchangeVerifier, TrustedExchangeKey, decode, encode, sign_selection_bundle,
 )
 from ati_shared_sdk.common.options.models import OptionSelection, SelectionBundlePayload
+from ati_shared_sdk.common.options.selection_expiry import selection_expiry_at
+from pydantic import ValidationError
 
 
 def payload(now):
@@ -32,7 +34,7 @@ def payload(now):
 
 
 def test_signed_selection_exchange_checks_signature_scope_time_and_revocation():
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 10, 5, 14, tzinfo=timezone.utc)
     key = Ed25519PrivateKey.generate()
     trust = {"fixture-key": TrustedExchangeKey("fixture-studio", key.public_key())}
     audience = ExchangeAudience("tenant", "instance", "PAPER", "fixture-local-paper")
@@ -51,3 +53,17 @@ def test_signed_selection_exchange_checks_signature_scope_time_and_revocation():
         SelectionExchangeVerifier(audience, trust, clock=lambda: now + timedelta(seconds=91)).verify(signed)
     with pytest.raises(OptionDomainError, match="EXCHANGE_KEY_UNTRUSTED"):
         SelectionExchangeVerifier(audience, {"fixture-key": TrustedExchangeKey("fixture-studio", key.public_key(), revoked=True)}).verify(signed)
+
+
+def test_saved_combination_delivery_remains_valid_until_option_expiry():
+    now = datetime(2026, 10, 5, 14, tzinfo=timezone.utc)
+    wire = payload(now).model_dump(mode="json", by_alias=True)
+    expiry = selection_expiry_at(wire["selections"][0])
+    wire["exp"] = int(expiry.timestamp())
+    wire["rights"]["retain_until"] = utc_string(expiry + timedelta(days=1))
+    wire["payload_hash"] = content_hash("SelectionBundlePayload", wire)
+    assert SelectionBundlePayload.model_validate(wire).exp == int(expiry.timestamp())
+    wire["exp"] += 1
+    wire["payload_hash"] = content_hash("SelectionBundlePayload", wire)
+    with pytest.raises(ValidationError, match="earliest option expiry"):
+        SelectionBundlePayload.model_validate(wire)
