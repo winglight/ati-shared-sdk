@@ -183,7 +183,10 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
                     and decimal_value(terms.prior_fee_bound_cash) >= 0
                     and risk_price >= max(price, decimal_value(spec.order_policy.entry_signed_limit)),
                     "PRICE_POLICY_EXCEEDED", "Replacement assessment must cover the whole confirmed round and original bounds.")
-    require(request.assessment_phase=="PLAN_REVIEW" or quoted.value <= price, "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the confirmed signed limit.")
+    # A fixed LMT order may rest below the current offer. IB enforces its
+    # limit; the offer is a pricing reference rather than an entry permission.
+    require(request.assessment_phase=="PLAN_REVIEW" or request.model_policy is None or quoted.value <= price,
+        "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the model entry threshold.")
     require(market.execution_shape is not None, "NATIVE_OPERATION_UNAVAILABLE", "Entry needs supported native routing evidence.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
     require(shape.structure == family and shape.route == "NATIVE" and execution_status_available(shape.capability.status, target)

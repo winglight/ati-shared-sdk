@@ -83,7 +83,8 @@ class ProtectionEntryAuthorization(EvidenceModel):
             context.prec = 160
             limit = decimal_value(group.signed_limit)
             require((terms is None or group.signed_limit == terms.signed_limit)
-                    and value.value <= limit <= decimal_value(spec.order_policy.entry_signed_limit)
+                    and (self.risk_evidence is not None and self.risk_evidence.request.model_policy is None or value.value <= limit)
+                    and limit <= decimal_value(spec.order_policy.entry_signed_limit)
                         + (decimal_value(spec.order_policy.max_adverse_slippage) if terms else 0)
                     and limit % decimal_value(shape.net_tick) == 0 and (limit != 0 or shape.zero_net_price),
                     "PRICE_POLICY_EXCEEDED", "Opening limit violates the current quote, tick or confirmed policy.")
