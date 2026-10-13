@@ -37,6 +37,8 @@ def test_golden_lifecycle_parses_production_models(golden, key, name):
         wire=dict(context=spec["execution_target"],command_id="golden-entry",round_id="golden-round",
             order_group_id="golden-group",intent_id="golden-intent",spec=spec)
         assert OptionEntryRequest.model_validate(wire).model_dump(mode="json")==wire
+        review = {**wire, "assessment_phase": "PLAN_REVIEW"}
+        assert OptionEntryRequest.model_validate(review).assessment_phase == "PLAN_REVIEW"
         changed=deepcopy(wire)
         changed["spec"]["algorithm_versions"]["entry"]=MODEL_ENTRY_VERSION
         with pytest.raises(ValidationError,match="MODEL_POLICY_REQUIRED"):
