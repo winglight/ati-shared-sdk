@@ -20,6 +20,12 @@ def test_account_read_cannot_replace_binding_during_a_quote_read():
             async with option_catalog_lock(target,'paper',1):
                 sequence.append('account')
         a=asyncio.create_task(quote());b=asyncio.create_task(account())
-        await entered.wait();release.set();await asyncio.gather(a,b)
+        try:
+            await asyncio.wait_for(entered.wait(),5)
+            release.set();await asyncio.wait_for(asyncio.gather(a,b),5)
+        finally:
+            for task in (a,b):
+                if not task.done(): task.cancel()
+            await asyncio.gather(a,b,return_exceptions=True)
         assert sequence == ['qualify','quote','account']
     asyncio.run(scenario())
