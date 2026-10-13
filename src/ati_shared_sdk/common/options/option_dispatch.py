@@ -32,7 +32,8 @@ class OptionDispatchApproval(EvidenceModel):
         require(self.market.snapshot_hash == command.quote_snapshot_hash and self.market.query.context == command.order_group.execution_target,
                 "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
         checked, expiry = utc_datetime(self.checked_at), utc_datetime(self.valid_until)
-        require(checked <= now < expiry <= min(utc_datetime(command.expires_at), utc_datetime(self.market.expires_at)),
+        quote_bound = utc_datetime(command.expires_at) if command.order_group.action == "OPEN" else utc_datetime(self.market.expires_at)
+        require(checked <= now < expiry <= min(utc_datetime(command.expires_at), quote_bound),
                 "DISPATCH_AUTHORIZATION_EXPIRED", "Orders dispatch authorization is no longer current.")
 
 
