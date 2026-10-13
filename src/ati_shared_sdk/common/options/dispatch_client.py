@@ -44,6 +44,10 @@ class OrdersDispatchClient(DispatchAuthorityClient):
         from .option_dispatch import OptionDispatchAuthorityClient
         return await OptionDispatchAuthorityClient.authorize_option(self, command)
 
+    async def authorize_cancel(self, command):
+        from .cancel import OptionCancelClient
+        return await OptionCancelClient.authorize(self, command)
+
 
 class RiskDispatchClient(DispatchAuthorityClient):
     authority = "RISK"
