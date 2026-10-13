@@ -130,6 +130,17 @@ def test_unknown_cost_units_and_bp_are_blocking_not_zero(pair):
         copy(observation, option_buying_power=123.45)
 
 
+def test_execution_quantities_do_not_require_broker_cost_display_metadata(pair):
+    observation, ownership = pair
+    pos = copy(observation.positions[0], cost_basis_unit='UNKNOWN', cost_basis_cash=None, average_premium_per_unit=None)
+    evidence = reconcile_account(copy(observation, positions=[pos], position_cost_required=False,
+        quality_reasons=['IB_POSITION_COST_UNIT_UNVERIFIED']), ownership)
+    assert evidence.complete and evidence.position_diffs[0].unallocated_signed_contracts == 0
+    assert evidence.observation.positions[0].cost_basis_cash is None
+    mismatch = copy(pos, signed_contracts=3)
+    assert not reconcile_account(copy(observation, positions=[mismatch], position_cost_required=False), ownership).complete
+
+
 def test_lifecycle_revision_needs_exact_current_orders_allocation(pair):
     observation, ownership = pair
     event = LifecycleEvidence(source="ib-activities", activity_id="assignment", revision=1, kind="ASSIGNMENT",

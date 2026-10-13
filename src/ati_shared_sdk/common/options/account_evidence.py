@@ -359,10 +359,13 @@ class BrokerAccountObservation(EvidenceModel):
     fee_quality_reasons: list[Identifier] = Field(default_factory=list, max_length=1000)
     cash_executions: list[CashExecutionEvidence] = Field(default_factory=list, max_length=10000)
     stock_inventory: StockInventoryEvidence | None = None
+    position_cost_required: bool = True
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        if self.position_cost_required:
+            wire.pop('position_cost_required', None)
         if self.stock_inventory is None:
             wire.pop('stock_inventory',None)
         if not self.cash_executions:
@@ -480,7 +483,11 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
     lots: dict[str, list[OwnedLotEvidence]] = {}
     for lot in ownership.lots:
         lots.setdefault(lot.contract_id, []).append(lot)
+    # Broker carrying-cost metadata is display information. Unknown units do
+    # not invalidate reconciled quantities or prevent a reduce-only exit.
     reasons = set(observation.quality_reasons)
+    if not observation.position_cost_required:
+        reasons.discard("IB_POSITION_COST_UNIT_UNVERIFIED")
     reasons.update(ownership.quality_reasons)
     for complete, reason in ((observation.positions_complete, "POSITIONS_INCOMPLETE"),
                             (observation.orders_complete, "ORDERS_INCOMPLETE"),
@@ -519,7 +526,7 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
         signs = {1 if lot.signed_remaining_contracts > 0 else -1 for lot in owned if lot.signed_remaining_contracts}
         if len(signs) > 1:
             blocking.append("OPPOSING_OWNED_LOTS")
-        if position and position.cost_basis_unit == "UNKNOWN":
+        if position and position.cost_basis_unit == "UNKNOWN" and observation.position_cost_required:
             blocking.append("COST_BASIS_UNIT_UNKNOWN")
         reasons.update(blocking)
         diffs.append(PositionDifference(contract_id=contract_id, broker_signed_contracts=broker_qty,
