@@ -86,8 +86,8 @@ class OptionEntryRequest(EvidenceModel):
         require(self.context == self.spec.execution_target, "EXECUTION_TARGET_CHANGED", "Entry request differs from the confirmed plan.")
         require((self.spec.algorithm_versions.entry==MODEL_ENTRY_VERSION)==(self.model_policy is not None),
             "MODEL_POLICY_REQUIRED","The model entry algorithm requires its exact frozen companion policy.")
-        require(self.assessment_phase=="ENTRY" or self.model_policy is not None,
-            "MODEL_POLICY_REQUIRED","Plan-only model assessment needs its frozen policy.")
+        # Any limit-price plan can be confirmed before its entry price is hit.
+        # Actual preparation remains restricted to the ENTRY phase.
         if self.model_policy is not None:
             self.model_policy.check_spec(self.spec)
         return self
