@@ -65,6 +65,7 @@ class ComputationExecutionResult:
     feature_rows: tuple[dict[str, Any], ...]
     feature_names: tuple[str, ...]
     required_history: HistoryRequirement
+    source_rows: tuple[Mapping[str, Any], ...] | None = None
 
 
 class ComputationConfigError(ValueError):

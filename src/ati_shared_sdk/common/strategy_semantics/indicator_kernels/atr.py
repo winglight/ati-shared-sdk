@@ -20,7 +20,9 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    return {"value": atr_series(numeric_series(inputs["high"]), numeric_series(inputs["low"]), numeric_series(inputs["close"]), int(parameters["length"]), timestamps=inputs["timestamp"])}
+    return {"value": atr_series(numeric_series(inputs["high"]), numeric_series(inputs["low"]), numeric_series(inputs["close"]), int(parameters["length"]), timestamps=inputs["timestamp"],
+        interval_seconds=context.variables.get("__replayIntervalSeconds__") if context.replay_state is not None else None,
+        state=context.replay_state)}
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute)

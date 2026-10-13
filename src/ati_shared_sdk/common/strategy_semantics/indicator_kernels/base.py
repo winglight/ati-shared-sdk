@@ -190,6 +190,7 @@ class KernelExecutionContext:
     variables: Mapping[str, Any]
     node_config: Mapping[str, Any]
     _cache: dict[tuple[Any, ...], Any] = field(default_factory=dict)
+    replay_state: dict[Any, Any] | None = None
 
     def memoize(self, key: tuple[Any, ...], factory: Callable[[], Any]) -> Any:
         if key not in self._cache:

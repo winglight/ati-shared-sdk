@@ -3216,6 +3216,7 @@ class StrategyStudioWorkflowEngine:
         stop_before_node_types: frozenset[str] | None = None,
         trusted_internal_replay: bool = False,
         compact_internal_replay: bool = False,
+        computation_replay_states: dict[str, Any] | None = None,
     ) -> StrategyStudioWorkflowRunState:
         if compact_internal_replay and not trusted_internal_replay:
             raise ValueError("compact_internal_replay requires trusted_internal_replay")
@@ -3238,6 +3239,11 @@ class StrategyStudioWorkflowEngine:
             )
 
         runtime_variables = dict(variables or {})
+        runtime_variables.pop("__nativeComputationReplayStates__", None)
+        if computation_replay_states is not None:
+            if not trusted_internal_replay:
+                raise ValueError("computation_replay_states requires trusted_internal_replay")
+            runtime_variables["__nativeComputationReplayStates__"] = computation_replay_states
         workflow_stack = runtime_variables.get("__workflow_stack__")
         normalized_stack = list(workflow_stack) if isinstance(workflow_stack, Sequence) and not isinstance(workflow_stack, (str, bytes)) else []
         runtime_variables["__workflow_stack__"] = [*normalized_stack, workflow.workflow_id]
@@ -4207,10 +4213,14 @@ class StrategyStudioWorkflowEngine:
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
                 node_config=node.config,
+                replay_state=(context.variables["__nativeComputationReplayStates__"].setdefault(node.node_id, {})
+                              if "__nativeComputationReplayStates__" in context.variables else None),
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
             raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
+        if result.source_rows is not None:
+            rows = list(result.source_rows)
         feature_rows = [dict(row) for row in result.feature_rows]
         latest = dict(feature_rows[-1]) if feature_rows else {}
         return {
@@ -4463,6 +4473,8 @@ class StrategyStudioWorkflowEngine:
         the reserved variable below. Missing or malformed receipts fail closed.
         """
 
+        if node.config.get("version") == "ml_signal_score.v2":
+            return self._project_standard_ml_signal(node, inputs, context)
         if (
             node.config.get("version") != "ml_signal_score.v1"
             or node.config.get("decisionContract") != "SIGNAL_SCORE"
@@ -4528,6 +4540,51 @@ class StrategyStudioWorkflowEngine:
                 "score": score,
                 "signals": 0 if decision == "NO_SCORE" else 1,
             },
+        }
+
+    def _project_standard_ml_signal(self, node, inputs, context) -> dict[str, Any]:
+        from ati_shared_sdk.common.ml_signal import (
+            MlSignalReceipt, filter_signal, validate_signal_context, validate_signal_policy,
+        )
+        if node.config.get("decisionContract") != "SIGNAL_SCORE":
+            raise RuntimeError("ml_signal_node_contract_invalid")
+        outer = context.variables.get("__mlSignalScoreDecision__")
+        policy = context.variables.get("__mlSignalPolicy__")
+        if not isinstance(outer, Mapping) or outer.get("schemaVersion") != "ml-decision.v2":
+            raise RuntimeError("ml_standard_signal_verified_receipt_required")
+        try:
+            contract, confidence_policy = validate_signal_policy(policy)
+            receipt = MlSignalReceipt.model_validate(outer.get("signalReceipt"))
+            bars = self._extract_bars_rows(inputs.get("bars"))
+            if not bars:
+                raise ValueError("ml_standard_signal_closed_bar_required")
+            latest = dict(bars[-1])
+            clock = _timestamp_to_iso(latest.get("end") or latest.get("timestamp") or latest.get("time"))
+            consumed = context.variables.get("__mlSignalConsumedAt__")
+            if not clock or not consumed or not outer.get("modelStrategyId") or outer.get("decisionContract") != "SIGNAL_SCORE":
+                raise ValueError("ml_standard_signal_context_required")
+            validate_signal_context(
+                receipt, contract_ref=contract.ref, bundle_ref=outer["packageHash"],
+                symbol=str(latest.get("symbol") or context.workflow.execution_profile.symbol),
+                timeframe=context.workflow.execution_profile.timeframe,
+                decision_time=datetime.fromisoformat(clock.replace("Z", "+00:00")),
+                now=datetime.fromisoformat(str(consumed).replace("Z", "+00:00")),
+            )
+            result = filter_signal(receipt, confidence_policy)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise RuntimeError(f"ml_standard_signal_invalid:{exc}") from exc
+        action = result["effectiveAction"]
+        return {
+            "type": "decision_result",
+            "data": {"symbol": receipt.symbol, "action": action, "side": action,
+                     "timestamp": clock, "entryPrice": latest.get("close"),
+                     "confidence": receipt.signal.confidence if action != "HOLD" else None,
+                     "reason": result["reasonCode"], "mlDecision": dict(outer),
+                     "modelSignal": receipt.model_dump(by_alias=True, mode="json"), "confidenceFilter": result},
+            "meta": {"engine": "ml_signal_score.v2", "packageHash": receipt.bundle_ref,
+                     "modelStrategyId": outer["modelStrategyId"], "outputContractRef": contract.ref},
+            "trace": {"inferenceLatencyMs": outer.get("latencyMs")}, "artifacts": {},
+            "stats": {"signals": int(action != "HOLD"), "status": receipt.status, "filterReason": result["reasonCode"]},
         }
 
     async def _execute_ml_target_position(
@@ -4709,6 +4766,20 @@ class StrategyStudioWorkflowEngine:
                 node_id=node.node_id,
                 compiled=compiled_signal_rules,
             )
+        if "__nativeComputationReplayStates__" in context.variables:
+            # The DSL evaluates a bounded frame locally. Keep the immutable
+            # source index in emitted receipts when that frame is continued.
+            receipts = [*evaluation.signals, *evaluation.runtime_signals]
+            if evaluation.latest_signal is not None:
+                receipts.append(evaluation.latest_signal)
+            seen_receipts = set()
+            for receipt in receipts:
+                if id(receipt) in seen_receipts:
+                    continue
+                seen_receipts.add(id(receipt))
+                local_index = receipt.get("barIndex")
+                if type(local_index) is int and 0 <= local_index < len(feature_rows):
+                    receipt["barIndex"] = feature_rows[local_index]["barIndex"]
         latest_feature = evaluation.feature_rows[-1] if evaluation.feature_rows else latest
         if contract_identity:
             latest_feature = {**latest_feature, **contract_identity}

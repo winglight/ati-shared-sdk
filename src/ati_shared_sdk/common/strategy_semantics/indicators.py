@@ -37,16 +37,18 @@ def wma_series(values: Sequence[float | None], period: int) -> list[float | None
     return result
 
 
-def ema_series(values: Sequence[float | None], period: int) -> list[float | None]:
+def ema_series(values: Sequence[float | None], period: int, *, state: dict[str, Any] | None = None) -> list[float | None]:
     result: list[float | None] = []
     alpha = 2.0 / (max(int(period), 1) + 1.0)
-    previous: float | None = None
+    previous: float | None = state.get("previous") if state is not None else None
     for value in values:
         if value is None:
             result.append(None)
             continue
         previous = float(value) if previous is None else alpha * float(value) + (1.0 - alpha) * previous
         result.append(previous)
+    if state is not None:
+        state["previous"] = previous
     return result
 
 
@@ -384,53 +386,49 @@ def atr_series(
     *,
     timestamps: Sequence[Any] | None = None,
     interval_seconds: int | None = None,
+    state: dict[str, Any] | None = None,
 ) -> list[float | None]:
     result: list[float | None] = [None] * len(closes)
-    if period <= 0 or len(closes) < period:
+    if period <= 0 or (state is None and len(closes) < period):
         return result
-    parsed_timestamps = (
-        [parse_timestamp(value) for value in timestamps]
-        if timestamps is not None
-        else []
-    )
+    parsed_timestamps = ([parse_timestamp(value) for value in timestamps]
+                         if timestamps is not None else [])
     resolved_interval_seconds = interval_seconds
     if resolved_interval_seconds is None and timestamps is not None:
         resolved_interval_seconds = infer_interval_seconds_from_timestamps(timestamps)
-    true_ranges: list[float] = []
-    previous_close: float | None = None
-    previous_timestamp: datetime | None = None
+    checkpoint = state if state is not None else {}
+    previous_close = checkpoint.get("previous_close")
+    previous_timestamp = checkpoint.get("previous_timestamp")
+    seed = checkpoint.get("seed", [])
+    running = checkpoint.get("running")
     for index, (high, low, close) in enumerate(zip(highs, lows, closes, strict=False)):
         timestamp = parsed_timestamps[index] if index < len(parsed_timestamps) else None
         if high is None or low is None or close is None:
-            true_ranges.append(0.0)
+            true_range = 0.0
         elif previous_close is None:
-            true_ranges.append(float(high) - float(low))
-            previous_close = float(close)
-            previous_timestamp = timestamp
+            true_range = float(high) - float(low)
+            previous_close, previous_timestamp = float(close), timestamp
         else:
-            gap_exceeds_interval = False
-            if (
-                resolved_interval_seconds is not None
-                and resolved_interval_seconds > 0
-                and resolved_interval_seconds < 86400
-                and timestamp is not None
-                and previous_timestamp is not None
-            ):
-                gap_exceeds_interval = (
-                    timestamp.astimezone(UTC) - previous_timestamp.astimezone(UTC)
-                ).total_seconds() > (resolved_interval_seconds * 2)
-            if gap_exceeds_interval:
-                true_ranges.append(float(high) - float(low))
-            else:
-                true_ranges.append(max(float(high) - float(low), abs(float(high) - previous_close), abs(float(low) - previous_close)))
-            previous_close = float(close)
-            previous_timestamp = timestamp
-    initial = sum(true_ranges[:period]) / float(period)
-    result[period - 1] = initial
-    running = initial
-    for index in range(period, len(true_ranges)):
-        running = ((running * (period - 1)) + true_ranges[index]) / float(period)
+            gap_exceeds_interval = (
+                resolved_interval_seconds is not None and 0 < resolved_interval_seconds < 86400
+                and timestamp is not None and previous_timestamp is not None
+                and (timestamp.astimezone(UTC) - previous_timestamp.astimezone(UTC)).total_seconds()
+                    > resolved_interval_seconds * 2
+            )
+            true_range = (float(high) - float(low) if gap_exceeds_interval else
+                max(float(high) - float(low), abs(float(high) - previous_close), abs(float(low) - previous_close)))
+            previous_close, previous_timestamp = float(close), timestamp
+        if running is None:
+            seed.append(true_range)
+            if len(seed) == period:
+                running = sum(seed) / float(period)
+                seed = []
+        else:
+            running = ((running * (period - 1)) + true_range) / float(period)
         result[index] = running
+    if state is not None:
+        state.update(previous_close=previous_close, previous_timestamp=previous_timestamp,
+                     seed=seed, running=running)
     return result
 
 
