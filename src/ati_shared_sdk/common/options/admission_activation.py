@@ -29,7 +29,10 @@ class OrdersAdmissionEvidence(EvidenceModel):
     context: ExecutionTarget
     all_order_writers_admission_version: Literal[1]
     generation_guard: Literal[True]
-    cash_policy_hashes: list[Hash] = Field(min_length=1, max_length=1000)
+    # An options-only account has no enabled cash instrument policies. Empty
+    # coverage does not authorize cash orders; their own planner still rejects
+    # instruments without an explicit policy.
+    cash_policy_hashes: list[Hash] = Field(max_length=1000)
     checked_at: str
     valid_until: str
 
