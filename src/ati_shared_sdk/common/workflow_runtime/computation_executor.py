@@ -33,8 +33,49 @@ class ComputationExecutor:
         *,
         variables: Mapping[str, Any],
         node_config: Mapping[str, Any],
+        replay_state: dict[str, Any] | None = None,
     ) -> ComputationExecutionResult:
+        replay_offset = 0
+        prior_rows = []
+        if replay_state is not None:
+            from .computation_replay import supports_computation_replay, replay_timestamp
+            if not supports_computation_replay(plan):
+                raise ValueError("computation_replay_plan_unsupported")
+            if replay_state.setdefault("fingerprint", plan.fingerprint) != plan.fingerprint:
+                raise ValueError("computation_replay_plan_changed")
+            owner = (variables.get("symbol"), variables.get("timeframe"), variables.get("timezone"),
+                     variables.get("__replayIntervalSeconds__"))
+            if replay_state.setdefault("owner", owner) != owner:
+                raise ValueError("computation_replay_source_changed")
+            times = [replay_timestamp(row) for row in rows]
+            if times != sorted(set(times)):
+                raise ValueError("computation_replay_source_order_invalid")
+            last_time = replay_state.get("last_time")
+            rows = [row for row, stamp in zip(rows, times) if last_time is None or stamp > last_time]
+            if not rows:
+                raise ValueError("computation_replay_page_not_advanced")
+            if any(item.implementation_name == "atr" for item in plan.computations):
+                # Ordinary ATR infers its interval from the entire prefix.
+                # Prove the median remains equal to the frozen timeframe.
+                interval = variables.get("__replayIntervalSeconds__")
+                if type(interval) is not int or interval <= 0:
+                    raise ValueError("computation_replay_atr_interval_required")
+                new_times = [replay_timestamp(row) for row in rows]
+                clocks = ([last_time] if last_time is not None else []) + new_times
+                deltas = [int((b - a).total_seconds()) for a, b in zip(clocks, clocks[1:])]
+                count = replay_state.get("interval_count", 0) + len(deltas)
+                nominal = replay_state.get("nominal_interval_count", 0) + deltas.count(interval)
+                if any(delta < interval for delta in deltas) or (count and nominal * 2 <= count):
+                    raise ValueError("computation_replay_atr_interval_unproven")
+                replay_state.update(interval_count=count, nominal_interval_count=nominal)
+            prior_rows = replay_state.get("previous_rows", [])
+            replay_offset = len(prior_rows)
+            rows = [*replay_state.get("previous_source_rows", []), *rows]
         feature_rows = _base_feature_rows(rows, variables)
+        if replay_state is not None:
+            feature_rows[:replay_offset] = [dict(row) for row in prior_rows]
+            for index in range(replay_offset, len(feature_rows)):
+                feature_rows[index]["barIndex"] = replay_state.get("count", 0) + index - replay_offset
         if plan.source_version == COMPUTATION_TRANSFORM_V1:
             source_fields = {str(name) for row in rows for name in row}
             collisions = sorted(source_fields & set(plan.output_aliases))
@@ -61,6 +102,7 @@ class ComputationExecutor:
             for index, source in enumerate(rows):
                 if source.get("availableAt") is not None:
                     clocks[index] = [source["availableAt"]]
+        indicator_cache: dict[tuple[Any, ...], Any] = {}
         for computation in plan.computations:
             resolved_inputs = {
                 name: [self._resolve_series(ref, series, rows) for ref in reference.refs]
@@ -69,7 +111,30 @@ class ComputationExecutor:
                 for name, reference in computation.inputs.items()
             }
             executor = self._kind_executors[computation.kind]
-            outputs = dict(executor(computation, context, resolved_inputs, series, feature_rows))
+            if replay_state is not None and computation.kind == "indicator":
+                kernel_context = KernelExecutionContext(
+                    rows=rows[replay_offset:], variables=variables, node_config=context.node_config,
+                    _cache=indicator_cache,
+                    replay_state=replay_state.setdefault("kernels", {}).setdefault(computation.computation_id, {}),
+                )
+                outputs = dict(executor(computation, kernel_context,
+                    {key: values[replay_offset:] for key, values in resolved_inputs.items()},
+                    {key: values[replay_offset:] for key, values in series.items()}, feature_rows[replay_offset:]))
+                for port, alias in computation.outputs.items():
+                    outputs[port] = [row.get(alias) for row in prior_rows] + list(outputs[port])
+                effective = kernel_context.cached(("causal_effective_rows",))
+                if effective is not None:
+                    context._cache[("causal_effective_rows",)] = [*prior_rows, *effective]
+                for name in ("causal_output_clocks", "causal_output_ends"):
+                    values = kernel_context.cached((name,))
+                    if values is not None:
+                        destination = context.memoize((name,), lambda: {})
+                        destination.update({index + replay_offset: value for index, value in values.items()})
+            else:
+                outputs = dict(executor(computation, context, resolved_inputs, series, feature_rows))
+                if replay_state is not None:
+                    for port, alias in computation.outputs.items():
+                        outputs[port] = [row.get(alias) for row in prior_rows] + list(outputs[port])[replay_offset:]
             quality = context.memoize(("feature_source_quality",), lambda: {})
             if "evidence" in outputs and "value" in outputs and "value" in computation.outputs:
                 evidence = outputs["evidence"]
@@ -129,10 +194,21 @@ class ComputationExecutor:
                 if index < len(feature_rows) and isinstance(compatibility_row, Mapping):
                     for name, value in compatibility_row.items():
                         feature_rows[index].setdefault(name, value)
+        if replay_state is not None and len(feature_rows) > replay_offset:
+            from .computation_replay import replay_timestamp, formula_replay_history
+            replay_state["last_time"] = replay_timestamp(rows[-1])
+            replay_state["count"] = replay_state.get("count", 0) + len(feature_rows) - replay_offset
+            keep = max(1, max((
+                max(item.required_history.bar_warmup, formula_replay_history(item.formula_tree))
+                for item in plan.computations if item.kind == "formula"
+            ), default=0))
+            replay_state["previous_rows"] = [dict(row) for row in feature_rows[-keep:]]
+            replay_state["previous_source_rows"] = [dict(row) for row in rows[-keep:]]
         return ComputationExecutionResult(
             feature_rows=tuple(feature_rows),
             feature_names=plan.output_aliases,
             required_history=plan.required_history,
+            source_rows=tuple(rows) if replay_state is not None else None,
         )
 
     @staticmethod

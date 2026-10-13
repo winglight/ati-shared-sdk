@@ -114,7 +114,17 @@ class RegimeIndicatorKernel(IndicatorKernel):
         key = (CONTRACT_VERSION, group, tuple(sorted(specs)))
         def execute():
             data_config = normalize_regime_data_config(parameters["dataConfig"])
-            runtime = RegimeRuntime(list(specs.values()), data_config)
+            if context.replay_state is None:
+                runtime = RegimeRuntime(list(specs.values()), data_config)
+            else:
+                if context.replay_state.setdefault("identity", key) != key:
+                    raise ValueError("computation_replay_source_changed")
+                runtime = context.replay_state.get(key)
+                if runtime is None:
+                    runtime = RegimeRuntime(list(specs.values()), data_config)
+                    context.replay_state[key] = runtime
+                elif runtime.data_config != data_config:
+                    raise ValueError("computation_replay_source_changed")
             frame = adapt_regime_market_rows(inputs["frame"], data_config, session_boundary=parameters["sessionBoundary"])
             if data_config["snapshotMode"] == "retrospective":
                 frame = [{**row, "actualPIT": False, "availabilityBasis": "logical_bar_close_retrospective_snapshot"} for row in frame]
