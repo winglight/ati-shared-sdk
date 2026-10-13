@@ -15,3 +15,12 @@ def test_native_sentinels_are_not_domain_numbers_and_pending_is_not_a_fill():
     value['kind'] = 'execDetails'
     raw['raw_payload'] = json.dumps(value).encode()
     assert ib_pending_identity(raw, target) is None
+
+
+def test_pending_submit_keeps_permanent_identity_without_acknowledging():
+    target = ExecutionTarget(broker='IBKR', environment='PAPER', account_id='paper', profile_id='ibkr_paper', expected_generation=11)
+    value = dict(kind='openOrder', native_account_ref='DU12345', state={'status':'PendingSubmit'},
+        order=dict(account='DU12345',clientId=1,orderId=24692,permId=1987241350,orderRef='atiopt_'+'a'*40))
+    fact = ib_pending_identity(dict(source='IB_OPTION_CALLBACK',raw_payload=json.dumps(value).encode()),target)
+    assert [item.kind for item in fact.facts] == ['LINK']
+    assert fact.facts[0].correlation.broker_order_session_key == 'IBKR_PERM_ID'
