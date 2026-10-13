@@ -1,6 +1,7 @@
 """Exact opening authority retained by Risk before Orders may claim it."""
 
 from decimal import localcontext
+from datetime import timedelta
 
 from algo_trader_broker_sdk.options import option_from_payload
 from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
@@ -39,6 +40,7 @@ class ProtectionEntryAuthorization(EvidenceModel):
         command, market = self.command, self.market
         group = command.order_group
         terms = self.risk_evidence.request.replacement if self.risk_evidence is not None else None
+        quote_checked_at = now
         if self.risk_evidence is not None:
             evidence = self.risk_evidence
             request = evidence.request
@@ -50,14 +52,16 @@ class ProtectionEntryAuthorization(EvidenceModel):
             require(request.spec == spec and evidence.market == market
                     and (request.context, request.command_id, request.round_id, request.order_group_id, request.intent_id) ==
                     (group.execution_target, group.command_id, group.round_id, group.order_group_id, group.intent_id)
-                    and now < utc_datetime(evidence.expires_at) and utc_datetime(command.expires_at) <= utc_datetime(evidence.expires_at),
+                    and utc_datetime(command.expires_at) <= utc_datetime(evidence.evaluated_at) + timedelta(seconds=30),
                     "ENTRY_COMMAND_MISMATCH", "Opening differs from its retained Risk evaluation or validity.")
+            quote_checked_at = utc_datetime(evidence.evaluated_at)
         validate_command_for_spec(command.model_dump(mode="json"), spec.model_dump(mode="json"))
         require(group.action == "OPEN" and command.bindings == spec.bindings and group.groups == (terms.remaining_groups if terms else spec.groups)
                 and group.time_in_force == spec.order_policy.time_in_force,
                 "ENTRY_COMMAND_MISMATCH", "Opening must use the exact confirmed plan and bindings.")
         require(utc_datetime(spec.entry_policy.valid_from) <= now < utc_datetime(spec.entry_policy.entry_deadline)
-                and now < utc_datetime(command.expires_at) <= utc_datetime(market.expires_at),
+                and now < utc_datetime(command.expires_at)
+                and quote_checked_at < utc_datetime(market.expires_at),
                 "ENTRY_WINDOW_CLOSED", "Opening command, quote or confirmed entry window expired.")
         require(market.query.context == group.execution_target and market.query.legs == spec.legs
                 and market.query.bindings == spec.bindings and market.query.purpose == "ENTRY"
@@ -71,7 +75,7 @@ class ProtectionEntryAuthorization(EvidenceModel):
                 and len(spec.legs) <= shape.max_legs and all(abs(leg.ratio) <= shape.max_ratio for leg in spec.legs)
                 and (len(spec.legs) == 1 or shape.native_combo),
                 "NATIVE_OPERATION_UNAVAILABLE", "This account needs a supported native opening shape.")
-        value = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY",
+        value = quote_value(spec.legs, market.quotes, now=quote_checked_at, purpose="ENTRY",
             max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
             allowed_sources=frozenset({(group.execution_target.broker, market.feed)}))
         require(value.value is not None and not value.reasons, "ENTRY_QUOTE_INVALID", "Entry quotes are no longer executable.")

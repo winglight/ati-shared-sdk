@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
+from datetime import timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -15,6 +17,22 @@ from ati_shared_sdk.common.options.contract import content_hash
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.semantics import validate_command_for_spec
 from ati_shared_sdk.common.schemas.strategy_spec import StrategySpecDocument
+
+
+def test_fixed_open_limit_dispatch_does_not_expire_with_its_price_reference(golden):
+    from ati_shared_sdk.common.options.option_dispatch import OptionDispatchApproval
+    from ati_shared_sdk.common.options.canonical import utc_datetime, utc_string
+    command = models.OptionOrderGroupCommand.model_validate(next(item for item in golden['order_commands'] if item['order_group']['action']=='OPEN'))
+    spec = models.OptionExecutionSpec.model_validate(golden['plan']['spec'])
+    expiry = utc_datetime(command.expires_at)
+    now = expiry - timedelta(seconds=2)
+    market = SimpleNamespace(snapshot_hash=command.quote_snapshot_hash,
+        query=SimpleNamespace(context=command.order_group.execution_target), expires_at=utc_string(now-timedelta(seconds=1)))
+    approval = OptionDispatchApproval.model_construct(command_hash=command.payload_hash, guardian_instance_id='guardian',
+        spec=spec, market=market, checked_at=utc_string(now-timedelta(seconds=1)), valid_until=command.expires_at)
+    approval.check(command,now)
+    with pytest.raises(OptionDomainError, match='no longer current'):
+        approval.check(command,expiry)
 
 
 @pytest.mark.parametrize("key,name", [
