@@ -17,6 +17,7 @@ from .computation_contracts import (
     ComputationExecutionResult,
 )
 from .formula_feature_engine import evaluate_formula_expression, evaluate_formula_expression_with_quality, formula_feature_market_time
+from .formula_vectorized import try_evaluate_formula_vectorized
 
 
 class ComputationExecutor:
@@ -262,6 +263,12 @@ class ComputationExecutor:
         values: list[Any] = []
         uses_safe_log = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"ln", "log"} for node in ast.walk(computation.formula_tree))
         needs_quality = uses_safe_log or context.cached(("causal_output_clocks",)) is not None
+        if not needs_quality:
+            batched_values = try_evaluate_formula_vectorized(
+                computation.formula_tree, expression_series, len(rows),
+            )
+            if batched_values is not None:
+                return {"value": batched_values}
         if needs_quality:
             clocks = context.memoize(("causal_output_clocks",), lambda: {})
             quality = context.memoize(("feature_source_quality",), lambda: {})
@@ -341,8 +348,12 @@ class ComputationExecutor:
                 alias = reference.refs[0].split(".", 1)[1]
                 if alias in source_quality:
                     source_quality[f"__input_{name}"] = source_quality[alias]
+        batched_values = (
+            try_evaluate_formula_vectorized(computation.condition.tree, condition_series, len(rows))
+            if not source_quality else None
+        )
         for index, row in enumerate(rows):
-            value = evaluate_formula_expression_with_quality(
+            value = batched_values[index] if batched_values is not None else evaluate_formula_expression_with_quality(
                 computation.condition.tree, row, series=condition_series, index=index,
                 source_quality=source_quality,
             )["value"] if source_quality else evaluate_formula_expression(

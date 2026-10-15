@@ -1,0 +1,703 @@
+{
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "workflowId": "wf-af18a5c088",
+  "name": "SPY shock rebound original10m Q97.5 20min full2022 date coverage",
+  "category": "intraday",
+  "description": "Research-only SPY same economic baseline as wf-34a8dca990 V1. Technical scoring-date coverage correction to full2022 only; same 10minute negative standardized shock,Q97.5 prior60sessions,30bar embargo,100share riskguards and1200second exit. No threshold optimization or live deployment.",
+  "tags": [
+    "research-only",
+    "SPY",
+    "shock-rebound",
+    "fixed-horizon",
+    "operational-pilot"
+  ],
+  "status": "draft",
+  "rate": null,
+  "entryWorkflow": true,
+  "executionProfile": {
+    "mode": "research",
+    "symbol": "SPY",
+    "timeframe": "1m",
+    "duration": "120d",
+    "timezone": "America/New_York",
+    "maxConcurrency": 1,
+    "subscriptionTargets": [
+      {
+        "subscriptionId": "SPY|bar_1m",
+        "symbol": "SPY",
+        "stream": "bars",
+        "timeframe": "1m",
+        "historyLookback": "100 bars",
+        "realtimeRequired": true,
+        "metadata": {
+          "completedBarsOnly": true,
+          "source": "bars",
+          "assetClass": "STK"
+        }
+      }
+    ]
+  },
+  "outputContract": {
+    "type": "trade_signal_batch",
+    "publishable": true
+  },
+  "workflowConfig": {
+    "assetFamily": "etf",
+    "runtimeMode": "research",
+    "timezone": "America/New_York",
+    "stateful": true,
+    "evaluationMode": "vectorized",
+    "conditionalRoutingEnabled": null,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "simulationSupported": true,
+    "liveTradingEnabled": false
+  },
+  "universeSpec": {
+    "symbols": [
+      "SPY"
+    ],
+    "instrumentType": "STK",
+    "exchange": null,
+    "currency": "USD",
+    "primaryTimeframe": "1m"
+  },
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "subscriptionId": "SPY|bar_1m",
+        "symbol": "SPY",
+        "stream": "bars",
+        "timeframe": "1m",
+        "historyLookback": "100 bars",
+        "realtimeRequired": true,
+        "metadata": {
+          "completedBarsOnly": true,
+          "source": "bars",
+          "assetClass": "STK"
+        }
+      }
+    ]
+  },
+  "runtimeSpecs": {
+    "riskSpec": {
+      "schemaVersion": "strategy-risk-overlay.v3",
+      "rules": [
+        {
+          "ruleId": "shock.max_order_quantity",
+          "ruleType": "max_order_quantity",
+          "subjectScope": "order_intent",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxQuantity": 100
+          }
+        },
+        {
+          "ruleId": "shock.one_position",
+          "ruleType": "max_open_positions",
+          "subjectScope": "position_group",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxOpenPositions": 1
+          }
+        },
+        {
+          "ruleId": "shock.max_symbol_position",
+          "ruleType": "max_symbol_position",
+          "subjectScope": "position_group",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxSymbolPosition": 100
+          }
+        },
+        {
+          "ruleId": "shock.max_notional",
+          "ruleType": "max_notional",
+          "subjectScope": "order_intent",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxNotional": 100000
+          }
+        }
+      ]
+    },
+    "eeSpec": {
+      "schemaVersion": "strategy-exit-lifecycle.v3",
+      "rules": [
+        {
+          "ruleId": "shock.max_holding",
+          "layer": "risk",
+          "semantic": "time_stop.max_holding",
+          "enabled": true,
+          "triggerParams": {
+            "maxHoldingSeconds": 1200
+          }
+        }
+      ]
+    }
+  },
+  "specLayeringMode": "strategy_v3",
+  "runtimeSemanticsSpec": {
+    "schemaVersion": "runtime_semantics.v1",
+    "featureOwner": "stage_graph",
+    "signalOwner": "stage_graph",
+    "riskOwner": "risk_management_spec",
+    "exitOwner": "exit_engine_spec",
+    "statefulFeatureRuntime": {
+      "checkpointScope": "deployment_node_partition",
+      "outOfOrderPolicy": "fail",
+      "gapPolicy": "require_replay",
+      "versionMismatchPolicy": "require_replay"
+    }
+  },
+  "metricsSpec": {},
+  "tradePlan": {
+    "allowDeployment": false,
+    "allowLive": false,
+    "allowPublishing": false,
+    "researchOnly": true
+  },
+  "runtimeBindings": {},
+  "uiLayout": {},
+  "origin": {
+    "sourceType": "imported",
+    "agentId": null
+  },
+  "packageBinding": {
+    "packageKey": null,
+    "versionLabel": null
+  },
+  "nodes": [
+    {
+      "nodeId": "bars",
+      "type": "source.market_bars",
+      "title": "Completed SPY 1m RTH bars",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "symbol": "SPY",
+        "timeframe": "1m",
+        "lookbackBars": 100
+      }
+    },
+    {
+      "nodeId": "features",
+      "type": "feature.indicator_pack",
+      "title": "Causal standardized shock and prior-session quantile",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "indicator_pack.v3",
+        "computations": [
+          {
+            "id": "scored_date",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "bar.timestamp >= '2022-01-01T00:00:00Z' and bar.timestamp < '2023-01-01T00:00:00Z'"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "scoredDate"
+            }
+          },
+          {
+            "id": "return_one",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "bar.close / bar.close[-1] - 1"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "returnOne"
+            }
+          },
+          {
+            "id": "return_ten",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "bar.close / bar.close[-10] - 1"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "returnTen"
+            }
+          },
+          {
+            "id": "volatility_sixty",
+            "kind": "indicator",
+            "implementation": {
+              "name": "rolling_stddev",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "type": "series",
+                "ref": "feature.returnOne"
+              }
+            },
+            "parameters": {
+              "window": {
+                "type": "rolling_bars",
+                "bars": 60
+              },
+              "minimumPeriods": 60,
+              "includeCurrent": true
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "volatilitySixty"
+            }
+          },
+          {
+            "id": "eligible_time",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "bar.time >= '10:41:00' and bar.time <= '15:29:00'"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "eligibleTime"
+            }
+          },
+          {
+            "id": "pre_shock_volatility",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "volatility": {
+                "type": "series",
+                "ref": "feature.volatilitySixty"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.volatility[-10]"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "preShockVolatility"
+            }
+          },
+          {
+            "id": "standardized_shock",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "returnTen": {
+                "type": "series",
+                "ref": "feature.returnTen"
+              },
+              "volatilitySixty": {
+                "type": "series",
+                "ref": "feature.volatilitySixty"
+              },
+              "eligibleTime": {
+                "type": "series",
+                "ref": "feature.eligibleTime"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.returnTen / (input.volatilitySixty[-10] * 3.1622776601683795)"
+            },
+            "condition": {
+              "type": "expression",
+              "language": "feature_formula.v2",
+              "expression": "input.eligibleTime == True and input.volatilitySixty[-10] > 0",
+              "onFalse": "null",
+              "onNull": "false"
+            },
+            "outputs": {
+              "value": "standardizedShock"
+            }
+          },
+          {
+            "id": "absolute_shock",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "shock": {
+                "type": "series",
+                "ref": "feature.standardizedShock"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "abs(input.shock)"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "absoluteShock"
+            }
+          },
+          {
+            "id": "same_minute_quantile",
+            "kind": "indicator",
+            "implementation": {
+              "name": "session_time_quantile",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "type": "series",
+                "ref": "feature.absoluteShock"
+              },
+              "timestamp": {
+                "type": "series",
+                "ref": "bar.timestamp"
+              }
+            },
+            "parameters": {
+              "window": {
+                "type": "session_time",
+                "sessions": 60,
+                "sessionTimezone": "America/New_York",
+                "bucketMinutes": 1
+              },
+              "minimumPeriods": 60,
+              "includeCurrent": false,
+              "quantile": 0.975,
+              "interpolation": "linear"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "shockThreshold"
+            }
+          },
+          {
+            "id": "shock_event",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "eligibleTime": {
+                "type": "series",
+                "ref": "feature.eligibleTime"
+              },
+              "absoluteShock": {
+                "type": "series",
+                "ref": "feature.absoluteShock"
+              },
+              "shockThreshold": {
+                "type": "series",
+                "ref": "feature.shockThreshold"
+              },
+              "scoredDate": {
+                "type": "series",
+                "ref": "feature.scoredDate"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.scoredDate == True and input.eligibleTime == True and input.absoluteShock >= input.shockThreshold"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "shockEvent"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "nodeId": "events",
+      "type": "feature.state_machine",
+      "title": "Both-sign 30-minute accepted-event embargo",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "feature_state_machine.v1",
+        "partitionBy": [
+          "symbol"
+        ],
+        "orderBy": "timestamp",
+        "evaluation": {
+          "trigger": "bar_close",
+          "transitionPolicy": "first_match",
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false"
+        },
+        "machines": [
+          {
+            "id": "event",
+            "initialState": "READY",
+            "variables": {
+              "lastEventBar": {
+                "type": "number",
+                "initial": -1000000
+              }
+            },
+            "transitions": [
+              {
+                "id": "accept_shock",
+                "from": "READY",
+                "to": "READY",
+                "when": "shockEvent == True and barIndex - lastEventBar >= 30",
+                "set": {
+                  "lastEventBar": "barIndex"
+                }
+              }
+            ]
+          }
+        ],
+        "exports": {
+          "acceptedNegativeShock": "machine.event.transitioned and standardizedShock < 0",
+          "acceptedAnyShock": "machine.event.transitioned"
+        }
+      }
+    },
+    {
+      "nodeId": "entry",
+      "type": "decision.signal_rule_engine",
+      "title": "Genuine long entry after accepted negative shock",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "signal_rule_engine.dsl.v3",
+        "direction": "long_only",
+        "anchorInput": "shock",
+        "alignment": {
+          "mode": "exact",
+          "onMissing": "unknown"
+        },
+        "featureSetCombine": {
+          "entry": "all",
+          "exit": "any"
+        },
+        "featureSets": [
+          {
+            "inputAlias": "shock",
+            "entryCombine": "all",
+            "entryRules": [
+              {
+                "id": "shock.accepted_negative",
+                "side": "long",
+                "left": {
+                  "type": "feature",
+                  "ref": "acceptedNegativeShock"
+                },
+                "operator": "is_true"
+              },
+              {
+                "id": "shock.june_only",
+                "side": "long",
+                "left": {
+                  "type": "feature",
+                  "ref": "scoredDate"
+                },
+                "operator": "is_true"
+              }
+            ],
+            "exitCombine": "any",
+            "exitRules": []
+          }
+        ],
+        "unknownPolicy": "no_signal",
+        "signalTemplate": {
+          "entryPrice": {
+            "type": "bar",
+            "field": "close"
+          },
+          "metadata": {
+            "returnTen": {
+              "type": "feature",
+              "ref": "returnTen"
+            },
+            "standardizedShock": {
+              "type": "feature",
+              "ref": "standardizedShock"
+            },
+            "shockThreshold": {
+              "type": "feature",
+              "ref": "shockThreshold"
+            },
+            "acceptedAnyShock": {
+              "type": "feature",
+              "ref": "acceptedAnyShock"
+            },
+            "preShockVolatility": {
+              "type": "feature",
+              "ref": "preShockVolatility"
+            },
+            "scoredDate": {
+              "type": "feature",
+              "ref": "scoredDate"
+            }
+          }
+        }
+      }
+    },
+    {
+      "nodeId": "signals",
+      "type": "execution.trade_signal_batch",
+      "title": "Research trade signals",
+      "description": null,
+      "enabled": true,
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "fromNodeId": "bars",
+      "toNodeId": "features",
+      "toInputKey": "bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$.data.bars",
+      "when": null
+    },
+    {
+      "fromNodeId": "features",
+      "toNodeId": "events",
+      "toInputKey": "features",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    },
+    {
+      "fromNodeId": "events",
+      "toNodeId": "entry",
+      "toInputKey": "features",
+      "toInputAlias": "shock",
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    },
+    {
+      "fromNodeId": "entry",
+      "toNodeId": "signals",
+      "toInputKey": "decision",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    }
+  ],
+  "outputNodeId": "signals",
+  "layout": {},
+  "settings": {},
+  "metadata": {
+    "researchOnly": true,
+    "researchExitBaselineMode": "workflow_spec",
+    "protocolStatus": "REGISTERED_OPERATIONAL_PROPOSAL_NOT_ORIGINAL_FROZEN_PROTOCOL",
+    "workPackage": 9,
+    "primarySpecification": "SPY negative standardized 10-minute shock Q97.5; 20-minute executed holding horizon",
+    "standardization": "Simple close-to-close returns. z_t=(C_t/C_(t-10)-1)/(sqrt(10)*populationSD(r_(t-69),...,r_(t-10))). All 60 one-minute denominator returns precede the 10-minute shock window.",
+    "quantileDefinition": "Linear 97.5th percentile of abs(z) at the same New York minute on 60 prior comparable sessions; one-minute buckets and includeCurrent=false. Current session is excluded. Full RTH coverage must be independently verified.",
+    "entryWindow": "10:41:00–15:29:00 America/New_York inclusive. Opening shocks deliberately excluded in this first pilot.",
+    "deduplication": "Accept first qualifying shock of either sign, then embargo both signs for 30 consecutive observed one-minute bars; accepted positive shocks consume embargo but never generate a trade in this negative-only pilot. Full regular-session data coverage is required.",
+    "executionLimitations": [
+      "Fixed-horizon executed returns differ from event-close forward returns",
+      "Existing EE time_stop.max_holding with maxHoldingSeconds1200 is the only exit rule; task-level maxHoldingBars must be0",
+      "Fixed100 shares must be explicitly bound in the native execution form, not inferred from Default defaultQuantity1",
+      "Prospective v3 guards: max order quantity100, max symbol position100, at most one open position, static order notionalUSD100000",
+      "Static USD100000 notional guard is not a dynamic1x-equity leverage promise",
+      "USD2000 daily loss cap is NOT present in the v3 Risk registry or Default template; do not claim it bound without an independently supported native account-policy route",
+      "Current IBKR profile is a stated fee scenario applied to historical prices, not actual2022 costs",
+      "No live orders, deployment, publishing, qualification, or holdout reading"
+    ],
+    "statisticalScope": "Full calendar2022 development with technical scored-date coverage corrected. Previously observed March–December included; not independent confirmation. No2023/globalholdout.",
+    "sourceProvenance": "Original work package 9 research request; volatility estimator, time window, and 60-session/embargo details are explicitly new operational choices.",
+    "proposedDataWindow": {
+      "start": "2021-10-01",
+      "endExclusive": "2023-01-01",
+      "purpose": "Historical context plus fullcalendar2022 development; prior60session history must be verified",
+      "verification": "October2021 is a proposed adequate context range, not a verified native dataset boundary. Node-derived60-session history must be verified at firstMarch signal; native prefetch may start earlier."
+    },
+    "proposedScoredWindow": {
+      "start": "2022-01-01",
+      "endExclusive": "2023-01-01",
+      "purpose": "DEVELOPMENT"
+    },
+    "prospectiveRevision": "ordinary-2022-date-coverage-correction.20261014",
+    "entryDateGate": {
+      "startInclusive": "2022-01-01T00:00:00Z",
+      "endExclusive": "2023-01-01T00:00:00Z",
+      "scope": "Accepted events and entries only; upstream standardizer and quantile learning remain active in earlier context"
+    },
+    "nativeRoute": "Research-only independent copy of wf-34a8dca990 V1; same economics with scored-date coverage correction. Use native request2022; no2023 performance.",
+    "workflowGenerationContractVersion": "2026-09-30.1",
+    "notes": "",
+    "extensionParent": {
+      "workflowId": "wf-786f149393",
+      "workflowVersion": 1,
+      "runId": "sbt_de5175025dea",
+      "knownPilotNetPnl": 450.5,
+      "researchMeaning": "Extends development observation window, not threshold optimization or independent confirmation; June is already seen."
+    },
+    "technicalCoverageParent": {
+      "workflowId": "wf-34a8dca990",
+      "version": 1,
+      "sourceSymbol": "SPY",
+      "targetSymbol": "SPY",
+      "allowedChanges": [
+        "scored_date startMarch1→Jan1",
+        "consistent date metadata/title",
+        "symbol identity adaptation only forQQQ"
+      ],
+      "economicThresholdsChanged": false
+    }
+  }
+}
