@@ -5,7 +5,7 @@ from .valuation import MODEL_VERSION, OptionValuationRequest
 KINDS = ("RATES", "DIVIDENDS", "TRADING_CALENDAR")
 
 
-def qualify(snapshot_hash, source, manifest, underlying, records, spot_rows):
+def qualify(snapshot_hash, source, manifest, underlying, records, spot_rows, *, research_observation=False):
     origin = utc_datetime(manifest["as_of"])
     documents, receipts = {}, {}
     for kind in KINDS:
@@ -26,21 +26,25 @@ def qualify(snapshot_hash, source, manifest, underlying, records, spot_rows):
     require(spot["source"].upper() == manifest["provider"].upper() and spot["feed"] in source["underlying_feeds"] and spot["underlying"] == underlying,
         "MODEL_INPUT_SOURCE_MISMATCH", "Underlying quote must use the snapshot's entitled source")
     require(spot["available_at"] is not None and utc_datetime(spot["available_at"]) <= origin and
-        0 <= (origin - utc_datetime(spot["quote_at"])).total_seconds() * 1000 <= 30000,
+        utc_datetime(spot["quote_at"]) <= origin and (research_observation or
+            (origin - utc_datetime(spot["quote_at"])).total_seconds() * 1000 <= 30000),
         "UNDERLYING_QUOTE_STALE", "Underlying quote must be known and fresh at the snapshot")
     require(D(spot["bid"]) > 0 and D(spot["ask"]) >= D(spot["bid"]) and D(str(spot["bid_size"])) > 0 and D(str(spot["ask_size"])) > 0,
         "UNDERLYING_QUOTE_INVALID", "Underlying bid/ask must be positive, coherent and sized")
     pin = dict(model_version=MODEL_VERSION, snapshot_hash=snapshot_hash, reference_inputs=receipts,
         underlying_quote_hash=digest(spot), underlying_quote_at=spot["quote_at"], underlying_available_at=spot["available_at"],
         underlying_feed=spot["feed"])
+    if research_observation:
+        pin['quote_basis'] = 'LAST_KNOWN_RESEARCH_OBSERVATION'
     return dict(pin=pin, documents=documents, spot=spot)
 
 
-def request_for(context, contract, as_of, policy, budget, quantity):
+def request_for(context, contract, as_of, policy, budget, quantity, *, research_observation=False):
     docs, spot = context["documents"], context["spot"]
     rates, dividends, calendar = (docs[kind] for kind in KINDS)
     origin = utc_datetime(as_of)
-    require(abs((utc_datetime(spot["quote_at"]) - origin).total_seconds()) * 1000 <= min(30000, policy["max_age_ms"]),
+    require(utc_datetime(spot['quote_at']) <= origin and (research_observation or
+        abs((utc_datetime(spot["quote_at"]) - origin).total_seconds()) * 1000 <= min(30000, policy["max_age_ms"])),
         "UNDERLYING_QUOTE_STALE", "Underlying quote exceeds the strategy age limit")
     sessions = [item for item in calendar["sessions"] if item["trade_date"] == contract.expiry]
     require(len(sessions) == 1 and not sessions[0]["closed"] and sessions[0]["option_last_trade_at"] is not None,
