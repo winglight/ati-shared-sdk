@@ -207,6 +207,7 @@ class ServiceRegistrar:
             self._retry_max_delay = self._retry_initial_delay
         self._retry_multiplier = retry_multiplier if retry_multiplier > 0 else 1.0
         self._retry_jitter = max(0.0, float(retry_jitter))
+        self._published_identity = None
 
     async def start(self) -> None:
         """Register the service and start the heartbeat loop."""
@@ -402,12 +403,21 @@ class ServiceRegistrar:
     async def _write_registration(self) -> None:
         client = await self._manager.get_client()
         payload = self._config.payload()
+        identity = json.dumps({key: value for key, value in payload.items() if key != 'updated_at'},
+                              sort_keys=True, separators=(',', ':'))
         try:
-            await client.hset(
-                self._config.registry_key,
-                self._config.name,
-                json.dumps(payload, separators=(",", ":")),
-            )
+            # Publish topology changes atomically with their registry effect.
+            # Lease heartbeats only update updated_at and must not wake clients
+            # or cause downstream account/market HTTP reads every interval.
+            async with client.pipeline(transaction=True) as transaction:
+                transaction.hset(self._config.registry_key, self._config.name,
+                                 json.dumps(payload, separators=(',', ':')))
+                if identity != self._published_identity:
+                    transaction.xadd(self._config.registry_key + ':changes',
+                        {'topic': 'service.registry', 'subject': self._config.name},
+                        maxlen=10000, approximate=True)
+                await transaction.execute()
+            self._published_identity = identity
         except Exception as exc:  # pragma: no cover - redis runtime errors
             await self._handle_redis_exception(exc)
             raise ServiceRegistrationError("Failed to register service in Redis") from exc
@@ -415,7 +425,13 @@ class ServiceRegistrar:
     async def _remove_registration(self) -> None:
         client = await self._manager.get_client()
         try:
-            await client.hdel(self._config.registry_key, self._config.name)
+            async with client.pipeline(transaction=True) as transaction:
+                transaction.hdel(self._config.registry_key, self._config.name)
+                transaction.xadd(self._config.registry_key + ':changes',
+                    {'topic': 'service.registry', 'subject': self._config.name},
+                    maxlen=10000, approximate=True)
+                await transaction.execute()
+            self._published_identity = None
         except Exception as exc:  # pragma: no cover - redis runtime errors
             raise ServiceRegistrationError("Failed to unregister service from Redis") from exc
 
