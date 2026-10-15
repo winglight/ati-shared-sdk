@@ -18,6 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, model_validator
 from ati_shared_sdk.app_logging.context import ContextRequestIdManager
+from ati_shared_sdk.common.service_client_retry import await_service_readiness
 
 LOGGER = logging.getLogger(__name__)
 
@@ -3075,22 +3076,11 @@ class MarketDataServiceClient:
         return data
 
     async def _wait_until_ready(self) -> None:
-        now = time_module.monotonic()
-        if now < self._ready_until:
-            return
-        deadline = now + self._readiness_max_wait
-        attempt = 0
-        while True:
-            await self._maybe_refresh_base_url(force=True)
-            if await self._probe_ready():
-                self._ready_until = time_module.monotonic() + self._readiness_cache_ttl
-                return
-            attempt += 1
-            now = time_module.monotonic()
-            if now >= deadline:
-                raise MarketDataServiceUnavailable("Market data service is not ready")
-            delay = min(2.0, self._readiness_retry_backoff * (2 ** max(0, attempt - 1)))
-            await asyncio.sleep(min(delay, max(0.0, deadline - now)))
+        self._ready_until = await await_service_readiness(ready_until=self._ready_until,
+            refresh_base_url=lambda:self._maybe_refresh_base_url(force=True),probe_ready=self._probe_ready,
+            readiness_max_wait=self._readiness_max_wait,readiness_retry_backoff=self._readiness_retry_backoff,
+            readiness_cache_ttl=self._readiness_cache_ttl,
+            unavailable_error_factory=lambda:MarketDataServiceUnavailable('Market data service is not ready'))
 
     async def _probe_ready(self) -> bool:
         if not self._base_url:

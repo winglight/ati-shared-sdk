@@ -27,18 +27,12 @@ async def await_service_readiness(
     now = time.monotonic()
     if now < ready_until:
         return ready_until
-    deadline = now + readiness_max_wait
-    attempt = 0
-    while True:
-        await refresh_base_url()
-        if await probe_ready():
-            return time.monotonic() + readiness_cache_ttl
-        attempt += 1
-        now = time.monotonic()
-        if now >= deadline:
-            raise unavailable_error_factory()
-        delay = min(2.0, readiness_retry_backoff * (2 ** max(0, attempt - 1)))
-        await asyncio.sleep(min(delay, max(0.0, deadline - now)))
+    # A caller/source gets one observation. A degraded response is business
+    # state, not evidence that a transport should be retried on a timer.
+    await refresh_base_url()
+    if not await probe_ready():
+        raise unavailable_error_factory()
+    return time.monotonic() + readiness_cache_ttl
 
 
 async def request_with_retry(

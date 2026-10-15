@@ -1113,17 +1113,7 @@ class RiskServiceClient:
             effective_retries = self._retry_attempts
         else:
             effective_retries = 0
-        for attempt in range(effective_retries + 1):
-            try:
-                await self._wait_until_ready()
-                break
-            except RiskServiceUnavailable:
-                if attempt >= effective_retries:
-                    raise
-                await self._refresh_base_url(force=True)
-                delay = min(self._retry_max_backoff, self._retry_backoff * (2**attempt))
-                if delay > 0:
-                    await asyncio.sleep(delay)
+        await self._wait_until_ready()
         request_headers: dict[str, str] = {}
         request_id = self._request_id_manager.get_request_id()
         if request_id:
