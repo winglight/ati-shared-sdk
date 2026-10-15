@@ -1,0 +1,82 @@
+"""Blocking change hints; durable domain logs remain the authority.
+
+Open a cursor BEFORE reading a domain projection, then wait for hints. Redis
+stream retention may coalesce/trim hints: every hint means replay the domain
+log from its own cursor, never infer an effect from this transport. Producers
+announce recovery on startup so a crash between SQL commit and notification
+is repaired from their durable logs. Transport failures retry delivery of the
+same hint, without periodically querying application state.
+"""
+
+import asyncio
+import logging
+
+LOGGER = logging.getLogger(__name__)
+
+
+class ChangeSignals:
+    def __init__(self, redis, *, key='ati:runtime:changes', maxlen=10000):
+        self.redis, self.key, self.maxlen = redis, key, maxlen
+        self._pending = set()
+        self._sender = None
+        self._closed = False
+
+    def notify(self, topic, subject='*'):
+        if self._closed:
+            raise RuntimeError('Change signal publisher is closed')
+        self._pending.add((topic, subject))
+        if self._sender is None or self._sender.done():
+            self._sender = asyncio.create_task(self._send(), name='committed-change-delivery')
+
+    async def _send(self):
+        failures = 0
+        while self._pending:
+            hint = next(iter(self._pending))
+            # Remove before awaiting so a concurrent commit for this key is
+            # retained as a separate notification after the current send.
+            self._pending.remove(hint)
+            try:
+                client = await self.redis.get_client()
+                await client.xadd(self.key, {'topic': hint[0], 'subject': hint[1]},
+                                  maxlen=self.maxlen, approximate=True)
+                failures = 0
+            except asyncio.CancelledError:
+                self._pending.add(hint)
+                raise
+            except Exception:
+                self._pending.add(hint)
+                LOGGER.warning('Committed change delivery awaiting transport recovery', exc_info=True)
+                await asyncio.sleep(min(30, 0.5 * 2 ** min(failures, 6)))
+                failures += 1
+
+    async def open(self):
+        client = await self.redis.get_client()
+        head = await client.xrevrange(self.key, count=1)
+        return ChangeCursor(self, head[0][0] if head else '0-0')
+
+    async def close(self):
+        self._closed = True
+        if self._sender is not None:
+            self._sender.cancel()
+            await asyncio.gather(self._sender, return_exceptions=True)
+
+
+class ChangeCursor:
+    def __init__(self, signals, position):
+        self.signals, self.position = signals, position
+
+    async def wait(self):
+        client = await self.signals.redis.get_client()
+        # BLOCK 0 is a server-side indefinite wait, not a timed empty read.
+        pages = await client.xread({self.signals.key: self.position}, count=100, block=0)
+        hints = []
+        for _, entries in pages:
+            for position, fields in entries:
+                self.position = position
+                fields = {self._text(k): self._text(v) for k, v in fields.items()}
+                hints.append((fields['topic'], fields['subject']))
+        return hints
+
+    @staticmethod
+    def _text(value):
+        return value.decode() if isinstance(value, bytes) else value
