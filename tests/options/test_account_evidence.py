@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from ati_shared_sdk.common.options.account_evidence import (
-    BrokerAccountObservation, BrokerPositionEvidence, LifecycleEvidence, OrdersOwnershipEvidence,
+    BrokerAccountObservation, BrokerPositionEvidence, CashExecutionEvidence, LifecycleEvidence, OrdersOwnershipEvidence,
     OwnedLotEvidence, StockInventoryEvidence, StockPositionEvidence, account_key, normalize_position_cost, reconcile_account,
 )
 from ati_shared_sdk.common.options.canonical import digest
@@ -84,7 +84,7 @@ def test_native_stock_inventory_preserves_unknown_empty_and_signed_quantity(pair
         with pytest.raises(ValidationError,match='STOCK_INVENTORY_INVALID'):
             copy(empty,**values)
     with pytest.raises(ValidationError,match='STOCK_INVENTORY_INVALID'):
-        copy(observation,stock_inventory=copy(empty,source='ALPACA_POSITIONS').model_dump(mode='json'))
+        copy(observation,stock_inventory=copy(empty,provider_id='another-provider').model_dump(mode='json'))
 
 
 def test_external_inventory_is_not_auto_assigned(pair):
@@ -155,3 +155,27 @@ def test_lifecycle_revision_needs_exact_current_orders_allocation(pair):
     assert not reconcile_account(copy(observation, lifecycle_events=[event, revision]), owned).complete
     with pytest.raises(OptionDomainError, match="LIFECYCLE_REVISION_CONFLICT"):
         reconcile_account(copy(observation, lifecycle_events=[event, copy(event, cash_delta="1")]), owned)
+
+
+@pytest.mark.parametrize("environment", ["PAPER", "LIVE"])
+def test_normalized_account_facts_accept_new_provider_without_native_format_knowledge(pair, environment):
+    observation, _ = pair
+    provider = "provider-v3"
+    target = copy(observation.execution_target, broker=provider, environment=environment)
+    instrument = provider + ":opaque-equity-ref"
+    stock = StockPositionEvidence(instrument_id=instrument, symbol="QQQ", signed_quantity="-1.25", currency="USD",
+        raw_ref="a"*64, broker_as_of=observation.as_of, received_at=observation.received_at)
+    inventory = StockInventoryEvidence(source="native-stock-snapshot", provider_id=provider, positions=[stock],
+        complete=True, reason_codes=[], as_of=observation.as_of, received_at=observation.received_at, raw_ref="b"*64)
+    execution = CashExecutionEvidence(source="native-booked-execution", provider_id=provider, activity_id="full::activity-1",
+        execution_id="opaque-execution-1", broker_order_id="opaque-order-1", instrument_id=instrument, symbol="QQQ",
+        side="BUY", quantity="1", price="20", currency="USD", effective_at=observation.as_of,
+        activity_ref="c"*64, order_ref="d"*64)
+    actual = copy(observation, execution_target=target.model_dump(mode="json"),
+        cash_executions=[execution.model_dump(mode="json")], stock_inventory=inventory.model_dump(mode="json"))
+    assert actual.cash_executions[0].execution_id == "opaque-execution-1"
+    assert actual.stock_inventory.positions[0].signed_quantity == "-1.25"
+    with pytest.raises(ValidationError, match="EXPOSURE_FILLS_INVALID"):
+        copy(actual, cash_executions=[{**execution.model_dump(mode="json"), "provider_id":"wrong-provider"}])
+    with pytest.raises(ValidationError, match="STOCK_INVENTORY_INVALID"):
+        copy(actual, stock_inventory={**inventory.model_dump(mode="json"), "provider_id":"wrong-provider"})
