@@ -6,12 +6,17 @@ log from its own cursor, never infer an effect from this transport. Producers
 announce recovery on startup so a crash between SQL commit and notification
 is repaired from their durable logs. Transport failures retry delivery of the
 same hint, without periodically querying application state.
+
+Consumers MUST handle ('runtime.resync', '*') before filtering by their own
+topic/subject: replay their complete durable scope once. It indicates that a
+trimmed hint (or the initial empty stream) cannot prove which scope changed.
 """
 
 import asyncio
 import logging
 
 LOGGER = logging.getLogger(__name__)
+RESYNC_TOPIC = 'runtime.resync'
 
 
 class ChangeSignals:
@@ -70,11 +75,21 @@ class ChangeCursor:
         # BLOCK 0 is a server-side indefinite wait, not a timed empty read.
         pages = await client.xread({self.signals.key: self.position}, count=100, block=0)
         hints = []
+        previous = self.position
         for _, entries in pages:
             for position, fields in entries:
                 self.position = position
                 fields = {self._text(k): self._text(v) for k, v in fields.items()}
                 hints.append((fields['topic'], fields['subject']))
+        if hints:
+            # A slow consumer may have lost the only hint for its topic or
+            # subject when the shared stream was trimmed. Merely filtering
+            # the retained hints could strand durable financial work forever.
+            # Check only after a pushed batch; an idle XREAD stays blocked.
+            retained = [] if self._text(previous) == '0-0' else await client.xrange(
+                self.signals.key, min=previous, max=previous, count=1)
+            if not retained:
+                hints.insert(0, (RESYNC_TOPIC, '*'))
         return hints
 
     @staticmethod

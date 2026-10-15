@@ -47,6 +47,8 @@ async def test_idle_discovery_does_not_rebind_and_registry_changes_do():
         signals.queue.put_nowait([('service.registry', 'orders')])
         await until(lambda: len(updates) == 2)
         assert signals.opens == 1
+        signals.queue.put_nowait([('runtime.resync', '*')])
+        await until(lambda: len(updates) == 3)
     finally:
         bootstrap.stop()
         await asyncio.wait_for(worker, 1)
