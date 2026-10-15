@@ -42,20 +42,27 @@ class OptionAccountCapabilities(EvidenceModel):
     valid_until: str
     source_ref: Identifier
     readiness_reasons: list[str] = Field(max_length=100)
+    approval_authority: Literal["ACCOUNT_OBSERVATION", "ORDER_VALIDATION"] | None = None
+    trading_authority: Literal["ACCOUNT_OBSERVATION", "ORDER_VALIDATION"] | None = None
+    advisory_reasons: list[str] | None = Field(default=None, max_length=100)
+
+    @model_serializer(mode="wrap")
+    def legacy_wire(self, handler):
+        payload = handler(self)
+        for name in ("approval_authority", "trading_authority", "advisory_reasons"):
+            if getattr(self, name) is None:
+                payload.pop(name, None)
+        return payload
 
     @property
     def broker_decides_approval(self) -> bool:
-        """IB does not expose option approval through TWS account reads.
-
-        Preserve UNKNOWN in evidence; the broker accepts or rejects the order.
-        This does not certify the adapter, structure, data or risk limits.
-        """
-        return self.execution_target.broker == "IBKR" and self.approval_status == "UNKNOWN"
+        """Adapter declares when formal native order validation owns approval."""
+        return self.approval_authority == "ORDER_VALIDATION" and self.approval_status == "UNKNOWN"
 
     @property
     def trading_permission_available(self) -> bool:
         return self.trading_entitlement == "ALLOWED" or (
-            self.execution_target.broker == "IBKR" and self.trading_entitlement == "UNKNOWN")
+            self.trading_authority == "ORDER_VALIDATION" and self.trading_entitlement == "UNKNOWN")
 
     def permits_structure(self, structure: str) -> bool:
         from .semantics import SUPPORTED_STRUCTURES
@@ -360,10 +367,13 @@ class BrokerAccountObservation(EvidenceModel):
     cash_executions: list[CashExecutionEvidence] = Field(default_factory=list, max_length=10000)
     stock_inventory: StockInventoryEvidence | None = None
     position_cost_required: bool = True
+    advisory_quality_reasons: list[str] | None = Field(default=None, max_length=1000)
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        if self.advisory_quality_reasons is None:
+            wire.pop("advisory_quality_reasons", None)
         if self.position_cost_required:
             wire.pop('position_cost_required', None)
         if self.stock_inventory is None:
@@ -446,14 +456,7 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     require(all(utc_datetime(value) <= now for value in
                 (observation.received_at, ownership.as_of, capabilities.snapshot_at)),
             "TIME_INVALID", "Account evidence is in the future.")
-    reasons = set(capabilities.readiness_reasons)
-    if capabilities.broker_decides_approval:
-        reasons.discard("IB_OPTION_APPROVAL_UNOBSERVED")
-    # Quotes are checked from their actual response on the order path; a
-    # separate entitlement observation or historical activity capability is
-    # not current account/position reconciliation.
-    reasons.difference_update({"LIFECYCLE_SOURCE_UNVERIFIED", "LIFECYCLE_NOT_CERTIFIED",
-        "LIVE_DATA_ENTITLEMENT_UNOBSERVED", "OPRA_ENTITLEMENT_UNOBSERVED"})
+    reasons = set(capabilities.readiness_reasons) - set(capabilities.advisory_reasons or [])
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
     if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
@@ -485,9 +488,7 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
         lots.setdefault(lot.contract_id, []).append(lot)
     # Broker carrying-cost metadata is display information. Unknown units do
     # not invalidate reconciled quantities or prevent a reduce-only exit.
-    reasons = set(observation.quality_reasons)
-    if not observation.position_cost_required:
-        reasons.discard("IB_POSITION_COST_UNIT_UNVERIFIED")
+    reasons = set(observation.quality_reasons) - set(observation.advisory_quality_reasons or [])
     reasons.update(ownership.quality_reasons)
     for complete, reason in ((observation.positions_complete, "POSITIONS_INCOMPLETE"),
                             (observation.orders_complete, "ORDERS_INCOMPLETE"),
