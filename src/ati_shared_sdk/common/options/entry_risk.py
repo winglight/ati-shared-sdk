@@ -15,6 +15,8 @@ from .contract import content_hash
 from .economics import expiry_risk, portfolio_greeks, quote_value
 from .errors import require
 from .market import OptionMarketEvidence
+from .schedule import entry_day, entry_window
+from .underlying_market import UnderlyingSnapshot, protective_underlying_price
 from .market_calendar import OptionMarketCalendarEvidence
 from .models import ExecutionTarget, OptionExecutionSpec
 from .reprice import OptionEntryReplacementTerms
@@ -69,10 +71,12 @@ class OptionEntryRequest(EvidenceModel):
     replacement: OptionEntryReplacementTerms | None = None
     model_policy: OptionModelEntryPolicy | None = None
     assessment_phase: Literal["ENTRY","PLAN_REVIEW"] = "ENTRY"
+    entry_expires_at: str | None = None
 
     @model_serializer(mode="wrap")
     def preserve_initial_entry(self, handler):
         wire = handler(self)
+        if self.entry_expires_at is None: wire.pop("entry_expires_at", None)
         if self.replacement is None:
             wire.pop("replacement", None)
         if self.model_policy is None:
@@ -86,6 +90,10 @@ class OptionEntryRequest(EvidenceModel):
         require(self.context == self.spec.execution_target, "EXECUTION_TARGET_CHANGED", "Entry request differs from the confirmed plan.")
         require((self.spec.algorithm_versions.entry==MODEL_ENTRY_VERSION)==(self.model_policy is not None),
             "MODEL_POLICY_REQUIRED","The model entry algorithm requires its exact frozen companion policy.")
+        if self.entry_expires_at:
+            expiry = utc_datetime(self.entry_expires_at)
+            start, end = entry_window(self.spec, entry_day(self.spec, expiry - timedelta(microseconds=1)))
+            require(start < expiry <= end, 'ENTRY_WINDOW_CLOSED', 'Monitoring expiry may only shorten the confirmed window.')
         # Any limit-price plan can be confirmed before its entry price is hit.
         # Actual preparation remains restricted to the ENTRY phase.
         if self.model_policy is not None:
@@ -108,16 +116,22 @@ class OptionEntryMetrics(EvidenceModel):
     theta_cash_per_day: str
 
 
-def entry_evidence_expiry(request, account, market, calendar, policy, model=None):
+def entry_evidence_expiry(request, account, market, calendar, policy, model=None, underlying=None):
     spec = request.spec
     quote_age = timedelta(milliseconds=spec.entry_policy.max_quote_age_ms)
     account_age = timedelta(milliseconds=min(5000, spec.risk_policy.account_snapshot_max_age_ms))
     limits = [utc_datetime(market.expires_at), utc_datetime(calendar.expires_at), utc_datetime(policy.expires_at),
-        utc_datetime(spec.entry_policy.entry_deadline), utc_datetime(calendar.entry_deadline),
+        entry_window(spec, calendar.query.trade_date)[1], utc_datetime(calendar.entry_deadline),
         utc_datetime(account.capabilities.valid_until),
         *(utc_datetime(value) + account_age for value in (account.observation.as_of, account.ownership.as_of,
             *(position.broker_as_of for position in account.observation.positions))),
         *(utc_datetime(value) + quote_age for quote in market.quotes for value in (quote.as_of, quote.greeks_as_of) if value is not None)]
+    if spec.valuation_scenario and spec.valuation_scenario.opinion_enabled:
+        limits.append(utc_datetime(spec.valuation_scenario.target_at))
+    if underlying is not None:
+        limits.append(utc_datetime(underlying.as_of) + quote_age)
+    if request.entry_expires_at:
+        limits.append(utc_datetime(request.entry_expires_at))
     if policy.method == "BROKER_WHAT_IF":
         limits.append(utc_datetime(policy.as_of) + timedelta(seconds=5))
     if model is not None:
@@ -128,8 +142,10 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
     return min(limits)
 
 
-def assess_entry(request, account, market, calendar, policy, *, now, model=None):
+def assess_entry(request, account, market, calendar, policy, *, now, model=None, underlying=None):
     spec, target = request.spec, request.context
+    if spec.valuation_scenario and spec.valuation_scenario.opinion_enabled:
+        require(now < utc_datetime(spec.valuation_scenario.target_at), 'TARGET_EXPIRED', 'The fixed opinion target has expired; reconfirm a new plan.')
     plan_hash = content_hash("OptionExecutionSpec", spec.model_dump(mode="json"))
     require(policy.context == target and policy.plan_hash == plan_hash
             and utc_datetime(policy.as_of) <= now < utc_datetime(policy.expires_at),
@@ -149,20 +165,32 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
     require(family in SUPPORTED_STRUCTURES and account.capabilities.permits_structure(family),
             "ACCOUNT_PERMISSION_DENIED", "The broker reports that this supported structure is not permitted.")
     require(calendar.query.context == target and calendar.query.legs == spec.legs and calendar.query.bindings == spec.bindings
-            and calendar.query.trade_date == spec.entry_policy.trade_date and not calendar.reason_codes
+            and (entry_day(spec, now, review=True) <= calendar.query.trade_date <= spec.entry_policy.schedule.valid_to if request.assessment_phase == "PLAN_REVIEW" and spec.entry_policy.schedule else calendar.query.trade_date == entry_day(spec, now)) and not calendar.reason_codes
             and now < utc_datetime(calendar.expires_at) and calendar.due_at is not None and calendar.entry_deadline is not None,
             "CALENDAR_UNAVAILABLE", "The exact trading day's current calendar is required.")
-    require(utc_datetime(spec.entry_policy.valid_from) <= now < min(utc_datetime(spec.entry_policy.entry_deadline), utc_datetime(calendar.entry_deadline))
-            and utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at)
-            and all(utc_datetime(row["session_open_at"]) <= now < utc_datetime(row["broker_entry_cutoff_at"])
-                    for row in calendar.calendar["sessions"]),
-            "ENTRY_WINDOW_CLOSED", "The plan exceeds the current entry or closing deadline.")
+    start, end = entry_window(spec, calendar.query.trade_date)
+    end = min(end, utc_datetime(calendar.entry_deadline))
+    if request.entry_expires_at: end = min(end, utc_datetime(request.entry_expires_at))
+    if spec.entry_policy.schedule is not None:
+        end = min(end, *(utc_datetime(row['session_close_at']) - timedelta(minutes=spec.entry_policy.schedule.day_stop_minutes)
+            for row in calendar.calendar['sessions']))
+    review = request.assessment_phase == 'PLAN_REVIEW' and spec.entry_policy.schedule is not None
+    require(start < end and now < end and (review or start <= now)
+            and (spec.entry_policy.schedule is not None or utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at))
+            and (review or all(utc_datetime(row['session_open_at']) <= now < utc_datetime(row['broker_entry_cutoff_at'])
+                    for row in calendar.calendar['sessions'])),
+            'ENTRY_WINDOW_CLOSED', 'The plan exceeds the current entry or closing deadline.')
     require(market.query.context == target and market.query.legs == spec.legs and market.query.bindings == spec.bindings
             and market.query.purpose == "ENTRY" and market.executable and execution_status_available(market.capability_status, target)
             and now < utc_datetime(market.expires_at), "ENTRY_QUOTE_INVALID", "A current executable ENTRY snapshot is required.")
     quoted = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY", max_age_ms=spec.entry_policy.max_quote_age_ms,
         max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}))
     require(quoted.value is not None and not quoted.reasons, "ENTRY_QUOTE_INVALID", "Entry prices are not executable.")
+    if spec.entry_policy.underlying_trigger is not None:
+        spot = decimal_value(protective_underlying_price(underlying, spec, market, now))
+        trigger = spec.entry_policy.underlying_trigger
+        crossed = spot <= decimal_value(trigger.level) if trigger.direction == 'AT_OR_BELOW' else spot >= decimal_value(trigger.level)
+        require(request.assessment_phase == 'PLAN_REVIEW' or crossed, 'ENTRY_UNDERLYING_TRIGGER_NOT_MET', 'Underlying entry condition is not met.')
     terms = request.replacement
     require((request.model_policy is None)==(model is None),"MODEL_INPUT_MISSING",
         "Model entries need independently sourced inputs and a calculation.")
@@ -185,7 +213,7 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None)
                     "PRICE_POLICY_EXCEEDED", "Replacement assessment must cover the whole confirmed round and original bounds.")
     # A fixed LMT order may rest below the current offer. IB enforces its
     # limit; the offer is a pricing reference rather than an entry permission.
-    require(request.assessment_phase=="PLAN_REVIEW" or request.model_policy is None or quoted.value <= price,
+    require(request.assessment_phase=="PLAN_REVIEW" or (request.model_policy is None and spec.valuation_scenario is None) or quoted.value <= price,
         "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the model entry threshold.")
     require(market.execution_shape is not None, "NATIVE_OPERATION_UNAVAILABLE", "Entry needs supported native routing evidence.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
@@ -242,10 +270,12 @@ class OptionEntryEvidence(EvidenceModel):
     expires_at: str
     evidence_hash: Hash
     model: OptionModelEntryEvidence | None = None
+    underlying: UnderlyingSnapshot | None = None
 
     @model_serializer(mode="wrap")
     def preserve_quote_entry(self, handler):
         wire=handler(self)
+        if self.underlying is None: wire.pop("underlying", None)
         if self.model is None:
             wire.pop("model",None)
         return wire
@@ -253,9 +283,9 @@ class OptionEntryEvidence(EvidenceModel):
     @model_validator(mode="after")
     def verify(self):
         now = utc_datetime(self.evaluated_at)
-        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model),
+        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model,underlying=self.underlying),
                 "EXPOSURE_ESTIMATE_INVALID", "Entry calculations differ from their retained inputs.")
-        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy,self.model)
+        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy,self.model,self.underlying)
         require(now < utc_datetime(self.expires_at) <= expiry, "EXPOSURE_ESTIMATE_EXPIRED", "Risk evidence validity was extended.")
         require(self.evidence_hash == digest(self.model_dump(mode="json", exclude={"evidence_hash"})),
                 "CONTENT_HASH_CONFLICT", "Risk evidence contents changed.")
