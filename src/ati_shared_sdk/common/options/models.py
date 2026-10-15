@@ -33,7 +33,7 @@ class EconomicLeg(OptionModel):
 class ExecutionTarget(OptionModel):
     _definition: ClassVar[str | None] = 'ExecutionTarget'
     account_id: str
-    broker: Literal['ALPACA', 'IBKR']
+    broker: str
     environment: Literal['PAPER', 'LIVE']
     profile_id: str
     expected_generation: int
@@ -43,7 +43,7 @@ class ContractBinding(OptionModel):
     _definition: ClassVar[str | None] = 'ContractBinding'
     leg_id: str
     contract_id: str
-    broker: Literal['ALPACA', 'IBKR']
+    broker: str
     environment: Literal['PAPER', 'LIVE']
     profile_id: str
     generation: int
@@ -65,7 +65,7 @@ class Quote(OptionModel):
     ask_size: int | None
     as_of: str
     received_at: str
-    provider: Literal['ALPACA', 'IBKR', 'SYNTHETIC']
+    provider: str
     feed: str
     quality: Literal['EXECUTABLE', 'RESEARCH_ONLY', 'STALE', 'MISSING', 'CROSSED']
     delta: str | None
@@ -332,7 +332,7 @@ class Fill(OptionModel):
     price: str
     multiplier: int
     effective_at: str
-    source: Literal['SYNTHETIC', 'ALPACA', 'IBKR']
+    source: str
     is_bust: bool
 
 

@@ -91,7 +91,7 @@ def sample_projection(event, selection):
     for fill in details.actual_fills:
         leg = legs.get(fill.leg_id)
         require(leg is not None and (fill.contract_id, fill.multiplier) == (leg.contract.contract_id, leg.contract.multiplier)
-                and fill.source in {"ALPACA", "IBKR"}, "SAMPLE_FILL_MISMATCH", "Fill must match a frozen leg and native broker source.")
+                and fill.source != "SYNTHETIC", "SAMPLE_FILL_MISMATCH", "Fill must match a frozen leg and native broker source.")
         action = "OPEN" if (fill.side == "BUY") == (leg.ratio > 0) else "CLOSE"
         require(actions.setdefault(fill.order_group_id, action) == action,
                 "SAMPLE_GROUP_MISMATCH", "An order group cannot mix opening and closing directions.")
