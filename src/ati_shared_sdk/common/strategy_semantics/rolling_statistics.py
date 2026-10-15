@@ -10,6 +10,29 @@ from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import numpy as np
+
+
+def _finite_builtin_values(values: Sequence[float | None]) -> list[float | None] | None:
+    """Normalize only inert builtins; unusual inputs retain the scalar semantics."""
+    if type(values) not in (list, tuple):
+        return None
+    normalized: list[float | None] = []
+    for value in values:
+        if value is None:
+            normalized.append(None)
+            continue
+        if type(value) not in (int, float, bool):
+            return None
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(number):
+            return None
+        normalized.append(number)
+    return normalized
+
 
 def rolling_statistic(
     values: Sequence[float | None],
@@ -37,6 +60,30 @@ def rolling_stddev(values: Sequence[float | None], *, window: int, minimum_perio
         mean = math.fsum(sample) / len(sample)
         return math.sqrt(math.fsum((value - mean) ** 2 for value in sample) / len(sample))
 
+    if (type(window) is int and window >= 1 and type(minimum_periods) is int
+            and 1 <= minimum_periods <= window and type(include_current) is bool):
+        normalized = _finite_builtin_values(values)
+        if normalized is not None:
+            # Keep the exact fsum/squared-deviation calculation, including its
+            # operation order. Only repeated conversion/filtering is removed.
+            complete = None not in normalized
+            missing = 0
+            result: list[float | None] = []
+            for index in range(len(normalized)):
+                end = index + 1 if include_current else index
+                if not complete:
+                    if end:
+                        missing += normalized[end - 1] is None
+                    if end > window:
+                        missing -= normalized[end - window - 1] is None
+                if min(end, window) - missing < minimum_periods:
+                    result.append(None)
+                    continue
+                sample = normalized[max(0, end - window):end]
+                if missing:
+                    sample = [value for value in sample if value is not None]
+                result.append(float(_std(sample)))
+            return result
     return rolling_statistic(values, window=window, minimum_periods=minimum_periods, include_current=include_current, statistic=_std)
 
 
@@ -95,6 +142,31 @@ def session_time_quantile(
     session_timezone: str,
     bucket_minutes: int,
 ) -> list[float | None]:
+    fast_result = _try_session_time_quantile(
+        values, rows, sessions=sessions, minimum_periods=minimum_periods,
+        include_current=include_current, quantile=quantile,
+        session_timezone=session_timezone, bucket_minutes=bucket_minutes,
+    )
+    if fast_result is not None:
+        return fast_result
+    return _session_time_quantile_scalar(
+        values, rows, sessions=sessions, minimum_periods=minimum_periods,
+        include_current=include_current, quantile=quantile,
+        session_timezone=session_timezone, bucket_minutes=bucket_minutes,
+    )
+
+
+def _session_time_quantile_scalar(
+    values: Sequence[float | None],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    sessions: int,
+    minimum_periods: int,
+    include_current: bool,
+    quantile: float,
+    session_timezone: str,
+    bucket_minutes: int,
+) -> list[float | None]:
     timezone = ZoneInfo(session_timezone)
     history: dict[int, list[tuple[str, float]]] = defaultdict(list)
     result: list[float | None] = []
@@ -109,6 +181,103 @@ def session_time_quantile(
         result.append(quantile_linear(sample, quantile) if len(sample) >= minimum_periods else None)
         if not include_current and value is not None:
             _upsert_session(history[bucket], session, float(value))
+    return result
+
+
+def _try_session_time_quantile(
+    values: Sequence[float | None],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    sessions: int,
+    minimum_periods: int,
+    include_current: bool,
+    quantile: float,
+    session_timezone: str,
+    bucket_minutes: int,
+) -> list[float | None] | None:
+    # Do not change direct callers' coercion, exception, mutation or duplicate
+    # upsert behavior. These guards precede all timestamp parsing / computation.
+    if not (type(sessions) is int and sessions >= 1
+            and type(minimum_periods) is int and 1 <= minimum_periods <= sessions
+            and type(include_current) is bool and type(quantile) in (int, float)
+            and 0.0 <= quantile <= 1.0 and type(session_timezone) is str
+            and type(bucket_minutes) is int and bucket_minutes >= 1
+            and 1440 % bucket_minutes == 0
+            and type(rows) in (list, tuple) and type(values) in (list, tuple)
+            and len(values) == len(rows)):
+        return None
+    normalized = _finite_builtin_values(values)
+    if normalized is None:
+        return None
+    # Python's stable ordering of differently signed zeros must be preserved.
+    # Keep this uncommon case on the authoritative scalar path.
+    if any(value == 0.0 and math.copysign(1.0, value) < 0.0
+           for value in normalized if value is not None):
+        return None
+    timezone = ZoneInfo(session_timezone)
+    groups: dict[int, list[int]] = defaultdict(list)
+    seen: set[tuple[str, int]] = set()
+    for index, row in enumerate(rows):
+        if type(row) is not dict or any(type(key) is not str for key in row):
+            return None
+        token = None
+        for field in ("eventTime", "end", "timestamp"):
+            token = row.get(field)
+            if token is not None and type(token) is not str:
+                return None
+            if token:
+                break
+        timestamp = _parse_timestamp(token, index=index)
+        local = timestamp.astimezone(timezone)
+        bucket = (local.hour * 60 + local.minute) // bucket_minutes
+        key = (local.date().isoformat(), bucket)
+        if key in seen:
+            return None
+        seen.add(key)
+        groups[bucket].append(index)
+
+    result: list[float | None] = [None] * len(values)
+    for indices in groups.values():
+        sample_values: list[float] = []
+        ends: list[int] = []
+        for index in indices:
+            value = normalized[index]
+            if include_current and value is not None:
+                sample_values.append(value)
+            ends.append(len(sample_values))
+            if not include_current and value is not None:
+                sample_values.append(value)
+        if len(sample_values) < minimum_periods:
+            continue
+
+        width = min(sessions, len(sample_values))
+        padded = np.empty(len(sample_values) + width - 1, dtype=np.float64)
+        padded[:width - 1] = np.nan
+        padded[width - 1:] = sample_values
+        windows = np.lib.stride_tricks.sliding_window_view(padded, width)
+        # Warmup windows have no output and need no sorting/interpolation.
+        quantiles: list[float | None] = [None] * (minimum_periods - 1)
+        # Bound sorting scratch space independently of session/bucket sizes.
+        batch_size = max(1, 262144 // width)
+        with np.errstate(all="ignore"):
+            for start in range(minimum_periods - 1, len(sample_values), batch_size):
+                stop = min(start + batch_size, len(sample_values))
+                ordered = np.sort(windows[start:stop], axis=1, kind="stable")
+                counts = np.minimum(np.arange(start + 1, stop + 1), width)
+                positions = (counts - 1) * float(quantile)
+                lower = np.floor(positions).astype(np.intp)
+                upper = np.ceil(positions).astype(np.intp)
+                weights = positions - lower
+                row_indices = np.arange(stop - start)
+                lows = ordered[row_indices, lower]
+                highs = ordered[row_indices, upper]
+                # Deliberately match quantile_linear's separate multiply/add,
+                # rather than np.quantile's different interpolation formula.
+                interpolated = lows * (1.0 - weights) + highs * weights
+                quantiles.extend(np.where(lower == upper, lows, interpolated).tolist())
+        for index, end in zip(indices, ends, strict=True):
+            if end >= minimum_periods:
+                result[index] = quantiles[end - 1]
     return result
 
 
