@@ -15,9 +15,11 @@ from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .economics import split_inventory
 from .economics import quote_value, signed_net
 from .exit_evaluator import ExitState, evaluate_exit
+from .underlying_market import UnderlyingSnapshot
 from .market import OptionMarketEvidence
+from .schedule import within_entry_window
 from .errors import OptionDomainError, require
-from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, OptionOrderGroupCommand, OrderGroup, ProtectionSession
+from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, OptionOrderGroupCommand, OrderGroup, ProtectionSession, OptionExitPolicy
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
@@ -31,6 +33,14 @@ class ProtectionCommand(EvidenceModel):
 
 
 class ProtectionTighten(ProtectionCommand):
+    exit_policy: OptionExitPolicy | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_wire(self, handler):
+        wire = handler(self)
+        if self.exit_policy is None: wire.pop("exit_policy", None)
+        return wire
+
     new_stop_value: str
     reason: Identifier
 
@@ -38,6 +48,10 @@ class ProtectionTighten(ProtectionCommand):
     @classmethod
     def exact_stop(cls, value):
         return decimal_string(decimal_value(value))
+
+
+class ProtectionCarryApproval(ProtectionCommand):
+    review_hash: Hash
 
 
 class ProtectionCloseRequest(ProtectionCommand):
@@ -340,6 +354,13 @@ class ProtectionDetails(EvidenceModel):
     market_evidence: OptionMarketEvidence | None = None
     last_evaluation: ProtectionEvaluation | None = None
     trailing_active: bool = False
+    leg_stops: dict[str, str] = Field(default_factory=dict)
+    underlying_stop: str | None = None
+    underlying_evidence: UnderlyingSnapshot | None = None
+    exit_policy_override: OptionExitPolicy | None = None
+    effective_due_at: str | None = None
+    overnight_review: dict | None = None
+    overnight_approval: dict | None = None
     close_authorization: ProtectionCloseAuthorization | None = None
     entry_authorization: ProtectionEntryAuthorization | None = None
     terminal_receipt: ProtectionTerminalReceipt | None = None
@@ -350,6 +371,8 @@ class ProtectionDetails(EvidenceModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        for key in ('leg_stops', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at', 'overnight_review', 'overnight_approval'):
+            if not wire.get(key): wire.pop(key, None)
         if self.entry_authorization is None:
             wire.pop("entry_authorization", None)
         if self.terminal_receipt is None:
@@ -385,7 +408,7 @@ def opening_premium(spec, orders):
         return decimal_string(signed_net(spec.legs, prices))
 
 
-def evaluate_protection(details, market, *, now, global_halt=False):
+def evaluate_protection(details, market, *, now, global_halt=False, underlying=None):
     spec, state = details.spec, details.session
     value, reasons = None, []
     if market is not None:
@@ -420,18 +443,32 @@ def evaluate_protection(details, market, *, now, global_halt=False):
         value = None
         reasons.append("NO_MATCHED_EXPOSURE")
     exit_state = ExitState(decimal_value(state.effective_stop_value),
-        decimal_value(state.highwater_value) if state.highwater_value is not None else None, details.trailing_active)
+        decimal_value(state.highwater_value) if state.highwater_value is not None else None, details.trailing_active,
+        {key: decimal_value(value) for key, value in details.leg_stops.items()},
+        decimal_value(details.underlying_stop) if details.underlying_stop is not None else None)
     # Missing actual entry premium only suspends trailing advancement, not a
     # confirmed static stop, take-profit, deadline or manual/emergency close.
-    policy = spec.exit_policy
-    if policy.trailing_enabled and premium is None:
+    policy = details.exit_policy_override or spec.exit_policy
+    if details.effective_due_at:
+        policy = OptionExitPolicy.model_validate({**policy.model_dump(mode='json'), 'due_at': details.effective_due_at})
+    spot = None
+    if policy.rule and policy.rule.mode == 'trailSpot' and value is not None:
+        try:
+            from .underlying_market import protective_underlying_price
+            spot = protective_underlying_price(underlying, spec, market, now)
+        except OptionDomainError as exc:
+            reasons.append(exc.code)
+    if policy.trailing_enabled and premium is None and policy.rule is None:
         reasons.append("ENTRY_PREMIUM_UNKNOWN")
         policy = type(policy).model_validate({**policy.model_dump(mode="json"), "trailing_enabled": False,
             "trailing_activation_profit": None, "trailing_distance": None})
     decision = evaluate_exit(policy, exit_state, now=now, liquidation_value=value,
         actual_entry_signed_premium=premium, residual_exposure=residual,
         emergency_reason="GLOBAL_HALT" if global_halt else None,
-        manual_close=details.close_reason == "USER")
+        manual_close=details.close_reason == "USER",
+        leg_quotes={leg.leg_id: {'bid': quote.bid, 'ask': quote.ask} for leg in spec.legs for quote in market.quotes
+            if quote.contract_id == leg.contract.contract_id} if value is not None else None,
+        underlying_price=spot)
     return decision, value, premium, sorted(set(reasons))
 
 
@@ -489,7 +526,7 @@ def reconcile_protection(details, orders, account, *, now):
     elif unresolved:
         status = "RECOVERING"
     elif (not nonzero and details.active_close_intent_id is None
-            and now < utc_datetime(spec.entry_policy.entry_deadline)
+            and within_entry_window(spec, now)
             and any(item.order_group.action == "OPEN" and item.reprice_request is not None for item in orders.groups)):
         status = "PREPARED"
     elif not nonzero and (orders.lots or any(leg.signed_contracts for leg in state.actual_legs)
@@ -559,6 +596,12 @@ class OptionProtectionClient(OptionServiceHttpClient):
 
     async def get(self, session_id: str, target: ExecutionTarget) -> ProtectionDetails:
         return await self._read(session_id, ExecutionTarget.model_validate(target.model_dump(mode="json")))
+
+    async def review_overnight(self, session_id, context):
+        return await self._read(session_id, context, 'overnight-review', context)
+
+    async def approve_overnight(self, session_id, request):
+        return await self._read(session_id, request.context, 'overnight-approval', request)
 
     async def tighten(self, session_id: str, request: ProtectionTighten) -> ProtectionDetails:
         checked = ProtectionTighten.model_validate(request.model_dump(mode="json"))
