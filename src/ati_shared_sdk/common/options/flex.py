@@ -38,7 +38,6 @@ class FlexStatementImport(EvidenceModel):
 
     @model_validator(mode="after")
     def validate_file(self):
-        require(self.context.broker == "IBKR", "FLEX_BROKER_INVALID", "Flex imports require an IB account.")
         self.raw_bytes()
         return self
 
@@ -74,9 +73,9 @@ class FlexCoverageQuery(EvidenceModel):
     @model_validator(mode="after")
     def bounded(self):
         start, end = date.fromisoformat(self.from_date), date.fromisoformat(self.to_date)
-        require(self.context.broker == "IBKR" and start.isoformat() == self.from_date and
+        require(start.isoformat() == self.from_date and
                 end.isoformat() == self.to_date and 0 <= (end - start).days <= 365,
-                "FLEX_COVERAGE_INVALID", "Use an IB account and at most 366 native report dates.")
+                "FLEX_COVERAGE_INVALID", "Use a scoped account and at most 366 native report dates.")
         return self
 
 
