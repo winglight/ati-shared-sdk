@@ -1,6 +1,8 @@
 import pytest
+from contextlib import asynccontextmanager
 
 from ati_shared_sdk.database.engine import AsyncSession
+from ati_shared_sdk.database import engine as database_engine
 
 
 class Transaction:
@@ -58,3 +60,35 @@ async def test_async_notification_failure_does_not_relabel_committed_effect():
     async with AsyncSession(transaction) as session:
         session.after_commit(notify)
     assert transaction.operations == ['commit', 'close']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rollback', [False, True])
+async def test_engine_transaction_notifies_only_after_outer_commit(monkeypatch, rollback):
+    transaction = Transaction()
+    class Engine:
+        @asynccontextmanager
+        async def begin(self):
+            try:
+                yield object()
+            except ValueError:
+                transaction.operations.append('outer rollback')
+                raise
+            else:
+                transaction.operations.append('outer commit')
+    monkeypatch.setattr(database_engine, 'SQLAlchemyAsyncSession', lambda **kwargs: transaction)
+    engine = database_engine.AsyncEngine(Engine())
+    async def execute():
+        async with engine.begin() as session:
+            session.after_commit(lambda: transaction.operations.append('notification'))
+            await session.commit()
+            assert transaction.operations == ['commit']
+            if rollback:
+                raise ValueError('reject outer transaction')
+    if rollback:
+        with pytest.raises(ValueError):
+            await execute()
+        assert transaction.operations == ['commit', 'close', 'outer rollback']
+    else:
+        await execute()
+        assert transaction.operations == ['commit', 'close', 'outer commit', 'notification']

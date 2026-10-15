@@ -88,10 +88,11 @@ if SQLALCHEMY_AVAILABLE:
 
 
     class AsyncSession:
-        def __init__(self, session: SQLAlchemyAsyncSession):
+        def __init__(self, session: SQLAlchemyAsyncSession, *, defer_notifications=False):
             self._session = session
             self._transaction_finalized = False
             self._commit_callbacks = []
+            self._defer_notifications = defer_notifications
 
         def after_commit(self, callback):
             """Schedule a notification only after this transaction commits.
@@ -148,7 +149,10 @@ if SQLALCHEMY_AVAILABLE:
 
         async def commit(self):
             await self._session.commit()
-            await self._committed()
+            # A session bound by engine.begin() does not own that connection's
+            # outer transaction. Session.commit() alone cannot publish it.
+            if not self._defer_notifications:
+                await self._committed()
 
         async def rollback(self):
             await self._session.rollback()
@@ -162,9 +166,19 @@ if SQLALCHEMY_AVAILABLE:
 
         @asynccontextmanager
         async def begin(self):
-            async with self._engine.begin() as conn:
-                session = AsyncSession(SQLAlchemyAsyncSession(bind=conn))
-                yield session
+            session = None
+            try:
+                async with self._engine.begin() as conn:
+                    session = AsyncSession(SQLAlchemyAsyncSession(bind=conn), defer_notifications=True)
+                    try:
+                        yield session
+                    finally:
+                        await session._session.close()
+                if not session._transaction_finalized:
+                    await session._committed()
+            finally:
+                if session is not None:
+                    session._commit_callbacks.clear()
 
         def session_factory(self):
             def _session_factory():
