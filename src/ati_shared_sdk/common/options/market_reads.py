@@ -13,11 +13,11 @@ from .errors import OptionDomainError, require
 from .models import ExecutionTarget
 
 
-def select_option_feed(capabilities, requested=None):
+def select_option_feed(capabilities, requested=None, *, history=False):
     """The adapter owns feed names and the default for its environment."""
     values = capabilities if isinstance(capabilities, dict) else dataclass_to_payload(capabilities)
-    feeds = values.get("feeds", [])
-    selected = requested or values.get("default_feed")
+    feeds = values.get("history_feeds" if history else "feeds", [])
+    selected = requested or values.get("default_history_feed" if history else "default_feed")
     if selected is None and len(feeds) == 1:
         selected = feeds[0]
     require(selected is not None, "OPTION_FEED_REQUIRED", "Adapter must declare a default feed or the caller must choose one explicitly.")
