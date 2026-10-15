@@ -59,6 +59,17 @@ class AlpacaExecutionOrigin(EvidenceModel):
     order_id: Reference
     native_contract_id: Reference
     local_symbol: Reference
+    provider_id: Reference | None = None
+    order_namespace: Reference | None = None
+    match_candidate: Reference | None = None
+
+    @model_serializer(mode="wrap")
+    def legacy_wire(self, handler):
+        payload = handler(self)
+        for name in ("provider_id","order_namespace","match_candidate"):
+            if getattr(self,name) is None:
+                payload.pop(name,None)
+        return payload
 
     @field_validator("order_id", "native_contract_id")
     @classmethod
