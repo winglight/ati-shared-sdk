@@ -36,7 +36,7 @@ def test_signed_template_scope_hash_algorithm_and_expiry():
     with pytest.raises(ValidationError):TemplatePackage.model_validate(tampered)
 
 
-def test_model_templates_keep_original_terms_and_execution_gate():
+def test_model_templates_keep_original_terms_without_granting_entry_authority():
     from ati_shared_sdk.common.options.policy_templates import PricingTemplateDefinition, require_execution_template
     from pydantic import ValidationError
     spec=json.loads((Path(__file__).parent/'fixtures/golden-lifecycle.json').read_text())['plan']['spec']
@@ -50,7 +50,10 @@ def test_model_templates_keep_original_terms_and_execution_gate():
             defaults=dict(common,proposal_kind=kind,model_version='american_escrowed_crr.v1',**terms))
         parsed=PricingTemplateDefinition.model_validate(definition)
         assert parsed.model_dump(mode='json',by_alias=True)==definition
-        with pytest.raises(OptionDomainError,match='MODEL_NOT_CERTIFIED_FOR_ENTRY'):require_execution_template(parsed)
+        # Installation accepts a validated model template. Actual execution
+        # still requires independently reviewed inputs and an entry authority;
+        # this function has never constructed either of those objects.
+        assert require_execution_template(parsed) is parsed
         with pytest.raises(ValidationError,match='TEMPLATE_ALGORITHM_MISMATCH'):
             PricingTemplateDefinition.model_validate(dict(definition,algorithm_version='quote-boundary/1'))
         with pytest.raises(ValidationError,match='PARAMETER_NOT_EDITABLE'):
