@@ -54,8 +54,8 @@ class BrokerCorrelation(EvidenceModel):
         return self
 
 
-class AlpacaExecutionOrigin(EvidenceModel):
-    source: Literal["ALPACA_TRADE_UPDATES", "ALPACA_ACTIVITY_FILL"]
+class NativeExecutionOrigin(EvidenceModel):
+    source: Reference
     order_id: Reference
     native_contract_id: Reference
     local_symbol: Reference
@@ -71,13 +71,6 @@ class AlpacaExecutionOrigin(EvidenceModel):
                 payload.pop(name,None)
         return payload
 
-    @field_validator("order_id", "native_contract_id")
-    @classmethod
-    def canonical_uuid(cls, value):
-        from uuid import UUID
-        require(str(UUID(value)) == value, "EXECUTION_ALIAS_INVALID", "Native identity must be a canonical UUID.")
-        return value
-
 
 class LegExecutionFact(EvidenceModel):
     kind: Literal["EXECUTION"]
@@ -92,7 +85,7 @@ class LegExecutionFact(EvidenceModel):
     multiplier: Positive
     effective_at: str
     is_bust: bool
-    native_evidence: AlpacaExecutionOrigin | None = None
+    native_evidence: NativeExecutionOrigin | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
@@ -115,8 +108,9 @@ class LegExecutionFact(EvidenceModel):
         require((self.contracts is None) == (self.price is None) and (self.is_bust or self.contracts is not None),
                 "EXECUTION_EVIDENCE_REQUIRED", "A fill needs quantity and premium; a bust may reference prior execution evidence.")
         require(self.native_evidence is None or (self.revision == 1 and not self.is_bust and
-            self.correlation.broker_order_id == self.native_evidence.order_id and self.correlation.broker_order_session_key == "ALPACA_ORDER_UUID"),
-            "EXECUTION_ALIAS_INVALID", "Original Alpaca execution evidence requires its exact order namespace and first revision.")
+            self.correlation.broker_order_id == self.native_evidence.order_id and
+            (self.native_evidence.order_namespace is None or self.correlation.broker_order_session_key == self.native_evidence.order_namespace)),
+            "EXECUTION_ALIAS_INVALID", "Original execution evidence requires its declared order namespace and first revision.")
         return self
 
 
