@@ -197,6 +197,8 @@ class OptionEntryPolicy(OptionModel):
     max_leg_skew_ms: int
     daily_round_limit: int
     total_round_limit: int
+    schedule: OptionDailySchedule | None = None
+    underlying_trigger: OptionEntryPolicyUnderlyingTrigger | None = None
 
 
 class OptionOrderPolicy(OptionModel):
@@ -235,6 +237,7 @@ class OptionExitPolicy(OptionModel):
     overnight: Literal['DENY', 'REVIEW_DAILY']
     emergency_policy: Literal['CANCEL_RECONCILE_LIMITED_REDUCE']
     max_exit_slippage: str
+    rule: OptionExitRule | None = None
 
 
 class AlgorithmVersions(OptionModel):
@@ -272,6 +275,7 @@ class OptionExecutionSpec(OptionModel):
     template_pins: list[TemplatePin]
     algorithm_versions: AlgorithmVersions
     confirmation: Confirmation
+    valuation_scenario: OptionValuationScenario | None = None
 
 
 class PlanVersion(OptionModel):
@@ -834,6 +838,53 @@ class EntryGrant(OptionModel):
     status: Literal['AVAILABLE', 'CLAIMED', 'CONSUMED', 'EXPIRED', 'REVOKED']
 
 
+class OptionLegPricePlan(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionLegPricePlan'
+    leg_id: str
+    entry: str
+    stop: str
+    take_profit: str
+
+
+class OptionExitRule(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionExitRule'
+    mode: Literal['net', 'any', 'trailNet', 'trailLeg', 'trailSpot']
+    leg_prices: list[OptionLegPricePlan]
+    underlying_direction: Literal['UP', 'DOWN'] | None
+    underlying_stop: str | None
+    keep_take_profit: bool
+
+
+class OptionDailySchedule(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionDailySchedule'
+    timezone: Literal['America/New_York']
+    valid_from: str
+    valid_to: str
+    entry_start: str
+    entry_end: str
+    monitor_minutes: int
+    day_stop_minutes: int
+    close_buffer_minutes: int
+    overnight_review_minutes: int
+    stress_spot_percent: str
+    stress_iv_points: str
+    stress_budget_cash: str
+
+
+class OptionValuationScenario(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionValuationScenario'
+    algorithm: Literal['quote', 'current', 'trigger', 'target']
+    opinion_enabled: bool
+    path: Literal['none', 'up', 'down', 'pullback', 'range']
+    entry_spot: str
+    stop_spot: str
+    target_spot: str
+    iv_shift_points: str
+    target_profit_cash: str
+    target_at: str | None
+    entry_at: str | None
+
+
 class OptionSelectionSpecStructureGeneratorsItem(OptionModel):
     _definition: ClassVar[str | None] = None
     family: Literal['LONG_CALL', 'LONG_PUT', 'CALL_DEBIT_VERTICAL', 'PUT_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL', 'PUT_CREDIT_VERTICAL', 'IRON_CONDOR', 'IRON_BUTTERFLY', 'CALL_BUTTERFLY', 'LONG_STRADDLE', 'LONG_STRANGLE']
@@ -889,6 +940,12 @@ class OptionSelectionSpecBudgetPolicy(OptionModel):
 class OptionSelectionSpecParameterSchema(OptionModel):
     _definition: ClassVar[str | None] = None
     editable: list[Literal['contract_filters.dte_calendar', 'budget_policy.max_expiry_loss_usd_per_group']]
+
+
+class OptionEntryPolicyUnderlyingTrigger(OptionModel):
+    _definition: ClassVar[str | None] = None
+    direction: Literal['AT_OR_BELOW', 'AT_OR_ABOVE']
+    level: str
 
 
 class ErrorError(OptionModel):
@@ -1143,6 +1200,10 @@ JWSProtectedHeader.model_rebuild()
 ImportReceipt.model_rebuild()
 OptionAccountSnapshot.model_rebuild()
 EntryGrant.model_rebuild()
+OptionLegPricePlan.model_rebuild()
+OptionExitRule.model_rebuild()
+OptionDailySchedule.model_rebuild()
+OptionValuationScenario.model_rebuild()
 OptionSelectionSpecStructureGeneratorsItem.model_rebuild()
 OptionSelectionSpecContractFilters.model_rebuild()
 OptionSelectionSpecQuotePolicy.model_rebuild()
@@ -1151,6 +1212,7 @@ OptionSelectionSpecRankingItem.model_rebuild()
 OptionSelectionSpecMissingViewRankingItem.model_rebuild()
 OptionSelectionSpecBudgetPolicy.model_rebuild()
 OptionSelectionSpecParameterSchema.model_rebuild()
+OptionEntryPolicyUnderlyingTrigger.model_rebuild()
 ErrorError.model_rebuild()
 ProtectionSessionActualLegsItem.model_rebuild()
 SelectionParametersDteCalendar.model_rebuild()

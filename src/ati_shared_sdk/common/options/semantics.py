@@ -192,6 +192,31 @@ def validate_semantics(name: str, p: dict) -> None:
             if p["fees_status"] == "FINAL" and p["status"] == "CLOSED":
                 require(p["net_pnl"] is not None and D(p["net_pnl"]) == exact_sum([D(p["entry_cashflow"]), D(p["exit_cashflow"]), D(p["fees_cash"]).copy_negate()]),
                         "CASHFLOW_MISMATCH", "Net result differs from cash flows less fees.")
+    elif name == "OptionValuationScenario":
+        require(p["opinion_enabled"] or p["algorithm"] in {"quote", "current"}, 'OPINION_REQUIRED', 'Conditional pricing requires an explicit user opinion.')
+        if p["opinion_enabled"]:
+            require(p["target_at"] is not None and p["entry_at"] is not None
+                    and utc_datetime(p["entry_at"]) <= utc_datetime(p["target_at"])
+                    and min(D(p[key]) for key in ('entry_spot', 'stop_spot', 'target_spot')) > 0,
+                    'SCENARIO_INVALID', 'Opinion requires positive prices and ordered fixed timestamps.')
+            require(p['path'] != 'up' or D(p['target_spot']) >= D(p['entry_spot']), 'SCENARIO_INVALID', 'Up path conflicts with target.')
+            require(p['path'] != 'down' or D(p['target_spot']) <= D(p['entry_spot']), 'SCENARIO_INVALID', 'Down path conflicts with target.')
+        require(D('-15') <= D(p['iv_shift_points']) <= D('20'), 'SCENARIO_INVALID', 'IV shift must be between -15 and 20 points.')
+    elif name == "OptionDailySchedule":
+        from datetime import date, timedelta
+        start, end = date.fromisoformat(p["valid_from"]), date.fromisoformat(p["valid_to"])
+        require(start <= end and (end - start).days <= 366 and p["entry_start"] < p["entry_end"],
+                "SCHEDULE_INVALID", "Dates and the daily New York window must be ordered (at most one year).")
+        require(any((start + timedelta(days=n)).weekday() < 5 for n in range((end-start).days+1)),
+                "SCHEDULE_INVALID", "Validity must include a possible trading day; the broker calendar decides availability.")
+        require(D(p["stress_spot_percent"]) > 0 and D(p["stress_budget_cash"]) > 0,
+                "SCHEDULE_INVALID", "Overnight stress shock and budget must be positive.")
+    elif name == "OptionExitRule":
+        unique([leg["leg_id"] for leg in p["leg_prices"]], "/leg_prices/leg_id")
+        require(all(min(D(leg[key]) for key in ("entry", "stop", "take_profit")) > 0 for leg in p["leg_prices"]),
+                "LEG_PRICE_INVALID", "Every leg reference price must be positive.")
+        require(p["mode"] != "trailSpot" or (p["underlying_direction"] is not None and p["underlying_stop"] is not None
+                and D(p["underlying_stop"]) > 0), "UNDERLYING_DIRECTION_REQUIRED", "Underlying trailing needs an explicit direction and initial stop.")
     elif name == "OptionEntryPolicy":
         require(utc_datetime(p["valid_from"]) < utc_datetime(p["entry_deadline"]), "SPEC_INVALID", "Entry window is reversed.")
         require(p["daily_round_limit"] <= p["total_round_limit"], "SPEC_INVALID", "Daily limit exceeds total limit.")
@@ -203,11 +228,42 @@ def validate_semantics(name: str, p: dict) -> None:
         if p["trailing_enabled"]:
             require(p["trailing_activation_profit"] is not None and p["trailing_distance"] is not None and D(p["trailing_distance"]) > 0,
                     "SPEC_INVALID", "Trailing requires activation and positive distance.")
+        if p.get("rule"):
+            require(p["trailing_enabled"] == p["rule"]["mode"].startswith("trail"), "EXIT_RULE_INVALID", "Trailing flag differs from the selected exit rule.")
+            require(not p["rule"]["keep_take_profit"] or p["take_profit_value"] is not None,
+                    "EXIT_RULE_INVALID", "Keeping take profit requires a confirmed value.")
     elif name == "OptionExecutionSpec":
         structure_family(p["legs"])
         validate_bindings(p["legs"], p["bindings"], p["execution_target"])
         require(utc_datetime(p["entry_policy"]["entry_deadline"]) < utc_datetime(p["exit_policy"]["due_at"]), "SPEC_INVALID", "Entry deadline must precede exit deadline.")
         require(sum(abs(leg["ratio"]) for leg in p["legs"]) * p["groups"] <= p["risk_policy"]["max_contracts"], "QUANTITY_EXCEEDED", "Plan exceeds max contracts.")
+        schedule = p["entry_policy"].get("schedule")
+        if schedule:
+            require(p["groups"] <= 20 and p["entry_policy"]["total_round_limit"] <= 50, "QUANTITY_EXCEEDED", "V9 supports at most 20 groups and 50 rounds.")
+            require(schedule["valid_from"] == p["entry_policy"]["trade_date"]
+                and schedule["valid_to"] <= min(leg["contract"]["expiry"] for leg in p["legs"]),
+                "SCHEDULE_INVALID", "Validity must retain its first date and cannot exceed contract expiry.")
+            due_day = utc_datetime(p["exit_policy"]["due_at"]).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+            require(schedule["valid_from"] <= due_day <= schedule["valid_to"], "SCHEDULE_INVALID", "Absolute holding deadline must be inside validity.")
+        rule = p["exit_policy"].get("rule")
+        if rule:
+            require(rule['mode'] != 'trailSpot' or structure_family(p['legs']) in P0_STRUCTURES,
+                    'UNDERLYING_DIRECTION_REQUIRED', 'Neutral structures cannot follow an assumed underlying direction.')
+            references = {leg["leg_id"]: leg for leg in rule["leg_prices"]}
+            require(set(references) == {leg["leg_id"] for leg in p["legs"]}, "LEG_PRICE_INVALID", "References must cover the exact fixed legs.")
+            for leg in p["legs"]:
+                ref = references[leg["leg_id"]]
+                require((D(ref["stop"]) < D(ref["entry"]) < D(ref["take_profit"])) if leg["ratio"] > 0 else
+                        (D(ref["take_profit"]) < D(ref["entry"]) < D(ref["stop"])),
+                        "LEG_PRICE_INVALID", "Long references require SL < entry < TP; short references require TP < entry < SL.")
+        if rule:
+            prices = [D(p['exit_policy']['initial_stop_value']),D(p['order_policy']['entry_signed_limit'])]
+            if p['exit_policy']['take_profit_value'] is not None: prices.append(D(p['exit_policy']['take_profit_value']))
+            points = {D('0'), *(D(leg['contract']['strike']) for leg in p['legs'])}
+            payoff = [sum(leg['ratio']*max(D('0'),spot-D(leg['contract']['strike']) if leg['contract']['right']=='C' else D(leg['contract']['strike'])-spot) for leg in p['legs']) for spot in points]
+            tail = sum(leg['ratio'] for leg in p['legs'] if leg['contract']['right']=='C')
+            require(all(a<b for a,b in zip(prices,prices[1:])) and (tail<0 or min(prices)>=min(payoff)) and (tail>0 or max(prices)<=max(payoff)),
+                'LEG_PRICE_OUTSIDE_PAYOFF', 'Initial net SL, entry and TP must be ordered within the structure payoff bounds.')
         trigger = p["entry_policy"]["trigger"]
         price = D(p["order_policy"]["entry_signed_limit"])
         require(trigger != "NET_CREDIT_AT_OR_ABOVE" or price < 0, "SPEC_INVALID", "Credit trigger needs a negative signed limit.")

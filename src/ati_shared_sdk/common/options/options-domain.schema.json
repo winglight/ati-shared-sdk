@@ -1374,6 +1374,31 @@
         "total_round_limit": {
           "type": "integer",
           "minimum": 1
+        },
+        "schedule": {
+          "$ref": "#/$defs/OptionDailySchedule"
+        },
+        "underlying_trigger": {
+          "type": "object",
+          "properties": {
+            "direction": {
+              "type": "string",
+              "enum": [
+                "AT_OR_BELOW",
+                "AT_OR_ABOVE"
+              ]
+            },
+            "level": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
+            }
+          },
+          "required": [
+            "direction",
+            "level"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1562,6 +1587,9 @@
           "type": "string",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
           "maxLength": 41
+        },
+        "rule": {
+          "$ref": "#/$defs/OptionExitRule"
         }
       },
       "required": [
@@ -1725,6 +1753,9 @@
         },
         "confirmation": {
           "$ref": "#/$defs/Confirmation"
+        },
+        "valuation_scenario": {
+          "$ref": "#/$defs/OptionValuationScenario"
         }
       },
       "required": [
@@ -5270,6 +5301,261 @@
         "approved_by",
         "approved_at",
         "status"
+      ],
+      "additionalProperties": false
+    },
+    "OptionLegPricePlan": {
+      "type": "object",
+      "properties": {
+        "leg_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "entry": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "stop": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "take_profit": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        }
+      },
+      "required": [
+        "leg_id",
+        "entry",
+        "stop",
+        "take_profit"
+      ],
+      "additionalProperties": false
+    },
+    "OptionExitRule": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "net",
+            "any",
+            "trailNet",
+            "trailLeg",
+            "trailSpot"
+          ]
+        },
+        "leg_prices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OptionLegPricePlan"
+          },
+          "minItems": 1,
+          "maxItems": 4
+        },
+        "underlying_direction": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "UP",
+                "DOWN"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "underlying_stop": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keep_take_profit": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "leg_prices",
+        "underlying_direction",
+        "underlying_stop",
+        "keep_take_profit"
+      ],
+      "additionalProperties": false
+    },
+    "OptionDailySchedule": {
+      "type": "object",
+      "properties": {
+        "timezone": {
+          "const": "America/New_York"
+        },
+        "valid_from": {
+          "type": "string",
+          "format": "date"
+        },
+        "valid_to": {
+          "type": "string",
+          "format": "date"
+        },
+        "entry_start": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "entry_end": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "monitor_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "day_stop_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1440
+        },
+        "close_buffer_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "overnight_review_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "stress_spot_percent": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "stress_iv_points": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "stress_budget_cash": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        }
+      },
+      "required": [
+        "timezone",
+        "valid_from",
+        "valid_to",
+        "entry_start",
+        "entry_end",
+        "monitor_minutes",
+        "day_stop_minutes",
+        "close_buffer_minutes",
+        "overnight_review_minutes",
+        "stress_spot_percent",
+        "stress_iv_points",
+        "stress_budget_cash"
+      ],
+      "additionalProperties": false
+    },
+    "OptionValuationScenario": {
+      "type": "object",
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "quote",
+            "current",
+            "trigger",
+            "target"
+          ]
+        },
+        "opinion_enabled": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string",
+          "enum": [
+            "none",
+            "up",
+            "down",
+            "pullback",
+            "range"
+          ]
+        },
+        "entry_spot": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "stop_spot": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "target_spot": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "iv_shift_points": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "target_profit_cash": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "target_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entry_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "algorithm",
+        "opinion_enabled",
+        "path",
+        "entry_spot",
+        "stop_spot",
+        "target_spot",
+        "iv_shift_points",
+        "target_profit_cash",
+        "target_at",
+        "entry_at"
       ],
       "additionalProperties": false
     }
