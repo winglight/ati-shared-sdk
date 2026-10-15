@@ -306,3 +306,87 @@ def test_workflow_history_is_derived_per_anchor_and_distribution_source() -> Non
 
     workflow.nodes[1].config["lookbackBars"] = 5
     assert "volume_profile_history_insufficient" in {issue.code for issue in engine.validate(workflow)}
+
+
+def _without_timeframe_labels(rows):
+    return [
+        {k: v for k, v in row.items() if k not in {"timeframe", "interval"}}
+        for row in rows
+    ]
+
+
+def test_profile_accepts_timeframe_aliases_without_changing_results() -> None:
+    anchors = [_bar(i, timeframe="2m", volume=30 + i * 20) for i in (0, 2, 4)]
+    lower = [_bar(i, volume=(i + 1) * 10) for i in range(6)]
+    spec = compile_volume_profile_config(
+        _config(mode="distribution_bars", bars=1, minimum=1)
+    )
+    expected = evaluate_volume_profile(anchors, lower, spec)
+    anchors[-1]["timeframe"] = "bar_2m"
+    lower[-1]["timeframe"] = "bar_1m"
+
+    actual = evaluate_volume_profile(anchors, lower, spec)
+
+    assert _without_timeframe_labels(actual.feature_rows) == _without_timeframe_labels(
+        expected.feature_rows
+    )
+    assert actual.artifact == expected.artifact
+
+
+@pytest.mark.parametrize("bad_timeframe", ["5m", None, "invalid"])
+@pytest.mark.parametrize("path", ["anchorBars", "distributionBars"])
+def test_profile_still_rejects_mixed_missing_and_invalid_periods(
+    bad_timeframe, path
+) -> None:
+    anchors = [_bar(i, timeframe="2m", volume=30 + i * 20) for i in (0, 2, 4)]
+    lower = [_bar(i, volume=(i + 1) * 10) for i in range(6)]
+    target = anchors if path == "anchorBars" else lower
+    target[-1]["timeframe"] = bad_timeframe
+    spec = compile_volume_profile_config(
+        _config(mode="distribution_bars", bars=1, minimum=1)
+    )
+
+    with pytest.raises(PriceDistributionError) as exc:
+        evaluate_volume_profile(anchors, lower, spec)
+
+    assert exc.value.code == "volume_profile_timeframe_invalid"
+    assert exc.value.path == path
+
+
+def test_profile_accepts_interval_aliases() -> None:
+    rows = [_bar(i) for i in range(4)]
+    spec = compile_volume_profile_config(_config())
+    expected = evaluate_volume_profile(rows, None, spec)
+    for index, row in enumerate(rows):
+        row.pop("timeframe")
+        row["interval"] = "bar_1m" if index % 2 else "1 minute"
+
+    actual = evaluate_volume_profile(rows, None, spec)
+    assert _without_timeframe_labels(actual.feature_rows) == _without_timeframe_labels(
+        expected.feature_rows
+    )
+    assert actual.artifact == expected.artifact
+
+
+def test_workflow_profile_handles_history_and_live_cache_metadata() -> None:
+    engine = StrategyStudioWorkflowEngine()
+    rows = [_bar(i) for i in range(4)]
+    for row in rows[:-1]:
+        row.pop("timeframe")
+    rows[-1]["timeframe"] = "bar_1m"
+    rows[-1]["interval"] = "1m"
+    output = engine._build_market_bars_output(
+        {"symbol": "TEST", "timeframe": "1m", "bars": rows}
+    )
+    assert {row["timeframe"] for row in output["data"]["bars"]} == {"1m", "bar_1m"}
+
+    result = asyncio.run(
+        engine.debug_node(
+            node_type="feature.volume_profile",
+            config=_config(),
+            resolved_inputs={"anchorBars": output["data"]["bars"]},
+        )
+    )
+
+    assert result.status == "completed", result.error
+    assert result.output["data"]["latest"]["profileReady"] is True
