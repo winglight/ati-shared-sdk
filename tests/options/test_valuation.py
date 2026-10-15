@@ -138,3 +138,20 @@ def test_dividend_grid_and_known_input_boundaries():
     assert small.reason_codes==['DIVIDEND_PREPAID_SPOT_INVALID']
     boundary=value_option(changed(request,sigma='0.0001',compute_greeks=True))
     assert boundary.delta is None or boundary.vega_per_vol_point is None
+
+
+@pytest.mark.parametrize('right,days,strike', product(('C', 'P'), (1, 30), ('95', '100', '105')))
+def test_bracketed_iv_reprices_with_unchanged_american_tolerance(right, days, strike):
+    request = changed(request_for(right, days, strike), sigma='0.35')
+    price = value_option(request).fair_price
+    quote = dict(quote_at=request.valuation_at, quote_source='SYNTHETIC_IV_REGRESSION')
+    result = implied_volatility(request, price, **quote)
+    assert result.sigma is not None, result
+    repriced = value_option(changed(request, sigma=result.sigma))
+    assert repriced.convergence == 'CONVERGED'
+    assert abs(Decimal(repriced.fair_price)-Decimal(price)) <= Decimal('.001')
+    assert result.iterations <= 100
+    # Inversion cannot turn an old or missing quote into qualified model input.
+    quoted = datetime.fromisoformat(request.valuation_at.replace('Z', '+00:00'))-timedelta(seconds=31)
+    assert implied_volatility(request, price, quote_at=utc_string(quoted),
+        quote_source=quote['quote_source']).reason_codes == ['QUOTE_STALE_OR_UNQUALIFIED']
