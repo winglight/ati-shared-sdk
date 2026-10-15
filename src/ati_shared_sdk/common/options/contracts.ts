@@ -216,6 +216,11 @@ export type OptionEntryPolicy = {
   readonly "max_leg_skew_ms": number;
   readonly "daily_round_limit": number;
   readonly "total_round_limit": number;
+  readonly "schedule"?: OptionDailySchedule;
+  readonly "underlying_trigger"?: {
+  readonly "direction": "AT_OR_BELOW" | "AT_OR_ABOVE";
+  readonly "level": DecimalString;
+};
 };
 
 export type OptionOrderPolicy = {
@@ -251,6 +256,7 @@ export type OptionExitPolicy = {
   readonly "overnight": "DENY" | "REVIEW_DAILY";
   readonly "emergency_policy": "CANCEL_RECONCILE_LIMITED_REDUCE";
   readonly "max_exit_slippage": DecimalString;
+  readonly "rule"?: OptionExitRule;
 };
 
 export type AlgorithmVersions = {
@@ -285,6 +291,7 @@ export type OptionExecutionSpec = {
   readonly "template_pins": ReadonlyArray<TemplatePin>;
   readonly "algorithm_versions": AlgorithmVersions;
   readonly "confirmation": Confirmation;
+  readonly "valuation_scenario"?: OptionValuationScenario;
 };
 
 export type PlanVersion = {
@@ -911,4 +918,47 @@ export type EntryGrant = {
   readonly "approved_by": string;
   readonly "approved_at": string;
   readonly "status": "AVAILABLE" | "CLAIMED" | "CONSUMED" | "EXPIRED" | "REVOKED";
+};
+
+export type OptionLegPricePlan = {
+  readonly "leg_id": string;
+  readonly "entry": DecimalString;
+  readonly "stop": DecimalString;
+  readonly "take_profit": DecimalString;
+};
+
+export type OptionExitRule = {
+  readonly "mode": "net" | "any" | "trailNet" | "trailLeg" | "trailSpot";
+  readonly "leg_prices": ReadonlyArray<OptionLegPricePlan>;
+  readonly "underlying_direction": "UP" | "DOWN" | null;
+  readonly "underlying_stop": DecimalString | null;
+  readonly "keep_take_profit": boolean;
+};
+
+export type OptionDailySchedule = {
+  readonly "timezone": "America/New_York";
+  readonly "valid_from": string;
+  readonly "valid_to": string;
+  readonly "entry_start": string;
+  readonly "entry_end": string;
+  readonly "monitor_minutes": number;
+  readonly "day_stop_minutes": number;
+  readonly "close_buffer_minutes": number;
+  readonly "overnight_review_minutes": number;
+  readonly "stress_spot_percent": DecimalString;
+  readonly "stress_iv_points": DecimalString;
+  readonly "stress_budget_cash": DecimalString;
+};
+
+export type OptionValuationScenario = {
+  readonly "algorithm": "quote" | "current" | "trigger" | "target";
+  readonly "opinion_enabled": boolean;
+  readonly "path": "none" | "up" | "down" | "pullback" | "range";
+  readonly "entry_spot": DecimalString;
+  readonly "stop_spot": DecimalString;
+  readonly "target_spot": DecimalString;
+  readonly "iv_shift_points": DecimalString;
+  readonly "target_profit_cash": DecimalString;
+  readonly "target_at": string | null;
+  readonly "entry_at": string | null;
 };
