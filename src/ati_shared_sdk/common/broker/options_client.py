@@ -18,6 +18,18 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def option_reference_inputs(self, request):
+        from ..options.reference_collection import LocalReferenceQuery, LocalReferenceEvidence
+        request = LocalReferenceQuery.model_validate(request.model_dump(mode='json'))
+        body = await self._options_http('/reference-inputs/read', request.model_dump(mode='json'))
+        try:
+            result = LocalReferenceEvidence.model_validate(body)
+            if result.query != request:
+                raise ValueError('Reference response changed the requested context or window')
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError('BROKER_OPTIONS_RESPONSE_INVALID', 'Invalid local reference response.', status=502) from exc
+
     async def option_flex_coverage(self, request):
         from ..options.flex import FlexCoverageQuery, FlexCoverage
         request = FlexCoverageQuery.model_validate(request.model_dump(mode="json"))

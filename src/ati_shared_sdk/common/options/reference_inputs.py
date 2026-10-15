@@ -2,7 +2,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator, model_serializer
 from .canonical import decimal_string
 
 class OptionQueryModel(BaseModel):
@@ -96,12 +96,19 @@ class OptionReferenceInput(OptionQueryModel):
     valid_to: datetime
     currency: Literal["USD"] = "USD"
     coverage_complete: bool
+    research_assumptions: list[str] = Field(default_factory=list, max_length=10)
     rate_as_of: datetime | None = None
     compounding: Literal["CONTINUOUS"] | None = None
     day_count: Literal["ACT_365F"] | None = None
     rate_points: list[RatePoint] = Field(default_factory=list, max_length=1000)
     dividends: list[CashDividend] = Field(default_factory=list, max_length=1000)
     sessions: list[OptionTradingSession] = Field(default_factory=list, max_length=370)
+
+    @model_serializer(mode='wrap')
+    def preserve_legacy_reference_hash(self, handler):
+        wire = handler(self)
+        if not self.research_assumptions: wire.pop('research_assumptions', None)
+        return wire
 
     @model_validator(mode="after")
     def valid(self):
