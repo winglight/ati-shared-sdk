@@ -102,6 +102,9 @@ def test_all_four_pricing_methods_and_b_have_real_model_evidence(algorithm):
     quotes=[N(contract_id=l.contract.contract_id,bid='3' if l.ratio>0 else '1',ask='3.1' if l.ratio>0 else '1.1',model_dump=lambda **kw:{}) for l in legs]
     result=workspace_prices(legs,[N(leg_id=l.leg_id,min_tick='0.01') for l in legs],quotes,scenario,groups=2,buffer='0.03',fee_cash='4',model_inputs=inputs)
     assert all(D(l['a_price'])>0 and D(l['b']['model_price'])>0 and l['model_valuations'] for l in result)
+    assert all(set(l['scenario_values'])=={'entry_at','target_at','entry','target','stress'} for l in result)
+    assert all(l['scenario_values']['target_at']==scenario.target_at for l in result)
+    assert all(D(l['scenario_values']['target'])>D(l['scenario_values']['stress']) for l in result)
     if algorithm=='quote':assert [l['a_price'] for l in result]==['3.13','0.97']
     assert all(l['reference']['entry']==l['a_price'] for l in result)
 
@@ -135,3 +138,11 @@ def test_protective_underlying_rejects_other_scope_stale_and_delayed(golden):
     assert protective_underlying_price(UnderlyingSnapshot.model_validate(wire),spec,market,NOW)=='600'
     for updates,code in [({'feed':'DELAYED'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'UNKNOWN'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'IBKR_FROZEN'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'as_of':'2026-10-05T13:59:00Z'},'UNDERLYING_QUOTE_STALE'),({'bid_size':'0'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'underlying':'QQQ'},'PROTECTION_SCOPE_CONFLICT')]:
         with pytest.raises(OptionDomainError,match=code):protective_underlying_price(UnderlyingSnapshot.model_validate({**wire,**updates}),spec,market,NOW)
+
+
+def test_opinion_requires_qualified_model_even_with_quote_algorithm():
+    legs=original_legs()
+    scenario=OptionValuationScenario(algorithm='quote',opinion_enabled=True,path='none',entry_spot='600',stop_spot='598',target_spot='603',iv_shift_points='0',target_profit_cash='0',entry_at='2026-10-05T14:00:00Z',target_at='2026-10-08T14:00:00Z')
+    quotes=[N(contract_id=l.contract.contract_id,bid='3',ask='3.1',model_dump=lambda **kw:{}) for l in legs]
+    with pytest.raises(OptionDomainError,match='User scenarios require qualified'):
+        workspace_prices(legs,[N(leg_id=l.leg_id,min_tick='0.01') for l in legs],quotes,scenario,groups=1,buffer='0.03',fee_cash='4')
