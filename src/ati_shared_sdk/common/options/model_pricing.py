@@ -1,10 +1,12 @@
 """V9.2 T03/T05 research pricing; model values never grant execution authority."""
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext, getcontext
+from functools import lru_cache
+import json
 from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .canonical import decimal_string, decimal_value as D, digest, utc_datetime
+from .canonical import canonical_bytes, decimal_string, decimal_value as D, digest, utc_datetime
 from .economics import conservative_limit, expiry_risk, signed_net
 from .errors import OptionDomainError, require
 from .semantics import validate_legs
@@ -120,6 +122,38 @@ def profit_cap_limit(legs, prices, *, groups, terms, net_tick, maximum_signed_de
 
 
 def calculate_research_proposals(legs, inputs, *, valuation_at, target_at, groups, net_tick,
+                                 maximum_signed_debit, adverse_buffer, spreads, max_age_ms, max_leg_skew_ms,
+                                 total_fee_bound_cash="0"):
+    """Calculate fixed research inputs; cached arithmetic grants no authority."""
+    # The same retained model proof is independently verified by Risk, Options,
+    # Orders and Runner. Reuse only its pure arithmetic, never current authority
+    # or freshness. Every explicit input and arithmetic context is part of the key.
+    wire = canonical_bytes(dict(legs=[leg.model_dump(mode='json') for leg in legs],
+        inputs=inputs.model_dump(mode='json'), valuation_at=valuation_at, target_at=target_at,
+        groups=groups, net_tick=net_tick, maximum_signed_debit=maximum_signed_debit,
+        adverse_buffer=adverse_buffer, spreads=spreads, max_age_ms=max_age_ms,
+        max_leg_skew_ms=max_leg_skew_ms, total_fee_bound_cash=total_fee_bound_cash))
+    if len(wire) > 65536:
+        return _calculate_research_proposals(legs, inputs, valuation_at=valuation_at, target_at=target_at,
+            groups=groups, net_tick=net_tick, maximum_signed_debit=maximum_signed_debit,
+            adverse_buffer=adverse_buffer, spreads=spreads, max_age_ms=max_age_ms,
+            max_leg_skew_ms=max_leg_skew_ms, total_fee_bound_cash=total_fee_bound_cash)
+    context = getcontext()
+    arithmetic = (context.prec, context.rounding, context.Emin, context.Emax, context.clamp,
+        tuple(sorted((str(signal), enabled) for signal, enabled in context.traps.items())))
+    return json.loads(_cached_proposals(wire, arithmetic))
+
+
+@lru_cache(maxsize=128)
+def _cached_proposals(wire, arithmetic):
+    from .models import EconomicLeg
+    values = json.loads(wire)
+    legs = [EconomicLeg.model_validate(leg) for leg in values.pop('legs')]
+    inputs = ModelResearchInputs.model_validate(values.pop('inputs'))
+    return canonical_bytes(_calculate_research_proposals(legs, inputs, **values))
+
+
+def _calculate_research_proposals(legs, inputs, *, valuation_at, target_at, groups, net_tick,
                                  maximum_signed_debit, adverse_buffer, spreads, max_age_ms, max_leg_skew_ms,
                                  total_fee_bound_cash="0"):
     """Price supplied, provenance-bearing research inputs against fixed Local legs.
