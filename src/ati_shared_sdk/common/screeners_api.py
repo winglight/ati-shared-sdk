@@ -113,8 +113,8 @@ class ScreenersServiceClient:
                 "Screeners service request failed"
             ) from exc
 
-    async def _get_json(self, path: str) -> Any:
-        response = await self.request("GET", path)
+    async def _get_json(self, path: str, *, headers: Mapping[str, str] | None = None) -> Any:
+        response = await self.request("GET", path, headers=headers)
         if response.status_code >= 400:
             raise ScreenersServiceResponseError(
                 response.status_code, response.content, response.headers.get("content-type"),
@@ -124,15 +124,15 @@ class ScreenersServiceClient:
         except ValueError as exc:
             raise ScreenersServiceUnavailable("Screeners service returned invalid JSON") from exc
 
-    async def list_definitions(self) -> list[dict[str, Any]]:
-        payload = await self._get_json("/screeners/definitions")
+    async def list_definitions(self, *, headers: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+        payload = await self._get_json("/screeners/definitions", headers=headers)
         try:
             return ScreenerDefinitionList.model_validate(payload).items
         except ValueError as exc:
             raise ScreenersServiceUnavailable("Screeners service returned invalid definitions") from exc
 
-    async def get_definition(self, screener_id: str) -> dict[str, Any]:
-        payload = await self._get_json(f"/screeners/definitions/{quote(screener_id, safe='')}")
+    async def get_definition(self, screener_id: str, *, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
+        payload = await self._get_json(f"/screeners/definitions/{quote(screener_id, safe='')}", headers=headers)
         if not isinstance(payload, dict):
             raise ScreenersServiceUnavailable("Screeners service returned an invalid definition")
         return payload
