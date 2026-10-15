@@ -13,13 +13,6 @@ from typing import Any
 
 from .config import LoggingConfig
 from .context import ContextRequestIdManager, RequestIdFilter
-from .ib_filters import (
-    IBError300Filter,
-    IBCancelMktDepthFilter,
-    IBHistoricalCancelFilter,
-    IBHistoricalNotFoundFilter,
-    IBWrapperInfoFilter,
-)
 
 __all__ = ["setup_logging"]
 
@@ -168,19 +161,9 @@ def setup_logging(config: LoggingConfig) -> logging.Logger:
 
     manager = ContextRequestIdManager()
     request_id_filter = RequestIdFilter(manager)
-    ib_filter = IBError300Filter()
-    ib_cancel_filter = IBCancelMktDepthFilter()
-    ib_hist_cancel_filter = IBHistoricalCancelFilter()
-    ib_hist_not_found_filter = IBHistoricalNotFoundFilter()
-    ib_info_filter = IBWrapperInfoFilter()
     static_field_filter = StaticFieldFilter(config.elk_extra_fields)
     common_filters = (
         request_id_filter,
-        ib_filter,
-        ib_cancel_filter,
-        ib_hist_cancel_filter,
-        ib_hist_not_found_filter,
-        ib_info_filter,
         static_field_filter,
     )
 
