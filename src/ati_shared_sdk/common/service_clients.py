@@ -148,7 +148,7 @@ class DiscoveredServiceClientBootstrap:
                         finally:
                             waiting.cancel()
                             await asyncio.gather(waiting, return_exceptions=True)
-                        if any(topic == 'service.registry' for topic, _ in hints):
+                        if any(topic in {'service.registry', 'runtime.resync'} for topic, _ in hints):
                             await self._bind_notified()
                 except asyncio.CancelledError:
                     raise
