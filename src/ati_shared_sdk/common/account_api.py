@@ -333,19 +333,7 @@ class AccountServiceClient:
         json: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         await self._maybe_refresh_base_url()
-        for attempt in range(self._retry_attempts + 1):
-            try:
-                await self._wait_until_ready()
-                break
-            except AccountServiceUnavailable:
-                if attempt >= self._retry_attempts:
-                    raise
-                await self._maybe_refresh_base_url()
-                delay = min(
-                    self._retry_max_backoff, self._retry_backoff * (2**attempt)
-                )
-                if delay > 0:
-                    await asyncio.sleep(delay)
+        await self._wait_until_ready()
         request_headers: dict[str, str] = {}
         request_id = self._request_id_manager.get_request_id()
         if request_id:
