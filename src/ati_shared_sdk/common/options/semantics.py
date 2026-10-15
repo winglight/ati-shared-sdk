@@ -6,7 +6,7 @@ calendar availability, account admission, or authority to dispatch an order.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from functools import reduce
 from math import gcd
 from zoneinfo import ZoneInfo
@@ -203,7 +203,6 @@ def validate_semantics(name: str, p: dict) -> None:
             require(p['path'] != 'down' or D(p['target_spot']) <= D(p['entry_spot']), 'SCENARIO_INVALID', 'Down path conflicts with target.')
         require(D('-15') <= D(p['iv_shift_points']) <= D('20'), 'SCENARIO_INVALID', 'IV shift must be between -15 and 20 points.')
     elif name == "OptionDailySchedule":
-        from datetime import date, timedelta
         start, end = date.fromisoformat(p["valid_from"]), date.fromisoformat(p["valid_to"])
         require(start <= end and (end - start).days <= 366 and p["entry_start"] < p["entry_end"],
                 "SCHEDULE_INVALID", "Dates and the daily New York window must be ordered (at most one year).")
