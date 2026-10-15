@@ -4,13 +4,14 @@ from base64 import b64decode
 from hashlib import sha256
 from typing import Annotated, Literal
 
-from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic import Field, TypeAdapter, field_validator, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier, account_key
 from .canonical import digest, utc_datetime
 from .errors import require
 from .models import ExecutionTarget
 from .order_events import BrokerFact
+from .execution_identity_evidence import NativeIdentityEvidence
 
 Sequence = Annotated[int, Field(ge=0, le=2**53 - 1)]
 
@@ -121,6 +122,14 @@ class JournalPage(EvidenceModel):
     next_sequence: Sequence
     has_more: bool
     events: list[JournalEvent] = Field(max_length=100)
+    identity_evidence: list[NativeIdentityEvidence] | None = Field(default=None, max_length=400)
+
+    @model_serializer(mode="wrap")
+    def legacy_wire(self, handler):
+        payload = handler(self)
+        if self.identity_evidence is None:
+            payload.pop("identity_evidence",None)
+        return payload
 
     @model_validator(mode="after")
     def contiguous_page(self):
@@ -140,4 +149,23 @@ class JournalPage(EvidenceModel):
             if event.kind == "WATERMARK":
                 require(event.captured_through_sequence < event.sequence,
                         "JOURNAL_CURSOR_INVALID", "Watermark cannot prove future receipts.")
+        seen = set()
+        for evidence in self.identity_evidence or []:
+            key=(evidence.runner_receipt_id,evidence.fact_hash)
+            require(key not in seen and evidence.account_key==account_key(self.context),
+                    "EXECUTION_ALIAS_INVALID", "Native identity proofs must be unique and account-scoped.")
+            seen.add(key)
+            event=next((event for event in self.events if event.kind=="NORMALIZED" and event.receipt_id==evidence.runner_receipt_id),None)
+            require(event is not None and event.raw_hash==evidence.raw_hash,
+                    "EXECUTION_ALIAS_INVALID", "Identity proof must retain the original raw receipt.")
+            facts=event.fact.facts if event.fact.kind=="BATCH" else [event.fact]
+            fact=next((fact for fact in facts if digest(fact.model_dump(mode="json"))==evidence.fact_hash),None)
+            require(fact is not None and fact.kind=="EXECUTION" and fact.native_evidence is not None,
+                    "EXECUTION_ALIAS_INVALID", "Identity proof changed the original normalized fact.")
+            original, identity=fact.native_evidence,evidence.identity
+            require(identity.provider_id==self.context.broker and identity.source==original.source and
+                    (identity.order_id,identity.native_contract_id,identity.local_symbol)==
+                    (original.order_id,original.native_contract_id,original.local_symbol) and
+                    identity.order_namespace==fact.correlation.broker_order_session_key,
+                    "EXECUTION_ALIAS_INVALID", "Identity proof changed its provider, order or contract.")
         return self
