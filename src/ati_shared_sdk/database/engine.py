@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import logging
+import inspect
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -90,18 +91,42 @@ if SQLALCHEMY_AVAILABLE:
         def __init__(self, session: SQLAlchemyAsyncSession):
             self._session = session
             self._transaction_finalized = False
+            self._commit_callbacks = []
+
+        def after_commit(self, callback):
+            """Schedule a notification only after this transaction commits.
+
+            Notifications must be recoverable from durable application state.
+            Their failure cannot turn an already committed effect into an HTTP
+            failure or cause a caller to resend a financial command.
+            """
+            if self._transaction_finalized:
+                raise RuntimeError("Transaction has already finished")
+            self._commit_callbacks.append(callback)
+
+        async def _committed(self):
+            self._transaction_finalized = True
+            callbacks, self._commit_callbacks = self._commit_callbacks, []
+            for callback in callbacks:
+                try:
+                    result = callback()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    LOGGER.exception("Committed transaction notification failed; durable replay is required")
 
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, exc_type, exc, tb):
-            if exc_type is None and not self._transaction_finalized:
-                await self._session.commit()
-                self._transaction_finalized = True
-            elif exc_type is not None and not self._transaction_finalized:
-                await self._session.rollback()
-                self._transaction_finalized = True
-            await self._session.close()
+            try:
+                if exc_type is None and not self._transaction_finalized:
+                    await self.commit()
+                elif exc_type is not None and not self._transaction_finalized:
+                    await self.rollback()
+            finally:
+                self._commit_callbacks.clear()
+                await self._session.close()
 
         async def execute(self, sql: str, parameters=None):
             statement = sql
@@ -123,11 +148,12 @@ if SQLALCHEMY_AVAILABLE:
 
         async def commit(self):
             await self._session.commit()
-            self._transaction_finalized = True
+            await self._committed()
 
         async def rollback(self):
             await self._session.rollback()
             self._transaction_finalized = True
+            self._commit_callbacks.clear()
 
 
     class AsyncEngine:
