@@ -78,7 +78,7 @@ class ProtectionEntryAuthorization(EvidenceModel):
                 "NATIVE_OPERATION_UNAVAILABLE", "This account needs a supported native opening shape.")
         value = quote_value(spec.legs, market.quotes, now=quote_checked_at, purpose="ENTRY",
             max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
-            allowed_sources=frozenset({(group.execution_target.broker, market.feed)}))
+            allowed_sources=frozenset({(group.execution_target.broker, market.feed)}), execution_target=group.execution_target)
         require(value.value is not None and not value.reasons, "ENTRY_QUOTE_INVALID", "Entry quotes are no longer executable.")
         with localcontext() as context:
             context.prec = 160

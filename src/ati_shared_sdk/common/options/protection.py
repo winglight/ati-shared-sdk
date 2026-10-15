@@ -421,7 +421,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         else:
             priced = quote_value(spec.legs, market.quotes, now=now, purpose="LIQUIDATION",
                 max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
-                allowed_sources=frozenset({(state.execution_target.broker, market.feed)}))
+                allowed_sources=frozenset({(state.execution_target.broker, market.feed)}), execution_target=state.execution_target)
             reasons.extend(priced.reasons)
             if priced.value is not None:
                 value = decimal_string(priced.value)

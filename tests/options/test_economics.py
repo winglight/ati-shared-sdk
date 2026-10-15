@@ -38,6 +38,29 @@ def spy(golden):
     return [EconomicLeg.model_validate(value) for value in golden["selection"]["legs"]]
 
 
+@pytest.mark.parametrize('purpose', ['ENTRY', 'LIQUIDATION'])
+def test_paper_indicative_keeps_source_quality_and_all_price_checks(golden, purpose):
+    legs = spy(golden)
+    quotes = [quote(item, feed='INDICATIVE', quality='RESEARCH_ONLY') for item in legs]
+    target = ExecutionTarget.model_validate({**golden['plan']['spec']['execution_target'],
+        'broker':'ALPACA', 'environment':'PAPER'})
+    args = dict(now=NOW, purpose=purpose, allowed_sources=frozenset({('ALPACA','INDICATIVE')}))
+    priced = quote_value(legs, quotes, execution_target=target, **args)
+    assert priced.value is not None and not priced.reasons
+    assert all(q.quality == 'RESEARCH_ONLY' and q.feed == 'INDICATIVE' for q in quotes)
+    assert set(priced.warnings) == {f'PAPER_INDICATIVE_REFERENCE:{leg.leg_id}' for leg in legs}
+    for context in [None, target.model_copy(update={'environment':'LIVE'}),
+            target.model_copy(update={'broker':'IBKR'})]:
+        rejected = quote_value(legs, quotes, execution_target=context, **args)
+        assert rejected.value is None and any(r.startswith('QUOTE_NOT_EXECUTABLE') for r in rejected.reasons)
+    for changes, reason in [({'as_of':'2026-10-05T13:59:00Z'},'QUOTE_STALE'),
+            ({'bid_size':None},'QUOTE_SIZE_MISSING'), ({'bid':'3','ask':'2'},'QUOTE_CROSSED'),
+            ({'quality':'EXECUTABLE'},'QUOTE_NOT_EXECUTABLE')]:
+        changed = [quote(item, feed='INDICATIVE', quality='RESEARCH_ONLY').model_copy(update=changes) for item in legs]
+        rejected = quote_value(legs, changed, execution_target=target, **args)
+        assert rejected.value is None and any(r.startswith(reason) for r in rejected.reasons)
+
+
 def credit(golden):
     return [leg(golden, name="short550", underlying="QQQ", right="P", strike="550", ratio=-1),
             leg(golden, name="long545", underlying="QQQ", right="P", strike="545", ratio=1)]

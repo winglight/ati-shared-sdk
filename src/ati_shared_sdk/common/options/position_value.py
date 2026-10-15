@@ -34,7 +34,7 @@ def position_value(spec, evidence, quotes, *, now, feed):
     prices = {quote.contract_id: quote for quote in quotes}
     priced = quote_value(spec.legs, quotes, now=now, purpose="LIQUIDATION",
         max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
-        allowed_sources=frozenset({(query.context.broker, feed)}), actual=actual)
+        allowed_sources=frozenset({(query.context.broker, feed)}), actual=actual, execution_target=query.context)
     reasons = list(protection.ownership.quality_reasons)
     if not protection.ownership.complete:
         reasons.append("OWNERSHIP_INCOMPLETE")
