@@ -30,3 +30,11 @@ def test_descriptor_mutation_does_not_mutate_original_or_another_query():
     assert original.exchange=='' and changed.exchange=='EXPLICIT'
     assert original.conId==0 and 'conId' not in original
     with pytest.raises(AttributeError):original.nonexistent_field
+
+
+def test_legacy_attribute_results_are_normalized_without_losing_opaque_provider_fields():
+    from ati_shared_sdk.common.broker.instrument_query import contract_descriptor
+    original=SimpleNamespace(symbol='SPY',secType='STK',providerBinding={'id':'opaque'},_internal='private')
+    value=contract_descriptor(original)
+    assert value==dict(symbol='SPY',secType='STK',providerBinding={'id':'opaque'})
+    assert contract_descriptor({}) is None and contract_descriptor(object()) is None

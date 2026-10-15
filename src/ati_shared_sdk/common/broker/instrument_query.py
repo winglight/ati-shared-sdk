@@ -34,3 +34,17 @@ def contract_result(payload, *, like):
     if isinstance(like, Mapping) and not isinstance(like, BrokerContract):
         return payload
     return BrokerContract(payload)
+
+
+def contract_descriptor(value):
+    """Normalize a transport result without importing or constructing native SDKs."""
+    if isinstance(value,BrokerContract):
+        return value
+    if isinstance(value,Mapping):
+        return BrokerContract(value) if any(key in value for key in ('symbol','secType','conId','nativeBinding')) else None
+    if not hasattr(value,'symbol') or not hasattr(value,'secType'):
+        return None
+    fields={key:child for key,child in getattr(value,'__dict__',{}).items() if not key.startswith('_')}
+    if not fields:
+        fields={key:getattr(value,key) for key in BrokerContract._defaults if hasattr(value,key)}
+    return BrokerContract(fields)
