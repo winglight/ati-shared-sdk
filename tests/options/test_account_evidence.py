@@ -134,7 +134,7 @@ def test_execution_quantities_do_not_require_broker_cost_display_metadata(pair):
     observation, ownership = pair
     pos = copy(observation.positions[0], cost_basis_unit='UNKNOWN', cost_basis_cash=None, average_premium_per_unit=None)
     evidence = reconcile_account(copy(observation, positions=[pos], position_cost_required=False,
-        quality_reasons=['IB_POSITION_COST_UNIT_UNVERIFIED']), ownership)
+        quality_reasons=[], advisory_quality_reasons=['POSITION_COST_UNIT_UNVERIFIED']), ownership)
     assert evidence.complete and evidence.position_diffs[0].unallocated_signed_contracts == 0
     assert evidence.observation.positions[0].cost_basis_cash is None
     mismatch = copy(pos, signed_contracts=3)

@@ -41,13 +41,13 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
         value.require_fresh(now - timedelta(microseconds=1))
     with pytest.raises(OptionDomainError, match="TIME_INVALID"):
         value.require_fresh(now.replace(tzinfo=None))
-    # The original IB account may submit without an approval field TWS never
-    # supplies. UNKNOWN stays visible; known denials and other brokers do not
-    # acquire permission through this rule.
+    # The adapter explicitly delegates unknown approval to native order validation.
+    # Provider name and account environment do not affect this policy.
     wire = snapshot(pair)
     wire['capabilities'].update(approval_status='UNKNOWN', approval_level=None,
         permitted_structures=[], trading_entitlement='UNKNOWN', lifecycle_support='UNKNOWN',
-        readiness_reasons=['IB_OPTION_APPROVAL_UNOBSERVED', 'LIFECYCLE_SOURCE_UNVERIFIED'])
+        readiness_reasons=[], approval_authority='ORDER_VALIDATION', trading_authority='ORDER_VALIDATION',
+        advisory_reasons=['OPTION_APPROVAL_UNOBSERVED','LIFECYCLE_SOURCE_UNVERIFIED'])
     rehash(wire, reconcile_account(*pair).checkpoint)
     native = AccountEvidenceSnapshot.model_validate(wire)
     assert native.require_fresh(now).complete
@@ -56,8 +56,10 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
     assert native.capabilities.trading_permission_available
     denied = native.capabilities.model_copy(update=dict(approval_status='DENIED', trading_entitlement='DENIED'))
     assert not denied.permits_structure('LONG_CALL') and not denied.trading_permission_available
-    alpaca = native.capabilities.model_copy(update=dict(execution_target=native.capabilities.execution_target.model_copy(update=dict(broker='ALPACA'))))
-    assert not alpaca.permits_structure('LONG_CALL') and not alpaca.trading_permission_available
+    custom = native.capabilities.model_copy(update=dict(execution_target=native.capabilities.execution_target.model_copy(update=dict(broker='provider-v3', environment='LIVE'))))
+    assert custom.permits_structure('LONG_CALL') and custom.trading_permission_available
+    observed = custom.model_copy(update=dict(approval_authority=None, trading_authority=None))
+    assert not observed.permits_structure('LONG_CALL') and not observed.trading_permission_available
 
 
 @pytest.mark.parametrize("field,changed", [
