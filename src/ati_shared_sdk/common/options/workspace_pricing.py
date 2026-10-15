@@ -45,8 +45,10 @@ def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_ca
         require(q is not None and q.bid is not None and q.ask is not None and 0<=D(q.bid)<=D(q.ask),
                 'QUOTE_MISSING', 'Every fixed leg requires an uncrossed bid/ask snapshot.')
         a=D(q.ask if sign>0 else q.bid)+sign*D(buffer)
-        b=None; valuations={}; reasons=[]
+        b=None; valuations={}; cached_values={}; scenario_values={}
         def value(spot, at, shift):
+            key=(spot,at,shift)
+            if key in cached_values:return cached_values[key]
             base=bases.get(leg.contract.contract_id)
             require(base is not None and base.sigma is not None,'MODEL_INPUT_MISSING','Qualified IV, rates, dividends and calendar are required.')
             require(utc_datetime(at) <= utc_datetime(base.last_trade_at), 'VIEW_TARGET_OUTSIDE_CONTRACT', 'Opinion cannot extend past contract expiry.')
@@ -56,7 +58,8 @@ def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_ca
             require(result.convergence=='CONVERGED' and not result.reason_codes,
                 result.reason_codes[0] if result.reason_codes else 'MODEL_NOT_CONVERGED','Every model reference must converge.')
             valuations[spot+'@'+at]=result.model_dump(mode='json')
-            return D(result.fair_price)
+            cached_values[key]=D(result.fair_price)
+            return cached_values[key]
         base=bases.get(leg.contract.contract_id)
         if base:
             # B always uses the observed underlying, snapshot IV and remaining time.
@@ -69,9 +72,16 @@ def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_ca
                 a=value(scenario.entry_spot,at,scenario.iv_shift_points)+sign*D(buffer)
             else:
                 a=value(scenario.target_spot,scenario.target_at,scenario.iv_shift_points)-sign*(D(scenario.target_profit_cash)+D(fee_cash))/(leg.contract.multiplier*groups*count)
+        if scenario.opinion_enabled:
+            require(base is not None,'MODEL_INPUT_MISSING','User scenarios require qualified server model inputs.')
+            entry_at=max((base.valuation_at,scenario.entry_at),key=utc_datetime)
+            scenario_values=dict(entry_at=entry_at,target_at=scenario.target_at,
+                entry=decimal_string(value(scenario.entry_spot,entry_at,scenario.iv_shift_points)),
+                target=decimal_string(value(scenario.target_spot,scenario.target_at,scenario.iv_shift_points)),
+                stress=decimal_string(value(scenario.stop_spot,scenario.target_at,scenario.iv_shift_points)))
         layers.append(dict(leg_id=leg.leg_id,a=q.model_dump(mode='json'),a_price=rounded(a,ticks[leg.leg_id],sign>0),
             b=dict(model_price=rounded(b,ticks[leg.leg_id],sign>0) if b is not None else None,research_only=True,
-                reason_codes=[] if b is not None else ['MODEL_INPUT_NOT_REQUESTED']),model_valuations=valuations))
+                reason_codes=[] if b is not None else ['MODEL_INPUT_NOT_REQUESTED']),model_valuations=valuations,scenario_values=scenario_values))
     defaults=default_references(legs,{layer['leg_id']:layer['a_price'] for layer in layers})
     b_defaults=default_references(legs,{layer['leg_id']:layer['b']['model_price'] for layer in layers}) if all(layer['b']['model_price'] is not None for layer in layers) else [None]*len(layers)
     for layer,ref,b_ref in zip(layers,defaults,b_defaults):
