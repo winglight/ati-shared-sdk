@@ -72,7 +72,7 @@ class RunnerDispatchClient(OptionServiceHttpClient):
         try:
             receipt = StockDispatchReceipt.model_validate(response)
             require(receipt.request_hash == checked.request_hash, "DISPATCH_RECEIPT_INVALID", "Runner returned another order's receipt.")
-            require(receipt.adapter_id == {"ALPACA": "alpaca_paper", "IBKR": "ibkr_paper"}[checked.context.broker],
+            require(checked.expected_adapter_id is not None and receipt.adapter_id == checked.expected_adapter_id,
                     "DISPATCH_RECEIPT_INVALID", "Runner returned another adapter's receipt.")
         except (ValidationError, OptionDomainError) as exc:
             raise OptionDomainError("RUNNER_DISPATCH_RESPONSE_INVALID", "Runner returned an invalid dispatch receipt; reconcile before retrying.", status=502) from exc

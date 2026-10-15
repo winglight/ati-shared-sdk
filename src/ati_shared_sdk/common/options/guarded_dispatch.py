@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator, model_serializer
 
 from algo_trader_broker_sdk import OrderResult, StockOrderRequest, dataclass_to_payload
 from .account_evidence import EvidenceModel, Hash, Identifier
@@ -105,6 +105,14 @@ class ExposureSendIntent(EvidenceModel):
 class StockDispatchCommand(EvidenceModel):
     intent: ExposureSendIntent
     stock: StockDispatchPayload
+    expected_adapter_id: Identifier | None = None
+
+    @model_serializer(mode="wrap")
+    def retain_legacy_wire(self, handler):
+        payload = handler(self)
+        if self.expected_adapter_id is None:
+            payload.pop("expected_adapter_id", None)
+        return payload
 
     @property
     def context(self): return self.intent.context
