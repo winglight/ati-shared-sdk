@@ -13,10 +13,35 @@ from pydantic import ValidationError
 from ati_shared_sdk.common.options import models
 from ati_shared_sdk.common.options.canonical import (canonical_bytes, decimal_string, decimal_value,
                                                     strict_json_loads)
-from ati_shared_sdk.common.options.contract import content_hash
+from ati_shared_sdk.common.options.contract import content_hash, validate_wire
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.semantics import validate_command_for_spec
 from ati_shared_sdk.common.schemas.strategy_spec import StrategySpecDocument
+
+
+def test_repeated_schema_validation_isolates_mutations_and_rejects_changed_input(golden):
+    spec = golden['plan']['spec']
+    expected = deepcopy(spec)
+    first = validate_wire('OptionExecutionSpec', spec)
+    first['legs'][0]['contract']['strike'] = '900'
+    first['groups'] = 100
+    assert validate_wire('OptionExecutionSpec', spec) == expected
+    for field, value in [('groups', 2.0), ('groups', True), ('workflow_id', 'legacy')]:
+        changed = {**spec, field: value}
+        with pytest.raises(OptionDomainError): validate_wire('OptionExecutionSpec', changed)
+    assert spec == expected
+
+
+def test_cached_wire_does_not_cache_cross_field_semantics_or_authority(golden):
+    # These are structurally legal bytes but have the wrong contract identity.
+    # Priming structural validation must not make Pydantic accept the contract.
+    contract = deepcopy(golden['plan']['spec']['legs'][0]['contract'])
+    contract['strike'] = '901'
+    validate_wire('CanonicalContract', contract)
+    for _ in range(2):
+        with pytest.raises(ValidationError): models.CanonicalContract.model_validate(contract)
+    # A schema cache entry is scoped to its exact definition as well as bytes.
+    with pytest.raises(OptionDomainError): validate_wire('ExecutionTarget', contract)
 
 
 def test_fixed_open_limit_dispatch_does_not_expire_with_its_price_reference(golden):

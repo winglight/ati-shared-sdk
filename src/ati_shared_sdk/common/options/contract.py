@@ -8,7 +8,7 @@ import json
 from typing import Any, ClassVar
 
 from jsonschema import Draft202012Validator, FormatChecker
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import model_serializer, BaseModel, ConfigDict, model_validator
 
 from .canonical import (canonical_bytes, decimal_string, decimal_value, digest,
                         utc_datetime, utc_string)
@@ -50,7 +50,22 @@ def normalize_node(node: dict, value: Any) -> Any:
 
 
 def validate_wire(name: str, value: Any) -> dict | list:
-    canonical_bytes(value)  # Reject floats (including integral floats), unsafe integers, invalid Unicode.
+    wire = canonical_bytes(value)  # Reject floats, unsafe integers, invalid Unicode even on cache hits.
+    if len(wire) <= 65536:
+        # Cache only pure schema validation/normalization of exact content.
+        # Immutable bytes and a fresh decoded result prevent caller mutations
+        # from changing cached evidence. Dynamic semantics/authority are never
+        # cached and still run at every service boundary.
+        return json.loads(_validated_wire(name, wire))
+    return _validate_wire(name, value)
+
+
+@lru_cache(maxsize=256)
+def _validated_wire(name: str, wire: bytes) -> bytes:
+    return canonical_bytes(_validate_wire(name, json.loads(wire)))
+
+
+def _validate_wire(name: str, value: Any) -> dict | list:
     errors = sorted(validator(name).iter_errors(value), key=lambda error: str(list(error.absolute_path)))
     if errors:
         error = errors[0]
@@ -84,6 +99,17 @@ class OptionModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, revalidate_instances="always")
     _definition: ClassVar[str | None] = None
 
+    @model_serializer(mode="wrap")
+    def _omit_absent_extensions(self, handler):
+        # Optional additions must not change hashes of previously confirmed plans.
+        wire = handler(self)
+        if self._definition:
+            definition = SCHEMA["$defs"][self._definition]
+            for key in set(definition["properties"]) - set(definition.get("required", [])):
+                if wire.get(key) is None:
+                    wire.pop(key, None)
+        return wire
+
     @model_validator(mode="before")
     @classmethod
     def _wire(cls, value):
@@ -98,7 +124,21 @@ class OptionModel(BaseModel):
 
         value = payload(value)
         if cls._definition:
-            value = validate_wire(cls._definition, value)
+            # Pydantic revalidation of an existing frozen model exposes optional
+            # defaults as None before serializers run. Treat absent extensions
+            # consistently at every nesting level, preserving required nulls.
+            def omit_extensions(node, item):
+                if '$ref' in node:
+                    return omit_extensions(SCHEMA['$defs'][node['$ref'].split('/')[-1]], item)
+                if isinstance(item, dict) and 'properties' in node:
+                    required = set(node.get('required', []))
+                    return {key: omit_extensions(node['properties'].get(key, {}), child)
+                            for key, child in item.items()
+                            if child is not None or key in required or key not in node['properties']}
+                if isinstance(item, list):
+                    return [omit_extensions(node.get('items', {}), child) for child in item]
+                return item
+            value = validate_wire(cls._definition, omit_extensions(SCHEMA['$defs'][cls._definition], value))
         return value
 
     @model_validator(mode="after")
