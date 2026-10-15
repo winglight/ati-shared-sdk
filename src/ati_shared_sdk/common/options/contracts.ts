@@ -22,7 +22,7 @@ export type EconomicLeg = {
 
 export type ExecutionTarget = {
   readonly "account_id": string;
-  readonly "broker": "ALPACA" | "IBKR";
+  readonly "broker": string;
   readonly "environment": "PAPER" | "LIVE";
   readonly "profile_id": string;
   readonly "expected_generation": number;
@@ -31,7 +31,7 @@ export type ExecutionTarget = {
 export type ContractBinding = {
   readonly "leg_id": string;
   readonly "contract_id": string;
-  readonly "broker": "ALPACA" | "IBKR";
+  readonly "broker": string;
   readonly "environment": "PAPER" | "LIVE";
   readonly "profile_id": string;
   readonly "generation": number;
@@ -52,7 +52,7 @@ export type Quote = {
   readonly "ask_size": number | null;
   readonly "as_of": string;
   readonly "received_at": string;
-  readonly "provider": "ALPACA" | "IBKR" | "SYNTHETIC";
+  readonly "provider": string;
   readonly "feed": string;
   readonly "quality": "EXECUTABLE" | "RESEARCH_ONLY" | "STALE" | "MISSING" | "CROSSED";
   readonly "delta": DecimalString | null;
@@ -344,7 +344,7 @@ export type Fill = {
   readonly "price": DecimalString;
   readonly "multiplier": number;
   readonly "effective_at": string;
-  readonly "source": "SYNTHETIC" | "ALPACA" | "IBKR";
+  readonly "source": string;
   readonly "is_bust": boolean;
 };
 

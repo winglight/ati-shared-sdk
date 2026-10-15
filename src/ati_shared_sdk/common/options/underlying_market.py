@@ -55,7 +55,7 @@ class UnderlyingBar(EvidenceModel):
 
 class UnderlyingHistoryPage(UnderlyingHistoryQuery):
     bars: list[UnderlyingBar] = Field(max_length=1500)
-    source: Literal['ALPACA:native_stock_market', 'IBKR:native_stock_market']
+    source: Identifier
     observed_at: str
     coverage: Literal['PARTIAL', 'UNAVAILABLE']
     display_only: Literal[True] = True
@@ -78,7 +78,7 @@ class UnderlyingQuote(UnderlyingScope):
     last: str | None
     as_of: str
     observed_at: str
-    source: Literal['ALPACA:native_stock_market', 'IBKR:native_stock_market']
+    source: Identifier
     display_only: Literal[True] = True
 
     @field_validator('bid', 'ask', 'last')

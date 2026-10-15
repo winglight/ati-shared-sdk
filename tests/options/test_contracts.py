@@ -238,3 +238,16 @@ def test_selection_with_view_target_uses_shared_date_import(golden):
     selection['content_hash']=content_hash('OptionSelection',selection)
     with pytest.raises(ValidationError,match='TARGET_AFTER_EXPIRY'):
         models.OptionSelection.model_validate(selection)
+
+
+def test_provider_id_is_opaque_and_legacy_account_and_plan_hashes_stay_unchanged(golden):
+    from copy import deepcopy
+    from ati_shared_sdk.common.options.models import ExecutionTarget, ContractBinding, PlanVersion
+    original=PlanVersion.model_validate(golden['plan'])
+    target={**golden['plan']['spec']['execution_target'],'broker':'custom-provider.v2'}
+    assert ExecutionTarget.model_validate(target).broker=='custom-provider.v2'
+    binding={**golden['plan']['spec']['bindings'][0],'broker':'custom-provider.v2'}
+    assert ContractBinding.model_validate(binding).broker=='custom-provider.v2'
+    assert PlanVersion.model_validate(golden['plan']).model_dump(mode='json')==original.model_dump(mode='json')
+    for invalid in ['', 'bad provider', 'x'*129]:
+        with pytest.raises(ValueError):ExecutionTarget.model_validate({**target,'broker':invalid})
