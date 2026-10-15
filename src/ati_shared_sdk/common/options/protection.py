@@ -150,6 +150,14 @@ class ProtectionEvaluation(EvidenceModel):
     orders_checkpoint: Identifier
     account_checkpoint: Identifier
     quality_reasons: list[str]
+    input_mode: Literal['OWNED_FILL_OBSERVATION'] | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_current_reconciliation_wire(self, handler):
+        wire = handler(self)
+        if self.input_mode is None:
+            wire.pop('input_mode', None)
+        return wire
 
 
 class ProtectionTerminalRequest(EvidenceModel):
@@ -408,7 +416,7 @@ def opening_premium(spec, orders):
         return decimal_string(signed_net(spec.legs, prices))
 
 
-def evaluate_protection(details, market, *, now, global_halt=False, underlying=None):
+def evaluate_protection(details, market, *, now, global_halt=False, underlying=None, observation_only=False):
     spec, state = details.spec, details.session
     value, reasons = None, []
     if market is not None:
@@ -427,7 +435,16 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
                 value = decimal_string(priced.value)
     else:
         reasons.append("MARKET_DATA_UNAVAILABLE")
-    if details.account_evidence is None:
+    if observation_only:
+        # A quote-driven trigger observes actual recorded owned fills. It is
+        # never a close permit or a claim that old native balances are current.
+        # Close authorization independently requires fresh complete Account and
+        # Orders evidence, exact lot equality and current executable quotes.
+        reasons.append('ACCOUNT_REFRESH_REQUIRED_BEFORE_DISPATCH')
+        if details.orders_evidence is None or not details.orders_evidence.ownership.complete:
+            value = None
+            reasons.append('OWNERSHIP_REVIEW_REQUIRED')
+    elif details.account_evidence is None:
         value = None
         reasons.append("ACCOUNT_EVIDENCE_UNAVAILABLE")
     else:
