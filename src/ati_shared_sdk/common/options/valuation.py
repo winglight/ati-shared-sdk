@@ -300,7 +300,13 @@ class ImpliedVolatilityResult(ValuationModel):
 
 
 def implied_volatility(request:OptionValuationRequest,market_price:str,*,quote_at:str,quote_source:str,max_age_ms:int=30000)->ImpliedVolatilityResult:
-    """Bounded bisection; only qualified subvaluations can support an IV."""
+    """Bracketed interpolation; only qualified subvaluations support an IV.
+
+    Interpolate within the price bracket to avoid repeatedly solving expensive
+    American trees far from the root. Bisection every fourth iteration and an
+    interior clamp preserve bounded progress even for nearly flat deep ITM/OTM
+    curves. The model, convergence checks and price tolerance are unchanged.
+    """
     price=D(market_price)
     require(price>=0,'MODEL_PRICE_INVALID','Option quote cannot be negative')
     request=OptionValuationRequest.model_validate(request.model_dump(mode='json'))
@@ -327,8 +333,11 @@ def implied_volatility(request:OptionValuationRequest,market_price:str,*,quote_a
     if not lower_bound<=price<=D(upper.fair_price):
         return ImpliedVolatilityResult(**common,sigma=None,iterations=0,price_error=None,reason_codes=['QUOTE_OUTSIDE_MODEL_BOUNDS'])
     error=None
+    low_price, high_price = float(lower_bound), float(D(upper.fair_price))
     for iteration in range(1,101):
-        mid=(low+high)/2
+        fraction = (float(price)-low_price)/(high_price-low_price) if high_price>low_price else .5
+        if iteration % 4 == 0 or not math.isfinite(fraction): fraction=.5
+        mid=low+(high-low)*min(.95,max(.05,fraction))
         result=solve(mid)
         if result.fair_price is None:
             return ImpliedVolatilityResult(**common,sigma=None,iterations=iteration,price_error=None,reason_codes=['IV_MODEL_NOT_CONVERGED'])
@@ -338,7 +347,7 @@ def implied_volatility(request:OptionValuationRequest,market_price:str,*,quote_a
                 price_error=decimal_string(abs(error)),reason_codes=[] if result.convergence=='CONVERGED' else ['IV_MODEL_NOT_CONVERGED'])
         if result.convergence!='CONVERGED' and (result.estimated_error is None or abs(error)<=D(result.estimated_error)):
             return ImpliedVolatilityResult(**common,sigma=None,iterations=iteration,price_error=decimal_string(abs(error)),reason_codes=['IV_MODEL_NOT_CONVERGED'])
-        if error>0:high=mid
-        else:low=mid
+        if error>0:high,high_price=mid,float(D(result.fair_price))
+        else:low,low_price=mid,float(D(result.fair_price))
     return ImpliedVolatilityResult(**common,sigma=None,iterations=100,price_error=decimal_string(abs(error)) if error is not None else None,
         reason_codes=['IV_NOT_CONVERGED'])
