@@ -16,7 +16,7 @@ def native_event_facts(value: OptionNativeInterpretation) -> BrokerFactBatch:
         if item.revision is None:
             return item.execution_id, 1
         # Only the adapter's explicit native revision authority links versions.
-        # Raw evidence and the SDK item retain the full delivered (.02, ...) ID.
+        # Raw evidence and the SDK item retain the full delivered execution ID.
         item.revision.check_native_id(item.execution_id)
         return item.revision.original_execution_id, item.revision.revision
     facts = []
