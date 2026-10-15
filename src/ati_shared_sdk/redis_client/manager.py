@@ -163,27 +163,10 @@ class RedisClientManager:
                         self._pubsub_states.pop(loop, None)
                     raise
                 state.client = client
-            else:
-                client = state.client
-                try:
-                    await client.ping()
-                except Exception as exc:
-                    LOGGER.warning(
-                        "Redis pubsub client ping failed; recreating client: %s",
-                        exc,
-                    )
-                    try:
-                        await client.close()
-                    except Exception:  # pragma: no cover - defensive cleanup
-                        LOGGER.exception("Failed to close stale Redis pubsub client")
-                    client = self._create_client()
-                    try:
-                        await client.ping()
-                    except Exception:
-                        with self._pubsub_state_lock:
-                            self._pubsub_states.pop(loop, None)
-                        raise
-                    state.client = client
+            # Redis owns connection-level reconnects. Probing an existing pool
+            # here and closing it on one failed DNS/connect attempt disconnects
+            # every active listener sharing the pool. Listener heartbeats and
+            # subscription retries recover only their affected connection.
 
             with self._pubsub_state_lock:
                 state.ref_count += 1
