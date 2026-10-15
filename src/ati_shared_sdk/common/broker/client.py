@@ -973,18 +973,5 @@ def _contract_payload(contract: Mapping[str, Any] | Any) -> dict[str, Any]:
 
 
 def _contract_result(payload: Any, *, like: Any) -> Any:
-    if isinstance(like, Mapping) or not isinstance(payload, Mapping):
-        return payload
-    try:
-        from ib_async import Contract
-    except Exception:
-        return payload
-    allowed = set(getattr(Contract, "__dataclass_fields__", {}) or {})
-    values = {key: value for key, value in payload.items() if key in allowed}
-    try:
-        return Contract.create(**values)
-    except Exception:
-        try:
-            return Contract(**values)
-        except Exception:
-            return payload
+    from .instrument_query import contract_result
+    return contract_result(payload, like=like)
