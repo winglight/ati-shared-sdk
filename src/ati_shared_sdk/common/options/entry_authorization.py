@@ -10,6 +10,7 @@ from pydantic import Field, model_serializer
 from .account_evidence import EvidenceModel, Hash, account_key
 from .canonical import decimal_value, digest, utc_datetime
 from .economics import quote_value
+from .schedule import within_entry_window
 from .errors import require
 from .market import OptionMarketEvidence
 from .models import OptionOrderGroupCommand
@@ -59,7 +60,7 @@ class ProtectionEntryAuthorization(EvidenceModel):
         require(group.action == "OPEN" and command.bindings == spec.bindings and group.groups == (terms.remaining_groups if terms else spec.groups)
                 and group.time_in_force == spec.order_policy.time_in_force,
                 "ENTRY_COMMAND_MISMATCH", "Opening must use the exact confirmed plan and bindings.")
-        require(utc_datetime(spec.entry_policy.valid_from) <= now < utc_datetime(spec.entry_policy.entry_deadline)
+        require(within_entry_window(spec, now)
                 and now < utc_datetime(command.expires_at)
                 and quote_checked_at < utc_datetime(market.expires_at),
                 "ENTRY_WINDOW_CLOSED", "Opening command, quote or confirmed entry window expired.")

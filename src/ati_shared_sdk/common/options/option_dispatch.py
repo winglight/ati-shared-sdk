@@ -7,6 +7,7 @@ from pydantic import model_validator
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import utc_datetime
+from .schedule import within_entry_window
 from .errors import require
 from .market import OptionMarketEvidence
 from .models import OptionExecutionSpec, OptionOrderGroupCommand
@@ -27,7 +28,7 @@ class OptionDispatchApproval(EvidenceModel):
         require(self.command_hash == command.payload_hash, "DISPATCH_AUTHORIZATION_INVALID", "Orders authorized another command.")
         validate_command_for_spec(command.model_dump(mode="json"), self.spec.model_dump(mode="json"))
         if command.order_group.action == "OPEN":
-            require(utc_datetime(self.spec.entry_policy.valid_from) <= now < utc_datetime(self.spec.entry_policy.entry_deadline),
+            require(within_entry_window(self.spec, now),
                     "ENTRY_WINDOW_CLOSED", "The confirmed entry window closed before native dispatch.")
         require(self.market.snapshot_hash == command.quote_snapshot_hash and self.market.query.context == command.order_group.execution_target,
                 "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
