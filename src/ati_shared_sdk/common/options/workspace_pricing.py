@@ -11,7 +11,7 @@ from .valuation import OptionValuationRequest, value_option
 
 
 def rounded(value, tick, long):
-    require(D(tick) > 0, 'PRICE_TICK_UNKNOWN', 'A certified leg tick is required.')
+    require(D(tick) > 0, 'PRICE_TICK_UNKNOWN', "The contract's minimum price increment is required.")
     return decimal_string(max(D(tick), (value / D(tick)).to_integral_value(rounding=ROUND_FLOOR if long else ROUND_CEILING) * D(tick)))
 
 
@@ -26,10 +26,19 @@ def default_references(legs, entries):
             'take_profit': max(D('0'), max(payoff)-entry)/2 if tail<=0 else None}
     for key,cap in caps.items():
         distance = abs(sum(leg.ratio*(ref[key]-D(ref['entry'])) for leg,ref in zip(legs,refs)))
-        for ref in refs:
+        for leg,ref in zip(legs,refs):
             if cap is not None and distance>cap and distance>0:
                 ref[key] = D(ref['entry'])+(ref[key]-D(ref['entry']))*cap/distance
-            ref[key] = decimal_string(max(D('0.01'), ref[key].quantize(D('0.01'), rounding=ROUND_HALF_UP)))
+            raw,entry=ref[key],D(ref['entry'])
+            direction=-1 if (key=='stop')==(leg.ratio>0) else 1
+            display=max(D('0.01'),raw.quantize(D('0.01'),rounding=ROUND_HALF_UP))
+            if direction*(display-entry)<=0 and direction*(raw-entry)>0:
+                # SL/TP are allocation references, not individual limit orders.
+                # A one-cent entry still has a positive fractional-cent target.
+                display=max(D('0.000000000001'),raw.quantize(D('0.000000000001'),rounding=ROUND_HALF_UP))
+            require(direction*(display-entry)>0,'PRICE_REFERENCE_UNAVAILABLE',
+                'The quote leaves no bounded stop or profit target; adjust the entry reference.')
+            ref[key] = decimal_string(display)
     return refs
 
 
