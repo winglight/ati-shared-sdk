@@ -453,6 +453,10 @@ class BrokerRunnerClient(OptionsReadClientMixin):
     async def request_contract_details(self, contract: Mapping[str, Any] | Any) -> list[dict[str, Any]]:
         return await self._post("/broker/contracts/details", _contract_payload(contract))
 
+    async def request_session_calendar(self, contract, *, symbol, session, session_profile=None, timestamp):
+        return await self._post('/broker/contracts/session-calendar',dict(contract=_contract_payload(contract),
+            symbol=symbol,session=session,session_profile=session_profile,timestamp=timestamp.isoformat()))
+
     async def request_option_parameters(
         self, *, symbol: str, con_id: int, sec_type: str = "STK", exchange: str = ""
     ) -> list[dict[str, Any]]:
