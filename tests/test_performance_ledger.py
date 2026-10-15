@@ -165,3 +165,25 @@ def test_day_and_dst_boundaries():
     rows = [fill("1", 1, "BUY", 1, 100, "A", 1)]
     rows[0]["fill_time"] = "2026-10-04T01:00:00Z"  # Saturday ET stays Saturday
     assert PerformanceLedger(rows).snapshot()["byDay"][0]["date"] == "2026-10-03"
+
+
+def test_http_read_model_preserves_scoped_snapshots_and_incomplete_evidence():
+    import json
+
+    for rows in (sample(), [*sample(), {**sample()[-1], 'commission': 4}],
+                 [{**sample()[0], 'commission': None}, *sample()[1:]]):
+        ledger = PerformanceLedger(rows)
+        restored = PerformanceLedger.from_read_model(json.loads(json.dumps(ledger.to_read_model())))
+        for filters in ({}, {'owners': {'A'}}, {'owners': {'B'}},
+                        {'start': datetime(2026, 10, 1, 15, tzinfo=timezone.utc)},
+                        {'package_id': 999}, {'version_id': 999}, {'symbol': 'X'}):
+            assert restored.snapshot(**filters) == ledger.snapshot(**filters)
+
+
+def test_http_read_model_rejects_incompatible_calculation_version():
+    import pytest
+
+    payload = PerformanceLedger(sample()).to_read_model()
+    payload['calculationVersion'] = 'unknown'
+    with pytest.raises(ValueError, match='Unsupported'):
+        PerformanceLedger.from_read_model(payload)
