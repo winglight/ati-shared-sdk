@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ati_shared_sdk.common.discovery import RedisServiceDiscovery, ServiceDiscovery
+from ati_shared_sdk.common.change_signals import ChangeSignals
 from ati_shared_sdk.redis_client.manager import RedisClientManager
 from ati_shared_sdk.shared.service_config import ServiceConfigResolver
 
@@ -56,6 +57,7 @@ class DiscoveredServiceClientBootstrap:
         retry_interval: float = 5.0,
         on_update: ClientUpdateCallback | None = None,
         logger: logging.Logger | None = None,
+        change_signals=None,
     ) -> None:
         self._redis_manager = redis_manager
         self._app_state = app_state
@@ -69,6 +71,8 @@ class DiscoveredServiceClientBootstrap:
         self._clients: dict[str, Any] = {}
         self._resolvers: dict[str, ServiceConfigResolver] = {}
         self._stop_event = asyncio.Event()
+        self._change_signals = change_signals or (
+            ChangeSignals(redis_manager, key=self._registry_key + ':changes') if redis_manager is not None else None)
 
     @property
     def discovery(self) -> ServiceDiscovery | None:
@@ -121,19 +125,53 @@ class DiscoveredServiceClientBootstrap:
         return True
 
     async def run_forever(self) -> None:
-        """Continuously recover discovery and client bindings until stopped."""
+        """Bind on startup/reconnect and committed registry changes, never poll."""
+        if not self._enabled or self._change_signals is None:
+            await self.ensure_once()
+            await self._stop_event.wait()
+            return
+        stopped = asyncio.create_task(self._stop_event.wait())
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    # Capture before binding, including topology updates that
+                    # arrive while dependent service clients are constructed.
+                    changes = await self._change_signals.open()
+                    await self._bind_notified()
+                    while not self._stop_event.is_set():
+                        waiting = asyncio.create_task(changes.wait())
+                        try:
+                            done, _ = await asyncio.wait({waiting, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                            if stopped in done:
+                                return
+                            hints = waiting.result()
+                        finally:
+                            waiting.cancel()
+                            await asyncio.gather(waiting, return_exceptions=True)
+                        if any(topic == 'service.registry' for topic, _ in hints):
+                            await self._bind_notified()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._logger.exception('Discovery notification transport disconnected')
+                    # Retry only a failed subscription transport. An idle,
+                    # healthy subscription never repeats ensure_once or HTTP.
+                    try:
+                        async with asyncio.timeout(self._retry_interval):
+                            await self._stop_event.wait()
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            stopped.cancel()
+            await asyncio.gather(stopped, return_exceptions=True)
 
-        while not self._stop_event.is_set():
-            try:
-                await self.ensure_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self._logger.exception("Failed to refresh discovered service clients")
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self._retry_interval)
-            except asyncio.TimeoutError:
-                continue
+    async def _bind_notified(self):
+        try:
+            await self.ensure_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._logger.exception('Client binding awaits another registry notification')
 
     def stop(self) -> None:
         self._stop_event.set()
