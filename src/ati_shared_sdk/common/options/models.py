@@ -77,6 +77,7 @@ class Quote(OptionModel):
     greeks_as_of: str | None
     oi: int | None
     oi_date: str | None
+    reference_pricing_allowed: bool | None = None
 
 
 class TemplatePin(OptionModel):

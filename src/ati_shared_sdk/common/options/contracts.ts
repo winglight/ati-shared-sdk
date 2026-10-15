@@ -64,6 +64,7 @@ export type Quote = {
   readonly "greeks_as_of": string | null;
   readonly "oi": number | null;
   readonly "oi_date": string | null;
+  readonly "reference_pricing_allowed"?: boolean;
 };
 
 export type TemplatePin = {

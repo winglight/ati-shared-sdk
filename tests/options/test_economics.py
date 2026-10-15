@@ -39,24 +39,26 @@ def spy(golden):
 
 
 @pytest.mark.parametrize('purpose', ['ENTRY', 'LIQUIDATION'])
-def test_paper_indicative_keeps_source_quality_and_all_price_checks(golden, purpose):
+@pytest.mark.parametrize('provider', ['ALPACA', 'provider-v3'])
+@pytest.mark.parametrize('environment', ['PAPER', 'LIVE'])
+def test_adapter_reference_pricing_uses_same_rules_in_all_account_environments(golden, purpose, provider, environment):
     legs = spy(golden)
-    quotes = [quote(item, feed='INDICATIVE', quality='RESEARCH_ONLY') for item in legs]
+    quotes = [quote(item, provider=provider, feed='INDICATIVE', quality='RESEARCH_ONLY', reference_pricing_allowed=True) for item in legs]
     target = ExecutionTarget.model_validate({**golden['plan']['spec']['execution_target'],
-        'broker':'ALPACA', 'environment':'PAPER'})
-    args = dict(now=NOW, purpose=purpose, allowed_sources=frozenset({('ALPACA','INDICATIVE')}))
+        'broker':provider, 'environment':environment})
+    args = dict(now=NOW, purpose=purpose, allowed_sources=frozenset({(provider,'INDICATIVE')}))
     priced = quote_value(legs, quotes, execution_target=target, **args)
     assert priced.value is not None and not priced.reasons
     assert all(q.quality == 'RESEARCH_ONLY' and q.feed == 'INDICATIVE' for q in quotes)
-    assert set(priced.warnings) == {f'PAPER_INDICATIVE_REFERENCE:{leg.leg_id}' for leg in legs}
-    for context in [None, target.model_copy(update={'environment':'LIVE'}),
-            target.model_copy(update={'broker':'IBKR'})]:
+    assert set(priced.warnings) == {f'INDICATIVE_REFERENCE:{leg.leg_id}' for leg in legs}
+    for context in [None, target.model_copy(update={'broker':'IBKR'})]:
         rejected = quote_value(legs, quotes, execution_target=context, **args)
         assert rejected.value is None and any(r.startswith('QUOTE_NOT_EXECUTABLE') for r in rejected.reasons)
     for changes, reason in [({'as_of':'2026-10-05T13:59:00Z'},'QUOTE_STALE'),
             ({'bid_size':None},'QUOTE_SIZE_MISSING'), ({'bid':'3','ask':'2'},'QUOTE_CROSSED'),
-            ({'quality':'EXECUTABLE'},'QUOTE_NOT_EXECUTABLE')]:
-        changed = [quote(item, feed='INDICATIVE', quality='RESEARCH_ONLY').model_copy(update=changes) for item in legs]
+            ({'reference_pricing_allowed':None},'QUOTE_NOT_EXECUTABLE'),
+            ({'feed':'DELAYED'},'QUOTE_NOT_EXECUTABLE'), ({'feed':'FROZEN'},'QUOTE_NOT_EXECUTABLE')]:
+        changed = [quote(item, provider=provider, feed='INDICATIVE', quality='RESEARCH_ONLY', reference_pricing_allowed=True).model_copy(update=changes) for item in legs]
         rejected = quote_value(legs, changed, execution_target=target, **args)
         assert rejected.value is None and any(r.startswith(reason) for r in rejected.reasons)
 

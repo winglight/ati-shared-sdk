@@ -431,6 +431,9 @@
               "type": "null"
             }
           ]
+        },
+        "reference_pricing_allowed": {
+          "type": "boolean"
         }
       },
       "required": [
