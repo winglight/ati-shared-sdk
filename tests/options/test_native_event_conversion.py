@@ -21,9 +21,9 @@ def test_conversion_preserves_native_identity_and_never_generates_parent_cash_or
     assert execution.correlation.broker_order_id == "child" and execution.leg_id is None
     assert native_event_facts(replace(value, scope=replace(value.scope, profile_id="other", expected_generation=9))) == batch
     revised = replace(value, session_key="IBKR_PERM_ID", executions=(replace(value.executions[0],
-        execution_id="0001.abc.01.02", revision=OptionExecutionRevision("IB_EXECUTION_ID", "0001.abc.01.01", 2)),),
+        execution_id="0001.abc.01.02", revision=OptionExecutionRevision("IB_EXECUTION_ID", "0001.abc.01.01", 2, provider_id="IBKR", order_namespace="IBKR_PERM_ID", native_execution_id="0001.abc.01.02")),),
         fees=(OptionNativeFee("child", "0001.abc.01.02", "0.6", "USD", value.effective_at,
-              OptionExecutionRevision("IB_EXECUTION_ID", "0001.abc.01.01", 2)),))
+              OptionExecutionRevision("IB_EXECUTION_ID", "0001.abc.01.01", 2, provider_id="IBKR", order_namespace="IBKR_PERM_ID", native_execution_id="0001.abc.01.02")),))
     corrected = native_event_facts(revised).facts
     assert [(fact.broker_execution_id, fact.revision) for fact in corrected if fact.kind in {"EXECUTION", "FEE"}] == [
         ("0001.abc.01.01", 2), ("0001.abc.01.01", 2)]
@@ -37,3 +37,14 @@ def test_single_order_links_once_and_child_only_execution_uses_native_correlatio
     child = native_event_facts(replace(single, client_order_ref=None, status=None))
     assert [fact.kind for fact in child.facts] == ["EXECUTION"]
     assert child.facts[0].correlation.client_order_ref is None
+
+
+def test_another_adapter_can_attest_revisions_without_native_id_parsing_in_transport():
+    value=observation()
+    revision=OptionExecutionRevision("provider.revision.feed","opaque/original",3,
+        provider_id="provider-v3",order_namespace="provider.orders",native_execution_id="opaque/correction/three")
+    revised=replace(value,session_key="provider.orders",executions=(replace(value.executions[0],
+        execution_id="opaque/correction/three",revision=revision),))
+    fill=next(f for f in native_event_facts(revised).facts if f.kind=="EXECUTION")
+    assert fill.broker_execution_id=="opaque/original" and fill.revision==3
+    assert revised.executions[0].execution_id=="opaque/correction/three"
