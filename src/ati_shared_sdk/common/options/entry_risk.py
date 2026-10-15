@@ -184,7 +184,7 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
             and market.query.purpose == "ENTRY" and market.executable and execution_status_available(market.capability_status, target)
             and now < utc_datetime(market.expires_at), "ENTRY_QUOTE_INVALID", "A current executable ENTRY snapshot is required.")
     quoted = quote_value(spec.legs, market.quotes, now=now, purpose="ENTRY", max_age_ms=spec.entry_policy.max_quote_age_ms,
-        max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}))
+        max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms, allowed_sources=frozenset({(target.broker, market.feed)}), execution_target=target)
     require(quoted.value is not None and not quoted.reasons, "ENTRY_QUOTE_INVALID", "Entry prices are not executable.")
     if spec.entry_policy.underlying_trigger is not None:
         spot = decimal_value(protective_underlying_price(underlying, spec, market, now))

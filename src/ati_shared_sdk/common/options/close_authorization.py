@@ -97,7 +97,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
             and (len(legs) == 1 or shape.native_combo), "NATIVE_OPERATION_UNAVAILABLE", "The native shape cannot execute this close.")
     value = quote_value(legs, market.quotes, now=now, purpose="LIQUIDATION",
         max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
-        allowed_sources=frozenset({(state.execution_target.broker, market.feed)}))
+        allowed_sources=frozenset({(state.execution_target.broker, market.feed)}), execution_target=state.execution_target)
     require(value.value is not None and not value.reasons, "EXIT_BLOCKED_PRICE", "Closing quotes are not executable.")
     with localcontext() as context:
         context.prec = 160
