@@ -98,9 +98,11 @@ class OptionModelEntryEvidence(EvidenceModel):
         require(self.inputs.market==market and q.context==request.context and q.legs==spec.legs and q.bindings==spec.bindings and
             q.purpose=='ENTRY' and q.groups==spec.groups and q.risk_budget_cash==spec.risk_policy.max_loss_cash and
             q.max_age_ms==spec.entry_policy.max_quote_age_ms and q.max_leg_skew_ms==spec.entry_policy.max_leg_skew_ms and
-            q.threshold==terms.threshold and q.profit_cap==terms.profit_cap and
-            now<min(utc_datetime(self.inputs.expires_at),utc_datetime(terms.target_at)),
+            q.threshold==terms.threshold and q.profit_cap==terms.profit_cap,
             'MODEL_INPUT_CHANGED','Risk model inputs must belong to the same executable quote, plan and fixed terms.')
+        require(now < utc_datetime(terms.target_at), 'TARGET_EXPIRED', 'The frozen model target has expired.')
+        require(now < utc_datetime(self.inputs.expires_at), 'MODEL_INPUT_STALE',
+            'Refresh the expired model quotes within the confirmed monitoring window.')
         require(market.execution_shape is not None and market.execution_shape.get('net_tick') is not None,
             'PRICE_TICK_UNKNOWN','Model entry requires the current supported native net tick.')
         require(fee_policy.opening_fee_cash is not None and fee_policy.closing_fee_cash is not None,
