@@ -913,7 +913,9 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         detail = payload.get("detail", payload) if isinstance(payload, Mapping) else payload
         message = detail.get("message") if isinstance(detail, Mapping) else str(detail)
         code = detail.get("code") if isinstance(detail, Mapping) else None
-        details = {"status_code": response.status_code, "payload": payload}
+        native_details = detail.get('details') if isinstance(detail, Mapping) else None
+        details = {**(dict(native_details) if isinstance(native_details, Mapping) else {}),
+                   "status_code": response.status_code, "payload": payload}
         text = str(message or "Broker runner request failed")
         if code in {
             "dom_not_supported",
@@ -921,11 +923,9 @@ class BrokerRunnerClient(OptionsReadClientMixin):
             "unsupported_broker_capability",
         } or (isinstance(code, str) and code.endswith("_not_supported")):
             raise BrokerCapabilityError(text, code=str(code), details=details)
-        # A broker-runner 503 means the runner is reachable but its upstream
-        # broker session is not.  Preserve that distinction for callers so a
-        # temporary IB disconnect is surfaced as 503, rather than being
-        # treated as a contract/business failure (or an unhandled 500).
-        if response.status_code == 503 or code == "broker_connection_error":
+        # HTTP availability does not establish that a native business error
+        # permits retry. Preserve the adapter's typed recovery projection.
+        if code == "broker_connection_error" or response.status_code == 503 and not code:
             raise BrokerConnectionError(text, details=details)
         if isinstance(code, str) and ("order" in code or response.status_code == 400):
             raise BrokerOrderError(text, code=code, details=details)
