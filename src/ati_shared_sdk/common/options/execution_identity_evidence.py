@@ -3,7 +3,7 @@ from pydantic import model_validator
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest
 from .errors import require
-from .order_events import AlpacaExecutionOrigin
+from .order_events import NativeExecutionOrigin
 
 
 class NativeIdentityEvidence(EvidenceModel):
@@ -11,7 +11,7 @@ class NativeIdentityEvidence(EvidenceModel):
     runner_receipt_id: Identifier
     raw_hash: Hash
     fact_hash: Hash
-    identity: AlpacaExecutionOrigin
+    identity: NativeExecutionOrigin
     evidence_hash: Hash
 
     @model_validator(mode="after")
