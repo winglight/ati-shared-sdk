@@ -133,10 +133,14 @@ def test_leg_direction_remains_stable_after_stop_passes_entry(golden):
 def test_protective_underlying_rejects_other_scope_stale_and_delayed(golden):
     from ati_shared_sdk.common.options.underlying_market import UnderlyingSnapshot,protective_underlying_price
     spec=OptionExecutionSpec.model_validate(golden['plan']['spec'])
-    wire=dict(context=spec.execution_target.model_dump(mode='json'),underlying='SPY',bid='599.9',ask='600.1',last='900',as_of='2026-10-05T14:00:00Z',observed_at='2026-10-05T14:00:00Z',source=spec.execution_target.broker+':native_stock_market',feed='SIP',quote_time_basis='PROVIDER_QUOTE',bid_size='20',ask_size='30')
+    wire=dict(context=spec.execution_target.model_dump(mode='json'),underlying='SPY',bid='599.9',ask='600.1',last='900',as_of='2026-10-05T14:00:00Z',observed_at='2026-10-05T14:00:00Z',source=spec.execution_target.broker+':native_stock_market',feed='SIP',price_quality='CURRENT',quote_time_basis='PROVIDER_QUOTE',bid_size='20',ask_size='30')
     market=N(quotes=[N(as_of=wire['as_of'])])
     assert protective_underlying_price(UnderlyingSnapshot.model_validate(wire),spec,market,NOW)=='600'
-    for updates,code in [({'feed':'DELAYED'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'UNKNOWN'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'IBKR_FROZEN'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'as_of':'2026-10-05T13:59:00Z'},'UNDERLYING_QUOTE_STALE'),({'bid_size':'0'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'underlying':'QQQ'},'PROTECTION_SCOPE_CONFLICT')]:
+    legacy = UnderlyingSnapshot.model_validate(wire).model_dump(mode='json')
+    legacy.pop('price_quality')
+    assert UnderlyingSnapshot.model_validate(legacy).model_dump(mode='json') == legacy
+    assert protective_underlying_price(UnderlyingSnapshot.model_validate({**wire,'feed':'new-provider-feed'}),spec,market,NOW)=='600'
+    for updates,code in [({'price_quality':None},'UNDERLYING_QUOTE_UNAVAILABLE'),({'price_quality':'DELAYED'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'DELAYED'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'UNKNOWN'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'feed':'IBKR_FROZEN'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'as_of':'2026-10-05T13:59:00Z'},'UNDERLYING_QUOTE_STALE'),({'bid_size':'0'},'UNDERLYING_QUOTE_UNAVAILABLE'),({'underlying':'QQQ'},'PROTECTION_SCOPE_CONFLICT')]:
         with pytest.raises(OptionDomainError,match=code):protective_underlying_price(UnderlyingSnapshot.model_validate({**wire,**updates}),spec,market,NOW)
 
 
