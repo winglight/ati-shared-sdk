@@ -5,7 +5,7 @@ from copy import deepcopy
 import httpx
 import pytest
 
-from ati_shared_sdk.common.options.reference_collection import ResearchReferenceCollector, SOURCES
+from ati_shared_sdk.broker_adapters.alpaca.reference_collection import ResearchReferenceCollector, SOURCES
 from ati_shared_sdk.common.options.reference_inputs import OptionReferenceInput
 from ati_shared_sdk.common.options.errors import OptionDomainError
 
