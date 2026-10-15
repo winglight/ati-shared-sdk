@@ -1,5 +1,7 @@
 import httpx
 import pytest
+from datetime import datetime,timezone
+from unittest.mock import AsyncMock
 
 from ati_shared_sdk.common.broker.client import BrokerRunnerClient
 from algo_trader_broker_sdk.errors import BrokerError, BrokerConnectionError, is_transport_failure
@@ -19,3 +21,13 @@ def test_503_preserves_adapter_recovery_instead_of_promoting_business_rejection(
 def test_explicit_connection_failure_remains_transport_error():
     with pytest.raises(BrokerConnectionError):
         BrokerRunnerClient._handle_response(httpx.Response(503,json={'code':'broker_connection_error','message':'offline'}))
+
+
+@pytest.mark.asyncio
+async def test_calendar_client_forwards_opaque_contract_to_own_runner():
+    client = BrokerRunnerClient(object())
+    client._post = AsyncMock(return_value=[{'normalized':'native-window'}])
+    now = datetime(2026,11,27,15,tzinfo=timezone.utc)
+    assert await client.request_session_calendar({'opaqueContractKey':'native'},symbol='SPY',session='RTH',timestamp=now) == [{'normalized':'native-window'}]
+    client._post.assert_awaited_once_with('/broker/contracts/session-calendar',dict(contract={'opaqueContractKey':'native'},
+        symbol='SPY',session='RTH',session_profile=None,timestamp=now.isoformat()))
