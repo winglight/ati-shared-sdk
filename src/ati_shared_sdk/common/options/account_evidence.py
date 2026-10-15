@@ -253,7 +253,7 @@ class AccountFeeEvidence(EvidenceModel):
 
 
 class CashExecutionEvidence(EvidenceModel):
-    source: Literal["ALPACA_ACCOUNT_FILL", "IB_ACCOUNT_EXECUTION"]
+    source: Identifier
     activity_id: Identifier
     execution_id: Identifier
     broker_order_id: Identifier
@@ -277,26 +277,18 @@ class CashExecutionEvidence(EvidenceModel):
 
     @model_validator(mode="after")
     def exact_execution(self):
-        from uuid import UUID
         quantity = decimal_value(self.quantity)
         require(quantity > 0 and quantity == quantity.to_integral_value() and decimal_value(self.price) >= 0,
                 "EXPOSURE_FILLS_INVALID", "Account execution requires exact whole-share economics.")
-        if self.source == "ALPACA_ACCOUNT_FILL":
-            require(str(UUID(self.execution_id)) == self.execution_id and
-                    self.activity_id.endswith("::" + self.execution_id) and
-                    str(UUID(self.broker_order_id)) == self.broker_order_id and
-                    self.instrument_id == "ALPACA:" + str(UUID(self.instrument_id.removeprefix("ALPACA:"))),
-                    "EXPOSURE_FILLS_INVALID", "Retain the full activity ID and exact native identities.")
-        else:
-            import re
-            from algo_trader_broker_sdk.options_events import OptionExecutionRevision
-            family, _, suffix = self.execution_id.rpartition(".")
-            require(re.fullmatch(r"[^\s.]+(?:\.[^\s.]+)+\.[0-9]+", self.execution_id) is not None
-                    and self.activity_id == self.execution_id
-                    and re.fullmatch(r"IBKR_PERM_ID:[1-9][0-9]*", self.broker_order_id) is not None
-                    and re.fullmatch(r"IBKR:[1-9][0-9]*", self.instrument_id) is not None,
-                    "EXPOSURE_FILLS_INVALID", "IB requires the full execId, permanent order identity and conId.")
-            OptionExecutionRevision("IB_EXECUTION_ID", family + ".01", int(suffix)).check_native_id(self.execution_id)
+        # Each adapter validates its original native IDs before publication.
+        # Runner and Account independently require provider_id to match the
+        # authenticated connection before current facts enter storage.
+        require(all(value == value.strip() and not any(char.isspace() for char in value)
+                    for value in (self.source, self.activity_id, self.execution_id, self.broker_order_id, self.instrument_id)),
+                "EXPOSURE_FILLS_INVALID", "Normalized identities cannot contain whitespace.")
+        require(all(self.instrument_id.partition(':')[::2]) and
+                (self.provider_id is None or self.instrument_id.startswith(self.provider_id + ':')),
+                "EXPOSURE_FILLS_INVALID", "Stock identity must retain its declared provider namespace.")
         utc_datetime(self.effective_at)
         return self
 
@@ -317,16 +309,15 @@ class StockPositionEvidence(EvidenceModel):
 
     @model_validator(mode='after')
     def exact_native(self):
-        import re
-        require(re.fullmatch(r'(?:ALPACA:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|IBKR:[1-9][0-9]*)',self.instrument_id) is not None,
-            'STOCK_INVENTORY_INVALID','Stock inventory needs native asset identity.')
+        require(all(self.instrument_id.partition(':')[::2]) and not any(char.isspace() for char in self.instrument_id),
+            'STOCK_INVENTORY_INVALID','Stock inventory needs an opaque namespaced asset identity.')
         require(utc_datetime(self.broker_as_of)<=utc_datetime(self.received_at),
             'TIME_INVALID','Stock received before observation.')
         return self
 
 
 class StockInventoryEvidence(EvidenceModel):
-    source: Literal['ALPACA_POSITIONS','IB_POSITION_MULTI']
+    source: Identifier
     positions: list[StockPositionEvidence] = Field(max_length=10000)
     complete: bool
     reason_codes: list[Identifier] = Field(max_length=1000)
@@ -348,8 +339,11 @@ class StockInventoryEvidence(EvidenceModel):
             and (not self.complete or not self.reason_codes),'STOCK_INVENTORY_INVALID',
             'Stock inventory must retain unique native assets and unresolved source status.')
         require(utc_datetime(self.as_of)<=utc_datetime(self.received_at),'TIME_INVALID','Stock inventory received before observation.')
-        prefix='ALPACA:' if self.source=='ALPACA_POSITIONS' else 'IBKR:'
-        require(all(item.instrument_id.startswith(prefix) and utc_datetime(item.received_at)<=utc_datetime(self.received_at)
+        require(not any(char.isspace() for char in self.source) and
+            len({item.instrument_id.partition(':')[0] for item in self.positions}) <= 1,
+            'STOCK_INVENTORY_INVALID','One inventory must retain its exact source and provider namespace.')
+        require(all((self.provider_id is None or item.instrument_id.startswith(self.provider_id + ':'))
+            and utc_datetime(item.received_at)<=utc_datetime(self.received_at)
             and utc_datetime(item.broker_as_of)<=utc_datetime(self.as_of) for item in self.positions),
             'STOCK_INVENTORY_INVALID','Stock positions differ from enclosing native inventory.')
         return self
@@ -417,8 +411,8 @@ class BrokerAccountObservation(EvidenceModel):
     def validate_evidence(self):
         require(utc_datetime(self.as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Account observation cannot precede broker time.")
         if self.stock_inventory is not None:
-            expected='ALPACA_POSITIONS' if self.execution_target.broker=='ALPACA' else 'IB_POSITION_MULTI'
-            require(self.stock_inventory.source==expected and self.stock_inventory.provider_id in {None, self.execution_target.broker}
+            require(all(item.instrument_id.startswith(self.execution_target.broker + ':') for item in self.stock_inventory.positions)
+                and self.stock_inventory.provider_id in {None, self.execution_target.broker}
                 and utc_datetime(self.stock_inventory.received_at)<=utc_datetime(self.received_at),
                 'STOCK_INVENTORY_INVALID','Stock inventory must come from the same broker and enclosing observation.')
         ids = [p.contract.contract_id for p in self.positions]
@@ -434,8 +428,7 @@ class BrokerAccountObservation(EvidenceModel):
         require(len({item.activity_id for item in self.cash_executions}) == len(self.cash_executions),
                 "EXPOSURE_FILLS_INVALID", "Account cash activities must be unique.")
         for item in self.cash_executions:
-            broker = "ALPACA" if item.source == "ALPACA_ACCOUNT_FILL" else "IBKR"
-            require(self.execution_target.broker == broker and item.provider_id in {None, self.execution_target.broker}
+            require(item.instrument_id.startswith(self.execution_target.broker + ":") and item.provider_id in {None, self.execution_target.broker}
                     and utc_datetime(item.effective_at) <= utc_datetime(self.as_of),
                     "EXPOSURE_FILLS_INVALID", "Account funds must follow the same broker's booked execution.")
         return self
