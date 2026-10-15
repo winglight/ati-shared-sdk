@@ -82,8 +82,8 @@ def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: da
 
     Entitlement is independently checked by the caller. The explicit source
     allowlist prevents an indicative/research quote being silently upgraded.
-    Explicit ALPACA PAPER execution may price from its indicative feed, retaining
-    RESEARCH_ONLY quality and a warning. Live execution never uses that exception.
+    Reference pricing requires an explicit adapter declaration, retains its
+    original quality and warns the caller. Account environment is not a feature gate.
     Zero bids are allowed only as conservative liquidation/research values.
     When actual is supplied, value is the liquidation premium for owned contract
     quantities, including residual/opposite exposure; flat legs need no quote.
@@ -114,13 +114,14 @@ def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: da
         sources.add((q.provider, q.feed))
         if (q.provider, q.feed) not in allowed_sources:
             reasons.append(f"DATA_ENTITLEMENT_DENIED:{leg.leg_id}")
-        paper_indicative = (isinstance(execution_target, ExecutionTarget)
-            and execution_target.broker == 'ALPACA' and execution_target.environment == 'PAPER'
-            and q.provider == 'ALPACA' and q.feed == 'INDICATIVE' and q.quality == 'RESEARCH_ONLY')
-        if purpose != 'RESEARCH' and paper_indicative:
-            warnings.append(f'PAPER_INDICATIVE_REFERENCE:{leg.leg_id}')
-        if purpose != "RESEARCH" and not paper_indicative and (q.quality != "EXECUTABLE" or q.provider == "SYNTHETIC" or
-                                       q.feed.upper() in ("INDICATIVE", "DELAYED", "FROZEN")):
+        reference_allowed = (isinstance(execution_target, ExecutionTarget)
+            and q.reference_pricing_allowed is True and q.provider == execution_target.broker
+            and q.quality == 'RESEARCH_ONLY')
+        if purpose != 'RESEARCH' and reference_allowed:
+            warnings.append(f'INDICATIVE_REFERENCE:{leg.leg_id}')
+        if purpose != "RESEARCH" and (
+                (not reference_allowed and (q.quality != "EXECUTABLE" or q.feed.upper() == "INDICATIVE"))
+                or q.provider == "SYNTHETIC" or q.feed.upper() in {"DELAYED", "FROZEN"}):
             reasons.append(f"QUOTE_NOT_EXECUTABLE:{leg.leg_id}")
         if q.quality in ("STALE", "MISSING", "CROSSED"):
             reasons.append(f"QUOTE_{q.quality}:{leg.leg_id}")

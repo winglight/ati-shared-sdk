@@ -13,6 +13,18 @@ from .errors import OptionDomainError, require
 from .models import ExecutionTarget
 
 
+def select_option_feed(capabilities, requested=None):
+    """The adapter owns feed names and the default for its environment."""
+    values = capabilities if isinstance(capabilities, dict) else dataclass_to_payload(capabilities)
+    feeds = values.get("feeds", [])
+    selected = requested or values.get("default_feed")
+    if selected is None and len(feeds) == 1:
+        selected = feeds[0]
+    require(selected is not None, "OPTION_FEED_REQUIRED", "Adapter must declare a default feed or the caller must choose one explicitly.")
+    require(selected in feeds, "DATA_ENTITLEMENT_DENIED", "The adapter does not advertise the selected feed.")
+    return selected
+
+
 class OptionMarketRead(EvidenceModel):
     context: ExecutionTarget
     payload: dict
