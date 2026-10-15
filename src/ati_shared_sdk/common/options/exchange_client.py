@@ -7,7 +7,7 @@ from pydantic import Field
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import strict_json_loads, utc_datetime
-from .errors import require
+from .errors import require, OptionDomainError
 from .models import ImportReceipt
 from .exchange import SelectionEnvelope
 
@@ -30,6 +30,17 @@ class ExchangeBundlePage(EvidenceModel):
     projection_revision: int = Field(ge=1)
 
 
+class ExchangeChange(EvidenceModel):
+    schema_: Literal['option.exchange-event/v1'] = Field(alias='schema')
+    type: Literal['exchange.resync', 'exchange.changed', 'exchange.closed']
+    cursor: str = Field(min_length=1, max_length=4096, pattern=r'^[\x21-\x7e]+$')
+    instance_id: Identifier
+    environment: Literal['PAPER', 'LIVE']
+    reason: str = Field(min_length=1, max_length=128)
+    as_of: str
+    code: str | None = Field(default=None, max_length=128)
+
+
 class ImportReceiptAck(EvidenceModel):
     receipt_id: Identifier
     revision: int = Field(ge=1)
@@ -49,6 +60,56 @@ class OptionExchangeClient:
         self.base_url, self.pairing_token = base_url.rstrip("/"), pairing_token
         self.client = client or httpx.AsyncClient(timeout=10, follow_redirects=False)
         self.owns_client = client is None
+
+    async def exchange_events(self, *, cursor=None, instance_id, environment):
+        """Block for paired invalidations; every connection starts with resync.
+
+        Notifications grant no authority. Callers replay the normal durable
+        catalog/receipt protocols, and retain the opaque signed cursor exactly.
+        Idle streams have no read timeout or scheduled refresh request.
+        """
+        require(cursor is None or type(cursor) is str and 0 < len(cursor) <= 4096 and all(33 <= ord(c) <= 126 for c in cursor),
+                'EXCHANGE_CURSOR_INVALID', 'Use the original bounded exchange event cursor.')
+        headers = {'Authorization': 'Bearer '+self.pairing_token, 'Accept': 'text/event-stream'}
+        if cursor:
+            headers['Last-Event-ID'] = cursor
+        async with self.client.stream('GET', self.base_url+'/strategy-studio/options/v1/exchange/events',
+                headers=headers, timeout=httpx.Timeout(10, read=None), follow_redirects=False) as response:
+            if response.status_code in {401, 403}:
+                raise OptionDomainError('EXCHANGE_PAIRING_REQUIRED', 'Paired exchange authorization was withdrawn.', status=response.status_code)
+            if 400 <= response.status_code < 500 and response.status_code != 429:
+                raise OptionDomainError('EXCHANGE_EVENTS_REQUEST_INVALID', 'Exchange rejected the scoped notification request.', status=response.status_code)
+            if response.status_code != 200:
+                raise OptionDomainError('EXCHANGE_EVENTS_UNAVAILABLE', 'Paired exchange notification transport is unavailable.', status=503)
+            require(response.headers.get('content-type', '').split(';')[0] == 'text/event-stream',
+                    'EXCHANGE_EVENT_INVALID', 'Expected paired exchange event stream.')
+            event, identity, data, size = None, None, [], 0
+            async for line in response.aiter_lines():
+                size += len(line)
+                require(size <= 65536, 'EXCHANGE_EVENT_INVALID', 'Exchange event exceeds its bounded envelope.')
+                if not line:
+                    if data:
+                        try:
+                            change = ExchangeChange.model_validate(strict_json_loads('\n'.join(data)))
+                        except (ValueError, TypeError) as exc:
+                            raise OptionDomainError('EXCHANGE_EVENT_INVALID', 'Malformed paired exchange event.') from exc
+                        require(change.type == event and change.cursor == identity,
+                                'EXCHANGE_EVENT_INVALID', 'Exchange event type or cursor differs from its envelope.')
+                        require((change.instance_id, change.environment) == (instance_id, environment),
+                                'EXCHANGE_AUDIENCE_MISMATCH', 'Exchange event belongs to another installation.')
+                        utc_datetime(change.as_of)
+                        yield change
+                    event, identity, data, size = None, None, [], 0
+                elif not line.startswith(':'):
+                    name, _, value = line.partition(':')
+                    if value.startswith(' '):
+                        value = value[1:]
+                    if name == 'event':
+                        event = value
+                    elif name == 'id':
+                        identity = value
+                    elif name == 'data':
+                        data.append(value)
 
     async def list_bundles(self, *, cursor=None, limit=50):
         require(type(limit) is int and 1 <= limit <= 200, "EXCHANGE_PAGE_INVALID", "Use a bounded bundle page.")
