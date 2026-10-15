@@ -65,3 +65,42 @@ def test_original_basket_american_prices_feed_research_proposals_without_authori
         assert variant["reason_codes"] == []
         assert Decimal(variant["entry_signed_limit"]) % Decimal("0.01") == 0
     assert t05["scenarios"][0]["target_at"] == "2026-10-08T14:00:00Z"
+
+
+def test_retained_model_arithmetic_cache_keeps_complete_inputs_and_independent_results():
+    from ati_shared_sdk.common.options.model_pricing import _cached_proposals, _calculate_research_proposals
+    legs = original_legs()
+    inputs = inputs_for(legs)
+    args = dict(valuation_at="2026-10-05T14:00:00Z", target_at="2026-10-08T14:00:00Z",
+        groups=2, net_tick="0.01", maximum_signed_debit="4.5", adverse_buffer="0.03",
+        spreads={leg.contract.contract_id:"0.1" for leg in legs}, max_age_ms=3000,
+        max_leg_skew_ms=1000, total_fee_bound_cash="4")
+    _cached_proposals.cache_clear()
+    expected = _calculate_research_proposals(legs, inputs, **args)
+    first = calculate_research_proposals(legs, inputs, **args)
+    assert first == expected
+    first['variants'][0]['calculation']['entry_signed_limit'] = '999'
+    assert calculate_research_proposals(legs, inputs, **args) == expected
+    assert _cached_proposals.cache_info().hits == 1
+    # Every change must be recalculated, including report fees, observation
+    # clock, tolerance, quantity and source provenance, not just quoted prices.
+    for changes in ({'total_fee_bound_cash':'5'}, {'max_age_ms':2999}, {'groups':1},
+            {'valuation_at':'2026-10-05T14:00:00.001Z'}, {'target_at':'2026-10-08T14:00:01Z'}):
+        changed = {**args, **changes}
+        assert calculate_research_proposals(legs, inputs, **changed) == _calculate_research_proposals(legs, inputs, **changed)
+    revised = inputs.model_copy(update={'valuations':[item.model_copy(update={'curve_version':'revision-2'})
+        for item in inputs.valuations]})
+    assert calculate_research_proposals(legs, revised, **args) == _calculate_research_proposals(legs, revised, **args)
+    assert _cached_proposals.cache_info().misses == 7
+
+
+def test_model_arithmetic_cache_preserves_quote_time_boundaries():
+    from ati_shared_sdk.common.options.model_pricing import _cached_proposals
+    legs = original_legs()
+    args = dict(target_at="2026-10-08T14:00:00Z", groups=2, net_tick="0.01",
+        maximum_signed_debit="4.5", adverse_buffer="0.03",
+        spreads={leg.contract.contract_id:"0.1" for leg in legs}, max_age_ms=3000, max_leg_skew_ms=1000)
+    _cached_proposals.cache_clear()
+    calculate_research_proposals(legs, inputs_for(legs), valuation_at="2026-10-05T14:00:00Z", **args)
+    with pytest.raises(OptionDomainError, match='UNDERLYING_QUOTE_STALE'):
+        calculate_research_proposals(legs, inputs_for(legs), valuation_at="2026-10-05T14:00:03.001Z", **args)
