@@ -266,6 +266,14 @@ class CashExecutionEvidence(EvidenceModel):
     effective_at: str
     activity_ref: Hash
     order_ref: Hash
+    provider_id: Identifier | None = None
+
+    @model_serializer(mode="wrap")
+    def legacy_wire(self, handler):
+        payload = handler(self)
+        if self.provider_id is None:
+            payload.pop("provider_id", None)
+        return payload
 
     @model_validator(mode="after")
     def exact_execution(self):
@@ -325,6 +333,14 @@ class StockInventoryEvidence(EvidenceModel):
     as_of: str
     received_at: str
     raw_ref: Hash
+    provider_id: Identifier | None = None
+
+    @model_serializer(mode="wrap")
+    def legacy_wire(self, handler):
+        payload = handler(self)
+        if self.provider_id is None:
+            payload.pop("provider_id", None)
+        return payload
 
     @model_validator(mode='after')
     def exact_collection(self):
@@ -402,7 +418,8 @@ class BrokerAccountObservation(EvidenceModel):
         require(utc_datetime(self.as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Account observation cannot precede broker time.")
         if self.stock_inventory is not None:
             expected='ALPACA_POSITIONS' if self.execution_target.broker=='ALPACA' else 'IB_POSITION_MULTI'
-            require(self.stock_inventory.source==expected and utc_datetime(self.stock_inventory.received_at)<=utc_datetime(self.received_at),
+            require(self.stock_inventory.source==expected and self.stock_inventory.provider_id in {None, self.execution_target.broker}
+                and utc_datetime(self.stock_inventory.received_at)<=utc_datetime(self.received_at),
                 'STOCK_INVENTORY_INVALID','Stock inventory must come from the same broker and enclosing observation.')
         ids = [p.contract.contract_id for p in self.positions]
         require(len(set(ids)) == len(ids), "POSITION_IDENTITY_CONFLICT", "Account positions must be net facts per complete contract.")
@@ -418,7 +435,8 @@ class BrokerAccountObservation(EvidenceModel):
                 "EXPOSURE_FILLS_INVALID", "Account cash activities must be unique.")
         for item in self.cash_executions:
             broker = "ALPACA" if item.source == "ALPACA_ACCOUNT_FILL" else "IBKR"
-            require(self.execution_target.broker == broker and utc_datetime(item.effective_at) <= utc_datetime(self.as_of),
+            require(self.execution_target.broker == broker and item.provider_id in {None, self.execution_target.broker}
+                    and utc_datetime(item.effective_at) <= utc_datetime(self.as_of),
                     "EXPOSURE_FILLS_INVALID", "Account funds must follow the same broker's booked execution.")
         return self
 
