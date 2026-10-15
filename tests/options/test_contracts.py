@@ -225,3 +225,16 @@ def test_naked_short_cannot_be_installed_by_claiming_allow_naked_false(golden):
 def test_generated_contracts_are_current():
     root = Path(__file__).resolve().parents[2]
     subprocess.run([sys.executable, str(root / "tools/generate_options_contracts.py"), "--check"], check=True)
+
+
+def test_selection_with_view_target_uses_shared_date_import(golden):
+    selection=deepcopy(golden['selection'])
+    from datetime import date
+    expiry=selection['legs'][0]['contract']['expiry']
+    selection.update(view=None,target_at=expiry+'T14:30:00Z')
+    selection['content_hash']=content_hash('OptionSelection',selection)
+    assert models.OptionSelection.model_validate(selection).target_at==selection['target_at']
+    selection['target_at']=(date.fromisoformat(expiry)+timedelta(days=1)).isoformat()+'T14:30:00Z'
+    selection['content_hash']=content_hash('OptionSelection',selection)
+    with pytest.raises(ValidationError,match='TARGET_AFTER_EXPIRY'):
+        models.OptionSelection.model_validate(selection)
