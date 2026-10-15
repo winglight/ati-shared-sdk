@@ -6,7 +6,7 @@ acting. This function never creates a permit or assumes an order was filled.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, localcontext
 from typing import Literal
@@ -21,6 +21,8 @@ class ExitState:
     effective_stop: Decimal
     highwater: Decimal | None = None
     trailing_active: bool = False
+    leg_stops: dict[str, Decimal] = field(default_factory=dict)
+    underlying_stop: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -33,13 +35,14 @@ class ExitDecision:
 def tighten_stop(state: ExitState, new_stop_value: str) -> ExitState:
     new_stop = D(new_stop_value)
     require(new_stop >= state.effective_stop, "STOP_LOOSENING_FORBIDDEN", "Effective stop may only increase.")
-    return ExitState(new_stop, state.highwater, state.trailing_active)
+    return ExitState(new_stop, state.highwater, state.trailing_active, state.leg_stops, state.underlying_stop)
 
 
 def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
                   liquidation_value: str | None, actual_entry_signed_premium: str | None,
                   residual_exposure: bool = False, emergency_reason: str | None = None,
-                  manual_close: bool = False) -> ExitDecision:
+                  manual_close: bool = False, leg_quotes: dict | None = None,
+                  underlying_price: str | None = None) -> ExitDecision:
     require(now.tzinfo is not None, "TIME_INVALID", "Exit clock must be timezone-aware.")
     decimal_string(state.effective_stop)
     require(state.effective_stop >= D(policy.initial_stop_value), "STOP_LOOSENING_FORBIDDEN", "Persisted stop is below the confirmed stop.")
@@ -57,6 +60,8 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
         return ExitDecision("RECONCILE", "RESIDUAL_EXPOSURE", state)
     if liquidation_value is None:
         return ExitDecision("RECONCILE", "MARKET_DATA_UNAVAILABLE", state)
+    if policy.rule is not None:
+        return evaluate_rule(policy, state, liquidation_value, leg_quotes, underlying_price)
     value = D(liquidation_value)
     with localcontext() as ctx:
         ctx.prec = 160
@@ -75,3 +80,91 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
         if policy.take_profit_value is not None and value >= D(policy.take_profit_value):
             return ExitDecision("CLOSE", "TAKE_PROFIT", next_state)
         return ExitDecision("HOLD", None, next_state)
+
+
+def evaluate_rule(policy, state, value, quotes, underlying_price):
+    """V9 fixed distance rules: executable Bid for longs, Ask for shorts.
+
+    The caller supplies only scoped, synchronized and fresh observations. Missing
+    an underlying/leg quote suspends that ratchet; it never resets checkpoints.
+    The combination's initial risk floor and deadline remain effective.
+    """
+    rule, value = policy.rule, D(value)
+    stop, high = state.effective_stop, value if state.highwater is None else max(state.highwater, value)
+    leg_stops, spot_stop = dict(state.leg_stops), state.underlying_stop
+    active = state.trailing_active
+    trailing = rule.mode.startswith('trail')
+    distance = D(policy.trailing_distance) if trailing else None
+    reason = None
+    if rule.mode == 'trailNet':
+        stop, active = max(stop, high - distance), True
+    elif rule.mode in {'any', 'trailLeg'}:
+        if quotes is None or set(quotes) != {leg.leg_id for leg in rule.leg_prices}:
+            reason = 'LEG_QUOTES_UNAVAILABLE'
+        else:
+            hit_stop = hit_profit = False
+            for leg in rule.leg_prices:
+                long = D(leg.take_profit) > D(leg.entry)
+                price = D(quotes[leg.leg_id]['bid' if long else 'ask'])
+                previous = leg_stops.get(leg.leg_id, D(leg.stop))
+                require(previous >= D(leg.stop) if long else previous <= D(leg.stop),
+                        'STOP_LOOSENING_FORBIDDEN', 'A leg checkpoint may only tighten.')
+                if rule.mode == 'trailLeg':
+                    previous = max(previous, price-distance) if long else min(previous, price+distance)
+                    active = True
+                leg_stops[leg.leg_id] = previous
+                hit_stop |= price <= previous if long else price >= previous
+                hit_profit |= price >= D(leg.take_profit) if long else price <= D(leg.take_profit)
+            if hit_stop: reason = 'STOP'
+            elif hit_profit and rule.mode == 'any': reason = 'TAKE_PROFIT'
+    elif rule.mode == 'trailSpot':
+        initial = D(rule.underlying_stop)
+        up = rule.underlying_direction == 'UP'
+        spot_stop = initial if spot_stop is None else spot_stop
+        require(spot_stop >= initial if up else spot_stop <= initial, 'STOP_LOOSENING_FORBIDDEN', 'Underlying checkpoint may only tighten.')
+        if underlying_price is None:
+            reason = 'UNDERLYING_QUOTE_UNAVAILABLE'
+        else:
+            spot = D(underlying_price)
+            spot_stop = max(spot_stop, spot-distance) if up else min(spot_stop, spot+distance)
+            active = True
+            if (spot <= spot_stop if up else spot >= spot_stop): reason = 'STOP'
+    updated = ExitState(stop, high, active, leg_stops, spot_stop)
+    if rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
+        return ExitDecision('CLOSE', 'STOP', updated)
+    if reason in {'STOP', 'TAKE_PROFIT'}:
+        return ExitDecision('CLOSE', reason, updated)
+    if (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
+        return ExitDecision('CLOSE', 'TAKE_PROFIT', updated)
+    return ExitDecision('RECONCILE' if reason else 'HOLD', reason, updated)
+
+
+def amend_exit_policy(old, new, state):
+    """An open round can tighten its current object, or add its paired trail."""
+    old_mode = old.rule.mode if old.rule else ('trailNet' if old.trailing_enabled else 'net')
+    new_mode = new.rule.mode if new.rule else ('trailNet' if new.trailing_enabled else 'net')
+    allowed = {'net': {'net', 'trailNet'}, 'any': {'any', 'trailLeg'}}.get(old_mode, {old_mode})
+    require(new_mode in allowed, 'EXIT_OBJECT_CHANGED', 'An active round cannot switch its protection object.')
+    require(D(new.initial_stop_value) >= state.effective_stop and new.due_at == old.due_at
+            and new.overnight == old.overnight and new.max_exit_slippage == old.max_exit_slippage,
+            'STOP_LOOSENING_FORBIDDEN', 'Amendment must retain deadlines, slippage and the current stop floor.')
+    if old_mode.startswith('trail'):
+        require(D(new.trailing_distance) <= D(old.trailing_distance), 'STOP_LOOSENING_FORBIDDEN', 'Trailing distance cannot increase.')
+        require(not (old.rule and old.rule.keep_take_profit) or (new.rule and new.rule.keep_take_profit),
+                'STOP_LOOSENING_FORBIDDEN', 'An active take-profit cannot be removed.')
+    if old.rule and new.rule:
+        require(new.rule.underlying_direction == old.rule.underlying_direction,
+                'EXIT_OBJECT_CHANGED', 'Underlying direction cannot change during the round.')
+        old_legs = {leg.leg_id: leg for leg in old.rule.leg_prices}
+        require(set(old_legs) == {leg.leg_id for leg in new.rule.leg_prices}, 'EXIT_OBJECT_CHANGED', 'Fixed legs cannot change.')
+        for leg in new.rule.leg_prices:
+            previous = old_legs[leg.leg_id]
+            long = D(previous.take_profit) > D(previous.entry)
+            checkpoint = state.leg_stops.get(leg.leg_id, D(previous.stop))
+            require(leg.entry == previous.entry and leg.take_profit == previous.take_profit and (D(leg.stop) >= checkpoint if long else D(leg.stop) <= checkpoint),
+                    'STOP_LOOSENING_FORBIDDEN', 'Leg entry is frozen and each stop may only tighten.')
+        if old_mode == 'trailSpot':
+            checkpoint = state.underlying_stop or D(old.rule.underlying_stop)
+            require(D(new.rule.underlying_stop) >= checkpoint if old.rule.underlying_direction == 'UP' else D(new.rule.underlying_stop) <= checkpoint,
+                    'STOP_LOOSENING_FORBIDDEN', 'Underlying stop may only tighten.')
+    return new
