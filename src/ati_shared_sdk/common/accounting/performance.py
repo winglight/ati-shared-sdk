@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Mapping
@@ -108,6 +108,58 @@ class Round:
 
 
 class PerformanceLedger:
+    def to_read_model(self) -> dict[str, Any]:
+        """Export a frozen replay for consumers to filter without database access."""
+        def encode(value):
+            if isinstance(value, Decimal):
+                return str(value)
+            if isinstance(value, datetime):
+                return value.isoformat()
+            if isinstance(value, set):
+                return sorted(value)
+            raise TypeError(f"Unsupported ledger value: {type(value).__name__}")
+
+        return json.loads(json.dumps({
+            "calculationVersion": VERSION,
+            "ledgerRevision": self.revision,
+            "events": self.events,
+            "rounds": [asdict(cycle) for cycle in self.rounds.values()],
+            "issues": self.issues,
+        }, default=encode))
+
+    @classmethod
+    def from_read_model(cls, payload: Mapping[str, Any]) -> PerformanceLedger:
+        """Restore an Orders replay, preserving decimal precision and timestamps."""
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("ledgerRevision"), str):
+            raise ValueError("Invalid performance ledger envelope")
+        if payload["calculationVersion"] != VERSION:
+            raise ValueError("Unsupported performance calculation version")
+        for key in ("events", "issues", "rounds"):
+            if not isinstance(payload[key], list) or any(not isinstance(row, Mapping) for row in payload[key]):
+                raise ValueError(f"Invalid performance ledger {key}")
+        ledger = cls([])
+        ledger.revision = payload["ledgerRevision"]
+        ledger.events = [
+            {key: timestamp(value) if key in {"at", "openedAt"}
+             else Decimal(value) if value is not None and key in {
+                 "qty", "price", "multiplier", "fee", "orderQty", "reportedPnl", "gross", "net",
+             } else value for key, value in event.items()}
+            for event in payload["events"]
+        ]
+        ledger.issues = [{**issue, "at": timestamp(issue["at"])} for issue in payload["issues"]]
+        for row in payload["rounds"]:
+            cycle = Round(**{
+                **row,
+                "opened_at": timestamp(row["opened_at"]),
+                "closed_at": timestamp(row["closed_at"]),
+                "quantity": Decimal(row["quantity"]),
+                "gross": Decimal(row["gross"]),
+                "fees": Decimal(row["fees"]),
+                "issues": set(row["issues"]),
+            })
+            ledger.rounds[cycle.id] = cycle
+        return ledger
+
     def __init__(self, rows: Iterable[Mapping[str, Any]]) -> None:
         self.events: list[dict[str, Any]] = []
         self.rounds: dict[str, Round] = {}
