@@ -3,7 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Identifier
 from .canonical import decimal_string, decimal_value, utc_datetime
@@ -97,6 +97,15 @@ class UnderlyingQuote(UnderlyingScope):
 
 
 class UnderlyingSnapshot(UnderlyingQuote):
+    price_quality: Literal['CURRENT', 'DELAYED', 'FROZEN', 'UNKNOWN'] | None = None
+
+    @model_serializer(mode='wrap')
+    def legacy_wire(self, handler):
+        payload = handler(self)
+        if self.price_quality is None:
+            payload.pop('price_quality', None)
+        return payload
+
     feed: str = Field(min_length=1)
     quote_time_basis: Literal['PROVIDER_QUOTE', 'PROVIDER_SNAPSHOT']
     bid_size: str | None
@@ -138,14 +147,20 @@ def validate_history(query, page):
     return page
 
 
+def current_underlying_quote(quote):
+    """Use normalized adapter quality, retaining conservative generic feed denials."""
+    return (quote.price_quality == 'CURRENT' and quote.feed.upper() != 'UNKNOWN'
+        and not any(kind in quote.feed.upper() for kind in ('DELAYED', 'FROZEN')))
+
+
 def protective_underlying_price(quote, spec, market, now):
     """Qualify a native snapshot for a protective trigger, never a bar/last price."""
     require(quote is not None, 'UNDERLYING_QUOTE_UNAVAILABLE', 'Native underlying bid/ask is required.')
     quote = UnderlyingSnapshot.model_validate(quote.model_dump(mode='json'))
     require(quote.context == spec.execution_target and quote.underlying == spec.legs[0].contract.underlying,
             'PROTECTION_SCOPE_CONFLICT', 'Underlying evidence must use the frozen account and symbol.')
-    require(quote.feed.upper() in {'IBKR_LIVE', 'SIP', 'IEX'},
-            'UNDERLYING_QUOTE_UNAVAILABLE', 'Only an identified live feed can trigger protection.')
+    require(current_underlying_quote(quote),
+            'UNDERLYING_QUOTE_UNAVAILABLE', 'Adapter-confirmed current underlying quotes are required for protection.')
     require(quote.bid is not None and quote.ask is not None and 0 < decimal_value(quote.bid) <= decimal_value(quote.ask)
             and quote.bid_size is not None and quote.ask_size is not None
             and min(decimal_value(quote.bid_size), decimal_value(quote.ask_size)) > 0,
