@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, time
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -18,6 +18,8 @@ class SessionTimeHistoryWindow:
     bucket_minutes: int
     include_current: bool = False
     minimum_comparable_sessions: int | None = None
+    active_session_open: str | None = None
+    active_session_close: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.sessions, bool) or self.sessions < 1:
@@ -30,9 +32,25 @@ class SessionTimeHistoryWindow:
         if minimum is not None and (isinstance(minimum, bool) or minimum < 1 or minimum > self.sessions):
             raise ValueError("minimum_comparable_sessions must be between 1 and sessions")
 
+        if (self.active_session_open is None) != (self.active_session_close is None):
+            raise ValueError("active session open and close must be supplied together")
+        if self.active_session_open is not None:
+            if not isinstance(self.active_session_open, str) or not isinstance(self.active_session_close, str):
+                raise ValueError("active session bounds must be local time strings")
+            opened, closed = time.fromisoformat(self.active_session_open), time.fromisoformat(self.active_session_close)
+            if opened.tzinfo or closed.tzinfo or opened >= closed:
+                raise ValueError("active session must be ordered local times")
+
+    def active_at(self, timestamp: datetime) -> bool:
+        if self.active_session_open is None:
+            return True
+        local = timestamp.astimezone(ZoneInfo(self.session_timezone)).time()
+        return time.fromisoformat(self.active_session_open) <= local <= time.fromisoformat(self.active_session_close)
+
     @property
-    def key(self) -> tuple[str, int, bool]:
-        return (self.session_timezone, self.bucket_minutes, self.include_current)
+    def key(self) -> tuple[str, int, bool, str, str]:
+        return (self.session_timezone, self.bucket_minutes, self.include_current,
+                self.active_session_open or "", self.active_session_close or "")
 
     def merged_with(self, other: "SessionTimeHistoryWindow") -> "SessionTimeHistoryWindow":
         if self.key != other.key:
@@ -43,6 +61,8 @@ class SessionTimeHistoryWindow:
             session_timezone=self.session_timezone,
             bucket_minutes=self.bucket_minutes,
             include_current=self.include_current,
+            active_session_open=self.active_session_open,
+            active_session_close=self.active_session_close,
             minimum_comparable_sessions=max(
                 self.minimum_comparable_sessions or self.sessions,
                 other.minimum_comparable_sessions or other.sessions,
@@ -57,6 +77,8 @@ class SessionTimeHistoryWindow:
             "bucketMinutes": self.bucket_minutes,
             "includeCurrent": self.include_current,
             "minimumComparableSessions": self.minimum_comparable_sessions or self.sessions,
+            **({"activeSessionOpen": self.active_session_open, "activeSessionClose": self.active_session_close}
+               if self.active_session_open is not None else {}),
         }
 
 
@@ -107,6 +129,8 @@ class HistoryRequirement:
                     session_timezone=str(raw.get("sessionTimezone") or ""),
                     bucket_minutes=int(raw.get("bucketMinutes") or 0),
                     include_current=bool(raw.get("includeCurrent", False)),
+                    active_session_open=raw.get("activeSessionOpen"),
+                    active_session_close=raw.get("activeSessionClose"),
                     minimum_comparable_sessions=int(
                         raw.get("minimumComparableSessions") or raw.get("sessions") or 0
                     ),
@@ -116,7 +140,7 @@ class HistoryRequirement:
 
     def union(self, *others: "HistoryRequirement") -> "HistoryRequirement":
         bar_warmup = self.bar_warmup
-        windows: dict[tuple[str, int, bool], SessionTimeHistoryWindow] = {
+        windows: dict[tuple[str, int, bool, str, str], SessionTimeHistoryWindow] = {
             item.key: item for item in self.calendar_windows
         }
         for other in others:
@@ -213,6 +237,35 @@ class HistoryCoveragePlanner:
 
     _TIMESTAMP_FIELDS = ("eventTime", "timestamp", "time", "start", "end")
 
+    def first_evaluation(self, rows, requirement: HistoryRequirement, evaluation_start: datetime) -> HistoryCoverageReport:
+        """Check every calendar feature at its own first applicable causal row.
+
+        Raw source rows remain intact for upstream indicators. A calendar feature
+        inactive at the batch boundary must not hide a later active history gap.
+        """
+        stamps = [self._timestamp(row) for row in rows]
+        if any(b <= a for a, b in zip(stamps, stamps[1:])):
+            raise ValueError("history_coverage_invalid: historical bar timestamps must be unique and increasing")
+        if not stamps:
+            return self.evaluate((), requirement)
+        boundary = evaluation_start.astimezone(UTC) if evaluation_start.tzinfo else evaluation_start.replace(tzinfo=UTC)
+        first = next((i for i, stamp in enumerate(stamps) if stamp >= boundary), None)
+        if first is None:
+            # Context-only source: retain the existing last-causal-row obligation.
+            return self.evaluate(tuple(rows), requirement)
+        gaps = list(self.evaluate(tuple(rows[:first + 1]), HistoryRequirement.bars(requirement.bar_warmup)).gaps)
+        reported = first
+        for window in requirement.calendar_windows:
+            index = next((i for i in range(first, len(rows)) if window.active_at(stamps[i])), None)
+            if index is None:
+                # No evaluation of this feature occurs in this batch.
+                continue
+            report = self.evaluate(tuple(rows[:index + 1]), HistoryRequirement(requirement.bar_warmup, (window,)))
+            if report.gaps and not gaps:
+                reported = index
+            gaps.extend(report.gaps)
+        return HistoryCoverageReport(requirement, reported, tuple(gaps))
+
     @staticmethod
     def conservative_start(
         end: datetime,
@@ -280,8 +333,12 @@ class HistoryCoveragePlanner:
             target_bucket = self._bucket(target_local, window.bucket_minutes)
             target_session = target_local.date()
             comparable: dict[Any, int] = {}
+            active_open = time.fromisoformat(window.active_session_open) if window.active_session_open is not None else None
+            active_close = time.fromisoformat(window.active_session_close) if window.active_session_close is not None else None
             for row_index, timestamp in enumerate(timestamps[: index + 1]):
                 local = timestamp.astimezone(zone)
+                if active_open is not None and not active_open <= local.time() <= active_close:
+                    continue
                 if self._bucket(local, window.bucket_minutes) != target_bucket:
                     continue
                 session = local.date()
