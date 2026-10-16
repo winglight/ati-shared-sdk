@@ -237,6 +237,35 @@ class HistoryCoveragePlanner:
 
     _TIMESTAMP_FIELDS = ("eventTime", "timestamp", "time", "start", "end")
 
+    def evaluate_live(
+        self,
+        rows: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+        requirement: HistoryRequirement,
+    ) -> HistoryCoverageReport:
+        """Admit the latest causal row using only currently active features.
+
+        Inactive calendar features emit no value and cannot require a comparable
+        bucket outside their own session. Keep raw rows for upstream indicators
+        and retain ordinary bar warmup even when every calendar window is inactive.
+        Readiness here is for this row only: callers must recheck on every live
+        evaluation, especially the first active row. It is not a promise that the
+        next session is warmed. Batch/backtest callers must use first_evaluation;
+        evaluate remains the strict per-row coverage validator.
+        """
+        if not rows:
+            return self.evaluate(rows, requirement)
+        target = self._timestamp(rows[-1])
+        active_requirement = HistoryRequirement(
+            bar_warmup=requirement.bar_warmup,
+            calendar_windows=tuple(
+                window for window in requirement.calendar_windows if window.active_at(target)
+            ),
+        )
+        report = self.evaluate(rows, active_requirement)
+        # Preserve the declared contract in diagnostics, not a permanently relaxed
+        # requirement that could accidentally be reused at the next active row.
+        return HistoryCoverageReport(requirement, report.evaluation_index, report.gaps)
+
     def first_evaluation(self, rows, requirement: HistoryRequirement, evaluation_start: datetime) -> HistoryCoverageReport:
         """Check every calendar feature at its own first applicable causal row.
 
