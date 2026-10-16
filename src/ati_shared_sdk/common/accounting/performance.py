@@ -110,6 +110,7 @@ class Round:
 class PerformanceLedger:
     def to_read_model(self) -> dict[str, Any]:
         """Export a frozen replay for consumers to filter without database access."""
+
         def encode(value):
             if isinstance(value, Decimal):
                 return str(value)
@@ -119,13 +120,19 @@ class PerformanceLedger:
                 return sorted(value)
             raise TypeError(f"Unsupported ledger value: {type(value).__name__}")
 
-        return json.loads(json.dumps({
-            "calculationVersion": VERSION,
-            "ledgerRevision": self.revision,
-            "events": self.events,
-            "rounds": [asdict(cycle) for cycle in self.rounds.values()],
-            "issues": self.issues,
-        }, default=encode))
+        return json.loads(
+            json.dumps(
+                {
+                    "calculationVersion": VERSION,
+                    "ledgerRevision": self.revision,
+                    "reportingPolicy": self.reporting_policy,
+                    "events": self.events,
+                    "rounds": [asdict(cycle) for cycle in self.rounds.values()],
+                    "issues": self.issues,
+                },
+                default=encode,
+            )
+        )
 
     @classmethod
     def from_read_model(cls, payload: Mapping[str, Any]) -> PerformanceLedger:
@@ -135,40 +142,69 @@ class PerformanceLedger:
         if payload["calculationVersion"] != VERSION:
             raise ValueError("Unsupported performance calculation version")
         for key in ("events", "issues", "rounds"):
-            if not isinstance(payload[key], list) or any(not isinstance(row, Mapping) for row in payload[key]):
+            if not isinstance(payload[key], list) or any(
+                not isinstance(row, Mapping) for row in payload[key]
+            ):
                 raise ValueError(f"Invalid performance ledger {key}")
         ledger = cls([])
         ledger.revision = payload["ledgerRevision"]
+        policy = payload.get("reportingPolicy")
+        if policy not in {None, "paper_matched_only"}:
+            raise ValueError("Unsupported performance reporting policy")
+        ledger.reporting_policy = policy
         ledger.events = [
-            {key: timestamp(value) if key in {"at", "openedAt"}
-             else Decimal(value) if value is not None and key in {
-                 "qty", "price", "multiplier", "fee", "orderQty", "reportedPnl", "gross", "net",
-             } else value for key, value in event.items()}
+            {
+                key: timestamp(value)
+                if key in {"at", "openedAt"}
+                else Decimal(value)
+                if value is not None
+                and key
+                in {
+                    "qty",
+                    "price",
+                    "multiplier",
+                    "fee",
+                    "orderQty",
+                    "reportedPnl",
+                    "gross",
+                    "net",
+                }
+                else value
+                for key, value in event.items()
+            }
             for event in payload["events"]
         ]
         ledger.issues = [{**issue, "at": timestamp(issue["at"])} for issue in payload["issues"]]
         for row in payload["rounds"]:
-            cycle = Round(**{
-                **row,
-                "opened_at": timestamp(row["opened_at"]),
-                "closed_at": timestamp(row["closed_at"]),
-                "quantity": Decimal(row["quantity"]),
-                "gross": Decimal(row["gross"]),
-                "fees": Decimal(row["fees"]),
-                "issues": set(row["issues"]),
-            })
+            cycle = Round(
+                **{
+                    **row,
+                    "opened_at": timestamp(row["opened_at"]),
+                    "closed_at": timestamp(row["closed_at"]),
+                    "quantity": Decimal(row["quantity"]),
+                    "gross": Decimal(row["gross"]),
+                    "fees": Decimal(row["fees"]),
+                    "issues": set(row["issues"]),
+                }
+            )
             ledger.rounds[cycle.id] = cycle
         return ledger
 
     def __init__(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        self.reporting_policy: str | None = None
         self.events: list[dict[str, Any]] = []
         self.rounds: dict[str, Round] = {}
         self.lots: dict[tuple[str, ...], list[Lot]] = defaultdict(list)
         self.issues: list[dict[str, Any]] = []
-        self._link_used: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+        self._link_used: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
         self._active_rounds: dict[tuple[str, ...], str] = {}
+        self._hint_consumed: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
         normalized = [self._normalize(dict(row)) for row in rows]
-        self._openers = {f["orderId"]: f for f in normalized if f["orderId"]}
+        self._openers = {
+            (f["adapter"], f["account"], f["instrument"], f["currency"], f["orderId"]): f
+            for f in normalized
+            if f["orderId"]
+        }
         # Database row order and repeated delivery do not define a revision.
         self.revision = hashlib.sha256(
             json.dumps(
@@ -248,6 +284,47 @@ class PerformanceLedger:
             else "UNATTRIBUTED"
         )
         links = decoded(ownership.get("entryLinks", row.get("entry_order_links")), [])
+        # Authored intent is authoritative over derived order annotations, as
+        # in Orders' legacy attribution adapter. Unknown legacy effects retain
+        # the existing net-position matching behavior.
+        effect = next(
+            (
+                normalized
+                for candidate in (
+                    payload.get("position_effect"),
+                    payload.get("positionEffect"),
+                    order_meta.get("position_effect"),
+                    order_meta.get("positionEffect"),
+                    row.get("position_effect"),
+                )
+                if (normalized := str(candidate or "").strip().lower())
+                in {"open", "opening", "close", "closing", "reduce", "reverse"}
+            ),
+            "",
+        )
+        position_hint = next(
+            (
+                value
+                for container in (payload, order_meta)
+                for key in (
+                    "current_position",
+                    "currentPosition",
+                    "position",
+                    "net_position",
+                    "netPosition",
+                )
+                if (value := decimal(container.get(key))) is not None
+            ),
+            None,
+        )
+        side = str(row.get("side") or row.get("action") or "").upper()
+        opposing_position = position_hint is not None and (
+            (side in {"SELL", "SLD"} and position_hint > 0)
+            or (side in {"BUY", "BOT"} and position_hint < 0)
+        )
+        # A proven opposite pre-fill position means the authored entry actually
+        # reduces/reverses net exposure. Preserve prior execution netting there.
+        open_only = effect in {"open", "opening"} and not opposing_position
         return {
             "id": str(evidence.get("sourceExecutionId") or row.get("adapter_execution_id") or ""),
             "orderId": str(row.get("order_id") or ""),
@@ -287,18 +364,19 @@ class PerformanceLedger:
             "versionId": ownership.get("versionId", row.get("package_version_id")),
             "deploymentId": deployment,
             "group": str(ownership.get("positionGroupId", row.get("position_group_id")) or ""),
-            "closeOnly": str(
-                row.get("position_effect")
-                or payload.get("positionEffect")
-                or order_meta.get("position_effect")
-                or ""
-            ).lower()
-            in {"close", "closing", "reduce"}
-            or bool(
-                payload.get("reduceOnly")
-                or payload.get("close_only")
-                or order_meta.get("close_position")
-                or order_meta.get("closePosition")
+            "openOnly": open_only,
+            "openOpposingPosition": position_hint
+            if effect in {"open", "opening"} and opposing_position
+            else None,
+            "closeOnly": not open_only
+            and (
+                effect in {"close", "closing", "reduce"}
+                or bool(
+                    payload.get("reduceOnly")
+                    or payload.get("close_only")
+                    or order_meta.get("close_position")
+                    or order_meta.get("closePosition")
+                )
             ),
             "links": links if isinstance(links, list) else [],
             "orderQty": decimal(row.get("order_filled_quantity")),
@@ -316,11 +394,24 @@ class PerformanceLedger:
                 "packageId": fill["packageId"],
                 "versionId": fill["versionId"],
                 "code": code,
+                "symbol": fill["symbol"],
+                "adapter": fill["adapter"],
+                "account": fill["account"],
+                "instrument": fill["instrument"],
+                "currency": fill["currency"],
             }
         )
         if owner is None:
             for link in fill["links"]:
-                opener = self._openers.get(str(link.get("order_id") or link.get("orderId") or ""))
+                opener = self._openers.get(
+                    (
+                        fill["adapter"],
+                        fill["account"],
+                        fill["instrument"],
+                        fill["currency"],
+                        str(link.get("order_id") or link.get("orderId") or ""),
+                    )
+                )
                 linked_owner = (
                     (opener or {}).get("owner") or link.get("strategy_id") or link.get("strategyId")
                 )
@@ -335,6 +426,11 @@ class PerformanceLedger:
                             "packageId": source["packageId"],
                             "versionId": source["versionId"],
                             "code": code,
+                            "symbol": fill["symbol"],
+                            "adapter": fill["adapter"],
+                            "account": fill["account"],
+                            "instrument": fill["instrument"],
+                            "currency": fill["currency"],
                         }
                     )
 
@@ -402,12 +498,31 @@ class PerformanceLedger:
         direction = 1 if fill["side"] in {"BUY", "BOT"} else -1
         key = (fill["adapter"], fill["account"], fill["instrument"], fill["currency"])
         lots = self.lots[key]
+        opposing_hint = fill["openOpposingPosition"]
+        if opposing_hint is not None:
+            consumed = self._hint_consumed[(*key, fill["rootOrderId"])]
+            expected = opposing_hint + direction * consumed
+            observed = sum(
+                (lot.remaining if lot.fill["side"] in {"BUY", "BOT"} else -lot.remaining)
+                for lot in lots
+            )
+            if observed != expected:
+                # A stale hint cannot manufacture a verified close/reversal.
+                self._issue(fill, "POSITION_EFFECT_EVIDENCE_CONFLICT")
+                return
+            self._hint_consumed[(*key, fill["rootOrderId"])] += fill["qty"]
         remaining = fill["qty"]
         assigned_fee = ZERO
         links = fill["links"]
         targets: list[tuple[Lot, Decimal]] = []
         reserved: dict[str, Decimal] = defaultdict(lambda: ZERO)
-        if links:
+        if fill["openOnly"]:
+            # An explicit entry cannot realize an opposite lot left behind by
+            # incomplete/unresolved close history. Retain that earlier issue
+            # and the entry as separate inventory instead of compounding it.
+            if links:
+                self._issue(fill, "OPEN_WITH_ENTRY_LINKS")
+        elif links:
             # Links are order-level totals. Consume each link across the close's
             # individual fills, never repeat the full link for every partial fill.
             for link in links:
@@ -416,7 +531,7 @@ class PerformanceLedger:
                 if planned is None or planned <= 0:
                     self._issue(fill, "INVALID_ENTRY_LINK")
                     continue
-                left = planned - self._link_used[(fill["rootOrderId"], order_id)]
+                left = planned - self._link_used[(*key, fill["rootOrderId"], order_id)]
                 for lot in lots:
                     opposite = (lot.fill["side"] in {"BUY", "BOT"}) != (direction == 1)
                     if (
@@ -434,7 +549,7 @@ class PerformanceLedger:
                     targets.append((lot, qty))
                     left -= qty
                     remaining -= qty
-                    self._link_used[(fill["rootOrderId"], order_id)] += qty
+                    self._link_used[(*key, fill["rootOrderId"], order_id)] += qty
             if remaining > 0:
                 self._issue(fill, "UNRESOLVED_ENTRY_LINK")
         else:
@@ -473,7 +588,7 @@ class PerformanceLedger:
                 cycle.closed_at = fill["at"]
         if remaining > 0:
             fee = None if fill["fee"] is None else fill["fee"] - assigned_fee
-            if links or fill["closeOnly"]:
+            if not fill["openOnly"] and (links or fill["closeOnly"]):
                 self._issue(fill, "MISSING_OPENING_LOT")
                 self._event(fill, fill, remaining, None, fee)
                 return
@@ -503,7 +618,24 @@ class PerformanceLedger:
         package_id: int | None = None,
         version_id: int | None = None,
         symbol: str | None = None,
+        reporting_policy: str | None = None,
+        symbols: set[str] | None = None,
     ) -> dict[str, Any]:
+        reporting_policy = reporting_policy or self.reporting_policy
+        if reporting_policy == "paper_matched_only":
+            return _paper_matched_snapshot(
+                self,
+                start=start,
+                end=end,
+                owners=owners,
+                package_id=package_id,
+                version_id=version_id,
+                symbol=symbol,
+                symbols=symbols,
+            )
+        if reporting_policy not in {None, "strict"}:
+            raise ValueError("Unsupported performance reporting policy")
+
         def selected(event: Mapping[str, Any], *, check_time: bool = True) -> bool:
             at = event.get("at")
             return (
@@ -519,6 +651,10 @@ class PerformanceLedger:
                 and (package_id is None or event.get("packageId") == package_id)
                 and (version_id is None or event.get("versionId") == version_id)
                 and (symbol is None or str(event.get("symbol") or "").upper() == symbol.upper())
+                and (
+                    symbols is None
+                    or str(event.get("symbol") or "").upper() in {s.upper() for s in symbols}
+                )
             )
 
         events = [e for e in self.events if selected(e)]
@@ -532,6 +668,12 @@ class PerformanceLedger:
                 package_id is None or i["packageId"] == package_id or i["owner"] in relevant_owners
             )
             and (version_id is None or i["versionId"] == version_id)
+            and (symbol is None or not i.get("symbol") or i["symbol"].upper() == symbol.upper())
+            and (
+                symbols is None
+                or not i.get("symbol")
+                or i["symbol"].upper() in {s.upper() for s in symbols}
+            )
         ]
         rounds = []
         representatives = {e["roundId"]: e for e in self.events if e.get("roundId")}
@@ -636,7 +778,13 @@ class PerformanceLedger:
                 "status": "INCOMPLETE"
                 if issues or metrics["netRealizedPnl"] is None
                 else "COMPLETE",
-                "issues": [{**i, "at": i["at"].isoformat() if i["at"] else None} for i in issues],
+                "issues": [
+                    {
+                        **{k: v for k, v in i.items() if k != "account"},
+                        "at": i["at"].isoformat() if i["at"] else None,
+                    }
+                    for i in issues
+                ],
             },
             "metrics": metrics,
             "byDay": daily,
@@ -670,3 +818,164 @@ def aggregate(events: list[dict[str, Any]], rounds: list[dict[str, Any]]) -> dic
         else None,
         "profitFactor": float(profit / loss) if loss and len(values) == len(rounds) else None,
     }
+
+
+def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[str, Any]:
+    """Derived PAPER report; never mutate replay facts or hide hard data errors.
+
+    The caller must establish a trusted PAPER account before opting in. Pairing
+    remains the canonical replay's responsibility; this only selects its proven
+    matched quantities and allocates their opening fees at realization time.
+    """
+    eligible = {"UNRESOLVED_ENTRY_LINK", "MISSING_OPENING_LOT"}
+    end = filters.get("end")
+
+    def in_scope(event: Mapping[str, Any], *, check_time: bool = True) -> bool:
+        at = event.get("at")
+        return (
+            (
+                not check_time
+                or (
+                    at is not None
+                    and (filters.get("start") is None or at >= filters["start"])
+                    and (end is None or at < end)
+                )
+            )
+            and (filters.get("owners") is None or event.get("owner") in filters["owners"])
+            and (
+                filters.get("package_id") is None or event.get("packageId") == filters["package_id"]
+            )
+            and (
+                filters.get("version_id") is None or event.get("versionId") == filters["version_id"]
+            )
+            and (
+                filters.get("symbol") is None
+                or str(event.get("symbol") or "").upper() == filters["symbol"].upper()
+            )
+            and (
+                filters.get("symbols") is None
+                or str(event.get("symbol") or "").upper() in {s.upper() for s in filters["symbols"]}
+            )
+        )
+
+    def identity(event: Mapping[str, Any], entry_id: str | None = None) -> tuple[str, ...]:
+        return tuple(
+            str(event.get(k) or "") for k in ("adapter", "account", "instrument", "currency")
+        ) + (entry_id or str(event.get("id") or event.get("fillId") or ""),)
+
+    opening = {
+        identity(e): e for e in ledger.events if e.get("gross") is not None and not e.get("entryId")
+    }
+    consumed: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
+    matched = []
+    for event in ledger.events:
+        entry_id = event.get("entryId")
+        if not entry_id:
+            continue
+        if end is None or event["at"] < end:
+            consumed[identity(event, entry_id)] += event["qty"]
+        opener = opening.get(identity(event, entry_id))
+        entry_fee = (
+            opener["fee"] * event["qty"] / opener["qty"]
+            if opener is not None and opener["fee"] is not None and opener["qty"] > 0
+            else None
+        )
+        fee = (
+            event["fee"] + entry_fee if event["fee"] is not None and entry_fee is not None else None
+        )
+        matched.append(
+            {
+                **event,
+                "fee": fee,
+                "net": event["gross"] - fee
+                if event["gross"] is not None and fee is not None
+                else None,
+            }
+        )
+
+    # Use the ordinary report aggregation/filtering on an isolated read model.
+    # Retain all hard errors, including fee/identity/invalid-link ambiguity.
+    report_ledger = PerformanceLedger.from_read_model(ledger.to_read_model())
+    report_ledger.reporting_policy = None
+    report_ledger.events = matched
+    report_ledger.issues = [i for i in ledger.issues if i["code"] not in eligible]
+    report = report_ledger.snapshot(**filters)
+    original = ledger.snapshot(reporting_policy="strict", **filters)
+    excluded_issues = [i for i in original["quality"]["issues"] if i["code"] in eligible]
+    exclusions = []
+    for event in ledger.events:
+        if not in_scope(event):
+            continue
+        quantity = ZERO
+        reason = ""
+        if not event.get("entryId") and event.get("gross") is not None:
+            quantity = max(event["qty"] - consumed[identity(event)], ZERO)
+            reason = "UNMATCHED_OPENING_REMAINDER"
+        elif not event.get("entryId") and event.get("gross") is None:
+            # Only missing-lot remainders are eligible. Hard invalid facts do
+            # not become exclusions or available PnL.
+            if any(identity(i) == identity(event) and i["code"] in eligible for i in ledger.issues):
+                quantity = event["qty"]
+                reason = "UNMATCHED_CLOSING_REMAINDER"
+        if quantity > 0:
+            exclusions.append(
+                {
+                    "fillId": event["id"],
+                    "orderId": event["orderId"],
+                    "owner": event["owner"],
+                    "at": event["at"].isoformat(),
+                    "reason": reason,
+                    "quantity": str(quantity),
+                    "adapter": event["adapter"],
+                    "account": event["account"],
+                    "instrument": event["instrument"],
+                    "currency": event["currency"],
+                }
+            )
+    selected_matches = [e for e in matched if in_scope(e)]
+    has_matches = bool(selected_matches)
+    hard_errors = bool(report["quality"]["issues"])
+    available = has_matches and not hard_errors and report["metrics"]["netRealizedPnl"] is not None
+    status = (
+        "INCOMPLETE"
+        if hard_errors or (has_matches and not available)
+        else "EMPTY"
+        if not has_matches
+        else "PARTIAL"
+        if exclusions or excluded_issues
+        else "COMPLETE"
+    )
+    if not has_matches:
+        for key in (
+            "grossRealizedPnl",
+            "fees",
+            "netRealizedPnl",
+            "netPnl",
+            "winRate",
+            "profitFactor",
+            "maxDrawdown",
+        ):
+            report["metrics"][key] = None
+    report["quality"] = {
+        **report["quality"],
+        "status": status,
+        "metricStatus": "AVAILABLE" if available else "UNAVAILABLE",
+        "excludedIssues": excluded_issues,
+    }
+    report["reportingScope"] = {
+        "policy": "paper_matched_only",
+        "mode": "PAPER",
+        "hasMatchedTrades": has_matches,
+        "matchedExecutionCount": len({identity(e) for e in selected_matches}),
+        "matchedQuantity": str(sum((e["qty"] for e in selected_matches), ZERO)),
+        "excludedExecutionCount": len({identity(e) for e in exclusions}),
+        "excludedQuantity": str(sum((Decimal(e["quantity"]) for e in exclusions), ZERO)),
+        "exclusions": [{k: v for k, v in item.items() if k != "account"} for item in exclusions],
+    }
+    # Contributions must not advertise whole-history completeness when the
+    # account report deliberately omits orphan portions.
+    excluded_owners = {e["owner"] for e in exclusions} | {i["owner"] for i in excluded_issues}
+    for contribution in report["contributions"]:
+        if contribution["quality"] == "COMPLETE" and contribution["ownerId"] in excluded_owners:
+            contribution["quality"] = "PARTIAL"
+    return report
