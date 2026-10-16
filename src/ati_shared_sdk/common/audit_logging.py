@@ -122,7 +122,7 @@ class _AuditLogForwardHandler(logging.Handler):
             return
         if record.levelno < logging.WARNING:
             return
-        if record.name.startswith("httpx") or record.name.startswith("uvicorn.access"):
+        if record.name.startswith(("httpx", "uvicorn.access", "ati_shared_sdk.common.audit")):
             return
         reporter = self._reporter
         if not reporter.enabled:
@@ -220,3 +220,4 @@ def install_audit_log_handler(
     handler = _AuditLogForwardHandler(reporter, service=service)
     target_logger.addHandler(handler)
     setattr(target_logger, marker, True)
+
