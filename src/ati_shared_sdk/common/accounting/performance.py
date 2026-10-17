@@ -907,6 +907,11 @@ def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[s
     original = ledger.snapshot(reporting_policy="strict", **filters)
     excluded_issues = [i for i in original["quality"]["issues"] if i["code"] in eligible]
     exclusions = []
+    # A single execution can produce several matched lots and an unmatched
+    # remainder. Display its actual total size, not only the final lot slice.
+    execution_quantities: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
+    for event in ledger.events:
+        execution_quantities[identity(event)] += event["qty"]
     eligible_identities = {identity(i) for i in ledger.issues if i["code"] in eligible}
     for event in ledger.events:
         if not in_scope(event):
@@ -931,6 +936,12 @@ def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[s
                     "at": event["at"].isoformat(),
                     "reason": reason,
                     "quantity": str(quantity),
+                    "fillQuantity": str(execution_quantities[identity(event)]),
+                    "symbol": event.get("symbol") or None,
+                    "side": {"BOT": "BUY", "SLD": "SELL"}.get(event.get("side"), event.get("side")),
+                    "price": str(event["price"]) if event.get("price") is not None else None,
+                    "strategyName": event.get("name") if event.get("name") != event.get("owner") else None,
+                    "versionId": event.get("versionId"),
                     "adapter": event["adapter"],
                     "account": event["account"],
                     "instrument": event["instrument"],
