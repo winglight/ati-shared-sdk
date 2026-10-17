@@ -302,11 +302,12 @@ class OrderServiceClient:
         return await self._request("GET", "/orders/performance/v2/snapshot", params=dict(params or {}),
                                    ensure_ready=False, retry_attempts=0)
 
-    async def get_performance_ledger(self):
+    async def get_performance_ledger(self, *, matched_reporting: bool = False):
         """Read one canonical Orders replay shared by all SPEC report scopes."""
         from ati_shared_sdk.common.accounting.performance import PerformanceLedger
 
         payload = await self._request("GET", "/orders/performance/v2/ledger",
+                                      params={"matched_reporting": "true"} if matched_reporting else None,
                                       ensure_ready=False, retry_attempts=0)
         try:
             return PerformanceLedger.from_read_model(payload)
@@ -808,3 +809,4 @@ def _maybe_parse_json(value: Any) -> Any:
         except (json.JSONDecodeError, ValueError):
             return value
     return value
+
