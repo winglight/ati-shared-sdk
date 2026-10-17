@@ -67,6 +67,29 @@ SUPPORTED_RUNTIME_RISK_RULE_SCOPES: dict[str, frozenset[str]] = {
 SUPPORTED_RUNTIME_RISK_RULE_TYPES: frozenset[str] = frozenset(SUPPORTED_RUNTIME_RISK_RULE_SCOPES)
 
 
+# Shared adapter-context contract. Rule semantics and legal scopes remain in
+# SUPPORTED_RUNTIME_RISK_RULE_SCOPES. Unknown requirements fail closed.
+RUNTIME_RISK_CONTEXT_REQUIREMENTS: dict[str, frozenset[str]] = {
+    kind: frozenset({"unclassified_context"})
+    for kind in SUPPORTED_RUNTIME_RISK_RULE_SCOPES
+}
+RUNTIME_RISK_CONTEXT_REQUIREMENTS.update({
+    "daily_trade_limit": frozenset({"entry_counts"}),
+    "time_window_gate": frozenset({"clock"}),
+    "market_close_protection": frozenset({"session_calendar"}),
+    "no_overnight_positions": frozenset({"session_calendar"}),
+    "max_position_age": frozenset({"position_lifecycle"}),
+    "max_unrealized_loss": frozenset({"position_lifecycle"}),
+    "pending_order_max_age": frozenset({"pending_order_lifecycle"}),
+    "cooldown_after_order": frozenset({"order_history"}),
+    "cooldown_after_realized_loss": frozenset({"realized_loss_history"}),
+    "max_order_quantity": frozenset({"entry_quantity"}),
+    "max_risk_per_trade": frozenset({"entry_quantity", "causal_stop_context"}),
+    "max_open_positions": frozenset({"positions"}),
+    "max_symbol_position": frozenset({"positions", "entry_quantity"}),
+})
+
+
 def coerce_bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, bool):
         return value
@@ -1569,9 +1592,12 @@ def estimate_order_risk(
             atr_multiple = first_float_param(params, "atrMultiple", "atr_multiple")
         if atr is not None and atr_multiple is not None:
             stop_distance = atr * atr_multiple
-    if stop_distance is None or stop_distance <= 0 or point_value is None or point_value <= 0:
+    if (stop_distance is None or point_value is None
+            or not all(math.isfinite(value) for value in (stop_distance, point_value, quantity))
+            or stop_distance <= 0 or point_value <= 0):
         return None
-    return abs(quantity) * stop_distance * point_value
+    estimated = abs(quantity) * stop_distance * point_value
+    return estimated if math.isfinite(estimated) else None
 
 
 def evaluate_duplicate_order_guard_rule(
