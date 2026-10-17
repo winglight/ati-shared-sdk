@@ -355,7 +355,16 @@ class HistoricalEconomicsMixin:
         session: _ReplaySession,
         *,
         last_realized_loss_at: datetime | None = None,
+        exit_engine_spec: Any = None,
+        entry_atr: float | None = None,
     ) -> bool:
+        from ati_shared_sdk.common.pretrade_risk import bind_pretrade_risk_rule
+
+        # Bind the same EE context as the live Risk adapter. The caller supplies
+        # the completed signal bar's ATR, never a future fill bar observation.
+        risk_signal = dict(signal)
+        if entry_atr is not None:
+            risk_signal["atr"] = entry_atr
         rules = risk_spec.get("rules") if isinstance(risk_spec.get("rules"), Mapping) else {}
         symbol = str(signal.get("symbol") or request.symbols[0]).strip().upper()
         for scope in ("preEntry", "order", "position"):
@@ -368,9 +377,9 @@ class HistoricalEconomicsMixin:
                 if str(rule.get("type") or rule.get("ruleType") or "") in {"max_position_age", "max_unrealized_loss"}:
                     continue
                 decision = evaluate_runtime_risk_rule(
-                    rule,
+                    bind_pretrade_risk_rule(rule, scope=scope, exit_engine_spec=exit_engine_spec),
                     scope=scope,
-                    signal=signal,
+                    signal=risk_signal,
                     default_quantity=float(request.execution.default_quantity or 1.0),
                     symbols=request.symbols,
                     trade_count_by_day=session.risk_trade_count_by_day,

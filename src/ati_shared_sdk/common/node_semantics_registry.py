@@ -476,3 +476,18 @@ def workflow_node_backed_rules() -> dict[str, RuleSemanticCoverage]:
         for rule_id, coverage in {**RISK_RULE_SEMANTICS, **EE_RULE_SEMANTICS}.items()
         if coverage.backing == "workflow_node"
     }
+
+
+# Adapter requirements describe inputs, not a second implementation of nodes.
+# Unclassified nodes deliberately require an unavailable capability until their
+# context contract and causal batch behavior have been verified.
+WORKFLOW_NODE_REPLAY_REQUIREMENTS: dict[str, frozenset[str]] = {
+    node: frozenset({"unclassified_context"}) for node in WORKFLOW_NODE_TYPES
+}
+WORKFLOW_NODE_REPLAY_REQUIREMENTS.update({
+    node: frozenset({"causal_single_asset_bars"}) for node in (
+        "source.market_bars", "input.market_bars", "feature.indicator_pack",
+        "feature.computation_transform", "feature.state_machine",
+        "decision.signal_rule_engine", "execution.trade_signal_batch",
+    )
+})
