@@ -1,0 +1,79 @@
+"""Validated historical execution models shared by Cloud and local adapters.
+
+The original class names preserve persisted Cloud/OpenAPI schema titles. Neutral
+Historical aliases point to the exact same classes; no consumer redefines defaults,
+fill modes, fee configuration, validation or legacy holding-limit migration.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any, Literal
+from pydantic import BaseModel, ConfigDict, Field
+from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
+
+class StudioBacktestSlippageModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    type: str = "fixed_ticks"
+    ticks: float = Field(default=0.0, ge=0)
+    tick_size: float = Field(default=0.25, gt=0, alias="tickSize")
+
+class StudioBacktestFillModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    type: Literal["next_bar_open", "bar_close"] = "next_bar_open"
+
+class StudioBacktestExecutionConfig(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    marketSession: Literal["RTH", "ETH"] | None = Field(
+        default=None,
+        description="Explicit session selection for calendar-backed Risk. ETH requires an authoritative supported profile.",
+    )
+    noOvernightSessionWindows: list[dict[str, Any]] | None = Field(
+        default=None, description="Frozen source-calendar sessions, with a symbol on every row.",
+    )
+    noOvernightSessionProfile: dict[str, Any] | None = Field(
+        default=None, description="Frozen selected-session, source identity and exact coverage evidence.",
+    )
+
+    initial_cash: float = Field(default=100000.0, alias="initialCash")
+    default_quantity: float = Field(default=1.0, alias="defaultQuantity")
+    currency: str = "USD"
+    commission_model: str = Field(default="none", alias="commissionModel")
+    fee_profile_id: str | None = Field(default=None, alias="feeProfileId")
+    cost_profile_id: str | None = Field(default=None, alias="costProfileId")
+    fill_profile_id: str | None = Field(default=None, alias="fillProfileId")
+    execution_profile_id: str | None = Field(default=None, alias="executionProfileId")
+    commission_per_contract: float | None = Field(default=None, alias="commissionPerContract")
+    slippage_model: StudioBacktestSlippageModel = Field(
+        default_factory=StudioBacktestSlippageModel,
+        alias="slippageModel",
+    )
+    fill_model: StudioBacktestFillModel = Field(default_factory=StudioBacktestFillModel, alias="fillModel")
+    allow_pyramiding: bool = Field(default=False, alias="allowPyramiding")
+    flatten_at_end: bool = Field(default=True, alias="flattenAtEnd")
+    max_holding_bars: int = Field(
+        default=0, ge=0, alias="maxHoldingBars",
+        description="Maximum number of complete primary bars to hold; 0 disables the task holding limit.",
+    )
+
+    def migrate_holding_limit(self, timeframe: str) -> None:
+        """Read legacy minute requests, but persist only the canonical bar count."""
+        extras = self.model_extra if self.model_extra is not None else {}
+        legacy_minutes = extras.pop("maxHoldingMinutes", extras.pop("max_holding_minutes", None))
+        if legacy_minutes is None or "max_holding_bars" in self.model_fields_set:
+            return
+        minutes = float(legacy_minutes)
+        seconds = workflow_timeframe_seconds(timeframe)
+        bars = minutes / (seconds / 60) if seconds else 0
+        if not math.isfinite(minutes) or not math.isfinite(bars) or minutes < 0 or (
+            minutes > 0 and (bars < 1 or not math.isclose(bars, round(bars), rel_tol=0, abs_tol=1e-9))
+        ):
+            raise ValueError("execution.maxHoldingMinutes must be a positive multiple of the primary timeframe, or 0 for unlimited")
+        self.max_holding_bars = round(bars)
+
+
+HistoricalSlippageModel = StudioBacktestSlippageModel
+HistoricalFillModel = StudioBacktestFillModel
+HistoricalExecutionConfig = StudioBacktestExecutionConfig
