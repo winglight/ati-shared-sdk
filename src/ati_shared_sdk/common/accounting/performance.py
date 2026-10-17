@@ -895,7 +895,11 @@ def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[s
 
     # Use the ordinary report aggregation/filtering on an isolated read model.
     # Retain all hard errors, including fee/identity/invalid-link ambiguity.
-    report_ledger = PerformanceLedger.from_read_model(ledger.to_read_model())
+    # Snapshot aggregation is read-only. Reuse immutable replay facts rather
+    # than JSON-encoding/decoding every event for every strategy scope.
+    report_ledger = PerformanceLedger([])
+    report_ledger.revision = ledger.revision
+    report_ledger.rounds = ledger.rounds
     report_ledger.reporting_policy = None
     report_ledger.events = matched
     report_ledger.issues = [i for i in ledger.issues if i["code"] not in eligible]
@@ -903,6 +907,7 @@ def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[s
     original = ledger.snapshot(reporting_policy="strict", **filters)
     excluded_issues = [i for i in original["quality"]["issues"] if i["code"] in eligible]
     exclusions = []
+    eligible_identities = {identity(i) for i in ledger.issues if i["code"] in eligible}
     for event in ledger.events:
         if not in_scope(event):
             continue
@@ -914,7 +919,7 @@ def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[s
         elif not event.get("entryId") and event.get("gross") is None:
             # Only missing-lot remainders are eligible. Hard invalid facts do
             # not become exclusions or available PnL.
-            if any(identity(i) == identity(event) and i["code"] in eligible for i in ledger.issues):
+            if identity(event) in eligible_identities:
                 quantity = event["qty"]
                 reason = "UNMATCHED_CLOSING_REMAINDER"
         if quantity > 0:
@@ -979,3 +984,4 @@ def _paper_matched_snapshot(ledger: PerformanceLedger, **filters: Any) -> dict[s
         if contribution["quality"] == "COMPLETE" and contribution["ownerId"] in excluded_owners:
             contribution["quality"] = "PARTIAL"
     return report
+

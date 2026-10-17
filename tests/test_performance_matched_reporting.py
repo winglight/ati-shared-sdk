@@ -207,3 +207,38 @@ def test_other_hard_errors_remain_unavailable_alongside_pair(problem):
     assert actual["quality"]["issues"]
     assert all("account" not in item for item in actual["quality"]["issues"])
     assert all("account" not in item for item in actual["reportingScope"]["exclusions"])
+
+
+
+def test_matched_snapshot_avoids_serialization_and_preserves_source(monkeypatch):
+    rows = [fill(1, 'BUY', 'OPEN'), fill(2, 'SELL', 'CLOSE', links=[link(1)])]
+    rows[0]['commission'] = '0.25'
+    rows[1]['commission'] = '0.75'
+    ledger = PerformanceLedger(rows)
+    original = deepcopy(ledger.to_read_model())
+    strict = ledger.snapshot()
+    def forbidden():
+        raise AssertionError('A scoped snapshot must not serialize the entire ledger')
+    monkeypatch.setattr(ledger, 'to_read_model', forbidden)
+    matched = ledger.snapshot(reporting_policy='paper_matched_only')
+    # Matched scope counts only closing executions; financial totals and
+    # complete round statistics remain identical for fully paired facts.
+    for key in strict['metrics']:
+        if key not in {'fillCount', 'filledOrderCount'}:
+            assert matched['metrics'][key] == strict['metrics'][key]
+    for cycle in matched['rounds']:
+        cycle['net'] = 999999
+    assert PerformanceLedger.to_read_model(ledger) == original
+    assert ledger.snapshot() == strict
+
+
+def test_orphan_eligibility_index_keeps_account_and_instrument_identity():
+    orphan = fill(1, 'SELL', 'CLOSE', links=[link(999)])
+    hard = fill(2, 'SELL', 'CLOSE', links=[{'order_id': '999', 'quantity': -1}])
+    hard['commission'] = None
+    ledger = PerformanceLedger([orphan, hard])
+    result = ledger.snapshot(reporting_policy='paper_matched_only')
+    assert result['quality']['status'] == 'INCOMPLETE'
+    assert result['metrics']['netRealizedPnl'] is None
+    assert 'INVALID_ENTRY_LINK' in {i['code'] for i in result['quality']['issues']}
+    assert 'PENDING_FEES' in {i['code'] for i in result['quality']['issues']}
