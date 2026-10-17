@@ -87,6 +87,14 @@ class PositionRiskContext:
     market_timeframe: str | None = None
     is_bar_close: bool = False
     confirmed_timeframes: tuple[str, ...] = ()
+    signal_action: str | None = None
+    signal_side: str | None = None
+    signal_route_key: str | None = None
+    signal_route_episode_id: str | None = None
+    owner_route_key: str | None = None
+    entry_route_episode_id: str | None = None
+    signal_batch_id: str | None = None
+    signal_spec_key: tuple[str, str, str] | None = None
 
 
 @dataclass(slots=True)
