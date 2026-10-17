@@ -1,0 +1,775 @@
+{
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "workflowId": "wf-689c3ab5fe",
+  "name": "SPY 5m Second Pullback Trend Continuation",
+  "category": "research",
+  "status": "draft",
+  "rate": null,
+  "entryWorkflow": true,
+  "executionProfile": {
+    "mode": "backtest",
+    "symbol": "NVDA",
+    "timeframe": "5m",
+    "duration": "180d",
+    "timezone": "America/New_York",
+    "maxConcurrency": 1,
+    "subscriptionTargets": [
+      {
+        "subscriptionId": "NVDA|bar_5m",
+        "symbol": "NVDA",
+        "stream": "bars",
+        "timeframe": "5m",
+        "historyLookback": "180d",
+        "realtimeRequired": true,
+        "metadata": {
+          "source": "market_spy_5m"
+        }
+      }
+    ]
+  },
+  "outputContract": {
+    "type": "trade_signal_batch",
+    "publishable": true
+  },
+  "workflowConfig": {
+    "assetFamily": "NON_OPTION",
+    "runtimeMode": "backtest",
+    "timezone": "America/New_York",
+    "stateful": true,
+    "evaluationMode": null,
+    "conditionalRoutingEnabled": null,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "simulationSupported": true,
+    "liveTradingEnabled": false
+  },
+  "universeSpec": {
+    "symbols": [
+      "NVDA"
+    ],
+    "instrumentType": null,
+    "exchange": null,
+    "currency": "USD",
+    "primaryTimeframe": "5m"
+  },
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "subscriptionId": "NVDA|bar_5m",
+        "symbol": "NVDA",
+        "stream": "bars",
+        "timeframe": "5m",
+        "historyLookback": "180d",
+        "realtimeRequired": true,
+        "metadata": {
+          "source": "market_spy_5m"
+        }
+      }
+    ]
+  },
+  "runtimeSpecs": {
+    "riskSpec": {
+      "schemaVersion": "strategy-risk-overlay.v3",
+      "rules": [
+        {
+          "ruleId": "time_window_gate",
+          "ruleType": "time_window_gate",
+          "subjectScope": "strategy_portfolio",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "timezone": "America/New_York",
+            "sessions": [
+              "RTH",
+              "ETH"
+            ],
+            "windows": [
+              {
+                "windowId": "RTH",
+                "label": "RTH",
+                "startUtcStandard": "14:30",
+                "endUtcStandard": "21:00",
+                "startUtcDaylight": "13:30",
+                "endUtcDaylight": "20:00"
+              },
+              {
+                "windowId": "ETH.1",
+                "label": "ETH overnight",
+                "startUtcStandard": "23:00",
+                "endUtcStandard": "14:30",
+                "startUtcDaylight": "22:00",
+                "endUtcDaylight": "13:30"
+              },
+              {
+                "windowId": "ETH.2",
+                "label": "ETH afternoon",
+                "startUtcStandard": "21:00",
+                "endUtcStandard": "22:00",
+                "startUtcDaylight": "20:00",
+                "endUtcDaylight": "21:00"
+              }
+            ]
+          }
+        },
+        {
+          "ruleId": "cooldown_after_realized_loss",
+          "ruleType": "cooldown_after_realized_loss",
+          "subjectScope": "strategy_portfolio",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "cooldownSeconds": 900
+          }
+        },
+        {
+          "ruleId": "daily_trade_limit",
+          "ruleType": "daily_trade_limit",
+          "subjectScope": "strategy_portfolio",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxTradesPerDay": 6
+          }
+        },
+        {
+          "ruleId": "max_order_quantity",
+          "ruleType": "max_order_quantity",
+          "subjectScope": "order_intent",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxQuantity": 1
+          }
+        },
+        {
+          "ruleId": "max_risk_per_trade",
+          "ruleType": "max_risk_per_trade",
+          "subjectScope": "order_intent",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxRiskPerTrade": 500
+          }
+        },
+        {
+          "ruleId": "max_open_positions",
+          "ruleType": "max_open_positions",
+          "subjectScope": "position_group",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxOpenPositions": 1
+          }
+        },
+        {
+          "ruleId": "max_symbol_position",
+          "ruleType": "max_symbol_position",
+          "subjectScope": "position_group",
+          "phase": "pre_trade",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxSymbolPosition": 100
+          }
+        },
+        {
+          "ruleId": "max_position_age",
+          "ruleType": "max_position_age",
+          "subjectScope": "position_group",
+          "phase": "continuous",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxAgeSeconds": 14400
+          }
+        },
+        {
+          "ruleId": "max_unrealized_loss",
+          "ruleType": "max_unrealized_loss",
+          "subjectScope": "position_group",
+          "phase": "continuous",
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxUnrealizedLoss": 500
+          }
+        }
+      ]
+    },
+    "eeSpec": {
+      "schemaVersion": "strategy-exit-lifecycle.v3",
+      "rules": [
+        {
+          "ruleId": "break_even.after_rr",
+          "layer": "profit",
+          "semantic": "break_even.after_rr",
+          "enabled": true,
+          "triggerParams": {
+            "activateAtRR": "1.2",
+            "monitorTimeframe": "5m",
+            "offset": 0,
+            "onceOnly": true,
+            "triggerMode": "bar_close_confirmed",
+            "unit": "points"
+          }
+        },
+        {
+          "ruleId": "hard_stop.atr_multiple",
+          "layer": "risk",
+          "semantic": "hard_stop.atr_multiple",
+          "enabled": true,
+          "triggerParams": {
+            "atrPeriod": 14,
+            "mode": "atr_multiple",
+            "triggerMode": "realtime_price",
+            "unit": "atr",
+            "value": "2"
+          }
+        },
+        {
+          "ruleId": "take_profit.rr",
+          "layer": "profit",
+          "semantic": "take_profit.rr",
+          "enabled": true,
+          "triggerParams": {
+            "action": "exit_position",
+            "mode": "risk_reward",
+            "rr": "6",
+            "triggerMode": "realtime_price"
+          }
+        },
+        {
+          "ruleId": "protection.staged",
+          "layer": "profit",
+          "semantic": "protection.staged",
+          "enabled": true,
+          "triggerParams": {
+            "atrPeriod": 14,
+            "stages": [
+              {
+                "activation": {
+                  "impulse": null,
+                  "metric": "profit_r",
+                  "minimumBars": 0,
+                  "threshold": "1.8"
+                },
+                "reference": {
+                  "bufferAtr": 0,
+                  "confirmationBars": null,
+                  "distance": "2.2",
+                  "fraction": null,
+                  "impulse": null,
+                  "mode": "atr"
+                },
+                "stageId": "trend-atr",
+                "updateOn": "on_price_update"
+              },
+              {
+                "activation": {
+                  "impulse": null,
+                  "metric": "mfe_r",
+                  "minimumBars": 0,
+                  "threshold": "3"
+                },
+                "reference": {
+                  "bufferAtr": 0,
+                  "confirmationBars": null,
+                  "distance": null,
+                  "fraction": "0.5",
+                  "impulse": {
+                    "minCloseLocation": "0.75",
+                    "minRangeAtr": "1.5",
+                    "minVolumeMultiple": null
+                  },
+                  "mode": "bar_retrace"
+                },
+                "stageId": "impulse-bar-retrace",
+                "updateOn": "on_bar_close"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "specLayeringMode": "strategy_v3",
+  "runtimeSemanticsSpec": {
+    "schemaVersion": "runtime_semantics.v1",
+    "featureOwner": "stage_graph",
+    "signalOwner": "stage_graph",
+    "riskOwner": "risk_management_spec",
+    "exitOwner": "exit_engine_spec",
+    "statefulFeatureRuntime": {
+      "checkpointScope": "deployment_node_partition",
+      "outOfOrderPolicy": "fail",
+      "gapPolicy": "require_replay",
+      "versionMismatchPolicy": "require_replay"
+    }
+  },
+  "metricsSpec": {},
+  "tradePlan": {},
+  "runtimeBindings": {},
+  "nodes": [
+    {
+      "nodeId": "market_spy_5m",
+      "type": "source.market_bars",
+      "title": "SPY 5m Market Bars",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "symbol": "NVDA",
+        "timeframe": "5m",
+        "subscriptionId": "NVDA|bar_5m"
+      }
+    },
+    {
+      "nodeId": "trend_features",
+      "type": "feature.indicator_pack",
+      "title": "EMA VWAP ATR and Rebound Features",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "indicator_pack.v3",
+        "computations": [
+          {
+            "id": "ema9",
+            "kind": "indicator",
+            "implementation": {
+              "name": "ema",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "type": "series",
+                "ref": "bar.close"
+              }
+            },
+            "parameters": {
+              "length": 9
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "ema9"
+            }
+          },
+          {
+            "id": "session_vwap",
+            "kind": "indicator",
+            "implementation": {
+              "name": "session_vwap",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "type": "series",
+                "ref": "bar.hlc3"
+              },
+              "volume": {
+                "type": "series",
+                "ref": "bar.volume"
+              }
+            },
+            "parameters": {
+              "sessionTimezone": "America/New_York",
+              "resetTime": "09:30:00"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "vwap"
+            }
+          },
+          {
+            "id": "atr14",
+            "kind": "indicator",
+            "implementation": {
+              "name": "atr",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "high": {
+                "type": "series",
+                "ref": "bar.high"
+              },
+              "low": {
+                "type": "series",
+                "ref": "bar.low"
+              },
+              "close": {
+                "type": "series",
+                "ref": "bar.close"
+              },
+              "timestamp": {
+                "type": "series",
+                "ref": "bar.timestamp"
+              }
+            },
+            "parameters": {
+              "length": 14
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "atr14"
+            }
+          },
+          {
+            "id": "valid_rebound_candle",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "open": {
+                "type": "series",
+                "ref": "bar.open"
+              },
+              "high": {
+                "type": "series",
+                "ref": "bar.high"
+              },
+              "low": {
+                "type": "series",
+                "ref": "bar.low"
+              },
+              "close": {
+                "type": "series",
+                "ref": "bar.close"
+              }
+            },
+            "parameters": {
+              "expression": "input.close > input.open and input.close > input.close[-1] and (input.high - max(input.open, input.close)) / (input.high - input.low) <= 0.25",
+              "language": "feature_formula.v2"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "outputs": {
+              "value": "validReboundCandle"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "nodeId": "bullish_sequence",
+      "type": "feature.state_machine",
+      "title": "Bullish Impulse and Two Pullback Lifecycle",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "feature_state_machine.v1",
+        "partitionBy": [
+          "symbol"
+        ],
+        "orderBy": "timestamp",
+        "evaluation": {
+          "trigger": "bar_close",
+          "transitionPolicy": "first_match",
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false"
+        },
+        "parameters": {
+          "minimumImpulseAtrMultiple": 1,
+          "maximumPullbackRetracement": 0.5
+        },
+        "windows": {
+          "swingLow20": {
+            "expression": "rolling_min(low, 20)[-1]"
+          },
+          "previousClose": {
+            "expression": "close[-1]"
+          },
+          "ema9Lag3": {
+            "expression": "ema9[-3]"
+          }
+        },
+        "machines": [
+          {
+            "id": "bullish_sequence",
+            "initialState": "SEEK_IMPULSE",
+            "variables": {
+              "L0": null,
+              "H1": null,
+              "L1": null,
+              "H2": null,
+              "L2": null,
+              "secondPullbackValid": false
+            },
+            "transitions": [
+              {
+                "id": "identify_bullish_impulse",
+                "from": "SEEK_IMPULSE",
+                "to": "IMPULSE",
+                "priority": 700,
+                "when": "high - swingLow20 >= parameters.minimumImpulseAtrMultiple * atr14 and close > ema9 and close > vwap and ema9 > ema9Lag3",
+                "set": {
+                  "L0": "swingLow20",
+                  "H1": "high",
+                  "L1": null,
+                  "H2": null,
+                  "L2": null,
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "start_first_pullback_invalid",
+                "from": "IMPULSE",
+                "to": "SEEK_IMPULSE",
+                "priority": 900,
+                "when": "close < previousClose and (close < vwap or close < ema9 or (max(H1, high) - low) / (max(H1, high) - L0) >= parameters.maximumPullbackRetracement)",
+                "set": {
+                  "L0": null,
+                  "H1": null,
+                  "L1": null,
+                  "H2": null,
+                  "L2": null,
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "start_first_pullback",
+                "from": "IMPULSE",
+                "to": "PULLBACK1",
+                "priority": 700,
+                "when": "close < previousClose and close >= vwap and close >= ema9 and (max(H1, high) - low) / (max(H1, high) - L0) < parameters.maximumPullbackRetracement",
+                "set": {
+                  "H1": "max(H1, high)",
+                  "L1": "low",
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "track_impulse_high",
+                "from": "IMPULSE",
+                "to": "IMPULSE",
+                "priority": 500,
+                "when": "close >= previousClose",
+                "set": {
+                  "H1": "max(H1, high)",
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "invalidate_first_pullback",
+                "from": "PULLBACK1",
+                "to": "SEEK_IMPULSE",
+                "priority": 900,
+                "when": "close < vwap or close < ema9 or (H1 - min(L1, low)) / (H1 - L0) >= parameters.maximumPullbackRetracement",
+                "set": {
+                  "L0": null,
+                  "H1": null,
+                  "L1": null,
+                  "H2": null,
+                  "L2": null,
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "confirm_continuation",
+                "from": "PULLBACK1",
+                "to": "CONTINUATION",
+                "priority": 700,
+                "when": "close > H1",
+                "set": {
+                  "L1": "min(L1, low)",
+                  "H2": "high",
+                  "L2": null,
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "track_first_pullback",
+                "from": "PULLBACK1",
+                "to": "PULLBACK1",
+                "priority": 500,
+                "when": "close <= H1",
+                "set": {
+                  "L1": "min(L1, low)",
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "start_second_pullback_invalid",
+                "from": "CONTINUATION",
+                "to": "SEEK_IMPULSE",
+                "priority": 900,
+                "when": "close < previousClose and (close < vwap or close < ema9 or (max(H2, high) - low) / (max(H2, high) - L1) >= parameters.maximumPullbackRetracement)",
+                "set": {
+                  "L0": null,
+                  "H1": null,
+                  "L1": null,
+                  "H2": null,
+                  "L2": null,
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "start_second_pullback",
+                "from": "CONTINUATION",
+                "to": "PULLBACK2",
+                "priority": 700,
+                "when": "close < previousClose and close >= vwap and close >= ema9 and (max(H2, high) - low) / (max(H2, high) - L1) < parameters.maximumPullbackRetracement",
+                "set": {
+                  "H2": "max(H2, high)",
+                  "L2": "low",
+                  "secondPullbackValid": true
+                }
+              },
+              {
+                "id": "track_continuation_high",
+                "from": "CONTINUATION",
+                "to": "CONTINUATION",
+                "priority": 500,
+                "when": "close >= previousClose",
+                "set": {
+                  "H2": "max(H2, high)",
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "invalidate_second_pullback",
+                "from": "PULLBACK2",
+                "to": "SEEK_IMPULSE",
+                "priority": 900,
+                "when": "close < vwap or close < ema9 or (H2 - min(L2, low)) / (H2 - L1) >= parameters.maximumPullbackRetracement",
+                "set": {
+                  "L0": null,
+                  "H1": null,
+                  "L1": null,
+                  "H2": null,
+                  "L2": null,
+                  "secondPullbackValid": false
+                }
+              },
+              {
+                "id": "track_valid_second_pullback",
+                "from": "PULLBACK2",
+                "to": "PULLBACK2",
+                "priority": 500,
+                "when": "close >= vwap and close >= ema9 and (H2 - min(L2, low)) / (H2 - L1) < parameters.maximumPullbackRetracement",
+                "set": {
+                  "L2": "min(L2, low)",
+                  "secondPullbackValid": true
+                }
+              }
+            ]
+          }
+        ],
+        "exports": {
+          "secondPullbackValid": "machine.bullish_sequence.variables.secondPullbackValid",
+          "L0": "machine.bullish_sequence.variables.L0",
+          "H1": "machine.bullish_sequence.variables.H1",
+          "L1": "machine.bullish_sequence.variables.L1",
+          "H2": "machine.bullish_sequence.variables.H2",
+          "L2": "machine.bullish_sequence.variables.L2"
+        }
+      }
+    },
+    {
+      "nodeId": "long_entry_decision",
+      "type": "decision.signal_rule_engine",
+      "title": "Second Pullback Long Entry",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "signal_rule_engine.dsl.v3",
+        "direction": "long_only",
+        "anchorInput": "state",
+        "featureSets": [
+          {
+            "inputAlias": "state",
+            "entryCombine": "all",
+            "entryRules": [
+              {
+                "id": "second_pullback_ready",
+                "left": {
+                  "type": "feature",
+                  "ref": "secondPullbackValid"
+                },
+                "operator": "is_true",
+                "enabled": true,
+                "required": true,
+                "side": "long",
+                "reason": "The ordered bullish impulse and two-pullback lifecycle is valid."
+              },
+              {
+                "id": "valid_rebound_trigger",
+                "left": {
+                  "type": "feature",
+                  "ref": "validReboundCandle"
+                },
+                "operator": "is_true",
+                "enabled": true,
+                "required": true,
+                "side": "long",
+                "reason": "The current bar is the required bullish rebound candle with limited upper wick."
+              }
+            ],
+            "exitCombine": "any",
+            "exitRules": []
+          }
+        ]
+      }
+    },
+    {
+      "nodeId": "trade_signal_output",
+      "type": "execution.trade_signal_batch",
+      "title": "Trade Signal Batch",
+      "description": null,
+      "enabled": true,
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "fromNodeId": "market_spy_5m",
+      "toNodeId": "trend_features",
+      "toInputKey": "bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$.data.bars",
+      "when": null
+    },
+    {
+      "fromNodeId": "trend_features",
+      "toNodeId": "bullish_sequence",
+      "toInputKey": "features",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    },
+    {
+      "fromNodeId": "bullish_sequence",
+      "toNodeId": "long_entry_decision",
+      "toInputKey": "features",
+      "toInputAlias": "state",
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    },
+    {
+      "fromNodeId": "long_entry_decision",
+      "toNodeId": "trade_signal_output",
+      "toInputKey": "decision",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    }
+  ],
+  "outputNodeId": "trade_signal_output",
+  "settings": {}
+}

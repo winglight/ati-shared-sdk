@@ -495,11 +495,11 @@ async def replay_history_batch(
                         cash=cash,
                         position=position,
                         ee_spec=ee_spec,
-                        ee_atr=self._entry_ee_atr(
-                            ee_atr_values,
-                            index,
-                            request.execution.fill_model.type,
-                        ),
+                        ee_atr=(session.previous_bar_ee_atr
+                            if index == 0 and request.execution.fill_model.type == "next_bar_open"
+                            else self._entry_ee_atr(
+                                ee_atr_values, index, request.execution.fill_model.type,
+                            )),
                         point_value=point_value,
                     )
                     if position is not None and position.quantity > 0:
@@ -902,6 +902,8 @@ async def replay_history_batch(
                     signal,
                     request,
                     session,
+                    exit_engine_spec=ee_spec,
+                    entry_atr=ee_atr_values[index] if ee_atr_values is not None else None,
                     last_realized_loss_at=next(
                         (trade.exit_time for trade in reversed(state.trades) if trade.pnl < 0),
                         None,
@@ -1110,5 +1112,7 @@ async def replay_history_batch(
     session.position = position
     session.pending_order = pending_order
     session.pending_exit_order = pending_exit_order
+    if bars:
+        session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
     return session
