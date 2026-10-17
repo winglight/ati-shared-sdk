@@ -500,6 +500,19 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     )
     current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
 
+    if name == "_entry_risk_allows":
+        # This reviewed adapter change binds the existing live EE stop context.
+        # Keep the rest of the legacy AST exact; behavioral coverage lives in
+        # test_pretrade_risk_binding and actual-graph Cloud consumer parity.
+        current = current.replace("        exit_engine_spec: Any = None,\n", "")
+        current = current.replace("        entry_atr: float | None = None,\n", "")
+        start = current.index("        from ati_shared_sdk.common.pretrade_risk import bind_pretrade_risk_rule")
+        end = current.index("        rules = risk_spec.get", start)
+        current = current[:start] + current[end:]
+        current = current.replace(
+            "bind_pretrade_risk_rule(rule, scope=scope, exit_engine_spec=exit_engine_spec)", "rule")
+        current = current.replace("signal=risk_signal", "signal=signal")
+
     class AdapterImports(ast.NodeTransformer):
         def visit_ImportFrom(self, node):
             if node.module in {"research_session_policy", "research_execution_policy"}:

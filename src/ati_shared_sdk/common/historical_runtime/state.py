@@ -39,6 +39,8 @@ class _ReplaySession:
     position: _OpenPosition | None = None
     pending_order: PendingEntryOrder | None = None
     pending_exit_order: PendingExitOrder | None = None
+    # Completed previous chunk bar; next-bar-open fills must not lose its ATR.
+    previous_bar_ee_atr: float | None = None
     processed_bars: int = 0
     account_rule_state: AccountRuleState | None = None
     stateful_workflow: Any | None = None

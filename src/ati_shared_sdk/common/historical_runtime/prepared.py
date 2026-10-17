@@ -41,17 +41,20 @@ from .prices import execution_price_increment
 from ati_shared_sdk.common.ee_engine import extract_ee_atr_period
 from ati_shared_sdk.common.execution_templates import resolve_fee_profile
 
-ENGINE_VERSION = "prepared-historical-report.v1"
-_ALLOWED_NODES = frozenset(
-    {
-        "source.market_bars",
-        "input.market_bars",
-        "feature.indicator_pack",
-        "feature.computation_transform",
-        "decision.signal_rule_engine",
-        "execution.trade_signal_batch",
-    }
+from ati_shared_sdk.common.node_semantics_registry import WORKFLOW_NODE_REPLAY_REQUIREMENTS
+from ati_shared_sdk.common.risk_runtime import (
+    SUPPORTED_RUNTIME_RISK_RULE_SCOPES, RUNTIME_RISK_CONTEXT_REQUIREMENTS,
 )
+
+ENGINE_VERSION = "prepared-historical-report.v1"
+# Context supplied by this single-asset, next-bar-open, flat-at-close adapter.
+_PREPARED_NODE_CONTEXT = frozenset({"causal_single_asset_bars"})
+_PREPARED_RISK_CONTEXT = frozenset({
+    "entry_counts", "clock", "session_calendar", "position_lifecycle",
+    "pending_order_lifecycle", "order_history", "realized_loss_history",
+    "entry_quantity", "causal_stop_context", "positions",
+})
+
 
 
 @lru_cache(maxsize=1)
@@ -182,7 +185,9 @@ def capability(workflow, execution):
         if getattr(workflow.workflow_config, "evaluation_mode", None) not in {None, "vectorized"}:
             raise ValueError("unsupported_stateful_workflow")
         if not workflow.nodes or any(
-            n.type not in _ALLOWED_NODES or not n.enabled for n in workflow.nodes
+            not n.enabled or not WORKFLOW_NODE_REPLAY_REQUIREMENTS.get(
+                n.type, frozenset({"unknown_node"})
+            ).issubset(_PREPARED_NODE_CONTEXT) for n in workflow.nodes
         ):
             raise ValueError("unsupported_node_type_or_disabled_node")
         sources = [
@@ -215,20 +220,14 @@ def capability(workflow, execution):
         if fill != "next_bar_open":
             raise ValueError("unsupported_report_fill_model")
         risk = compile_strategy_v3_risk(workflow.runtime_specs.risk_spec)
-        supported_risk = {
-            "daily_trade_limit": {"preEntry"},
-            "time_window_gate": {"preEntry"},
-            "market_close_protection": {"preEntry", "position"},
-            "no_overnight_positions": {"preEntry", "position"},
-            "max_position_age": {"position"},
-            "max_unrealized_loss": {"position"},
-            "pending_order_max_age": {"pendingOrder"},
-            "cooldown_after_order": {"preEntry", "order", "position"},
-        }
         for scope, rules in risk.get("rules", {}).items():
             for rule in rules:
                 if rule.get("enabled") is not False and (
-                    scope not in supported_risk.get(rule.get("type"), set())
+                    scope not in {"preEntry", "order", "position", "pendingOrder"}
+                    or scope not in SUPPORTED_RUNTIME_RISK_RULE_SCOPES.get(rule.get("type"), frozenset())
+                    or not RUNTIME_RISK_CONTEXT_REQUIREMENTS.get(
+                        rule.get("type"), frozenset({"unknown_rule"})
+                    ).issubset(_PREPARED_RISK_CONTEXT)
                     or rule.get("action", "block") != "block"
                 ):
                     raise ValueError("unsupported_risk_context:" + str(rule.get("type")))
