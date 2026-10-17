@@ -1,0 +1,1114 @@
+"""One historical batch loop for Backtest and Simulation.
+
+The owner supplies bounded workflow inputs, economic policies, result observers
+and task progress; this core carries positions, pending orders and account state
+through consecutive batches. No task-detail persistence belongs here.
+"""
+
+from __future__ import annotations
+import asyncio
+import contextlib
+import time
+from datetime import UTC, datetime
+from typing import Any, Mapping
+from ati_shared_sdk.common.ee_engine import (
+    EEMarketSnapshot,
+    ee_signal_context_from_action,
+    ee_completed_bar_fields,
+    evaluate_ee,
+)
+from ati_shared_sdk.common.order_lifecycle import (
+    PendingEntryOrder,
+    PendingExitOrder,
+    advance_pending_entry_order,
+    advance_pending_exit_order,
+    create_pending_entry_order,
+    create_pending_exit_order,
+)
+from ati_shared_sdk.common.prop_evaluation import (
+    AccountRuleState,
+    historical_account_limit_fill_price,
+    historical_position_equity_observation,
+)
+from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+from .state import _OpenPosition, _ReplaySession
+from .contracts import HistoricalReplayPolicies
+from zoneinfo import ZoneInfo
+
+HISTORICAL_REPLAY_VERSION = "shared-historical-replay.v1"
+_BACKTEST_MARKET_ZONE = ZoneInfo("America/New_York")
+
+
+def evaluate_exit_batch(ee_spec, context, market, signals):
+    """Advance EE once, ranking alternative producers against the same position."""
+    selected_context = context.model_copy(deep=True)
+    selected = evaluate_ee(ee_spec, selected_context, market)
+    selected_signal = None
+    terminal = {"EXIT_POSITION", "PARTIAL_EXIT", "FREEZE_EE"}
+    selected_rank = (selected.action.type in terminal, selected.source.priority)
+    for signal in signals:
+        symbol = str(signal.get("symbol") or "").strip().upper()
+        if symbol and symbol != context.position.symbol.strip().upper():
+            continue
+        action, side = ee_signal_context_from_action(signal.get("action"), signal.get("side"))
+        if action is None:
+            continue
+        candidate_context = context.model_copy(deep=True)
+        candidate = evaluate_ee(
+            ee_spec,
+            candidate_context,
+            market.model_copy(
+                update={
+                    "signal_action": action,
+                    "signal_side": side,
+                    "signal_route_key": signal.get("routeKey"),
+                    "signal_route_episode_id": signal.get("routeEpisodeId"),
+                }
+            ),
+        )
+        rank = (candidate.action.type in terminal, candidate.source.priority)
+        if rank > selected_rank:
+            selected, selected_context, selected_signal = candidate, candidate_context, signal
+            selected_rank = rank
+    return selected, selected_context, selected_signal
+
+
+# Scheduling cadence is independent of database progress persistence. Keep all
+# workflow callbacks and replay state on their owning event loop.
+_REPLAY_COOPERATIVE_SECONDS = 0.05
+
+
+async def _cooperate_replay(last_yield: float) -> float:
+    now = time.monotonic()
+    if now - last_yield >= _REPLAY_COOPERATIVE_SECONDS:
+        await asyncio.sleep(0)
+        return time.monotonic()
+    return last_yield
+
+
+async def replay_history_batch(
+    self,
+    run_id: str,
+    workflow: Any,
+    market_data: Any,
+    ee_spec: ExitEngineSpec | None,
+    session: _ReplaySession | None = None,
+    *,
+    policies: HistoricalReplayPolicies,
+    total_bars: int | None = None,
+    final_chunk: bool = True,
+) -> _ReplaySession:
+    session_policy = policies.session_policy
+    frozen_entry_quantities = policies.frozen_entry_quantities
+    ResearchSessionEquity = policies.session_equity_factory
+    overnight_equity_allowed = policies.overnight_equity_allowed
+    trading_timezone = policies.trading_timezone
+    daily_entry_limit = policies.daily_entry_limit
+    normalize_utc_datetime = policies.normalize_utc_datetime
+    update_replay_progress = policies.update_replay_progress
+    replay_bar_status = policies.replay_bar_status
+    state = self._state(run_id)
+    request = state.request
+    bars = market_data.primary_bars
+    risk_spec = self._effective_risk_spec(workflow, request)
+    observer = getattr(self, "_historical_observer", None)
+    if session is None:
+        state.trades.clear()
+        state.markers.clear()
+        state.equity_curve.clear()
+        state.account_equity_path.clear()
+        state.account_risk_transitions.clear()
+        state.drawdown_curve.clear()
+        if request.unified_runtime_shadow is not None:
+            state.runtime_shadow_features.clear()
+            state.runtime_shadow_signals.clear()
+        state.buy_and_hold_curve.clear()
+        state.daily_pnl.clear()
+        state.daily_equity.clear()
+        frozen_sessions = getattr(request.execution, "researchSessionWindows", None)
+        state.session_equity = (
+            ResearchSessionEquity(
+                rows=frozen_sessions,
+                start=request.start_time,
+                end=request.end_time,
+                timeframe=request.timeframe,
+                initial_cash=request.execution.initial_cash,
+                coverage_policy=getattr(request.execution, "researchBarCoveragePolicy", None),
+                overnight_allowed=overnight_equity_allowed(request.execution, risk_spec),
+            )
+            if frozen_sessions is not None
+            else None
+        )
+        state.report_bars.clear()
+        state.max_drawdown = 0.0
+        state.max_drawdown_pct = 0.0
+        state.persisted_trade_count = 0
+        cash = request.execution.initial_cash
+        point_value = self._point_value(request.symbols[0])
+        equity_peak = cash
+        position: _OpenPosition | None = None
+        pending_order: PendingEntryOrder | None = None
+        pending_exit_order: PendingExitOrder | None = None
+        risk_rule_groups = (
+            risk_spec.get("rules") if isinstance(risk_spec.get("rules"), Mapping) else {}
+        )
+        account_rules = (
+            risk_rule_groups.get("account") if isinstance(risk_rule_groups, Mapping) else None
+        )
+        account_rule_state = (
+            AccountRuleState(
+                risk_spec=risk_spec if isinstance(account_rules, list) and account_rules else {"rules": {}},
+                initial_balance=request.execution.initial_cash,
+                timezone_name="America/Chicago",
+            )
+            if (isinstance(account_rules, list) and bool(account_rules))
+            or (observer is not None and getattr(observer, "account_recorder", None) is not None)
+            else None
+        )
+        session = _ReplaySession(
+            cash=cash,
+            point_value=point_value,
+            equity_peak=equity_peak,
+            account_rule_state=account_rule_state,
+        )
+    else:
+        cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
+        position, pending_order = session.position, session.pending_order
+        pending_exit_order = session.pending_exit_order
+    ee_atr_values = self._estimate_atr_series(bars, ee_spec) if ee_spec is not None else None
+    # Order Spec is a live-trading execution policy. Historical backtests
+    # must be controlled only by request.execution (for example
+    # next_bar_open) so adding or editing a live Order Spec cannot change
+    # the strategy's baseline backtest.
+    order_spec: dict[str, Any] = {}
+    entry_order_spec = self._effective_entry_order_spec(order_spec, request)
+    market_close_rule = self._market_close_protection_rule(risk_spec)
+    notify_interval = self._replay_notify_interval(len(bars), total_bars)
+    curve_interval = self._report_series_interval(total_bars or len(bars))
+    workflow_config = getattr(workflow, "workflow_config", None)
+    stateful_bar_evaluation = getattr(workflow_config, "evaluation_mode", None) == "stateful_bar"
+    if stateful_bar_evaluation:
+        session.stateful_workflow = await self._prepare_stateful_workflow_replay(
+            workflow,
+            bars,
+            request,
+            market_data,
+            previous=session.stateful_workflow,
+            computation_replay_states=getattr(state, "stateful_computation_replay_states", None),
+        )
+        if session.stateful_workflow is not None:
+            await self._append_log(
+                run_id,
+                "info",
+                "Precomputed causal feature prefix for stateful replay.",
+                {
+                    "staticNodes": len(session.stateful_workflow.precomputed_outputs),
+                    "frontierNodes": sorted(session.stateful_workflow.frontier_rows),
+                    "prefixMode": (
+                        "native_checkpoint" if getattr(state, "stateful_computation_replay_states", None) is not None
+                        else "full_history"
+                    ),
+                },
+            )
+    signal_key = self._signal_cache_key(workflow, request, bars=bars)
+    shadow_capture_enabled = request.unified_runtime_shadow is not None
+    signals: list[Mapping[str, Any] | None] | None = None
+    if stateful_bar_evaluation:
+        await self._append_log(
+            run_id,
+            "info",
+            "Using stateful per-bar workflow evaluation with authoritative position context.",
+            {"evaluationMode": "stateful_bar", "signalCache": "disabled"},
+        )
+    elif getattr(state, "computation_replay_states", None) is not None:
+        # Cache hits cannot advance native recursive state. One immutable
+        # run owns its checkpoints and consumes every source row once.
+        signals = await asyncio.to_thread(
+            self._try_compute_full_workflow_signal_rows,
+            workflow,
+            bars,
+            request,
+            market_data,
+            computation_replay_states=state.computation_replay_states,
+            feature_checkpoint_replay=getattr(state, "feature_checkpoint_replay", None),
+            feature_trace_sink=state.runtime_shadow_features if shadow_capture_enabled else None,
+        )
+        if signals is None:
+            raise ValueError("Backtest checkpoint replay did not produce signal rows.")
+        signals = self._apply_trend_guardrails_to_signals(
+            signals,
+            workflow=workflow,
+            market_data=market_data,
+            session_windows=getattr(request.execution, "researchSessionWindows", None),
+        )
+        signals = self._apply_volatility_range_gate_to_signals(
+            signals, bars=bars, workflow=workflow
+        )
+    elif not stateful_bar_evaluation:
+        signal_lock = self._signal_locks.setdefault(signal_key, asyncio.Lock())
+        async with signal_lock:
+            if signals is None and not shadow_capture_enabled and self._repository is not None:
+                persisted_signals = await self._repository.get_cached_signals(
+                    signal_key,
+                    max_age_seconds=self._configured_signal_cache_ttl_seconds(),
+                )
+                if persisted_signals is not None and len(persisted_signals) == len(bars):
+                    signals = persisted_signals
+                    await self._append_log(
+                        run_id,
+                        "info",
+                        "Using cached workflow signals.",
+                        {"source": "database", **self._signal_log_context(signals)},
+                    )
+            signal_claimed = False
+            claim_cache = (
+                getattr(self._repository, "claim_signal_cache", None)
+                if self._repository is not None and not shadow_capture_enabled
+                else None
+            )
+            release_claim = (
+                getattr(self._repository, "release_signal_cache_claim", None)
+                if self._repository is not None and not shadow_capture_enabled
+                else None
+            )
+            renew_claim = (
+                getattr(self._repository, "renew_signal_cache_claim", None)
+                if self._repository is not None and not shadow_capture_enabled
+                else None
+            )
+            if signals is None and callable(claim_cache):
+                signal_claimed = await claim_cache(signal_key, run_id)
+                if not signal_claimed:
+                    await self._append_log(
+                        run_id,
+                        "info",
+                        "Waiting for shared workflow signals computed by another batch variant.",
+                        {"source": "database", "cacheKey": signal_key},
+                    )
+                    while signals is None:
+                        await asyncio.sleep(0.5)
+                        persisted_signals = await self._repository.get_cached_signals(
+                            signal_key,
+                            max_age_seconds=self._configured_signal_cache_ttl_seconds(),
+                        )
+                        if persisted_signals is not None and len(persisted_signals) == len(bars):
+                            signals = persisted_signals
+                            await self._append_log(
+                                run_id,
+                                "info",
+                                "Using cached workflow signals.",
+                                {"source": "database-shared", **self._signal_log_context(signals)},
+                            )
+                            break
+                        signal_claimed = await claim_cache(signal_key, run_id)
+                        if signal_claimed:
+                            break
+            if signals is None:
+                claim_renewal_done = asyncio.Event()
+                claim_renewal_task: asyncio.Task[None] | None = None
+
+                async def _renew_claim_while_computing() -> None:
+                    while True:
+                        try:
+                            await asyncio.wait_for(
+                                claim_renewal_done.wait(),
+                                timeout=30.0,
+                            )
+                            return
+                        except TimeoutError:
+                            if not await renew_claim(signal_key, run_id):
+                                raise RuntimeError(
+                                    "Lost the shared signal computation claim while the producer was active."
+                                )
+
+                try:
+                    if signal_claimed and callable(renew_claim):
+                        claim_renewal_task = asyncio.create_task(
+                            _renew_claim_while_computing(),
+                            name=f"studio-signal-claim-renewal:{run_id}",
+                        )
+                    signal_done = asyncio.Event()
+                    signal_heartbeat = asyncio.create_task(
+                        self._heartbeat_status(
+                            run_id,
+                            signal_done,
+                            "Computing workflow signals",
+                            start_progress=0.08,
+                            end_progress=0.15,
+                            include_bars=False,
+                        )
+                    )
+                    try:
+                        signals = await asyncio.to_thread(
+                            self._try_compute_fast_signals,
+                            workflow,
+                            bars,
+                            request,
+                            market_data,
+                            feature_trace_sink=(
+                                state.runtime_shadow_features if shadow_capture_enabled else None
+                            ),
+                        )
+                    finally:
+                        signal_done.set()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await signal_heartbeat
+                    if signals is not None:
+                        if self._repository is not None:
+                            await self._repository.save_cached_signals(signal_key, signals)
+                finally:
+                    claim_renewal_done.set()
+                    try:
+                        if claim_renewal_task is not None:
+                            await claim_renewal_task
+                    finally:
+                        if signal_claimed and callable(release_claim):
+                            await release_claim(signal_key, run_id)
+    if signals is not None:
+        await self._append_log(
+            run_id,
+            "info",
+            "Using optimized workflow signals for matching symbol/timeframe/date range.",
+            self._signal_log_context(signals),
+        )
+    last_cooperative_yield = time.monotonic()
+    for index, bar in enumerate(bars):
+        # A thousand synchronous incremental bars can starve meter renewal even
+        # when every individual bar is fast. Yield without changing bar order,
+        # economic state, signal outputs or progress-write cadence. Cancellation
+        # is delivered before the next bar applies any simulated fills.
+        last_cooperative_yield = await _cooperate_replay(last_cooperative_yield)
+        exposed_before = position is not None
+        trade_count_before = len(state.trades)
+        current_time = bar["timestamp"]
+        raw_signal = signals[index] if signals is not None else None
+        # Session safety runs before pending fills, so a missing cutoff bar
+        # cannot be hidden by a next-session pending exit fill.
+        if position is not None:
+            forced = session_policy.liquidation(
+                request.execution,
+                bar,
+                request.timeframe,
+                position.entry_time,
+                symbol=position.symbol,
+            )
+            if forced is not None and session_policy.is_bar_open_liquidation(forced, bar):
+                self._update_excursion(position, float(forced["price"]))
+                position, cash = self._close_position(
+                    state=state,
+                    position=position,
+                    bar=bar,
+                    price=float(forced["price"]),
+                    cash=cash,
+                    point_value=point_value,
+                    reason=forced.get("reason", "market_close_protection"),
+                    ee_rule_id=forced.get("ruleId", "market_close_protection.default"),
+                    exit_time=forced["timestamp"],
+                )
+                if state.trades and forced.get("reason") == "no_overnight_positions":
+                    state.trades[-1].risk_trigger = session_policy.liquidation_evidence(forced)
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+                pending_exit_order = None
+        if pending_exit_order is not None:
+            pending_exit_order, lifecycle_event = advance_pending_exit_order(
+                pending_exit_order,
+                bar,
+                bar_index=session.processed_bars + index,
+            )
+            if (
+                lifecycle_event is not None
+                and lifecycle_event.state in {"PARTIALLY_FILLED", "FILLED"}
+                and lifecycle_event.price is not None
+                and position is not None
+            ):
+                fill_quantity = float(lifecycle_event.trace.get("fillQuantity") or 0.0)
+                position, cash = self._apply_exit_fill(
+                    state=state,
+                    position=position,
+                    bar=bar,
+                    fill_price=lifecycle_event.price,
+                    fill_quantity=fill_quantity,
+                    cash=cash,
+                    point_value=point_value,
+                    reason=str(pending_exit_order.signal.get("reason") or "strategy_exit"),
+                    ee_rule_id=(
+                        str(pending_exit_order.signal.get("eeRuleId"))
+                        if pending_exit_order.signal.get("eeRuleId")
+                        else None
+                    ),
+                    exit_signal=pending_exit_order.signal,
+                )
+            if pending_exit_order.state not in {"PENDING_ORDER", "PARTIALLY_FILLED"}:
+                pending_exit_order = None
+        if pending_order is not None:
+            if not session_policy.pending_entry_allowed(
+                request.execution,
+                pending_order.created_at,
+                current_time,
+                request.timeframe,
+                symbol=pending_order.symbol,
+                order_type=pending_order.order_type,
+            ) or self._market_close_entry_blocked(
+                market_close_rule,
+                current_time,
+                symbol=str(pending_order.symbol or request.symbols[0]).strip().upper(),
+            ):
+                state.markers.append(
+                    {
+                        "time": current_time.isoformat(),
+                        "position": "aboveBar",
+                        "color": "#dc2626",
+                        "shape": "square",
+                        "text": "Pending entry cancelled: session deadline",
+                    }
+                )
+                session.filled_entry_budget.release(pending_order.order_id)
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+            else:
+                pending_risk = self._evaluate_pending_order_risk(
+                    risk_spec,
+                    pending_order,
+                    bar,
+                    bar_index=session.processed_bars + index,
+                )
+                pending_order, lifecycle_event = advance_pending_entry_order(
+                    pending_order,
+                    bar,
+                    bar_index=session.processed_bars + index,
+                    risk_decisions=pending_risk,
+                )
+                if (
+                    lifecycle_event is not None
+                    and lifecycle_event.state == "FILLED"
+                    and lifecycle_event.price is not None
+                ):
+                    position, cash = self._apply_signal(
+                        state=state,
+                        signal=pending_order.signal,
+                        bar=bar,
+                        bar_index=session.processed_bars + index,
+                        fill_price=lifecycle_event.price,
+                        cash=cash,
+                        position=position,
+                        ee_spec=ee_spec,
+                        ee_atr=self._entry_ee_atr(
+                            ee_atr_values,
+                            index,
+                            request.execution.fill_model.type,
+                        ),
+                        point_value=point_value,
+                    )
+                    if position is not None and position.quantity > 0:
+                        budget = session.filled_entry_budget
+                        budget.timezone_name = trading_timezone(request.execution, position.symbol)
+                        budget.record_fill(
+                            pending_order.order_id, position.entry_time, quantity=position.quantity
+                        )
+                        session.risk_trade_count_by_day = budget.counts()
+                if pending_order.state != "PENDING_ORDER":
+                    session.filled_entry_budget.release(pending_order.order_id)
+                    if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                        observer.pending_terminal(pending_order, current_time)
+                    pending_order = None
+        if stateful_bar_evaluation:
+            raw_signal = await self._run_stateful_workflow_bar(
+                workflow,
+                bars,
+                index,
+                request,
+                market_data,
+                position,
+                replay_context=session.stateful_workflow,
+            )
+            if raw_signal is not None:
+                state.stateful_signal_count += 1
+                if state.stateful_signal_count <= 20 or state.stateful_signal_count % 250 == 0:
+                    state.stateful_signal_log_count += 1
+                    await self._append_log(
+                        run_id,
+                        "info",
+                        "Stateful workflow emitted a signal.",
+                        {
+                            "signalCount": state.stateful_signal_count,
+                            "timestamp": self._signal_timestamp_value(raw_signal),
+                            "action": raw_signal.get("action"),
+                            "side": raw_signal.get("side"),
+                            "quantity": raw_signal.get("quantity")
+                            or raw_signal.get("targetQuantity"),
+                            "producerNodeId": raw_signal.get("producerNodeId"),
+                            "routeKey": raw_signal.get("routeKey"),
+                        },
+                    )
+        elif signals is None:
+            raise ValueError(
+                "Workflow did not produce vectorized signal rows for the requested backtest."
+            )
+        if isinstance(raw_signal, Mapping):
+            state.emitted_signal_count += 1
+            signal_time = self._signal_timestamp_value(raw_signal)
+            if signal_time:
+                signal_time_text = (
+                    signal_time.isoformat()
+                    if isinstance(signal_time, datetime)
+                    else str(signal_time)
+                )
+                state.first_signal_time = state.first_signal_time or signal_time_text
+                state.last_signal_time = signal_time_text
+        raw_signal = frozen_entry_quantities(request.execution, raw_signal)
+        if request.unified_runtime_shadow is not None:
+            self._record_runtime_shadow_signals(state, raw_signal)
+        if observer is not None:
+            raw_signal = observer.source_batch(raw_signal, bar, session.processed_bars + index,
+                                               position=position, pending=pending_order)
+        signal = self._select_backtest_signal(raw_signal, position=position)
+        # Capture admission against the position observed by this source batch.
+        # A protective/account exit later in this bar cannot turn a previously
+        # held-position entry observation into a fresh entry intent.
+        entry_candidates = (
+            raw_signal.get("_backtestCandidates", [raw_signal])
+            if position is None and isinstance(raw_signal, Mapping)
+            else [signal]
+            if signal is not None
+            and str(signal.get("intent") or signal.get("action") or "").upper() == "REVERSE"
+            else []
+        )
+        intrabar_account_risk_trigger: dict[str, Any] | None = None
+        if session.account_rule_state is not None:
+            # Advance the trading session before admitting a signal even
+            # when flat. Otherwise yesterday's session lock suppresses the
+            # first entry of a new session until the end-of-bar update.
+            adverse_equity = cash
+            if position is not None:
+                _, adverse_equity = historical_position_equity_observation(
+                    cash=cash,
+                    entry_price=position.entry_price,
+                    side=position.side,
+                    quantity=position.quantity,
+                    point_value=point_value,
+                    bar=bar,
+                )
+            intrabar_transition = session.account_rule_state.advance(
+                timestamp=current_time,
+                equity=adverse_equity,
+                balance=cash,
+            )
+            if observer is not None and getattr(observer, "account_recorder", None) is not None:
+                observer.account_recorder.observation(session.account_rule_state, intrabar_transition,
+                    bar=bar, position=position, timeframe=request.timeframe)
+            if intrabar_transition.new_hard_breach or intrabar_transition.new_session_lock:
+                state.account_equity_path.append(
+                    {"timestamp": current_time.isoformat(), "equity": adverse_equity}
+                )
+                intrabar_account_risk_trigger = {
+                    "type": "account_risk",
+                    "ruleId": self._account_risk_rule_id(
+                        risk_spec,
+                        "equity_floor" if intrabar_transition.hard_breach else "period_loss_limit",
+                        window=None if intrabar_transition.hard_breach else "trading_session",
+                    ),
+                    "timestamp": intrabar_transition.timestamp,
+                    "sessionDate": intrabar_transition.session_date,
+                    "equity": intrabar_transition.equity,
+                    "balance": intrabar_transition.balance,
+                    "equityFloor": intrabar_transition.equity_floor,
+                    "hardBreach": intrabar_transition.hard_breach,
+                    "sessionLocked": intrabar_transition.session_locked,
+                    "action": intrabar_transition.action,
+                    "reason": (
+                        f"intrabar equity {intrabar_transition.equity:.2f} <= trailing floor "
+                        f"{intrabar_transition.equity_floor:.2f}"
+                        if intrabar_transition.hard_breach
+                        else f"trading-session loss limit triggered by intrabar equity {intrabar_transition.equity:.2f}"
+                    ),
+                }
+                state.account_risk_transitions.append(intrabar_account_risk_trigger)
+            if intrabar_transition.action != "allow" and position is not None:
+                trigger_equity = (
+                    intrabar_transition.equity_floor
+                    if intrabar_transition.hard_breach
+                    else session.account_rule_state.session_start_balance
+                    - abs(session.account_rule_state.daily_loss_amount or 0.0)
+                )
+                liquidation_price = historical_account_limit_fill_price(
+                    cash=cash,
+                    entry_price=position.entry_price,
+                    side=position.side,
+                    quantity=position.quantity,
+                    point_value=point_value,
+                    trigger_equity=trigger_equity,
+                    bar=bar,
+                )
+                position, cash = self._close_position(
+                    state=state,
+                    position=position,
+                    bar=bar,
+                    price=liquidation_price,
+                    cash=cash,
+                    point_value=point_value,
+                    reason=intrabar_transition.action,
+                    ee_rule_id=(
+                        "account.maximum_loss_limit"
+                        if intrabar_transition.hard_breach
+                        else "optional.daily_loss_limit"
+                    ),
+                    exit_time=self._bar_close_timestamp(bar, request.timeframe),
+                )
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+                pending_exit_order = None
+                if state.trades and intrabar_account_risk_trigger is not None:
+                    state.trades[-1].risk_trigger = dict(intrabar_account_risk_trigger)
+        if position is not None:
+            self._update_excursion(position, float(bar["close"]))
+            market_close_exit = self._historical_market_close_exit(
+                market_close_rule,
+                bar,
+                request.timeframe,
+                symbol=position.symbol,
+            )
+            liquidation = session_policy.liquidation
+
+            frozen_close = liquidation(
+                request.execution,
+                bar,
+                request.timeframe,
+                position.entry_time,
+                symbol=position.symbol,
+            )
+            if frozen_close is not None and (
+                market_close_exit is None
+                or frozen_close["timestamp"] < market_close_exit["timestamp"]
+            ):
+                market_close_exit = frozen_close
+            if (
+                market_close_exit is not None
+                and market_close_exit.get("reason") == "no_overnight_positions"
+                and not session_policy.is_bar_open_liquidation(market_close_exit, bar)
+            ):
+                # A protective fill observable within the completed bar
+                # precedes the close-price session liquidation.
+                position, cash = self._close_if_stop_or_target_hit(
+                    state=state, position=position, bar=bar, cash=cash, point_value=point_value
+                )
+            if position is not None and market_close_exit is not None:
+                position, cash = self._close_position(
+                    state=state,
+                    position=position,
+                    bar=bar,
+                    price=float(market_close_exit["price"]),
+                    cash=cash,
+                    point_value=point_value,
+                    reason=market_close_exit.get("reason", "market_close_protection"),
+                    ee_rule_id=market_close_exit.get("ruleId", "market_close_protection.default"),
+                    exit_time=market_close_exit["timestamp"],
+                )
+                if state.trades and market_close_exit.get("reason") == "no_overnight_positions":
+                    state.trades[-1].risk_trigger = session_policy.liquidation_evidence(
+                        market_close_exit
+                    )
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+                pending_exit_order = None
+            elif position is not None:
+                position, cash = self._close_if_stop_or_target_hit(
+                    state=state,
+                    position=position,
+                    bar=bar,
+                    cash=cash,
+                    point_value=point_value,
+                )
+        if position is not None:
+            position_risk = self._position_risk_exit_decision(
+                risk_spec,
+                position=position,
+                bar=bar,
+                point_value=point_value,
+                timeframe=request.timeframe,
+            )
+            if position_risk is not None:
+                rule_id = str(
+                    position_risk.get("ruleId") or position_risk.get("type") or "strategy_risk"
+                )
+                position, cash = self._close_position(
+                    state=state,
+                    position=position,
+                    bar=bar,
+                    price=float(bar["close"]),
+                    cash=cash,
+                    point_value=point_value,
+                    reason=str(
+                        position_risk.get("reason") or "strategy position risk limit breached"
+                    ),
+                    ee_rule_id=rule_id,
+                    exit_time=self._bar_close_timestamp(bar, request.timeframe),
+                )
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+                pending_exit_order = None
+        if position is not None:
+            if ee_spec is not None and position.ee_context is not None:
+                bar_close_time = self._bar_close_timestamp(bar, request.timeframe)
+                signal_action, signal_side = ee_signal_context_from_action(
+                    signal.get("action") if isinstance(signal, Mapping) else None,
+                    signal.get("side") if isinstance(signal, Mapping) else None,
+                )
+                position.ee_context.state_metrics.holding_bars += 1
+                position.ee_context.state_metrics.holding_seconds = int(
+                    max((bar_close_time - position.entry_time).total_seconds(), 0.0)
+                )
+                ee_timeframe = (
+                    ee_spec.strategy_ee_spec.runtime.timeframe
+                    if ee_spec.strategy_ee_spec is not None
+                    else None
+                )
+                decision, position.ee_context, exit_signal = evaluate_exit_batch(
+                    ee_spec,
+                    position.ee_context,
+                    EEMarketSnapshot(
+                        price=float(bar["close"]),
+                        **ee_completed_bar_fields(bar),
+                        timestamp=bar_close_time.isoformat(),
+                        timeframe=ee_timeframe,
+                        atr=ee_atr_values[index] if ee_atr_values is not None else None,
+                        barIndex=session.processed_bars + index,
+                        isBarClose=True,
+                        confirmedTimeframes=[ee_timeframe] if ee_timeframe else [],
+                    ),
+                    raw_signal.get("_backtestCandidates", [raw_signal])
+                    if isinstance(raw_signal, Mapping)
+                    else [],
+                )
+                signal = exit_signal
+                if observer is not None:
+                    observer.exit_checks += 1
+                action = decision.action.type
+                if action in {"EXIT_POSITION", "PARTIAL_EXIT"}:
+                    target_price = float(decision.action.target_price or bar["close"])
+                    order_runner_fill_price, order_runner_plan = (
+                        self._resolve_order_runner_backtest_fill(
+                            order_spec=order_spec,
+                            signal={
+                                **dict(signal or {}),
+                                "symbol": position.symbol,
+                                "action": "SELL" if position.side == "LONG" else "BUY",
+                                "positionSide": position.side,
+                                "quantity": position.quantity,
+                                "targetStopPrice": target_price,
+                                "triggerPrice": float(bar["close"]),
+                                "reason": decision.action.reason,
+                            },
+                            quantity=position.quantity,
+                            price=float(bar["close"]),
+                            bar=bar,
+                        )
+                    )
+                    # EXIT_POSITION/PARTIAL_EXIT are market decisions. A
+                    # theoretical EE threshold is not a retroactive fill.
+                    close_price = float(bar["close"])
+                    can_close_position = True
+                    if order_runner_plan is not None:
+                        if order_runner_fill_price is not None:
+                            close_price = order_runner_fill_price
+                        else:
+                            # A rejected protective exit must not skip the remainder of this bar.
+                            # Doing so strands the position and corrupts chart/progress/PnL state.
+                            can_close_position = False
+                    if can_close_position:
+                        exit_quantity = self._ee_exit_quantity(
+                            position.quantity,
+                            action=action,
+                            quantity=decision.action.quantity,
+                            close_percent=decision.action.close_percent,
+                        )
+                        if request.execution.fill_model.type == "next_bar_open":
+                            if pending_exit_order is None:
+                                pending_exit_order, _ = create_pending_exit_order(
+                                    {
+                                        "symbol": position.symbol,
+                                        "side": position.side,
+                                        "quantity": position.quantity,
+                                        "ownerRouteKey": position.owner_route_key,
+                                        "entryRouteEpisodeId": position.entry_route_episode_id,
+                                    },
+                                    {
+                                        **dict(signal or {}),
+                                        "symbol": position.symbol,
+                                        "action": "SELL" if position.side == "LONG" else "BUY",
+                                        "intent": "EXIT",
+                                        "quantity": exit_quantity,
+                                        "reason": decision.action.reason,
+                                        "eeRuleId": decision.source.rule_id,
+                                    },
+                                    order_spec={"defaults": {"orderType": "MKT"}},
+                                    bar_index=session.processed_bars + index,
+                                    timestamp=bar_close_time,
+                                    quantity=exit_quantity,
+                                )
+                        else:
+                            position, cash = self._apply_exit_fill(
+                                state=state,
+                                position=position,
+                                bar=bar,
+                                fill_price=close_price,
+                                fill_quantity=exit_quantity,
+                                cash=cash,
+                                point_value=point_value,
+                                reason=decision.action.reason,
+                                ee_rule_id=decision.source.rule_id,
+                                order_runner_plan=order_runner_plan,
+                                exit_time=bar_close_time,
+                                exit_signal=signal,
+                            )
+                elif action in {"PLACE_STOP", "MOVE_STOP", "PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
+                    if decision.action.target_price is not None:
+                        if action in {"PLACE_STOP", "MOVE_STOP"}:
+                            position.stop_loss = float(decision.action.target_price)
+                        elif action in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
+                            position.take_profit = float(decision.action.target_price)
+        account_rules_allow_entry = session.account_rule_state is None or (
+            not session.account_rule_state.hard_breach
+            and not session.account_rule_state.session_locked
+        )
+        for signal in entry_candidates:
+            can_enter = (
+                signal is not None
+                and self._is_entry_signal(signal)
+                and position is None
+                and pending_order is None
+                and pending_exit_order is None
+                and account_rules_allow_entry
+                and session_policy.entry_time(
+                    request.execution,
+                    current_time,
+                    request.timeframe,
+                    at_close=True,
+                    symbol=str(signal.get("symbol") or request.symbols[0]),
+                )
+                is not None
+                and not self._market_close_entry_blocked(
+                    market_close_rule,
+                    signal.get("timestamp") or current_time,
+                    symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper(),
+                )
+                and self._entry_risk_allows(
+                    risk_spec,
+                    signal,
+                    request,
+                    session,
+                    last_realized_loss_at=next(
+                        (trade.exit_time for trade in reversed(state.trades) if trade.pnl < 0),
+                        None,
+                    ),
+                )
+            )
+            if observer is not None and getattr(observer, "account_recorder", None) is not None and self._is_entry_signal(signal):
+                if position is not None:
+                    reason = "position_already_open"
+                elif pending_order is not None or pending_exit_order is not None:
+                    reason = "pending_order"
+                elif not account_rules_allow_entry:
+                    reason = "account_risk_locked"
+                elif session_policy.entry_time(request.execution, current_time, request.timeframe,
+                        at_close=True, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
+                    reason = "session_entry_blocked"
+                elif self._market_close_entry_blocked(market_close_rule, signal.get("timestamp") or current_time,
+                        symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper()):
+                    reason = "market_close_entry_blocked"
+                else:
+                    reason = "risk_blocked"
+                observer.entry_gate(signal, allowed=can_enter, reason=reason, position=position,
+                    pending=pending_order, event_time=self._bar_close_timestamp(bar, request.timeframe))
+            admit = getattr(self, "_admit_historical_entry", None)
+            if can_enter and (admit is None or await admit(signal, bar, session)):
+                pending_order, _ = create_pending_entry_order(
+                    signal,
+                    order_spec=entry_order_spec,
+                    bar_index=session.processed_bars + index,
+                    timestamp=current_time,
+                )
+                if pending_order is not None:
+                    budget = session.filled_entry_budget
+                    budget.timezone_name = trading_timezone(request.execution, pending_order.symbol)
+                    if budget.reserve(
+                        pending_order.order_id, current_time, limit=daily_entry_limit(risk_spec)
+                    ):
+                        self._record_entry_risk_state(signal, request, session)
+                        if observer is not None and getattr(observer, "account_recorder", None) is not None:
+                            observer.pending_submitted(pending_order, current_time)
+                    else:
+                        if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                            observer.pending_terminal(pending_order, current_time)
+                        pending_order = None
+        equity = cash
+        risk_equity = cash
+        if position is not None:
+            equity, risk_equity = historical_position_equity_observation(
+                cash=cash,
+                entry_price=position.entry_price,
+                side=position.side,
+                quantity=position.quantity,
+                point_value=point_value,
+                bar=bar,
+            )
+        state.account_equity_path.append(
+            {"timestamp": current_time.isoformat(), "equity": risk_equity}
+        )
+        if session.account_rule_state is not None:
+            transition = session.account_rule_state.advance(
+                timestamp=current_time, equity=risk_equity, balance=cash
+            )
+            if observer is not None and getattr(observer, "account_recorder", None) is not None:
+                observer.account_recorder.observation(session.account_rule_state, transition,
+                    bar=bar, position=position, timeframe=request.timeframe)
+            risk_trigger: dict[str, Any] | None = intrabar_account_risk_trigger
+            if transition.new_hard_breach or transition.new_session_lock:
+                risk_trigger = {
+                    "type": "account_risk",
+                    "ruleId": self._account_risk_rule_id(
+                        risk_spec,
+                        "equity_floor" if transition.hard_breach else "period_loss_limit",
+                        window=None if transition.hard_breach else "trading_session",
+                    ),
+                    "timestamp": transition.timestamp,
+                    "sessionDate": transition.session_date,
+                    "equity": transition.equity,
+                    "balance": transition.balance,
+                    "equityFloor": transition.equity_floor,
+                    "hardBreach": transition.hard_breach,
+                    "sessionLocked": transition.session_locked,
+                    "action": transition.action,
+                    "reason": (
+                        f"equity {transition.equity:.2f} <= trailing floor "
+                        f"{transition.equity_floor:.2f}"
+                        if transition.hard_breach
+                        else f"trading-session loss limit triggered at equity {transition.equity:.2f}"
+                    ),
+                }
+                state.account_risk_transitions.append(risk_trigger)
+                bar_close_time = self._bar_close_timestamp(bar, request.timeframe)
+                if state.trades and state.trades[-1].exit_time in {current_time, bar_close_time}:
+                    state.trades[-1].risk_trigger = dict(risk_trigger)
+            if transition.action != "allow":
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+                pending_exit_order = None
+                if position is not None:
+                    trigger_equity = (
+                        transition.equity_floor
+                        if transition.hard_breach
+                        else session.account_rule_state.session_start_balance
+                        - abs(session.account_rule_state.daily_loss_amount or 0.0)
+                    )
+                    liquidation_price = historical_account_limit_fill_price(
+                        cash=cash,
+                        entry_price=position.entry_price,
+                        side=position.side,
+                        quantity=position.quantity,
+                        point_value=point_value,
+                        trigger_equity=trigger_equity,
+                        bar=bar,
+                    )
+                    position, cash = self._close_position(
+                        state=state,
+                        position=position,
+                        bar=bar,
+                        price=liquidation_price,
+                        cash=cash,
+                        point_value=point_value,
+                        reason=transition.action,
+                        ee_rule_id="account.maximum_loss_limit"
+                        if transition.hard_breach
+                        else "optional.daily_loss_limit",
+                    )
+                    latest_risk_trigger = risk_trigger or (
+                        state.account_risk_transitions[-1]
+                        if state.account_risk_transitions
+                        else None
+                    )
+                    if state.trades and latest_risk_trigger is not None:
+                        state.trades[-1].risk_trigger = dict(latest_risk_trigger)
+                    equity = cash
+                    state.account_equity_path.append(
+                        {"timestamp": current_time.isoformat(), "equity": equity}
+                    )
+        if observer is not None:
+            observer.account_observed()
+        equity_peak = max(equity_peak, equity)
+        drawdown = equity_peak - equity
+        state.max_drawdown = max(state.max_drawdown, drawdown)
+        if equity_peak > 0:
+            state.max_drawdown_pct = max(state.max_drawdown_pct, drawdown / equity_peak)
+        if getattr(state, "session_equity", None) is not None:
+            state.session_equity.observe_bar(
+                bar,
+                equity=equity,
+                cash=cash,
+                exposed_before=exposed_before,
+                exposed_after=position is not None,
+                trades=state.trades[trade_count_before:],
+            )
+        # Report days use the declared market zone, independently of the
+        # UTC instant and the account policy's Chicago trading session.
+        state.daily_equity[
+            normalize_utc_datetime(current_time)
+            .astimezone(_BACKTEST_MARKET_ZONE)
+            .date()
+            .isoformat()
+        ] = equity
+        if index == 0 or index == len(bars) - 1 or index % curve_interval == 0:
+            state.equity_curve.append({"time": current_time.isoformat(), "value": equity})
+            state.drawdown_curve.append({"time": current_time.isoformat(), "value": drawdown})
+        state.summary.processed_bars = session.processed_bars + index + 1
+        state.summary.current_bar_time = current_time
+        update_replay_progress(state, batch_processed=index + 1, batch_total=len(bars),
+            processed_bars=session.processed_bars + index + 1,
+            total_bars=total_bars or len(bars))
+        state.summary.live_trade_count = len(state.trades)
+        if index % notify_interval == 0 or index == len(bars) - 1:
+            state.summary.status_message = (
+                f"{self._virtual_chunk_status_prefix(state)}"
+                + replay_bar_status(state, batch_processed=index + 1, batch_total=len(bars),
+                    processed_bars=session.processed_bars + index + 1,
+                    total_bars=total_bars or len(bars))
+            )
+            state.summary.updated_at = datetime.now(UTC)
+            await self._persist_run_now(run_id)
+            await self._notify(run_id)
+    if position is not None and final_chunk:
+        session_policy.assert_complete(
+            request.execution,
+            position.entry_time,
+            request.timeframe,
+            request.end_time,
+            symbol=position.symbol,
+        )
+    if position is not None and request.execution.flatten_at_end and final_chunk:
+        position, cash = self._close_position(
+            state=state,
+            position=position,
+            bar=bars[-1],
+            price=float(bars[-1]["close"]),
+            cash=cash,
+            point_value=point_value,
+            reason="flatten_at_end",
+            ee_rule_id=None,
+            exit_time=self._bar_close_timestamp(bars[-1], request.timeframe),
+        )
+        equity_peak = self._record_terminal_equity(state, bars[-1], cash, equity_peak)
+        await self._persist_pending_trades(run_id)
+    session.cash = cash
+    session.point_value = point_value
+    session.equity_peak = equity_peak
+    session.position = position
+    session.pending_order = pending_order
+    session.pending_exit_order = pending_exit_order
+    session.processed_bars += len(bars)
+    return session
