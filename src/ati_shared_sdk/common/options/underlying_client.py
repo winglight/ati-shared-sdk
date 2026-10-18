@@ -1,8 +1,7 @@
 """Use the existing Runner owner lease listener for underlying reference quotes."""
-from contextlib import suppress
 from pydantic import ValidationError
 
-from ..broker.option_stream_client import OptionRemoteQuotes
+from ..broker.option_stream_client import OptionRemoteQuotes, close_quote_resources
 from .errors import OptionDomainError, require
 from .underlying_market import (UnderlyingQuote, UnderlyingSubscription, UnderlyingLease,
     UnderlyingControl, UnderlyingHistoryQuery, UnderlyingHistoryPage, validate_history)
@@ -58,9 +57,7 @@ async def open_quotes(client, query, pubsub):
         await control(client, lease, 'heartbeat')
         return UnderlyingRemoteQuotes(client, query, lease, listener)
     except BaseException:
-        if listener is not None:
-            with suppress(Exception): await listener.aclose()
-        with suppress(Exception): await control(client, lease, 'stop')
+        await close_quote_resources(listener, lambda: control(client, lease, 'stop'))
         raise
 
 

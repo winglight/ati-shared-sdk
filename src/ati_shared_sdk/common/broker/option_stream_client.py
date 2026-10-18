@@ -2,11 +2,34 @@
 
 import asyncio
 from contextlib import suppress
+import anyio
 
 from algo_trader_broker_sdk import dataclass_to_payload
 from algo_trader_broker_sdk.options import OptionQuoteLease, OptionQuoteLeaseControl, OptionQuoteUpdate, QuoteSubscription, option_from_payload
 from .options_validation import scope_of
 from ..options.errors import OptionDomainError, require
+
+CLOSE_TIMEOUT_SECONDS = 3
+
+
+async def close_quote_resources(listener, stop):
+    """Release this exact owner lease even if listener cleanup fails or stalls."""
+    with anyio.CancelScope(shield=True):
+        if listener is not None:
+            with anyio.move_on_after(CLOSE_TIMEOUT_SECONDS):
+                with suppress(Exception, asyncio.CancelledError):
+                    await listener.aclose()
+        with anyio.move_on_after(CLOSE_TIMEOUT_SECONDS):
+            with suppress(Exception, asyncio.CancelledError):
+                await stop()
+
+
+async def settle_read(pending):
+    if not pending.done():
+        pending.cancel()
+    with anyio.CancelScope(shield=True):
+        with anyio.move_on_after(CLOSE_TIMEOUT_SECONDS):
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 class OptionRemoteQuotes:
@@ -58,21 +81,20 @@ class OptionRemoteQuotes:
             require(message.get("event_kind") == "data", "OPTION_STREAM_INVALID", "Unsupported quote stream event.")
             return self._decode_update(message["payload"])
         except BaseException:
-            if not pending.done(): pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-            await self.aclose()
+            with anyio.CancelScope(shield=True):
+                await settle_read(pending)
+                await self.aclose()
             raise
         finally:
-            if not pending.done(): pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await settle_read(pending)
 
     async def aclose(self):
         if self.closed: return
         self.closed = True
         self._heartbeat.cancel()
-        await asyncio.gather(self._heartbeat, return_exceptions=True)
-        with suppress(Exception): await self.listener.aclose()
-        with suppress(Exception): await self._control("stop")
+        with anyio.CancelScope(shield=True):
+            await settle_read(self._heartbeat)
+            await close_quote_resources(self.listener, lambda: self._control("stop"))
 
     def _decode_update(self, payload):
         update = option_from_payload(OptionQuoteUpdate, payload)
@@ -102,7 +124,5 @@ async def open_quotes(client, request):
         await control(client, lease, "heartbeat")
         return OptionRemoteQuotes(client, request, lease, listener)
     except BaseException:
-        if listener is not None:
-            with suppress(Exception): await listener.aclose()
-        with suppress(Exception): await control(client, lease, "stop")
+        await close_quote_resources(listener, lambda: control(client, lease, "stop"))
         raise
