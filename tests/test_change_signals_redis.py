@@ -82,3 +82,32 @@ async def test_real_redis_trimmed_only_relevant_hint_demands_durable_scope_resyn
         client = await manager.get_client()
         await client.delete(key)
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_indefinite_xread_does_not_inherit_ordinary_command_socket_timeout():
+    manager=isolated_manager()
+    manager._settings.socket_timeout=0.025
+    key='test:events:'+uuid4().hex
+    signals=ChangeSignals(manager,key=key)
+    pending=None
+    try:
+        ordinary=await manager.get_client()
+        assert ordinary.connection_pool.connection_kwargs['socket_timeout']==0.025
+        cursor=await signals.open()
+        pending=asyncio.create_task(cursor.wait())
+        await asyncio.sleep(0.15)
+        assert not pending.done(), 'An idle change stream must survive multiple ordinary socket deadlines.'
+        blocking=await manager.get_blocking_client()
+        assert blocking.connection_pool.connection_kwargs['socket_timeout'] is None
+        assert blocking is await manager.get_blocking_client()
+        signals.notify('options.workspace','basket')
+        await signals._sender
+        assert ('options.workspace','basket') in await asyncio.wait_for(pending,2)
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending,return_exceptions=True)
+        await signals.close()
+        await (await manager.get_client()).delete(key)
+        await manager.close()

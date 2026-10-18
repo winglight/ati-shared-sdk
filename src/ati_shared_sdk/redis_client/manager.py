@@ -46,6 +46,8 @@ class RedisClientManager:
         self._client_states_lock = threading.Lock()
         self._pubsub_states: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopClientState]" = weakref.WeakKeyDictionary()
         self._pubsub_state_lock = threading.Lock()
+        self._blocking_states = weakref.WeakKeyDictionary()
+        self._blocking_states_lock = threading.Lock()
 
     async def init_pool(self) -> Any:
         """Initialise the Redis client if it has not been created yet."""
@@ -98,10 +100,38 @@ class RedisClientManager:
 
         return client
 
+    async def get_blocking_client(self) -> Any:
+        """Pool for indefinite stream reads; ordinary command timeouts stay intact."""
+        loop = asyncio.get_running_loop()
+        with self._blocking_states_lock:
+            state = self._blocking_states.get(loop)
+            if state is None:
+                state = _LoopClientState(lock=asyncio.Lock())
+                self._blocking_states[loop] = state
+        async with state.lock:
+            if state.client is None:
+                client = self._create_client(blocking=True)
+                try:
+                    async with asyncio.timeout(self._settings.socket_timeout or 10):
+                        await client.ping()
+                except BaseException:
+                    await client.aclose()
+                    raise
+                state.client = client
+            return state.client
+
     async def close(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """Close the Redis client and reset the cache."""
 
         current_loop = loop or asyncio.get_running_loop()
+
+        with self._blocking_states_lock:
+            blocking_state = self._blocking_states.pop(current_loop, None)
+        if blocking_state is not None:
+            async with blocking_state.lock:
+                blocking_client, blocking_state.client = blocking_state.client, None
+            if blocking_client is not None:
+                await blocking_client.aclose()
 
         # Close and remove the standard client
         client_state = None
@@ -209,10 +239,12 @@ class RedisClientManager:
             except Exception:  # pragma: no cover - defensive cleanup
                 LOGGER.exception("Failed to close Redis pubsub client")
 
-    def _create_client(self) -> Any:
+    def _create_client(self, *, blocking: bool = False) -> Any:
         """Instantiate a ``redis.asyncio.Redis`` client."""
         factory = self._client_factory or self._default_factory
         kwargs = dict(self._settings.client_kwargs())
+        if blocking:
+            kwargs["socket_timeout"] = None
 
         # Add automatic retry/backoff when supported and enabled
         try:
