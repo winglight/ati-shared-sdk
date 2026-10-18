@@ -108,6 +108,13 @@ class OptionModel(BaseModel):
             for key in set(definition["properties"]) - set(definition.get("required", [])):
                 if wire.get(key) is None:
                     wire.pop(key, None)
+        else:
+            # Generated inline objects also gain optional extensions. Required
+            # nullable fields remain explicit, just as in named definitions.
+            for name, field in type(self).model_fields.items():
+                key = field.alias or name
+                if not field.is_required() and wire.get(key) is None:
+                    wire.pop(key, None)
         return wire
 
     @model_validator(mode="before")

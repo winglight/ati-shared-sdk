@@ -2,12 +2,13 @@
 from datetime import timedelta
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator, model_serializer
 from .account_evidence import EvidenceModel, Hash
 from .canonical import decimal_value, digest, utc_datetime
 from .errors import require
 from .market import OptionMarketQuery, OptionMarketEvidence
 from .model_pricing import ModelResearchInputs, UnderlyingThreshold, TargetProfitCap
+from .stress_pricing import StressScenarioCap
 from .underlying_market import UnderlyingSnapshot
 from .valuation import MODEL_VERSION
 
@@ -18,6 +19,13 @@ class OptionModelInputQuery(OptionMarketQuery):
     expected_reference_sha256: Hash | None = None
     threshold: UnderlyingThreshold | None = None
     profit_cap: TargetProfitCap | None = None
+    stress_cap: StressScenarioCap | None = None
+
+    @model_serializer(mode='wrap')
+    def wire(self,handler):
+        result=handler(self)
+        if self.stress_cap is None:result.pop('stress_cap',None)
+        return result
 
     @field_validator('risk_budget_cash')
     @classmethod
@@ -49,7 +57,7 @@ class OptionModelInputEvidence(EvidenceModel):
             'MODEL_INPUT_SCOPE_MISMATCH', 'Model response must retain the full requested context and basket.')
         require(inputs.underlying_quote.bid==native.bid and inputs.underlying_quote.ask==native.ask and
             inputs.underlying_quote.as_of==native.as_of and inputs.underlying_quote.source==native.source and
-            inputs.threshold==q.threshold and inputs.profit_cap==q.profit_cap,
+            inputs.threshold==q.threshold and inputs.profit_cap==q.profit_cap and inputs.stress_cap==q.stress_cap,
             'MODEL_INPUT_CHANGED', 'Model response changed the native underlying quote or fixed terms.')
         by_id={v.contract.contract_id:v for v in inputs.valuations}
         quotes={v.contract_id:v for v in self.market.quotes}

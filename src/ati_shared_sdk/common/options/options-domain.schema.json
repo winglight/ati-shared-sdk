@@ -529,7 +529,8 @@
                   "IRON_BUTTERFLY",
                   "CALL_BUTTERFLY",
                   "LONG_STRADDLE",
-                  "LONG_STRANGLE"
+                  "LONG_STRANGLE",
+                  "CASH_SECURED_PUT"
                 ]
               },
               "width_strike_steps": {
@@ -703,7 +704,14 @@
                   "worst_scenario_pnl_usd",
                   "target_pnl_usd",
                   "max_expiry_loss_usd",
-                  "max_leg_relative_spread"
+                  "max_leg_relative_spread",
+                  "theta_burn_risk",
+                  "credit_risk_ratio",
+                  "skew_edge",
+                  "move_hurdle",
+                  "delta_target_error",
+                  "credit_width_ratio",
+                  "dte_target_error"
                 ]
               },
               "direction": {
@@ -738,7 +746,14 @@
                   "worst_scenario_pnl_usd",
                   "target_pnl_usd",
                   "max_expiry_loss_usd",
-                  "max_leg_relative_spread"
+                  "max_leg_relative_spread",
+                  "theta_burn_risk",
+                  "credit_risk_ratio",
+                  "skew_edge",
+                  "move_hurdle",
+                  "delta_target_error",
+                  "credit_width_ratio",
+                  "dte_target_error"
                 ]
               },
               "direction": {
@@ -777,6 +792,11 @@
             "max_generated_candidates": {
               "type": "integer",
               "minimum": 1
+            },
+            "max_cash_collateral_usd_per_group": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
             }
           },
           "required": [
@@ -795,7 +815,8 @@
                 "type": "string",
                 "enum": [
                   "contract_filters.dte_calendar",
-                  "budget_policy.max_expiry_loss_usd_per_group"
+                  "budget_policy.max_expiry_loss_usd_per_group",
+                  "budget_policy.max_cash_collateral_usd_per_group"
                 ]
               },
               "minItems": 0
@@ -805,6 +826,17 @@
             "editable"
           ],
           "additionalProperties": false
+        },
+        "research_profile_id": {
+          "enum": [
+            "S14",
+            "S15",
+            "S16",
+            "S17"
+          ]
+        },
+        "premium_income_policy": {
+          "$ref": "#/$defs/OptionPremiumIncomePolicy"
         }
       },
       "required": [
@@ -992,7 +1024,8 @@
             "IRON_BUTTERFLY",
             "CALL_BUTTERFLY",
             "LONG_STRADDLE",
-            "LONG_STRANGLE"
+            "LONG_STRANGLE",
+            "CASH_SECURED_PUT"
           ]
         },
         "created_at": {
@@ -1033,6 +1066,12 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128
+        },
+        "profile_inputs": {
+          "$ref": "#/$defs/OptionProfileResearchInputs"
+        },
+        "premium_income_policy": {
+          "$ref": "#/$defs/OptionPremiumIncomePolicy"
         }
       },
       "required": [
@@ -1398,6 +1437,9 @@
             "level"
           ],
           "additionalProperties": false
+        },
+        "closed_bar_trigger": {
+          "$ref": "#/$defs/OptionClosedBarTrigger"
         }
       },
       "required": [
@@ -1589,6 +1631,9 @@
         },
         "rule": {
           "$ref": "#/$defs/OptionExitRule"
+        },
+        "profit_gate": {
+          "$ref": "#/$defs/OptionProfitGate"
         }
       },
       "required": [
@@ -1755,6 +1800,17 @@
         },
         "valuation_scenario": {
           "$ref": "#/$defs/OptionValuationScenario"
+        },
+        "plan_profile": {
+          "enum": [
+            "T02",
+            "T07",
+            "T09",
+            "T10",
+            "T04",
+            "T06",
+            "T08"
+          ]
         }
       },
       "required": [
@@ -2647,6 +2703,9 @@
         "capability_revision": {
           "type": "integer",
           "minimum": 1
+        },
+        "profile_inputs": {
+          "$ref": "#/$defs/OptionProfileResearchInputs"
         }
       },
       "required": [
@@ -3640,6 +3699,18 @@
           ]
         },
         "max_expiry_loss_usd_per_group": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_cash_collateral_usd_per_group": {
           "anyOf": [
             {
               "type": "string",
@@ -5555,6 +5626,267 @@
         "entry_at"
       ],
       "additionalProperties": false
+    },
+    "OptionProfileResearchInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "valid_until": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "horizon_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "direction": {
+          "enum": [
+            "BULLISH",
+            "BEARISH",
+            "VOLATILITY",
+            "RANGE"
+          ]
+        },
+        "independent_basis": {
+          "type": "boolean"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "event_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "event_status": {
+          "enum": [
+            "PENDING",
+            "CONFIRMED",
+            "RISK_ACCEPTED"
+          ]
+        },
+        "expected_move_fraction": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "iv_shifts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+          },
+          "minItems": 2,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "realized_vol_decimal": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "max_stress_loss_cash": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "reference_surface_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "reference_surface": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2500,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "contract_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "iv_decimal": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+              }
+            },
+            "required": [
+              "contract_id",
+              "iv_decimal"
+            ]
+          }
+        }
+      },
+      "required": [
+        "source_ref",
+        "observed_at",
+        "valid_until",
+        "horizon_at",
+        "direction"
+      ]
+    },
+    "OptionPremiumIncomePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "short_abs_delta": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
+            },
+            "max": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
+            }
+          },
+          "required": [
+            "min",
+            "max"
+          ]
+        },
+        "preferred_dte": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650
+        },
+        "min_credit_width_ratio": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "maxLength": 41
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "take_profit_fraction": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "stop_loss_credit_multiple": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 41
+        },
+        "exit_dte": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650
+        },
+        "collateral_mode": {
+          "type": "string",
+          "enum": [
+            "DEFINED_RISK",
+            "FULL_CASH"
+          ]
+        }
+      },
+      "required": [
+        "short_abs_delta",
+        "preferred_dte",
+        "min_credit_width_ratio",
+        "take_profit_fraction",
+        "stop_loss_credit_multiple",
+        "exit_dte",
+        "collateral_mode"
+      ]
+    },
+    "OptionClosedBarTrigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction",
+        "level",
+        "timeframe",
+        "confirmation_bars"
+      ],
+      "properties": {
+        "direction": {
+          "type": "string",
+          "enum": [
+            "AT_OR_ABOVE",
+            "AT_OR_BELOW"
+          ]
+        },
+        "level": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$"
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": [
+            "1Min",
+            "5Min",
+            "15Min",
+            "30Min"
+          ]
+        },
+        "confirmation_bars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      }
+    },
+    "OptionProfitGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "activation_profit_cash_per_group",
+        "retained_profit_cash_per_group",
+        "closing_fee_bound_cash_per_group",
+        "exit_slippage_bound_cash_per_group"
+      ],
+      "properties": {
+        "activation_profit_cash_per_group": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "retained_profit_cash_per_group": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "closing_fee_bound_cash_per_group": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "exit_slippage_bound_cash_per_group": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        },
+        "stage_close_groups": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 19
+        },
+        "stage_profit_cash_per_group": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "maxLength": 42
+        }
+      }
     }
   }
 }

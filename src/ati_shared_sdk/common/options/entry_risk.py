@@ -16,12 +16,13 @@ from .economics import expiry_risk, portfolio_greeks, quote_value
 from .errors import require
 from .market import OptionMarketEvidence
 from .schedule import entry_day, entry_window
-from .underlying_market import UnderlyingSnapshot, protective_underlying_price
+from .underlying_market import UnderlyingSnapshot, UnderlyingHistoryPage, protective_underlying_price
 from .market_calendar import OptionMarketCalendarEvidence
 from .models import ExecutionTarget, OptionExecutionSpec
 from .reprice import OptionEntryReplacementTerms
 from .model_entry import OptionModelEntryPolicy, OptionModelEntryEvidence, MODEL_ENTRY_VERSION
 from .semantics import SUPPORTED_STRUCTURES, structure_family, execution_status_available
+from .premium_income import cash_secured_put_collateral
 
 
 class OptionEntryPolicyEvidence(EvidenceModel):
@@ -116,7 +117,7 @@ class OptionEntryMetrics(EvidenceModel):
     theta_cash_per_day: str
 
 
-def entry_evidence_expiry(request, account, market, calendar, policy, model=None, underlying=None):
+def entry_evidence_expiry(request, account, market, calendar, policy, model=None, underlying=None, closed_bars=None):
     spec = request.spec
     quote_age = timedelta(milliseconds=spec.entry_policy.max_quote_age_ms)
     account_age = timedelta(milliseconds=min(5000, spec.risk_policy.account_snapshot_max_age_ms))
@@ -130,6 +131,9 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
         limits.append(utc_datetime(spec.valuation_scenario.target_at))
     if underlying is not None:
         limits.append(utc_datetime(underlying.as_of) + quote_age)
+    if request.spec.entry_policy.closed_bar_trigger is not None and request.assessment_phase=='ENTRY':
+        from .closed_bar_trigger import closed_bar_deadline
+        limits.append(closed_bar_deadline(request.spec,closed_bars,now=utc_datetime(market.observed_at))[1])
     if request.entry_expires_at:
         limits.append(utc_datetime(request.entry_expires_at))
     if policy.method == "BROKER_WHAT_IF":
@@ -142,7 +146,7 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
     return min(limits)
 
 
-def assess_entry(request, account, market, calendar, policy, *, now, model=None, underlying=None):
+def assess_entry(request, account, market, calendar, policy, *, now, model=None, underlying=None, closed_bars=None):
     spec, target = request.spec, request.context
     if spec.valuation_scenario and spec.valuation_scenario.opinion_enabled:
         require(now < utc_datetime(spec.valuation_scenario.target_at), 'TARGET_EXPIRED', 'The fixed opinion target has expired; reconfirm a new plan.')
@@ -154,6 +158,9 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
             "EXPOSURE_ESTIMATE_EXPIRED", "Broker what-if results require a fresh funding estimate.")
     require(policy.opening_fee_cash is not None and policy.closing_fee_cash is not None,
             "FEE_ESTIMATE_UNAVAILABLE", "Opening and emergency closing fee bounds are required.")
+    if spec.exit_policy.profit_gate is not None:
+        require(decimal_value(spec.exit_policy.profit_gate.closing_fee_bound_cash_per_group)*spec.groups>=decimal_value(policy.closing_fee_cash),
+            'PROFIT_GATE_FEE_BOUND_TOO_SMALL','Profit-gated protection must cover the current independent closing fee bound.')
     require(account.observation.execution_target == target and account.complete,
             "ACCOUNT_RECONCILIATION_REQUIRED", "Entry needs independent reconciled account evidence.")
     account.require_fresh(now)
@@ -191,6 +198,13 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
         trigger = spec.entry_policy.underlying_trigger
         crossed = spot <= decimal_value(trigger.level) if trigger.direction == 'AT_OR_BELOW' else spot >= decimal_value(trigger.level)
         require(request.assessment_phase == 'PLAN_REVIEW' or crossed, 'ENTRY_UNDERLYING_TRIGGER_NOT_MET', 'Underlying entry condition is not met.')
+    if spec.plan_profile == 'T10' and request.assessment_phase == 'ENTRY':
+        session_open = max(utc_datetime(row['session_open_at']) for row in calendar.calendar['sessions'])
+        require(all(utc_datetime(quote.as_of) >= session_open for quote in market.quotes),
+            'SESSION_QUOTE_REQUIRED', 'T10 requires new option quotes from the current native session, without changing the frozen limit.')
+    if spec.entry_policy.closed_bar_trigger is not None and request.assessment_phase=='ENTRY':
+        from .closed_bar_trigger import check_closed_breakout
+        check_closed_breakout(spec,closed_bars,underlying,market,now=now)
     terms = request.replacement
     require((request.model_policy is None)==(model is None),"MODEL_INPUT_MISSING",
         "Model entries need independently sourced inputs and a calculation.")
@@ -213,7 +227,7 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
                     "PRICE_POLICY_EXCEEDED", "Replacement assessment must cover the whole confirmed round and original bounds.")
     # A fixed LMT order may rest below the current offer. IB enforces its
     # limit; the offer is a pricing reference rather than an entry permission.
-    require(request.assessment_phase=="PLAN_REVIEW" or (request.model_policy is None and spec.valuation_scenario is None) or quoted.value <= price,
+    require(request.assessment_phase=="PLAN_REVIEW" or (request.model_policy is None and (spec.valuation_scenario is None or spec.plan_profile in {'T02','T08'})) or quoted.value <= price,
         "ENTRY_TRIGGER_NOT_MET", "The current entry price exceeds the model entry threshold.")
     require(market.execution_shape is not None, "NATIVE_OPERATION_UNAVAILABLE", "Entry needs supported native routing evidence.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
@@ -241,12 +255,14 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
             total_fee_bound_cash=decimal_string(fees))
         require(not payoff.unbounded and payoff.max_loss_cash is not None, "UNBOUNDED_RISK", "Opening risk must be bounded.")
         cashflow = -risk_price * spec.groups * spec.legs[0].contract.multiplier
-        cash = max(decimal_value(policy.required_cash_bound), max(0, -cashflow) + decimal_value(policy.assignment_cash_requirement) + fees)
-        bp = max(decimal_value(policy.required_buying_power_bound), payoff.max_loss_cash)
+        collateral = cash_secured_put_collateral(spec.legs, spec.groups)
+        assignment_cash = max(decimal_value(policy.assignment_cash_requirement), collateral)
+        cash = max(decimal_value(policy.required_cash_bound), max(0, -cashflow) + assignment_cash + fees)
+        bp = max(decimal_value(policy.required_buying_power_bound), payoff.max_loss_cash, collateral)
         incremental = max(decimal_value(policy.incremental_risk_cash_bound), payoff.max_loss_cash)
         require(incremental <= decimal_value(risk.max_loss_cash) and bp <= decimal_value(risk.max_bp_claim),
                 "PLAN_RISK_LIMIT_EXCEEDED", "Estimated loss or buying power exceeds the confirmed limits.")
-        require(decimal_value(policy.assignment_cash_requirement) <= decimal_value(risk.assignment_cash_bound),
+        require(assignment_cash <= decimal_value(risk.assignment_cash_bound),
                 "ASSIGNMENT_CASH_EXCEEDED", "Interim delivery funding exceeds the confirmed assignment bound.")
         require(account.observation.option_buying_power is not None and bp <= decimal_value(account.observation.option_buying_power)
                 and cash <= decimal_value(account.observation.cash_available),
@@ -254,7 +270,7 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
     return OptionEntryMetrics(signed_entry_price=decimal_string(price), entry_cashflow=decimal_string(cashflow),
         total_fee_bound_cash=decimal_string(fees), max_loss_cash=decimal_string(payoff.max_loss_cash),
         required_cash=decimal_string(cash), required_buying_power=decimal_string(bp), incremental_max_loss_cash=decimal_string(incremental),
-        assignment_cash_requirement=policy.assignment_cash_requirement, delta_shares=decimal_string(greeks.delta_shares),
+        assignment_cash_requirement=decimal_string(assignment_cash), delta_shares=decimal_string(greeks.delta_shares),
         gamma_shares_per_dollar=decimal_string(greeks.gamma_shares_per_dollar), vega_cash_per_vol_point=decimal_string(greeks.vega_cash_per_vol_point),
         theta_cash_per_day=decimal_string(greeks.theta_cash_per_day))
 
@@ -271,11 +287,13 @@ class OptionEntryEvidence(EvidenceModel):
     evidence_hash: Hash
     model: OptionModelEntryEvidence | None = None
     underlying: UnderlyingSnapshot | None = None
+    closed_bars: UnderlyingHistoryPage | None = None
 
     @model_serializer(mode="wrap")
     def preserve_quote_entry(self, handler):
         wire=handler(self)
         if self.underlying is None: wire.pop("underlying", None)
+        if self.closed_bars is None: wire.pop('closed_bars',None)
         if self.model is None:
             wire.pop("model",None)
         return wire
@@ -283,9 +301,9 @@ class OptionEntryEvidence(EvidenceModel):
     @model_validator(mode="after")
     def verify(self):
         now = utc_datetime(self.evaluated_at)
-        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model,underlying=self.underlying),
+        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model,underlying=self.underlying,closed_bars=self.closed_bars),
                 "EXPOSURE_ESTIMATE_INVALID", "Entry calculations differ from their retained inputs.")
-        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy,self.model,self.underlying)
+        expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy,self.model,self.underlying,self.closed_bars)
         require(now < utc_datetime(self.expires_at) <= expiry, "EXPOSURE_ESTIMATE_EXPIRED", "Risk evidence validity was extended.")
         require(self.evidence_hash == digest(self.model_dump(mode="json", exclude={"evidence_hash"})),
                 "CONTENT_HASH_CONFLICT", "Risk evidence contents changed.")

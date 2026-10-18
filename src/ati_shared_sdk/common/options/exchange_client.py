@@ -79,6 +79,12 @@ class OptionExchangeClient:
                 raise OptionDomainError('EXCHANGE_PAIRING_REQUIRED', 'Paired exchange authorization was withdrawn.', status=response.status_code)
             if 400 <= response.status_code < 500 and response.status_code != 429:
                 raise OptionDomainError('EXCHANGE_EVENTS_REQUEST_INVALID', 'Exchange rejected the scoped notification request.', status=response.status_code)
+            if response.status_code in {502,503,504}:
+                # The upstream stream was unavailable during a real restart.
+                # Retain the public domain code while identifying the transport
+                # cause for the caller's existing reconnect policy.
+                raise OptionDomainError('EXCHANGE_EVENTS_UNAVAILABLE', 'Paired exchange notification transport is unavailable.', status=503) from httpx.ConnectError(
+                    'Paired notification upstream unavailable.',request=response.request)
             if response.status_code != 200:
                 raise OptionDomainError('EXCHANGE_EVENTS_UNAVAILABLE', 'Paired exchange notification transport is unavailable.', status=503)
             require(response.headers.get('content-type', '').split(';')[0] == 'text/event-stream',

@@ -37,12 +37,15 @@ class AccountExposureClaim(EvidenceModel):
     broker_snapshot_id: Identifier
     expires_at: str
     reduction_ref: Hash | None = None
+    cash_collateral: str | None = None
 
     @model_serializer(mode="wrap")
     def original_wire(self, handler):
         wire = handler(self)
         if self.reduction_ref is None:
             wire.pop("reduction_ref", None)
+        if self.cash_collateral is None:
+            wire.pop('cash_collateral', None)
         return wire
 
     @field_validator("required_cash", "required_buying_power", "incremental_max_loss_cash")
@@ -53,6 +56,12 @@ class AccountExposureClaim(EvidenceModel):
 
     @model_validator(mode="after")
     def validate_claim(self):
+        if self.cash_collateral is not None:
+            require(self.owner_domain == 'OPTIONS' and self.opening_or_reducing == 'OPENING'
+                    and 0 < decimal_value(self.cash_collateral) <= decimal_value(self.required_cash)
+                    and len(self.contract_deltas) == 1 and self.contract_deltas[0].asset_class == 'US_OPTION'
+                    and decimal_value(self.contract_deltas[0].signed_quantity) < 0,
+                    'CASH_COLLATERAL_REQUIRED', 'Retained cash collateral must cover a short-put opening claim.')
         require(utc_datetime(self.estimation_as_of) < utc_datetime(self.expires_at),
                 "EXPOSURE_ESTIMATE_EXPIRED", "An estimate requires bounded validity.")
         require(len({item.instrument_id for item in self.contract_deltas}) == len(self.contract_deltas),

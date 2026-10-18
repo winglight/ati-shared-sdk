@@ -1,0 +1,31 @@
+"""Versioned Local release policies, separate from signed user templates."""
+from .canonical import digest
+
+PLAN_PROFILES = {
+    'T08': dict(name='确认利润后保本与分段',kind='EXIT',algorithm='option-exit-1.0.0',
+        pricing='MID_PLUS_DECLARED_BUFFER',protection='FINAL_ACTUAL_OPENING_FEES_AND_FILLS_PROFIT_GATE',
+        staged_exit='OPTIONAL_COMPLETE_PROPORTIONAL_GROUPS_WITH_TERMINAL_ACCOUNT_RECONCILIATION',guaranteed_fill=False),
+    'T06': dict(name='压力情景优先',kind='PRICING',algorithm='model-pricing/1',
+        pricing='ROBUST_SCENARIO_CAP',sampling='DECLARED_SPOT_TIME_IV_GRID_WITH_INTERIOR_STRIKES',global_bound=False),
+    'T04': dict(name='突破且确认后入场',kind='TIMING',algorithm='closed-native-bar-breakout/1',
+        pricing='QUOTE_CAPPED_THRESHOLD_MODEL',protection='FIXED_DISTANCE_UNDERLYING',
+        confirmation='PREDECESSOR_PLUS_CONTIGUOUS_CLOSED_NATIVE_BARS',future_bars=False),
+    'T02': dict(name='被动限价等待',kind='PRICING',algorithm='passive-midpoint/1',
+        pricing='MID_PLUS_DECLARED_BUFFER_FLOOR_NET_TICK',waiting='CONFIRMED_ENTRY_DEADLINE',execution='NATIVE_LIMIT_ONLY'),
+    'T07': dict(name='先入场后固定价差保护',kind='EXIT',algorithm='option-exit-1.0.0',
+        pricing='QUOTE_BOUNDARY',protection='FIXED_DISTANCE_MONOTONE_HIGHWATER'),
+    'T09': dict(name='条件失效或时间退出',kind='EXIT',algorithm='option-exit-1.0.0',
+        pricing='QUOTE_BOUNDARY',protection='CONFIRMED_DEADLINE_AND_FIXED_STOP'),
+    'T10': dict(name='盘前A/B对照，开盘复核',kind='PRICING',algorithm='session-quote-review/1',
+        pricing='EXPLICIT_A_B_COMPARISON',entry='FRESH_QUOTE_AT_OR_AFTER_NATIVE_SESSION_OPEN',automatic_reprice=False),
+}
+
+
+def profile_pin(identity):
+    value=PLAN_PROFILES[identity]
+    return dict(template_id='local-release:'+identity,version=1,kind=value['kind'],content_hash=digest(value))
+
+
+def is_release_pin(pin):
+    identity=pin.get('template_id','').removeprefix('local-release:')
+    return identity in PLAN_PROFILES and pin == profile_pin(identity)

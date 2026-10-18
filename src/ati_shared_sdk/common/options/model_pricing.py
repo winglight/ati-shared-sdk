@@ -4,13 +4,14 @@ from functools import lru_cache
 import json
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .canonical import canonical_bytes, decimal_string, decimal_value as D, digest, utc_datetime
 from .economics import conservative_limit, expiry_risk, signed_net
 from .errors import OptionDomainError, require
 from .semantics import validate_legs
 from .valuation import OptionValuationRequest, ValuationModel, value_option
+from .stress_pricing import StressScenarioCap, stress_cap_limit
 
 PRICING_VERSION = "model-pricing/1"
 REPORT_UNIT = Decimal("0.000000000001")
@@ -66,6 +67,13 @@ class ModelResearchInputs(ValuationModel):
     valuations: list[OptionValuationRequest] = Field(min_length=1, max_length=4)
     threshold: UnderlyingThreshold | None = None
     profit_cap: TargetProfitCap | None = None
+    stress_cap: StressScenarioCap | None = None
+
+    @model_serializer(mode='wrap')
+    def wire(self,handler):
+        result=handler(self)
+        if self.stress_cap is None:result.pop('stress_cap',None)
+        return result
 
     @model_validator(mode="after")
     def identities(self):
@@ -245,6 +253,24 @@ def _calculate_research_proposals(legs, inputs, *, valuation_at, target_at, grou
                                   unbounded=risk.unbounded, assumed_fee_bound_cash=fee_bound) if risk else None),
             spec=None, available=False, research_only=True, requires_model=True,
             valuation_at=valuation_at, target_at=target_at, reason_codes=sorted(set(reasons))))
+    if inputs.stress_cap is not None:
+        terms=inputs.stress_cap
+        reasons=[];calculation=None;scenario_rows=[];risk=None
+        try:
+            require(target_at is not None,'TARGET_AT_MISSING','A fixed stress horizon is required.')
+            require(D(terms.round_trip_fee_bound_cash)>=D(total_fee_bound_cash),'STRESS_FEE_BOUND_TOO_SMALL','Stress fees must cover the independent round-trip bound.')
+            calculation,scenario_rows=stress_cap_limit(legs,base,terms,valuation_at=valuation_at,target_at=target_at,
+                groups=groups,net_tick=net_tick,maximum_signed_debit=maximum_signed_debit)
+            risk=expiry_risk(legs,entry_signed_price=calculation['entry_signed_limit'],groups=groups,total_fee_bound_cash=terms.round_trip_fee_bound_cash)
+            require(not risk.unbounded,'UNBOUNDED_RISK','Stress sampling cannot replace bounded expiry risk.')
+        except OptionDomainError as exc:
+            reasons.append(exc.code)
+        variants.append(dict(variant_id='T06',calculation_available=calculation is not None and not reasons,
+            entry_signed_limit=calculation['entry_signed_limit'] if calculation is not None else None,
+            calculation=calculation,scenarios=scenario_rows,spec=None,available=False,research_only=True,requires_model=True,
+            expiry_risk_cash=dict(max_loss_cash=decimal_string(risk.max_loss_cash) if risk.max_loss_cash is not None else None,
+                unbounded=risk.unbounded,assumed_fee_bound_cash=terms.round_trip_fee_bound_cash) if risk is not None else None,
+            valuation_at=valuation_at,target_at=target_at,reason_codes=reasons))
     return dict(algorithm_version=PRICING_VERSION, inputs_hash=digest(inputs.model_dump(mode="json")),
                 input_basis="DECLARED_RESEARCH_INPUTS", research_only=True, execution_authority=False,
                 assumption_flags=["MODEL_VALUES_ARE_NOT_EXECUTABLE_QUOTES", "CONDITIONAL_SCENARIOS_NOT_PROBABILITIES",

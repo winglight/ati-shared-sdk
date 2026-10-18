@@ -100,6 +100,8 @@ class OptionSelectionSpec(OptionModel):
     missing_view_ranking: list[OptionSelectionSpecMissingViewRankingItem]
     budget_policy: OptionSelectionSpecBudgetPolicy
     parameter_schema: OptionSelectionSpecParameterSchema
+    research_profile_id: Literal['S14', 'S15', 'S16', 'S17'] | None = None
+    premium_income_policy: OptionPremiumIncomePolicy | None = None
 
 
 class OptionStrategyVersion(OptionModel):
@@ -133,13 +135,15 @@ class OptionSelection(OptionModel):
     snapshot_hash: str
     underlying: Literal['SPY', 'QQQ']
     legs: list[EconomicLeg]
-    structure: Literal['LONG_CALL', 'LONG_PUT', 'CALL_DEBIT_VERTICAL', 'PUT_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL', 'PUT_CREDIT_VERTICAL', 'IRON_CONDOR', 'IRON_BUTTERFLY', 'CALL_BUTTERFLY', 'LONG_STRADDLE', 'LONG_STRANGLE']
+    structure: Literal['LONG_CALL', 'LONG_PUT', 'CALL_DEBIT_VERTICAL', 'PUT_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL', 'PUT_CREDIT_VERTICAL', 'IRON_CONDOR', 'IRON_BUTTERFLY', 'CALL_BUTTERFLY', 'LONG_STRADDLE', 'LONG_STRANGLE', 'CASH_SECURED_PUT']
     created_at: str
     target_at: str | None
     content_hash: str
     parameters: SelectionParameters
     view: OptionView | None
     algorithm_version: str
+    profile_inputs: OptionProfileResearchInputs | None = None
+    premium_income_policy: OptionPremiumIncomePolicy | None = None
 
 
 class OptionDataSetManifest(OptionModel):
@@ -200,6 +204,7 @@ class OptionEntryPolicy(OptionModel):
     total_round_limit: int
     schedule: OptionDailySchedule | None = None
     underlying_trigger: OptionEntryPolicyUnderlyingTrigger | None = None
+    closed_bar_trigger: OptionClosedBarTrigger | None = None
 
 
 class OptionOrderPolicy(OptionModel):
@@ -239,6 +244,7 @@ class OptionExitPolicy(OptionModel):
     emergency_policy: Literal['CANCEL_RECONCILE_LIMITED_REDUCE']
     max_exit_slippage: str
     rule: OptionExitRule | None = None
+    profit_gate: OptionProfitGate | None = None
 
 
 class AlgorithmVersions(OptionModel):
@@ -277,6 +283,7 @@ class OptionExecutionSpec(OptionModel):
     algorithm_versions: AlgorithmVersions
     confirmation: Confirmation
     valuation_scenario: OptionValuationScenario | None = None
+    plan_profile: Literal['T02', 'T07', 'T09', 'T10', 'T04', 'T06', 'T08'] | None = None
 
 
 class PlanVersion(OptionModel):
@@ -438,6 +445,7 @@ class CreateScan(OptionModel):
     parameters: SelectionParameters
     view: OptionView | None
     capability_revision: int
+    profile_inputs: OptionProfileResearchInputs | None = None
 
 
 class CreateSelection(OptionModel):
@@ -643,6 +651,7 @@ class SelectionParameters(OptionModel):
     _definition: ClassVar[str | None] = 'SelectionParameters'
     dte_calendar: SelectionParametersDteCalendar | None
     max_expiry_loss_usd_per_group: str | None
+    max_cash_collateral_usd_per_group: str | None | None = None
 
 
 class ValidateVersion(OptionModel):
@@ -886,9 +895,57 @@ class OptionValuationScenario(OptionModel):
     entry_at: str | None
 
 
+class OptionProfileResearchInputs(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionProfileResearchInputs'
+    source_ref: str
+    observed_at: str
+    valid_until: str
+    horizon_at: str
+    direction: Literal['BULLISH', 'BEARISH', 'VOLATILITY', 'RANGE']
+    independent_basis: bool | None = None
+    event_id: str | None = None
+    event_at: str | None = None
+    event_status: Literal['PENDING', 'CONFIRMED', 'RISK_ACCEPTED'] | None = None
+    expected_move_fraction: str | None = None
+    iv_shifts: list[str] | None = None
+    realized_vol_decimal: str | None = None
+    max_stress_loss_cash: str | None = None
+    reference_surface_version: str | None = None
+    reference_surface: list[OptionProfileResearchInputsReferenceSurfaceItem] | None = None
+
+
+class OptionPremiumIncomePolicy(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionPremiumIncomePolicy'
+    short_abs_delta: OptionPremiumIncomePolicyShortAbsDelta
+    preferred_dte: int
+    min_credit_width_ratio: str | None
+    take_profit_fraction: str
+    stop_loss_credit_multiple: str
+    exit_dte: int
+    collateral_mode: Literal['DEFINED_RISK', 'FULL_CASH']
+
+
+class OptionClosedBarTrigger(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionClosedBarTrigger'
+    direction: Literal['AT_OR_ABOVE', 'AT_OR_BELOW']
+    level: str
+    timeframe: Literal['1Min', '5Min', '15Min', '30Min']
+    confirmation_bars: int
+
+
+class OptionProfitGate(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionProfitGate'
+    activation_profit_cash_per_group: str
+    retained_profit_cash_per_group: str
+    closing_fee_bound_cash_per_group: str
+    exit_slippage_bound_cash_per_group: str
+    stage_close_groups: int | None = None
+    stage_profit_cash_per_group: str | None = None
+
+
 class OptionSelectionSpecStructureGeneratorsItem(OptionModel):
     _definition: ClassVar[str | None] = None
-    family: Literal['LONG_CALL', 'LONG_PUT', 'CALL_DEBIT_VERTICAL', 'PUT_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL', 'PUT_CREDIT_VERTICAL', 'IRON_CONDOR', 'IRON_BUTTERFLY', 'CALL_BUTTERFLY', 'LONG_STRADDLE', 'LONG_STRANGLE']
+    family: Literal['LONG_CALL', 'LONG_PUT', 'CALL_DEBIT_VERTICAL', 'PUT_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL', 'PUT_CREDIT_VERTICAL', 'IRON_CONDOR', 'IRON_BUTTERFLY', 'CALL_BUTTERFLY', 'LONG_STRADDLE', 'LONG_STRANGLE', 'CASH_SECURED_PUT']
     width_strike_steps: list[int]
     same_expiry: Literal[True]
 
@@ -919,14 +976,14 @@ class OptionSelectionSpecViewPolicy(OptionModel):
 
 class OptionSelectionSpecRankingItem(OptionModel):
     _definition: ClassVar[str | None] = None
-    metric: Literal['worst_scenario_pnl_usd', 'target_pnl_usd', 'max_expiry_loss_usd', 'max_leg_relative_spread']
+    metric: Literal['worst_scenario_pnl_usd', 'target_pnl_usd', 'max_expiry_loss_usd', 'max_leg_relative_spread', 'theta_burn_risk', 'credit_risk_ratio', 'skew_edge', 'move_hurdle', 'delta_target_error', 'credit_width_ratio', 'dte_target_error']
     direction: Literal['ASC', 'DESC']
     nulls: Literal['LAST']
 
 
 class OptionSelectionSpecMissingViewRankingItem(OptionModel):
     _definition: ClassVar[str | None] = None
-    metric: Literal['worst_scenario_pnl_usd', 'target_pnl_usd', 'max_expiry_loss_usd', 'max_leg_relative_spread']
+    metric: Literal['worst_scenario_pnl_usd', 'target_pnl_usd', 'max_expiry_loss_usd', 'max_leg_relative_spread', 'theta_burn_risk', 'credit_risk_ratio', 'skew_edge', 'move_hurdle', 'delta_target_error', 'credit_width_ratio', 'dte_target_error']
     direction: Literal['ASC', 'DESC']
     nulls: Literal['LAST']
 
@@ -936,11 +993,12 @@ class OptionSelectionSpecBudgetPolicy(OptionModel):
     max_expiry_loss_usd_per_group: str
     max_contracts_per_underlying: int
     max_generated_candidates: int
+    max_cash_collateral_usd_per_group: str | None = None
 
 
 class OptionSelectionSpecParameterSchema(OptionModel):
     _definition: ClassVar[str | None] = None
-    editable: list[Literal['contract_filters.dte_calendar', 'budget_policy.max_expiry_loss_usd_per_group']]
+    editable: list[Literal['contract_filters.dte_calendar', 'budget_policy.max_expiry_loss_usd_per_group', 'budget_policy.max_cash_collateral_usd_per_group']]
 
 
 class OptionEntryPolicyUnderlyingTrigger(OptionModel):
@@ -1112,6 +1170,18 @@ class ImportReceiptResultsItem(OptionModel):
     review_hash: str | None
 
 
+class OptionProfileResearchInputsReferenceSurfaceItem(OptionModel):
+    _definition: ClassVar[str | None] = None
+    contract_id: str
+    iv_decimal: str
+
+
+class OptionPremiumIncomePolicyShortAbsDelta(OptionModel):
+    _definition: ClassVar[str | None] = None
+    min: str
+    max: str
+
+
 class OptionSelectionSpecContractFiltersDteCalendar(OptionModel):
     _definition: ClassVar[str | None] = None
     min: int
@@ -1205,6 +1275,10 @@ OptionLegPricePlan.model_rebuild()
 OptionExitRule.model_rebuild()
 OptionDailySchedule.model_rebuild()
 OptionValuationScenario.model_rebuild()
+OptionProfileResearchInputs.model_rebuild()
+OptionPremiumIncomePolicy.model_rebuild()
+OptionClosedBarTrigger.model_rebuild()
+OptionProfitGate.model_rebuild()
 OptionSelectionSpecStructureGeneratorsItem.model_rebuild()
 OptionSelectionSpecContractFilters.model_rebuild()
 OptionSelectionSpecQuotePolicy.model_rebuild()
@@ -1231,6 +1305,8 @@ OptionExecutionSampleDetailsV2SampleRef.model_rebuild()
 OptionExecutionSampleDetailsV2InterventionsItem.model_rebuild()
 SelectionBundlePayloadRights.model_rebuild()
 ImportReceiptResultsItem.model_rebuild()
+OptionProfileResearchInputsReferenceSurfaceItem.model_rebuild()
+OptionPremiumIncomePolicyShortAbsDelta.model_rebuild()
 OptionSelectionSpecContractFiltersDteCalendar.model_rebuild()
 OptionSelectionSpecContractFiltersLongAbsDelta.model_rebuild()
 ErrorErrorFieldErrorsItem.model_rebuild()
