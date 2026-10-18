@@ -33,6 +33,7 @@ class QueueWorker:
         self._ack_on_success = acknowledge_on_success
         self._tasks: set[asyncio.Task[None]] = set()
         self._running = asyncio.Event()
+        self._stopping = asyncio.Event()
 
     async def start(self) -> None:
         """Start the worker if it is not already running."""
@@ -40,6 +41,7 @@ class QueueWorker:
         if self._running.is_set():
             return
         self._running.set()
+        self._stopping.clear()
         for _ in range(self._concurrency):
             task = asyncio.create_task(self._run_loop())
             self._tasks.add(task)
@@ -51,6 +53,7 @@ class QueueWorker:
         if not self._running.is_set():
             return
         self._running.clear()
+        self._stopping.set()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
         await self._queue.requeue_inflight()
@@ -62,7 +65,19 @@ class QueueWorker:
         try:
             while self._running.is_set():
                 try:
-                    message = await self._queue.dequeue(timeout=self._poll_interval)
+                    dequeue = asyncio.create_task(self._queue.dequeue())
+                    stopping = asyncio.create_task(self._stopping.wait())
+                    try:
+                        await asyncio.wait({dequeue, stopping}, return_when=asyncio.FIRST_COMPLETED)
+                        if dequeue.done():
+                            message = dequeue.result()
+                        else:
+                            return
+                    finally:
+                        for pending in (dequeue, stopping):
+                            if not pending.done():
+                                pending.cancel()
+                        await asyncio.gather(dequeue, stopping, return_exceptions=True)
                 except QueueEmpty:
                     await self._handle_empty_queue(worker_id, queue_name)
                     continue
@@ -82,8 +97,11 @@ class QueueWorker:
                         worker_id,
                         current_message_metadata,
                     )
-                    await asyncio.sleep(min(self._poll_interval, 1.0))
-                    continue
+                    from ati_shared_sdk.common.event_consumers import transport_failure
+                    if transport_failure(exc):
+                        await asyncio.sleep(min(self._poll_interval, 1.0))
+                        continue
+                    return
 
                 current_message_metadata = message.to_dict()
                 try:
@@ -130,7 +148,8 @@ class QueueWorker:
                 exc_info=exception,
             )
 
-        if self._running.is_set():
+        from ati_shared_sdk.common.event_consumers import transport_failure
+        if self._running.is_set() and exception is not None and transport_failure(exception):
             replacement = asyncio.create_task(self._run_loop())
             self._tasks.add(replacement)
             replacement.add_done_callback(self._on_task_done)
@@ -148,4 +167,6 @@ class QueueWorker:
                 worker_id,
             )
             return
-        await asyncio.sleep(self._poll_interval)
+        # Native TaskQueue.dequeue blocks until a change or a visibility
+        # deadline. An empty custom implementation must not create a retry clock.
+        await self._stopping.wait()
