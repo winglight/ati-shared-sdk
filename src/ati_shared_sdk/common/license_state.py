@@ -800,11 +800,22 @@ class LocalLicenseManager:
     def _write_state_unlocked(self, state: Mapping[str, Any]) -> None:
         if self._redis_client is None or not self._redis_key:
             raise RuntimeError("local license Redis state is not configured")
-        self._redis_client.set(
-            self._redis_key,
-            json.dumps(dict(state), ensure_ascii=False),
-            ex=LOCAL_LICENSE_REDIS_STATE_TTL_SECONDS,
-        )
+        pipeline_factory = getattr(self._redis_client, "pipeline", None)
+        pipeline = pipeline_factory(transaction=True) if callable(pipeline_factory) else None
+        writer = pipeline if pipeline is not None else self._redis_client
+        writer.set(self._redis_key, json.dumps(dict(state), ensure_ascii=False),
+                   ex=LOCAL_LICENSE_REDIS_STATE_TTL_SECONDS)
+        if pipeline is not None:
+            # A single Redis transaction commits authoritative state and its hint.
+            # Minimal in-memory stores retain the legacy SET protocol.
+            pipeline.xadd("ati:runtime:changes", {"topic": "license.state", "subject": self._redis_key},
+                          maxlen=10000, approximate=True)
+            pipeline.execute()
+
+    def invalidate_state_cache(self) -> None:
+        with self._lock:
+            self._cached_state = None
+            self._cached_at_monotonic = None
 
     def _state_for_persistence(self, state: Mapping[str, Any]) -> dict[str, Any]:
         persisted = dict(state)
@@ -1035,7 +1046,7 @@ class LocalLicenseManager:
         ).strip()
         return f"{RUNTIME_STATE_CACHE_PREFIX}:{resolved_fingerprint or 'unknown'}"
 
-    async def cache_runtime_state(self, redis_client: Any) -> bool:
+    async def cache_runtime_state(self, redis_client: Any, *, state: Mapping[str, Any] | None = None) -> bool:
         """Refresh the Redis lease cache after a successful cloud state update.
 
         Redis is deliberately a cache, not the only copy of the binding. Its TTL
@@ -1044,7 +1055,7 @@ class LocalLicenseManager:
         watchdog-relevant entitlement fields (never session/runtime tokens).
         """
 
-        state = self.load_state()
+        state = self.load_state() if state is None else state
         runtime_lease = state.get("runtime_lease")
         if not isinstance(runtime_lease, Mapping):
             return False
