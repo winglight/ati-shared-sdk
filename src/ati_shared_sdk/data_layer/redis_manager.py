@@ -138,7 +138,10 @@ class _RedisEventBus(EventBusProtocol):
                     return await self._pubsub.listen(pattern)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    from ati_shared_sdk.common.event_consumers import transport_failure
+                    if not transport_failure(exc):
+                        raise
                     attempt = min(attempt + 1, 10)
                     delay = min(5.0, 0.5 * (2 ** (attempt - 1)))
                     ensure = getattr(self._redis_manager, "ensure_connected", None)
@@ -177,7 +180,11 @@ class _RedisEventBus(EventBusProtocol):
                     )
                 except asyncio.CancelledError:
                     raise
-                except Exception:  # pragma: no cover - defensive runtime guard
+                except Exception as exc:  # pragma: no cover - defensive runtime guard
+                    from ati_shared_sdk.common.event_consumers import transport_failure
+                    if not transport_failure(exc):
+                        LOGGER.exception('Redis event bus source rejected for %s; awaiting explicit restart', pattern)
+                        return
                     LOGGER.exception(
                         "Redis event bus listener crashed for %s; restarting",
                         pattern,

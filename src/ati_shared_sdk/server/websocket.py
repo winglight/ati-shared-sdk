@@ -237,7 +237,21 @@ async def forward_redis_events(
     status: RedisForwarderStatus | None = None,
     **_: Any,
 ) -> None:
-    """Forward configured Redis channels to subscribed WebSocket clients."""
+    """Forward blocking Redis events; listen_timeout is legacy compatibility."""
+
+    async def next_message(pubsub):
+        read = asyncio.create_task(pubsub.get_message(ignore_subscribe_messages=True, timeout=None))
+        stopped = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+        try:
+            await asyncio.wait({read} | ({stopped} if stopped is not None else set()),
+                               return_when=asyncio.FIRST_COMPLETED)
+            return read.result() if read.done() else None
+        finally:
+            tasks = [task for task in (read, stopped) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     patterns = tuple(item for item in channels if item)
     if not patterns:
@@ -253,10 +267,7 @@ async def forward_redis_events(
             status and status.mark_connected()
             delay = 0.5
             while stop_event is None or not stop_event.is_set():
-                message = await pubsub.get_message(
-                    ignore_subscribe_messages=True,
-                    timeout=listen_timeout,
-                )
+                message = await next_message(pubsub)
                 if not message:
                     continue
                 raw_event_type = _decode(message.get("channel"))
@@ -264,16 +275,24 @@ async def forward_redis_events(
                 if channel_prefix and event_type.startswith(channel_prefix):
                     event_type = event_type[len(channel_prefix) :]
                 data = _payload(message.get("data"))
-                for target in _targets(event_type, raw_event_type, channel_mappings):
-                    if event_hook is not None:
-                        result = event_hook(target, data)
-                        if inspect.isawaitable(result):
-                            await result
-                    await hub.broadcast(target, data)
+                try:
+                    for target in _targets(event_type, raw_event_type, channel_mappings):
+                        if event_hook is not None:
+                            result = event_hook(target, data)
+                            if inspect.isawaitable(result):
+                                await result
+                        await hub.broadcast(target, data)
+                except Exception:
+                    LOGGER.exception('Redis forwarding handler rejected event; awaiting next source event')
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             LOGGER.warning("Redis WebSocket forwarding failed: %s", exc)
+            from ati_shared_sdk.common.event_consumers import transport_failure
+            if not transport_failure(exc):
+                if status is not None:
+                    status.mark_failure(exc)
+                break
             if status is not None:
                 status.mark_failure(exc)
                 if status.should_halt():
