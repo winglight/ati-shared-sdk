@@ -14,6 +14,7 @@ from ati_shared_sdk.common.strategy_semantics.signal_rule_engine_dsl import Sign
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import _extract_signal_rows as _engine_extract_signal_rows
 from .state import _OpenPosition
 BACKTEST_MARKET_TIMEZONE = "America/New_York"
+HISTORICAL_BAR_SIGNAL_SELECTION_VERSION = "position-aware-candidates.v1"
 StudioBacktestRunCreateRequest = Any
 _BacktestMarketData = Any
 
@@ -104,27 +105,9 @@ class HistoricalWorkflowSignalsMixin:
         for bar in bars:
             timestamp = self._normalize_signal_timestamp(bar.get("timestamp") or bar.get("time"))
             raw_candidates = by_timestamp.get(timestamp) if timestamp else None
-            candidates: list[Mapping[str, Any]] = []
-            seen_candidates: set[str] = set()
-            for candidate in raw_candidates or []:
-                fingerprint = json.dumps(candidate, ensure_ascii=False, sort_keys=True, default=str)
-                if fingerprint not in seen_candidates:
-                    seen_candidates.add(fingerprint)
-                    candidates.append(candidate)
-            if candidates:
+            signal = HistoricalWorkflowSignalsMixin._signal_batch_for_bar(raw_candidates or [], bar)
+            if signal is not None:
                 matched += 1
-                if len(candidates) == 1:
-                    signal = self._signal_with_bar_timestamp(candidates[0], bar)
-                else:
-                    signal = {
-                        "timestamp": bar.get("timestamp") or bar.get("time"),
-                        "_backtestCandidates": [
-                            self._signal_with_bar_timestamp(candidate, bar)
-                            for candidate in candidates
-                        ],
-                    }
-            else:
-                signal = None
             signals.append(signal)
         if matched <= 0:
             requested_times = [
@@ -153,6 +136,40 @@ class HistoricalWorkflowSignalsMixin:
                 return [None] * len(bars)
             raise ValueError("Backtest workflow signal rows do not match the requested historical bar timestamps.")
         return signals
+
+    @classmethod
+    def _signal_batch_for_bar(
+        cls,
+        rows: list[Mapping[str, Any]],
+        bar: Mapping[str, Any],
+    ) -> Mapping[str, Any] | None:
+        """Preserve the current bar's candidates until position-aware admission.
+
+        A stateful graph can emit several rows on its current bar, just like a
+        vectorized graph. A final opposite-side exit must not erase an entry.
+        Historical rows emitted by a causal prefix are never retimed as current
+        signals. Legacy entirely untimed outputs still belong to this bar.
+        """
+        timestamp = cls._normalize_signal_timestamp(bar.get("timestamp") or bar.get("time"))
+        timed_rows = [(row, cls._normalize_signal_timestamp(cls._signal_timestamp_value(row)))
+                      for row in rows if isinstance(row, Mapping)]
+        has_row_clock = any(row_time is not None for _, row_time in timed_rows)
+        candidates: list[Mapping[str, Any]] = []
+        seen: set[str] = set()
+        for row, row_time in timed_rows:
+            if timestamp is not None and has_row_clock and row_time != timestamp:
+                continue
+            fingerprint = json.dumps(row, ensure_ascii=False, sort_keys=True, default=str)
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            candidates.append(cls._signal_with_bar_timestamp(row, bar))
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        return {"timestamp": bar.get("timestamp") or bar.get("time"),
+                "_backtestCandidates": candidates}
 
     @staticmethod
     def _select_backtest_signal(
