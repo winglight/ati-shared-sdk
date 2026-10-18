@@ -366,7 +366,7 @@ def test_new_semantics_fingerprint_rejects_legacy_checkpoint_even_when_config_is
     config = _config({"b": "a + 1", "a": "close"}, {"result": "b"})
     legacy_hash = hashlib.sha256(json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     compiled = compile_state_machine_config(config)
-    assert window_dsl.WINDOW_DSL_VERSION == "window_dsl.v2"
+    assert window_dsl.WINDOW_DSL_VERSION == "window_dsl.v3"
     assert compiled.config_hash != legacy_hash
     assert compile_state_machine_config(json.loads(json.dumps(config, sort_keys=True))).config_hash == compiled.config_hash
     first = scan_state_machine(_rows(2)[:1], compiled)
