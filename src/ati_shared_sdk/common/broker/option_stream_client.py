@@ -43,7 +43,18 @@ class OptionRemoteQuotes:
             if message.get("event_kind") == "status":
                 payload = message.get("payload", {})
                 if payload.get("status") == "CANCELLED": raise StopAsyncIteration
-                raise OptionDomainError("OPTION_STREAM_GAP", "Native quote stream ended; a new subscription is required.")
+                # A native subscription rejection is not a missing packet. In
+                # particular, connection limits and entitlements must not enter
+                # the automatic transport-reconnect path.
+                error = payload.get("error", {})
+                if isinstance(error, dict) and isinstance(error.get("code"), str):
+                    transient = (payload.get("status") == "RETRYING"
+                        or error["code"] == "broker_connection_error"
+                        or isinstance(error.get("details"), dict)
+                        and error["details"].get("recovery") == "RECONNECT_STREAM")
+                    code = "OPTION_STREAM_DISCONNECTED" if transient else error["code"]
+                    raise OptionDomainError(code, error.get("message") or "Native quote subscription was rejected.", status=503)
+                raise OptionDomainError("OPTION_STREAM_INVALID", "Native quote stream ended without a typed reason.")
             require(message.get("event_kind") == "data", "OPTION_STREAM_INVALID", "Unsupported quote stream event.")
             return self._decode_update(message["payload"])
         except BaseException:
