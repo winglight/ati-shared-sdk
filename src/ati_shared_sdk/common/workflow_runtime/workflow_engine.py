@@ -4935,7 +4935,7 @@ class StrategyStudioWorkflowEngine:
                 "featureNames": sorted(latest.keys()),
                 "stateMachineVersion": "feature_state_machine.v1",
                 "windowDslVersion": WINDOW_DSL_VERSION,
-                "windowRequiresFixedOrigin": compiled_program.windows.requires_full_history,
+                "windowRequiresFixedOrigin": compiled_program.windows.requires_full_history or compiled_program.requires_unbounded_history,
                 "requiredWarmup": result.required_warmup,
                 "incrementalReplayContextRows": output_context_rows,
             },

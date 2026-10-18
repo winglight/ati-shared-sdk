@@ -1,6 +1,6 @@
 # Window DSL evaluation and history
 
-`window_dsl.v2` uses the same shared evaluator for Studio, Report and Trading.
+`window_dsl.v3` uses the same shared evaluator for Studio, Report and Trading.
 The `windows` JSON object is a declaration map, not an execution sequence.
 Canonical JSON serialization and object-key permutations must preserve results.
 
@@ -31,6 +31,21 @@ unchanged. Source digests and research semantic digests must distinguish this
 runtime from earlier evidence; a code update does not certify deployed versions
 or retroactively validate prior research results.
 
-This change does not redefine the existing unbounded-prefix functions
-`bars_since`, `value_when` or `cumulative_count`, nor claim that finite history
-alone is sufficient to restart arbitrary stateful expressions.
+For `value_when(condition, value, n)` with a statically positive integer `n`,
+the selected value is strictly historical (at least `n` rows old). The condition
+and occurrence arguments still include current-row dependencies. Zero, omitted
+or dynamic occurrences conservatively retain current-row value dependencies.
+An insufficient number of matches returns `None` as before.
+
+Unbounded-prefix functions `bars_since`, `value_when` and `cumulative_count`
+require the complete source prefix, including when used in transitions, exports
+or store operations. Their checkpoints retain that prefix; ordinary fixed-lag
+recurrences continue retaining only their finite cached tail. The evaluator
+skips cached window rows, but existing prefix-function matching still scans
+history. This preserves correctness, not constant-time or constant-space claims.
+
+Checkpoints use `state_checkpoint.v2` and the versioned `window_values.v1` container encoding for history, machine variables and store payloads.
+Tuples, lists, Decimal values and dictionary key types round-trip through JSON without changing
+runtime comparisons or indexing. Every container is encoded to avoid collisions
+with user dictionaries that resemble a type marker. Missing/invalid encodings
+require replay from the fixed source origin, never silent coercion or reset.
