@@ -72,3 +72,21 @@ async def test_exchange_stream_rejects_wrong_scope_malformed_data_or_revoked_pai
         with pytest.raises(OptionDomainError):
             await anext(source)
         await source.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status,reconnect',[(502,True),(503,True),(504,True),(500,False),(429,False),(401,False),(403,False)])
+async def test_upstream_restart_recovers_transport_but_pairing_and_business_errors_do_not_retry(status,reconnect):
+    from ati_shared_sdk.common.event_consumers import transport_failure
+    calls=[]
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        source=OptionExchangeClient('http://cloud',pairing_token='fixture',client=http).exchange_events(
+            instance_id='installation',environment='PAPER')
+        with pytest.raises(OptionDomainError) as caught:
+            await anext(source)
+        assert transport_failure(caught.value) is reconnect
+        assert len(calls)==1
+        await source.aclose()

@@ -78,7 +78,7 @@ export type OptionSelectionSpec = {
   readonly "schema": "option.selection-spec/v1";
   readonly "underlying_scope": ReadonlyArray<"SPY" | "QQQ">;
   readonly "structure_generators": ReadonlyArray<{
-  readonly "family": "LONG_CALL" | "LONG_PUT" | "CALL_DEBIT_VERTICAL" | "PUT_DEBIT_VERTICAL" | "CALL_CREDIT_VERTICAL" | "PUT_CREDIT_VERTICAL" | "IRON_CONDOR" | "IRON_BUTTERFLY" | "CALL_BUTTERFLY" | "LONG_STRADDLE" | "LONG_STRANGLE";
+  readonly "family": "LONG_CALL" | "LONG_PUT" | "CALL_DEBIT_VERTICAL" | "PUT_DEBIT_VERTICAL" | "CALL_CREDIT_VERTICAL" | "PUT_CREDIT_VERTICAL" | "IRON_CONDOR" | "IRON_BUTTERFLY" | "CALL_BUTTERFLY" | "LONG_STRADDLE" | "LONG_STRANGLE" | "CASH_SECURED_PUT";
   readonly "width_strike_steps": ReadonlyArray<number>;
   readonly "same_expiry": true;
 }>;
@@ -107,12 +107,12 @@ export type OptionSelectionSpec = {
   readonly "target_after_expiry": "REJECT";
 };
   readonly "ranking": ReadonlyArray<{
-  readonly "metric": "worst_scenario_pnl_usd" | "target_pnl_usd" | "max_expiry_loss_usd" | "max_leg_relative_spread";
+  readonly "metric": "worst_scenario_pnl_usd" | "target_pnl_usd" | "max_expiry_loss_usd" | "max_leg_relative_spread" | "theta_burn_risk" | "credit_risk_ratio" | "skew_edge" | "move_hurdle" | "delta_target_error" | "credit_width_ratio" | "dte_target_error";
   readonly "direction": "ASC" | "DESC";
   readonly "nulls": "LAST";
 }>;
   readonly "missing_view_ranking": ReadonlyArray<{
-  readonly "metric": "worst_scenario_pnl_usd" | "target_pnl_usd" | "max_expiry_loss_usd" | "max_leg_relative_spread";
+  readonly "metric": "worst_scenario_pnl_usd" | "target_pnl_usd" | "max_expiry_loss_usd" | "max_leg_relative_spread" | "theta_burn_risk" | "credit_risk_ratio" | "skew_edge" | "move_hurdle" | "delta_target_error" | "credit_width_ratio" | "dte_target_error";
   readonly "direction": "ASC" | "DESC";
   readonly "nulls": "LAST";
 }>;
@@ -120,10 +120,13 @@ export type OptionSelectionSpec = {
   readonly "max_expiry_loss_usd_per_group": DecimalString;
   readonly "max_contracts_per_underlying": number;
   readonly "max_generated_candidates": number;
+  readonly "max_cash_collateral_usd_per_group"?: DecimalString;
 };
   readonly "parameter_schema": {
-  readonly "editable": ReadonlyArray<"contract_filters.dte_calendar" | "budget_policy.max_expiry_loss_usd_per_group">;
+  readonly "editable": ReadonlyArray<"contract_filters.dte_calendar" | "budget_policy.max_expiry_loss_usd_per_group" | "budget_policy.max_cash_collateral_usd_per_group">;
 };
+  readonly "research_profile_id"?: "S14" | "S15" | "S16" | "S17";
+  readonly "premium_income_policy"?: OptionPremiumIncomePolicy;
 };
 
 export type OptionStrategyVersion = {
@@ -155,13 +158,15 @@ export type OptionSelection = {
   readonly "snapshot_hash": string;
   readonly "underlying": "SPY" | "QQQ";
   readonly "legs": ReadonlyArray<EconomicLeg>;
-  readonly "structure": "LONG_CALL" | "LONG_PUT" | "CALL_DEBIT_VERTICAL" | "PUT_DEBIT_VERTICAL" | "CALL_CREDIT_VERTICAL" | "PUT_CREDIT_VERTICAL" | "IRON_CONDOR" | "IRON_BUTTERFLY" | "CALL_BUTTERFLY" | "LONG_STRADDLE" | "LONG_STRANGLE";
+  readonly "structure": "LONG_CALL" | "LONG_PUT" | "CALL_DEBIT_VERTICAL" | "PUT_DEBIT_VERTICAL" | "CALL_CREDIT_VERTICAL" | "PUT_CREDIT_VERTICAL" | "IRON_CONDOR" | "IRON_BUTTERFLY" | "CALL_BUTTERFLY" | "LONG_STRADDLE" | "LONG_STRANGLE" | "CASH_SECURED_PUT";
   readonly "created_at": string;
   readonly "target_at": string | null;
   readonly "content_hash": string;
   readonly "parameters": SelectionParameters;
   readonly "view": OptionView | null;
   readonly "algorithm_version": string;
+  readonly "profile_inputs"?: OptionProfileResearchInputs;
+  readonly "premium_income_policy"?: OptionPremiumIncomePolicy;
 };
 
 export type OptionDataSetManifest = {
@@ -222,6 +227,7 @@ export type OptionEntryPolicy = {
   readonly "direction": "AT_OR_BELOW" | "AT_OR_ABOVE";
   readonly "level": DecimalString;
 };
+  readonly "closed_bar_trigger"?: OptionClosedBarTrigger;
 };
 
 export type OptionOrderPolicy = {
@@ -258,6 +264,7 @@ export type OptionExitPolicy = {
   readonly "emergency_policy": "CANCEL_RECONCILE_LIMITED_REDUCE";
   readonly "max_exit_slippage": DecimalString;
   readonly "rule"?: OptionExitRule;
+  readonly "profit_gate"?: OptionProfitGate;
 };
 
 export type AlgorithmVersions = {
@@ -293,6 +300,7 @@ export type OptionExecutionSpec = {
   readonly "algorithm_versions": AlgorithmVersions;
   readonly "confirmation": Confirmation;
   readonly "valuation_scenario"?: OptionValuationScenario;
+  readonly "plan_profile"?: "T02" | "T07" | "T09" | "T10" | "T04" | "T06" | "T08";
 };
 
 export type PlanVersion = {
@@ -452,6 +460,7 @@ export type CreateScan = {
   readonly "parameters": SelectionParameters;
   readonly "view": OptionView | null;
   readonly "capability_revision": number;
+  readonly "profile_inputs"?: OptionProfileResearchInputs;
 };
 
 export type CreateSelection = {
@@ -641,6 +650,7 @@ export type SelectionParameters = {
   readonly "max": number;
 } | null;
   readonly "max_expiry_loss_usd_per_group": DecimalString | null;
+  readonly "max_cash_collateral_usd_per_group"?: DecimalString | null;
 };
 
 export type RequiredOptionData = ReadonlyArray<"CONTRACT_MASTER" | "CHAIN_SNAPSHOT" | "QUOTE" | "GREEKS" | "DIVIDENDS" | "RATES" | "CALENDAR">;
@@ -962,4 +972,54 @@ export type OptionValuationScenario = {
   readonly "target_profit_cash": DecimalString;
   readonly "target_at": string | null;
   readonly "entry_at": string | null;
+};
+
+export type OptionProfileResearchInputs = {
+  readonly "source_ref": string;
+  readonly "observed_at": string;
+  readonly "valid_until": string;
+  readonly "horizon_at": string;
+  readonly "direction": "BULLISH" | "BEARISH" | "VOLATILITY" | "RANGE";
+  readonly "independent_basis"?: boolean;
+  readonly "event_id"?: string;
+  readonly "event_at"?: string;
+  readonly "event_status"?: "PENDING" | "CONFIRMED" | "RISK_ACCEPTED";
+  readonly "expected_move_fraction"?: DecimalString;
+  readonly "iv_shifts"?: ReadonlyArray<DecimalString>;
+  readonly "realized_vol_decimal"?: DecimalString;
+  readonly "max_stress_loss_cash"?: DecimalString;
+  readonly "reference_surface_version"?: string;
+  readonly "reference_surface"?: ReadonlyArray<{
+  readonly "contract_id": string;
+  readonly "iv_decimal": DecimalString;
+}>;
+};
+
+export type OptionPremiumIncomePolicy = {
+  readonly "short_abs_delta": {
+  readonly "min": DecimalString;
+  readonly "max": DecimalString;
+};
+  readonly "preferred_dte": number;
+  readonly "min_credit_width_ratio": DecimalString | null;
+  readonly "take_profit_fraction": DecimalString;
+  readonly "stop_loss_credit_multiple": DecimalString;
+  readonly "exit_dte": number;
+  readonly "collateral_mode": "DEFINED_RISK" | "FULL_CASH";
+};
+
+export type OptionClosedBarTrigger = {
+  readonly "direction": "AT_OR_ABOVE" | "AT_OR_BELOW";
+  readonly "level": DecimalString;
+  readonly "timeframe": "1Min" | "5Min" | "15Min" | "30Min";
+  readonly "confirmation_bars": number;
+};
+
+export type OptionProfitGate = {
+  readonly "activation_profit_cash_per_group": DecimalString;
+  readonly "retained_profit_cash_per_group": DecimalString;
+  readonly "closing_fee_bound_cash_per_group": DecimalString;
+  readonly "exit_slippage_bound_cash_per_group": DecimalString;
+  readonly "stage_close_groups"?: number;
+  readonly "stage_profit_cash_per_group"?: DecimalString;
 };

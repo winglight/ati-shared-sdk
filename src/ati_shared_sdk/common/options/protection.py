@@ -19,7 +19,7 @@ from .underlying_market import UnderlyingSnapshot
 from .market import OptionMarketEvidence
 from .schedule import within_entry_window
 from .errors import OptionDomainError, require
-from .models import ClosePermit, ExecutionTarget, Fill, OptionExecutionSpec, OptionOrderGroupCommand, OrderGroup, ProtectionSession, OptionExitPolicy
+from .models import ClosePermit, ExecutionTarget, Fill, FeeRevision, OptionExecutionSpec, OptionOrderGroupCommand, OrderGroup, ProtectionSession, OptionExitPolicy
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
@@ -102,12 +102,14 @@ class ProtectionOrdersEvidence(EvidenceModel):
     lots: list[ProtectionLotEvidence] = Field(max_length=10000)
     checkpoint: Hash
     opening_fills: list[Fill] = Field(default_factory=list, max_length=10000)
+    opening_fee_revisions: list[FeeRevision] = Field(default_factory=list,max_length=10000)
 
     @model_serializer(mode="wrap")
     def preserve_earlier_snapshot(self, handler):
         wire = handler(self)
         if not self.opening_fills:
             wire.pop("opening_fills", None)
+        if not self.opening_fee_revisions:wire.pop('opening_fee_revisions',None)
         return wire
 
     @model_validator(mode="after")
@@ -130,6 +132,9 @@ class ProtectionOrdersEvidence(EvidenceModel):
             require(group is not None and group.action == "OPEN" and any(
                 (leg.leg_id, leg.contract_id, leg.side) == (fill.leg_id, fill.contract_id, fill.side) for leg in group.legs),
                 "FILL_IDENTITY_CONFLICT", "Opening premium fill differs from its original group.")
+        require(len({fee.fill_id for fee in self.opening_fee_revisions})==len(self.opening_fee_revisions)
+            and {fee.fill_id for fee in self.opening_fee_revisions}<={fill.fill_id for fill in self.opening_fills},
+            'FEE_IDENTITY_CONFLICT','Protection retains one current fee revision per opening fill.')
         selected = {lot.lot_id: lot for lot in self.ownership.lots if (lot.basket_id, lot.round_id) == (query.basket_id, query.round_id)}
         require(set(selected) == {lot.lot_id for lot in self.lots} and all(
             (selected[lot.lot_id].contract_id, selected[lot.lot_id].signed_remaining_contracts) ==
@@ -260,7 +265,7 @@ class ProtectionTerminalReceipt(EvidenceModel):
 
 class ProtectionReplacementRequest(ProtectionTerminalRequest):
     order_group_id: Identifier
-    purpose: Literal["REPLACE", "FLATTEN", "OPEN_REPLACE"] = "REPLACE"
+    purpose: Literal["REPLACE", "FLATTEN", "OPEN_REPLACE", "PARTIAL_CLOSE"] = "REPLACE"
 
     @model_serializer(mode="wrap")
     def preserve_replace_wire(self, handler):
@@ -328,13 +333,14 @@ class ProtectionReplacementReceipt(EvidenceModel):
             require(self.reprice_request.context == self.request.query.context and self.request.purpose in {"REPLACE", "OPEN_REPLACE"},
                     "REPLACEMENT_SCOPE_CONFLICT", "A manual price belongs to this exact normal-close reconciliation.")
         flatten = self.request.purpose == "FLATTEN"
+        partial = self.request.purpose == 'PARTIAL_CLOSE'
         opening = self.request.purpose == "OPEN_REPLACE"
         require(not opening or (self.reprice_request is not None and previous.action == "OPEN"),
                 "REPLACEMENT_NOT_READY", "Opening replacement needs a retained price instruction.")
         require((flatten or previous.action == ("OPEN" if opening else "CLOSE"))
-                and previous.status in ({"FILLED", "CANCELED", "REJECTED", "EXPIRED"} if flatten else {"CANCELED", "REJECTED", "EXPIRED"})
-                and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} ==
-                    (set() if previous.action == "OPEN" else {previous.order_group_id}),
+                and previous.status in ({'FILLED'} if partial else {"FILLED", "CANCELED", "REJECTED", "EXPIRED"} if flatten else {"CANCELED", "REJECTED", "EXPIRED"})
+                and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} in
+                    ([set(),{previous.order_group_id}] if partial else [set() if previous.action == "OPEN" else {previous.order_group_id}]),
                 "REPLACEMENT_NOT_READY", "The terminal predecessor must own the close slot, or be the reconciled opening.")
         require([item.group_id for item in self.terminal_groups] == sorted({item.order_group.order_group_id for item in self.orders.groups})
                 and all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
@@ -346,6 +352,16 @@ class ProtectionReplacementReceipt(EvidenceModel):
                     for leg in previous.legs)), "ALLOCATION_AUTHORITY_CONFLICT", "Released allocations differ from the original close quantities.")
         require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
                 "REPLACEMENT_EVIDENCE_INVALID", "Replacement receipt contents changed.")
+        if partial:
+            require(previous.action=='CLOSE' and self.remaining_groups==0
+                and all(item.consumed_contracts==item.contracts for item in self.allocations),
+                'PARTIAL_CLOSE_NOT_COMPLETE','Every requested close allocation must be filled before releasing its slot.')
+            held={leg.leg_id:sum(lot.signed_remaining_contracts for lot in self.orders.lots if lot.leg_id==leg.leg_id)
+                for leg in previous.legs}
+            counts={abs(held[leg.leg_id])//leg.ratio_qty for leg in previous.legs}
+            require(len(counts)==1 and min(counts)>0 and all(
+                held[leg.leg_id]*(1 if leg.side=='SELL' else -1)>0 and abs(held[leg.leg_id])%leg.ratio_qty==0 for leg in previous.legs),
+                'PARTIAL_CLOSE_RESIDUAL','Only complete remaining proportional groups can resume protection.')
         return self
 
 
@@ -362,6 +378,9 @@ class ProtectionDetails(EvidenceModel):
     market_evidence: OptionMarketEvidence | None = None
     last_evaluation: ProtectionEvaluation | None = None
     trailing_active: bool = False
+    profit_stage_completed: bool = False
+    profit_stage_intent_id: Identifier | None = None
+    completed_partial_close_groups: list[Identifier] = Field(default_factory=list,max_length=100)
     leg_stops: dict[str, str] = Field(default_factory=dict)
     underlying_stop: str | None = None
     underlying_evidence: UnderlyingSnapshot | None = None
@@ -391,6 +410,9 @@ class ProtectionDetails(EvidenceModel):
             wire.pop("recovery", None)
         if not self.residual_exit:
             wire.pop("residual_exit", None)
+        if not self.profit_stage_completed:wire.pop('profit_stage_completed',None)
+        if self.profit_stage_intent_id is None:wire.pop('profit_stage_intent_id',None)
+        if not self.completed_partial_close_groups:wire.pop('completed_partial_close_groups',None)
         return wire
 
 
@@ -479,6 +501,13 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         reasons.append("ENTRY_PREMIUM_UNKNOWN")
         policy = type(policy).model_validate({**policy.model_dump(mode="json"), "trailing_enabled": False,
             "trailing_activation_profit": None, "trailing_distance": None})
+    if policy.profit_gate is not None and value is not None and not residual:
+        from .profit_gate import gated_stop
+        stop,reason=gated_stop(spec,policy,details.orders_evidence,value,premium)
+        if reason:reasons.append(reason)
+        if stop is not None:
+            from .exit_evaluator import tighten_stop
+            exit_state=tighten_stop(exit_state,decimal_string(max(stop,exit_state.effective_stop)))
     decision = evaluate_exit(policy, exit_state, now=now, liquidation_value=value,
         actual_entry_signed_premium=premium, residual_exposure=residual,
         emergency_reason="GLOBAL_HALT" if global_halt else None,
@@ -486,6 +515,15 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         leg_quotes={leg.leg_id: {'bid': quote.bid, 'ask': quote.ask} for leg in spec.legs for quote in market.quotes
             if quote.contract_id == leg.contract.contract_id} if value is not None else None,
         underlying_price=spot)
+    gate=policy.profit_gate
+    if (decision.action=='HOLD' and gate is not None and gate.stage_close_groups is not None
+            and not details.profit_stage_completed and details.active_close_intent_id is None
+            and split_inventory(spec.legs,{leg.leg_id:leg.signed_contracts for leg in state.actual_legs}).matched_groups>gate.stage_close_groups):
+        from .profit_gate import gated_stop
+        stage_floor,_=gated_stop(spec,policy,details.orders_evidence,value,premium,activation=gate.stage_profit_cash_per_group)
+        if stage_floor is not None:
+            from .exit_evaluator import ExitDecision
+            decision=ExitDecision('CLOSE','PROFIT_STAGE',decision.state)
     return decision, value, premium, sorted(set(reasons))
 
 
@@ -564,6 +602,35 @@ def reconcile_protection(details, orders, account, *, now):
     reasons.update({"MARKET_EVALUATION_REQUIRED", "EXIT_EXECUTION_REQUIRED"})
     return dict(status=status, actual_legs=[dict(leg_id=key, signed_contracts=actual[key]) for key in sorted(actual)],
                 active_close_group_id=active[0] if active else None), sorted(reasons)
+
+
+def completed_partial_reduction(details,receipt,released,*,now):
+    """A fully filled whole-group close resumes only the remaining protection."""
+    previous=receipt.previous_group
+    if previous.order_group_id in details.completed_partial_close_groups:return None
+    state=details.session
+    require(receipt.request.purpose=='PARTIAL_CLOSE' and receipt.orders.query==released.query
+        and (released.query.context,released.query.protection_session_id,released.query.plan_hash)==
+            (state.execution_target,state.protection_session_id,state.plan_hash)
+        and details.active_close_intent_id==previous.intent_id and details.close_authorization is not None
+        and details.close_authorization.command.order_group.order_group_id==previous.order_group_id,
+        'PARTIAL_CLOSE_SCOPE_CHANGED','Completion must retain the exact pending reduction and frozen plan.')
+    require((released.financial_sequence,released.raw_sequence)==(receipt.orders.financial_sequence,receipt.orders.raw_sequence)
+        and released.lots==receipt.orders.lots and not any(item.active_close for item in released.groups),
+        'PARTIAL_CLOSE_EVIDENCE_CHANGED','A native correction or another close requires fresh reconciliation.')
+    require_terminal_orders(released,receipt.account,now=now)
+    updates,reasons=reconcile_protection(details,released,receipt.account,now=now)
+    require(updates['status'] not in {'RECOVERING','RESIDUAL_EXPOSURE','FLAT_PENDING_RECONCILE'},
+        'PARTIAL_CLOSE_EVIDENCE_CHANGED','Remaining inventory must be independently reconciled complete groups.')
+    remaining=None if details.requested_groups is None else max(0,details.requested_groups-previous.groups)
+    clear=remaining==0
+    updates.update(status='ARMED' if clear else 'EXIT_REQUESTED',active_close_group_id=None)
+    stage=details.profit_stage_completed or details.profit_stage_intent_id==previous.intent_id
+    return dict(session=updates,orders_evidence=released.model_dump(mode='json'),account_evidence=receipt.account.model_dump(mode='json'),
+        health_reasons=reasons,active_close_intent_id=None if clear else details.active_close_intent_id,
+        close_reason=None if clear else details.close_reason,requested_groups=None if clear else remaining,
+        close_authorization=None,replacement_receipt=None,profit_stage_completed=stage,profit_stage_intent_id=None,
+        completed_partial_close_groups=[*details.completed_partial_close_groups,previous.order_group_id])
 
 
 class OptionProtectionClient(OptionServiceHttpClient):

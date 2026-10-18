@@ -141,6 +141,8 @@ def evaluate_rule(policy, state, value, quotes, underlying_price):
 
 def amend_exit_policy(old, new, state):
     """An open round can tighten its current object, or add its paired trail."""
+    require(new.profit_gate == old.profit_gate, 'EXIT_OBJECT_CHANGED',
+            'An active round must retain its frozen profit gate and staged reduction terms.')
     old_mode = old.rule.mode if old.rule else ('trailNet' if old.trailing_enabled else 'net')
     new_mode = new.rule.mode if new.rule else ('trailNet' if new.trailing_enabled else 'net')
     allowed = {'net': {'net', 'trailNet'}, 'any': {'any', 'trailLeg'}}.get(old_mode, {old_mode})

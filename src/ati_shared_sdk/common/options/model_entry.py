@@ -13,6 +13,7 @@ from .model_pricing import UnderlyingThreshold, TargetProfitCap, calculate_resea
 from .models import ExecutionTarget, TemplatePin
 from .semantics import structure_family
 from .valuation import MODEL_VERSION
+from .stress_pricing import StressScenarioCap
 
 MODEL_ENTRY_VERSION="option-entry-model-1.0.0"
 
@@ -20,21 +21,30 @@ MODEL_ENTRY_VERSION="option-entry-model-1.0.0"
 class OptionModelEntryPolicy(EvidenceModel):
     spec_hash: Hash
     template_pin: TemplatePin
-    kind: Literal['T03', 'T05']
+    kind: Literal['T03', 'T05', 'T06']
     model_version: Literal['american_escrowed_crr.v1'] = MODEL_VERSION
     pricing_version: Literal['model-pricing/1'] = PRICING_VERSION
     target_at: str
     adverse_buffer: str
     threshold: UnderlyingThreshold | None = None
     profit_cap: TargetProfitCap | None = None
+    stress_cap: StressScenarioCap | None = None
+
+    @model_serializer(mode='wrap')
+    def wire(self,handler):
+        result=handler(self)
+        if self.stress_cap is None:result.pop('stress_cap',None)
+        return result
 
     @model_validator(mode='after')
     def fixed_terms(self):
         require(self.template_pin.kind=='PRICING' and D(self.adverse_buffer)>=0,
             'MODEL_POLICY_INVALID','Model entry needs a pricing pin and nonnegative adverse buffer.')
         require((self.kind=='T03' and self.threshold is not None and self.profit_cap is None) or
-            (self.kind=='T05' and self.profit_cap is not None and self.threshold is None),
+            (self.kind=='T05' and self.profit_cap is not None and self.threshold is None) or
+            (self.kind=='T06' and self.stress_cap is not None and self.threshold is None and self.profit_cap is None),
             'MODEL_POLICY_INVALID','Freeze exactly the selected model template terms.')
+        require(self.stress_cap is None or self.kind=='T06','MODEL_POLICY_INVALID','Stress terms belong only to T06.')
         target=utc_datetime(self.target_at)
         require(self.threshold is None or utc_datetime(self.threshold.valid_until)<=target,
             'UNDERLYING_TRIGGER_INVALID','Trigger validity cannot extend beyond the fixed target.')
@@ -53,7 +63,7 @@ class OptionModelExecutionCertificate(EvidenceModel):
     revision: int = Field(ge=1)
     context: ExecutionTarget
     certification: Literal['PAPER_CERTIFIED','LIVE_CERTIFIED']
-    kind: Literal['T03','T05']
+    kind: Literal['T03','T05','T06']
     model_version: Literal['american_escrowed_crr.v1'] = MODEL_VERSION
     pricing_version: Literal['model-pricing/1'] = PRICING_VERSION
     implementation_sha256: Hash
@@ -98,7 +108,7 @@ class OptionModelEntryEvidence(EvidenceModel):
         require(self.inputs.market==market and q.context==request.context and q.legs==spec.legs and q.bindings==spec.bindings and
             q.purpose=='ENTRY' and q.groups==spec.groups and q.risk_budget_cash==spec.risk_policy.max_loss_cash and
             q.max_age_ms==spec.entry_policy.max_quote_age_ms and q.max_leg_skew_ms==spec.entry_policy.max_leg_skew_ms and
-            q.threshold==terms.threshold and q.profit_cap==terms.profit_cap,
+            q.threshold==terms.threshold and q.profit_cap==terms.profit_cap and q.stress_cap==terms.stress_cap,
             'MODEL_INPUT_CHANGED','Risk model inputs must belong to the same executable quote, plan and fixed terms.')
         require(now < utc_datetime(terms.target_at), 'TARGET_EXPIRED', 'The frozen model target has expired.')
         require(now < utc_datetime(self.inputs.expires_at), 'MODEL_INPUT_STALE',

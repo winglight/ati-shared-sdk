@@ -21,6 +21,9 @@ P0_STRUCTURES = frozenset({"LONG_CALL", "LONG_PUT", "CALL_DEBIT_VERTICAL", "PUT_
 
 _LEG_PATTERNS = {
     "LONG_CALL": (["C"], [1]), "LONG_PUT": (["P"], [1]),
+    # This topology is only executable with the full-cash entry floor and
+    # retained account collateral; it never grants permission to sell naked.
+    "CASH_SECURED_PUT": (["P"], [-1]),
     "CALL_DEBIT_VERTICAL": (["C", "C"], [1, -1]),
     "CALL_CREDIT_VERTICAL": (["C", "C"], [-1, 1]),
     "PUT_DEBIT_VERTICAL": (["P", "P"], [-1, 1]),
@@ -109,7 +112,7 @@ def structure_family(legs: list[dict]) -> str:
             return family
         except OptionDomainError:
             continue
-    raise OptionDomainError("UNSUPPORTED_STRUCTURE", "Naked short and unrecognized option structures are forbidden.", "/legs")
+    raise OptionDomainError("UNSUPPORTED_STRUCTURE", "Uncovered calls and unrecognized option structures are forbidden.", "/legs")
 
 
 def validate_command_for_spec(command: dict, spec: dict) -> None:
@@ -144,6 +147,17 @@ def validate_semantics(name: str, p: dict) -> None:
         require(D(p["min_tick"]) > 0, "CONTRACT_METADATA_INCOMPLETE", "Tick must be positive.", "/min_tick")
     elif name == "EconomicLeg":
         require(p["ratio"] != 0, "RATIO_NOT_NORMALIZED", "Ratio must be nonzero.", "/ratio")
+    elif name == "OptionPremiumIncomePolicy":
+        bounds = p['short_abs_delta']
+        require(0 < D(bounds['min']) <= D(bounds['max']) < 1,
+                'SPEC_INVALID', 'Short-leg absolute Delta must lie inside (0,1).')
+        require(0 < D(p['take_profit_fraction']) < 1 and D(p['stop_loss_credit_multiple']) > 0
+                and p['exit_dte'] < p['preferred_dte'],
+                'SPEC_INVALID', 'Income exits require a fractional profit target and an earlier deadline.')
+        ratio = p['min_credit_width_ratio']
+        require(ratio is None or 0 < D(ratio) < 1, 'SPEC_INVALID', 'Credit/width must lie inside (0,1).')
+        require(p['collateral_mode'] != 'FULL_CASH' or ratio is None,
+                'SPEC_INVALID', 'A cash-secured put has no spread width.')
     elif name == "OptionSelectionSpec":
         f = p["contract_filters"]
         require(f["dte_calendar"]["min"] <= f["dte_calendar"]["max"], "SPEC_INVALID", "DTE range is reversed.", "/contract_filters/dte_calendar")
@@ -155,12 +169,26 @@ def validate_semantics(name: str, p: dict) -> None:
         unique([g["family"] for g in p["structure_generators"]], "/structure_generators")
         for generator in p["structure_generators"]:
             unique(generator["width_strike_steps"], "/structure_generators/width_strike_steps")
+        families = {g['family'] for g in p['structure_generators']}
+        income = p.get('premium_income_policy')
+        if 'CASH_SECURED_PUT' in families:
+            require(families == {'CASH_SECURED_PUT'} and income is not None
+                    and income['collateral_mode'] == 'FULL_CASH'
+                    and D(p['budget_policy'].get('max_cash_collateral_usd_per_group', '0')) > 0,
+                    'CASH_COLLATERAL_REQUIRED', 'Cash-secured research needs an explicit full-cash budget.')
+        if income:
+            require(families <= {'CASH_SECURED_PUT', 'PUT_CREDIT_VERTICAL', 'CALL_CREDIT_VERTICAL'}
+                    and (income['collateral_mode'] == 'FULL_CASH') == (families == {'CASH_SECURED_PUT'})
+                    and f['dte_calendar']['min'] > income['exit_dte'],
+                    'SPEC_INVALID', 'Income selection, collateral mode and exit horizon must be compatible.')
         unique(p["parameter_schema"]["editable"], "/parameter_schema/editable")
     elif name == "SelectionParameters":
         if p["dte_calendar"]:
             require(p["dte_calendar"]["min"] <= p["dte_calendar"]["max"], "SPEC_INVALID", "DTE range is reversed.")
         if p["max_expiry_loss_usd_per_group"] is not None:
             require(D(p["max_expiry_loss_usd_per_group"]) > 0, "SPEC_INVALID", "Budget must be positive.")
+        if p.get('max_cash_collateral_usd_per_group') is not None:
+            require(D(p['max_cash_collateral_usd_per_group']) > 0, 'SPEC_INVALID', 'Cash collateral budget must be positive.')
     elif name == "OptionView":
         if p["direction"] == "RANGE":
             require(p["target_low"] is not None and p["target_high"] is not None and
@@ -169,6 +197,9 @@ def validate_semantics(name: str, p: dict) -> None:
         require(p["content_hash"] == content_hash(name, p), "CONTENT_HASH_CONFLICT", "Content hash differs from canonical definition.", "/content_hash")
         if name == "OptionSelection":
             validate_legs(p["legs"], p["structure"])
+            if p['structure'] == 'CASH_SECURED_PUT':
+                require((p.get('premium_income_policy') or {}).get('collateral_mode') == 'FULL_CASH',
+                        'CASH_COLLATERAL_REQUIRED', 'A short-put selection must retain its full-cash policy.')
             require(p["underlying"] == p["legs"][0]["contract"]["underlying"], "CONTRACT_MISMATCH", "Selection underlying differs.")
             if p["view"]:
                 require(p["target_at"] == p["view"]["target_at"], "SPEC_INVALID", "View and selection target must match.")
@@ -217,11 +248,24 @@ def validate_semantics(name: str, p: dict) -> None:
         require(p["mode"] != "trailSpot" or (p["underlying_direction"] is not None and p["underlying_stop"] is not None
                 and D(p["underlying_stop"]) > 0), "UNDERLYING_DIRECTION_REQUIRED", "Underlying trailing needs an explicit direction and initial stop.")
     elif name == "OptionEntryPolicy":
+        if p.get('closed_bar_trigger'):
+            require(D(p['closed_bar_trigger']['level'])>0,'BREAKOUT_LEVEL_INVALID','The breakout level must be positive.')
         require(utc_datetime(p["valid_from"]) < utc_datetime(p["entry_deadline"]), "SPEC_INVALID", "Entry window is reversed.")
         require(p["daily_round_limit"] <= p["total_round_limit"], "SPEC_INVALID", "Daily limit exceeds total limit.")
         require(utc_datetime(p["valid_from"]).astimezone(ZoneInfo("America/New_York")).date().isoformat() == p["trade_date"],
                 "TRADE_DATE_MISMATCH", "Entry date differs from New York trade date.")
+    elif name == 'OptionProfitGate':
+        require(all(D(p[key])>=0 for key in ('activation_profit_cash_per_group','retained_profit_cash_per_group','closing_fee_bound_cash_per_group','exit_slippage_bound_cash_per_group')) and D(p['activation_profit_cash_per_group'])>D(p['retained_profit_cash_per_group']),
+            'PROFIT_GATE_INVALID','Profit activation must exceed the retained profit floor; all costs are nonnegative per-group USD.')
+        require((p.get('stage_close_groups') is None)==(p.get('stage_profit_cash_per_group') is None),
+            'PROFIT_STAGE_TERMS_REQUIRED','Stage quantity and profit threshold must be declared together.')
+        if p.get('stage_close_groups') is not None:
+            require(D(p['stage_profit_cash_per_group'])>=D(p['activation_profit_cash_per_group']),
+                'PROFIT_STAGE_INVALID','Staged profit threshold cannot precede breakeven activation.')
     elif name == "OptionExitPolicy":
+        if p.get('profit_gate'):
+            require(not p['trailing_enabled'] and p.get('rule') is None,
+                'PROFIT_GATE_POLICY_INVALID','Profit-gated breakeven uses the combination stop and cannot mix another trailing object.')
         if p["take_profit_value"] is not None:
             require(D(p["take_profit_value"]) > D(p["initial_stop_value"]), "SPEC_INVALID", "Take profit must exceed stop.")
         if p["trailing_enabled"]:
@@ -232,6 +276,33 @@ def validate_semantics(name: str, p: dict) -> None:
             require(not p["rule"]["keep_take_profit"] or p["take_profit_value"] is not None,
                     "EXIT_RULE_INVALID", "Keeping take profit requires a confirmed value.")
     elif name == "OptionExecutionSpec":
+        from .plan_profiles import is_release_pin, profile_pin
+        profile = p.get('plan_profile')
+        if profile:
+            require(profile_pin(profile) in p['template_pins'],
+                'PLAN_PROFILE_PIN_REQUIRED', 'A release plan must retain its exact immutable profile pin.')
+        release_ids = {pin['template_id'].removeprefix('local-release:') for pin in p['template_pins'] if is_release_pin(pin)}
+        require('T10' not in release_ids or profile=='T10', 'PLAN_PROFILE_PIN_REQUIRED', 'Session-recheck plans must keep the T10 entry gate.')
+        require('T04' not in release_ids or profile=='T04', 'PLAN_PROFILE_PIN_REQUIRED', 'Breakout plans must keep their closed-bar gate.')
+        if profile in {'T02','T08'}:
+            require(D(p['order_policy']['max_adverse_slippage'])==0 and p['entry_policy']['trigger']=='IMMEDIATE_WHEN_ELIGIBLE',
+                'PASSIVE_PRICE_POLICY_INVALID', 'Passive entry keeps its fixed limit and explicit waiting deadline.')
+        if profile=='T04':
+            require(p['entry_policy'].get('closed_bar_trigger') is not None,'CLOSED_BAR_TERMS_REQUIRED','T04 must retain its closed-bar confirmation terms.')
+            rule=p['exit_policy'].get('rule')
+            require(p['algorithm_versions']['entry']=='option-entry-model-1.0.0' and rule is not None
+                and rule['mode']=='trailSpot' and rule['underlying_direction']==('UP' if p['entry_policy']['closed_bar_trigger']['direction']=='AT_OR_ABOVE' else 'DOWN'),
+                'BREAKOUT_MODEL_PROTECTION_REQUIRED','T04 requires a certified model cap and direction-matched underlying distance protection.')
+        if 'T06' in release_ids:
+            require(profile=='T06' and p['algorithm_versions']['entry']=='option-entry-model-1.0.0',
+                'STRESS_MODEL_POLICY_REQUIRED','T06 retains its frozen stress-model entry policy.')
+        if 'T07' in release_ids:
+            require(p['exit_policy']['trailing_enabled'], 'TRAILING_TERMS_REQUIRED', 'T07 must retain its trailing protection.')
+        if 'T08' in release_ids:
+            require(p['exit_policy'].get('profit_gate') is not None,'PROFIT_GATE_TERMS_REQUIRED','T08 requires its actual-fill profit gate.')
+        gate=p['exit_policy'].get('profit_gate')
+        if gate and gate.get('stage_close_groups') is not None:
+            require(0<gate['stage_close_groups']<p['groups'],'PROFIT_STAGE_GROUPS_INVALID','A stage closes whole groups and must leave at least one group protected.')
         structure_family(p["legs"])
         validate_bindings(p["legs"], p["bindings"], p["execution_target"])
         require(utc_datetime(p["entry_policy"]["entry_deadline"]) < utc_datetime(p["exit_policy"]["due_at"]), "SPEC_INVALID", "Entry deadline must precede exit deadline.")
