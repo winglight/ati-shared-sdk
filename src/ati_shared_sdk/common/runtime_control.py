@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,6 +77,30 @@ class DockerRuntimeController:
         url = f"{normalized.rstrip('/')}{path}"
         async with httpx.AsyncClient(timeout=timeout) as client:
             return await client.request(method, url)
+
+    async def stream_events(self, *, on_connected=None):
+        """Native Docker lifecycle events; an idle stream has no read timeout."""
+        host = self.host
+        transport = None
+        if host.startswith("unix://"):
+            transport = httpx.AsyncHTTPTransport(uds=host.replace("unix://", "", 1))
+            host = "http://docker"
+        elif host.startswith("tcp://"):
+            host = "http://" + host[6:]
+        elif "://" not in host:
+            host = "http://" + host
+        async with httpx.AsyncClient(base_url=host, transport=transport,
+                timeout=httpx.Timeout(self.timeout, read=None)) as client:
+            async with client.stream("GET", "/events", params={"filters": json.dumps({"type": ["container"]})}) as response:
+                response.raise_for_status()
+                if on_connected is not None:
+                    on_connected()
+                async for line in response.aiter_lines():
+                    if line.strip():
+                        payload = json.loads(line)
+                        if not isinstance(payload, dict):
+                            raise ValueError("Docker event must be an object")
+                        yield payload
 
     async def inspect_container(self, container_id: str) -> dict[str, Any]:
         response = await self.request(
