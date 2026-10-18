@@ -76,7 +76,8 @@ class ChangeCursor:
         self.signals, self.position = signals, position
 
     async def wait(self):
-        client = await self.signals.redis.get_client()
+        blocking_client = getattr(self.signals.redis, 'get_blocking_client', None)
+        client = await (blocking_client() if blocking_client is not None else self.signals.redis.get_client())
         # BLOCK 0 is a server-side indefinite wait, not a timed empty read.
         pages = await client.xread({self.signals.key: self.position}, count=100, block=0)
         hints = []
