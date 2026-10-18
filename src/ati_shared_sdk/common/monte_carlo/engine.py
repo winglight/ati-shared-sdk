@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import json
+import math
 from datetime import UTC, datetime
 from statistics import mean
 from typing import Any
@@ -14,7 +15,7 @@ from .metrics import max_drawdown_pct_from_pnls, percentile_rank, profit_factor,
 from .recommendations import position_sizing_recommendation
 from .schemas import MonteCarloAnalysisConfig, MonteCarloInputSet, MonteCarloReport
 
-ALGORITHM_VERSION = "mc.v5"
+ALGORITHM_VERSION = "mc.v6"
 _MAX_EXPLICIT_QUANTITY_CANDIDATES = 64
 _DEFAULT_QUANTITY_MULTIPLIERS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
@@ -566,6 +567,18 @@ def _run_simulation_stress(
         )
 
     baseline = _simulation_order_baseline(order_events)
+    if baseline["missingSummaryCount"] or baseline["invalidSummaryCount"] or not baseline["simulatedOrderEvents"]:
+        return MonteCarloReport(analysisId=analysis_id, source=_source(input_set, input_hash),
+            config=_config(config), verdict="blocked",
+            sampleQuality={"status": "missing_or_invalid_execution_summaries",
+                "orderEventCount": len(order_events), "validSummaryCount": baseline["simulatedOrderEvents"],
+                "missingSummaryCount": baseline["missingSummaryCount"], "invalidSummaryCount": baseline["invalidSummaryCount"],
+                "warnings": ["Native execution probabilities/slippage are missing or invalid; execution stress cannot be evaluated."]},
+            reliability={"baseline": baseline}, executionStress={"status": "not_evaluated",
+                "statusReason": "MissingExecutionModelEvidence", "scenarios": []},
+            recommendations=[], compareMetrics={"status": "blocked", "analysisId": analysis_id,
+                "sampleStatus": "missing_or_invalid_execution_summaries", "avgFillProbability": None,
+                "worstStressFillProbability": None, "avgExpectedSlippage": None}, generatedAt=generated_at)
     execution_stress = _simulation_execution_stress(baseline, config)
     risk_rule_stress = _simulation_risk_rule_stress(risk_events)
     parameter_fragility = _simulation_parameter_fragility(
@@ -575,8 +588,8 @@ def _run_simulation_stress(
         order_events=order_events,
     )
     worst_scenario = execution_stress.get("worstScenario") if isinstance(execution_stress.get("worstScenario"), dict) else {}
-    worst_fill = float(worst_scenario.get("fillProbability") or baseline["avgFillProbability"])
-    worst_slippage = float(worst_scenario.get("expectedSlippage") or baseline["avgExpectedSlippage"])
+    worst_fill = float(worst_scenario.get("fillProbability", baseline["avgFillProbability"]))
+    worst_slippage = float(worst_scenario.get("expectedSlippage", baseline["avgExpectedSlippage"]))
     parameter_status = str(parameter_fragility.get("status") or "not_evaluated")
     evidence_status = str(parameter_fragility.get("evidenceStatus") or "limited")
     if execution_stress.get("status") == "fragile" or parameter_status in {"fragile", "stable_but_worse"}:
@@ -679,6 +692,7 @@ def _simulation_order_baseline(order_events: list[dict[str, Any]]) -> dict[str, 
     rejected = 0
     total_quantity = 0.0
     commission_estimates: list[float] = []
+    missing_summaries = invalid_summaries = 0
     for event in order_events:
         payload = _event_payload(event)
         if str(payload.get("status") or "").startswith("rejected"):
@@ -698,7 +712,14 @@ def _simulation_order_baseline(order_events: list[dict[str, Any]]) -> dict[str, 
         asset_simulation = payload.get("assetSimulation")
         summary = asset_simulation.get("summary") if isinstance(asset_simulation, dict) else None
         if isinstance(summary, dict):
-            summaries.append(summary)
+            values = [summary.get(key) for key in ("expected_slippage", "fill_prob_30s", "p_loss")]
+            if (all(type(value) in {int, float} and math.isfinite(value) for value in values)
+                    and values[0] >= 0 and 0 <= values[1] <= 1 and 0 <= values[2] <= 1):
+                summaries.append(summary)
+            else:
+                invalid_summaries += 1
+        elif not str(payload.get("status") or "").startswith("rejected"):
+            missing_summaries += 1
     total_commission = sum(commission_estimates)
     if total_commission <= 0 and order_events:
         total_commission = len(order_events) * 1.0
@@ -706,16 +727,20 @@ def _simulation_order_baseline(order_events: list[dict[str, Any]]) -> dict[str, 
         return {
             "orderEvents": len(order_events),
             "simulatedOrderEvents": 0,
+            "missingSummaryCount": missing_summaries,
+            "invalidSummaryCount": invalid_summaries,
             "rejectedOrderEvents": rejected,
-            "avgExpectedSlippage": 0.0,
-            "avgFillProbability": 0.0,
-            "avgPLoss": 0.0,
+            "avgExpectedSlippage": None,
+            "avgFillProbability": None,
+            "avgPLoss": None,
             "totalQuantity": total_quantity or float(len(order_events)),
             "estimatedCommission": round(total_commission, 4),
         }
     return {
         "orderEvents": len(order_events),
         "simulatedOrderEvents": len(summaries),
+        "missingSummaryCount": missing_summaries,
+        "invalidSummaryCount": invalid_summaries,
         "rejectedOrderEvents": rejected,
         "avgExpectedSlippage": round(mean(_float(summary.get("expected_slippage"), 0.0) for summary in summaries), 4),
         "avgFillProbability": round(mean(_float(summary.get("fill_prob_30s"), 0.0) for summary in summaries), 4),

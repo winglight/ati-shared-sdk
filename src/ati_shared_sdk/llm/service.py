@@ -3018,7 +3018,15 @@ def apply_attachment_governed_prompt(
         else "workflow_spec_contract.json"
     )
     if normalized_module in _ATTACHMENT_GOVERNED_INTENT_MODULES:
-        operation_instruction = _STRATEGY_INTENT_OPERATION_INSTRUCTION
+        if "strategy_preparation_plan_contract.json" in file_names:
+            contract_name = "strategy_preparation_plan_contract.json"
+            operation_instruction = (
+                "Return only the short strategy_preparation_plan.v1 capability plan from the attached contract. "
+                "The server owns node selection and contract scope; never emit nodes, scope, registry hashes, "
+                "full state programs or repeated source/Runtime prose. Original source owns exact strategy rules."
+            )
+        else:
+            operation_instruction = _STRATEGY_INTENT_OPERATION_INSTRUCTION
     elif normalized_module in {
         "agents_strategy_studio_v2_workflow_generation",
         "strategy_audit_workflow_generation",

@@ -1,4 +1,5 @@
 import asyncio
+from itertools import product
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -602,7 +603,6 @@ def _composition_workflow() -> StrategyStudioWorkflowDefinition:
             "runtimeSpecs": {
                 "riskSpec": {"enabled": True},
                 "eeSpec": {"enabled": True},
-                "orderSpec": {"enabled": True},
             },
             "runtimeSemanticsSpec": {
                 "schemaVersion": "runtime_semantics.v1",
@@ -1032,7 +1032,6 @@ def _rvp_far_golden_workflow() -> StrategyStudioWorkflowDefinition:
             "runtimeSpecs": {
                 "riskSpec": {"enabled": True},
                 "eeSpec": {"enabled": True},
-                "orderSpec": {"enabled": True},
             },
             "runtimeSemanticsSpec": {
                 "schemaVersion": "runtime_semantics.v1",
@@ -1160,11 +1159,13 @@ def test_rvp_far_golden_executes_complete_feature_state_decision_chain_in_every_
     assert not validation_codes, validation_codes
     snapshots: list[dict[str, object]] = []
 
-    for runtime_mode in ("research", "backtest", "simulation", "paper", "live", "replay"):
+    for runtime_mode, trigger_timeframe in product(
+        ("research", "backtest", "simulation", "paper", "live", "replay"), ("1m", "5m")
+    ):
         run = asyncio.run(
             engine.run(
                 workflow,
-                variables={"runtimeMode": runtime_mode},
+                variables={"runtimeMode": runtime_mode, "timeframe": trigger_timeframe},
                 precomputed_node_outputs={
                     "bars_5m": _market_output(anchors),
                     "bars_1m": _market_output(distribution),

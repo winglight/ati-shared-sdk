@@ -1690,9 +1690,7 @@ class LocalLicenseManager:
         ).strip()
         runtime_access_token = _usable_runtime_access_token(cloud_authorization)
         auth_kwargs = (
-            {}
-            if resolved_token
-            else {"runtime_access_token": runtime_access_token}
+            {"runtime_access_token": runtime_access_token}
             if runtime_access_token
             else {}
         )
@@ -1748,9 +1746,7 @@ class LocalLicenseManager:
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
             auth_kwargs = (
-                {}
-                if resolved_token
-                else {"runtime_access_token": runtime_access_token}
+                {"runtime_access_token": runtime_access_token}
                 if runtime_access_token
                 else {}
             )
@@ -1827,9 +1823,7 @@ class LocalLicenseManager:
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
             auth_kwargs = (
-                {}
-                if resolved_token
-                else {"runtime_access_token": runtime_access_token}
+                {"runtime_access_token": runtime_access_token}
                 if runtime_access_token
                 else {}
             )

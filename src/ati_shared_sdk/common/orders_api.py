@@ -298,6 +298,22 @@ class OrderServiceClient:
             params={"deployment_ids": [int(deployment_id) for deployment_id in deployment_ids]},
         )
 
+    async def get_performance_snapshot(self, params: Mapping[str, Any] | None = None) -> Any:
+        return await self._request("GET", "/orders/performance/v2/snapshot", params=dict(params or {}),
+                                   ensure_ready=False, retry_attempts=0)
+
+    async def get_performance_ledger(self, *, matched_reporting: bool = False):
+        """Read one canonical Orders replay shared by all SPEC report scopes."""
+        from ati_shared_sdk.common.accounting.performance import PerformanceLedger
+
+        payload = await self._request("GET", "/orders/performance/v2/ledger",
+                                      params={"matched_reporting": "true"} if matched_reporting else None,
+                                      ensure_ready=False, retry_attempts=0)
+        try:
+            return PerformanceLedger.from_read_model(payload)
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            raise OrderServiceResponseError(502, "Orders service returned an invalid performance ledger") from exc
+
     async def get_pnl_calendar_overview(self, params: Mapping[str, Any] | None = None) -> Any:
         """Fetch aggregated PnL calendar data from the downstream service."""
 
@@ -793,3 +809,4 @@ def _maybe_parse_json(value: Any) -> Any:
         except (json.JSONDecodeError, ValueError):
             return value
     return value
+

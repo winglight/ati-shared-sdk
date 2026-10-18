@@ -1,0 +1,205 @@
+{
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "workflowId": "wf-dsl-parity",
+  "name": "DSL Parity",
+  "category": "general",
+  "description": null,
+  "tags": [],
+  "status": "draft",
+  "rate": null,
+  "entryWorkflow": true,
+  "executionProfile": {
+    "mode": "backtest",
+    "symbol": "QQQ",
+    "timeframe": "5m",
+    "duration": null,
+    "timezone": "America/New_York",
+    "maxConcurrency": 1,
+    "subscriptionTargets": [
+      {
+        "subscriptionId": null,
+        "symbol": "QQQ",
+        "stream": "bars",
+        "timeframe": "5m",
+        "historyLookback": null,
+        "realtimeRequired": true,
+        "metadata": {
+          "source": "execution_profile"
+        }
+      }
+    ]
+  },
+  "outputContract": {
+    "type": "trade_signal_batch",
+    "publishable": true
+  },
+  "workflowConfig": {
+    "assetFamily": "NON_OPTION",
+    "runtimeMode": "backtest",
+    "timezone": "America/New_York",
+    "stateful": true,
+    "evaluationMode": null,
+    "conditionalRoutingEnabled": null,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "simulationSupported": true,
+    "liveTradingEnabled": false
+  },
+  "universeSpec": {
+    "symbols": [
+      "QQQ"
+    ],
+    "instrumentType": "futures",
+    "exchange": null,
+    "currency": "USD",
+    "primaryTimeframe": "5m"
+  },
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "subscriptionId": null,
+        "symbol": "QQQ",
+        "stream": "bars",
+        "timeframe": "5m",
+        "historyLookback": null,
+        "realtimeRequired": true,
+        "metadata": {
+          "source": "execution_profile"
+        }
+      }
+    ]
+  },
+  "runtimeSpecs": {
+    "riskSpec": {
+      "schemaVersion": "strategy-risk-overlay.v3",
+      "rules": []
+    },
+    "eeSpec": {
+      "schemaVersion": "strategy-exit-lifecycle.v3",
+      "rules": [
+        {
+          "ruleId": "stop",
+          "layer": "risk",
+          "semantic": "hard_stop.atr_multiple",
+          "enabled": true,
+          "triggerParams": {
+            "atrPeriod": 14,
+            "mode": "atr_multiple",
+            "unit": "atr",
+            "value": 1.5
+          }
+        }
+      ]
+    }
+  },
+  "specLayeringMode": "legacy_v2",
+  "runtimeSemanticsSpec": null,
+  "metricsSpec": {},
+  "tradePlan": {},
+  "runtimeBindings": {},
+  "uiLayout": {},
+  "origin": {
+    "sourceType": "manual",
+    "agentId": null
+  },
+  "packageBinding": {
+    "packageKey": null,
+    "versionLabel": null
+  },
+  "nodes": [
+    {
+      "nodeId": "bars",
+      "type": "source.market_bars",
+      "title": "Bars",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "symbol": "QQQ",
+        "timeframe": "5m",
+        "lookbackBars": 20
+      }
+    },
+    {
+      "nodeId": "features",
+      "type": "feature.indicator_pack",
+      "title": "Features",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "hmaLen": 4,
+        "rsiLen": 3,
+        "adxLen": 3,
+        "adxSmooth": 3,
+        "version": "indicator_pack.v2"
+      }
+    },
+    {
+      "nodeId": "signal",
+      "type": "decision.signal_rule_engine",
+      "title": "Signal",
+      "description": null,
+      "enabled": true,
+      "config": {
+        "version": "signal_rule_engine.dsl.v1",
+        "direction": "long_only",
+        "combine": "all",
+        "entryRules": [
+          {
+            "id": "close_above_open",
+            "left": {
+              "type": "bar",
+              "field": "close"
+            },
+            "operator": "gt",
+            "right": {
+              "type": "bar",
+              "field": "open"
+            }
+          }
+        ],
+        "exitRules": []
+      }
+    },
+    {
+      "nodeId": "signals",
+      "type": "execution.trade_signal_batch",
+      "title": "Signals",
+      "description": null,
+      "enabled": true,
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "fromNodeId": "bars",
+      "toNodeId": "features",
+      "toInputKey": "bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$.data.bars",
+      "when": null
+    },
+    {
+      "fromNodeId": "features",
+      "toNodeId": "signal",
+      "toInputKey": "features",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    },
+    {
+      "fromNodeId": "signal",
+      "toNodeId": "signals",
+      "toInputKey": "decision",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "fromPath": "$",
+      "when": null
+    }
+  ],
+  "outputNodeId": "signals",
+  "layout": {},
+  "settings": {},
+  "metadata": {}
+}

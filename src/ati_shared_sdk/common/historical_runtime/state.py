@@ -1,0 +1,49 @@
+"""Position and continuation state shared by historical runners."""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+from ati_shared_sdk.common.ee_engine import EEContext
+from ati_shared_sdk.common.order_lifecycle import PendingEntryOrder, PendingExitOrder
+from ati_shared_sdk.common.prop_evaluation import AccountRuleState
+from ati_shared_sdk.common.filled_entry_budget import FilledEntryBudget
+
+
+@dataclass
+class _OpenPosition:
+    symbol: str
+    side: str
+    quantity: float
+    entry_time: datetime
+    entry_price: float
+    entry_raw_price: float | None = None
+    entry_slippage_points: float = 0.0
+    ee_context: EEContext | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    entry_bar_index: int = 0
+    mae: float = 0.0
+    mfe: float = 0.0
+    entry_order: dict[str, Any] = field(default_factory=dict)
+    owner_route_key: str | None = None
+    entry_route_episode_id: str | None = None
+    entry_producer_node_id: str | None = None
+
+
+@dataclass
+class _ReplaySession:
+    cash: float
+    point_value: float
+    equity_peak: float
+    position: _OpenPosition | None = None
+    pending_order: PendingEntryOrder | None = None
+    pending_exit_order: PendingExitOrder | None = None
+    # Completed previous chunk bar; next-bar-open fills must not lose its ATR.
+    previous_bar_ee_atr: float | None = None
+    processed_bars: int = 0
+    account_rule_state: AccountRuleState | None = None
+    stateful_workflow: Any | None = None
+    risk_trade_count_by_day: dict[str, int] = field(default_factory=dict)
+    risk_last_order_by_key: dict[str, datetime] = field(default_factory=dict)
+    filled_entry_budget: FilledEntryBudget = field(default_factory=FilledEntryBudget)

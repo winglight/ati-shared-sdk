@@ -862,6 +862,23 @@ class RiskServiceClient:
         normalised = self._normalise_events_envelope(response, key="events")
         return PositionEvaluationResponse.model_validate(normalised)
 
+    async def evaluate_strategy_signals(
+        self, payload: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        """Evaluate a strategy signal batch through the canonical risk service."""
+
+        response = await self._request(
+            "POST",
+            "/risk/evaluate/strategy-signals",
+            json=dict(payload),
+            retry_attempts=self._evaluation_retry_attempts,
+        )
+        if not isinstance(response, Mapping):
+            raise RiskServiceResponseError(
+                502, "Risk service returned an invalid strategy signals evaluation"
+            )
+        return response
+
     async def get_spec_summary(
         self,
         *,

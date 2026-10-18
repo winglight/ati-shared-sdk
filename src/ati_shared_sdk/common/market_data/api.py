@@ -23,6 +23,7 @@ from ati_shared_sdk.common.service_client_retry import await_service_readiness
 LOGGER = logging.getLogger(__name__)
 
 _SENTINEL = object()
+_LATEST_BAR_REQUEST_TIMEOUT_SECONDS = 12.0
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -2002,13 +2003,19 @@ class MarketDataServiceClient:
                 params["currency"] = str(currency).strip()
             if local_symbol is not None:
                 params["local_symbol"] = str(local_symbol).strip()
-        if force_refresh:
-            params["force_refresh"] = "true"
-        payload = await self._request(
-            "GET",
-            "/market/bar/latest",
-            params=params,
-        )
+        # False must be explicit: downstream defaults may differ between
+        # independently deployed service versions.
+        params["force_refresh"] = "true" if force_refresh else "false"
+        try:
+            payload = await asyncio.wait_for(
+                self._request("GET", "/market/bar/latest", params=params),
+                timeout=_LATEST_BAR_REQUEST_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            raise MarketDataServiceUnavailable(
+                "Latest bar request timed out; retry when market data is available",
+                retryable=True,
+            ) from exc
         hints = self._subscription_cache.get(normalized_identifier, {})
         normalized = self._normalize_snapshot_payload(
             payload,
