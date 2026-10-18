@@ -39,6 +39,7 @@ from ati_shared_sdk.common.basket_oms import (
 from ati_shared_sdk.common.risk_runtime import evaluate_runtime_risk_rule
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_subscription_item_id
 from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token, workflow_timeframe_seconds, require_fixed_bar_timeframe_seconds
+from ati_shared_sdk.common.strategy_semantics.window_dsl import WINDOW_DSL_VERSION
 from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
 from ati_shared_sdk.common.strategy_semantics import (
     DSL_VERSION,
@@ -4887,6 +4888,7 @@ class StrategyStudioWorkflowEngine:
                             "meta": {
                                 "featureNames": sorted(carried.keys()),
                                 "stateMachineVersion": "feature_state_machine.v1",
+                                "windowDslVersion": WINDOW_DSL_VERSION,
                                 "incrementalReplayContextRows": 1,
                             },
                             "trace": {"transitions": []},
@@ -4932,6 +4934,8 @@ class StrategyStudioWorkflowEngine:
             "meta": {
                 "featureNames": sorted(latest.keys()),
                 "stateMachineVersion": "feature_state_machine.v1",
+                "windowDslVersion": WINDOW_DSL_VERSION,
+                "windowRequiresFixedOrigin": compiled_program.windows.requires_full_history,
                 "requiredWarmup": result.required_warmup,
                 "incrementalReplayContextRows": output_context_rows,
             },
