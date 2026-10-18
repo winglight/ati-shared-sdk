@@ -115,7 +115,6 @@ class PubSubChannel:
             )
             reconnect_errors: tuple[type[BaseException], ...] = (
                 redis_exceptions.ConnectionError,
-                redis_exceptions.RedisError,
             )
         else:
             timeout_errors = (asyncio.TimeoutError,)
@@ -320,7 +319,6 @@ class PubSubChannel:
                 )
                 reconnect_errors = (
                     redis_exceptions.ConnectionError,
-                    redis_exceptions.RedisError,
                 )
             else:
                 timeout_errors = (asyncio.TimeoutError,)
@@ -341,7 +339,11 @@ class PubSubChannel:
                             raw_data = message.get("data")
                             if raw_data is None:
                                 continue
-                            data = self._decoder(raw_data)
+                            try:
+                                data = self._decoder(raw_data)
+                            except Exception:
+                                LOGGER.exception('Rejected Redis event payload on %s; awaiting next event', channels)
+                                continue
                             # if is_pattern and source_channel != channel:
                             #     LOGGER.debug(
                             #         "Received message on %s via pattern %s: %s",
@@ -377,13 +379,12 @@ class PubSubChannel:
 
                         if not should_reconnect:
                             LOGGER.error(
-                                "Unexpected error in pubsub listener on %s: %s - reconnecting",
+                                "Redis subscription rejected on %s: %s",
                                 channels,
                                 exc,
                                 exc_info=True,
                             )
-                            await asyncio.sleep(1.0)
-                            should_reconnect = True
+                            raise
 
                         if should_reconnect:
                             LOGGER.warning(
