@@ -308,6 +308,7 @@ class ServiceEndpointResolver:
         metadata_keys: Sequence[str] | None = None,
         refresh_interval: float = 5.0,
         resolver: Callable[[str], Awaitable[ServiceInstance | None]] | None = None,
+        retain_last_known: bool = True,
     ) -> None:
         self._discovery = discovery
         self._name = name
@@ -318,6 +319,7 @@ class ServiceEndpointResolver:
         self._last_refresh = 0.0
         self._lock = asyncio.Lock()
         self._resolver = resolver
+        self._retain_last_known = retain_last_known
 
     @property
     def name(self) -> str:
@@ -354,6 +356,8 @@ class ServiceEndpointResolver:
             if not force and (now - self._last_refresh) < self._refresh_interval:
                 return self._current_url
             self._last_refresh = now
+            if not self._retain_last_known:
+                self._current_url = None
             instance = None
             if callable(self._resolver):
                 try:
@@ -375,7 +379,7 @@ class ServiceEndpointResolver:
             # Keep the last known good endpoint when discovery briefly misses or
             # returns an incomplete payload. Status may be transient; a usable
             # URL should only change when discovery provides another usable URL.
-            if self._current_url and resolved_url is None:
+            if self._retain_last_known and self._current_url and resolved_url is None:
                 return self._current_url
             self._current_url = resolved_url
             return self._current_url
@@ -403,3 +407,4 @@ def _parse_str_payload(raw: str | None) -> Mapping[str, Any]:
     if isinstance(parsed, Mapping):
         return parsed
     return {}
+

@@ -1,0 +1,537 @@
+"""Exact parity against test-only frozen Cloud f4be918d economic methods."""
+
+from __future__ import annotations
+import ast
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+import inspect
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from ati_shared_sdk.common.historical_runtime import economics as shared
+from ati_shared_sdk.common.historical_runtime.economics import HistoricalEconomicsMixin
+from ati_shared_sdk.common.historical_runtime.state import _OpenPosition, _ReplaySession
+from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+from historical_economics_reference import research_execution_policy as legacy_policy
+from historical_economics_reference import research_session_policy as legacy_session
+from historical_economics_reference.config import StudioBacktestExecutionConfig
+from historical_economics_reference.filled_entry_risk import trading_timezone
+from historical_economics_reference.runner import StudioBacktestRunner as LegacyRunner
+
+START = datetime(2026, 10, 16, 13, 30, tzinfo=UTC)
+CLOSE = datetime(2026, 10, 16, 20, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def freeze_non_economic_ids_and_wall_clock(monkeypatch):
+    # Existing EE diagnostics allocate random IDs and wall-clock triggeredAt.
+    # Freeze their inputs; compare all fields without dropping any evidence.
+    from ati_shared_sdk.common import ee_engine
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return START.astimezone(tz or UTC)
+
+    monkeypatch.setattr(
+        ee_engine, "uuid4", lambda: SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
+    )
+    monkeypatch.setattr(ee_engine, "datetime", FrozenDatetime)
+
+
+class SharedOwner(HistoricalEconomicsMixin):
+    _historical_policies = SimpleNamespace(
+        session_policy=legacy_session, trading_timezone=trading_timezone
+    )
+    _coerce_timestamp = staticmethod(LegacyRunner._coerce_timestamp)
+
+
+def state(**execution):
+    return SimpleNamespace(
+        request=SimpleNamespace(
+            execution=StudioBacktestExecutionConfig(**execution),
+            symbols=["AAPL"],
+            timeframe="5m",
+            unified_runtime_shadow=None,
+        ),
+        trades=[],
+        markers=[],
+    )
+
+
+def spec():
+    return ExitEngineSpec.model_validate(
+        {
+            "schemaVersion": "ee.v2",
+            "strategyEESpec": {
+                "layers": {
+                    "risk": [
+                        {
+                            "ruleId": "risk",
+                            "layer": "risk",
+                            "type": "hard_stop",
+                            "params": {"mode": "percent", "value": 0.01},
+                        }
+                    ],
+                    "profit": [
+                        {
+                            "ruleId": "profit",
+                            "layer": "profit",
+                            "type": "take_profit",
+                            "params": {"rr": 2},
+                        }
+                    ],
+                }
+            },
+        }
+    )
+
+
+def snapshot(result, s):
+    position, cash = result
+    return {
+        "position": asdict(position) if position else None,
+        "cash": cash,
+        "trades": [row.model_dump(mode="json", by_alias=True) for row in s.trades],
+        "markers": s.markers,
+    }
+
+
+def exercise(owner_type, *, side="BUY", quantity=10, partial=None, protection=None, **execution):
+    owner = owner_type()
+    s = state(**execution)
+    result = owner._apply_signal(
+        state=s,
+        signal={
+            "action": side,
+            "intent": "OPEN",
+            "symbol": "AAPL",
+            "quantity": quantity,
+            "routeKey": "route-a",
+            "routeEpisodeId": "episode-a",
+            "producerNodeId": "node-a",
+            "timestamp": START.isoformat(),
+            "sourceSignalKey": "source-a",
+        },
+        bar={"timestamp": START, "open": 100, "high": 100.5, "low": 99.5, "close": 100},
+        bar_index=0,
+        fill_price=100,
+        cash=100000,
+        position=None,
+        ee_spec=spec(),
+        ee_atr=None,
+        point_value=1,
+    )
+    position, cash = result
+    if position is None:
+        return snapshot(result, s)
+    owner._update_excursion(position, 102 if side == "BUY" else 98)
+    owner._update_excursion(position, 99 if side == "BUY" else 101)
+    if protection:
+        return snapshot(
+            owner._close_if_stop_or_target_hit(
+                state=s,
+                position=position,
+                bar={"timestamp": START + timedelta(minutes=5), **protection},
+                cash=cash,
+                point_value=1,
+            ),
+            s,
+        )
+    if partial is not None:
+        position, cash = owner._apply_exit_fill(
+            state=s,
+            position=position,
+            bar={"timestamp": START + timedelta(minutes=5)},
+            fill_price=101,
+            fill_quantity=partial,
+            cash=cash,
+            point_value=1,
+            reason="partial_take_profit",
+            ee_rule_id="profit",
+        )
+    if position is not None:
+        position, cash = owner._close_position(
+            state=s,
+            position=position,
+            bar={"timestamp": CLOSE - timedelta(minutes=5)},
+            price=103,
+            cash=cash,
+            point_value=1,
+            reason="RTH_END",
+            ee_rule_id=None,
+            exit_time=CLOSE,
+        )
+    return snapshot((position, cash), s)
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize("partial", [None, 2, 5, 10, 0])
+@pytest.mark.parametrize(
+    "fees",
+    [
+        {},
+        {"commissionModel": "ibkr_default"},
+        {"commissionPerContract": 0.12},
+        {"commissionModel": "fixed:0.6"},
+    ],
+)
+def test_open_partial_terminal_rounds_are_exact(side, partial, fees):
+    args = dict(side=side, partial=partial, slippageModel={"ticks": 0.5, "tickSize": 0.01}, **fees)
+    actual = exercise(SharedOwner, **args)
+    assert actual == exercise(LegacyRunner, **args)
+    assert actual["position"] is None
+    expected_cash = 100000
+    for trade in actual["trades"]:
+        expected_cash += trade["pnl"]
+    assert actual["cash"] == expected_cash
+    assert all(t["entryTime"] < t["exitTime"] for t in actual["trades"])
+    if partial != 10:
+        assert actual["trades"][-1]["exitTime"] == "2026-10-16T20:00:00Z"
+        assert actual["trades"][-1]["exitReason"] == "RTH_END"
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize(
+    "bar",
+    [
+        {"open": 100, "high": 104, "low": 96, "close": 100},
+        {"open": 95, "high": 97, "low": 94, "close": 96},
+        {"open": 105, "high": 106, "low": 104, "close": 105},
+        {"open": 100, "high": 100.01, "low": 99.99, "close": 100},
+    ],
+)
+def test_stop_target_collision_and_gap_preserve_evidence(side, bar):
+    args = dict(
+        side=side,
+        protection=bar,
+        commissionModel="ibkr_default",
+        slippageModel={"ticks": 1.5, "tickSize": 0.01},
+    )
+    assert exercise(SharedOwner, **args) == exercise(LegacyRunner, **args)
+
+
+@pytest.mark.parametrize(
+    "side,execution",
+    [
+        ("SELL", {"hardLimits": {"allowShort": False}}),
+        ("BUY", {"hardLimits": {"maxGrossLeverage": 0.001}}),
+        ("BUY", {"hardLimits": {"maxPositionFraction": 0.001}}),
+        ("BUY", {"researchQuantity": {"mode": "FIXED", "fixed": 4}}),
+        ("BUY", {"researchQuantity": {"mode": "RISK_FRACTION", "riskFraction": 0.001}}),
+        (
+            "BUY",
+            {
+                "researchQuantity": {
+                    "mode": "AUTO_ASSET",
+                    "assetClass": "equity",
+                    "cheapEquityUnits": 25,
+                    "equityUnits": 3,
+                    "cheapPriceThreshold": 50,
+                }
+            },
+        ),
+        (
+            "BUY",
+            {
+                "hardLimits": {"rthOnly": True, "overnightAllowed": False},
+                "researchSessionWindows": [
+                    {
+                        "symbol": "AAPL",
+                        "sessionOpen": START.isoformat(),
+                        "sessionClose": CLOSE.isoformat(),
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_frozen_limits_and_sizing_are_preserved(side, execution):
+    assert exercise(SharedOwner, side=side, **execution) == exercise(
+        LegacyRunner, side=side, **execution
+    )
+
+
+@pytest.mark.parametrize(
+    "intent", ["CLOSE", "EXIT", "EXIT_LONG", "EXIT_SHORT", "REDUCE", "HOLD", "UNKNOWN"]
+)
+def test_exit_like_signal_never_reenters_via_entry_helper(intent):
+    for owner in (SharedOwner(), LegacyRunner()):
+        s = state()
+        assert owner._apply_signal(
+            state=s,
+            signal={"intent": intent, "side": "BUY"},
+            bar={"timestamp": START},
+            bar_index=0,
+            fill_price=100,
+            cash=100000,
+            position=None,
+            ee_spec=None,
+            ee_atr=None,
+            point_value=1,
+        ) == (None, 100000)
+        assert s.trades == s.markers == []
+
+
+def test_reverse_signal_does_not_bypass_ee_close_owner():
+    for owner in (SharedOwner(), LegacyRunner()):
+        s = state(allowPyramiding=True)
+        position = _OpenPosition("AAPL", "LONG", 5, START, 100)
+        assert owner._apply_signal(
+            state=s,
+            signal={"intent": "REVERSE", "side": "SELL"},
+            bar={"timestamp": START},
+            bar_index=0,
+            fill_price=100,
+            cash=100000,
+            position=position,
+            ee_spec=None,
+            ee_atr=None,
+            point_value=1,
+        ) == (position, 100000)
+        assert s.trades == s.markers == []
+
+
+@pytest.mark.parametrize("symbol", ["MNQ", "NQ"])
+def test_fee_profile_matches_original_decimal_kernel(symbol):
+    execution = StudioBacktestExecutionConfig(
+        feeProfileId="fee_profile.topstepx_index_futures.2026_08_02"
+    )
+    kwargs = dict(entry_price=20000, exit_price=20010)
+    assert SharedOwner()._backtest_fill_commissions(
+        execution, symbol, 2, **kwargs
+    ) == LegacyRunner()._backtest_fill_commissions(execution, symbol, 2, **kwargs)
+
+
+def test_partial_entry_commission_is_allocated_once():
+    actual = exercise(SharedOwner, partial=5, commissionModel="ibkr_default")
+    assert [t["commission"] for t in actual["trades"]] == [1.5, 1.5]
+    assert sum(t["commission"] for t in actual["trades"]) == 3
+
+
+@pytest.mark.parametrize(
+    "primary,fallback,approved,high",
+    [
+        ("MKT", False, False, 98),
+        ("LMT", False, False, 100),
+        ("LMT", False, False, 98),
+        ("LMT", True, True, 98),
+        ("LMT", True, False, 98),
+    ],
+)
+def test_order_runner_retries_limit_touch_and_fallback(
+    monkeypatch, primary, fallback, approved, high
+):
+    from ati_shared_sdk.common.order_runner import planner
+
+    monkeypatch.setattr(
+        planner, "uuid4", lambda: SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
+    )
+    order = {
+        "schemaVersion": "order.v2",
+        "orderSpecId": "exit-1",
+        "exitProtection": {
+            "enabled": True,
+            "tickSize": 0.01,
+            "trigger": {"preExitTicks": 0},
+            "execution": {
+                "primaryOrderType": primary,
+                "maxInitialSlippageTicks": 0.1,
+                "retry": {"maxAttempts": 2, "widenTicksPerAttempt": 0.1},
+                "marketFallback": {"enabled": fallback, "approved": approved},
+            },
+        },
+    }
+    args = dict(
+        order_spec=order,
+        signal={
+            "signalId": "fixed-id",
+            "action": "SELL",
+            "symbol": "AAPL",
+            "positionSide": "LONG",
+            "targetStopPrice": 99,
+        },
+        quantity=3,
+        price=98,
+        bar={"open": 98, "high": high, "low": 97, "close": 98},
+    )
+    result = SharedOwner()._resolve_order_runner_backtest_fill(**args)
+    assert result == LegacyRunner()._resolve_order_runner_backtest_fill(**args)
+    if primary == "MKT":
+        assert result[0] == 98
+    elif not fallback and high == 98:
+        assert result[0] is None
+    elif fallback and approved:
+        assert result[0] == 98 and result[1]["fallbackUsed"]
+
+
+@pytest.mark.parametrize("limit,count,expected", [(1, 0, True), (1, 1, False), (3, 2, True)])
+def test_daily_entry_risk_and_observer_are_not_skipped(limit, count, expected):
+    results = []
+    for cls in (LegacyRunner, SharedOwner):
+        owner = cls()
+        observed = []
+        owner._historical_observer = SimpleNamespace(
+            rule_decision=lambda r, d: observed.append((r, d))
+        )
+        s = state()
+        session = _ReplaySession(cash=100000, point_value=1, equity_peak=100000)
+        session.risk_trade_count_by_day = {"2026-10-16": count}
+        risk = {
+            "rules": {
+                "preEntry": [
+                    {
+                        "ruleId": "daily",
+                        "type": "daily_trade_limit",
+                        "params": {"maxTradesPerDay": limit},
+                    }
+                ]
+            }
+        }
+        result = owner._entry_risk_allows(
+            risk,
+            {"symbol": "AAPL", "action": "BUY", "timestamp": START.isoformat()},
+            s.request,
+            session,
+        )
+        results.append((result, observed))
+    assert results[0] == results[1]
+    assert results[1][0] is expected
+    assert results[1][1]
+
+
+@pytest.mark.parametrize(
+    "side,rule",
+    [
+        ("LONG", {"type": "max_position_age", "params": {"maxSeconds": 60}}),
+        ("SHORT", {"type": "max_unrealized_loss", "params": {"maxLoss": 2}}),
+    ],
+)
+def test_position_risk_decisions_match(side, rule):
+    args = dict(
+        position=_OpenPosition("AAPL", side, 10, START, 100),
+        bar={"timestamp": START + timedelta(minutes=5), "close": 101},
+        point_value=1,
+        timeframe="5m",
+    )
+    risk = {"rules": {"position": [{"ruleId": "position-risk", **rule}]}}
+    assert SharedOwner()._position_risk_exit_decision(
+        risk, **args
+    ) == LegacyRunner()._position_risk_exit_decision(risk, **args)
+
+
+def test_missing_explicit_session_policy_fails_closed():
+    with pytest.raises(AttributeError, match="_historical_policies"):
+        HistoricalEconomicsMixin()._apply_signal(
+            state=state(),
+            signal={"action": "BUY"},
+            bar={"timestamp": START},
+            bar_index=0,
+            fill_price=100,
+            cash=100000,
+            position=None,
+            ee_spec=None,
+            ee_atr=None,
+            point_value=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "frozen_entry_quantities",
+        "frozen_risk_quantity",
+        "size_frozen_position",
+        "frozen_entry_limit_reason",
+        "frozen_short_entry_blocked",
+        "apply_frozen_account_limits",
+    ],
+)
+def test_frozen_guard_code_is_mechanically_identical(name):
+    assert ast.dump(ast.parse(inspect.getsource(getattr(shared, name)))) == ast.dump(
+        ast.parse(inspect.getsource(getattr(legacy_policy, name)))
+    )
+
+
+def test_production_dependency_graph_excludes_cloud_live_and_broker_clients():
+    imports = [
+        n
+        for n in ast.walk(ast.parse(Path(shared.__file__).read_text()))
+        if isinstance(n, (ast.Import, ast.ImportFrom))
+    ]
+    modules = [
+        n.module if isinstance(n, ast.ImportFrom) else a.name
+        for n in imports
+        for a in (n.names if isinstance(n, ast.Import) else [None])
+    ]
+    assert all("strategy_studio_service" not in (n or "") for n in modules)
+    assert all(
+        not any(
+            w in (n or "").split(".")
+            for w in ("broker", "orders", "repository", "deployment", "cloud_common")
+        )
+        for n in modules
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        name
+        for name in HistoricalEconomicsMixin.__dict__
+        if name.startswith("_")
+        and not name.startswith("__")
+        and name != "_historical_trade_record_type"
+    ],
+)
+def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
+    import textwrap
+
+    current = inspect.getsource(getattr(HistoricalEconomicsMixin, name))
+    legacy = inspect.getsource(getattr(LegacyRunner, name))
+    current = current.replace("HistoricalEconomicsMixin.", "StudioBacktestRunner.")
+    current = current.replace("self._historical_trade_record_type(", "StudioBacktestTradeRecord(")
+    current = current.replace(
+        "self._historical_policies.session_policy.runtime_context(",
+        "session_policy.runtime_context(",
+    )
+    current = current.replace(
+        "self._historical_policies.session_policy.entry_time(", "frozen_entry_time("
+    )
+    current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
+
+    if name == "_entry_risk_allows":
+        # This reviewed adapter change binds the existing live EE stop context.
+        # Keep the rest of the legacy AST exact; behavioral coverage lives in
+        # test_pretrade_risk_binding and actual-graph Cloud consumer parity.
+        current = current.replace("        exit_engine_spec: Any = None,\n", "")
+        current = current.replace("        entry_atr: float | None = None,\n", "")
+        start = current.index("        from ati_shared_sdk.common.pretrade_risk import bind_pretrade_risk_rule")
+        end = current.index("        rules = risk_spec.get", start)
+        current = current[:start] + current[end:]
+        current = current.replace(
+            "bind_pretrade_risk_rule(rule, scope=scope, exit_engine_spec=exit_engine_spec)", "rule")
+        current = current.replace("signal=risk_signal", "signal=signal")
+
+    class AdapterImports(ast.NodeTransformer):
+        def visit_ImportFrom(self, node):
+            if node.module in {"research_session_policy", "research_execution_policy"}:
+                return None
+            return node
+
+    assert ast.dump(AdapterImports().visit(ast.parse(textwrap.dedent(current)))) == ast.dump(
+        AdapterImports().visit(ast.parse(textwrap.dedent(legacy)))
+    )
+
+
+def test_neutral_trade_record_retains_original_field_aliases_and_validation():
+    from historical_economics_reference.runner import StudioBacktestTradeRecord
+
+    def fields(cls):
+        return {
+            name: (field.alias, field.annotation, field.is_required(), field.default)
+            for name, field in cls.model_fields.items()
+        }
+
+    assert fields(shared.HistoricalTradeFact) == fields(StudioBacktestTradeRecord)
+    assert shared.HistoricalTradeFact.model_config == StudioBacktestTradeRecord.model_config

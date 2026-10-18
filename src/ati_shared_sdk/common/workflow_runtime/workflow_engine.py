@@ -6471,7 +6471,14 @@ class StrategyStudioWorkflowEngine:
                 if key in data:
                     signal[key] = data.get(key)
             signals = [] if action == "HOLD" else [signal]
-        runtime_signals = list(signals)
+        # Historical research/replay rows remain available to historical
+        # consumers. Only the upstream runtime contract is actionable now;
+        # copying history here promotes every old entry/exit into a new signal.
+        runtime_signals = [
+            normalize_signal(item)
+            for item in _extract_runtime_signal_rows(decision)
+            if str(item.get("action") or item.get("side") or "").upper() not in {"", "HOLD"}
+        ] if runtime_mode in {"research", "replay"} else list(signals)
         ownership_enabled = any(
             candidate.type == "control.conditional_router"
             and isinstance(candidate.config.get("positionRouting"), Mapping)
@@ -6496,7 +6503,9 @@ class StrategyStudioWorkflowEngine:
                     raise RuntimeError(
                         "Routed trade signal is missing required provenance: " + ", ".join(missing) + "."
                     )
-        latest_signal = signals[-1] if signals else None
+        latest_signal = (signals[-1] if signals else None) if runtime_mode == "backtest" else (
+            runtime_signals[-1] if runtime_signals else None
+        )
         summary = {
             "symbol": data.get("symbol"),
             "action": action,

@@ -8,7 +8,10 @@ from decimal import Decimal, InvalidOperation
 import math
 from typing import Any, Mapping, Sequence
 
-from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
+from ati_shared_sdk.common.workflow_timeframes import (
+    normalize_workflow_timeframe_token,
+    workflow_timeframe_seconds,
+)
 
 from .price_distribution import (
     PriceBinningSpec,
@@ -350,7 +353,13 @@ def _datetime(value: Any, *, path: str) -> datetime:
 def _timeframe_seconds(rows: Sequence[Mapping[str, Any]], path: str) -> int:
     if not rows:
         raise PriceDistributionError("volume_profile_input_missing", f"{path} must not be empty.", path=path)
-    timeframes = {str(row.get("timeframe") or row.get("interval") or "").strip() for row in rows}
+    # History rows inherit the workflow token (5m), while streaming rows
+    # retain the cache token (bar_5m). Compare canonical identities rather
+    # than rejecting aliases of the same interval.
+    timeframes = {
+        normalize_workflow_timeframe_token(row.get("timeframe") or row.get("interval"))
+        for row in rows
+    }
     if len(timeframes) != 1:
         raise PriceDistributionError("volume_profile_timeframe_invalid", f"{path} must use one timeframe.", path=path)
     seconds = workflow_timeframe_seconds(next(iter(timeframes)))

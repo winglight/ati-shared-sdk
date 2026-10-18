@@ -78,6 +78,7 @@ def test_required_history_is_typed_prior_sessions(sessions, minimum, bucket, tim
     assert requirement.as_dict()["calendarWindows"] == [{
         "type": "session_time", "sessions": sessions, "minimumComparableSessions": minimum,
         "sessionTimezone": timezone, "bucketMinutes": bucket, "includeCurrent": False,
+        "activeSessionOpen": "09:30", "activeSessionClose": "16:00",
     }]
     assert HistoryRequirement.coerce(requirement.as_dict()) == requirement
 

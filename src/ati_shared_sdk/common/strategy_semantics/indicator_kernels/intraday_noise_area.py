@@ -19,7 +19,7 @@ from .base import (
 from .factory import CallableIndicatorKernel, numeric_series
 
 
-INTRADAY_NOISE_HISTORY_VERSION = "intraday-noise-session-history.v1"
+INTRADAY_NOISE_HISTORY_VERSION = "intraday-noise-session-history.v2"
 
 
 DEFINITION = IndicatorDefinition(
@@ -137,6 +137,8 @@ def _required_history(parameters: Mapping[str, Any]) -> HistoryRequirement:
                 session_timezone=str(parameters["sessionTimezone"]),
                 bucket_minutes=int(parameters["bucketMinutes"]),
                 include_current=False,
+                active_session_open=str(parameters["sessionOpenTime"]),
+                active_session_close=str(parameters["sessionCloseTime"]),
                 minimum_comparable_sessions=int(parameters["minimumPeriods"]),
             ),
         ),

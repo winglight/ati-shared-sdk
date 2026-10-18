@@ -252,3 +252,26 @@ def test_two_comparable_improving_candidates_can_pass_parameter_stability() -> N
     assert parameter["status"] == "improved"
     assert parameter["evidenceStatus"] == "sufficient"
     assert report.verdict == "passed"
+
+@pytest.mark.parametrize('bad', [None, {}, {'expected_slippage': 1, 'fill_prob_30s': 95, 'p_loss': .1},
+    {'expected_slippage': float('nan'), 'fill_prob_30s': .95, 'p_loss': .1}])
+def test_missing_or_invalid_execution_model_is_blocked_without_zero_probability(bad):
+    payload = _simulation_input_set().model_dump(mode='python', by_alias=True)
+    payload['orderEvents'][0]['assetSimulation'] = {'summary': bad}
+    result = run_monte_carlo(analysis_id='missing-model', input_set=MonteCarloInputSet.model_validate(payload),
+                            config=MonteCarloAnalysisConfig())
+    assert result.verdict == 'blocked'
+    assert result.compare_metrics['worstStressFillProbability'] is None
+    assert result.executionStress['status'] == 'not_evaluated'
+    assert result.sample_quality['missingSummaryCount'] + result.sample_quality['invalidSummaryCount'] == 1
+
+
+def test_real_zero_stress_probability_is_preserved_and_default_probability_is_consistent():
+    result = run_monte_carlo(analysis_id='default-probability', input_set=_simulation_input_set(),
+        config=MonteCarloAnalysisConfig(stress={'slippageTicks': [0, 1, 2], 'commissionMultipliers': [1, 1.5, 2],
+            'fillFailureRates': [0, .02, .05], 'latencySeconds': [0, 5, 30]}))
+    assert result.compare_metrics['worstStressFillProbability'] == .8725
+    zero = run_monte_carlo(analysis_id='zero-probability', input_set=_simulation_input_set(),
+        config=MonteCarloAnalysisConfig(stress={'fillFailureRates': [1], 'latencySeconds': [0]}))
+    assert zero.executionStress['worstScenario']['fillProbability'] == 0
+    assert zero.compare_metrics['worstStressFillProbability'] == 0

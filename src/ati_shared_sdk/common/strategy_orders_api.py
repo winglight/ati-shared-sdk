@@ -1,6 +1,7 @@
 """Shared order submission contract and HTTP client for service consumers."""
 from __future__ import annotations
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, fields
 from typing import Any, Awaitable, Callable, Mapping
@@ -216,6 +217,26 @@ class AsyncOrdersClient:
             raise OrdersClientResponseError(502, "Invalid strategy performance response")
         return response
 
+    async def spec_exit_admission_capability(self) -> Mapping[str, Any]:
+        """Read the durable spec-exit schema capability; never apply migrations."""
+        response = await self._request("GET", "/orders", params={
+            "include_spec_exit_capability": "true", "page_size": 1,
+        })
+        capability = response.get("specExitAdmission") if isinstance(response, Mapping) else None
+        if not isinstance(capability, Mapping):
+            raise OrdersClientResponseError(502, "Invalid spec exit admission capability")
+        return capability
+
+    async def get_order_for_spec_exit(self, order_id: int, expected_scope: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Verify expected position scope without placing account data in URLs."""
+        response = await self._request("GET", f"/orders/{int(order_id)}", headers={
+            "X-Spec-Exit-Scope": json.dumps(dict(expected_scope), separators=(",", ":")),
+        })
+        if (not isinstance(response, Mapping) or response.get("scopeVerified") != "spec-exit.v1"
+                or not isinstance(response.get("order"), Mapping)):
+            raise OrdersClientResponseError(502, "Unverified spec exit order scope")
+        return {**response["order"], "scopeVerified": response["scopeVerified"]}
+
     async def list_orders(self, params: Mapping[str, Any]) -> Mapping[str, Any]:
         """Fetch orders from the downstream orders service."""
 
@@ -336,6 +357,7 @@ class AsyncOrdersClient:
         *,
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> Mapping[str, Any]:
         await self._maybe_refresh_base_url(force=False)
         await self._wait_until_ready()
@@ -350,6 +372,7 @@ class AsyncOrdersClient:
                     path,
                     params=params,
                     json=json,
+                    **({"headers": headers} if headers else {}),
                 ),
                 refresh_base_url=lambda: self._maybe_refresh_base_url(force=True),
                 retry_attempts=retry_attempts,
@@ -486,9 +509,10 @@ class AsyncOrdersClient:
         *,
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         client = await self._ensure_client()
-        return await client.request(method, path, params=params, json=json)
+        return await client.request(method, path, params=params, json=json, headers=headers)
 
     async def _probe_ready(self) -> bool:
         if not self._base_url:

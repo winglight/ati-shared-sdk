@@ -606,3 +606,13 @@ def test_retired_complete_generation_packet_requires_replanning(module):
         apply_attachment_governed_prompt('', module, {
             'files': [{'name': 'workflow_spec_contract.json', 'content': '{}'}],
             'attachment_context_hint': 'Read workflow_spec_contract.json.'})
+
+
+def test_short_preparation_plan_uses_its_own_wire_contract_without_v5_rules():
+    prompt = apply_attachment_governed_prompt('', 'agents_strategy_studio_v2_intent', {
+        'latest_user_request':'Prepare the capability plan.',
+        'files':[{'name':'strategy_preparation_plan_contract.json','content':'{}','mime_type':'application/json'}]})
+    assert 'strategy_preparation_plan.v1' in prompt
+    assert 'strategy_intent.v5' not in prompt
+    assert 'strategy_intent_spec_contract.json' not in prompt
+    assert 'server owns node selection' in prompt

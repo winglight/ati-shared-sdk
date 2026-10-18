@@ -142,6 +142,7 @@ def merge_row_aligned_features(
     if len(set(counts.values())) != 1:
         raise RowMergeError("row_merge_row_count_mismatch", f"Input row counts differ: {counts}.")
     primary_rows = normalized[plan.primary_input_alias]
+    projected_fields = frozenset(plan.output_fields)
     previous_key: tuple[Any, ...] | None = None
     seen_keys: set[tuple[Any, ...]] = set()
     result: list[dict[str, Any]] = []
@@ -187,6 +188,15 @@ def merge_row_aligned_features(
             name: value
             for name, value in zip(plan.join_keys, primary_key, strict=True)
         }
+        # Projection must retain the primary causal clock. Otherwise a later
+        # transform infers its period from the wake-up trigger (e.g. 1m) even
+        # though these rows still belong to the primary 5m feature frame.
+        for name in (
+            "timeframe", "interval", "start", "end", "eventTime", "availableAt",
+            "revisionAvailableAt", "is_closed", "isClosed", "decisionTime",
+        ):
+            if name in primary_rows[index] and name not in projected_fields:
+                merged[name] = primary_rows[index][name]
         for alias in (item.alias for item in plan.inputs):
             row = normalized[alias][index]
             for field in input_by_alias[alias].fields:
