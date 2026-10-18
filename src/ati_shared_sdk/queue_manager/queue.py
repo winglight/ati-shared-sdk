@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping
@@ -62,6 +63,23 @@ class TaskQueue:
         self._inflight: dict[str, _InFlight] = {}
         self._dead_letters: list[QueueMessage] = []
         self._lock = asyncio.Lock()
+        self._changes = asyncio.Event()
+        self._observers = set()
+
+    def observe(self, callback):
+        """Observe actual depth/inflight changes; returns an unsubscribe function."""
+        self._observers.add(callback)
+        callback(self)
+        return lambda: self._observers.discard(callback)
+
+    def _changed(self):
+        self._changes.set()
+        self._changes = asyncio.Event()
+        for callback in tuple(self._observers):
+            try:
+                callback(self)
+            except Exception:
+                logging.getLogger(__name__).exception('Queue change observer failed')
 
     @property
     def name(self) -> str:
@@ -98,31 +116,46 @@ class TaskQueue:
             attempts=0,
         )
         await self._queue.put(message)
+        self._changed()
         return message
 
     async def dequeue(self, *, timeout: float | None = None) -> QueueMessage:
         """Retrieve the next message, respecting the visibility timeout."""
 
+        loop = asyncio.get_running_loop()
+        until = None if timeout is None else loop.time() + timeout
         while True:
+            changed = self._changes
             await self.requeue_expired()
+            deadline = min((item.deadline for item in self._inflight.values()), default=None)
+            delay = None if deadline is None else max(0, (deadline-datetime.now(timezone.utc)).total_seconds())
+            if until is not None:
+                remaining = max(0, until-loop.time())
+                delay = remaining if delay is None else min(delay, remaining)
             try:
-                if timeout is None:
-                    message = await self._queue.get()
-                else:
-                    message = await asyncio.wait_for(self._queue.get(), timeout=timeout)
-            except asyncio.TimeoutError as exc:  # pragma: no cover - defensive
-                raise QueueEmpty("queue is empty") from exc
+                message = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                if until is not None and loop.time() >= until:
+                    raise QueueEmpty('queue is empty') from None
+                try:
+                    async with asyncio.timeout(delay):
+                        await changed.wait()
+                except TimeoutError:
+                    pass
+                continue
 
             message.attempts += 1
             retry_policy = self._settings.retry_policy
             if 0 < retry_policy.max_attempts < message.attempts:
                 self._queue.task_done()
                 self._dead_letters.append(message)
+                self._changed()
                 continue
 
             deadline = datetime.now(timezone.utc) + self._settings.visibility_timeout
             async with self._lock:
                 self._inflight[message.id] = _InFlight(message=message, deadline=deadline)
+            self._changed()
             return message
 
     async def ack(self, message_id: str) -> None:
@@ -150,6 +183,7 @@ class TaskQueue:
             if delay > 0:
                 await asyncio.sleep(delay)
             await self._queue.put(message)
+            self._changed()
 
     async def requeue_expired(self) -> list[QueueMessage]:
         """Return messages whose visibility window elapsed and requeue them."""
@@ -166,6 +200,8 @@ class TaskQueue:
                 self._queue.task_done()
                 inflight.completed = True
             await self._queue.put(inflight.message)
+        if expired:
+            self._changed()
         return [item.message for item in expired]
 
     async def requeue_inflight(self) -> None:
@@ -179,7 +215,12 @@ class TaskQueue:
                 self._queue.task_done()
                 inflight.completed = True
             await self._queue.put(inflight.message)
+        if messages:
+            self._changed()
 
     async def _pop_inflight(self, message_id: str) -> _InFlight | None:
         async with self._lock:
-            return self._inflight.pop(message_id, None)
+            result = self._inflight.pop(message_id, None)
+        if result is not None:
+            self._changed()
+        return result
