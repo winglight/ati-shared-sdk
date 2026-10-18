@@ -6,11 +6,11 @@ import ast
 import math
 import statistics
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
-WINDOW_DSL_VERSION = "window_dsl.v1"
+WINDOW_DSL_VERSION = "window_dsl.v2"
 WINDOW_FUNCTIONS = frozenset(
     {
         "shift", "rolling_min", "rolling_max", "rolling_median", "rolling_sum",
@@ -39,6 +39,8 @@ class CompiledExpression:
 class CompiledWindowProgram:
     outputs: Mapping[str, CompiledExpression]
     required_lookback: int
+    output_lookbacks: Mapping[str, int] = field(default_factory=dict)
+    requires_full_history: bool = False
 
 
 _ALLOWED_NODES = (
@@ -58,6 +60,7 @@ def compile_expression(source: str, *, path: str = "expression") -> CompiledExpr
     except SyntaxError as exc:
         raise WindowDslError(str(exc), code="window_expression_syntax", path=path) from exc
     names: set[str] = set()
+    callees = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise WindowDslError(
@@ -65,7 +68,7 @@ def compile_expression(source: str, *, path: str = "expression") -> CompiledExpr
                 code="window_expression_unsupported",
                 path=path,
             )
-        if isinstance(node, ast.Name):
+        if isinstance(node, ast.Name) and id(node) not in callees:
             names.add(node.id)
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in WINDOW_FUNCTIONS:
@@ -92,14 +95,100 @@ def compile_window_program(windows: Mapping[str, Any]) -> CompiledWindowProgram:
     for name, raw in windows.items():
         expression = raw.get("expression") if isinstance(raw, Mapping) else raw
         outputs[str(name)] = compile_expression(str(expression), path=f"windows.{name}")
-    return CompiledWindowProgram(outputs=outputs, required_lookback=max((v.required_lookback for v in outputs.values()), default=0))
+    references = {name: _temporal_references(expr.tree.body) for name, expr in outputs.items()}
+    current = {name: {ref for ref, low, _ in refs if low == 0 and ref in outputs}
+               for name, refs in references.items()}
+    ordered: dict[str, CompiledExpression] = {}
+    pending = set(outputs)
+    while pending:
+        ready = sorted(name for name in pending if not (current[name] & pending))
+        if not ready:
+            name = min(pending)
+            raise WindowDslError(
+                "Current-row window dependencies contain a cycle: " + ", ".join(sorted(pending)),
+                code="window_dependency_cycle", path=f"windows.{name}",
+            )
+        for name in ready:
+            ordered[name] = outputs[name]
+            pending.remove(name)
+    lookbacks: dict[str, int] = {}
+    visiting: set[str] = set()
+    recursive = False
+
+    def history(name: str) -> int:
+        nonlocal recursive
+        if name in lookbacks:
+            return lookbacks[name]
+        if name in visiting:
+            recursive = True
+            return 0
+        visiting.add(name)
+        depth = outputs[name].required_lookback
+        for ref, _, high in references[name]:
+            if ref in outputs:
+                depth = max(depth, high + history(ref))
+        visiting.remove(name)
+        lookbacks[name] = depth
+        return depth
+
+    for name in sorted(outputs):
+        history(name)
+    return CompiledWindowProgram(
+        outputs=ordered, required_lookback=max(lookbacks.values(), default=0),
+        output_lookbacks=lookbacks, requires_full_history=recursive,
+    )
+
+
+def _temporal_references(node: ast.AST, low: int = 0, high: int = 0) -> list[tuple[str, int, int]]:
+    """Value-name references with their minimum/maximum causal row lag.
+
+    Function callees are syntax, whereas identically named values remain data.
+    Runtime literals and parameters take precedence over row/window columns.
+    """
+    if isinstance(node, ast.Name):
+        return [] if node.id in {"parameters", "True", "False", "None", "true", "false", "null"} else [(node.id, low, high)]
+    if isinstance(node, ast.Subscript):
+        offset = _subscript_offset(node.slice)
+        if offset is not None:
+            return _temporal_references(node.value, low - offset, high - offset)
+    if isinstance(node, ast.Call):
+        name = node.func.id
+        if name == "shift" and len(node.args) >= 2:
+            lag = _literal_int(node.args[1], "expression")
+            return _temporal_references(node.args[0], low + lag, high + lag)
+        if name.startswith("rolling_") and len(node.args) >= 2:
+            width = _literal_int(node.args[1], "expression")
+            refs = _temporal_references(node.args[0], low, high + width - 1)
+            for arg in node.args[2:]:
+                refs.extend(_temporal_references(arg, low, high))
+            return refs
+        return [ref for arg in node.args for ref in _temporal_references(arg, low, high)]
+    return [ref for child in ast.iter_child_nodes(node) for ref in _temporal_references(child, low, high)]
+
+
+def expression_required_lookback(
+    expression: CompiledExpression, program: CompiledWindowProgram, *,
+    excluded_names: Sequence[str] = (),
+) -> int:
+    """Raw-history depth including referenced windows, respecting extra scope."""
+    excluded = set(excluded_names)
+    return max([expression.required_lookback, *(
+        high + program.output_lookbacks[name]
+        for name, _, high in _temporal_references(expression.tree.body)
+        if name in program.output_lookbacks and name not in excluded
+    )])
 
 
 def evaluate_window_program(
-    rows: Sequence[Mapping[str, Any]], program: CompiledWindowProgram, *, parameters: Mapping[str, Any] | None = None
+    rows: Sequence[Mapping[str, Any]], program: CompiledWindowProgram, *, parameters: Mapping[str, Any] | None = None,
+    start_index: int = 0,
 ) -> list[dict[str, Any]]:
+    # A versioned state-machine checkpoint carries already evaluated window
+    # history. Re-evaluating that prefix would reset causal recurrences.
+    if not 0 <= start_index <= len(rows):
+        raise ValueError("Window start_index is outside the supplied rows.")
     result = [dict(row) for row in rows]
-    for index in range(len(result)):
+    for index in range(start_index, len(result)):
         for name, expression in program.outputs.items():
             result[index][name] = evaluate_expression(expression, result, index, extra={"parameters": dict(parameters or {})})
     return result
@@ -275,7 +364,10 @@ def _required_lookback(node: ast.AST, path: str) -> int:
         if node.func.id == "shift" and len(node.args) >= 2:
             return _literal_int(node.args[1], path) + _required_lookback(node.args[0], path)
         if node.func.id.startswith("rolling_") and len(node.args) >= 2:
-            return _literal_int(node.args[1], path) - 1 + _required_lookback(node.args[0], path)
+            return max([
+                _literal_int(node.args[1], path) - 1 + _required_lookback(node.args[0], path),
+                *(_required_lookback(arg, path) for arg in node.args[2:]),
+            ])
     return child_lookback
 
 
