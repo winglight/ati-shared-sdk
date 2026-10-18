@@ -155,7 +155,7 @@ def compile_strategy_v3_exit(raw: Mapping[str, Any], *, timeframe: str) -> ExitE
         raise ValueError("Exit execution requires runtimeSpecs.eeSpec.")
     if raw.get("schemaVersion") != "strategy-exit-lifecycle.v3":
         raise ValueError("Exit execution requires strategy-exit-lifecycle.v3.")
-    StrategyExitLifecycleV3.model_validate(raw)
+    StrategyExitLifecycleV3.model_validate(raw, context={"strict_exit_contract": True})
     layers: dict[str, list[dict[str, Any]]] = {"risk": [], "profit": [], "state": []}
     rows = raw.get("rules")
     if not isinstance(rows, list):

@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .feature_frame import normalize_feature_frame, partition_feature_frame
@@ -17,11 +18,16 @@ from .window_dsl import (
     compile_window_program,
     evaluate_expression,
     evaluate_window_program,
+    expression_required_lookback,
+    expression_requires_unbounded_history,
     WINDOW_FUNCTIONS,
+    WINDOW_DSL_VERSION,
+    _PREFIX_VALUE_ERRORS,
 )
 
 
 STATE_MACHINE_VERSION = "feature_state_machine.v1"
+_HISTORY_VALUE_ENCODING = "window_values.v1"
 
 _CONFIG_FIELDS = frozenset(
     {"version", "partitionBy", "orderBy", "evaluation", "parameters", "windows", "stores", "machines", "exports"}
@@ -129,6 +135,7 @@ class CompiledStateMachineProgram:
     machines: tuple[CompiledMachine, ...]
     exports: Mapping[str, CompiledExpression]
     required_lookback: int
+    requires_unbounded_history: bool = False
 
 
 @dataclass
@@ -357,11 +364,29 @@ def compile_state_machine_config(
                 path=path,
             )
     canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    lookback = max([windows.required_lookback, *(item.when.required_lookback for machine in machines for item in machine.transitions)], default=0)
+    lookbacks = [windows.required_lookback]
+    unbounded = windows.requires_unbounded_history and not windows.prefix_outputs
+    for expression in exports.values():
+        unbounded |= expression_requires_unbounded_history(expression)
+        lookbacks.append(expression_required_lookback(expression, windows, excluded_names=("machine", "barIndex")))
+    for machine in machines:
+        scope = (*machine.variables, "machine", "barIndex")
+        for transition in machine.transitions:
+            expressions = [transition.when, *transition.assignments.values()]
+            unbounded |= any(expression_requires_unbounded_history(expr) for expr in expressions)
+            lookbacks.extend(expression_required_lookback(expr, windows, excluded_names=scope) for expr in expressions)
+            for operation in transition.store_ops:
+                for key in ("value", "when"):
+                    expression = operation.get(key)
+                    if isinstance(expression, CompiledExpression):
+                        unbounded |= expression_requires_unbounded_history(expression)
+                        excluded = (*scope, "item") if key == "when" else scope
+                        lookbacks.append(expression_required_lookback(expression, windows, excluded_names=excluded))
+    lookback = max(lookbacks, default=0)
     return CompiledStateMachineProgram(
-        config=dict(config), config_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+        config=dict(config), config_hash=hashlib.sha256((WINDOW_DSL_VERSION + ":" + canonical).encode()).hexdigest(),
         partition_by=tuple(config.get("partitionBy") or ["symbol"]), windows=windows,
-        machines=tuple(machines), exports=exports, required_lookback=lookback,
+        machines=tuple(machines), exports=exports, required_lookback=lookback, requires_unbounded_history=unbounded,
     )
 
 
@@ -384,12 +409,80 @@ def scan_state_machine(
             raise StateMachineError("Checkpoint config hash mismatch; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}")
         if checkpoint.get("lastInputTimestamp") and partition_rows and partition_rows[0].get("timestamp") <= checkpoint["lastInputTimestamp"]:
             raise StateMachineError("Duplicate or out-of-order incremental bar.", code="state_machine_replay_required", path=f"rows.{partition_key}.timestamp")
-        history_rows = [dict(item) for item in checkpoint.get("historyRows") or []]
+        if checkpoint and (checkpoint.get("schemaVersion") != "state_checkpoint.v2" or checkpoint.get("historyValueEncoding") != _HISTORY_VALUE_ENCODING):
+            raise StateMachineError("Checkpoint value encoding mismatch; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}")
+        try:
+            retained = checkpoint.get("historyRows", [])
+            prior_count = int(checkpoint.get("lastInputBarIndex", -1)) + 1
+            expected_count = prior_count if compiled.requires_unbounded_history else min(prior_count, compiled.required_lookback)
+            if not isinstance(retained, list) or len(retained) != expected_count:
+                raise ValueError("Missing or incomplete checkpoint history")
+            history_rows = [
+                {key: _decode_history_value(value) for key, value in item.items()}
+                for item in retained
+            ]
+            if history_rows:
+                normalize_feature_frame(history_rows, partition_by=compiled.partition_by)
+                if any(not set(compiled.windows.outputs).issubset(row) for row in history_rows):
+                    raise ValueError("Missing cached window values")
+                if any("|".join(str(row[key]) for key in compiled.partition_by) != partition_key for row in history_rows):
+                    raise ValueError("Checkpoint history partition mismatch")
+                if history_rows[-1]["timestamp"] != checkpoint.get("lastInputTimestamp"):
+                    raise ValueError("Checkpoint history timestamp mismatch")
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            raise StateMachineError("Invalid checkpoint history values; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.historyRows") from exc
         combined_rows = [*history_rows, *partition_rows]
-        window_rows = evaluate_window_program(combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {})
         input_offset = len(history_rows)
         global_offset = int(checkpoint.get("lastInputBarIndex", -1)) + 1
-        machine_state = _initial_machine_state(compiled.machines, checkpoint.get("machines"))
+        prefix_states = None
+        use_prefix = bool(compiled.windows.prefix_outputs) and not compiled.requires_unbounded_history
+        if use_prefix:
+            try:
+                prefix_states = _decode_history_value(checkpoint["windowPrefixStates"]) if checkpoint else {}
+                if checkpoint:
+                    if set(prefix_states) != set(compiled.windows.prefix_outputs):
+                        raise ValueError("Missing prefix accumulators")
+                    for name, call in compiled.windows.prefix_outputs.items():
+                        state = prefix_states[name]
+                        count, last, values = state["count"], state["lastMatch"], state["values"]
+                        if (set(state) != {"count", "lastMatch", "values"}
+                                or type(count) is not int or not 0 <= count <= global_offset
+                                or (last is None) != (count == 0)
+                                or (last is not None and (type(last) is not int or not count - 1 <= last < global_offset))
+                                or not isinstance(values, list)):
+                            raise ValueError("Invalid prefix accumulator")
+                        occurrence = int(call.args[2].value) if len(call.args) > 2 else 0
+                        expected = min(count, occurrence + 1) if call.func.id == "value_when" else 0
+                        if len(values) != expected:
+                            raise ValueError("Incomplete prefix match values")
+                        for matched in values:
+                            if (not isinstance(matched, dict) or not (
+                                    set(matched) == {"value"}
+                                    or (set(matched) == {"error", "args"}
+                                        and matched["error"] in _PREFIX_VALUE_ERRORS
+                                        and isinstance(matched["args"], tuple)))):
+                                raise ValueError("Invalid prefix match value")
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise StateMachineError("Invalid window prefix checkpoint; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.windowPrefixStates") from exc
+        window_rows = evaluate_window_program(
+            combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {},
+            start_index=input_offset, prefix_states=prefix_states, prior_count=global_offset,
+            enable_prefix_replay=use_prefix,
+        )
+        try:
+            restored_machines = _transform_machine_values(checkpoint["machines"], _decode_history_value) if checkpoint else None
+            if checkpoint:
+                if set(restored_machines) != {machine.machine_id for machine in compiled.machines}:
+                    raise ValueError("Missing checkpoint machines")
+                for machine in compiled.machines:
+                    saved = restored_machines[machine.machine_id]
+                    if not {"state", "stateAgeBars", "sequence", "lastTransitionId"}.issubset(saved):
+                        raise ValueError("Incomplete checkpoint machine state")
+                    if set(saved["variables"]) != set(machine.variables) or set(saved["stores"]) != set(machine.stores):
+                        raise ValueError("Incomplete checkpoint variables or stores")
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            raise StateMachineError("Invalid checkpoint machine values; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.machines") from exc
+        machine_state = _initial_machine_state(compiled.machines, restored_machines)
         for index in range(input_offset, len(window_rows)):
             row = window_rows[index]
             global_index = global_offset + index - input_offset
@@ -430,13 +523,83 @@ def scan_state_machine(
                 output[name] = evaluate_expression(expression, window_rows, index, extra=env)
             all_rows.append(output)
         output_checkpoints[partition_key] = {
-            "schemaVersion": "state_checkpoint.v1", "configHash": compiled.config_hash,
+            "schemaVersion": "state_checkpoint.v2", "configHash": compiled.config_hash,
             "lastInputTimestamp": partition_rows[-1].get("timestamp") if partition_rows else checkpoint.get("lastInputTimestamp"),
             "lastInputBarIndex": int(checkpoint.get("lastInputBarIndex", -1)) + len(partition_rows),
-            "machines": machine_state,
-            "historyRows": combined_rows[-compiled.required_lookback:] if compiled.required_lookback else [],
+            "machines": _transform_machine_values(machine_state, _encode_history_value),
+            "windowDslVersion": WINDOW_DSL_VERSION,
+            "windowRequiresFixedOrigin": compiled.windows.requires_full_history or compiled.requires_unbounded_history,
+            "historyValueEncoding": _HISTORY_VALUE_ENCODING,
+            "historyRows": [
+                {key: _encode_history_value(value) for key, value in row.items()}
+                for row in (window_rows if compiled.requires_unbounded_history else window_rows[-compiled.required_lookback:] if compiled.required_lookback else [])
+            ],
         }
+        if use_prefix:
+            output_checkpoints[partition_key]["windowPrefixStates"] = _encode_history_value(prefix_states)
     return StateMachineScanResult(all_rows, output_checkpoints, traces, compiled.required_lookback)
+
+
+def _transform_machine_values(machines: Mapping[str, Any], transform: Any) -> dict[str, Any]:
+    return {
+        name: {
+            **state,
+            "variables": {key: transform(value) for key, value in state["variables"].items()},
+            "stores": {key: [transform(record) for record in records] for key, records in state["stores"].items()},
+        }
+        for name, state in machines.items()
+    }
+
+
+def _encode_history_value(value: Any) -> Any:
+    """Lossless JSON representation; every container is tagged to avoid collisions.
+
+    DSL tuples and typed mapping keys have distinct comparison/index semantics.
+    Encoding only the checkpoint leaves batch/runtime values unchanged.
+    """
+    if isinstance(value, Decimal):
+        return {"kind": "decimal", "items": [str(value)]}
+    if isinstance(value, tuple):
+        return {"kind": "tuple", "items": [_encode_history_value(item) for item in value]}
+    if isinstance(value, list):
+        return {"kind": "list", "items": [_encode_history_value(item) for item in value]}
+    if isinstance(value, Mapping):
+        return {"kind": "dict", "items": [
+            [_encode_history_value(key), _encode_history_value(item)] for key, item in value.items()
+        ]}
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    raise StateMachineError("Unsupported checkpoint history value type.", code="state_machine_checkpoint_value_invalid", path="historyRows")
+
+
+def _decode_history_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if not isinstance(value, dict) or set(value) != {"kind", "items"} or not isinstance(value["items"], list):
+        raise ValueError("Invalid typed history value")
+    kind, items = value["kind"], value["items"]
+    if kind == "decimal":
+        if len(items) != 1 or not isinstance(items[0], str):
+            raise ValueError("Invalid decimal history value")
+        try:
+            return Decimal(items[0])
+        except InvalidOperation as exc:
+            raise ValueError("Invalid decimal history value") from exc
+    if kind == "tuple":
+        return tuple(_decode_history_value(item) for item in items)
+    if kind == "list":
+        return [_decode_history_value(item) for item in items]
+    if kind == "dict":
+        result = {}
+        for pair in items:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("Invalid typed mapping entry")
+            key, item = map(_decode_history_value, pair)
+            if key in result:
+                raise ValueError("Duplicate typed mapping key")
+            result[key] = item
+        return result
+    raise ValueError("Unknown history value kind")
 
 
 def _initial_machine_state(machines: Sequence[CompiledMachine], existing: Any) -> dict[str, dict[str, Any]]:

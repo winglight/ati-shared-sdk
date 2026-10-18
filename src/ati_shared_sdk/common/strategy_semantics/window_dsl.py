@@ -6,11 +6,11 @@ import ast
 import math
 import statistics
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
-WINDOW_DSL_VERSION = "window_dsl.v1"
+WINDOW_DSL_VERSION = "window_dsl.v4"
 WINDOW_FUNCTIONS = frozenset(
     {
         "shift", "rolling_min", "rolling_max", "rolling_median", "rolling_sum",
@@ -18,6 +18,9 @@ WINDOW_FUNCTIONS = frozenset(
         "cumulative_count", "min", "max", "abs", "round",
     }
 )
+_PREFIX_VALUE_ERRORS = {error.__name__: error for error in (
+    TypeError, ValueError, IndexError, KeyError, OverflowError, ZeroDivisionError,
+)}
 
 
 class WindowDslError(ValueError):
@@ -39,6 +42,10 @@ class CompiledExpression:
 class CompiledWindowProgram:
     outputs: Mapping[str, CompiledExpression]
     required_lookback: int
+    output_lookbacks: Mapping[str, int] = field(default_factory=dict)
+    requires_full_history: bool = False
+    requires_unbounded_history: bool = False
+    prefix_outputs: Mapping[str, ast.Call] = field(default_factory=dict)
 
 
 _ALLOWED_NODES = (
@@ -58,6 +65,7 @@ def compile_expression(source: str, *, path: str = "expression") -> CompiledExpr
     except SyntaxError as exc:
         raise WindowDslError(str(exc), code="window_expression_syntax", path=path) from exc
     names: set[str] = set()
+    callees = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise WindowDslError(
@@ -65,7 +73,7 @@ def compile_expression(source: str, *, path: str = "expression") -> CompiledExpr
                 code="window_expression_unsupported",
                 path=path,
             )
-        if isinstance(node, ast.Name):
+        if isinstance(node, ast.Name) and id(node) not in callees:
             names.add(node.id)
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in WINDOW_FUNCTIONS:
@@ -92,16 +100,207 @@ def compile_window_program(windows: Mapping[str, Any]) -> CompiledWindowProgram:
     for name, raw in windows.items():
         expression = raw.get("expression") if isinstance(raw, Mapping) else raw
         outputs[str(name)] = compile_expression(str(expression), path=f"windows.{name}")
-    return CompiledWindowProgram(outputs=outputs, required_lookback=max((v.required_lookback for v in outputs.values()), default=0))
+    references = {name: _temporal_references(expr.tree.body) for name, expr in outputs.items()}
+    current = {name: {ref for ref, low, _ in refs if low == 0 and ref in outputs}
+               for name, refs in references.items()}
+    ordered: dict[str, CompiledExpression] = {}
+    pending = set(outputs)
+    while pending:
+        ready = sorted(name for name in pending if not (current[name] & pending))
+        if not ready:
+            name = min(pending)
+            raise WindowDslError(
+                "Current-row window dependencies contain a cycle: " + ", ".join(sorted(pending)),
+                code="window_dependency_cycle", path=f"windows.{name}",
+            )
+        for name in ready:
+            ordered[name] = outputs[name]
+            pending.remove(name)
+    lookbacks: dict[str, int] = {}
+    visiting: set[str] = set()
+    recursive = False
+
+    def history(name: str) -> int:
+        nonlocal recursive
+        if name in lookbacks:
+            return lookbacks[name]
+        if name in visiting:
+            recursive = True
+            return 0
+        visiting.add(name)
+        depth = outputs[name].required_lookback
+        for ref, _, high in references[name]:
+            if ref in outputs:
+                depth = max(depth, high + history(ref))
+        visiting.remove(name)
+        lookbacks[name] = depth
+        return depth
+
+    for name in sorted(outputs):
+        history(name)
+    unbounded = any(expression_requires_unbounded_history(expr) for expr in outputs.values())
+    # Only row-scoped, unconditional reducers can discard their raw prefix.
+    # Dynamic occurrences, nested searches and historical cycles retain the
+    # ordinary evaluator: their historical arguments cannot be summarized by
+    # a fixed number of values without changing the language's semantics.
+    prefix_outputs: dict[str, ast.Call] = {}
+    available: set[str] = set()
+    for name, expr in ordered.items():
+        if expression_requires_unbounded_history(expr):
+            call = expr.tree.body
+            if (not isinstance(call, ast.Call)
+                    or call.func.id not in {"bars_since", "value_when", "cumulative_count"}
+                    or any(expression_requires_unbounded_history(
+                        CompiledExpression("", ast.Expression(arg), frozenset(), 0)) for arg in call.args)
+                    or (expr.names & set(outputs)) - available):
+                prefix_outputs.clear()
+                break
+            if call.func.id == "value_when":
+                try:
+                    occurrence = _literal_int(call.args[2], "expression") if len(call.args) > 2 else 0
+                except WindowDslError:
+                    prefix_outputs.clear()
+                    break
+                if len(call.args) not in {2, 3} or not 0 <= occurrence <= 4096:
+                    prefix_outputs.clear()
+                    break
+            elif len(call.args) != 1:
+                prefix_outputs.clear()
+                break
+            prefix_outputs[name] = call
+        available.add(name)
+    if recursive:
+        prefix_outputs.clear()
+    return CompiledWindowProgram(
+        outputs=ordered, required_lookback=max(lookbacks.values(), default=0),
+        output_lookbacks=lookbacks, requires_full_history=recursive or unbounded,
+        requires_unbounded_history=unbounded,
+        prefix_outputs=prefix_outputs,
+    )
+
+
+def _temporal_references(node: ast.AST, low: int = 0, high: int = 0) -> list[tuple[str, int, int]]:
+    """Value-name references with minimum and fixed syntactic row lags.
+
+    Function callees are syntax, whereas identically named values remain data.
+    Runtime literals and parameters take precedence over row/window columns.
+    Prefix searches have no finite maximum lag: their separate unbounded-history
+    flag controls retention, and these integers only account for fixed offsets.
+    """
+    if isinstance(node, ast.Name):
+        return [] if node.id in {"parameters", "True", "False", "None", "true", "false", "null"} else [(node.id, low, high)]
+    if isinstance(node, ast.Subscript):
+        offset = _subscript_offset(node.slice)
+        if offset is not None:
+            return _temporal_references(node.value, low - offset, high - offset)
+    if isinstance(node, ast.Call):
+        name = node.func.id
+        if name == "shift" and len(node.args) >= 2:
+            lag = _literal_int(node.args[1], "expression")
+            return _temporal_references(node.args[0], low + lag, high + lag)
+        if name.startswith("rolling_") and len(node.args) >= 2:
+            width = _literal_int(node.args[1], "expression")
+            refs = _temporal_references(node.args[0], low, high + width - 1)
+            for arg in node.args[2:]:
+                refs.extend(_temporal_references(arg, low, high))
+            return refs
+        if name == "value_when" and len(node.args) >= 3:
+            try:
+                occurrence = _literal_int(node.args[2], "expression")
+            except WindowDslError:
+                occurrence = 0  # Dynamic occurrences may select the current row.
+            if occurrence > 0:
+                # Matching rows are distinct: the nth previous match is at
+                # least n rows old, but sparse matches can be arbitrarily old.
+                refs = _temporal_references(node.args[0], low, high)
+                refs.extend(_temporal_references(node.args[1], low + occurrence, high + occurrence))
+                for arg in node.args[2:]:
+                    refs.extend(_temporal_references(arg, low, high))
+                return refs
+        return [ref for arg in node.args for ref in _temporal_references(arg, low, high)]
+    return [ref for child in ast.iter_child_nodes(node) for ref in _temporal_references(child, low, high)]
+
+
+def expression_requires_unbounded_history(expression: CompiledExpression) -> bool:
+    """Whether exact evaluation can inspect an arbitrarily old input row.
+
+    This is separate from recursive initialization: a fixed-lag recurrence can
+    continue from a bounded evaluated checkpoint, while prefix searches cannot
+    reconstruct missing matches from a fixed-length tail.
+    """
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"value_when", "bars_since", "cumulative_count"}
+        for node in ast.walk(expression.tree)
+    )
+
+
+def expression_required_lookback(
+    expression: CompiledExpression, program: CompiledWindowProgram, *,
+    excluded_names: Sequence[str] = (),
+) -> int:
+    """Finite history component; unbounded searches additionally need the full prefix."""
+    excluded = set(excluded_names)
+    return max([expression.required_lookback, *(
+        high + program.output_lookbacks[name]
+        for name, _, high in _temporal_references(expression.tree.body)
+        if name in program.output_lookbacks and name not in excluded
+    )])
 
 
 def evaluate_window_program(
-    rows: Sequence[Mapping[str, Any]], program: CompiledWindowProgram, *, parameters: Mapping[str, Any] | None = None
+    rows: Sequence[Mapping[str, Any]], program: CompiledWindowProgram, *, parameters: Mapping[str, Any] | None = None,
+    start_index: int = 0,
+    prefix_states: dict[str, Any] | None = None,
+    prior_count: int = 0,
+    enable_prefix_replay: bool = True,
 ) -> list[dict[str, Any]]:
+    # A versioned state-machine checkpoint carries already evaluated window
+    # history. Re-evaluating that prefix would reset causal recurrences.
+    if not 0 <= start_index <= len(rows):
+        raise ValueError("Window start_index is outside the supplied rows.")
     result = [dict(row) for row in rows]
-    for index in range(len(result)):
+    # A standalone batch gets the same reducers as the checkpoint path. A
+    # caller supplying cached rows without accumulator state keeps the legacy
+    # scan rather than silently starting the accumulator at a truncated tail.
+    use_prefix = bool(program.prefix_outputs) and enable_prefix_replay and (
+        prefix_states is not None or start_index == 0)
+    states = prefix_states if prefix_states is not None else {}
+    extra = {"parameters": dict(parameters or {})}
+    for index in range(start_index, len(result)):
         for name, expression in program.outputs.items():
-            result[index][name] = evaluate_expression(expression, result, index, extra={"parameters": dict(parameters or {})})
+            if use_prefix and name in program.prefix_outputs:
+                call = program.prefix_outputs[name]
+                state = states.setdefault(name, {"count": 0, "lastMatch": None, "values": []})
+                position = prior_count + index - start_index
+                if bool(_eval(call.args[0], result, index, extra)):
+                    state["count"] += 1
+                    state["lastMatch"] = position
+                    if call.func.id == "value_when":
+                        occurrence = _literal_int(call.args[2], "expression") if len(call.args) > 2 else 0
+                        # The legacy search evaluates only the selected match.
+                        # Defer an older match's error until it is selected too;
+                        # an invalid current value may never be selected at all.
+                        try:
+                            matched = {"value": _eval(call.args[1], result, index, extra)}
+                        except tuple(_PREFIX_VALUE_ERRORS.values()) as error:
+                            matched = {"error": type(error).__name__, "args": error.args}
+                        state["values"].append(matched)
+                        del state["values"][:max(0, len(state["values"]) - occurrence - 1)]
+                if call.func.id == "bars_since":
+                    value = None if state["lastMatch"] is None else position - state["lastMatch"]
+                elif call.func.id == "cumulative_count":
+                    value = state["count"]
+                else:
+                    occurrence = _literal_int(call.args[2], "expression") if len(call.args) > 2 else 0
+                    matched = state["values"][-1 - occurrence] if len(state["values"]) > occurrence else {"value": None}
+                    if "error" in matched:
+                        raise _PREFIX_VALUE_ERRORS[matched["error"]](*matched["args"])
+                    value = matched["value"]
+                result[index][name] = value
+            else:
+                result[index][name] = evaluate_expression(expression, result, index, extra=extra)
     return result
 
 
@@ -275,7 +474,10 @@ def _required_lookback(node: ast.AST, path: str) -> int:
         if node.func.id == "shift" and len(node.args) >= 2:
             return _literal_int(node.args[1], path) + _required_lookback(node.args[0], path)
         if node.func.id.startswith("rolling_") and len(node.args) >= 2:
-            return _literal_int(node.args[1], path) - 1 + _required_lookback(node.args[0], path)
+            return max([
+                _literal_int(node.args[1], path) - 1 + _required_lookback(node.args[0], path),
+                *(_required_lookback(arg, path) for arg in node.args[2:]),
+            ])
     return child_lookback
 
 
