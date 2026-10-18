@@ -22,7 +22,7 @@ DEFINITION = IndicatorDefinition(
 def _compute(context, inputs, parameters):
     source, volumes = numeric_series(inputs["source"]), numeric_series(inputs["volume"])
     rows = [{**dict(row), "close": source[index], "volume": volumes[index]} for index, row in enumerate(context.rows)]
-    return {"value": session_vwap_series(rows, price_source="close", session_timezone=str(parameters["sessionTimezone"]), reset_time=str(parameters["resetTime"]))}
+    return {"value": session_vwap_series(rows, price_source="close", session_timezone=str(parameters["sessionTimezone"]), reset_time=str(parameters["resetTime"]), state=context.replay_state)}
 
 
 def _validate(inputs, parameters):

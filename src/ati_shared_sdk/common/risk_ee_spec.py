@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
@@ -441,6 +442,78 @@ def resolve_ee_rule_semantic(
     }.get(type_token)
 
 
+def require_executable_ee_rule(
+    rule_type: str,
+    params: Mapping[str, Any],
+    *,
+    rule_id: str,
+    layer: str,
+    expected_semantic: str | None = None,
+) -> str:
+    """Validate every enabled rule before it can silently disappear at execution.
+
+    V3's declared semantic must survive compilation to the legacy type/params
+    representation. Numeric strings remain accepted because V3 canonicalizes
+    decimal values to strings; percentage values are never rescaled.
+    """
+
+    semantic = resolve_ee_rule_semantic(rule_type, params)
+    if semantic is None:
+        raise ValueError(
+            f"EE rule {rule_id}: unsupported or ambiguous type/mode/unit; "
+            "hardStop requires an explicit mode or unit (for example "
+            "mode=fixed_points, unit=points, value=4)."
+        )
+    if expected_semantic is not None and semantic != expected_semantic:
+        raise ValueError(
+            f"EE rule {rule_id}: declared semantic {expected_semantic} "
+            f"does not match executable semantic {semantic}."
+        )
+    expected_layer = _EE_RULES[semantic]["layer"]
+    if expected_layer != layer:
+        raise ValueError(f"EE rule {rule_id}: {semantic} belongs to the {expected_layer} layer.")
+
+    def positive(value: Any, *, fraction: bool = False) -> bool:
+        if isinstance(value, bool):
+            return False
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return math.isfinite(number) and number > 0 and (not fraction or number <= 1)
+
+    positive_key = {
+        "hard_stop.fixed_points": "value",
+        "hard_stop.percent": "value",
+        "hard_stop.atr_multiple": "value",
+        "take_profit.fixed_points": "value",
+        "take_profit.atr_multiple": "value",
+        "take_profit.rr": "rr",
+    }.get(semantic)
+    if positive_key is not None and not positive(params.get(positive_key)):
+        raise ValueError(f"EE rule {rule_id}: {semantic} requires finite positive {positive_key}.")
+    if semantic == "partial_take_profit.rr_ladder":
+        levels = params.get("levels")
+        if not isinstance(levels, (list, tuple)) or not levels:
+            raise ValueError(f"EE rule {rule_id}: partial take profit requires non-empty levels.")
+        seen_rr: set[float] = set()
+        for index, level in enumerate(levels):
+            if (
+                not isinstance(level, Mapping)
+                or not positive(level.get("atRR"))
+                or not positive(level.get("closePercent"), fraction=True)
+            ):
+                raise ValueError(
+                    f"EE rule {rule_id}: levels[{index}] requires finite atRR > 0 "
+                    "and closePercent in (0, 1] (use 0.5/1, not 50/100)."
+                )
+            rr = float(level["atRR"])
+            if rr in seen_rr:
+                raise ValueError(f"EE rule {rule_id}: duplicate atRR {rr} cannot execute twice.")
+            seen_rr.add(rr)
+    return semantic
+
+
 def require_executable_exit_engine_spec(
     spec: ExitEngineSpec,
     *,
@@ -455,11 +528,13 @@ def require_executable_exit_engine_spec(
         *spec.strategy_ee_spec.layers.profit,
         *spec.strategy_ee_spec.layers.state,
     )
-    executable = [
-        rule
-        for rule in rules
-        if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) is not None
-    ]
+    executable = []
+    for rule in rules:
+        if rule.enabled:
+            require_executable_ee_rule(
+                rule.type, rule.params, rule_id=rule.rule_id, layer=rule.layer
+            )
+            executable.append(rule)
     if not executable:
         raise ValueError(
             f"{context} requires at least one enabled executable EE rule; "

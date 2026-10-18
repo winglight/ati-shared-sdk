@@ -12,14 +12,16 @@ from typing import Any
 
 from .computation_contracts import CompiledComputationPlan
 
-_NATIVE_KERNELS = {"ema", "atr", "autocorrelation_common_mean_v1",
+_NATIVE_KERNELS = {"ema", "atr", "session_vwap", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
 def formula_replay_history(tree: ast.AST) -> int:
     """Include both the window and a lag on its result (mean(20)[-1])."""
     history = max((formula_replay_history(child) for child in ast.iter_child_nodes(tree)), default=0)
-    if isinstance(tree, ast.Call) and len(tree.args) == 2 and isinstance(tree.args[1], ast.Constant):
+    if (isinstance(tree, ast.Call) and isinstance(tree.func, ast.Name)
+            and tree.func.id in {"highest", "lowest", "rolling_mean"}
+            and len(tree.args) == 2 and isinstance(tree.args[1], ast.Constant)):
         history += max(int(tree.args[1].value) - 1, 0)
     if (isinstance(tree, ast.Subscript) and isinstance(tree.slice, ast.UnaryOp)
             and isinstance(tree.slice.operand, ast.Constant)):
@@ -48,6 +50,8 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
             # the ordinary batch path. Evaluation stays in the native AST engine.
             for part in ast.walk(item.formula_tree):
                 if isinstance(part, ast.Call):
+                    if isinstance(part.func, ast.Name) and part.func.id in {"min", "max", "abs", "round"}:
+                        continue
                     if (not isinstance(part.func, ast.Name)
                             or part.func.id not in {"highest", "lowest", "rolling_mean"}
                             or len(part.args) != 2 or part.keywords

@@ -95,13 +95,33 @@ if SQLALCHEMY_AVAILABLE:
             return self
 
         async def __aexit__(self, exc_type, exc, tb):
-            if exc_type is None and not self._transaction_finalized:
-                await self._session.commit()
-                self._transaction_finalized = True
-            elif exc_type is not None and not self._transaction_finalized:
-                await self._session.rollback()
-                self._transaction_finalized = True
-            await self._session.close()
+            primary_error = exc
+            try:
+                if not self._transaction_finalized:
+                    if exc_type is None:
+                        try:
+                            await self.commit()
+                        except BaseException as error:
+                            primary_error = error
+                            try:
+                                await self.rollback()
+                            except Exception:
+                                LOGGER.exception("Rollback after failed transaction commit failed")
+                            raise
+                    else:
+                        try:
+                            await self.rollback()
+                        except Exception:
+                            # Keep the original SQL/driver error (or cancellation)
+                            # so an outer transaction owner can classify it.
+                            LOGGER.exception("Rollback after failed transaction failed")
+            finally:
+                try:
+                    await self._session.close()
+                except Exception:
+                    if primary_error is None:
+                        raise
+                    LOGGER.exception("Closing failed transaction session failed")
 
         async def execute(self, sql: str, parameters=None):
             statement = sql
