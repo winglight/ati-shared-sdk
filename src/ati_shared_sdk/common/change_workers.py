@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from .change_signals import RESYNC_TOPIC
+from .event_consumers import transport_failure
 
 
 def notifying_sessions(factory, signals):
@@ -70,7 +71,10 @@ async def run_change_worker(signals, process, *, topics, logger, registry_servic
                     await apply(None if '*' in subjects else subjects)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            if not transport_failure(exc):
+                logger.exception('Change subscription rejected; awaiting explicit restart')
+                return
             logger.exception('Change subscription disconnected; durable replay follows transport recovery')
             await asyncio.sleep(min(30, 0.5 * 2 ** min(failures, 6)))
             failures += 1

@@ -83,3 +83,40 @@ async def test_notification_published_before_wait_is_replayed():
     await signals._sender
     assert await cursor.wait() == [('runtime.resync', '*'), ('options.local', '*')]
     await signals.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_delivery_retains_work_without_timed_retries():
+    from unittest.mock import AsyncMock
+    redis = Redis()
+    redis.xadd = AsyncMock(side_effect=ValueError('wrong stream configuration'))
+    signals = ChangeSignals(redis)
+    signals.notify('options.local', 'alice')
+    await asyncio.wait_for(signals._sender, 1)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    redis.xadd.assert_awaited_once()
+    assert signals._pending == {('options.local', 'alice')}
+    # An actual new commit permits one new delivery attempt, preserving hints.
+    redis.xadd.side_effect = None
+    signals.notify('options.local', 'bob')
+    await asyncio.wait_for(signals._sender, 1)
+    assert redis.xadd.await_count == 3
+    assert not signals._pending
+    await signals.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_pushed_hint_repairs_once_then_blocks_on_same_cursor():
+    redis = Redis()
+    await redis.xadd('changes', {'topic':'initial', 'subject':'*'})
+    signals = ChangeSignals(redis)
+    cursor = await signals.open()
+    await redis.xadd('changes', {'topic':'incomplete'})
+    assert await cursor.wait() == [('runtime.resync', '*')]
+    waiting = asyncio.create_task(cursor.wait())
+    await asyncio.sleep(0)
+    assert not waiting.done() and redis.reads == 2
+    await redis.xadd('changes', {'topic':'options.local', 'subject':'alice'})
+    assert await asyncio.wait_for(waiting, 1) == [('options.local', 'alice')]
+    await signals.close()
