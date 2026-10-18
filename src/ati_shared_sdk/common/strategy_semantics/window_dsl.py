@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-WINDOW_DSL_VERSION = "window_dsl.v2"
+WINDOW_DSL_VERSION = "window_dsl.v3"
 WINDOW_FUNCTIONS = frozenset(
     {
         "shift", "rolling_min", "rolling_max", "rolling_median", "rolling_sum",
@@ -41,6 +41,7 @@ class CompiledWindowProgram:
     required_lookback: int
     output_lookbacks: Mapping[str, int] = field(default_factory=dict)
     requires_full_history: bool = False
+    requires_unbounded_history: bool = False
 
 
 _ALLOWED_NODES = (
@@ -133,17 +134,21 @@ def compile_window_program(windows: Mapping[str, Any]) -> CompiledWindowProgram:
 
     for name in sorted(outputs):
         history(name)
+    unbounded = any(expression_requires_unbounded_history(expr) for expr in outputs.values())
     return CompiledWindowProgram(
         outputs=ordered, required_lookback=max(lookbacks.values(), default=0),
-        output_lookbacks=lookbacks, requires_full_history=recursive,
+        output_lookbacks=lookbacks, requires_full_history=recursive or unbounded,
+        requires_unbounded_history=unbounded,
     )
 
 
 def _temporal_references(node: ast.AST, low: int = 0, high: int = 0) -> list[tuple[str, int, int]]:
-    """Value-name references with their minimum/maximum causal row lag.
+    """Value-name references with minimum and fixed syntactic row lags.
 
     Function callees are syntax, whereas identically named values remain data.
     Runtime literals and parameters take precedence over row/window columns.
+    Prefix searches have no finite maximum lag: their separate unbounded-history
+    flag controls retention, and these integers only account for fixed offsets.
     """
     if isinstance(node, ast.Name):
         return [] if node.id in {"parameters", "True", "False", "None", "true", "false", "null"} else [(node.id, low, high)]
@@ -162,15 +167,43 @@ def _temporal_references(node: ast.AST, low: int = 0, high: int = 0) -> list[tup
             for arg in node.args[2:]:
                 refs.extend(_temporal_references(arg, low, high))
             return refs
+        if name == "value_when" and len(node.args) >= 3:
+            try:
+                occurrence = _literal_int(node.args[2], "expression")
+            except WindowDslError:
+                occurrence = 0  # Dynamic occurrences may select the current row.
+            if occurrence > 0:
+                # Matching rows are distinct: the nth previous match is at
+                # least n rows old, but sparse matches can be arbitrarily old.
+                refs = _temporal_references(node.args[0], low, high)
+                refs.extend(_temporal_references(node.args[1], low + occurrence, high + occurrence))
+                for arg in node.args[2:]:
+                    refs.extend(_temporal_references(arg, low, high))
+                return refs
         return [ref for arg in node.args for ref in _temporal_references(arg, low, high)]
     return [ref for child in ast.iter_child_nodes(node) for ref in _temporal_references(child, low, high)]
+
+
+def expression_requires_unbounded_history(expression: CompiledExpression) -> bool:
+    """Whether exact evaluation can inspect an arbitrarily old input row.
+
+    This is separate from recursive initialization: a fixed-lag recurrence can
+    continue from a bounded evaluated checkpoint, while prefix searches cannot
+    reconstruct missing matches from a fixed-length tail.
+    """
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"value_when", "bars_since", "cumulative_count"}
+        for node in ast.walk(expression.tree)
+    )
 
 
 def expression_required_lookback(
     expression: CompiledExpression, program: CompiledWindowProgram, *,
     excluded_names: Sequence[str] = (),
 ) -> int:
-    """Raw-history depth including referenced windows, respecting extra scope."""
+    """Finite history component; unbounded searches additionally need the full prefix."""
     excluded = set(excluded_names)
     return max([expression.required_lookback, *(
         high + program.output_lookbacks[name]
