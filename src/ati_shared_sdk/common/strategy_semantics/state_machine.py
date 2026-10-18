@@ -17,7 +17,9 @@ from .window_dsl import (
     compile_window_program,
     evaluate_expression,
     evaluate_window_program,
+    expression_required_lookback,
     WINDOW_FUNCTIONS,
+    WINDOW_DSL_VERSION,
 )
 
 
@@ -357,9 +359,23 @@ def compile_state_machine_config(
                 path=path,
             )
     canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    lookback = max([windows.required_lookback, *(item.when.required_lookback for machine in machines for item in machine.transitions)], default=0)
+    lookbacks = [windows.required_lookback]
+    for expression in exports.values():
+        lookbacks.append(expression_required_lookback(expression, windows, excluded_names=("machine", "barIndex")))
+    for machine in machines:
+        scope = (*machine.variables, "machine", "barIndex")
+        for transition in machine.transitions:
+            expressions = [transition.when, *transition.assignments.values()]
+            lookbacks.extend(expression_required_lookback(expr, windows, excluded_names=scope) for expr in expressions)
+            for operation in transition.store_ops:
+                for key in ("value", "when"):
+                    expression = operation.get(key)
+                    if isinstance(expression, CompiledExpression):
+                        excluded = (*scope, "item") if key == "when" else scope
+                        lookbacks.append(expression_required_lookback(expression, windows, excluded_names=excluded))
+    lookback = max(lookbacks, default=0)
     return CompiledStateMachineProgram(
-        config=dict(config), config_hash=hashlib.sha256(canonical.encode()).hexdigest(),
+        config=dict(config), config_hash=hashlib.sha256((WINDOW_DSL_VERSION + ":" + canonical).encode()).hexdigest(),
         partition_by=tuple(config.get("partitionBy") or ["symbol"]), windows=windows,
         machines=tuple(machines), exports=exports, required_lookback=lookback,
     )
@@ -386,8 +402,8 @@ def scan_state_machine(
             raise StateMachineError("Duplicate or out-of-order incremental bar.", code="state_machine_replay_required", path=f"rows.{partition_key}.timestamp")
         history_rows = [dict(item) for item in checkpoint.get("historyRows") or []]
         combined_rows = [*history_rows, *partition_rows]
-        window_rows = evaluate_window_program(combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {})
         input_offset = len(history_rows)
+        window_rows = evaluate_window_program(combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {}, start_index=input_offset)
         global_offset = int(checkpoint.get("lastInputBarIndex", -1)) + 1
         machine_state = _initial_machine_state(compiled.machines, checkpoint.get("machines"))
         for index in range(input_offset, len(window_rows)):
@@ -434,7 +450,9 @@ def scan_state_machine(
             "lastInputTimestamp": partition_rows[-1].get("timestamp") if partition_rows else checkpoint.get("lastInputTimestamp"),
             "lastInputBarIndex": int(checkpoint.get("lastInputBarIndex", -1)) + len(partition_rows),
             "machines": machine_state,
-            "historyRows": combined_rows[-compiled.required_lookback:] if compiled.required_lookback else [],
+            "windowDslVersion": WINDOW_DSL_VERSION,
+            "windowRequiresFixedOrigin": compiled.windows.requires_full_history,
+            "historyRows": window_rows[-compiled.required_lookback:] if compiled.required_lookback else [],
         }
     return StateMachineScanResult(all_rows, output_checkpoints, traces, compiled.required_lookback)
 
