@@ -17,7 +17,10 @@ from ati_shared_sdk.common.exit_protection import (
     ProtectionBar,
     advance_main_protection,
 )
-from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
+from ati_shared_sdk.common.risk_ee_spec import (
+    require_executable_ee_rule,
+    resolve_ee_rule_semantic,
+)
 from ati_shared_sdk.common.schemas.strategy_spec import EERuleSpec, ExitEngineSpec
 
 SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
@@ -390,6 +393,14 @@ class EEDecision(BaseModel):
 def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapshot) -> EEDecision:
     if spec.strategy_ee_spec is None:
         return _decision(spec, context, "NO_ACTION", "none", None, 0, "strategy_ee_missing")
+    # Direct consumers may supply a V2 spec or mutate params after validation.
+    # Reject invalid enabled rules before changing position state or taking an action.
+    layers = spec.strategy_ee_spec.layers
+    for rule in (*layers.risk, *layers.profit, *layers.state):
+        if rule.enabled:
+            require_executable_ee_rule(
+                rule.type, rule.params, rule_id=rule.rule_id, layer=rule.layer
+            )
     # Freeze the initialization observation once. Recovered active positions
     # must carry this value; a later quote may not reconstruct entry volatility.
     if context.state == "NEW" and context.risk.initial_atr is None and market.atr is not None and math.isfinite(market.atr) and market.atr > 0:
@@ -655,7 +666,7 @@ def _evaluate_state_rule(spec: ExitEngineSpec, context: EEContext, market: EEMar
             75,
             "reverse_signal",
             target_price=market.price,
-            close_percent=50,
+            close_percent=0.5,
             extra_explanation={
                 "policy": policy,
                 "signalAction": market.signal_action,

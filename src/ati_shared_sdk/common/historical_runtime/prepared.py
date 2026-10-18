@@ -393,6 +393,19 @@ class _PreparedOwner(
         return risk
 
     def _try_compute_fast_signals(self, *args, **kwargs):
+        if getattr(self, "feature_replay", None) is not None:
+            kwargs.update(feature_checkpoint_replay=self.feature_replay,
+                          computation_replay_states=self.computation_states)
+            # Economics still receives the complete causal warmup. The graph
+            # receives only unconsumed source rows, with native recursive state.
+            workflow, bars, request, market = args
+            if self.feature_source_offset:
+                market = SimpleNamespace(**vars(market))
+                market.bars_by_subscription = {
+                    key: values[self.feature_source_offset:]
+                    for key, values in market.bars_by_subscription.items()
+                }
+                args = (workflow, bars, request, market)
         signals = self._try_compute_full_workflow_signal_rows(*args, **kwargs)
         for signal in signals:
             if not isinstance(signal, Mapping):
@@ -445,6 +458,7 @@ def run_prepared(
     selected_at,
     expected_manifest,
     cancellation=None,
+    feature_checkpoint=None,
 ):
     """Run frozen data synchronously in a dedicated thread; return JSON-safe facts."""
     from .models import HistoricalExecutionConfig
@@ -621,6 +635,44 @@ def run_prepared(
         lambda state, **kw: "Prepared replay",
     )
     owner = _PreparedOwner(request, workflow, policies, state, cancellation)
+    from ati_shared_sdk.common.workflow_runtime.feature_checkpoint_replay import (
+        FeatureCheckpointReplay, supports_native_computation_replay,
+    )
+    from ati_shared_sdk.common.strategy_semantics.state_machine import compile_state_machine_config
+    owner.feature_replay = None
+    owner.feature_source_offset = 0
+    owner.computation_states = {}
+    feature_identity = None
+    feature_replay_status = "unsupported"
+    if (supports_native_computation_replay(workflow)
+            and all(not compile_state_machine_config(node.config).requires_unbounded_history
+                    for node in workflow.nodes if node.type == "feature.state_machine")):
+        feature_identity = _feature_identity(workflow, execution, instrument, all_bars[0])
+        owner.feature_replay = FeatureCheckpointReplay(workflow, feature_identity)
+        feature_replay_status = "rebuilt"
+        if feature_checkpoint is not None:
+            try:
+                count = feature_checkpoint["sourceCount"]
+                if (feature_checkpoint.get("schemaVersion") != "prepared-feature-prefix.v1"
+                        or feature_checkpoint.get("identity") != feature_identity
+                        or type(count) is not int or not 0 < count <= len(warmup)
+                        or feature_checkpoint.get("sourceHash") != _feature_source_hash(all_bars[:count])):
+                    raise ValueError("feature_prefix_changed")
+                owner.computation_states = owner.feature_replay.restore_state(feature_checkpoint["state"])
+                # This source is single-asset and all bars must have passed the
+                # computation owner. Never skip unchecked or score-window rows.
+                if (not owner.computation_states
+                        or any(saved.get("last_time") != all_bars[count - 1]["timestamp"]
+                               for saved in owner.computation_states.values())):
+                    raise ValueError("feature_prefix_clock_mismatch")
+                owner.feature_source_offset = count
+                feature_replay_status = "restored"
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+                # Derived state is an optional accelerator. Rebuild at the same
+                # immutable origin when source, kernel, plan or encoding changes.
+                owner.feature_replay = FeatureCheckpointReplay(workflow, feature_identity)
+                owner.computation_states = {}
+                feature_replay_status = "invalidated"
     market = SimpleNamespace(
         primary_bars=ExecutionBars(score, history_context=all_bars),
         primary_symbol=symbol,
@@ -655,6 +707,14 @@ def run_prepared(
         "closedLotCount": len(state.trades),
         "manifest": dict(expected_manifest),
     }
+    output["featureReplay"] = {"status": feature_replay_status,
+                              "reusedSourceRows": owner.feature_source_offset}
+    if owner.feature_replay is not None:
+        output["featureCheckpoint"] = {
+            "schemaVersion": "prepared-feature-prefix.v1", "identity": feature_identity,
+            "sourceCount": len(all_bars), "sourceHash": _feature_source_hash(all_bars),
+            "state": owner.feature_replay.export_state(owner.computation_states),
+        }
 
     return json.loads(
         json.dumps(
@@ -663,3 +723,23 @@ def run_prepared(
             default=lambda value: value.isoformat() if isinstance(value, datetime) else str(value),
         )
     )
+
+
+def _feature_identity(workflow, execution, instrument, origin):
+    value = {
+        "workflow": workflow.model_dump(mode="json", by_alias=True), "execution": execution,
+        "instrument": {key: instrument.get(key) for key in (
+            "instrumentId", "symbol", "assetClass", "currency", "pointValue", "tickSize", "contract")},
+        "origin": origin["timestamp"], "engineDigest": engine_digest(),
+    }
+    # Session bounds belong to economics, not the continuous feature source.
+    value["execution"] = {key: item for key, item in execution.items() if key != "noOvernightSessionWindows"}
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode()).hexdigest()
+
+
+def _feature_source_hash(rows):
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(json.dumps(row, sort_keys=True, default=str, separators=(",", ":")).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()

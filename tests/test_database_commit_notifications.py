@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 from contextlib import asynccontextmanager
 
@@ -38,7 +39,22 @@ async def test_failed_commit_never_publishes_and_always_releases_connection():
     with pytest.raises(RuntimeError, match='refused'):
         async with AsyncSession(transaction) as session:
             session.after_commit(lambda: transaction.operations.append('notification'))
-    assert transaction.operations == ['commit', 'close']
+    assert transaction.operations == ['commit', 'rollback', 'close']
+    assert session._commit_callbacks == []
+
+
+@pytest.mark.asyncio
+async def test_notification_cancellation_does_not_rollback_a_committed_transaction():
+    transaction = Transaction()
+    async def notify():
+        transaction.operations.append('notification')
+        raise asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        async with AsyncSession(transaction) as session:
+            session.after_commit(notify)
+    assert transaction.operations == ['commit', 'notification', 'close']
+    assert session._transaction_finalized
+    assert session._commit_callbacks == []
 
 
 @pytest.mark.asyncio
