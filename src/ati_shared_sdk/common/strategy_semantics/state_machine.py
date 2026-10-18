@@ -22,6 +22,7 @@ from .window_dsl import (
     expression_requires_unbounded_history,
     WINDOW_FUNCTIONS,
     WINDOW_DSL_VERSION,
+    _PREFIX_VALUE_ERRORS,
 )
 
 
@@ -364,7 +365,7 @@ def compile_state_machine_config(
             )
     canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     lookbacks = [windows.required_lookback]
-    unbounded = windows.requires_unbounded_history
+    unbounded = windows.requires_unbounded_history and not windows.prefix_outputs
     for expression in exports.values():
         unbounded |= expression_requires_unbounded_history(expression)
         lookbacks.append(expression_required_lookback(expression, windows, excluded_names=("machine", "barIndex")))
@@ -432,8 +433,42 @@ def scan_state_machine(
             raise StateMachineError("Invalid checkpoint history values; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.historyRows") from exc
         combined_rows = [*history_rows, *partition_rows]
         input_offset = len(history_rows)
-        window_rows = evaluate_window_program(combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {}, start_index=input_offset)
         global_offset = int(checkpoint.get("lastInputBarIndex", -1)) + 1
+        prefix_states = None
+        use_prefix = bool(compiled.windows.prefix_outputs) and not compiled.requires_unbounded_history
+        if use_prefix:
+            try:
+                prefix_states = _decode_history_value(checkpoint["windowPrefixStates"]) if checkpoint else {}
+                if checkpoint:
+                    if set(prefix_states) != set(compiled.windows.prefix_outputs):
+                        raise ValueError("Missing prefix accumulators")
+                    for name, call in compiled.windows.prefix_outputs.items():
+                        state = prefix_states[name]
+                        count, last, values = state["count"], state["lastMatch"], state["values"]
+                        if (set(state) != {"count", "lastMatch", "values"}
+                                or type(count) is not int or not 0 <= count <= global_offset
+                                or (last is None) != (count == 0)
+                                or (last is not None and (type(last) is not int or not count - 1 <= last < global_offset))
+                                or not isinstance(values, list)):
+                            raise ValueError("Invalid prefix accumulator")
+                        occurrence = int(call.args[2].value) if len(call.args) > 2 else 0
+                        expected = min(count, occurrence + 1) if call.func.id == "value_when" else 0
+                        if len(values) != expected:
+                            raise ValueError("Incomplete prefix match values")
+                        for matched in values:
+                            if (not isinstance(matched, dict) or not (
+                                    set(matched) == {"value"}
+                                    or (set(matched) == {"error", "args"}
+                                        and matched["error"] in _PREFIX_VALUE_ERRORS
+                                        and isinstance(matched["args"], tuple)))):
+                                raise ValueError("Invalid prefix match value")
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise StateMachineError("Invalid window prefix checkpoint; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.windowPrefixStates") from exc
+        window_rows = evaluate_window_program(
+            combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {},
+            start_index=input_offset, prefix_states=prefix_states, prior_count=global_offset,
+            enable_prefix_replay=use_prefix,
+        )
         try:
             restored_machines = _transform_machine_values(checkpoint["machines"], _decode_history_value) if checkpoint else None
             if checkpoint:
@@ -500,6 +535,8 @@ def scan_state_machine(
                 for row in (window_rows if compiled.requires_unbounded_history else window_rows[-compiled.required_lookback:] if compiled.required_lookback else [])
             ],
         }
+        if use_prefix:
+            output_checkpoints[partition_key]["windowPrefixStates"] = _encode_history_value(prefix_states)
     return StateMachineScanResult(all_rows, output_checkpoints, traces, compiled.required_lookback)
 
 

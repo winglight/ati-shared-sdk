@@ -14,7 +14,13 @@ from .portfolio_risk import (
     RiskSubjectScope,
     migrate_legacy_runtime_risk_rule,
 )
-from .risk_ee_spec import get_strategy_risk_rule_registry, resolve_ee_rule_semantic, get_ee_requirement_materialization_contract
+from .risk_ee_spec import (
+    get_ee_requirement_materialization_contract,
+    get_ee_rule_registry,
+    get_strategy_risk_rule_registry,
+    require_executable_ee_rule,
+    resolve_ee_rule_semantic,
+)
 from .schemas.unified_runtime import (
     UnifiedRuntimeContractError,
     UnifiedRuntimeModel,
@@ -337,7 +343,22 @@ class StrategyExitRuleV3(UnifiedRuntimeModel):
         return normalized
 
     @model_validator(mode="after")
-    def _validate_registered_params(self) -> "StrategyExitRuleV3":
+    def _validate_registered_params(self, info: ValidationInfo) -> "StrategyExitRuleV3":
+        # Ownership previews must still represent historical, non-executable
+        # parameter shapes. Native save/execution boundaries opt into the full
+        # contract, just as they do for strict_risk_contract.
+        if (
+            self.enabled
+            and isinstance(info.context, Mapping)
+            and info.context.get("strict_exit_contract")
+        ):
+            registered = get_ee_rule_registry().get(self.semantic)
+            if registered is None:
+                raise UnifiedRuntimeContractError(f"Unsupported Strategy v3 Exit semantic: {self.semantic}.")
+            require_executable_ee_rule(
+                registered["type"], self.trigger_params, rule_id=self.rule_id,
+                layer=self.layer, expected_semantic=self.semantic,
+            )
         contract = get_ee_requirement_materialization_contract()["staticRuleContracts"].get(self.semantic, {})
         supported = contract.get("supportedParams")
         if supported is not None:
@@ -1218,7 +1239,9 @@ def validate_strategy_v3_specs(
             risk_spec,
             context={"strict_risk_contract": strict_risk_contract},
         ),
-        exitLifecycle=StrategyExitLifecycleV3.model_validate(ee_spec),
+        exitLifecycle=StrategyExitLifecycleV3.model_validate(
+            ee_spec, context={"strict_exit_contract": True},
+        ),
     )
 
 

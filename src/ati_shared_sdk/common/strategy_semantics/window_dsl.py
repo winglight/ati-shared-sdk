@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-WINDOW_DSL_VERSION = "window_dsl.v3"
+WINDOW_DSL_VERSION = "window_dsl.v4"
 WINDOW_FUNCTIONS = frozenset(
     {
         "shift", "rolling_min", "rolling_max", "rolling_median", "rolling_sum",
@@ -18,6 +18,9 @@ WINDOW_FUNCTIONS = frozenset(
         "cumulative_count", "min", "max", "abs", "round",
     }
 )
+_PREFIX_VALUE_ERRORS = {error.__name__: error for error in (
+    TypeError, ValueError, IndexError, KeyError, OverflowError, ZeroDivisionError,
+)}
 
 
 class WindowDslError(ValueError):
@@ -42,6 +45,7 @@ class CompiledWindowProgram:
     output_lookbacks: Mapping[str, int] = field(default_factory=dict)
     requires_full_history: bool = False
     requires_unbounded_history: bool = False
+    prefix_outputs: Mapping[str, ast.Call] = field(default_factory=dict)
 
 
 _ALLOWED_NODES = (
@@ -135,10 +139,43 @@ def compile_window_program(windows: Mapping[str, Any]) -> CompiledWindowProgram:
     for name in sorted(outputs):
         history(name)
     unbounded = any(expression_requires_unbounded_history(expr) for expr in outputs.values())
+    # Only row-scoped, unconditional reducers can discard their raw prefix.
+    # Dynamic occurrences, nested searches and historical cycles retain the
+    # ordinary evaluator: their historical arguments cannot be summarized by
+    # a fixed number of values without changing the language's semantics.
+    prefix_outputs: dict[str, ast.Call] = {}
+    available: set[str] = set()
+    for name, expr in ordered.items():
+        if expression_requires_unbounded_history(expr):
+            call = expr.tree.body
+            if (not isinstance(call, ast.Call)
+                    or call.func.id not in {"bars_since", "value_when", "cumulative_count"}
+                    or any(expression_requires_unbounded_history(
+                        CompiledExpression("", ast.Expression(arg), frozenset(), 0)) for arg in call.args)
+                    or (expr.names & set(outputs)) - available):
+                prefix_outputs.clear()
+                break
+            if call.func.id == "value_when":
+                try:
+                    occurrence = _literal_int(call.args[2], "expression") if len(call.args) > 2 else 0
+                except WindowDslError:
+                    prefix_outputs.clear()
+                    break
+                if len(call.args) not in {2, 3} or not 0 <= occurrence <= 4096:
+                    prefix_outputs.clear()
+                    break
+            elif len(call.args) != 1:
+                prefix_outputs.clear()
+                break
+            prefix_outputs[name] = call
+        available.add(name)
+    if recursive:
+        prefix_outputs.clear()
     return CompiledWindowProgram(
         outputs=ordered, required_lookback=max(lookbacks.values(), default=0),
         output_lookbacks=lookbacks, requires_full_history=recursive or unbounded,
         requires_unbounded_history=unbounded,
+        prefix_outputs=prefix_outputs,
     )
 
 
@@ -215,15 +252,55 @@ def expression_required_lookback(
 def evaluate_window_program(
     rows: Sequence[Mapping[str, Any]], program: CompiledWindowProgram, *, parameters: Mapping[str, Any] | None = None,
     start_index: int = 0,
+    prefix_states: dict[str, Any] | None = None,
+    prior_count: int = 0,
+    enable_prefix_replay: bool = True,
 ) -> list[dict[str, Any]]:
     # A versioned state-machine checkpoint carries already evaluated window
     # history. Re-evaluating that prefix would reset causal recurrences.
     if not 0 <= start_index <= len(rows):
         raise ValueError("Window start_index is outside the supplied rows.")
     result = [dict(row) for row in rows]
+    # A standalone batch gets the same reducers as the checkpoint path. A
+    # caller supplying cached rows without accumulator state keeps the legacy
+    # scan rather than silently starting the accumulator at a truncated tail.
+    use_prefix = bool(program.prefix_outputs) and enable_prefix_replay and (
+        prefix_states is not None or start_index == 0)
+    states = prefix_states if prefix_states is not None else {}
+    extra = {"parameters": dict(parameters or {})}
     for index in range(start_index, len(result)):
         for name, expression in program.outputs.items():
-            result[index][name] = evaluate_expression(expression, result, index, extra={"parameters": dict(parameters or {})})
+            if use_prefix and name in program.prefix_outputs:
+                call = program.prefix_outputs[name]
+                state = states.setdefault(name, {"count": 0, "lastMatch": None, "values": []})
+                position = prior_count + index - start_index
+                if bool(_eval(call.args[0], result, index, extra)):
+                    state["count"] += 1
+                    state["lastMatch"] = position
+                    if call.func.id == "value_when":
+                        occurrence = _literal_int(call.args[2], "expression") if len(call.args) > 2 else 0
+                        # The legacy search evaluates only the selected match.
+                        # Defer an older match's error until it is selected too;
+                        # an invalid current value may never be selected at all.
+                        try:
+                            matched = {"value": _eval(call.args[1], result, index, extra)}
+                        except tuple(_PREFIX_VALUE_ERRORS.values()) as error:
+                            matched = {"error": type(error).__name__, "args": error.args}
+                        state["values"].append(matched)
+                        del state["values"][:max(0, len(state["values"]) - occurrence - 1)]
+                if call.func.id == "bars_since":
+                    value = None if state["lastMatch"] is None else position - state["lastMatch"]
+                elif call.func.id == "cumulative_count":
+                    value = state["count"]
+                else:
+                    occurrence = _literal_int(call.args[2], "expression") if len(call.args) > 2 else 0
+                    matched = state["values"][-1 - occurrence] if len(state["values"]) > occurrence else {"value": None}
+                    if "error" in matched:
+                        raise _PREFIX_VALUE_ERRORS[matched["error"]](*matched["args"])
+                    value = matched["value"]
+                result[index][name] = value
+            else:
+                result[index][name] = evaluate_expression(expression, result, index, extra=extra)
     return result
 
 

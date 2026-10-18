@@ -38,7 +38,8 @@ class HistoricalWorkflowSignalsMixin:
                 run_workflow(
                     workflow,
                     inputs=inputs,
-                    **({"primary_bars": bars} if feature_checkpoint_replay is not None else {}),
+                    **({"primary_bars": bars, "source_identity": feature_checkpoint_replay.source_identity}
+                       if feature_checkpoint_replay is not None else {}),
                     variables={
                         **request.parameters.workflow_variables,
                         "runtimeMode": "backtest",

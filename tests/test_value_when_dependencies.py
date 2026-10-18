@@ -143,7 +143,7 @@ def test_nested_historical_selection_and_offsets_remain_causal(source):
 def test_all_prefix_search_functions_have_exact_sparse_batch_checkpoint_parity(source, expected):
     compiled = compile_state_machine_config(_config({"answer": source}, {"result": "answer"}))
     assert compiled.windows.requires_unbounded_history
-    assert compiled.requires_unbounded_history
+    assert not compiled.requires_unbounded_history
     full = scan_state_machine(_rows(), compiled)
     assert [row["result"] for row in full.feature_rows] == expected
     outputs, traces, checkpoint = _chunks(_rows(), compiled)

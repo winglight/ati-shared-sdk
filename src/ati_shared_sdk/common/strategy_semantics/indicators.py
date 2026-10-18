@@ -247,6 +247,7 @@ def session_vwap_series(
     price_source: str,
     session_timezone: str,
     reset_time: str,
+    state: dict[str, Any] | None = None,
 ) -> list[float | None]:
     try:
         timezone = ZoneInfo(session_timezone)
@@ -260,9 +261,13 @@ def session_vwap_series(
         raise ValueError("resetTime must use local wall-clock `HH:MM:SS`.")
 
     result: list[float | None] = []
-    active_session: object | None = None
-    cumulative_price_volume = 0.0
-    cumulative_volume = 0.0
+    checkpoint = state if state is not None else {}
+    identity = [price_source, session_timezone, reset_time]
+    if checkpoint.setdefault("identity", identity) != identity:
+        raise ValueError("session_vwap checkpoint parameters changed.")
+    active_session = checkpoint.get("session")
+    cumulative_price_volume = checkpoint.get("priceVolume", 0.0)
+    cumulative_volume = checkpoint.get("volume", 0.0)
     for row in rows:
         timestamp = parse_timestamp(row.get("timestamp") or row.get("time") or row.get("end") or row.get("start"))
         if timestamp is None:
@@ -271,8 +276,9 @@ def session_vwap_series(
         session_date = local_timestamp.date()
         if local_timestamp.time().replace(tzinfo=None) < parsed_reset_time:
             session_date -= timedelta(days=1)
-        if session_date != active_session:
-            active_session = session_date
+        session_key = session_date.isoformat()
+        if session_key != active_session:
+            active_session = session_key
             cumulative_price_volume = 0.0
             cumulative_volume = 0.0
         volume = _number(row.get("volume"))
@@ -285,6 +291,8 @@ def session_vwap_series(
             cumulative_price_volume += price * volume
             cumulative_volume += volume
         result.append(cumulative_price_volume / cumulative_volume if cumulative_volume > 0 else None)
+    if state is not None:
+        state.update(session=active_session, priceVolume=cumulative_price_volume, volume=cumulative_volume)
     return result
 
 
