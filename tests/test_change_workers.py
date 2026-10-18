@@ -86,3 +86,13 @@ async def test_worker_blocks_between_relevant_events_and_resyncs_without_retryin
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fail_at', ['open', 'wait'])
+async def test_source_business_rejection_never_reconnects_or_replays(fail_at):
+    signals, process = Signals(), AsyncMock()
+    setattr(signals, fail_at, AsyncMock(side_effect=ValueError('invalid stream configuration')))
+    await asyncio.wait_for(run_change_worker(signals, process, topics={'command'}, logger=Mock()), 1)
+    getattr(signals, fail_at).assert_awaited_once()
+    assert process.await_count == (1 if fail_at == 'wait' else 0)

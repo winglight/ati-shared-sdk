@@ -15,6 +15,8 @@ trimmed hint (or the initial empty stream) cannot prove which scope changed.
 import asyncio
 import logging
 
+from .event_consumers import transport_failure
+
 LOGGER = logging.getLogger(__name__)
 RESYNC_TOPIC = 'runtime.resync'
 
@@ -48,8 +50,11 @@ class ChangeSignals:
             except asyncio.CancelledError:
                 self._pending.add(hint)
                 raise
-            except Exception:
+            except Exception as exc:
                 self._pending.add(hint)
+                if not transport_failure(exc):
+                    LOGGER.exception('Committed change delivery rejected; retaining hints until the next source change')
+                    return
                 LOGGER.warning('Committed change delivery awaiting transport recovery', exc_info=True)
                 await asyncio.sleep(min(30, 0.5 * 2 ** min(failures, 6)))
                 failures += 1
@@ -79,8 +84,17 @@ class ChangeCursor:
         for _, entries in pages:
             for position, fields in entries:
                 self.position = position
-                fields = {self._text(k): self._text(v) for k, v in fields.items()}
-                hints.append((fields['topic'], fields['subject']))
+                try:
+                    fields = {self._text(k): self._text(v) for k, v in fields.items()}
+                    topic, subject = fields.get('topic'), fields.get('subject')
+                    if not isinstance(topic, str) or not topic or not isinstance(subject, str) or not subject:
+                        raise ValueError('Invalid change scope')
+                except (ValueError, TypeError, AttributeError):
+                    # Repair once for this pushed entry; keep the same cursor so
+                    # malformed source data cannot create a reconnect/replay loop.
+                    hints.append((RESYNC_TOPIC, '*'))
+                    continue
+                hints.append((topic, subject))
         if hints:
             # A slow consumer may have lost the only hint for its topic or
             # subject when the shared stream was trimmed. Merely filtering
