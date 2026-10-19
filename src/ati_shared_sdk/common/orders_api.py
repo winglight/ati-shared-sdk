@@ -7,7 +7,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +22,7 @@ __all__ = [
     "OrderExecutionResultPayload",
     "OrderRecordPayload",
     "OrderListResponse",
+    "AccountOrderHistoryScope",
     "OrderSyncResponse",
     "OrderServiceClient",
     "OrderServiceError",
@@ -127,6 +128,17 @@ class OrderCommandResponse(BaseModel):
     )
 
 
+class AccountOrderHistoryScope(BaseModel):
+    """Receipt proving that an order query applied an exact verified account."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    schemaVersion: Literal["account-order-history.v1"]
+    adapter_id: str = Field(min_length=1)
+    broker_account_id: str = Field(min_length=1)
+    account_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class OrderListResponse(BaseModel):
     """Response payload structure for the order listing endpoint."""
 
@@ -140,6 +152,9 @@ class OrderListResponse(BaseModel):
     page: int = Field(..., ge=1, description="Current page number")
     page_size: int = Field(..., ge=1, description="Configured page size")
     has_next: bool = Field(..., description="Whether more records are available")
+    account_scope: AccountOrderHistoryScope | None = Field(
+        default=None, description="Exact verified account filter receipt, when requested",
+    )
 
 
 class OrderSyncResponse(BaseModel):
