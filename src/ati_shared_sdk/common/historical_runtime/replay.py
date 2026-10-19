@@ -27,7 +27,7 @@ from ati_shared_sdk.common.order_lifecycle import (
 )
 from ati_shared_sdk.common.prop_evaluation import (
     AccountRuleState,
-    historical_account_limit_fill_price,
+    historical_account_limit_fill,
     historical_position_equity_observation,
 )
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
@@ -634,7 +634,7 @@ async def replay_history_batch(
                     else session.account_rule_state.session_start_balance
                     - abs(session.account_rule_state.daily_loss_amount or 0.0)
                 )
-                liquidation_price = historical_account_limit_fill_price(
+                liquidation_fill = historical_account_limit_fill(
                     cash=cash,
                     entry_price=position.entry_price,
                     side=position.side,
@@ -642,12 +642,14 @@ async def replay_history_batch(
                     point_value=point_value,
                     trigger_equity=trigger_equity,
                     bar=bar,
+                    symbol=position.symbol,
                 )
                 position, cash = self._close_position(
                     state=state,
                     position=position,
                     bar=bar,
-                    price=liquidation_price,
+                    price=liquidation_fill.price,
+                    protection_fill=liquidation_fill,
                     cash=cash,
                     point_value=point_value,
                     reason=intrabar_transition.action,
@@ -1010,7 +1012,7 @@ async def replay_history_batch(
                         else session.account_rule_state.session_start_balance
                         - abs(session.account_rule_state.daily_loss_amount or 0.0)
                     )
-                    liquidation_price = historical_account_limit_fill_price(
+                    liquidation_fill = historical_account_limit_fill(
                         cash=cash,
                         entry_price=position.entry_price,
                         side=position.side,
@@ -1018,12 +1020,14 @@ async def replay_history_batch(
                         point_value=point_value,
                         trigger_equity=trigger_equity,
                         bar=bar,
+                        symbol=position.symbol,
                     )
                     position, cash = self._close_position(
                         state=state,
                         position=position,
                         bar=bar,
-                        price=liquidation_price,
+                        price=liquidation_fill.price,
+                        protection_fill=liquidation_fill,
                         cash=cash,
                         point_value=point_value,
                         reason=transition.action,
