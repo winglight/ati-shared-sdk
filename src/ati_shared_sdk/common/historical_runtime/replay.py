@@ -204,6 +204,7 @@ async def replay_history_batch(
                 {
                     "staticNodes": len(session.stateful_workflow.precomputed_outputs),
                     "frontierNodes": sorted(session.stateful_workflow.frontier_rows),
+                    "stateMachineWarmup": getattr(session.stateful_workflow, "state_machine_warmup", {}),
                     "prefixMode": (
                         "native_checkpoint" if getattr(state, "stateful_computation_replay_states", None) is not None
                         else "full_history"
