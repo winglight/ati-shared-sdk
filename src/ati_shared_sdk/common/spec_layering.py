@@ -18,6 +18,7 @@ from .risk_ee_spec import (
     get_ee_requirement_materialization_contract,
     get_ee_rule_registry,
     get_strategy_risk_rule_registry,
+    normalize_time_window_gate_params,
     require_executable_ee_rule,
     resolve_ee_rule_semantic,
 )
@@ -269,6 +270,14 @@ class StrategyRiskOverlayV3(UnifiedRuntimeModel):
                     if not item.hard_constraint or item.action not in {"block", "halt", "mitigate"}:
                         raise UnifiedRuntimeContractError("no_overnight_positions must be a hard blocking or mitigating Risk constraint")
                     normalize_no_overnight_params(item.params)
+                continue
+            if item.rule_type == "time_window_gate":
+                if item.enabled:
+                    compiled = normalize_time_window_gate_params(item.params)
+                    if not compiled["windows"]:
+                        raise UnifiedRuntimeContractError(
+                            "Strategy Risk V3 time_window_gate requires at least one compiled UTC trading window."
+                        )
                 continue
             if contract is not None:
                 # Position-count and position-quantity are distinct pre-trade
