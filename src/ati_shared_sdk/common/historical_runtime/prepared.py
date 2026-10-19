@@ -20,6 +20,7 @@ import importlib.resources
 import platform
 from types import SimpleNamespace
 from typing import Mapping
+from ati_shared_sdk.common.execution_feedback import has_execution_feedback
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import StrategyStudioWorkflowEngine
 from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from ati_shared_sdk.common.history_requirements import HistoryCoveragePlanner, HistoryRequirement
@@ -114,6 +115,8 @@ def _workflow(value):
 
 def capability(workflow, execution):
     try:
+        if has_execution_feedback(workflow):
+            raise ValueError("execution_feedback_runtime_unsupported:prepared_report")
         workflow = _workflow(workflow)
         allowed_execution = {
             "initialCash",
