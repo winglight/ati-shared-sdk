@@ -17,7 +17,7 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    return {"value": rsi_series(numeric_series(inputs["source"]), int(parameters["length"]))}
+    return {"value": rsi_series(numeric_series(inputs["source"]), int(parameters["length"]), state=context.replay_state)}
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute)
