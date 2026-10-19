@@ -1587,3 +1587,24 @@ class SourcePositionContextNode(_RunnerBackedNode):
         uiSchema={"fields": [{"name": "symbol", "component": "text"}]},
         outputSchema={"type": "object", "required": ["type", "data"]},
     )
+
+
+class SourceExecutionFeedbackNode(_RunnerBackedNode):
+    output_type = "feature_set"
+    DEFINITION = StrategyStudioNodeDefinition(
+        nodeType="source.execution_feedback",
+        semanticCapabilities=semantic_capabilities_for("source.execution_feedback"),
+        title="Execution Feedback",
+        category="source",
+        description=("Read scoped, actual applied-entry feedback from the native research execution owner. "
+                     "Incremental entryFillRefs become visible on the next decision bar only; "
+                     "requires stateful_bar and a verified provider, never a position snapshot."),
+        inputKeys=[],
+        configSchema={
+            "type": "object", "required": ["version"], "additionalProperties": False,
+            "properties": {"version": {"const": "execution_feedback.v1"}},
+        },
+        uiSchema={"fields": []},
+        outputSchema={"type": "object", "required": ["type", "data"]},
+        requiredDataCapabilities=["execution.applied_entry_feedback.v1"],
+    )
