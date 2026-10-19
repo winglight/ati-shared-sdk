@@ -12,7 +12,7 @@ from typing import Any
 
 from .computation_contracts import CompiledComputationPlan
 
-_NATIVE_KERNELS = {"ema", "atr", "session_vwap", "autocorrelation_common_mean_v1",
+_NATIVE_KERNELS = {"ema", "rsi", "sma", "atr", "session_vwap", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
