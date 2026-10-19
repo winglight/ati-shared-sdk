@@ -3470,6 +3470,12 @@ def _uses_chat_completion_adapter(config: LlmProviderConfig) -> bool:
     if urlsplit(config.url).hostname == "open.bigmodel.cn":
         return True
     path = urlsplit(config.url).path.rstrip("/")
+    if urlsplit(config.url).scheme == "https" and (urlsplit(config.url).hostname or "").lower() == "opencode.ai" and path in {
+        "/inference/openai/v1/chat/completions",
+    }:
+        # The selected model's official catalog binds this explicit Chat route.
+        # Do not first issue Responses or replay a model/permission 404 elsewhere.
+        return True
     if _is_deepseek(config):
         # Choose the documented Chat dialect without a speculative Responses
         # call (or interpreting a provider/model 404 as protocol discovery).
