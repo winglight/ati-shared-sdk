@@ -184,6 +184,26 @@ def _utc_clock_for_local(clock: str, timezone_name: str, *, daylight: bool) -> s
     return f"{converted.hour:02d}:{converted.minute:02d}"
 
 
+def _require_supported_utc_window_ids(windows: Any) -> None:
+    """Canonical UTC windows must not disappear on compile or load/save."""
+    if not isinstance(windows, Sequence) or isinstance(windows, (str, bytes)):
+        return
+    for index, item in enumerate(windows):
+        if not isinstance(item, Mapping):
+            continue
+        # Legacy editor-local clocks are converted below before checking their
+        # generated canonical identity. They do not enter the UTC passthrough.
+        if item.get("start") is not None or item.get("startTime") is not None:
+            continue
+        window_id = str(item.get("windowId") or "").strip()
+        if window_id not in {"RTH", "ETH.1", "ETH.2"} and not (
+                window_id.startswith("custom.") and window_id[len("custom."):].strip()):
+            raise ValueError(
+                f"time_window_gate windows[{index}].windowId {window_id!r} is unsupported; "
+                "use RTH, ETH.1, ETH.2 or custom.<stable-id> for canonical UTC windows"
+            )
+
+
 def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     """Compile editor-local session windows into recurring UTC thresholds."""
 
@@ -194,6 +214,7 @@ def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[
     except ZoneInfoNotFoundError as exc:
         raise ValueError(f"unknown IANA timezone: {timezone_name}") from exc
     existing_windows = values.get("windows")
+    _require_supported_utc_window_ids(existing_windows)
     has_legacy_local_windows = (
         isinstance(existing_windows, Sequence)
         and not isinstance(existing_windows, (str, bytes))
@@ -299,6 +320,7 @@ def normalize_time_window_gate_params(params: Mapping[str, Any] | None) -> dict[
             )
         except (ValueError, IndexError) as exc:
             raise ValueError(f"invalid trading window {label}: {start}-{end}") from exc
+    _require_supported_utc_window_ids(windows)
     values.pop("customWindows", None)
     values["timezone"] = timezone_name
     values["sessions"] = sessions
@@ -929,7 +951,9 @@ def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
             "endUtcDaylight",
         ],
         "properties": {
-            "windowId": {"type": "string", "minLength": 1},
+            "windowId": {"type": "string", "minLength": 1,
+                         "pattern": r"^(?:RTH|ETH\.[12]|custom\..+)$",
+                         "description": "Canonical UTC window identity: RTH, ETH.1, ETH.2 or custom.<stable-id>."},
             "label": {"type": "string", "minLength": 1},
             "startUtcStandard": dict(utc_clock),
             "endUtcStandard": dict(utc_clock),
