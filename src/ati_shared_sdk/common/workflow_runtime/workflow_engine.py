@@ -3694,7 +3694,17 @@ class StrategyStudioWorkflowEngine:
                     }
                 raise RuntimeError("Inline bars input is empty.")
             if required_history.has_calendar_windows:
-                inline_coverage = HistoryCoveragePlanner().evaluate(
+                # Trading's cache admission already uses this same live-row
+                # contract. Rechecking with strict batch coverage here would
+                # require impossible RTH buckets (for example Sunday 21:55)
+                # and stop the entire workflow, including downstream exits.
+                # Only explicitly realtime execution admits inactive features;
+                # active windows and all research/batch checks remain strict.
+                planner = HistoryCoveragePlanner()
+                evaluate_coverage = (
+                    planner.evaluate_live if runtime_mode == "realtime" else planner.evaluate
+                )
+                inline_coverage = evaluate_coverage(
                     tuple(normalized_bars),
                     required_history,
                 )
@@ -3721,7 +3731,7 @@ class StrategyStudioWorkflowEngine:
             if (
                 inline_current
                 and len(normalized_bars) >= lookback_bars
-                and self._history_rows_ready(normalized_bars, required_history)
+                and (inline_coverage is None or inline_coverage.ready)
             ):
                 selected_bars = normalized_bars if required_history.has_calendar_windows else normalized_bars[-lookback_bars:]
                 return {
@@ -3760,13 +3770,7 @@ class StrategyStudioWorkflowEngine:
         # synchronously querying historical data here would block every bar
         # trigger and can repeatedly hit the broker for the same window.
         if runtime_mode == "realtime":
-            coverage = (
-                HistoryCoveragePlanner().evaluate(tuple(normalized_bars), required_history)
-                if isinstance(bars, Sequence)
-                and not isinstance(bars, (str, bytes))
-                and normalized_bars
-                else None
-            )
+            coverage = inline_coverage
             coverage_suffix = (
                 f", coverage={coverage.as_dict()}"
                 if coverage is not None and not coverage.ready
