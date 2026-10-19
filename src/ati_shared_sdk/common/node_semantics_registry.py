@@ -52,6 +52,7 @@ WORKFLOW_NODE_TYPES: frozenset[str] = frozenset(
         "source.realtime_subscription",
         "source.account_positions",
         "source.position_context",
+        "source.execution_feedback",
         "content.news_fetch",
         "analysis.news_sentiment",
         "analysis.market_regime",
@@ -490,4 +491,8 @@ WORKFLOW_NODE_REPLAY_REQUIREMENTS.update({
         "feature.computation_transform", "feature.state_machine",
         "decision.signal_rule_engine", "execution.trade_signal_batch",
     )
+})
+
+WORKFLOW_NODE_REPLAY_REQUIREMENTS["source.execution_feedback"] = frozenset({
+    "scoped_applied_entry_feedback_next_bar",
 })

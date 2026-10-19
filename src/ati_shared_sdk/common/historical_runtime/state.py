@@ -44,6 +44,8 @@ class _ReplaySession:
     processed_bars: int = 0
     account_rule_state: AccountRuleState | None = None
     stateful_workflow: Any | None = None
+    # Same lifetime as positions/pending orders; never restore in isolation.
+    execution_feedback: Any | None = None
     risk_trade_count_by_day: dict[str, int] = field(default_factory=dict)
     risk_last_order_by_key: dict[str, datetime] = field(default_factory=dict)
     filled_entry_budget: FilledEntryBudget = field(default_factory=FilledEntryBudget)
