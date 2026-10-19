@@ -2865,11 +2865,17 @@ class LlmService:
         config = next((item for item in self._list_configured_providers() if item.provider_id == provider_id and item.enabled), None)
         if config is None:
             raise ValueError("Provider not found or disabled")
+        # DeepSeek's completion allowance includes reasoning as well as the
+        # final JSON. A universal 128-token cap can exhaust it before any answer.
+        # Never exceed an explicitly saved limit, and never mutate the registry.
+        probe_token_cap = 4096 if _is_deepseek(config) and config.thinking != "disabled" else 128
+        probe_output_tokens = min(config.max_output_tokens or probe_token_cap, probe_token_cap)
         public = {key: value for key, value in config.to_payload().items() if key != "token"}
         result: dict[str, Any] = {"providerId": provider_id, "ok": False, "verified": [],
             "configHash": hashlib.sha256(json.dumps(public, sort_keys=True).encode()).hexdigest(),
             "requested": {"group": config.capability_group, "stream": config.stream,
-                          "thinking": config.thinking, "outputMode": config.output_mode},
+                          "thinking": config.thinking, "outputMode": config.output_mode,
+                          "maxOutputTokens": probe_output_tokens, "timeoutSeconds": min(config.timeout_seconds, 60)},
             "usage": {"known": False, "source": "provider"}}
         vision = config.capability_group == "vision"
         prompt = ('Return only JSON {"probe":"ok","color":"<dominant color in attached image>"}.' if vision
@@ -2895,7 +2901,7 @@ class LlmService:
             if current != config:
                 raise ValueError("AI_PROVIDER_VERSION_CONFLICT")
             completion = await asyncio.wait_for(_request_chat_completion(
-                config=replace(config, max_output_tokens=min(config.max_output_tokens or 128, 128)),
+                config=replace(config, max_output_tokens=probe_output_tokens),
                 prompt=prompt, attachments=attachments, max_attempts=1,
                 dispatch_guard=validate_diagnostic_dispatch), timeout=min(config.timeout_seconds, 60))
             receipt = getattr(completion, "token_usage", None)
@@ -3464,10 +3470,23 @@ def _uses_chat_completion_adapter(config: LlmProviderConfig) -> bool:
     if urlsplit(config.url).hostname == "open.bigmodel.cn":
         return True
     path = urlsplit(config.url).path.rstrip("/")
+    if _is_deepseek(config):
+        # Choose the documented Chat dialect without a speculative Responses
+        # call (or interpreting a provider/model 404 as protocol discovery).
+        if path.endswith("/responses"):
+            raise ValueError("DeepSeek adapter supports Chat Completions; configure the official base URL or /chat/completions endpoint")
+        return True
     return _is_dashscope_qwen(config) and (
         path.endswith("/chat/completions")
         or (config.output_mode != "text" and not path.endswith("/responses"))
     )
+
+
+def _is_deepseek(config: LlmProviderConfig) -> bool:
+    """Recognize the official wire dialect, not a model name or lookalike host."""
+    return _is_openai_compatible_provider(config.provider) and (
+        urlsplit(config.url).hostname or ""
+    ).lower() == "api.deepseek.com"
 
 
 def _diagnostic_request_url(config: LlmProviderConfig) -> str:
@@ -3667,6 +3686,8 @@ def _diagnostic_llm_error(exc: Exception, *, config: LlmProviderConfig) -> str:
     if isinstance(exc, LlmProviderUnavailableError):
         return "HTTP 503. Provider is unavailable; generation was not verified."
     if isinstance(exc, LlmIncompleteResponseError):
+        if str(exc) == "AI_OUTPUT_INCOMPLETE: length":
+            return "AI_OUTPUT_INCOMPLETE: Output token limit reached before a complete answer; generation was not verified."
         return "AI_OUTPUT_INCOMPLETE: Provider did not return a complete usable response; generation was not verified."
     if isinstance(exc, httpx.HTTPStatusError):
         code = ""
@@ -4172,7 +4193,7 @@ def _build_chat_request_payload(
         if config.thinking != "default":
             if _is_dashscope_qwen(config):
                 payload["enable_thinking"] = config.thinking == "enabled"
-            elif urlsplit(config.url).hostname == "open.bigmodel.cn":
+            elif _is_deepseek(config) or urlsplit(config.url).hostname == "open.bigmodel.cn":
                 payload["thinking"] = {"type": config.thinking}
             else:
                 raise ValueError("Thinking mode requires a supported provider adapter")
