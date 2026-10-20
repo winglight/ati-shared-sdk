@@ -513,6 +513,54 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
             "bind_pretrade_risk_rule(rule, scope=scope, exit_engine_spec=exit_engine_spec)", "rule")
         current = current.replace("signal=risk_signal", "signal=signal")
 
+    # New reference-target behavior has its own fill/cost/replay tests. Strip
+    # only these exact reviewed additions; every legacy AST remains compared.
+    reviewed_reference_changes = {
+        "_apply_signal": [
+            ("        reference_take_profit = has_reference_take_profit(ee_spec)\n", ""),
+            ('        if reference_take_profit and state.request.execution.fill_model.type == "bar_close":\n'
+             '            entry_time = max(entry_time, self._bar_close_timestamp(bar, state.request.timeframe))\n', ""),
+            ("if not reference_take_profit and effective_stop_price", "if effective_stop_price"),
+            ('risk=EERiskState(\n'
+             '                    effectiveStopPrice=effective_stop_price,\n'
+             '                    initialTakeProfitPrice=reference_take_profit_price_from_signal(signal, ee_spec),\n'
+             '                )', 'risk=EERiskState(effectiveStopPrice=effective_stop_price)'),
+            ('        if reference_take_profit:\n'
+             '            new_position.entry_order["referenceTakeProfitProtection"] = True\n', ""),
+        ],
+        "_close_position": [
+            ('        entry_exit = (getattr(position, "entry_order", None) or {}).get("entryProtectionExit", {})\n'
+             '        immediate_protection = (\n'
+             '            isinstance(entry_exit, Mapping) and entry_exit.get("reason") == reason\n'
+             '            and exit_time == position.entry_time\n'
+             '        )\n', ""),
+            (" and not immediate_protection", ""),
+        ],
+        "_close_if_stop_or_target_hit": [
+            ('        entry_exit = (getattr(position, "entry_order", None) or {}).get("entryProtectionExit")\n'
+             '        if isinstance(entry_exit, Mapping):\n'
+             '            # Protection starts at the actual slipped fill, not at the earlier\n'
+             '            # execution bar open or any pre-entry excursion. Keep both fills.\n'
+             '            return self._close_position(\n'
+             '                state=state, position=position, bar=bar, price=position.entry_price,\n'
+             '                cash=cash, point_value=point_value, reason=entry_exit["reason"],\n'
+             '                ee_rule_id=entry_exit.get("ruleId"), exit_time=position.entry_time,\n'
+             '            )\n'
+             '        if (getattr(position, "entry_order", None) or {}).get("referenceTakeProfitProtection") and position.entry_time >= self._bar_close_timestamp(bar, state.request.timeframe):\n'
+             '            return position, cash\n', ""),
+        ],
+        "_initialize_exit_targets": [
+            ('        decision = targets.get("entryDecision")\n'
+             '        if decision is not None and decision.action.type == "EXIT_POSITION":\n'
+             '            position.entry_order["entryProtectionExit"] = {\n'
+             '                "reason": decision.action.reason, "ruleId": decision.source.rule_id,\n'
+             '            }\n', ""),
+        ],
+    }
+    for addition, original in reviewed_reference_changes.get(name, []):
+        assert addition in current
+        current = current.replace(addition, original)
+
     class AdapterImports(ast.NodeTransformer):
         def visit_ImportFrom(self, node):
             if node.module in {"research_session_policy", "research_execution_policy"}:
