@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Mapping, MutableMapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, MutableMapping, Sequence, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ati_shared_sdk.common.market_data.pricing import PriceNormalizer
 from ati_shared_sdk.common.service_client_retry import await_service_readiness, request_with_retry
@@ -562,11 +562,25 @@ class GlobalRiskSettingsResponse(BaseModel):
     settings: GlobalRiskSettingsPayload
 
 
+class AccountRiskIdentityDiagnostics(BaseModel):
+    """Allowlisted verified identity evidence; legacy services may omit it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    schemaVersion: Literal["account-risk-identity.v2"]
+    verified: StrictBool
+    equityBaselineReady: StrictBool
+    scopeHash: str | None = None
+    legacyIdentityUnverified: StrictBool
+    tradeLossStreakEvidence: Literal["VERIFIED", "UNVERIFIED"]
+
+
 class GlobalRiskStatusResponse(BaseModel):
     """Runtime status payload for global risk controls."""
 
     model_config = ConfigDict(extra="ignore")
 
+    riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
     daily_halt: bool
     halt_until: str | None = None
@@ -584,8 +598,12 @@ class GlobalRiskHaltClearResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
     cleared: bool
+    legacyCleared: StrictBool | None = None
+    currentAccountRiskStillApplies: StrictBool | None = None
+    requiresLegacyAcknowledgement: StrictBool | None = None
 
 
 class GlobalRiskHaltThresholds(BaseModel):
@@ -639,6 +657,7 @@ class GlobalRiskHaltDiagnosticsResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
     daily_halt: bool
     halt_active: bool | None = None
@@ -1087,6 +1106,21 @@ class RiskServiceClient:
 
     async def clear_global_halt(self, broker_account_id: str) -> GlobalRiskHaltClearResponse:
         payload = await self._request("POST", "/risk/global-halt/clear", params={"broker_account_id": broker_account_id})
+        return GlobalRiskHaltClearResponse.model_validate(payload or {"cleared": False})
+
+    async def acknowledge_legacy_global_halt(
+        self, broker_account_id: str, *, expected_scope_hash: str,
+        acknowledge_legacy_identity_unverified: bool,
+    ) -> GlobalRiskHaltClearResponse:
+        if acknowledge_legacy_identity_unverified is not True or not expected_scope_hash.strip():
+            raise ValueError("Explicit legacy acknowledgement and diagnosed scope are required")
+        payload = await self._request(
+            "POST", "/risk/global-halt/acknowledge-legacy",
+            params={"broker_account_id": broker_account_id,
+                    "acknowledge_legacy_identity_unverified": "true",
+                    "expected_scope_hash": expected_scope_hash},
+            retry_attempts=0,
+        )
         return GlobalRiskHaltClearResponse.model_validate(payload or {"cleared": False})
 
     async def get_global_halt_diagnostics(self, broker_account_id: str) -> GlobalRiskHaltDiagnosticsResponse:

@@ -1585,6 +1585,15 @@ def estimate_order_risk(
     stop_price = first_float_param(signal, "stopPrice", "stop_price")
     if stop_distance is None and stop_price is not None:
         stop_distance = abs(entry_price - stop_price)
+    if stop_distance is None and "eeReferenceStop" in params:
+        from .pretrade_risk import reference_stop_distance
+
+        reference = params["eeReferenceStop"]
+        if not isinstance(reference, Mapping):
+            return None
+        stop_distance = reference_stop_distance(signal, reference)
+        if stop_distance is None:
+            return None
     if stop_distance is None:
         atr = first_float_param(signal, "atr", "ATR")
         atr_multiple = first_float_param(signal, "atrMultiple", "atr_multiple")

@@ -144,3 +144,61 @@ async def test_referenced_provider_cannot_change_capability_group(repository, tm
     await store.save_ai_policy(cleared, expected_version=2)
     await store.save_provider(replace(provider, capability_group="vision"))
     assert store.list_providers()[0].capability_group == "vision"
+
+
+@pytest.mark.asyncio
+async def test_health_disable_persists_across_stores_and_preserves_policy(repository, tmp_path):
+    first = LlmProviderConfigStore(tmp_path / 'first', repository=repository)
+    await first.initialize()
+    await first.save_provider(LlmProviderConfig(provider_id='only-free', level='L1', url='https://fixture'))
+    await first.save_failover_policy(LlmFailoverPolicy(enabled=True))
+    await first.save_ai_policy(LlmAiPolicy(version=1, free_members_l1_only=True), expected_version=1)
+    failed = next(p for p in first.list_providers() if p.provider_id == 'only-free')
+    policy = first.get_ai_policy()
+    assert await first.disable_failed_provider(failed)
+    second = LlmProviderConfigStore(tmp_path / 'second', repository=repository)
+    await second.initialize()
+    disabled = next(p for p in second.list_providers() if p.provider_id == 'only-free')
+    assert not disabled.enabled
+    assert disabled.health_disabled_reason == 'transient_upstream_failure'
+    assert disabled.health_disabled_at
+    assert second.get_failover_policy().enabled
+    assert second.get_ai_policy() == policy
+    assert not await second.disable_failed_provider(failed)  # one incident winner
+
+
+@pytest.mark.asyncio
+async def test_health_disable_does_not_disable_reconfigured_credentials(repository, tmp_path):
+    first = LlmProviderConfigStore(tmp_path / 'first', repository=repository)
+    await first.initialize()
+    failed = first.get_config()
+    admin = LlmProviderConfigStore(tmp_path / 'admin', repository=repository)
+    await admin.initialize()
+    await admin.save_provider(replace(failed, token='fixture-new-credential'))
+    assert not await first.disable_failed_provider(failed)
+    await admin.refresh()
+    assert admin.get_config().enabled
+    assert admin.get_config().token == 'fixture-new-credential'
+
+
+@pytest.mark.asyncio
+async def test_health_disable_retries_cas_without_losing_concurrent_other_provider_edit(repository, tmp_path):
+    store = LlmProviderConfigStore(tmp_path / 'first', repository=repository)
+    await store.initialize()
+    await store.save_provider(LlmProviderConfig(provider_id='other', name='Before'))
+    failed = store.get_config()
+    admin = LlmProviderConfigStore(tmp_path / 'admin', repository=repository)
+    await admin.initialize()
+    original = repository.save_registry
+    raced = False
+    async def racing_save(payload, **kwargs):
+        nonlocal raced
+        if not raced:
+            raced = True
+            other = next(p for p in admin.list_providers() if p.provider_id == 'other')
+            await admin.save_provider(replace(other, name='Concurrent winner'))
+        return await original(payload, **kwargs)
+    repository.save_registry = racing_save
+    assert await store.disable_failed_provider(failed)
+    assert next(p for p in store.list_providers() if p.provider_id == 'other').name == 'Concurrent winner'
+    assert not store.get_config().enabled

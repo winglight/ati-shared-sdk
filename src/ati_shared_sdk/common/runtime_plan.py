@@ -20,6 +20,7 @@ from .workflow_runtime.signal_feature_contract import FIXED_SIGNAL_FEATURES_BY_N
 
 
 CAPABILITY_BY_NODE_VERSION = {
+    ("source.execution_feedback", "execution_feedback.v1"): "source.execution_feedback@execution_feedback.v1",
     ("feature.indicator_pack", "indicator_pack.v3"): "feature.indicator_pack@indicator_pack.v3",
     ("feature.row_merge", "row_merge.v1"): "feature.row_merge@row_merge.v1",
     ("feature.computation_transform", "computation_transform.v1"): "feature.computation_transform@computation_transform.v1",
@@ -126,7 +127,11 @@ def compile_strategy_runtime_plan(
         capability = CAPABILITY_BY_NODE_VERSION.get((node.type, version))
         if capability:
             requirements.add(capability)
-        if node.type == "feature.state_machine":
+        if node.type == "source.execution_feedback":
+            if version != "execution_feedback.v1" or set(node.config) != {"version"}:
+                raise RuntimePlanCompilationError("Execution feedback requires execution_feedback.v1 with no inline payload.", code="execution_feedback_config_invalid", path=f"stageGraphSpec.nodes[{index}].config")
+            requirements.add("source.execution_feedback@execution_feedback.v1")
+        elif node.type == "feature.state_machine":
             compiled = compile_state_machine_config(node.config)
             state_machines[node.node_id] = compiled
         elif node.type == "feature.asof_join":

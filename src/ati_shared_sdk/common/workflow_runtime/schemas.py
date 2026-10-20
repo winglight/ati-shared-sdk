@@ -159,6 +159,7 @@ _NODE_OUTPUT_CONTRACT_BY_TYPE: dict[str, str] = {
     "source.realtime_subscription": "market_snapshot",
     "source.account_positions": "market_snapshot",
     "source.position_context": "position_context",
+    "source.execution_feedback": "feature_set",
     "content.news_fetch": "content_bundle",
     "analysis.news_sentiment": "analysis_result",
     "analysis.market_regime": "analysis_result",

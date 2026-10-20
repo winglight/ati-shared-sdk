@@ -9,16 +9,27 @@ from historical_economics_reference import research_bar_coverage as original_cov
 from historical_economics_reference import research_session_equity as original_equity
 
 
-def test_session_equity_has_only_localized_coverage_import():
+def test_session_equity_changes_only_allowlisted_cash_reconciliation_methods():
     current = ast.parse(inspect.getsource(session_equity))
     expected = ast.parse(inspect.getsource(original_equity))
+    # Ordered trade-cash evidence intentionally evolves the extracted recorder.
+    # Its input/calendar/numeric validators and public call contract stay exact;
+    # accounting behavior is covered by test_historical_cash_ledger, including
+    # corruption rejection and the unchanged absolute reconciliation tolerance.
+    allowed = {"__init__", "_validate_trades", "observe_bar", "settle_terminal", "finalize"}
     for tree in (current, expected):
+        tree.body = [node for node in tree.body
+                     if not (isinstance(node, ast.ImportFrom) and node.module == "cash_ledger")]
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module in (
-                "bar_coverage",
-                "research_bar_coverage",
-            ):
+            if isinstance(node, ast.ImportFrom) and node.module in ("bar_coverage", "research_bar_coverage"):
                 node.module = "coverage_core"
+            if isinstance(node, ast.ClassDef) and node.name == "ResearchSessionEquity":
+                assert allowed <= {method.name for method in node.body if isinstance(method, ast.FunctionDef)}
+                for method in node.body:
+                    if isinstance(method, ast.FunctionDef) and method.name in allowed:
+                        method.body = [ast.Pass()]
+    # All other bodies, helpers, constants, imports and method signatures remain
+    # mechanically identical to the frozen reference.
     assert ast.dump(current) == ast.dump(expected)
 
 
