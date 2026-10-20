@@ -40,6 +40,7 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "take_profit.percent": {"layer": "profit", "type": "takeProfit"},
     "take_profit.fixed_points": {"layer": "profit", "type": "takeProfit"},
     "take_profit.atr_multiple": {"layer": "profit", "type": "takeProfit"},
+    "take_profit.reference_price": {"layer": "profit", "type": "takeProfit"},
     "partial_take_profit.rr_ladder": {"layer": "profit", "type": "partialTakeProfit"},
     "break_even.after_rr": {"layer": "profit", "type": "breakEven"},
     "trailing_stop.atr": {"layer": "profit", "type": "trailingStop"},
@@ -429,6 +430,8 @@ def resolve_ee_rule_semantic(
             return "hard_stop.reference_price"
         return None
     if type_token == "takeprofit":
+        if mode == "reference_price":
+            return "take_profit.reference_price"
         if mode in {"fixed_points", "atr_multiple"}:
             return f"take_profit.{mode}"
         if mode in {"percent", "percentage", "pct"}:
@@ -514,6 +517,15 @@ def require_executable_ee_rule(
     }.get(semantic)
     if positive_key is not None and not positive(params.get(positive_key)):
         raise ValueError(f"EE rule {rule_id}: {semantic} requires finite positive {positive_key}.")
+    if semantic == "take_profit.reference_price":
+        reference = params.get("reference")
+        if not isinstance(reference, str) or not reference.strip():
+            raise ValueError(f"EE rule {rule_id}: reference take profit requires a non-empty reference name.")
+        allowed = {"mode", "reference", "orderType"}
+        if set(params) - allowed:
+            raise ValueError(f"EE rule {rule_id}: reference take profit contains unsupported parameters.")
+        if params.get("orderType") not in {None, "limit"}:
+            raise ValueError(f"EE rule {rule_id}: reference take profit requires limit orderType.")
     if semantic == "partial_take_profit.rr_ladder":
         levels = params.get("levels")
         if not isinstance(levels, (list, tuple)) or not levels:
@@ -562,6 +574,8 @@ def require_executable_exit_engine_spec(
             f"{context} requires at least one enabled executable EE rule; "
             "strategy signals are not an exit fallback."
         )
+    if sum(resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.reference_price" for rule in executable) > 1:
+        raise ValueError("Only one enabled reference take-profit target may bind a position.")
     return spec
 
 
@@ -746,6 +760,8 @@ def get_ee_requirement_materialization_contract() -> dict[str, Any]:
             "producerRequirementId feature inputs. Feature-dependent targets, triggers, "
             "conditions, or side-specific values remain deferred until the dynamic EE "
             "runtime and interaction contract is implemented."
+            " The narrow take_profit.reference_price exception binds a named signal.referenceLevels "
+            "value once at entry; it does not enable arbitrary graph producer inputs or moving targets."
         ),
         "exactBindingPolicy": (
             "A registered EE semantic is only EXACT when its positive static contract is satisfied. "
@@ -753,6 +769,13 @@ def get_ee_requirement_materialization_contract() -> dict[str, Any]:
             "field or graph producer input is present."
         ),
         "staticRuleContracts": {
+            "take_profit.reference_price": {
+                "requiredParams": ["mode", "reference"],
+                "supportedParams": ["mode", "reference", "orderType"],
+                "referenceBinding": "entry signal referenceLevels; frozen once per filled position",
+                "tickRounding": "long floor; short ceiling",
+                "missingReferencePolicy": "explicit risk exit; no fallback target",
+            },
             "partial_take_profit.rr_ladder": {
                 "requiredParams": ["levels"],
                 "levelShape": {"atRR": "number > 0", "closePercent": "number in (0, 1]"},
@@ -1144,7 +1167,14 @@ def build_strategy_exit_lifecycle_v3_json_schema() -> dict[str, Any]:
                                     "layer": {"const": metadata["layer"]},
                                     **({"triggerParams": {
                                         "type": "object",
-                                        "properties": {key: {} for key in static_contracts[semantic]["supportedParams"]},
+                                        "properties": ({
+                                            "mode": {"const": "reference_price"},
+                                            "reference": {"type": "string", "pattern": "\\S"},
+                                            "orderType": {"const": "limit"},
+                                        } if semantic == "take_profit.reference_price" else {
+                                            key: {} for key in static_contracts[semantic]["supportedParams"]
+                                        }),
+                                        **({"required": ["mode", "reference"]} if semantic == "take_profit.reference_price" else {}),
                                         "additionalProperties": False,
                                     }} if "supportedParams" in static_contracts.get(semantic, {}) else {}),
                                 }
