@@ -230,3 +230,75 @@ def compile_strategy_v3_order(raw: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Duplicate Strategy v3 Order preference path: {path}.")
         target[parts[2]] = copy.deepcopy(row.get("value"))
     return compiled
+
+
+def merge_effective_risk_specs(*specs: Mapping[str, Any]) -> dict[str, Any]:
+    groups = {
+        "preEntry": [],
+        "order": [],
+        "pendingOrder": [],
+        "position": [],
+        "account": [],
+        "global": [],
+    }
+    for spec in specs:
+        if not spec:
+            continue
+        source_groups = spec.get("rules")
+        if not isinstance(source_groups, Mapping):
+            raise ValueError("Effective Risk policy must expose phase-grouped rules.")
+        for scope in groups:
+            rows = source_groups.get(scope)
+            if rows is None:
+                continue
+            if not isinstance(rows, list):
+                raise ValueError(f"Effective Risk rules.{scope} must be an array.")
+            # A task merge must not reactivate a disabled strategy preference.
+            # Preserve legacy merge behavior for pre-existing Risk types.
+            groups[scope].extend(copy.deepcopy(row) for row in rows
+                if not (spec.get("enabled") is False
+                    and (row.get("type") or row.get("ruleType")) == "no_overnight_positions"))
+    return {"schemaVersion": "effective-risk-runtime.v3", "enabled": True, "rules": groups}
+
+
+def strategy_v3_from_effective_runtime(risk, exits, *, timeframe):
+    """Project an effective runtime for new research, proving phase preservation.
+
+    Uses the same registry and compilers as Trading. Unknown rules, account-only
+    policies and unsupported exits fail explicitly; no legacy records are edited.
+    """
+    from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
+    registry = get_strategy_risk_rule_registry()
+    rows = []
+    for scope, rules in risk.get('rules', {}).items():
+        for row in rules:
+            kind = row.get('type') or row.get('ruleType')
+            contract = registry.get(kind)
+            if contract is None:
+                raise ValueError('unprojectable_effective_risk:' + str(kind))
+            value = {'ruleId':row['ruleId'], 'ruleType':kind, 'subjectScope':contract['subjectScope'],
+                     'phase':contract['phase'], 'enabled':row.get('enabled',True),
+                     'action':row.get('action','block'), 'hardConstraint':row.get('hardConstraint',True),
+                     'params':copy.deepcopy(row.get('params',{}))}
+            probe = compile_strategy_v3_risk({'schemaVersion':'strategy-risk-overlay.v3','rules':[value]})
+            if not probe['rules'].get(scope):
+                raise ValueError('effective_risk_phase_changed:' + str(kind))
+            rows.append(value)
+    if risk.get('enabled') is False and rows:
+        raise ValueError('disabled_effective_risk_requires_explicit_protocol')
+    exit_rows=[]
+    strategy=exits.get('strategyEESpec') or {}
+    if exits.get('enabled') is False or exits.get('legacyAssetEESpec'):
+        raise ValueError('unprojectable_effective_exit')
+    for layer,rules in strategy.get('layers',{}).items():
+        for row in rules:
+            params=copy.deepcopy(row.get('params',{}))
+            semantic=resolve_ee_rule_semantic(row.get('type'),params)
+            if semantic is None: raise ValueError('unprojectable_effective_exit_rule')
+            exit_rows.append({'ruleId':row['ruleId'],'layer':layer,'semantic':semantic,
+                'enabled':row.get('enabled',True),'triggerParams':params})
+    result={'riskSpec':{'schemaVersion':'strategy-risk-overlay.v3','rules':rows},
+            'eeSpec':{'schemaVersion':'strategy-exit-lifecycle.v3','rules':exit_rows}}
+    compile_strategy_v3_risk(result['riskSpec'])
+    compile_strategy_v3_exit(result['eeSpec'],timeframe=timeframe)
+    return result
