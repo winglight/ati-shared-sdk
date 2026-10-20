@@ -127,6 +127,9 @@ def capability(workflow, execution):
             "flattenAtEnd",
             "slippageModel",
             "currency",
+            "hardLimits",
+            "intradayFlatPolicy",
+            "researchQuantity",
             "commissionPerContract",
             "allowPyramiding",
             "maxHoldingBars",
@@ -181,10 +184,25 @@ def capability(workflow, execution):
             or execution.get("max_holding_minutes", 0)
         ):
             raise ValueError("unsupported_task_holding_override")
-        if execution.get("allowPyramiding") is True or any(
-            key in execution for key in ("hardLimits", "researchSessionWindows", "researchQuantity")
-        ):
+        if execution.get("allowPyramiding") is True:
             raise ValueError("unsupported_execution_overlay")
+        limits = execution.get("hardLimits", {})
+        if (not isinstance(limits, dict) or set(limits) - {"allowShort", "maxGrossLeverage", "maxPositionFraction", "maxDailyLossFraction"}
+                or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+                       for k,v in limits.items() if k != "allowShort")
+                or ("allowShort" in limits and type(limits["allowShort"]) is not bool)
+                or limits.get("maxDailyLossFraction", 1) > 1):
+            raise ValueError("unsupported_frozen_account_limits")
+        flat = execution.get("intradayFlatPolicy")
+        if flat is not None:
+            from ati_shared_sdk.common.session_risk import normalize_no_overnight_params, no_overnight_rule_params
+            params = normalize_no_overnight_params(flat)
+            existing = no_overnight_rule_params(compile_strategy_v3_risk(workflow.runtime_specs.risk_spec))
+            if existing is not None and existing != params:
+                raise ValueError("frozen_intraday_policy_conflicts_with_workflow")
+        quantity = execution.get("researchQuantity")
+        if quantity is not None and quantity != {"mode":"FIXED", "fixed":execution["defaultQuantity"]}:
+            raise ValueError("unsupported_frozen_quantity")
         if getattr(workflow.workflow_config, "evaluation_mode", None) not in {None, "vectorized"}:
             raise ValueError("unsupported_stateful_workflow")
         if not workflow.nodes or any(
@@ -389,9 +407,15 @@ class _PreparedOwner(
     def _effective_risk_spec(self, workflow, request):
         from . import session_policy
 
-        risk = apply_frozen_account_limits(
-            compile_strategy_v3_risk(workflow.runtime_specs.risk_spec), request.execution
-        )
+        risk = compile_strategy_v3_risk(workflow.runtime_specs.risk_spec)
+        flat = getattr(request.execution, "intradayFlatPolicy", None)
+        if flat is not None:
+            from ati_shared_sdk.common.strategy_v3_runtime import merge_effective_risk_specs
+            from ati_shared_sdk.common.session_risk import normalize_no_overnight_params
+            params = normalize_no_overnight_params(flat)
+            risk = merge_effective_risk_specs(risk, {"enabled":True,"rules":{"position":[
+                {"ruleId":"study.intraday-flat","type":"no_overnight_positions","enabled":True,"params":params}]}})
+        risk = apply_frozen_account_limits(risk, request.execution)
         session_policy.configure(request.execution, risk, default_symbol=request.symbols[0])
         return risk
 
@@ -462,6 +486,7 @@ def run_prepared(
     expected_manifest,
     cancellation=None,
     feature_checkpoint=None,
+    _forward_prefix_end=None,
 ):
     """Run frozen data synchronously in a dedicated thread; return JSON-safe facts."""
     from .models import HistoricalExecutionConfig
@@ -524,12 +549,15 @@ def run_prepared(
         or (local_close.hour, local_close.minute) not in {(16, 0), (13, 0)}
     ):
         raise ValueError("unsupported_cash_session")
+    scored_end = close if _forward_prefix_end is None else _stamp(_forward_prefix_end)
+    if not start < scored_end <= close:
+        raise ValueError("invalid_forward_prefix_end")
     expected = []
     timestamp = start
-    while timestamp < close:
+    while timestamp < scored_end:
         expected.append(timestamp)
         timestamp += step
-    if timestamp != close or [b["timestamp"] for b in score] != expected:
+    if timestamp != scored_end or [b["timestamp"] for b in score] != expected:
         raise ValueError("incomplete_scored_window")
     if any(b["timestamp"] + step > start for b in warmup):
         raise ValueError("warmup_leaks_into_scored_window")
@@ -687,12 +715,15 @@ def run_prepared(
         ],
     )
     ee = compile_strategy_v3_exit(workflow.runtime_specs.ee_spec, timeframe=request.timeframe)
+    if (workflow.metadata or {}).get("researchExitBaselineMode") == "strategy_signal":
+        ee = None
     owner._check_cancel()
     result = asyncio.run(
-        replay_history_batch(owner, "prepared", workflow, market, ee, policies=policies)
+        replay_history_batch(owner, "prepared", workflow, market, ee, policies=policies,
+                             final_chunk=scored_end == close)
     )
     owner._check_cancel()
-    if result.position is not None or any(not row["closed"] for row in owner.rounds.values()):
+    if scored_end == close and (result.position is not None or any(not row["closed"] for row in owner.rounds.values())):
         raise ValueError("daily_report_position_not_flat")
     output = {
         "engineVersion": ENGINE_VERSION,
@@ -701,11 +732,21 @@ def run_prepared(
         "trades": [t.model_dump(mode="json", by_alias=True) for t in state.trades],
         "initialCash": request.execution.initial_cash,
         "endingCash": result.cash,
-        "netPnl": result.cash - request.execution.initial_cash,
+        "netPnl": result.cash - request.execution.initial_cash if result.position is None else None,
+        "netRealizedPnl": sum(float(t.grossPnl) - float(t.commission) for t in state.trades),
         "equityCurve": state.equity_curve,
         "accountRiskTransitions": state.account_risk_transitions,
         "processedBars": result.processed_bars,
-        "positionFlat": True,
+        "positionFlat": result.position is None,
+        "position": None if result.position is None else {
+            "side": result.position.side, "quantity": result.position.quantity,
+            "entryPrice": result.position.entry_price,
+            "entryOrder": result.position.entry_order,
+        },
+        "pendingEntry": result.pending_order is not None,
+        "pendingExit": result.pending_exit_order is not None,
+        "scoredThroughExclusive": scored_end.isoformat(),
+        "windowComplete": scored_end == close,
         "roundCount": owner.round_count,
         "closedLotCount": len(state.trades),
         "manifest": dict(expected_manifest),
@@ -746,3 +787,16 @@ def _feature_source_hash(rows):
         digest.update(json.dumps(row, sort_keys=True, default=str, separators=(",", ":")).encode())
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+def run_forward_prefix(*, observed_through, **kwargs):
+    """Canonical economics over an immutable *observed* causal prefix.
+
+    The adapter must attest acquisition after the frozen forward start. This
+    kernel has no clock or feed access. Recovery replays the complete journal
+    from its fixed origin; no truncated warmup or end-of-prefix liquidation.
+    Full-session historical callers retain their strict completeness contract.
+    """
+    if "_forward_prefix_end" in kwargs:
+        raise ValueError("reserved_prefix_argument")
+    return run_prepared(**kwargs, _forward_prefix_end=observed_through)
