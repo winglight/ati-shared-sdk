@@ -152,13 +152,13 @@ def test_full_shared_replay_counts_fills_and_preserves_targets_across_chunks(mon
     args["bars"][3].update(open=103, high=103.5, low=102.5, close=103)
     first_time = args["bars"][0]["timestamp"]
     if at_close:
-        args["bars"][1].update(low=1, high=110)  # Entire range precedes close fill.
+        args["bars"][0].update(low=1, high=110)  # Entire range precedes close fill.
     from ati_shared_sdk.common.historical_runtime import replay
     original_observe = replay.historical_position_equity_observation
     observed_entry_ranges = []
     def observe(**kwargs):
         bar = kwargs["bar"]
-        if at_close and bar["timestamp"].isoformat() == args["bars"][1]["timestamp"]:
+        if at_close and bar["timestamp"].isoformat() == args["bars"][0]["timestamp"]:
             observed_entry_ranges.append((bar["low"], bar["high"]))
             assert bar["low"] == bar["high"] == bar["close"] == 100
         return original_observe(**kwargs)
@@ -171,7 +171,7 @@ def test_full_shared_replay_counts_fills_and_preserves_targets_across_chunks(mon
     monkeypatch.setattr(prepared._PreparedOwner, "_try_compute_fast_signals", frozen_signals)
     observations = []
 
-    async def capture(owner, run_id, workflow, market, ee, **kwargs):
+    async def capture(owner, run_id, workflow, market, ee, *, final_chunk=True, **kwargs):
         # Prepared report admits next-open only. Exercise the shared replay
         # adapter's bar-close mode directly after prepared ingress validation.
         if at_close:
@@ -199,7 +199,7 @@ def test_full_shared_replay_counts_fills_and_preserves_targets_across_chunks(mon
             session = await replay_history_batch(owner, run_id, workflow, second, ee,
                 session, **kwargs, total_bars=len(market.primary_bars), final_chunk=True)
         else:
-            session = await replay_history_batch(owner, run_id, workflow, market, ee, **kwargs)
+            session = await replay_history_batch(owner, run_id, workflow, market, ee, final_chunk=final_chunk, **kwargs)
         observations.append(session)
         return session
     monkeypatch.setattr(prepared, "replay_history_batch", capture)

@@ -117,7 +117,7 @@ class HistoricalOwnerHelpers:
         has_explicit_type = bool(
             str(resolved.get("orderType") or defaults_mapping.get("orderType") or "").strip()
         )
-        if request.execution.fill_model.type == "next_bar_open" and not has_explicit_type:
+        if request.execution.fill_model.type in {"next_bar_open", "bar_close"} and not has_explicit_type:
             defaults_mapping["orderType"] = "MKT"
             resolved["defaults"] = defaults_mapping
         return resolved
