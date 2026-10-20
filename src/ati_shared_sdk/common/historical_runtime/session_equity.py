@@ -306,6 +306,17 @@ class ResearchSessionEquity:
         self.last_start, self.last_end, self.last_session = opened, closed, index
         self.last_exposure = exposed_after
 
+    def is_final_session_close(self, bar: Mapping[str, Any]) -> bool:
+        """Only an observed final economic close may settle an overnight tail.
+
+        The request may retain later context bars (for example a midnight end).
+        Those bars cannot extend the frozen economic window or supply its price.
+        """
+        opened, closed, index = self._bar_bounds(bar)
+        return (self.overnight_allowed and index == len(self.manifest) - 1
+                and opened == self.last_start and closed == self.last_end
+                and closed == self.closes[-1] and index in self.observations)
+
     def settle_terminal(self, bar: Mapping[str, Any], *, cash: float, trades: Sequence[Any]) -> None:
         """Replace the just-observed close with final cash, including all exit costs."""
         opened, closed, index = self._bar_bounds(bar)
