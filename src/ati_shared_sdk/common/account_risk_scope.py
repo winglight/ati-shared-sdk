@@ -1,4 +1,4 @@
-"""Pure identity/admission contract shared by Risk and Orders.
+"""Pure account identity and diagnostic contracts.
 
 No Redis, broker, clock, account configuration, or trading side effects. Account
 numbers enter only the builder and are represented by a full SHA256 fingerprint.
@@ -25,23 +25,28 @@ class AccountRiskHaltState:
     unknown: bool
 
     def blocked(self, now: datetime) -> bool:
-        return self.unknown or self.daily_halt or bool(self.halt_until and now < self.halt_until)
+        # Unknown data is diagnostic, never an additional halt condition.
+        return self.daily_halt or bool(self.halt_until and now < self.halt_until)
 
 
 def parse_account_risk_halt(daily_value: Any, until_value: Any) -> AccountRiskHaltState:
     """Interpret persisted flags identically without rewriting unknown state."""
     def text(value: Any) -> str:
         return value.decode("utf-8").strip() if isinstance(value, bytes) else str(value or "").strip()
+    unknown = False
     try:
-        daily, until = text(daily_value), text(until_value)
-        if daily not in {"", "0", "1"}:
-            return AccountRiskHaltState(False, None, True)
+        daily = text(daily_value)
+        unknown = daily not in {"", "0", "1"}
+    except (ValueError, UnicodeError):
+        daily, unknown = "", True
+    try:
+        until = text(until_value)
         expiry = datetime.fromisoformat(until) if until else None
         if expiry is not None and expiry.tzinfo is None:
             expiry = expiry.replace(tzinfo=timezone.utc)
-        return AccountRiskHaltState(daily == "1", expiry, False)
     except (ValueError, UnicodeError):
-        return AccountRiskHaltState(False, None, True)
+        expiry, unknown = None, True
+    return AccountRiskHaltState(daily == "1", expiry, unknown)
 
 
 def _scope_key(canonical: Mapping[str, Any]) -> str:
@@ -125,7 +130,10 @@ def account_risk_admission_ready(
     initial_equity: Any,
     trade_loss_evidence: Any,
 ) -> bool:
-    """Readiness only; the caller must also enforce stored/current legacy halts.
+    """Deprecated diagnostic helper, retained for import compatibility only.
+
+    This evidence summary must not be used as an order admission condition.
+    Unknown identity, baseline or history does not create a trading halt.
 
     ``identity`` must be the output of parse_account_risk_scope. Its logical ID
     proves that parsing required the publisher's strict source-binding marker.
