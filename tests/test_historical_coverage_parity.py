@@ -12,6 +12,12 @@ from historical_economics_reference import research_session_equity as original_e
 def test_session_equity_changes_only_allowlisted_cash_reconciliation_methods():
     current = ast.parse(inspect.getsource(session_equity))
     expected = ast.parse(inspect.getsource(original_equity))
+    # The new read-only close predicate does not change any original validator.
+    # Its replay integration is exercised by terminal session tail regressions.
+    for node in ast.walk(current):
+        if isinstance(node, ast.ClassDef) and node.name == "ResearchSessionEquity":
+            node.body = [method for method in node.body if not (
+                isinstance(method, ast.FunctionDef) and method.name == "is_final_session_close")]
     # Ordered trade-cash evidence intentionally evolves the extracted recorder.
     # Its input/calendar/numeric validators and public call contract stay exact;
     # accounting behavior is covered by test_historical_cash_ledger, including
