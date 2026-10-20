@@ -388,6 +388,8 @@ class StrategyExitLifecycleV3(UnifiedRuntimeModel):
         rule_ids = [item.rule_id for item in self.rules]
         if len(rule_ids) != len(set(rule_ids)):
             raise UnifiedRuntimeContractError("strategy exit rules must have unique ruleId")
+        if sum(item.enabled and item.semantic == "take_profit.reference_price" for item in self.rules) > 1:
+            raise UnifiedRuntimeContractError("Only one enabled reference take-profit target may bind a position.")
         if any(item.semantic.startswith(_ASSET_EE_SEMANTIC_PREFIXES) for item in self.rules):
             raise UnifiedRuntimeContractError(
                 "Asset/session/emergency EE semantics are forbidden in strategy lifecycle v3"

@@ -537,6 +537,14 @@ async def replay_history_batch(
                             pending_order.order_id, position.entry_time, quantity=position.quantity
                         )
                         session.risk_trade_count_by_day = budget.counts()
+                    if position is not None and position.entry_order.get("entryProtectionExit"):
+                        # Only the fixed-reference TP entry contract installs
+                        # this marker. Record the real fill first, then exit at
+                        # that fill before observing any execution-bar range.
+                        position, cash = self._close_if_stop_or_target_hit(
+                            state=state, position=position, bar=bar,
+                            cash=cash, point_value=point_value,
+                        )
                 if pending_order.state != "PENDING_ORDER":
                     session.filled_entry_budget.release(pending_order.order_id)
                     if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
@@ -604,6 +612,12 @@ async def replay_history_batch(
             and str(signal.get("intent") or signal.get("action") or "").upper() == "REVERSE"
             else []
         )
+        # A newly filled bar-close reference target has no exposure to the
+        # preceding bar range. Account risk sees only the observable close.
+        account_risk_bar = bar
+        if (position is not None and position.entry_order.get("referenceTakeProfitProtection")
+                and position.entry_time >= self._bar_close_timestamp(bar, request.timeframe)):
+            account_risk_bar = {**bar, "open": bar["close"], "high": bar["close"], "low": bar["close"]}
         intrabar_account_risk_trigger: dict[str, Any] | None = None
         if session.account_rule_state is not None:
             # Advance the trading session before admitting a signal even
@@ -617,7 +631,7 @@ async def replay_history_batch(
                     side=position.side,
                     quantity=position.quantity,
                     point_value=point_value,
-                    bar=bar,
+                    bar=account_risk_bar,
                 )
             intrabar_transition = session.account_rule_state.advance(
                 timestamp=current_time,
@@ -668,7 +682,7 @@ async def replay_history_batch(
                     quantity=position.quantity,
                     point_value=point_value,
                     trigger_equity=trigger_equity,
-                    bar=bar,
+                    bar=account_risk_bar,
                     symbol=position.symbol,
                 )
                 position, cash = self._close_position(
@@ -990,7 +1004,7 @@ async def replay_history_batch(
                 side=position.side,
                 quantity=position.quantity,
                 point_value=point_value,
-                bar=bar,
+                bar=account_risk_bar,
             )
         state.account_equity_path.append(
             {"timestamp": current_time.isoformat(), "equity": risk_equity}
@@ -1049,7 +1063,7 @@ async def replay_history_batch(
                         quantity=position.quantity,
                         point_value=point_value,
                         trigger_equity=trigger_equity,
-                        bar=bar,
+                        bar=account_risk_bar,
                         symbol=position.symbol,
                     )
                     position, cash = self._close_position(
