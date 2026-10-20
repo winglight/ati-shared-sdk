@@ -592,7 +592,7 @@ async def test_llm_service_immediately_fails_over_when_quota_is_exhausted(
 
 
 @pytest.mark.asyncio
-async def test_llm_service_retries_transient_5xx_once_before_failover(
+async def test_llm_service_switches_immediately_on_first_transient_5xx(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     primary = LlmProviderConfig(provider_id="primary", url="https://primary.example/v1", priority=0)
@@ -635,7 +635,7 @@ async def test_llm_service_retries_transient_5xx_once_before_failover(
     result = await service.run(module="test_module", variables={})
 
     assert result.ok is True
-    assert calls == ["primary", "primary", "backup"]
+    assert calls == ["primary", "backup"]
 
 
 @pytest.mark.asyncio
@@ -685,8 +685,10 @@ async def test_llm_service_max_attempts_one_skips_same_provider_retry_but_keeps_
 
 
 @pytest.mark.asyncio
-async def test_llm_service_max_providers_one_prevents_failover(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("legacy_limit", [0, 1, 99, None])
+@pytest.mark.parametrize("failover_enabled", [True, False])
+async def test_legacy_caller_provider_limit_cannot_control_central_failover(
+    monkeypatch: pytest.MonkeyPatch, caplog, legacy_limit, failover_enabled,
 ) -> None:
     primary = LlmProviderConfig(provider_id="primary", url="https://primary.example/v1", priority=0)
     backup = LlmProviderConfig(provider_id="backup", url="https://backup.example/v1", priority=10)
@@ -707,7 +709,7 @@ async def test_llm_service_max_providers_one_prevents_failover(
             refresh=_async_noop,
             get_config=lambda: primary,
             get_active_provider_id=lambda: "primary",
-            get_failover_policy=lambda: LlmFailoverPolicy(enabled=True),
+            get_failover_policy=lambda: LlmFailoverPolicy(enabled=failover_enabled),
             list_providers=lambda: [primary, backup],
         ),
         template_store=SimpleNamespace(
@@ -726,11 +728,12 @@ async def test_llm_service_max_providers_one_prevents_failover(
         module="test_module",
         variables={},
         max_attempts=1,
-        max_providers=1,
+        max_providers=legacy_limit,
     )
 
     assert result.ok is False
-    assert calls == ["primary"]
+    assert calls == (["primary", "backup"] if failover_enabled else ["primary"])
+    assert "max_providers task option ignored" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -977,7 +980,7 @@ async def test_web_ai_attachment_retry_starts_clean_instead_of_uploading_twice(
         attachment_count = len(attachments) if isinstance(attachments, list) else 0
         calls.append((bool(kwargs["reuse_session"]), attachment_count))
         if len(calls) == 2:
-            raise httpx.ReadTimeout("temporary Web AI timeout after upload")
+            raise LlmProviderRateLimitError("request too frequent after upload", provider="chatgpt", retry_after=1)
         return '{"ok":true}', None
 
     monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
@@ -1010,7 +1013,7 @@ async def test_web_ai_attachment_retry_starts_clean_instead_of_uploading_twice(
 
 
 @pytest.mark.asyncio
-async def test_web_ai_remains_eligible_after_one_transient_request_failure(
+async def test_web_ai_opens_circuit_after_first_transient_request_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = LlmProviderConfig(
@@ -1036,15 +1039,15 @@ async def test_web_ai_remains_eligible_after_one_transient_request_failure(
     second = await service.run(module="test_module", variables={})
 
     assert first.ok is False
-    assert status_after_failure["status"] == "closed"
+    assert status_after_failure["status"] == "open"
     assert status_after_failure["consecutiveFailures"] == 1
-    assert second.ok is True
-    assert calls == 3
-    assert service.runtime_status()["providers"][0]["consecutiveFailures"] == 0
+    assert second.ok is False
+    assert calls == 1
+    assert service.runtime_status()["providers"][0]["consecutiveFailures"] == 1
 
 
 @pytest.mark.asyncio
-async def test_web_ai_opens_circuit_after_three_transient_request_failures(
+async def test_web_ai_circuit_prevents_repeated_dispatch_after_first_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = LlmProviderConfig(
@@ -1072,10 +1075,10 @@ async def test_web_ai_opens_circuit_after_three_transient_request_failures(
 
     assert all(result.ok is False for result in results)
     assert status_after_failures["status"] == "open"
-    assert status_after_failures["consecutiveFailures"] == 3
+    assert status_after_failures["consecutiveFailures"] == 1
     assert skipped.ok is False
     assert "LLM_ALL_PROVIDERS_UNAVAILABLE" in str(skipped.error)
-    assert calls == 6
+    assert calls == 1
 
 
 @pytest.mark.asyncio
@@ -1345,6 +1348,8 @@ async def test_llm_service_reports_retry_after_to_governor_on_rate_limit(
             )
 
     async def rate_limited(**_kwargs: object) -> str:
+        if releases:
+            return '{"ok":true}'
         raise LlmProviderRateLimitError(
             "request too frequent",
             provider="chatgpt",
@@ -1363,10 +1368,15 @@ async def test_llm_service_reports_retry_after_to_governor_on_rate_limit(
     )
     service.set_request_governor(Governor())  # type: ignore[arg-type]
 
+    waits = []
+    async def wait(seconds):
+        waits.append(seconds)
+    monkeypatch.setattr("ati_shared_sdk.llm.service.asyncio.sleep", wait)
     result = await service.run(module="test_module", variables={}, max_attempts=1)
 
-    assert result.ok is False
-    assert releases == [("rate_limited", 900)]
+    assert result.ok is True
+    assert waits == pytest.approx([900], abs=0.1)
+    assert releases == [("rate_limited", 900), ("success", None)]
 
 
 async def _async_noop() -> None:
@@ -1375,3 +1385,147 @@ async def _async_noop() -> None:
 
 async def _async_sleep_noop(_seconds: float) -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_provider_policy_controls_are_not_public_task_parameters():
+    import inspect
+    assert "max_providers" not in inspect.signature(LlmService.run).parameters
+    assert "max_providers" not in inspect.signature(LlmService._run_once).parameters
+    service = LlmService(config_store=SimpleNamespace(), template_store=SimpleNamespace(), log_store=SimpleNamespace())
+    with pytest.raises(TypeError, match="Unsupported LLM task option"):
+        await service.run(module="test", variables={}, provider_id="override")
+
+
+@pytest.mark.asyncio
+async def test_provider_switch_does_not_reset_task_execution_deadline(monkeypatch):
+    primary = LlmProviderConfig(provider_id="primary", url="https://primary.example/v1")
+    backup = LlmProviderConfig(provider_id="backup", url="https://backup.example/v1")
+    calls = []
+    async def request(**kwargs):
+        provider = kwargs["config"].provider_id
+        calls.append(provider)
+        await asyncio.sleep(0.65)
+        if provider == "primary":
+            raise httpx.ConnectError("offline fixture")
+        return '{"ok":true}', None
+    monkeypatch.setattr("ati_shared_sdk.llm.service._request_chat_completion", request)
+    service = LlmService(config_store=SimpleNamespace(refresh=_async_noop,
+        get_config=lambda: primary, get_active_provider_id=lambda: "primary",
+        get_failover_policy=lambda: LlmFailoverPolicy(enabled=True),
+        list_providers=lambda: [primary, backup]),
+        template_store=SimpleNamespace(refresh=_async_noop,
+            find_template=lambda *_: LlmPromptTemplate(id="fixture", module="test", name="Test", template="Hello")),
+        log_store=SimpleNamespace(log_request=lambda **_: "log"))
+    result = await service.run(module="test", variables={}, max_attempts=1, timeout_seconds=1)
+    assert result.ok is False
+    assert "LLM_RUN_TIMEOUT" in result.error
+    assert calls == ["primary", "backup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['connect', '5xx'])
+async def test_first_transport_failure_disables_alerts_and_continues_same_request(monkeypatch, kind):
+    primary = LlmProviderConfig(provider_id='primary', url='https://primary.example')
+    backup = LlmProviderConfig(provider_id='backup', url='https://backup.example')
+    service = _test_llm_service(primary)
+    service._config_store.list_providers = lambda: [primary, backup]
+    service._config_store.get_failover_policy = lambda: LlmFailoverPolicy(enabled=True)
+    disabled, events, calls = [], [], []
+    async def disable(config):
+        disabled.append(config.provider_id)
+        return True
+    async def notify(payload):
+        events.append(payload)
+    service._config_store.disable_failed_provider = disable
+    service._upstream_5xx_notifier = notify
+    async def request(**kwargs):
+        calls.append((kwargs['config'].provider_id, kwargs['prompt']))
+        if kwargs['config'] == primary:
+            if kind == 'connect':
+                raise httpx.ConnectError('secret fixture-token https://secret.example/?token=fixture-token')
+            response = httpx.Response(503, request=httpx.Request('POST', primary.url))
+            raise httpx.HTTPStatusError('fixture-token', request=response.request, response=response)
+        return '{"ok":true}'
+    monkeypatch.setattr('ati_shared_sdk.llm.service._request_chat_completion', request)
+    result = await service.run(module='test_module', variables={}, request_id='logical-1', max_attempts=99)
+    assert result.ok
+    assert [p for p, _ in calls] == ['primary', 'backup']
+    assert calls[0][1] == calls[1][1]
+    assert disabled == ['primary']
+    alerts = [e for e in events if e['event'] == 'cloud.llm.provider_5xx']
+    assert len(alerts) == 1 and alerts[0]['requestId'] == 'logical-1'
+    assert 'fixture-token' not in str(events)
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_wait_can_be_cancelled_without_all_failed_alert(monkeypatch):
+    service = _test_llm_service(LlmProviderConfig(url='https://fixture'))
+    waiting = asyncio.Event()
+    alerts = []
+    async def notify(payload): alerts.append(payload)
+    service._upstream_5xx_notifier = notify
+    async def request(**kwargs):
+        raise LlmProviderRateLimitError('slow down', provider='fixture', retry_after=60)
+    async def wait(seconds):
+        assert seconds > 0
+        waiting.set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr('ati_shared_sdk.llm.service._request_chat_completion', request)
+    monkeypatch.setattr('ati_shared_sdk.llm.service.asyncio.sleep', wait)
+    task = asyncio.create_task(service.run(module='test_module', variables={}))
+    await waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not alerts
+
+
+def test_retry_after_supports_http_date_and_nonzero_minimum():
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+    from ati_shared_sdk.llm.service import _retry_after_from_payload
+    response = httpx.Response(429, headers={'Retry-After': format_datetime(datetime.now(UTC) + timedelta(seconds=120))})
+    assert 119 <= _retry_after_from_payload({}, response=response) <= 120
+    assert _retry_after_from_payload({'retry_after': 0.1}) == 1
+    assert _retry_after_from_payload({'retry_after': -1}) == 1
+
+
+@pytest.mark.asyncio
+async def test_external_total_deadline_cancels_scheduled_rate_limit_wait(monkeypatch):
+    service = _test_llm_service(LlmProviderConfig(url='https://fixture'))
+    calls, alerts = [], []
+    async def notify(payload): alerts.append(payload)
+    service._upstream_5xx_notifier = notify
+    async def request(**kwargs):
+        calls.append('call')
+        raise LlmProviderRateLimitError('slow down', provider='fixture', retry_after=60)
+    monkeypatch.setattr('ati_shared_sdk.llm.service._request_chat_completion', request)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.01):
+            await service.run(module='test_module', variables={}, timeout_seconds=300)
+    assert calls == ['call']
+    assert not alerts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['disable', 'credentials'])
+async def test_429_wait_revalidates_admin_edits_before_next_dispatch(monkeypatch, change):
+    from dataclasses import replace
+    original = LlmProviderConfig(url='https://fixture')
+    current = [original]
+    service = _test_llm_service(original)
+    service._config_store.list_providers = lambda: current
+    calls = []
+    async def request(**kwargs):
+        calls.append(kwargs['config'])
+        raise LlmProviderRateLimitError('slow down', provider='fixture', retry_after=1)
+    async def wait(seconds):
+        current[:] = [replace(original, enabled=False) if change == 'disable'
+                      else replace(original, token='replacement-fixture')]
+    monkeypatch.setattr('ati_shared_sdk.llm.service._request_chat_completion', request)
+    monkeypatch.setattr('ati_shared_sdk.llm.service.asyncio.sleep', wait)
+    result = await service.run(module='test_module', variables={})
+    assert not result.ok
+    assert 'AI_PROVIDER_CHANGED_RETRY_REQUIRED' in result.error
+    assert calls == [original]
