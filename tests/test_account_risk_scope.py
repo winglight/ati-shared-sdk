@@ -87,7 +87,7 @@ def test_changed_actual_account_or_adapter_cannot_reuse_scope():
     assert parse_account_risk_scope(scope, metadata) is None
 
 
-def test_unbound_identity_is_diagnostic_but_not_admitted():
+def test_unbound_identity_has_incomplete_diagnostic_evidence():
     scope, metadata = build_account_risk_scope(adapter_id="test_profile", account="SYNTHETIC_A")
     identity = parse_account_risk_scope(scope, metadata)
     assert identity is not None and identity["broker_account_id"] is None
@@ -95,7 +95,7 @@ def test_unbound_identity_is_diagnostic_but_not_admitted():
 
 
 @pytest.mark.parametrize("initial", [None, "", "invalid", 0, -1, "nan", "inf", "-inf", True, {}])
-def test_admission_rejects_missing_invalid_or_nonpositive_baseline(initial):
+def test_diagnostic_reports_missing_invalid_or_nonpositive_baseline(initial):
     scope, metadata = built()
     assert not account_risk_admission_ready(
         parse_account_risk_scope(scope, metadata), initial, "VERIFIED"
@@ -103,7 +103,7 @@ def test_admission_rejects_missing_invalid_or_nonpositive_baseline(initial):
 
 
 @pytest.mark.parametrize("evidence", [None, "", "UNVERIFIED", " VERIFIED ", b"\xff", True])
-def test_admission_rejects_unproven_trade_history(evidence):
+def test_diagnostic_reports_unproven_trade_history(evidence):
     scope, metadata = built()
     assert not account_risk_admission_ready(
         parse_account_risk_scope(scope, metadata), 100, evidence
@@ -112,9 +112,13 @@ def test_admission_rejects_unproven_trade_history(evidence):
 
 @pytest.mark.parametrize("daily, until, blocked, unknown", [
     (None, None, False, False), ("0", "", False, False),
-    (b"1", None, True, False), ("broken", None, True, True),
-    (b"\xff", None, True, True), (None, b"\xff", True, True),
-    (None, "broken", True, True),
+    (b"1", None, True, False), ("broken", None, False, True),
+    (b"\xff", None, False, True), (None, b"\xff", False, True),
+    (None, "broken", False, True),
+    ("1", "broken", True, True),
+    (b"1", b"\xff", True, True),
+    ("broken", "2026-10-20T00:00:00+00:00", True, True),
+    (b"\xff", "2026-10-20T00:00:00+00:00", True, True),
     (None, "2026-10-20T00:00:00+00:00", True, False),
     (None, "2026-10-18T00:00:00+00:00", False, False),
     (None, "2026-10-20T00:00:00", True, False),
