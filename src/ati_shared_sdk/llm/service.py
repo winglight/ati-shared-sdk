@@ -12,6 +12,8 @@ import time
 import base64
 import gzip
 import hashlib
+import math
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
@@ -70,7 +72,6 @@ _DEFAULT_USER_AGENT = (
 _LLM_REQUEST_MAX_ATTEMPTS = 3
 _LLM_DEFAULT_TIMEOUT_SECONDS = 300
 _LLM_MIN_TIMEOUT_SECONDS = 1
-_WEB_AI_TRANSIENT_FAILURE_THRESHOLD = 3
 _LLM_REQUEST_RETRYABLE_STATUS_CODES = {502, 503, 504}
 _LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS = (
     "all connection attempts failed",
@@ -250,6 +251,8 @@ class LlmProviderConfig:
     temperature: float | None = None
     account_key: str | None = None
     concurrency_limit: int = 1
+    health_disabled_reason: str | None = None
+    health_disabled_at: str | None = None
 
     def __post_init__(self) -> None:
         if self.level not in {"L1", "L2"}:
@@ -294,6 +297,8 @@ class LlmProviderConfig:
             "temperature": self.temperature,
             "accountKey": self.account_key,
             "concurrencyLimit": self.concurrency_limit,
+            "healthDisabledReason": self.health_disabled_reason,
+            "healthDisabledAt": self.health_disabled_at,
         }
 
     @classmethod
@@ -341,6 +346,8 @@ class LlmProviderConfig:
             temperature=float(payload["temperature"]) if payload.get("temperature") is not None else None,
             account_key=_string_or_none(payload.get("accountKey")),
             concurrency_limit=int(payload.get("concurrencyLimit", 1)),
+            health_disabled_reason=_string_or_none(payload.get("healthDisabledReason")),
+            health_disabled_at=_string_or_none(payload.get("healthDisabledAt")),
         )
 
 
@@ -1023,8 +1030,6 @@ class _LlmProviderRuntimeState:
 class _LlmFailureDecision:
     reason: str
     failover: bool
-    immediate_open: bool
-    retry_same_provider: bool
     cooldown_seconds: int | None = None
 
 
@@ -1286,6 +1291,31 @@ class LlmProviderConfigStore:
         self._registry_version = expected_version + 1
         self._updated_at = updated_at
         return updated_at
+
+    async def disable_failed_provider(self, failed: LlmProviderConfig) -> bool:
+        """Persist a health disable without overwriting concurrent administrator edits.
+
+        Unlike an administrative registry edit, a health failure must be allowed
+        to disable the last provider without changing routing or failover policy.
+        A response from an obsolete endpoint/configuration cannot disable its replacement.
+        """
+        for _ in range(3):
+            await self.refresh()
+            current = next((item for item in self.list_providers()
+                            if item.provider_id == failed.provider_id), None)
+            if current != failed or not current.enabled:
+                return False
+            registry = replace(self._registry, providers=tuple(
+                replace(item, enabled=False, health_disabled_reason="transient_upstream_failure",
+                        health_disabled_at=datetime.now(UTC).isoformat()) if item.provider_id == failed.provider_id else item
+                for item in self._registry.providers))
+            try:
+                await self._persist_registry(registry)
+                return True
+            except ValueError as exc:
+                if str(exc) != "AI_PROVIDER_VERSION_CONFLICT":
+                    raise
+        raise ValueError("AI_PROVIDER_VERSION_CONFLICT")
 
     @property
     def updated_at(self) -> str | None:
@@ -1912,12 +1942,25 @@ class LlmService:
         template_id: str | None = None,
         request_id: str | None = None,
         max_attempts: int | None = None,
-        max_providers: int | None = None,
         timeout_seconds: int | None = None,
         continuation: Mapping[str, Any] | None = None,
         continuation_key: str | None = None,
         routing_subject_resolver: Callable[[], Awaitable[LlmRoutingSubject]] | None = None,
+        **legacy_options: Any,
     ) -> LlmRunResult:
+        """Run a task through the centrally configured provider policy.
+
+        Provider eligibility and failover are internal policy, not task options.
+        Accept the removed max_providers keyword only for rolling-upgrade
+        compatibility; its value cannot restrict or expand the provider chain.
+        """
+        unknown = set(legacy_options) - {"max_providers"}
+        if unknown:
+            raise TypeError("Unsupported LLM task option: " + sorted(unknown)[0])
+        if "max_providers" in legacy_options:
+            LOGGER.warning("Deprecated max_providers task option ignored; provider failover is centrally managed")
+        if max_attempts is not None:
+            LOGGER.warning("Deprecated max_attempts task option ignored; failure transitions are centrally managed")
         # Governed Web AI calls queue before the process-local lock so a later
         # interactive request can take priority over a waiting background job.
         # The distributed governor still guarantees one active Web AI request.
@@ -1931,7 +1974,6 @@ class LlmService:
                     template_id=template_id,
                     request_id=request_id,
                     max_attempts=max_attempts,
-                    max_providers=max_providers,
                     timeout_seconds=timeout_seconds,
                     continuation=continuation,
                     continuation_key=continuation_key,
@@ -1945,7 +1987,6 @@ class LlmService:
                 template_id=template_id,
                 request_id=request_id,
                 max_attempts=max_attempts,
-                max_providers=max_providers,
                 timeout_seconds=timeout_seconds,
                 continuation=continuation,
                 continuation_key=continuation_key,
@@ -1961,7 +2002,6 @@ class LlmService:
         template_id: str | None = None,
         request_id: str | None = None,
         max_attempts: int | None = None,
-        max_providers: int | None = None,
         timeout_seconds: int | None = None,
         continuation: Mapping[str, Any] | None = None,
         continuation_key: str | None = None,
@@ -1972,8 +2012,8 @@ class LlmService:
         await self._template_store.refresh()
         active_config = self._config_store.get_config()
         policy = self._failover_policy()
-        # max_attempts limits requests to each provider; only the failover
-        # policy controls whether later providers remain eligible.
+        # Provider failure transitions are central policy. max_attempts is retained
+        # for source compatibility, never as a provider-chain/retry control.
         ai_policy = getattr(self._config_store, "get_ai_policy", lambda: LlmAiPolicy())()
         route_metadata: dict[str, Any] = {}
         if ai_policy.routing_enabled or ai_policy.free_members_l1_only:
@@ -1993,8 +2033,6 @@ class LlmService:
                               "effectiveLevel": level, "policyVersion": ai_policy.version}
         else:
             candidates = self._eligible_provider_candidates(policy)
-        if max_providers is not None:
-            candidates = candidates[:max(1, int(max_providers))]
         run_timeout_seconds = max(1, int(timeout_seconds)) if timeout_seconds is not None else None
         run_deadline = (
             time.perf_counter() + run_timeout_seconds if run_timeout_seconds is not None else None
@@ -2100,15 +2138,22 @@ class LlmService:
                     selected_config.provider_id,
                     _LlmProviderRuntimeState(),
                 )
-                half_open_probe = state.status == "half_open"
                 provider_succeeded = False
-                configured_attempt_limit = 2 if max_attempts is None else max(1, int(max_attempts))
-                attempt_limit = 1 if half_open_probe else configured_attempt_limit
-                for attempt in range(1, attempt_limit + 1):
+                attempt = 0
+                # Only throttling schedules another dispatch to the same provider.
+                # Other failures advance immediately, never retrying it first.
+                while True:
+                    attempt += 1
                     request_permit: LlmRequestPermit | None = None
                     fallback_lock_acquired = False
                     dispatch_started = False
                     try:
+                        if state.failure_reason == "rate_limited" and state.open_until:
+                            wait_started = time.perf_counter()
+                            await asyncio.sleep(max(1, state.open_until - time.time()))
+                            if run_deadline is not None:
+                                run_deadline += time.perf_counter() - wait_started
+                            state.open_until = None
                         if not selected_config.url:
                             raise RuntimeError("LLM URL is not configured")
                         if self._request_governor is not None:
@@ -2317,11 +2362,7 @@ class LlmService:
                         if isinstance(exc, LlmIncompleteResponseError):
                             upstream_token_usage = exc.token_usage
                         decision = _classify_llm_failure(exc)
-                        retry_after = (
-                            exc.retry_after
-                            if isinstance(exc, LlmProviderRateLimitError)
-                            else None
-                        )
+                        retry_after = decision.cooldown_seconds if decision.reason == "rate_limited" else None
                         await self._release_request_permit(
                             request_permit,
                             outcome=decision.reason,
@@ -2338,22 +2379,35 @@ class LlmService:
                                 "error": str(exc).strip() or exc.__class__.__name__,
                             }
                         )
-                        if decision.retry_same_provider and attempt < attempt_limit:
-                            await asyncio.sleep(_llm_request_retry_delay(exc, attempt=attempt))
-                            continue
                         self._mark_provider_failure(
                             selected_config.provider_id,
                             decision=decision,
                             policy=policy,
                             error=str(exc).strip() or exc.__class__.__name__,
                         )
-                        await self._notify_failure_if_required(
-                            module=module,
-                            request_id=request_id,
-                            config=selected_config,
-                            exc=exc,
-                            decision=decision,
-                        )
+                        if decision.reason == "rate_limited":
+                            # Preserve the logical request across scheduler waits. A
+                            # canceled task propagates CancelledError without all-failed
+                            # notification. Never spin or immediately retry a 429.
+                            continue
+                        notify_failure = True
+                        if decision.reason == "transient_upstream_failure":
+                            disable = getattr(self._config_store, "disable_failed_provider", None)
+                            if disable is not None:
+                                try:
+                                    notify_failure = await disable(selected_config)
+                                except Exception:
+                                    # Local circuit remains open; persistence failure must
+                                    # not suppress notification or healthy backup dispatch.
+                                    LOGGER.exception("Failed to persist LLM provider health disable")
+                        if notify_failure:
+                            await self._notify_failure_if_required(
+                                module=module,
+                                request_id=request_id,
+                                config=selected_config,
+                                exc=exc,
+                                decision=decision,
+                            )
                         failed_provider = selected_config
                         if not policy.enabled or not decision.failover:
                             if decision.failover:
@@ -2486,8 +2540,10 @@ class LlmService:
             state = self._provider_states.setdefault(item.provider_id, _LlmProviderRuntimeState())
             if state.status in {"open", "quota_exhausted"}:
                 if state.open_until is not None and state.open_until > now:
-                    continue
-                state.status = "half_open"
+                    if state.failure_reason != "rate_limited":
+                        continue
+                else:
+                    state.status = "half_open"
             eligible.append(item)
         return eligible
 
@@ -2534,18 +2590,6 @@ class LlmService:
         state.failure_reason = decision.reason
         if not decision.failover:
             return
-        if (
-            provider_id == "web-ai"
-            and state.status == "closed"
-            and not decision.immediate_open
-            and state.consecutive_failures < _WEB_AI_TRANSIENT_FAILURE_THRESHOLD
-        ):
-            # Browser-backed Web AI can fail sporadically while the provider is
-            # still healthy. Keep it eligible for a later user regeneration
-            # until several complete requests have failed consecutively.
-            state.cooldown_seconds = 0
-            state.open_until = None
-            return
         if decision.reason == "quota_exhausted":
             cooldown = policy.quota_probe_seconds
             state.status = "quota_exhausted"
@@ -2560,7 +2604,7 @@ class LlmService:
         state.cooldown_seconds = min(
             max(int(cooldown), 1),
             policy.max_cooldown_seconds
-            if decision.reason != "quota_exhausted"
+            if decision.reason not in {"quota_exhausted", "rate_limited"}
             else max(int(cooldown), 1),
         )
         state.open_until = time.time() + state.cooldown_seconds
@@ -2578,6 +2622,12 @@ class LlmService:
     ) -> None:
         if self._upstream_5xx_notifier is None:
             return
+        safe_extra = dict(extra or {})
+        for key in ("attempts", "providers"):
+            if key in safe_extra:
+                safe_extra[key] = [{k: v for k, v in item.items()
+                                    if k not in {"error", "lastError"}}
+                                   for item in safe_extra[key]]
         payload = {
             "event": event,
             "module": module,
@@ -2587,9 +2637,11 @@ class LlmService:
             "providerName": config.name,
             "model": config.model,
             "priority": config.priority,
-            "error": error,
+            # Exception text can contain authenticated URLs or response secrets.
+            # Administrator alerts need classification, never upstream raw bodies.
+            "error": reason,
             "reason": reason,
-            **dict(extra or {}),
+            **safe_extra,
         }
         try:
             await self._upstream_5xx_notifier(payload)
@@ -2610,7 +2662,7 @@ class LlmService:
             event = "cloud.llm.provider_quota_exhausted"
         elif decision.reason == "authentication_failed":
             event = "cloud.llm.provider_auth_failed"
-        elif status_code is not None and 500 <= status_code <= 599:
+        elif decision.reason == "transient_upstream_failure":
             event = "cloud.llm.provider_5xx"
         else:
             return
@@ -3757,21 +3809,16 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
     status_code = _upstream_http_status_code(exc)
     error_text = str(exc or "").strip().lower()
     if isinstance(exc, LlmIncompleteResponseError):
-        return _LlmFailureDecision(reason="incomplete_response", failover=False,
-                                   immediate_open=False, retry_same_provider=False)
+        return _LlmFailureDecision(reason="incomplete_response", failover=False)
     if isinstance(exc, LlmRequestGovernorUnavailableError):
         return _LlmFailureDecision(
             reason="request_governor_unavailable",
             failover=False,
-            immediate_open=False,
-            retry_same_provider=False,
         )
     if isinstance(exc, _LlmRunTimeoutError):
         return _LlmFailureDecision(
             reason="run_timeout",
             failover=False,
-            immediate_open=False,
-            retry_same_provider=False,
         )
     if isinstance(exc, httpx.HTTPStatusError):
         try:
@@ -3801,8 +3848,6 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
         return _LlmFailureDecision(
             reason="quota_exhausted",
             failover=True,
-            immediate_open=True,
-            retry_same_provider=False,
         )
     context_fragments = (
         "context_length_exceeded",
@@ -3814,38 +3859,29 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
         return _LlmFailureDecision(
             reason="context_length_exceeded",
             failover=False,
-            immediate_open=False,
-            retry_same_provider=False,
         )
     if status_code in {401, 403}:
         return _LlmFailureDecision(
             reason="authentication_failed",
             failover=True,
-            immediate_open=True,
-            retry_same_provider=False,
         )
     if status_code == 404 or "model_not_found" in error_text or "model not found" in error_text:
         return _LlmFailureDecision(
             reason="provider_configuration_error",
             failover=True,
-            immediate_open=True,
-            retry_same_provider=False,
         )
     if isinstance(exc, LlmProviderRateLimitError) or status_code == 429:
-        retry_after = exc.retry_after if isinstance(exc, LlmProviderRateLimitError) else None
+        retry_after = (exc.retry_after if isinstance(exc, LlmProviderRateLimitError)
+                       else _retry_after_from_payload({}, response=getattr(exc, "response", None)))
         return _LlmFailureDecision(
             reason="rate_limited",
             failover=True,
-            immediate_open=True,
-            retry_same_provider=False,
             cooldown_seconds=retry_after,
         )
     if isinstance(exc, LlmProviderUnavailableError) and not exc.retryable:
         return _LlmFailureDecision(
             reason="provider_suspended",
             failover=True,
-            immediate_open=True,
-            retry_same_provider=False,
         )
     if (
         isinstance(exc, LlmProviderUnavailableError)
@@ -3866,21 +3902,15 @@ def _classify_llm_failure(exc: Exception) -> _LlmFailureDecision:
         return _LlmFailureDecision(
             reason="transient_upstream_failure",
             failover=True,
-            immediate_open=False,
-            retry_same_provider=True,
         )
     if "llm url is not configured" in error_text:
         return _LlmFailureDecision(
             reason="provider_configuration_error",
             failover=True,
-            immediate_open=True,
-            retry_same_provider=False,
         )
     return _LlmFailureDecision(
         reason="response_processing_failed",
         failover=False,
-        immediate_open=False,
-        retry_same_provider=False,
     )
 
 
@@ -3893,9 +3923,15 @@ def _retry_after_from_payload(
         data.get("recommended_wait_seconds") or data.get("retry_after") or retry_after_header
     )
     try:
-        return int(float(str(retry_raw))) if retry_raw is not None else None
-    except (TypeError, ValueError):
-        return None
+        return max(1, math.ceil(float(str(retry_raw)))) if retry_raw is not None else None
+    except (TypeError, ValueError, OverflowError):
+        try:
+            retry_date = parsedate_to_datetime(str(retry_raw))
+            if retry_date.tzinfo is None:
+                retry_date = retry_date.replace(tzinfo=UTC)
+            return max(1, math.ceil((retry_date - datetime.now(UTC)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def _should_retry_llm_request(exc: Exception) -> bool:
