@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.ee_engine import (
     EEContext, EEPosition, EERiskState, estimate_ee_atr, extract_ee_atr_period,
-    initialize_ee_entry_protection,
+    initialize_ee_entry_protection, reference_take_profit_price_from_signal, has_reference_take_profit,
 )
 from ati_shared_sdk.common.execution_templates import FeeFill, calculate_fill_fees, resolve_fee_profile
 from ati_shared_sdk.common.order_lifecycle import PendingEntryOrder, historical_bar_close_time
@@ -529,6 +529,7 @@ class HistoricalEconomicsMixin:
             order_side="BUY" if normalized_side == "LONG" else "SELL",
             symbol=state.request.symbols[0],
         )
+        reference_take_profit = has_reference_take_profit(ee_spec)
         entry_time = bar["timestamp"]
         entry_time = self._historical_policies.session_policy.entry_time(state.request.execution, entry_time, getattr(state.request, "timeframe", "1m"),
             at_close=state.request.execution.fill_model.type == "bar_close",
@@ -537,6 +538,8 @@ class HistoricalEconomicsMixin:
             state.markers.append({"time": bar["timestamp"].isoformat(), "position": "aboveBar",
                 "color": "#dc2626", "shape": "square", "text": "Entry blocked: session deadline"})
             return position, cash
+        if reference_take_profit and state.request.execution.fill_model.type == "bar_close":
+            entry_time = max(entry_time, self._bar_close_timestamp(bar, state.request.timeframe))
         existing_notional = abs(position.quantity * fill_price * point_value) if position else 0.0
         entry_equity = cash
         if position is not None:
@@ -561,7 +564,7 @@ class HistoricalEconomicsMixin:
                     ee_spec,
                     side=normalized_side,
                 )
-            if effective_stop_price is not None and not self._reference_stop_is_valid_for_entry(
+            if not reference_take_profit and effective_stop_price is not None and not self._reference_stop_is_valid_for_entry(
                 side=normalized_side,
                 entry_price=fill_price,
                 stop_price=effective_stop_price,
@@ -577,7 +580,10 @@ class HistoricalEconomicsMixin:
                     ownerRouteKey=signal.get("routeKey"),
                     entryRouteEpisodeId=signal.get("routeEpisodeId"),
                 ),
-                risk=EERiskState(effectiveStopPrice=effective_stop_price),
+                risk=EERiskState(
+                    effectiveStopPrice=effective_stop_price,
+                    initialTakeProfitPrice=reference_take_profit_price_from_signal(signal, ee_spec),
+                ),
             )
         state.markers.append(
             {
@@ -610,6 +616,8 @@ class HistoricalEconomicsMixin:
             entry_route_episode_id=str(signal.get("routeEpisodeId") or "").strip() or None,
             entry_producer_node_id=str(signal.get("producerNodeId") or "").strip() or None,
         )
+        if reference_take_profit:
+            new_position.entry_order["referenceTakeProfitProtection"] = True
         self._initialize_exit_targets(new_position, ee_spec, ee_atr)
         sizing_reason = size_frozen_position(state.request.execution, new_position,
             equity=entry_equity, point_value=point_value)
@@ -799,9 +807,14 @@ class HistoricalEconomicsMixin:
             limit_price=protection_fill.limit_price if protection_fill else None,
         )
         exit_time = exit_time or bar["timestamp"]
-        if exit_time <= position.entry_time:
+        entry_exit = (getattr(position, "entry_order", None) or {}).get("entryProtectionExit", {})
+        immediate_protection = (
+            isinstance(entry_exit, Mapping) and entry_exit.get("reason") == reason
+            and exit_time == position.entry_time
+        )
+        if exit_time <= position.entry_time and not immediate_protection:
             exit_time = self._bar_close_timestamp(bar, state.request.timeframe)
-        if exit_time <= position.entry_time:
+        if exit_time <= position.entry_time and not immediate_protection:
             raise ValueError("Historical position exit must be later than its entry.")
         multiplier = 1 if position.side == "LONG" else -1
         gross_pnl = (price - position.entry_price) * position.quantity * multiplier * point_value
@@ -1104,6 +1117,17 @@ class HistoricalEconomicsMixin:
         cash: float,
         point_value: float,
     ) -> tuple[_OpenPosition | None, float]:
+        entry_exit = (getattr(position, "entry_order", None) or {}).get("entryProtectionExit")
+        if isinstance(entry_exit, Mapping):
+            # Protection starts at the actual slipped fill, not at the earlier
+            # execution bar open or any pre-entry excursion. Keep both fills.
+            return self._close_position(
+                state=state, position=position, bar=bar, price=position.entry_price,
+                cash=cash, point_value=point_value, reason=entry_exit["reason"],
+                ee_rule_id=entry_exit.get("ruleId"), exit_time=position.entry_time,
+            )
+        if (getattr(position, "entry_order", None) or {}).get("referenceTakeProfitProtection") and position.entry_time >= self._bar_close_timestamp(bar, state.request.timeframe):
+            return position, cash
         if position.stop_loss is None and position.take_profit is None:
             return position, cash
         fill = protective_bar_fill(
@@ -1138,6 +1162,11 @@ class HistoricalEconomicsMixin:
         )
         position.stop_loss = targets["stopLoss"]
         position.take_profit = targets["takeProfit"]
+        decision = targets.get("entryDecision")
+        if decision is not None and decision.action.type == "EXIT_POSITION":
+            position.entry_order["entryProtectionExit"] = {
+                "reason": decision.action.reason, "ruleId": decision.source.rule_id,
+            }
 
     @staticmethod
     def _point_value(symbol: str) -> float:

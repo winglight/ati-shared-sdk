@@ -114,6 +114,47 @@ def historical_position_equity_observation(
     return close_equity, min(close_equity, adverse_equity)
 
 
+def historical_account_limit_fill(
+    *,
+    cash: float,
+    entry_price: float,
+    side: str,
+    quantity: float,
+    point_value: float,
+    trigger_equity: float,
+    bar: Mapping[str, Any],
+    symbol: str,
+):
+    """Resolve an account threshold through the shared executable stop boundary.
+
+    The account threshold is continuous, not an observed tradable quote. Keep
+    its theoretical value separate from the adverse executable tick and gap fill.
+    A crossed theoretical threshold without a reachable legal tick fails closed.
+    """
+    from .historical_runtime.prices import protective_bar_fill
+    import math
+
+    side = str(side).upper()
+    if side not in {"LONG", "SHORT"}:
+        raise ValueError("Historical account liquidation requires LONG or SHORT")
+    raw_values = (cash, entry_price, quantity, point_value, trigger_equity)
+    if not str(symbol).strip() or any(isinstance(value, bool) for value in raw_values):
+        raise ValueError("Historical account liquidation requires instrument identity and numeric inputs")
+    values = [float(value) for value in raw_values]
+    cash, entry_price, quantity, point_value, trigger_equity = values
+    if not all(math.isfinite(value) for value in values) or quantity <= 0 or point_value <= 0:
+        raise ValueError("Historical account liquidation requires finite inputs and positive exposure")
+    direction = 1.0 if side == "LONG" else -1.0
+    trigger_price = float(entry_price) + (float(trigger_equity) - float(cash)) / (float(quantity) * float(point_value) * direction)
+    fill = protective_bar_fill(
+        symbol=symbol, side=side, stop_loss=trigger_price, take_profit=None,
+        open_price=float(bar["open"]), high=float(bar["high"]), low=float(bar["low"]),
+    )
+    if fill is None:
+        raise ValueError("Account liquidation threshold has no reachable executable tick in the observed bar")
+    return fill
+
+
 def historical_account_limit_fill_price(
     *,
     cash: float,
@@ -123,22 +164,13 @@ def historical_account_limit_fill_price(
     point_value: float,
     trigger_equity: float,
     bar: Mapping[str, Any],
+    symbol: str,
 ) -> float:
-    """Estimate a causal stop-style fill when an account limit is crossed."""
-
-    direction = 1.0 if str(side).upper() == "LONG" else -1.0
-    scale = float(quantity) * float(point_value) * direction
-    if scale == 0:
-        return float(bar.get("close"))
-    trigger_price = float(entry_price) + (float(trigger_equity) - float(cash)) / scale
-    open_price = float(bar.get("open", trigger_price))
-    if direction > 0:
-        fill_price = open_price if open_price <= trigger_price else trigger_price
-    else:
-        fill_price = open_price if open_price >= trigger_price else trigger_price
-    low = float(bar.get("low", fill_price))
-    high = float(bar.get("high", fill_price))
-    return min(max(fill_price, low), high)
+    """Price-only compatibility entry point; instrument identity is mandatory."""
+    return historical_account_limit_fill(
+        cash=cash, entry_price=entry_price, side=side, quantity=quantity,
+        point_value=point_value, trigger_equity=trigger_equity, bar=bar, symbol=symbol,
+    ).price
 
 
 def _parse_timestamp(value: Any) -> datetime:

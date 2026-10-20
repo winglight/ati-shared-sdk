@@ -27,12 +27,14 @@ from ati_shared_sdk.common.order_lifecycle import (
 )
 from ati_shared_sdk.common.prop_evaluation import (
     AccountRuleState,
-    historical_account_limit_fill_price,
+    historical_account_limit_fill,
     historical_position_equity_observation,
 )
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
 from .state import _OpenPosition, _ReplaySession
 from .contracts import HistoricalReplayPolicies
+from .execution_feedback import bind_execution_feedback
+from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
 from zoneinfo import ZoneInfo
 
 HISTORICAL_REPLAY_VERSION = "shared-historical-replay.v1"
@@ -175,6 +177,10 @@ async def replay_history_batch(
         cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
         position, pending_order = session.position, session.pending_order
         pending_exit_order = session.pending_exit_order
+    bind_execution_feedback(
+        session, workflow, request, run_id,
+        runtime_mode=getattr(self, "_historical_execution_mode", "backtest"),
+    )
     ee_atr_values = self._estimate_atr_series(bars, ee_spec) if ee_spec is not None else None
     # Order Spec is a live-trading execution policy. Historical backtests
     # must be controlled only by request.execution (for example
@@ -196,6 +202,8 @@ async def replay_history_batch(
             previous=session.stateful_workflow,
             computation_replay_states=getattr(state, "stateful_computation_replay_states", None),
         )
+        if session.execution_feedback is not None and session.stateful_workflow is None:
+            raise ValueError("execution_feedback_adapter_context_missing")
         if session.stateful_workflow is not None:
             await self._append_log(
                 run_id,
@@ -204,6 +212,7 @@ async def replay_history_batch(
                 {
                     "staticNodes": len(session.stateful_workflow.precomputed_outputs),
                     "frontierNodes": sorted(session.stateful_workflow.frontier_rows),
+                    "stateMachineWarmup": getattr(session.stateful_workflow, "state_machine_warmup", {}),
                     "prefixMode": (
                         "native_checkpoint" if getattr(state, "stateful_computation_replay_states", None) is not None
                         else "full_history"
@@ -381,6 +390,11 @@ async def replay_history_batch(
         exposed_before = position is not None
         trade_count_before = len(state.trades)
         current_time = bar["timestamp"]
+        if session.execution_feedback is not None:
+            # Freeze before pending fills: a fill on B is first visible on B+1.
+            session.stateful_workflow.execution_feedback_snapshot = session.execution_feedback.begin_bar(
+                session.processed_bars + index, current_time
+            )
         raw_signal = signals[index] if signals is not None else None
         # Session safety runs before pending fills, so a missing cutoff bar
         # cannot be hidden by a next-session pending exit fill.
@@ -486,6 +500,11 @@ async def replay_history_batch(
                     and lifecycle_event.state == "FILLED"
                     and lifecycle_event.price is not None
                 ):
+                    feedback_ref = (
+                        execution_feedback_ref_from_signal(pending_order.signal)
+                        if session.execution_feedback is not None else None
+                    )
+                    previous_position = position
                     position, cash = self._apply_signal(
                         state=state,
                         signal=pending_order.signal,
@@ -502,6 +521,15 @@ async def replay_history_batch(
                             )),
                         point_value=point_value,
                     )
+                    if (session.execution_feedback is not None and position is not None
+                            and position is not previous_position and position.quantity > 0):
+                        # Lifecycle FILLED can still be rejected by final sizing,
+                        # frozen limits or stop validation inside _apply_signal.
+                        session.execution_feedback.record_applied_entry(
+                            pending_order.order_id, feedback_ref, position.quantity,
+                            position.entry_time, symbol=position.symbol, side=position.side.lower(),
+                        )
+                        position.entry_order["executionFeedbackRef"] = feedback_ref
                     if position is not None and position.quantity > 0:
                         budget = session.filled_entry_budget
                         budget.timezone_name = trading_timezone(request.execution, position.symbol)
@@ -509,6 +537,14 @@ async def replay_history_batch(
                             pending_order.order_id, position.entry_time, quantity=position.quantity
                         )
                         session.risk_trade_count_by_day = budget.counts()
+                    if position is not None and position.entry_order.get("entryProtectionExit"):
+                        # Only the fixed-reference TP entry contract installs
+                        # this marker. Record the real fill first, then exit at
+                        # that fill before observing any execution-bar range.
+                        position, cash = self._close_if_stop_or_target_hit(
+                            state=state, position=position, bar=bar,
+                            cash=cash, point_value=point_value,
+                        )
                 if pending_order.state != "PENDING_ORDER":
                     session.filled_entry_budget.release(pending_order.order_id)
                     if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
@@ -576,6 +612,12 @@ async def replay_history_batch(
             and str(signal.get("intent") or signal.get("action") or "").upper() == "REVERSE"
             else []
         )
+        # A newly filled bar-close reference target has no exposure to the
+        # preceding bar range. Account risk sees only the observable close.
+        account_risk_bar = bar
+        if (position is not None and position.entry_order.get("referenceTakeProfitProtection")
+                and position.entry_time >= self._bar_close_timestamp(bar, request.timeframe)):
+            account_risk_bar = {**bar, "open": bar["close"], "high": bar["close"], "low": bar["close"]}
         intrabar_account_risk_trigger: dict[str, Any] | None = None
         if session.account_rule_state is not None:
             # Advance the trading session before admitting a signal even
@@ -589,7 +631,7 @@ async def replay_history_batch(
                     side=position.side,
                     quantity=position.quantity,
                     point_value=point_value,
-                    bar=bar,
+                    bar=account_risk_bar,
                 )
             intrabar_transition = session.account_rule_state.advance(
                 timestamp=current_time,
@@ -633,20 +675,22 @@ async def replay_history_batch(
                     else session.account_rule_state.session_start_balance
                     - abs(session.account_rule_state.daily_loss_amount or 0.0)
                 )
-                liquidation_price = historical_account_limit_fill_price(
+                liquidation_fill = historical_account_limit_fill(
                     cash=cash,
                     entry_price=position.entry_price,
                     side=position.side,
                     quantity=position.quantity,
                     point_value=point_value,
                     trigger_equity=trigger_equity,
-                    bar=bar,
+                    bar=account_risk_bar,
+                    symbol=position.symbol,
                 )
                 position, cash = self._close_position(
                     state=state,
                     position=position,
                     bar=bar,
-                    price=liquidation_price,
+                    price=liquidation_fill.price,
+                    protection_fill=liquidation_fill,
                     cash=cash,
                     point_value=point_value,
                     reason=intrabar_transition.action,
@@ -929,6 +973,9 @@ async def replay_history_batch(
                     pending=pending_order, event_time=self._bar_close_timestamp(bar, request.timeframe))
             admit = getattr(self, "_admit_historical_entry", None)
             if can_enter and (admit is None or await admit(signal, bar, session)):
+                if session.execution_feedback is not None:
+                    # Freeze a valid ref before the entry intent is created.
+                    execution_feedback_ref_from_signal(signal)
                 pending_order, _ = create_pending_entry_order(
                     signal,
                     order_spec=entry_order_spec,
@@ -957,7 +1004,7 @@ async def replay_history_batch(
                 side=position.side,
                 quantity=position.quantity,
                 point_value=point_value,
-                bar=bar,
+                bar=account_risk_bar,
             )
         state.account_equity_path.append(
             {"timestamp": current_time.isoformat(), "equity": risk_equity}
@@ -1009,20 +1056,22 @@ async def replay_history_batch(
                         else session.account_rule_state.session_start_balance
                         - abs(session.account_rule_state.daily_loss_amount or 0.0)
                     )
-                    liquidation_price = historical_account_limit_fill_price(
+                    liquidation_fill = historical_account_limit_fill(
                         cash=cash,
                         entry_price=position.entry_price,
                         side=position.side,
                         quantity=position.quantity,
                         point_value=point_value,
                         trigger_equity=trigger_equity,
-                        bar=bar,
+                        bar=account_risk_bar,
+                        symbol=position.symbol,
                     )
                     position, cash = self._close_position(
                         state=state,
                         position=position,
                         bar=bar,
-                        price=liquidation_price,
+                        price=liquidation_fill.price,
+                        protection_fill=liquidation_fill,
                         cash=cash,
                         point_value=point_value,
                         reason=transition.action,
@@ -1084,6 +1133,10 @@ async def replay_history_batch(
             state.summary.updated_at = datetime.now(UTC)
             await self._persist_run_now(run_id)
             await self._notify(run_id)
+        if session.execution_feedback is not None:
+            # Failed graph/economic/progress evaluation leaves the snapshot
+            # unacknowledged. Native process retries replay the frozen origin.
+            session.execution_feedback.commit_bar(session.processed_bars + index)
     if position is not None and final_chunk:
         session_policy.assert_complete(
             request.execution,

@@ -18,6 +18,7 @@ from .risk_ee_spec import (
     get_ee_requirement_materialization_contract,
     get_ee_rule_registry,
     get_strategy_risk_rule_registry,
+    normalize_time_window_gate_params,
     require_executable_ee_rule,
     resolve_ee_rule_semantic,
 )
@@ -270,6 +271,14 @@ class StrategyRiskOverlayV3(UnifiedRuntimeModel):
                         raise UnifiedRuntimeContractError("no_overnight_positions must be a hard blocking or mitigating Risk constraint")
                     normalize_no_overnight_params(item.params)
                 continue
+            if item.rule_type == "time_window_gate":
+                if item.enabled:
+                    compiled = normalize_time_window_gate_params(item.params)
+                    if not compiled["windows"]:
+                        raise UnifiedRuntimeContractError(
+                            "Strategy Risk V3 time_window_gate requires at least one compiled UTC trading window."
+                        )
+                continue
             if contract is not None:
                 # Position-count and position-quantity are distinct pre-trade
                 # contracts. Other historical v3 migration previews still
@@ -379,6 +388,8 @@ class StrategyExitLifecycleV3(UnifiedRuntimeModel):
         rule_ids = [item.rule_id for item in self.rules]
         if len(rule_ids) != len(set(rule_ids)):
             raise UnifiedRuntimeContractError("strategy exit rules must have unique ruleId")
+        if sum(item.enabled and item.semantic == "take_profit.reference_price" for item in self.rules) > 1:
+            raise UnifiedRuntimeContractError("Only one enabled reference take-profit target may bind a position.")
         if any(item.semantic.startswith(_ASSET_EE_SEMANTIC_PREFIXES) for item in self.rules):
             raise UnifiedRuntimeContractError(
                 "Asset/session/emergency EE semantics are forbidden in strategy lifecycle v3"

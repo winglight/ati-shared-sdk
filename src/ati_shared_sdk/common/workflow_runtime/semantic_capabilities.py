@@ -16,6 +16,18 @@ SEMANTIC_CAPABILITY_SCHEMA_VERSION = "strategy_semantic_capabilities.v1"
 
 
 _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
+    "source.execution_feedback": [{
+        "capabilityId": "execution.applied_entry_feedback.v1",
+        "requirementKinds": ["execution_feedback"],
+        "behaviorModes": ["applied_entry_incremental_refs"],
+        "ownershipScopes": ["native_execution_ledger"],
+        "output": {"valueType": "feature_set", "clock": "decision_clock", "cardinality": "one_row"},
+        "statefulness": "scoped_execution_ledger",
+        "guarantees": ["actual_positive_applied_entry", "next_bar_only", "order_idempotent", "immutable_snapshot"],
+        "exclusions": ["position_snapshot_inference", "submitted_order", "same_bar_visibility", "durable_economic_resume", "live", "paper"],
+        "environmentCoverage": ["research", "backtest", "simulation", "replay"],
+        "priority": 100,
+    }],
     "source.market_bars": [
         {
             "capabilityId": "market_input.ohlcv_bars.v1",

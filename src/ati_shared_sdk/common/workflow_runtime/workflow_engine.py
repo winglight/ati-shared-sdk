@@ -18,6 +18,11 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ati_shared_sdk.common.execution_feedback import (
+    EXECUTION_FEEDBACK_INPUT_KEY, EXECUTION_FEEDBACK_VERSION,
+    ExecutionFeedbackSnapshot, execution_feedback_dependent_node_ids,
+    execution_feedback_workflow_hash, project_execution_feedback_merge_frames,
+)
 from ati_shared_sdk.common.market_data.api import MarketDataBarPayload, MarketDataServiceClient
 from ati_shared_sdk.common.market_hours import is_market_open, is_us_equity_holiday
 from ati_shared_sdk.common.history_requirements import HistoryCoveragePlanner, HistoryRequirement
@@ -98,6 +103,7 @@ from .builtin_nodes import (
     SelectorSymbolRankerNode,
     SourceAccountPositionsNode,
     SourcePositionContextNode,
+    SourceExecutionFeedbackNode,
     SourceMarketBarsNode,
     SourceMarketQuoteNode,
     SourceOptionChainNode,
@@ -825,6 +831,9 @@ from .formula_feature_engine import (  # noqa: E402
 
 
 
+_TRUSTED_EXECUTION_FEEDBACK_CONTEXT = object()
+
+
 @dataclass
 class WorkflowExecutionContext:
     workflow: StrategyStudioWorkflowDefinition
@@ -1186,6 +1195,7 @@ class StrategyStudioWorkflowEngine:
                 outputSchema={"type": "object", "required": ["type", "data"]},
             ),
             "source.position_context": SourcePositionContextNode.DEFINITION,
+            "source.execution_feedback": SourceExecutionFeedbackNode.DEFINITION,
             "strategy.trend_tracker": StrategyStudioNodeDefinition(
                 nodeType="strategy.trend_tracker",
                 title="TrendTracker Strategy",
@@ -1262,6 +1272,7 @@ class StrategyStudioWorkflowEngine:
             "execution.trade_signal_batch": self._execute_trade_signal_batch,
             "source.account_positions": self._execute_account_positions,
             "source.position_context": self._execute_position_context,
+            "source.execution_feedback": self._execute_execution_feedback,
             "strategy.trend_tracker": self._execute_trend_tracker,
             "signal.trade_plan": self._execute_trade_plan,
             "workflow.subflow": self._execute_subflow,
@@ -1416,6 +1427,9 @@ class StrategyStudioWorkflowEngine:
         self._framework_nodes["source.position_context"] = SourcePositionContextNode(
             lambda node_ctx, inputs: self._run_framework_node("source.position_context", node_ctx, inputs)
         )
+        self._framework_nodes["source.execution_feedback"] = SourceExecutionFeedbackNode(
+            lambda node_ctx, inputs: self._run_framework_node("source.execution_feedback", node_ctx, inputs)
+        )
 
     async def _run_framework_node(
         self,
@@ -1480,8 +1494,47 @@ class StrategyStudioWorkflowEngine:
             variables=runtime_variables,
         )
 
-    def validate(self, workflow: StrategyStudioWorkflowDefinition) -> list[StrategyStudioWorkflowValidationIssue]:
+    def _execution_feedback_validation_issues(
+        self, workflow: StrategyStudioWorkflowDefinition,
+    ) -> list[StrategyStudioWorkflowValidationIssue]:
+        dependent = execution_feedback_dependent_node_ids(workflow)
+        if not dependent:
+            return []
         issues: list[StrategyStudioWorkflowValidationIssue] = []
+
+        def fail(code: str, message: str, path: str = "workflowConfig") -> None:
+            issues.append(StrategyStudioWorkflowValidationIssue(
+                severity="error", code=code, message=message, path=path,
+            ))
+
+        if (workflow.workflow_config.stateful is not True
+                or workflow.workflow_config.evaluation_mode != "stateful_bar"):
+            fail("execution_feedback_stateful_runtime_required", "Execution feedback requires stateful=true and evaluationMode=stateful_bar.")
+        if workflow.execution_profile.mode in {"live", "paper"} or workflow.workflow_config.runtime_mode in {"live", "paper"}:
+            fail("execution_feedback_runtime_unsupported", "Execution feedback v1 is supported only by native research replay.")
+        # A conditional/disabled dependency can skip a consumer and silently
+        # acknowledge unobserved receipts. V1 requires this whole chain every bar.
+        required = set(dependent)
+        changed = True
+        while changed:
+            changed = False
+            for edge in workflow.edges:
+                if edge.to_node_id in required and edge.from_node_id not in required:
+                    required.add(edge.from_node_id)
+                    changed = True
+        for index, node in enumerate(workflow.nodes):
+            if node.node_id in required and not node.enabled:
+                fail("execution_feedback_skipped_consumer_unsupported", "Feedback consumers and their dependencies must be enabled every bar.", f"nodes[{index}].enabled")
+            if node.node_id in dependent and self._is_cache_enabled(node):
+                fail("execution_feedback_cache_unsupported", "Feedback-dependent nodes cannot cache signal or feature outputs.", f"nodes[{index}].config")
+            if node.node_id in dependent and node.type == "source.execution_feedback" and dict(node.config) != {"version": EXECUTION_FEEDBACK_VERSION}:
+                fail("execution_feedback_config_invalid", "Execution feedback requires execution_feedback.v1 and no inline feedback payload.", f"nodes[{index}].config")
+        if any(edge.when is not None and edge.to_node_id in required for edge in workflow.edges):
+            fail("execution_feedback_conditional_consumer_unsupported", "Feedback-dependent chains cannot be conditional in v1.", "edges")
+        return issues
+
+    def validate(self, workflow: StrategyStudioWorkflowDefinition) -> list[StrategyStudioWorkflowValidationIssue]:
+        issues = self._execution_feedback_validation_issues(workflow)
         nodes_by_id: dict[str, StrategyStudioWorkflowNode] = {}
         incoming: dict[str, list[str]] = defaultdict(list)
         incoming_aliases: dict[tuple[str, str], list[str | None]] = defaultdict(list)
@@ -3223,7 +3276,20 @@ class StrategyStudioWorkflowEngine:
             raise ValueError("compact_internal_replay requires trusted_internal_replay")
         run_id = run_id or f"workflow-run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}-{uuid4().hex[:6]}"
         started_at = datetime.now(UTC).isoformat()
-        issues = self.validate(workflow) if validate_workflow else []
+        feedback_nodes = execution_feedback_dependent_node_ids(workflow)
+        issues = self.validate(workflow) if validate_workflow else self._execution_feedback_validation_issues(workflow)
+        if feedback_nodes & set(precomputed_node_outputs or {}):
+            issues.append(StrategyStudioWorkflowValidationIssue(
+                severity="error", path="precomputedNodeOutputs", code="execution_feedback_precompute_unsupported",
+                message="Execution feedback and its dependent nodes must execute on every decision bar.",
+            ))
+        if feedback_nodes and stop_before_node_types and any(
+            node.type in stop_before_node_types for node in workflow.nodes
+        ):
+            issues.append(StrategyStudioWorkflowValidationIssue(
+                severity="error", path="stopBeforeNodeTypes", code="execution_feedback_partial_evaluation_unsupported",
+                message="Execution feedback requires a complete decision-bar evaluation.",
+            ))
         hard_errors = [item for item in issues if item.severity == "error"]
         if hard_errors:
             return StrategyStudioWorkflowRunState(
@@ -3240,6 +3306,11 @@ class StrategyStudioWorkflowEngine:
             )
 
         runtime_variables = dict(variables or {})
+        runtime_variables.pop("__executionFeedbackTrustedContext__", None)
+        if trusted_internal_replay:
+            runtime_variables["__executionFeedbackTrustedContext__"] = _TRUSTED_EXECUTION_FEEDBACK_CONTEXT
+        else:
+            runtime_variables.pop("__executionFeedbackWorkflowHash__", None)
         runtime_variables.pop("__nativeComputationReplayStates__", None)
         if computation_replay_states is not None:
             if not trusted_internal_replay:
@@ -3383,7 +3454,7 @@ class StrategyStudioWorkflowEngine:
                 resolved_inputs[edge.to_input_key] = input_value
             node_started_at = datetime.now(UTC)
             cache_key = self._build_cache_key(node, resolved_inputs)
-            cache_enabled = self._is_cache_enabled(node)
+            cache_enabled = node.node_id not in feedback_nodes and self._is_cache_enabled(node)
             stream_events = 1
             self._emit_event(
                 context,
@@ -3694,7 +3765,17 @@ class StrategyStudioWorkflowEngine:
                     }
                 raise RuntimeError("Inline bars input is empty.")
             if required_history.has_calendar_windows:
-                inline_coverage = HistoryCoveragePlanner().evaluate(
+                # Trading's cache admission already uses this same live-row
+                # contract. Rechecking with strict batch coverage here would
+                # require impossible RTH buckets (for example Sunday 21:55)
+                # and stop the entire workflow, including downstream exits.
+                # Only explicitly realtime execution admits inactive features;
+                # active windows and all research/batch checks remain strict.
+                planner = HistoryCoveragePlanner()
+                evaluate_coverage = (
+                    planner.evaluate_live if runtime_mode == "realtime" else planner.evaluate
+                )
+                inline_coverage = evaluate_coverage(
                     tuple(normalized_bars),
                     required_history,
                 )
@@ -3721,7 +3802,7 @@ class StrategyStudioWorkflowEngine:
             if (
                 inline_current
                 and len(normalized_bars) >= lookback_bars
-                and self._history_rows_ready(normalized_bars, required_history)
+                and (inline_coverage is None or inline_coverage.ready)
             ):
                 selected_bars = normalized_bars if required_history.has_calendar_windows else normalized_bars[-lookback_bars:]
                 return {
@@ -3760,13 +3841,7 @@ class StrategyStudioWorkflowEngine:
         # synchronously querying historical data here would block every bar
         # trigger and can repeatedly hit the broker for the same window.
         if runtime_mode == "realtime":
-            coverage = (
-                HistoryCoveragePlanner().evaluate(tuple(normalized_bars), required_history)
-                if isinstance(bars, Sequence)
-                and not isinstance(bars, (str, bytes))
-                and normalized_bars
-                else None
-            )
+            coverage = inline_coverage
             coverage_suffix = (
                 f", coverage={coverage.as_dict()}"
                 if coverage is not None and not coverage.ready
@@ -4255,7 +4330,7 @@ class StrategyStudioWorkflowEngine:
         self,
         node: StrategyStudioWorkflowNode,
         inputs: dict[str, Any],
-        _: WorkflowExecutionContext,
+        context: WorkflowExecutionContext,
     ) -> dict[str, Any]:
         raw_frames = inputs.get("featuresByAlias")
         if not isinstance(raw_frames, Mapping) or len(raw_frames) < 2:
@@ -4268,6 +4343,22 @@ class StrategyStudioWorkflowEngine:
                 str(alias): self._extract_feature_rows(payload)
                 for alias, payload in raw_frames.items()
             }
+            # Execution feedback has exactly one verified current-decision row.
+            # Stateful feature sources may prepend explicitly marked old context
+            # for crossovers. Drop only that proven older prefix at this narrow
+            # boundary; the shared merge kernel keeps its strict row alignment.
+            nodes = {item.node_id: item for item in context.workflow.nodes}
+            feedback_aliases = frozenset(
+                str(edge.to_input_alias) for edge in context.workflow.edges
+                if edge.to_node_id == node.node_id and edge.to_input_key == "features"
+                and edge.to_input_alias and edge.from_node_id in nodes
+                and nodes[edge.from_node_id].type == "source.execution_feedback"
+            )
+            if feedback_aliases:
+                frames = project_execution_feedback_merge_frames(
+                    frames, raw_frames, feedback_aliases=feedback_aliases,
+                    snapshot=context.inputs.get(EXECUTION_FEEDBACK_INPUT_KEY),
+                )
             rows = merge_row_aligned_features(frames, plan=plan)
         except RowMergeError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
@@ -4314,6 +4405,7 @@ class StrategyStudioWorkflowEngine:
                 "joinKeys": list(plan.join_keys),
                 "clock": dict(primary_meta.get("clock") or {}) if isinstance(primary_meta, Mapping) else {},
                 "rowMergeVersion": "row_merge.v1",
+                **({"incrementalReplayContextRows": 0} if feedback_aliases else {}),
             },
             "trace": {},
             "artifacts": {},
@@ -6555,6 +6647,50 @@ class StrategyStudioWorkflowEngine:
             "artifacts": {},
             "stats": {"positions": len(positions)},
         }
+
+    async def _execute_execution_feedback(
+        self,
+        node: StrategyStudioWorkflowNode,
+        _: dict[str, Any],
+        context: WorkflowExecutionContext,
+    ) -> dict[str, Any]:
+        if (context.workflow.workflow_config.stateful is not True
+                or context.workflow.workflow_config.evaluation_mode != "stateful_bar"):
+            raise ValueError("execution_feedback_stateful_runtime_required")
+        if dict(node.config) != {"version": EXECUTION_FEEDBACK_VERSION}:
+            raise ValueError("execution_feedback_config_invalid")
+        if context.variables.get("runtimeMode") in {"live", "paper"}:
+            raise ValueError("execution_feedback_runtime_unsupported")
+        snapshot = context.inputs.get(EXECUTION_FEEDBACK_INPUT_KEY)
+        if not isinstance(snapshot, ExecutionFeedbackSnapshot):
+            raise ValueError("execution_feedback_provider_unavailable")
+        expected_hash = (context.variables.get("__executionFeedbackWorkflowHash__")
+                         if context.variables.get("__executionFeedbackTrustedContext__") is _TRUSTED_EXECUTION_FEEDBACK_CONTEXT
+                         else None)
+        if expected_hash is None:
+            expected_hash = execution_feedback_workflow_hash(context.workflow)
+        if snapshot.scope.workflow_hash != expected_hash:
+            raise ValueError("execution_feedback_workflow_scope_mismatch")
+        symbol = str(context.variables.get("symbol") or context.workflow.execution_profile.symbol or "").upper()
+        timeframe = str(context.variables.get("timeframe") or context.workflow.execution_profile.timeframe or "")
+        if (snapshot.scope.symbol != symbol
+                or normalize_workflow_timeframe_token(snapshot.scope.timeframe) != normalize_workflow_timeframe_token(timeframe)):
+            raise ValueError("execution_feedback_scope_mismatch")
+        bar = context.inputs.get("bar")
+        if not isinstance(bar, Mapping):
+            raise ValueError("execution_feedback_primary_clock_missing")
+        try:
+            timestamp = bar.get("timestamp") or bar.get("time")
+            stamp = timestamp if isinstance(timestamp, datetime) else datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+            if stamp.tzinfo is None or stamp.utcoffset() is None:
+                raise ValueError("timezone required")
+            if stamp.astimezone(UTC).isoformat() != snapshot.timestamp:
+                raise ValueError("timestamp mismatch")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("execution_feedback_primary_clock_mismatch") from exc
+        if bar.get("symbol") and str(bar["symbol"]).upper() != symbol:
+            raise ValueError("execution_feedback_primary_symbol_mismatch")
+        return snapshot.to_feature_set()
 
     async def _execute_position_context(
         self,

@@ -27,6 +27,7 @@ _EE_TYPES_BY_SEMANTIC = {
     "take_profit.percent": "takeProfit",
     "take_profit.fixed_points": "takeProfit",
     "take_profit.atr_multiple": "takeProfit",
+    "take_profit.reference_price": "takeProfit",
     "partial_take_profit.rr_ladder": "partialTakeProfit",
     "break_even.after_rr": "breakEven",
     "trailing_stop.atr": "trailingStop",

@@ -39,6 +39,7 @@ SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
         "take_profit.percent",
         "take_profit.fixed_points",
         "take_profit.atr_multiple",
+        "take_profit.reference_price",
         "partial_take_profit.rr_ladder",
         "break_even.after_rr",
         "trailing_stop.atr",
@@ -82,6 +83,7 @@ class EERiskState(BaseModel):
     current_stop_price: float | None = Field(default=None, alias="currentStopPrice")
     current_stop_rule_id: str | None = Field(default=None, alias="currentStopRuleId")
     current_take_profit_price: float | None = Field(default=None, alias="currentTakeProfitPrice")
+    initial_take_profit_price: float | None = Field(default=None, alias="initialTakeProfitPrice", allow_inf_nan=False, strict=True, frozen=True)
     effective_stop_price: float | None = Field(default=None, alias="effectiveStopPrice")
     current_rr: float = Field(default=0.0, alias="currentRR")
     unrealized_pnl_points: float = Field(default=0.0, alias="unrealizedPnLPoints")
@@ -396,6 +398,8 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
     # Direct consumers may supply a V2 spec or mutate params after validation.
     # Reject invalid enabled rules before changing position state or taking an action.
     layers = spec.strategy_ee_spec.layers
+    if sum(rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.reference_price" for rule in layers.profit) > 1:
+        raise ValueError("Only one enabled reference take-profit target may bind a position.")
     for rule in (*layers.risk, *layers.profit, *layers.state):
         if rule.enabled:
             require_executable_ee_rule(
@@ -434,6 +438,36 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
     return selected
 
 
+def has_reference_take_profit(spec: ExitEngineSpec | None) -> bool:
+    strategy = spec.strategy_ee_spec if spec is not None else None
+    return strategy is not None and any(
+        rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.reference_price"
+        for rule in strategy.layers.profit
+    )
+
+
+def reference_take_profit_price_from_signal(
+    signal: Mapping[str, Any], spec: ExitEngineSpec,
+) -> float | None:
+    """Bind a named entry reference without defaults or later market observations."""
+    strategy = spec.strategy_ee_spec
+    references = signal.get("referenceLevels")
+    if strategy is None or not isinstance(references, Mapping):
+        return None
+    for rule in strategy.layers.profit:
+        if not rule.enabled or resolve_ee_rule_semantic(rule.type, rule.params) != "take_profit.reference_price":
+            continue
+        raw = references.get(rule.params.get("reference"))
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) else None
+    return None
+
+
 def initialize_ee_entry_protection(
     spec: ExitEngineSpec,
     context: EEContext,
@@ -466,7 +500,14 @@ def initialize_ee_entry_protection(
     take_profit_rule_id: str | None = None
     initial_risk = context.risk.initial_risk_points
     strategy_spec = spec.strategy_ee_spec
-    if strategy_spec is not None and initial_risk is not None and initial_risk > 0:
+    reference_rule = next((
+        rule for rule in strategy_spec.layers.profit
+        if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.reference_price"
+    ), None) if strategy_spec is not None else None
+    if reference_rule is not None:
+        take_profit_price = context.risk.current_take_profit_price
+        take_profit_rule_id = reference_rule.rule_id
+    if reference_rule is None and strategy_spec is not None and initial_risk is not None and initial_risk > 0:
         for rule in strategy_spec.layers.profit:
             if not rule.enabled:
                 continue
@@ -485,7 +526,7 @@ def initialize_ee_entry_protection(
                 context.risk.current_take_profit_price = take_profit_price
                 take_profit_rule_id = rule.rule_id
             break
-    if strategy_spec is not None and atr is not None and atr > 0:
+    if reference_rule is None and strategy_spec is not None and atr is not None and atr > 0:
         for rule in strategy_spec.layers.profit:
             if not rule.enabled or resolve_ee_rule_semantic(rule.type, rule.params) != "trailing_stop.atr":
                 continue
@@ -504,6 +545,7 @@ def initialize_ee_entry_protection(
         "initialRiskPoints": initial_risk,
         "stopRuleId": stop_rule_id,
         "takeProfitRuleId": take_profit_rule_id,
+        **({"entryDecision": decision} if reference_rule is not None and decision.action.type == "EXIT_POSITION" else {}),
     }
 
 
@@ -1000,6 +1042,26 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         return None
     params = rule.params
     semantic = resolve_ee_rule_semantic(rule.type, params)
+    if semantic == "take_profit.reference_price":
+        reference = context.risk.initial_take_profit_price
+        if reference is None or not math.isfinite(reference):
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
+                             "required_reference_take_profit_missing", target_price=market.price)
+        # The entry reference is immutable. A restored position must carry it;
+        # current quotes and updated source features cannot reconstruct it.
+        target = _normalize_stop_price(context, reference)
+        context.risk.current_take_profit_price = target
+        valid = target > context.position.entry_price if context.position.side == "long" else target < context.position.entry_price
+        if not valid:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
+                             "invalid_reference_take_profit", target_price=market.price,
+                             extra_explanation={"takeProfitThresholdPrice": target})
+        if _take_profit_already_crossed(context, market, target):
+            return _decision(spec, context, "EXIT_POSITION", "profit", rule.rule_id, 40,
+                             "take_profit_reference_price", target_price=target,
+                             order_type=params.get("orderType"),
+                             extra_explanation={"takeProfitThresholdPrice": target})
+        return None
     immediate_trailing = (
         semantic == "trailing_stop.atr"
         and float(params.get("activateAtRR") or 0) <= 0

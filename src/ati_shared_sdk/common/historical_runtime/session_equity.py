@@ -14,6 +14,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
+from .cash_ledger import replay_cash_from_trade_pnls
 from .bar_coverage import (
     canonical_bar_coverage_policy, evaluate_bar_coverage, missing_bar_ranges,
     sum_bar_coverage, validate_bar_coverage, validate_session_bar_coverage,
@@ -160,6 +161,10 @@ class ResearchSessionEquity:
         self.previous_equity = self.initial_cash
         self.previous_cash = self.initial_cash
         self.total_realized_pnl = 0.0
+        # Independent evidence ledger, folded in exactly the execution kernel's
+        # realization order. Never derive expected cash from an observation.
+        self.realized_cash = self.initial_cash
+        self.realized_cash_by_session: dict[int, float] = {}
         self.opens = [_utc(row["sessionOpen"]) for row in self.manifest]
         self.closes = [_utc(row["sessionClose"]) for row in self.manifest]
         self.labels = {_utc(row["startTime"]): index for index, row in enumerate(self.manifest)}
@@ -229,6 +234,8 @@ class ResearchSessionEquity:
             pnl = _number(_field(trade, "pnl", "pnl"), "trade PnL")
             self.realized_pnl[trade_index] = self.realized_pnl.get(trade_index, 0.0) + pnl
             self.total_realized_pnl += pnl
+            self.realized_cash = replay_cash_from_trade_pnls(self.realized_cash, (pnl,))
+            self.realized_cash_by_session[trade_index] = self.realized_cash
         self.trade_count += len(trades)
 
     def observe_bar(self, bar: Mapping[str, Any], *, equity: float, exposed_before: bool,
@@ -246,7 +253,7 @@ class ResearchSessionEquity:
                          if self.timeframe == "1d" and index is not None else None))
         if self.overnight_allowed:
             cash = _number(cash, "cash observation")
-            if not _same(cash, self.initial_cash + self.total_realized_pnl):
+            if not _same(cash, self.realized_cash):
                 raise ValueError("cash does not reconcile to realized net trade PnL")
             if not exposed_after and not _same(equity, cash):
                 raise ValueError("flat MTM equity differs from cash")
@@ -309,7 +316,7 @@ class ResearchSessionEquity:
             daily_label=(_utc(bar.get("timestamp") or bar.get("time")) if self.timeframe == "1d" else None))
         cash = _number(cash, "terminal cash")
         if self.overnight_allowed:
-            if not _same(cash, self.initial_cash + self.total_realized_pnl):
+            if not _same(cash, self.realized_cash):
                 raise ValueError("terminal cash does not reconcile to realized net trade PnL")
             self.observations[index].update(cash=cash, unrealizedPnl=0.0)
             self.previous_cash = cash
@@ -344,24 +351,34 @@ class ResearchSessionEquity:
         output = []
         previous = self.initial_cash
         previous_cash = self.initial_cash
+        previous_expected_cash = self.initial_cash
         previous_unrealized = 0.0
         for index in range(len(self.manifest)):
             row = dict(self.observations[index])
             row["pnl"] = row["equity"] - previous
-            realized = self.realized_pnl.get(index, 0.0)
+            expected_cash = self.realized_cash_by_session.get(index, previous_expected_cash)
+            realized = expected_cash - previous_expected_cash
             if self.overnight_allowed:
                 row["realizedPnl"] = realized
                 row["unrealizedPnlChange"] = row["unrealizedPnl"] - previous_unrealized
-                if not _same(row["cash"] - previous_cash, realized) or not _same(
+                if not _same(row["cash"], expected_cash) or not _same(row["cash"] - previous_cash, realized) or not _same(
                         row["pnl"], realized + row["unrealizedPnlChange"]):
                     raise ValueError("session MTM change does not reconcile to realized and unrealized PnL")
                 previous_cash, previous_unrealized = row["cash"], row["unrealizedPnl"]
-            elif not _same(row["pnl"], realized):
+            elif not _same(row["equity"], expected_cash) or not _same(row["pnl"], realized):
                 raise ValueError("session closing equity does not reconcile with its realized trade PnL")
+            previous_expected_cash = expected_cash
             previous = row["equity"]
             output.append(row)
         if not _same(previous, ending_equity) or not _same(self.previous_equity, ending_equity):
-            raise ValueError("session equity does not reconcile with final economic PnL")
+            raise ValueError(
+                "session equity does not reconcile with final economic PnL "
+                f"(initial={self.initial_cash!r}, observed_session={previous!r}, "
+                f"observed_last={self.previous_equity!r}, expected={ending_equity!r}, "
+                f"session_delta={previous - ending_equity!r}, "
+                f"last_delta={self.previous_equity - ending_equity!r}, "
+                f"trade_count={trade_count}, session_count={len(self.manifest)})"
+            )
         contract = {
             "schemaVersion": (OVERNIGHT_SESSION_EQUITY_SCHEMA_VERSION if self.overnight_allowed else
                               TOLERANT_SESSION_EQUITY_SCHEMA_VERSION if self.coverage_policy is not None

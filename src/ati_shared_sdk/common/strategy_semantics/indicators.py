@@ -52,15 +52,25 @@ def ema_series(values: Sequence[float | None], period: int, *, state: dict[str, 
     return result
 
 
-def sma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+def sma_series(
+    values: Sequence[float | None], period: int, *, state: dict[str, Any] | None = None
+) -> list[float | None]:
+    """Complete-window mean, optionally continuing from a bounded source tail."""
     period = max(int(period), 1)
     result: list[float | None] = []
-    for index in range(len(values)):
-        window = values[max(0, index - period + 1) : index + 1]
+    if len(values) == 0:
+        return result
+    window = deque(state.get("tail", []) if state is not None else (), maxlen=period)
+    for value in values:
+        window.append(value)
         if len(window) < period or any(value is None for value in window):
             result.append(None)
         else:
+            # Re-sum the original ordered window. A sliding floating-point sum
+            # would change canonical batch results through rounding drift.
             result.append(sum(float(value) for value in window) / period)
+    if state is not None:
+        state["tail"] = list(window)[-(period - 1) :] if period > 1 else []
     return result
 
 
@@ -362,27 +372,49 @@ def hma_series(values: Sequence[float | None], period: int) -> list[float | None
     return wma_series(diff, sqrt_period)
 
 
-def rsi_series(values: Sequence[float | None], period: int) -> list[float | None]:
+def rsi_series(
+    values: Sequence[float | None], period: int, *, state: dict[str, Any] | None = None
+) -> list[float | None]:
+    """Wilder RSI with the same seed and recurrence in batch and continuation."""
     result: list[float | None] = [None] * len(values)
-    if period <= 0 or len(values) <= period:
+    if period <= 0 or len(values) == 0 or (state is None and len(values) <= period):
         return result
-    gains: list[float] = []
-    losses: list[float] = []
-    for previous, current in zip(values[:-1], values[1:], strict=False):
-        if previous is None or current is None:
-            gains.append(0.0)
-            losses.append(0.0)
+    checkpoint = state if state is not None else {}
+    source_observed = checkpoint.get("source_observed", False)
+    previous = checkpoint.get("previous")
+    # Copies keep a failed call from mutating a caller's partially filled seed.
+    gains = list(checkpoint.get("seed_gains", []))
+    losses = list(checkpoint.get("seed_losses", []))
+    avg_gain = checkpoint.get("avg_gain")
+    avg_loss = checkpoint.get("avg_loss")
+    for index, current in enumerate(values):
+        if not source_observed:
+            # An initial null is an observed source row, not an absent row.
+            previous, source_observed = current, True
             continue
-        delta = float(current) - float(previous)
-        gains.append(max(delta, 0.0))
-        losses.append(max(-delta, 0.0))
-    avg_gain = sum(gains[:period]) / float(period)
-    avg_loss = sum(losses[:period]) / float(period)
-    result[period] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
-    for offset, (gain, loss) in enumerate(zip(gains[period:], losses[period:], strict=False), start=period + 1):
-        avg_gain = ((avg_gain * (period - 1)) + gain) / float(period)
-        avg_loss = ((avg_loss * (period - 1)) + loss) / float(period)
-        result[offset] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+        if previous is None or current is None:
+            gain = loss = 0.0
+        else:
+            delta = float(current) - float(previous)
+            gain, loss = max(delta, 0.0), max(-delta, 0.0)
+        previous = current
+        if avg_gain is None:
+            gains.append(gain)
+            losses.append(loss)
+            if len(gains) < period:
+                continue
+            # Preserve sum(seed) rather than accumulating a running seed sum;
+            # Python's sum may use compensated arithmetic on some runtimes.
+            avg_gain = sum(gains) / float(period)
+            avg_loss = sum(losses) / float(period)
+            gains, losses = [], []
+        else:
+            avg_gain = ((avg_gain * (period - 1)) + gain) / float(period)
+            avg_loss = ((avg_loss * (period - 1)) + loss) / float(period)
+        result[index] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+    if state is not None:
+        state.update(source_observed=source_observed, previous=previous,
+                     seed_gains=gains, seed_losses=losses, avg_gain=avg_gain, avg_loss=avg_loss)
     return result
 
 
