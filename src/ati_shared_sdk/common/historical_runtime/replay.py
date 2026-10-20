@@ -1117,6 +1117,27 @@ async def replay_history_batch(
         if index == 0 or index == len(bars) - 1 or index % curve_interval == 0:
             state.equity_curve.append({"time": current_time.isoformat(), "value": equity})
             state.drawdown_curve.append({"time": current_time.isoformat(), "value": drawdown})
+        # A frozen economic window ends at its actual last exchange close,
+        # not at a later context bar or the end of an arbitrary replay chunk.
+        # Keep all source bars and the strict equity guard. Settle the already
+        # requested boundary liquidation at its observable price before later
+        # context is replayed, using the same ledger/report path as below.
+        session_equity = getattr(state, "session_equity", None)
+        if (position is not None and request.execution.flatten_at_end
+                and session_equity is not None
+                and session_equity.is_final_session_close(bar)):
+            session_policy.assert_complete(
+                request.execution, position.entry_time, request.timeframe,
+                request.end_time, symbol=position.symbol,
+            )
+            position, cash = self._close_position(
+                state=state, position=position, bar=bar,
+                price=float(bar["close"]), cash=cash, point_value=point_value,
+                reason="flatten_at_end", ee_rule_id=None,
+                exit_time=self._bar_close_timestamp(bar, request.timeframe),
+            )
+            equity_peak = self._record_terminal_equity(state, bar, cash, equity_peak)
+            await self._persist_pending_trades(run_id)
         state.summary.processed_bars = session.processed_bars + index + 1
         state.summary.current_bar_time = current_time
         update_replay_progress(state, batch_processed=index + 1, batch_total=len(bars),
