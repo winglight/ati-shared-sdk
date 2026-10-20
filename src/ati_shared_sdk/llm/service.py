@@ -12,6 +12,7 @@ import time
 import base64
 import gzip
 import hashlib
+import inspect
 import math
 from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, replace
@@ -72,6 +73,8 @@ _DEFAULT_USER_AGENT = (
 _LLM_REQUEST_MAX_ATTEMPTS = 3
 _LLM_DEFAULT_TIMEOUT_SECONDS = 300
 _LLM_MIN_TIMEOUT_SECONDS = 1
+_LLM_STATE_OBSERVER_TIMEOUT_SECONDS = 1.0
+_LLM_PERMIT_RELEASE_TIMEOUT_SECONDS = 10.0
 _LLM_REQUEST_RETRYABLE_STATUS_CODES = {502, 503, 504}
 _LLM_REQUEST_RETRYABLE_MESSAGE_FRAGMENTS = (
     "all connection attempts failed",
@@ -1849,6 +1852,60 @@ class LlmService:
 
         self._request_governor = request_governor
 
+    async def _notify_request_state(
+        self,
+        status: str,
+        *,
+        reason: str,
+        module: str,
+        request_id: str | None,
+        provider_id: str | None = None,
+        next_allowed_at: float | None = None,
+    ) -> float:
+        """Report scheduler/dispatch progress without changing provider outcomes.
+
+        Observers must not block the event loop. Bound asynchronous delivery,
+        including observers that suppress cancellation, and never include
+        provider errors, URLs, credentials, prompts, or response bodies.
+        Return observation time so it need not consume the execution budget.
+        """
+        observer = current_llm_request_context().observer
+        if observer is None:
+            return 0.0
+        started = time.perf_counter()
+        payload: dict[str, Any] = {
+            "status": status,
+            "reason": reason,
+            "module": module,
+            "requestId": request_id,
+        }
+        if provider_id is not None:
+            payload["providerId"] = provider_id
+        if next_allowed_at is not None:
+            payload["nextAllowedAt"] = datetime.fromtimestamp(next_allowed_at, UTC).isoformat()
+
+        async def notify() -> None:
+            try:
+                result = observer(payload)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001
+                # Observability is best effort, not a provider health signal.
+                LOGGER.warning("LLM request state observer failed")
+
+        task = asyncio.create_task(notify())
+        try:
+            await asyncio.wait({task}, timeout=_LLM_STATE_OBSERVER_TIMEOUT_SECONDS)
+        finally:
+            if not task.done():
+                task.cancel()
+            # Do not await cancellation: a broken observer must not retain the
+            # provider slot or prevent the owner's cancellation from propagating.
+            task.add_done_callback(
+                lambda finished: None if finished.cancelled() else finished.exception()
+            )
+        return time.perf_counter() - started
+
     def runtime_status(self) -> dict[str, Any]:
         providers = self._list_configured_providers()
         enabled_providers = [item for item in providers if item.enabled]
@@ -1980,7 +2037,22 @@ class LlmService:
                     process_lock_held=False,
                     routing_subject_resolver=routing_subject_resolver,
                 )
+        if self._run_lock.locked():
+            await self._notify_request_state(
+                "WAITING_FOR_LLM_SLOT",
+                reason="process_lock",
+                module=module,
+                request_id=request_id,
+            )
         async with self._run_lock:
+            # Queue exit must resume active time before configuration/routing
+            # awaits, not only once the upstream request is ready to dispatch.
+            await self._notify_request_state(
+                "LLM_RUNNING",
+                reason="request_preflight",
+                module=module,
+                request_id=request_id,
+            )
             return await self._run_once(
                 module=module,
                 variables=variables,
@@ -2150,7 +2222,22 @@ class LlmService:
                     try:
                         if state.failure_reason == "rate_limited" and state.open_until:
                             wait_started = time.perf_counter()
+                            await self._notify_request_state(
+                                "THROTTLED",
+                                reason="rate_limited",
+                                module=module,
+                                request_id=request_id,
+                                provider_id=selected_config.provider_id,
+                                next_allowed_at=state.open_until,
+                            )
                             await asyncio.sleep(max(1, state.open_until - time.time()))
+                            await self._notify_request_state(
+                                "LLM_RUNNING",
+                                reason="request_preflight",
+                                module=module,
+                                request_id=request_id,
+                                provider_id=selected_config.provider_id,
+                            )
                             if run_deadline is not None:
                                 run_deadline += time.perf_counter() - wait_started
                             state.open_until = None
@@ -2167,12 +2254,37 @@ class LlmService:
                                 priority=request_context.priority,
                                 observer=request_context.observer,
                             )
+                            await self._notify_request_state(
+                                "LLM_RUNNING",
+                                reason="request_preflight",
+                                module=module,
+                                request_id=request_id,
+                                provider_id=selected_config.provider_id,
+                            )
                             if run_deadline is not None:
                                 # Queueing is scheduler time, not upstream execution time.
                                 run_deadline += time.perf_counter() - governor_wait_started
                         if not process_lock_held and request_permit is None:
+                            lock_wait_started = time.perf_counter()
+                            if self._run_lock.locked():
+                                await self._notify_request_state(
+                                    "WAITING_FOR_LLM_SLOT",
+                                    reason="process_lock",
+                                    module=module,
+                                    request_id=request_id,
+                                    provider_id=selected_config.provider_id,
+                                )
                             await self._run_lock.acquire()
                             fallback_lock_acquired = True
+                            await self._notify_request_state(
+                                "LLM_RUNNING",
+                                reason="request_preflight",
+                                module=module,
+                                request_id=request_id,
+                                provider_id=selected_config.provider_id,
+                            )
+                            if run_deadline is not None:
+                                run_deadline += time.perf_counter() - lock_wait_started
                         # Queue waits and earlier attempts can outlive a policy,
                         # membership, or Provider edit. Preserve the run's frozen
                         # route and fail before dispatch rather than silently
@@ -2231,6 +2343,15 @@ class LlmService:
                             remaining_seconds = run_deadline - time.perf_counter()
                             if remaining_seconds <= 0:
                                 raise _LlmRunTimeoutError(run_timeout_seconds or 1)
+                        observation_seconds = await self._notify_request_state(
+                            "LLM_RUNNING",
+                            reason="request_dispatch",
+                            module=module,
+                            request_id=request_id,
+                            provider_id=selected_config.provider_id,
+                        )
+                        if run_deadline is not None:
+                            run_deadline += observation_seconds
                         request = _request_chat_completion(
                             config=selected_config,
                             prompt=prompt,
@@ -2500,14 +2621,28 @@ class LlmService:
     ) -> None:
         if permit is None or self._request_governor is None:
             return
+        release_task: asyncio.Task[None] | None = None
         try:
             request_context = current_llm_request_context()
-            await self._request_governor.release(
-                permit,
-                outcome=outcome,
-                retry_after_seconds=retry_after_seconds,
-                observer=request_context.observer,
+            release_task = asyncio.create_task(
+                self._request_governor.release(
+                    permit,
+                    outcome=outcome,
+                    retry_after_seconds=retry_after_seconds,
+                    observer=request_context.observer,
+                )
             )
+            done, _ = await asyncio.wait(
+                {release_task}, timeout=_LLM_PERMIT_RELEASE_TIMEOUT_SECONDS
+            )
+            if release_task not in done:
+                LOGGER.warning(
+                    "Timed out releasing LLM request-governor permit provider=%s; "
+                    "recovery relies on the bounded lease",
+                    permit.provider_id,
+                )
+            elif not release_task.cancelled():
+                release_task.result()
         except Exception:  # noqa: BLE001
             # The upstream result is authoritative. A failed release leaves a
             # bounded Redis lease that prevents an unsafe immediate retry.
@@ -2515,6 +2650,16 @@ class LlmService:
                 "Failed to release LLM request-governor permit provider=%s",
                 permit.provider_id,
             )
+        finally:
+            if release_task is not None:
+                if not release_task.done():
+                    release_task.cancel()
+                # Cleanup must not trap a shielded cancellation handler, even
+                # if Redis/release code suppresses cancellation. The lease TTL
+                # remains the recovery mechanism; never reacquire or dispatch.
+                release_task.add_done_callback(
+                    lambda finished: None if finished.cancelled() else finished.exception()
+                )
 
     def _eligible_provider_candidates(
         self, policy: LlmFailoverPolicy, *, routed: Sequence[LlmProviderConfig] | None = None
