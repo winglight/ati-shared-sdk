@@ -538,7 +538,8 @@ class HistoricalEconomicsMixin:
             state.markers.append({"time": bar["timestamp"].isoformat(), "position": "aboveBar",
                 "color": "#dc2626", "shape": "square", "text": "Entry blocked: session deadline"})
             return position, cash
-        if reference_take_profit and state.request.execution.fill_model.type == "bar_close":
+        if (state.request.execution.fill_model.type == "bar_close" and (reference_take_profit
+                or str(signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"})):
             entry_time = max(entry_time, self._bar_close_timestamp(bar, state.request.timeframe))
         existing_notional = abs(position.quantity * fill_price * point_value) if position else 0.0
         entry_equity = cash
