@@ -15,7 +15,6 @@ def built():
         adapter_id=" TEST_PROFILE ",
         account=" SYNTHETIC_A ",
         broker_account_id=" logical-a ",
-        source_binding_verified=True,
     )
 
 
@@ -37,7 +36,6 @@ def test_canonical_scope_exactly_preserves_existing_v2_algorithm():
     assert metadata == {
         **canonical,
         "legacy_scope": "account:logical-a",
-        "sourceBindingVerified": True,
     }
     assert "SYNTHETIC_A" not in json.dumps(metadata)
 
@@ -56,17 +54,12 @@ def test_parse_verifies_key_and_derives_legacy_scope(encoding):
 
 
 @pytest.mark.parametrize("value", [False, "true", 1, None])
-def test_source_binding_marker_must_be_strict_true(value):
+def test_legacy_verification_marker_is_ignored(value):
     scope, metadata = built()
     metadata["sourceBindingVerified"] = value
-    assert parse_account_risk_scope(scope, metadata) is None
-    with pytest.raises(ValueError, match="not verified"):
-        build_account_risk_scope(
-            adapter_id="test_profile",
-            account="SYNTHETIC_A",
-            broker_account_id="logical-a",
-            source_binding_verified=value,
-        )
+    assert parse_account_risk_scope(scope, metadata)["broker_account_id"] == "logical-a"
+    metadata.pop("sourceBindingVerified")
+    assert parse_account_risk_scope(scope, metadata)["broker_account_id"] == "logical-a"
 
 
 @pytest.mark.parametrize("value", [None, "not json", b"\xff", [], {"schemaVersion": "other"}])
@@ -80,7 +73,6 @@ def test_changed_actual_account_or_adapter_cannot_reuse_scope():
         adapter_id="test_profile",
         account="SYNTHETIC_B",
         broker_account_id="logical-a",
-        source_binding_verified=True,
     )
     assert scope != changed and parse_account_risk_scope(changed, metadata) is None
     metadata["adapter_id"] = "other_profile"
