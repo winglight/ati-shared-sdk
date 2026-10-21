@@ -99,6 +99,56 @@ def _function_ufunc(name: str, arity: int) -> Any:
     return np.frompyfunc(apply, arity, 1)
 
 
+def _string_lookup(node: ast.AST) -> tuple[str | None, Any, dict[str, Any]]:
+    """Fold finite string predicates, not arbitrary formulas or source values.
+
+    Calendar formulas often encode thousands of exact timestamps as equality
+    predicates and integer-weighted counts. Their only varying input is one
+    string: every unlisted value (including null) has the same result. Retain
+    the original AST/fingerprint, eager boolean semantics, integer arithmetic,
+    duplicate-key contributions and count_true's strict boolean identity.
+    No numeric coercion, date parsing, calendar inference or eval is involved.
+    """
+    from .formula_feature_engine import _source_name
+
+    if isinstance(node, ast.Expression):
+        return _string_lookup(node.body)
+    if isinstance(node, ast.Constant) and type(node.value) in (bool, int):
+        return None, node.value, {}
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+        left, right = node.left, node.comparators[0]
+        if isinstance(left, ast.Constant):
+            left, right = right, left
+        if isinstance(left, (ast.Name, ast.Attribute)) and isinstance(right, ast.Constant) and type(right.value) is str:
+            name = _source_name(left)
+            if name is not None:
+                return name, False, {right.value: True}
+        raise _UnsupportedFormula
+    if isinstance(node, ast.BoolOp):
+        children = node.values
+        def operation(values):
+            return all(bool(value) for value in values) if isinstance(node.op, ast.And) else any(bool(value) for value in values)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+        children = [node.left, node.right]
+        binary = _BINARY_OPERATORS[type(node.op)]
+        def operation(values):
+            return binary(*values)
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "count_true":
+        children = node.args
+        def operation(values):
+            return sum(value is True for value in values)
+    else:
+        raise _UnsupportedFormula
+    parts = [_string_lookup(child) for child in children]
+    names = {name for name, _, _ in parts if name is not None}
+    if len(names) > 1:
+        raise _UnsupportedFormula
+    default = operation([value for _, value, _ in parts])
+    keys = {key for _, _, mapping in parts for key in mapping}
+    mapped = {key: operation([mapping.get(key, value) for _, value, mapping in parts]) for key in keys}
+    return next(iter(names), None), default, mapped
+
+
 def try_evaluate_formula_vectorized(
     tree: ast.Expression,
     series: Mapping[str, Sequence[Any]],
@@ -265,6 +315,16 @@ def try_evaluate_formula_vectorized(
 
     try:
         validate(tree)
+        try:
+            name, default, mapping = _string_lookup(tree)
+        except _UnsupportedFormula:
+            pass
+        else:
+            if name is not None:
+                # source() verifies exact built-in scalar types before hashing;
+                # custom equality/hash/truthiness must still use scalar fallback.
+                values = source(name, 0, np.arange(row_count))
+                return [mapping.get(value, default) for value in values]
         # Object ufuncs can report hardware float flags even though Python
         # arithmetic already produced the reference result (for example inf-inf).
         # Do not introduce NumPy warnings or global-seterr-dependent failures.
