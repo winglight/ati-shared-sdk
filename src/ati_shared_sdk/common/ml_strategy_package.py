@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_serializer, model_validator
+from pydantic import model_serializer, BaseModel, ConfigDict, Field, StrictInt, model_serializer, model_validator
 
 _CONTENT_HASH_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -62,6 +62,15 @@ class MlInferenceRuntimeManifest(BaseModel):
         Literal["CANDIDATE_FILTER", "SIGNAL_SCORE", "TARGET_POSITION"]
     ] = Field(alias="supportedContracts", min_length=1)
     source_revision: str = Field(alias="sourceRevision", min_length=1)
+    shared_kernel_digest: str | None = Field(default=None, alias="sharedKernelDigest", pattern=r"^[0-9a-f]{64}$")
+
+    @model_serializer(mode="wrap")
+    def serialize_manifest(self, handler):
+        value = handler(self)
+        if self.shared_kernel_digest is None:
+            value.pop("sharedKernelDigest", None)
+            value.pop("shared_kernel_digest", None)
+        return value
 
     @model_validator(mode="after")
     def validate_image_digest(self) -> "MlInferenceRuntimeManifest":
