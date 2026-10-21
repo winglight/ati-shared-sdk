@@ -72,7 +72,6 @@ def build_account_risk_scope(
     adapter_id: str,
     account: str,
     broker_account_id: str | None = None,
-    source_binding_verified: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Build the existing canonical v2 key and its non-sensitive metadata."""
     adapter = str(adapter_id or "").strip().lower()
@@ -80,8 +79,6 @@ def build_account_risk_scope(
     logical = str(broker_account_id or "").strip() or None
     if not adapter or not actual:
         raise ValueError("adapter_id and account are required for global risk scope")
-    if logical and source_binding_verified is not True:
-        raise ValueError("logical broker account binding is not verified")
     canonical = {
         "schemaVersion": _SCHEMA,
         "adapter_id": adapter,
@@ -91,12 +88,11 @@ def build_account_risk_scope(
     return _scope_key(canonical), {
         **canonical,
         "legacy_scope": _legacy_scope(canonical),
-        "sourceBindingVerified": source_binding_verified is True,
     }
 
 
 def parse_account_risk_scope(scope: str, metadata: Any) -> dict[str, Any] | None:
-    """Validate the v2 key/source proof and derive (never trust) legacy scope."""
+    """Validate the v2 identity key and derive (never trust) legacy scope."""
     try:
         value = json.loads(metadata) if isinstance(metadata, (str, bytes, bytearray)) else metadata
         if not isinstance(value, Mapping):
@@ -117,7 +113,6 @@ def parse_account_risk_scope(scope: str, metadata: Any) -> dict[str, Any] | None
             or not isinstance(fingerprint, str)
             or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
             or _scope_key(canonical) != scope
-            or (logical is not None and value.get("sourceBindingVerified") is not True)
         ):
             return None
         return {**canonical, "legacy_scope": _legacy_scope(canonical)}
@@ -136,7 +131,7 @@ def account_risk_admission_ready(
     Unknown identity, baseline or history does not create a trading halt.
 
     ``identity`` must be the output of parse_account_risk_scope. Its logical ID
-    proves that parsing required the publisher's strict source-binding marker.
+    identifies the selected account without an account approval prerequisite.
     """
     if not identity or not identity.get("broker_account_id") or isinstance(initial_equity, bool):
         return False
