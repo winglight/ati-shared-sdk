@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from .account_evidence import OrdersOwnershipEvidence, account_key
 from .broker_journal import JournalSyncRequest, JournalSyncReceipt
+from .canonical import utc_datetime
 from .errors import OptionDomainError, require
 from .models import CommandAccepted, ExecutionTarget, OptionOrderGroupCommand
 from .orders_control import WriterLease, WriterLeaseClaim, WriterLeaseRenew
@@ -241,6 +242,16 @@ class OptionOrdersClient(OptionServiceHttpClient):
         require((result.command_id, result.resource_id) == (command.order_group.command_id, command.order_group.order_group_id),
                 "ORDERS_CONTROL_RESPONSE_INVALID", "Orders accepted another command.")
         return result
+
+    async def retire_expired_unsent(self, command):
+        from .cancel import OptionUnsentCancellation
+        command=OptionOrderGroupCommand.model_validate(command.model_dump(mode='json'))
+        proof=OptionUnsentCancellation.model_validate(await self._response(
+            '/internal/options/v1/order-groups/retire-expired-unsent',command.order_group.execution_target,command.model_dump(mode='json')))
+        require(proof.original==command and proof.issuer=='risk'
+            and utc_datetime(proof.canceled_at)>=utc_datetime(command.expires_at),
+            'UNSENT_CANCELLATION_INVALID','Orders must prove the original expired command never sent.')
+        return proof
 
     async def sync_events(self, target: ExecutionTarget) -> JournalSyncReceipt:
         request = JournalSyncRequest(context=target, limit=100)

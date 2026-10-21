@@ -62,6 +62,39 @@ class OptionEntryOutcome(EvidenceModel):
 class OptionEntryClient(OptionServiceHttpClient):
     error_prefix = "OPTION_ENTRY"
 
+    async def broker_preview(self,request):
+        from .contract import content_hash
+        result=await self._response('/internal/options/v1/broker-previews',request.context,request.model_dump(mode='json'))
+        require(result.get('context')==request.context.model_dump(mode='json') and result.get('execution_authority') is False
+            and result.get('plan_hash')==content_hash('OptionExecutionSpec',request.spec.model_dump(mode='json'))
+            and result.get('content_hash')==digest({k:v for k,v in result.items() if k!='content_hash'}),
+            'BROKER_PREVIEW_INVALID','Native preview differs from the exact account or plan.')
+        return result
+
+    async def activate_account(self, request):
+        from .admission_activation import AccountAdmissionActivate, AccountAdmissionReceipt
+        body=request.model_dump(mode='json')
+        result=AccountAdmissionReceipt.model_validate(await self._response('/internal/exposure/v1/accounts/activate',request.context,body))
+        require(result.context==request.context and result.command_id==request.command_id and result.request_hash==digest(body),
+            'ADMISSION_RECEIPT_CONFLICT','Risk activated another account or command.')
+        return result
+
+    async def reconcile_account(self, request):
+        from .admission_activation import AccountAdmissionActivate, AccountContextReceipt
+        request = AccountAdmissionActivate.model_validate(request.model_dump(mode='json'))
+        body = request.model_dump(mode='json')
+        result = AccountContextReceipt.model_validate(await self._response(
+            '/internal/exposure/v1/accounts/reconcile', request.context, body))
+        require((result.context, result.command_id, result.request_hash) == (request.context, request.command_id, digest(body)),
+            'ADMISSION_RECEIPT_CONFLICT', 'Risk reconciled another account or command.')
+        return result
+
+    async def account_readiness(self, target):
+        from .admission_activation import AccountAdmissionState
+        result = AccountAdmissionState.model_validate(await self._response('/internal/exposure/v1/accounts/readiness',target))
+        require(result.context == target,'EXECUTION_TARGET_CHANGED','Risk returned readiness for another account.')
+        return result
+
     async def account_limits(self, target):
         from .account_limits import AccountLimitsView
         result = AccountLimitsView.model_validate(await self._response('/internal/exposure/v1/accounts/limits', target))
@@ -87,6 +120,17 @@ class OptionEntryClient(OptionServiceHttpClient):
 
     async def prepare_outcome(self, request):
         return await self._outcome(request)
+
+    async def retire_expired_unsent(self, request):
+        from .cancel import OptionUnsentCancellation
+        request=OptionEntryRequest.model_validate(request.model_dump(mode='json'))
+        proof=OptionUnsentCancellation.model_validate(await self._response(
+            '/internal/options/v1/entry-preparations/retire-expired-unsent',request.context,request.model_dump(mode='json')))
+        group=proof.original.order_group
+        require((group.execution_target,group.round_id,group.command_id,group.order_group_id)==
+            (request.context,request.round_id,request.command_id,request.order_group_id),
+            'UNSENT_CANCELLATION_INVALID','Risk retired another original entry.')
+        return proof
 
     async def cancel_preparation(self, request):
         return await self._outcome(request, cancel=True)
@@ -121,6 +165,15 @@ class OptionEntryClient(OptionServiceHttpClient):
         result = OptionEntryDecision.model_validate(await self._response("/internal/options/v1/evaluations",
             request.context, request.model_dump(mode="json")))
         require(result.request_hash == digest(request.model_dump(mode="json")), "CONTENT_HASH_CONFLICT", "Risk evaluated another entry request.")
+        return result
+
+    async def review_preparation(self, request: OptionEntryRequest):
+        from .plan_preparation import PlanPreparationDecision
+        request = OptionEntryRequest.model_validate(request.model_dump(mode='json'))
+        result = PlanPreparationDecision.model_validate(await self._response('/internal/options/v1/plan-preparations',
+            request.context,request.model_dump(mode='json')))
+        require(result.request_hash==digest(request.model_dump(mode='json')),
+            'CONTENT_HASH_CONFLICT','Risk prepared another plan.')
         return result
 
     async def prepare(self, request: OptionEntryRequest):

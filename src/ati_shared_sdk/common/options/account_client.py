@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, ValidationError, ValidationInfo, model_validator
 
 from .account_evidence import AccountReconciliationEvidence, OptionAccountCapabilities, account_readiness_reasons, reconcile_account
 from .account_fees import AccountFeePage
@@ -19,16 +19,32 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
     recorded_at: str
 
     @model_validator(mode="after")
-    def verify_checkpoint(self):
+    def verify_checkpoint(self, info: ValidationInfo):
         require(self.capabilities.execution_target == self.observation.execution_target == self.ownership.execution_target,
                 "EXECUTION_TARGET_CHANGED", "Account evidence sources disagree on execution context.")
-        expected = reconcile_account(self.observation, self.ownership)
+        archive=(info.context or {}).get('closed_archive_financial_evidence') is True
+        expected = reconcile_account(self.observation, self.ownership,_financial_archive=archive)
         mandatory = set(expected.blocking_reasons) | account_readiness_reasons(
             self.observation, self.ownership, self.capabilities, utc_datetime(self.recorded_at))
-        require(self.position_diffs == expected.position_diffs and self.unallocated_lifecycle == expected.unallocated_lifecycle and
-                self.unowned_order_refs == expected.unowned_order_refs and mandatory <= set(self.blocking_reasons) and
-                self.blocking_reasons == sorted(set(self.blocking_reasons)),
-                "ACCOUNT_EVIDENCE_INVALID", "Account reconciliation differs from its retained inputs.")
+        if archive:
+            # A CLOSED archive replays its original financial reconciliation,
+            # not today's admission policy. Checkpoints, inventory, ownership
+            # and terminal receipts remain exact. Normal Account/entry reads
+            # never provide this context and retain every current readiness gate.
+            mandatory = set(expected.blocking_reasons)
+        mismatches=[]
+        if self.position_diffs != expected.position_diffs:
+            mismatches.append('POSITION_DIFFS')
+        if self.unallocated_lifecycle != expected.unallocated_lifecycle:
+            mismatches.append('UNALLOCATED_LIFECYCLE')
+        if self.unowned_order_refs != expected.unowned_order_refs:
+            mismatches.append('UNOWNED_ORDER_REFS')
+        if not mandatory <= set(self.blocking_reasons):
+            mismatches.append('MISSING_REASONS:'+','.join(sorted(mandatory-set(self.blocking_reasons))))
+        if self.blocking_reasons != sorted(set(self.blocking_reasons)):
+            mismatches.append('REASON_ORDER')
+        require(not mismatches,"ACCOUNT_EVIDENCE_INVALID",
+            "Account reconciliation differs from its retained inputs: "+';'.join(mismatches))
         require(self.complete == (not self.blocking_reasons), "ACCOUNT_EVIDENCE_INVALID", "Account completeness contradicts its reasons.")
         require(self.checkpoint == digest({"evidence": expected.checkpoint, "capabilities": self.capabilities.model_dump(mode="json"),
             "account_sequence": self.account_sequence, "blocking_reasons": self.blocking_reasons}),

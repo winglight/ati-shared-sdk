@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import utc_datetime
@@ -46,6 +46,19 @@ class OrdersAdmissionEvidence(EvidenceModel):
 class AccountAdmissionActivate(EvidenceModel):
     context: ExecutionTarget
     command_id: Identifier
+    paper_phase: Literal['S19_CASH_SECURED_PUT'] | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_existing_commands(self,handler):
+        result=handler(self)
+        if self.paper_phase is None:result.pop('paper_phase',None)
+        return result
+
+    @model_validator(mode='after')
+    def paper_only(self):
+        require(self.paper_phase is None or self.context.environment=='PAPER',
+            'ADMISSION_POLICY_INVALID','An independent PAPER phase cannot alter LIVE admission.')
+        return self
 
 
 class AccountAdmissionReceipt(EvidenceModel):
@@ -60,3 +73,24 @@ class AccountAdmissionReceipt(EvidenceModel):
     options_enabled: Literal[True]
     all_order_writers_admission_version: Literal[1]
     activated_at: str
+
+
+class AccountContextReceipt(EvidenceModel):
+    context: ExecutionTarget
+    command_id: Identifier
+    request_hash: Hash
+    account_checkpoint: Hash
+    budget_revision: int = Field(ge=1)
+    evidence_hash: Hash
+    reconciled_at: str
+    execution_authority: Literal[False] = False
+
+
+class AccountAdmissionState(EvidenceModel):
+    context: ExecutionTarget
+    retained_context: ExecutionTarget | None
+    reason_codes: list[Identifier]
+    policy_id: Identifier | None
+    policy_expires_at: str | None
+    as_of: str
+    execution_authority: Literal[False] = False

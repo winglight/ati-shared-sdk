@@ -6,7 +6,7 @@ from typing import Literal
 
 from algo_trader_broker_sdk.options import option_from_payload
 from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
-from pydantic import Field, field_validator, model_validator, model_serializer
+from pydantic import Field, field_validator, model_validator, model_serializer, ValidationInfo
 
 from .account_client import AccountEvidenceSnapshot
 from .account_evidence import EvidenceModel, Hash, Identifier
@@ -246,6 +246,15 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
             and abs(greeks.gamma_shares_per_dollar) <= decimal_value(risk.max_abs_gamma_shares_per_dollar)
             and abs(greeks.vega_cash_per_vol_point) <= decimal_value(risk.max_abs_vega_cash_per_vol_point),
             "GREEKS_LIMIT_EXCEEDED", "Actual contract quantities exceed confirmed Greek limits.")
+    money = _financial_metrics(spec,policy,risk_price,terms,account)
+    return OptionEntryMetrics(signed_entry_price=decimal_string(price), **money,
+        delta_shares=decimal_string(greeks.delta_shares),
+        gamma_shares_per_dollar=decimal_string(greeks.gamma_shares_per_dollar), vega_cash_per_vol_point=decimal_string(greeks.vega_cash_per_vol_point),
+        theta_cash_per_day=decimal_string(greeks.theta_cash_per_day))
+
+
+def _financial_metrics(spec,policy,risk_price,terms,account):
+    """The same cash arithmetic for current admission and immutable archives."""
     with localcontext() as context:
         context.prec = 160
         fees = decimal_value(policy.opening_fee_cash) * (terms.opening_attempts if terms else 1) + decimal_value(policy.closing_fee_cash)
@@ -260,19 +269,44 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
         cash = max(decimal_value(policy.required_cash_bound), max(0, -cashflow) + assignment_cash + fees)
         bp = max(decimal_value(policy.required_buying_power_bound), payoff.max_loss_cash, collateral)
         incremental = max(decimal_value(policy.incremental_risk_cash_bound), payoff.max_loss_cash)
-        require(incremental <= decimal_value(risk.max_loss_cash) and bp <= decimal_value(risk.max_bp_claim),
+        require(incremental <= decimal_value(spec.risk_policy.max_loss_cash) and bp <= decimal_value(spec.risk_policy.max_bp_claim),
                 "PLAN_RISK_LIMIT_EXCEEDED", "Estimated loss or buying power exceeds the confirmed limits.")
-        require(assignment_cash <= decimal_value(risk.assignment_cash_bound),
+        require(assignment_cash <= decimal_value(spec.risk_policy.assignment_cash_bound),
                 "ASSIGNMENT_CASH_EXCEEDED", "Interim delivery funding exceeds the confirmed assignment bound.")
         require(account.observation.option_buying_power is not None and bp <= decimal_value(account.observation.option_buying_power)
                 and cash <= decimal_value(account.observation.cash_available),
                 "ACCOUNT_BP_EXCEEDED", "Current account funds cannot cover this opening.")
-    return OptionEntryMetrics(signed_entry_price=decimal_string(price), entry_cashflow=decimal_string(cashflow),
+    return dict(entry_cashflow=decimal_string(cashflow),
         total_fee_bound_cash=decimal_string(fees), max_loss_cash=decimal_string(payoff.max_loss_cash),
         required_cash=decimal_string(cash), required_buying_power=decimal_string(bp), incremental_max_loss_cash=decimal_string(incremental),
-        assignment_cash_requirement=decimal_string(assignment_cash), delta_shares=decimal_string(greeks.delta_shares),
-        gamma_shares_per_dollar=decimal_string(greeks.gamma_shares_per_dollar), vega_cash_per_vol_point=decimal_string(greeks.vega_cash_per_vol_point),
-        theta_cash_per_day=decimal_string(greeks.theta_cash_per_day))
+        assignment_cash_requirement=decimal_string(assignment_cash))
+
+
+def retained_financial_metrics(evidence):
+    """Recheck retained math and scope, without issuing today's entry approval."""
+    request=evidence.request
+    spec=request.spec
+    market=evidence.market
+    policy=evidence.policy
+    now=utc_datetime(evidence.evaluated_at)
+    require(market.query.context==evidence.account.observation.execution_target==policy.context==request.context
+        and market.query.legs==spec.legs and market.query.bindings==spec.bindings
+        and evidence.calendar.query.context==request.context and evidence.calendar.query.legs==spec.legs
+        and evidence.calendar.query.bindings==spec.bindings
+        and policy.plan_hash==content_hash('OptionExecutionSpec',spec.model_dump(mode='json')),
+        'EXPOSURE_ESTIMATE_INVALID','Historical financial evidence differs from its exact scope.')
+    terms=request.replacement
+    price=decimal_value(terms.signed_limit if terms else spec.order_policy.entry_signed_limit)
+    risk_price=decimal_value(terms.conservative_price) if terms else price
+    if evidence.model is not None:
+        ceiling=evidence.model.price(request,market,policy,now=now)
+        if terms is None:
+            price=ceiling
+    greeks=portfolio_greeks(spec.legs,{leg.leg_id:spec.groups*leg.ratio for leg in spec.legs},market.quotes,
+        now=now,max_age_ms=spec.entry_policy.max_quote_age_ms,max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms)
+    return OptionEntryMetrics(signed_entry_price=decimal_string(price),**_financial_metrics(spec,policy,risk_price,terms,evidence.account),
+        delta_shares=decimal_string(greeks.delta_shares),gamma_shares_per_dollar=decimal_string(greeks.gamma_shares_per_dollar),
+        vega_cash_per_vol_point=decimal_string(greeks.vega_cash_per_vol_point),theta_cash_per_day=decimal_string(greeks.theta_cash_per_day))
 
 
 class OptionEntryEvidence(EvidenceModel):
@@ -299,9 +333,11 @@ class OptionEntryEvidence(EvidenceModel):
         return wire
 
     @model_validator(mode="after")
-    def verify(self):
+    def verify(self, info: ValidationInfo):
         now = utc_datetime(self.evaluated_at)
-        require(self.metrics == assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model,underlying=self.underlying,closed_bars=self.closed_bars),
+        calculated=(retained_financial_metrics(self) if (info.context or {}).get('closed_archive_financial_evidence') is True
+            else assess_entry(self.request, self.account, self.market, self.calendar, self.policy, now=now,model=self.model,underlying=self.underlying,closed_bars=self.closed_bars))
+        require(self.metrics == calculated,
                 "EXPOSURE_ESTIMATE_INVALID", "Entry calculations differ from their retained inputs.")
         expiry = entry_evidence_expiry(self.request, self.account, self.market, self.calendar, self.policy,self.model,self.underlying,self.closed_bars)
         require(now < utc_datetime(self.expires_at) <= expiry, "EXPOSURE_ESTIMATE_EXPIRED", "Risk evidence validity was extended.")

@@ -348,14 +348,14 @@ class ServiceEndpointResolver:
         if self._refresh_interval <= 0 and not force:
             return self._current_url
         now = monotonic()
-        if not force and (now - self._last_refresh) < self._refresh_interval:
+        if (not force and (now - self._last_refresh) < self._refresh_interval
+                and (self._current_url is not None or not self._lock.locked())):
             return self._current_url
 
         async with self._lock:
             now = monotonic()
             if not force and (now - self._last_refresh) < self._refresh_interval:
                 return self._current_url
-            self._last_refresh = now
             if not self._retain_last_known:
                 self._current_url = None
             instance = None
@@ -376,6 +376,10 @@ class ServiceEndpointResolver:
                 metadata_keys=self._metadata_keys,
                 default=self._default_url,
             )
+            # Publish freshness only when discovery completes. A concurrent
+            # cold reader must await this lookup, not receive a cached None
+            # while the first Redis request is still in flight.
+            self._last_refresh = monotonic()
             # Keep the last known good endpoint when discovery briefly misses or
             # returns an incomplete payload. Status may be transient; a usable
             # URL should only change when discovery provides another usable URL.

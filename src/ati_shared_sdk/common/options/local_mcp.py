@@ -1,0 +1,104 @@
+"""Local MCP routes. Both Gateway admission and Options dispatch use this map.
+
+Research remains in Studio. These tools only use the established Local REST
+commands; no broker, Risk or Orders private endpoint is exposed to the agent.
+"""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class LocalOptionTool:
+    name: str
+    method: str
+    path: str
+    description: str
+
+
+def tool(name, method, path, description):
+    return LocalOptionTool('local_options_' + name, method, '/options-api/v1' + path, description)
+
+
+TOOLS = (
+    tool('context', 'GET', '/execution-context', 'Read the current selected broker/account/environment/generation. Does not activate or switch accounts.'),
+    tool('capabilities', 'GET', '/accounts/current', 'Read current account and adapter capabilities with original evidence clocks.'),
+    tool('limits', 'GET', '/accounts/current/limits', 'Read current account-wide limits; mismatched Risk context remains blocked.'),
+    tool('account_readiness', 'GET', '/accounts/current/readiness', 'Read Risk retained versus requested context and original policy/recovery blockers without activating, renewing policy or granting execution authority.'),
+    tool('account_reconciliation', 'GET', '/accounts/current/reconciliation', 'Read the current independent Account reconciliation clocks, completeness, counts and blocking reasons. No order or policy activation.'),
+    tool('sync_journal', 'POST', '/accounts/current/journal/sync', 'Administrator-only bounded ingestion of existing native broker events through the established Orders collector. No client financial facts or cursor overrides; never submits or cancels orders. Read progress before continuing another bounded page.'),
+    tool('reconcile_account', 'POST', '/accounts/current/reconcile', 'Administrator-only reconciliation of the exact current account through independent Account/Orders proofs and Runner fencing. May initialize a dormant observation while preserving its disabled status. Preserves policy lifetime and limits. Never activates an account, clears recovery, confirms plans, grants entries or submits orders. Requires explicit account-repair authorization.'),
+    tool('activate_account', 'POST', '/accounts/current/activate', 'Administrator-only activation of the explicit server-configured account policy through independent Account/Orders/Runner proofs. An expired PAPER policy renews only while independently flat without claims and with non-increasing limits. An explicitly selected server-configured PAPER phase can change its budget only when independently flat without any claims; S19 phase admits cash-secured puts only and must restore the ordinary phase before other entries. Requires user authorization of account and limits. Never submits orders, grants entries, clears halt or modifies LIVE policy.'),
+    tool('update_limits', 'POST', '/accounts/current/limits', 'Administrator-only account limit update with current target and CAS. Requires explicit user authorization for these amounts.'),
+    tool('cloud_selections', 'GET', '/cloud-selections', 'List owned Studio research selections through the established Cloud pairing, with pagination.'),
+    tool('import_selection', 'POST', '/cloud-selections/{selection_id}/import', 'Import one owned Studio selection for independent Local review. Does not confirm or start a trade.'),
+    tool('imports', 'GET', '/imports', 'List Local inbox summaries with cursor pagination.'),
+    tool('receive_import', 'POST', '/imports', 'Receive an existing signed Studio bundle through the established signature, pairing and ownership checks; no final confirmation.'),
+    tool('import', 'GET', '/imports/{import_id}', 'Read one owned signed import and retained review state.'),
+    tool('import_reference', 'GET', '/imports/{import_id}/cloud-reference', 'Read immutable Studio and retained Local review price references for one owned import. Source clocks remain historical; not current quotes or an order price.'),
+    tool('import_history', 'GET', '/imports/{import_id}/market/history', 'Read a bounded page of native trade history for an exact owned reviewed import selection and contract. Preserve qualification, date, timeframe, cursor and coverage checks; no automatic requalification or subscriptions.'),
+    tool('review_import', 'POST', '/imports/{import_id}/review', 'Resolve imported contracts on the selected account and retain independent review evidence.'),
+    tool('accept_import', 'POST', '/imports/{import_id}/accept', 'Accept the exact reviewed import as a Local basket draft. No order or final plan confirmation.'),
+    tool('baskets', 'GET', '/baskets', 'List owned non-archived basket summaries with pagination. Follow every cursor for all-combination coverage.'),
+    tool('basket', 'GET', '/baskets/{basket_id}', 'Read one owned basket, exact draft/plan, source selection and retained version.'),
+    tool('archive_basket', 'POST', '/baskets/{basket_id}/archive', 'Archive or restore an owned retired basket with CAS. Preserves financial history and rejects active rounds; archiving revokes available entry grants. Requires explicit archival authorization.'),
+    tool('preflight', 'GET', '/baskets/{basket_id}/preflight', 'Read current contract/account/quote/calendar blockers for one basket without Risk activation, confirmation or execution authority.'),
+    tool('workspace', 'GET', '/baskets/{basket_id}/workspace', 'Read owned confirmed-plan workspace observations using its exact plan_id. Retain stale/unknown evidence and original account binding; never prepares, confirms, starts or renews a plan.'),
+    tool('market_history', 'GET', '/baskets/{basket_id}/market/history', 'Read one bounded native history page for the exact owned plan_id or draft_version. Preserve the original native binding and account guards. No synthetic bars, contract substitution, account switching, subscription or execution authority.'),
+    tool('templates', 'GET', '/proposal-templates', 'Read the supported Local pricing/timing/exit rule templates and exact pins.'),
+    tool('installed_templates', 'GET', '/templates/installed', 'List installed Local model templates; no implicit installation.'),
+    tool('template', 'GET', '/templates/installed/{template_id}/{version}', 'Read the exact installed template definition before selecting its pinned rules.'),
+    tool('install_template', 'POST', '/templates/install', 'Administrator-only installation of an existing signed template using the established validation.'),
+    tool('apply_template', 'POST', '/baskets/{basket_id}/templates/apply', 'Apply an exact installed template pin to the selected basket draft with CAS.'),
+    tool('save_preferences', 'POST', '/baskets/{basket_id}/preferences', 'Save explicitly selected groups, fees, risk and schedule as a versioned draft; no final confirmation.'),
+    tool('save_draft', 'POST', '/baskets/{basket_id}/draft', 'Save the exact reviewed execution SPEC and current target using CAS; no final confirmation.'),
+    tool('estimate', 'POST', '/baskets/{basket_id}/workspace/estimate', 'Calculate retained A/B pricing references with shared quote freshness and synchrony checks; not execution authority.'),
+    tool('propose', 'POST', '/baskets/{basket_id}/proposals', 'Create a durable Local plan proposal with explicit fixed inputs.'),
+    tool('model_propose', 'POST', '/baskets/{basket_id}/server-research-proposals', 'Create a model proposal from current Local native inputs; preserves source pins and research-only limitations.'),
+    tool('proposal', 'GET', '/proposals/{proposal_id}', 'Read durable proposal state and results; recover unknown submissions here.'),
+    tool('adopt_proposal', 'POST', '/baskets/{basket_id}/proposals/{proposal_id}/adopt', 'Adopt the exact selected proposal variant as a Local draft under the existing independent Risk checks.'),
+    tool('review_plan', 'POST', '/baskets/{basket_id}/plans/preview', 'Request the existing independent Risk PLAN_REVIEW for the exact saved draft. May establish Risk account state; not an order.'),
+    tool('broker_preview', 'POST', '/baskets/{basket_id}/plans/broker-preview', 'PAPER-only native broker what-if for the exact owned saved draft and CAS. Reports original margin/commission and warnings; never reserves funds, grants entry or submits an executable order. Does not certify interim assignment funding or live quotes.'),
+    tool('prepare_plan', 'POST', '/baskets/{basket_id}/plans/preparation', 'Independently review fixed plan economics, current reconciled account, funding, calendar and native routing for conditional premarket confirmation. Retains original manual research reference clocks. Executable quotes, current Greeks, triggers, funding and Guardian/writer checks remain pending until entry. Never grants entry authority or places orders.'),
+    tool('confirm_plan', 'POST', '/baskets/{basket_id}/plans/confirm', 'Freeze a reviewed plan only after explicit user approval of its exact account, legs, quantities, price, fees, risk and schedule. Requires current review hash and CAS.'),
+    tool('start', 'POST', '/baskets/{basket_id}/start', 'Financial action: start one round of the exact confirmed plan only under explicit user trading authorization. All existing Risk, funding, quote, Guardian and broker checks apply.'),
+    tool('daily_first', 'POST', '/baskets/{basket_id}/grants/daily-first', 'Financial action: authorize daily-first entries for the exact confirmed plan. Requires explicit user authorization; never inferred from research or preflight.'),
+    tool('stop_entries', 'POST', '/baskets/{basket_id}/stop', 'Stop future basket entries through the existing grant/CAS command; existing position exits remain independent.'),
+    tool('grant', 'GET', '/grants/{grant_id}', 'Read the owned daily grant and whether it is available, consumed, expired or revoked.'),
+    tool('rounds', 'GET', '/rounds', 'List owned execution round summaries with pagination.'),
+    tool('round', 'GET', '/rounds/{round_id}', 'Read authoritative retained round state and native receipt references; submission is not a fill.'),
+    tool('execution', 'GET', '/rounds/{round_id}/execution', 'Read scoped native orders, fills, fee and ownership evidence with pagination.'),
+    tool('order_identity', 'GET', '/rounds/{round_id}/execution/groups/{group_id}/identity', 'Read the exact owned original order group client reference and verified native broker order links, including after reconnect. Retained evidence only; no order submission or recovery mutation.'),
+    tool('retire_unsent', 'POST', '/rounds/{round_id}/retire-unsent', 'Administrator-only recovery of an expired PAPER opening proven never sent by Orders native-attempt ledger, linkage, status and fill checks. Releases only that unused claim and retains local NOT_SENT evidence. Rejects any native attempt; never fabricates broker cancellation or fills. Requires explicit repair authorization and exact current same-account context/CAS.'),
+    tool('reconciliation', 'GET', '/rounds/{round_id}/reconciliation', 'Read round reconciliation gaps; unknown stays unknown.'),
+    tool('lifecycle', 'GET', '/rounds/{round_id}/lifecycle', 'Read native exercise, assignment and expiry evidence with pagination; absent events are not fabricated.'),
+    tool('review_lifecycle', 'GET', '/rounds/{round_id}/lifecycle-review', 'Read an exact native lifecycle event and its ownership/allocation review.'),
+    tool('allocate_lifecycle', 'POST', '/rounds/{round_id}/lifecycle-review/allocate', 'Allocate the explicitly reviewed native lifecycle event using the existing evidence/CAS checks.'),
+    tool('delivery_lots', 'GET', '/rounds/{round_id}/delivery-lots', 'Read actual attributed stock delivery lots and remaining quantities.'),
+    tool('delivery_close', 'POST', '/rounds/{round_id}/delivery-close', 'Financial action: close the exact owned delivery quantity through Risk/Orders; requires user authorization.'),
+    tool('overnight_review', 'POST', '/rounds/{round_id}/overnight-review', 'Request the existing independent overnight carry review; does not authorize carry.'),
+    tool('carry', 'POST', '/rounds/{round_id}/carry', 'Authorize the exact reviewed overnight carry under current CAS; requires explicit user authorization.'),
+    tool('writer', 'GET', '/rounds/{round_id}/writer', 'Read current round writer/lease evidence without acquiring a lease.'),
+    tool('pending_fees', 'GET', '/baskets/{basket_id}/fees/pending', 'Read unallocated native fee evidence with pagination.'),
+    tool('allocate_fee', 'POST', '/baskets/{basket_id}/fees/allocate', 'Allocate an explicitly reviewed native fee using the original evidence and idempotency contract.'),
+    tool('control_context', 'GET', '/rounds/{round_id}/control-context', 'Read exact current context/CAS needed by a round control.'),
+    tool('cancel', 'POST', '/rounds/{round_id}/cancel', 'Financial action: cancel the specified round opening order using current context/CAS. Requires user authorization.'),
+    tool('close', 'POST', '/rounds/{round_id}/close', 'Financial action: request the existing independently guarded owned-position close. Requires user authorization.'),
+    tool('reprice', 'POST', '/rounds/{round_id}/reprice', 'Financial action: change the exact opening limit through existing cancel/replace controls and risk bounds. Requires user authorization.'),
+    tool('tighten', 'POST', '/rounds/{round_id}/tighten', 'Change protection using the existing only-tighten control/CAS contract. Requires user authorization.'),
+    tool('emergency_close', 'POST', '/rounds/{round_id}/emergency-close', 'Financial action: request the existing owned-position emergency close; never bypasses ownership or writer fencing. Requires user authorization.'),
+    tool('control', 'GET', '/controls/{control_id}', 'Read durable control outcome; recover a submission with unknown transport outcome before another mutation.'),
+    tool('health', 'GET', '/operations/health', 'Read current Local workers and retained queue state; configured dependencies do not prove connectivity.'),
+    tool('performance', 'GET', '/performance', 'Read owned realized performance and fees with original environment and evidence provenance.'),
+)
+TOOL_BY_NAME = {item.name: item for item in TOOLS}
+
+
+def mcp_write_required(payload):
+    """Unknown calls fail closed; clients cannot self-declare read-only mode."""
+    if not isinstance(payload, dict):
+        return True
+    if payload.get('method') in {'initialize', 'ping', 'tools/list', 'resources/list', 'resources/read', 'notifications/initialized'}:
+        return False
+    params = payload.get('params')
+    name = params.get('name') if isinstance(params, dict) and payload.get('method') == 'tools/call' else None
+    item = TOOL_BY_NAME.get(name) if isinstance(name, str) else None
+    return item is None or item.method != 'GET'
