@@ -156,3 +156,73 @@ def test_precomputed_feature_cannot_hide_position_dependency():
     state = prime(StrategyStudioWorkflowEngine(), StrategyStudioWorkflowDefinition.model_validate(raw), rows(), rows()[4]["timestamp"])
     assert state.checkpoints == {}
     assert state.unprimed_nodes == ["first", "second"]
+
+
+@pytest.mark.parametrize("page_rows", [1, 2, 3])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_small_pages_match_complete_scan_state_and_scored_tail(monkeypatch, page_rows, parallel):
+    from ati_shared_sdk.common.historical_runtime import stateful_warmup
+    monkeypatch.setattr(stateful_warmup, "_WARMUP_PAGE_ROWS", page_rows)
+    test_warmup_checkpoint_equals_complete_prefix_and_incremental_tail(parallel)
+
+
+def test_252_variable_history_survives_every_page_without_reinitializing_or_wide_output_retention(monkeypatch):
+    import weakref
+    from ati_shared_sdk.common.historical_runtime import stateful_warmup
+    monkeypatch.setattr(stateful_warmup, "_WARMUP_PAGE_ROWS", 17)
+    workflow=graph()
+    machine=workflow.nodes[1].config["machines"][0]
+    machine["variables"].update({f"a{i}": {"type":"number", "initial":i} for i in range(252)})
+    machine["transitions"][0]["set"].update({f"a{i}": f"a{i}+1" for i in range(252)})
+    data=rows(257)
+    for row in data: row.update({f"wide{i}":i for i in range(80)})
+    with monkeypatch.context() as baseline:
+        baseline.setattr(stateful_warmup, "_can_page_boundary", lambda *a: False)
+        expected=prime(StrategyStudioWorkflowEngine(),workflow,data,data[-1]["timestamp"])
+    calls=[]; references=[]
+    class RecordingEngine(StrategyStudioWorkflowEngine):
+        async def run(self,*a,**kw):
+            assert not any(ref() is not None for ref in references)
+            page=kw["precomputed_node_outputs"]["prefix"]["data"]["featureRows"]
+            assert len(page)<=17
+            calls.append(len(page))
+            run=await super().run(*a,**kw)
+            references.append(weakref.ref(run))
+            return run
+    actual=prime(RecordingEngine(),workflow,data,data[-1]["timestamp"])
+    assert actual==expected and sum(calls)==256 and len(calls)>1
+    assert actual.checkpoints["first"]["QQQ"]["machines"]["counter"]["variables"]["a251"]==507
+    assert not any(ref() is not None for ref in references)
+
+
+def test_unordered_or_multiple_partition_rows_keep_original_batch_semantics(monkeypatch):
+    from ati_shared_sdk.common.historical_runtime import stateful_warmup
+    monkeypatch.setattr(stateful_warmup, "_WARMUP_PAGE_ROWS", 2)
+    workflow=graph(); data=rows(12)
+    for row in data[6:]: row["symbol"]="SPY"
+    data=list(reversed(data))
+    calls=[]
+    class RecordingEngine(StrategyStudioWorkflowEngine):
+        async def run(self,*a,**kw):
+            calls.append(len(kw["precomputed_node_outputs"]["prefix"]["data"]["featureRows"]))
+            return await super().run(*a,**kw)
+    with pytest.raises(ValueError, match="feature warmup failed"):
+        prime(RecordingEngine(),workflow,data,rows(13)[-1]["timestamp"])
+    assert calls==[12]  # The original engine rejects this mixed-symbol frame.
+
+
+def test_page_peak_memory_is_bounded_independently_of_wide_prefix_length(monkeypatch):
+    import gc, tracemalloc
+    from ati_shared_sdk.common.historical_runtime import stateful_warmup
+    monkeypatch.setattr(stateful_warmup, "_WARMUP_PAGE_ROWS", 64)
+    workflow=graph()
+    peaks=[]
+    for count in (256,2048):
+        data=rows(count+1)
+        for row in data: row.update({f"wide{i}":i for i in range(80)})
+        gc.collect(); tracemalloc.start()
+        result=prime(StrategyStudioWorkflowEngine(),workflow,data,data[-1]["timestamp"])
+        peaks.append(tracemalloc.get_traced_memory()[1]); tracemalloc.stop()
+        assert result.previous_rows["first"]["count"]==count
+    assert max(peaks)<16*1024*1024
+    assert peaks[1]<peaks[0]*2

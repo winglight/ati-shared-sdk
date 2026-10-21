@@ -105,6 +105,108 @@ def _has_rows(output: Mapping[str, Any]) -> bool:
     return bool(data.get("featureRows", data.get("bars")))
 
 
+_WARMUP_PAGE_ROWS = 1024
+
+
+def _can_page_boundary(nodes, incoming, eligible, output):
+    """Conservative single-clock/partition proof; other graphs keep batch semantics."""
+    data = output.get("data") if isinstance(output.get("data"), Mapping) else output
+    rows = data.get("featureRows", data.get("bars"))
+    if not isinstance(rows, list):
+        return False
+    if any(len(incoming[key]) != 1 or incoming[key][0].to_input_key != "features"
+           or nodes[key].config.get("useCache") or nodes[key].config.get("cachePolicy", {}).get("enabled")
+           for key in eligible):
+        return False
+    from ati_shared_sdk.common.strategy_semantics.state_machine import compile_state_machine_config
+    for key in eligible:
+        try:
+            program = compile_state_machine_config(nodes[key].config)
+        except (ValueError, TypeError, KeyError):
+            return False  # Preserve the ordinary kernel's error reporting.
+        if program.requires_unbounded_history or program.windows.requires_full_history:
+            return False
+    partitions, last = {}, None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return False
+        stamp = parse_utc_timestamp(row.get("timestamp") or row.get("time") or row.get("start") or row.get("end"), path="warmup.timestamp")
+        if last is not None and stamp <= last:
+            return False  # The original kernel owns sorting/duplicate rejection.
+        last = stamp
+        for key in eligible:
+            fields = nodes[key].config.get("partitionBy") or ["symbol"]
+            if any(field not in row for field in fields):
+                return False
+            partition = tuple(row[field] for field in fields)
+            if key in partitions and partitions[key] != partition:
+                return False
+            partitions[key] = partition
+    return True
+
+
+def _row_page(output, rows):
+    result = dict(output)
+    original = output.get("data") if isinstance(output.get("data"), Mapping) else output
+    data = dict(original)
+    for field in ("featureRows", "bars"):
+        if field in data:
+            data[field] = rows
+    if "featureRows" in data:
+        data.update(latest=rows[-1] if rows else None, rows=len(rows))
+    if original is output:
+        result = data
+    else:
+        result["data"] = data
+    artifacts = dict(output.get("artifacts") or {})
+    for field in ("featureRows", "bars"):
+        if field in artifacts:
+            artifacts[field] = rows
+    result["artifacts"] = artifacts
+    return result
+
+
+async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key, output, before, variables):
+    result = StateMachineFeatureWarmup()
+    closure = eligible | {boundary_key}
+    feature_workflow = workflow.model_copy(deep=True) if hasattr(workflow, "model_copy") else copy.deepcopy(workflow)
+    feature_workflow.nodes = [n for n in feature_workflow.nodes if str(n.node_id) in closure]
+    feature_workflow.edges = [e for e in feature_workflow.edges if str(e.to_node_id) in eligible and str(e.from_node_id) in closure]
+    feature_workflow.output_node_id = sorted(eligible)[-1]
+    runtime_variables = dict(variables or {})
+    for key in ("__statefulIncrementalReplay__", "stateMachineCheckpoints", "stateMachinePreviousRows"):
+        runtime_variables.pop(key, None)
+    data = output.get("data") if isinstance(output.get("data"), Mapping) else output
+    rows = data.get("featureRows", data.get("bars", []))
+    for offset in range(0, len(rows), _WARMUP_PAGE_ROWS):
+        page = _closed_prefix(_row_page(output, rows[offset:offset + _WARMUP_PAGE_ROWS]), before=before)
+        if not _has_rows(page):
+            continue
+        run = await engine.run(feature_workflow, inputs={}, variables={**runtime_variables,
+            "__statefulIncrementalReplay__": True, "stateMachineCheckpoints": result.checkpoints,
+            "stateMachinePreviousRows": result.previous_rows},
+            precomputed_node_outputs={boundary_key: page}, validate_workflow=False,
+            emit_events=False, trusted_internal_replay=True)
+        if run.status != "completed":
+            raise ValueError(f"State-machine feature warmup failed: {run.error or run.status}")
+        advanced = set()
+        for node_run in run.node_runs:
+            key = str(node_run.node_id)
+            if key in eligible and str(node_run.status) == "completed":
+                output_page = node_run.output
+                result.checkpoints[key] = copy.deepcopy(output_page["artifacts"]["stateMachineCheckpoints"])
+                result.previous_rows[key] = dict(output_page["data"]["latest"])
+                advanced.add(key)
+        if advanced != eligible:
+            raise ValueError("State-machine feature warmup omitted a required checkpoint")
+        # The next page needs only native checkpoints and the final emitted row.
+        # Release every full intermediate node output before opening that page.
+        del run, node_run, output_page, page
+    if not result.checkpoints:
+        result.no_history_nodes = sorted(eligible)
+    return result
+
+
 async def prime_state_machine_features(
     engine: Any,
     workflow: Any,
@@ -161,6 +263,13 @@ async def prime_state_machine_features(
         str(e.from_node_id) for key in eligible for e in incoming[key]
         if str(e.from_node_id) in boundary
     }
+    if len(required_boundaries) == 1:
+        key = next(iter(required_boundaries))
+        if _can_page_boundary(nodes, incoming, eligible, precomputed_node_outputs[key]):
+            primed = await _prime_pages(engine, workflow, nodes, incoming, eligible, key,
+                precomputed_node_outputs[key], before, variables)
+            primed.unprimed_nodes = result.unprimed_nodes
+            return primed
     cropped = {
         key: _closed_prefix(precomputed_node_outputs[key], before=before)
         for key in required_boundaries
