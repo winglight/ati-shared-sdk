@@ -167,3 +167,22 @@ def test_target_position_policy_rejects_contract_or_authority_drift() -> None:
     policy["mapping"]["orderAuthority"] = "BROKER"
     with pytest.raises(MlModelRuntimeError, match="local_target_position_policy_invalid"):
         map_target_position_decision(policy, 1)
+
+
+def test_target_position_manifest_separates_raw_features_from_model_coordinates():
+    from ati_shared_sdk.common.ml_model_runtime import target_position_observation_members
+    model={'observationLookbackBars':2,'featureNames':[
+        'trend_slope_24@t-1','session_progress@t-1','current_position@t-1',
+        'trend_slope_24@t-0','session_progress@t-0','current_position@t-0']}
+    assert target_position_observation_members(model)==['trend_slope_24','session_progress']
+    model['featureNames'][3]='session_progress@t-0'
+    with pytest.raises(MlModelRuntimeError,match='observation_contract_invalid'):
+        target_position_observation_members(model)
+
+
+@pytest.mark.parametrize('names,lookback', [(['trend'],32),(['trend@t-0'],1),
+    (['trend@t-0','current_position@t-0'],2),(['trend@t-0','current_position@t-0'],True)])
+def test_target_position_manifest_rejects_ambiguous_observation_contract(names,lookback):
+    from ati_shared_sdk.common.ml_model_runtime import target_position_observation_members
+    with pytest.raises(MlModelRuntimeError,match='observation_contract_invalid'):
+        target_position_observation_members({'featureNames':names,'observationLookbackBars':lookback})

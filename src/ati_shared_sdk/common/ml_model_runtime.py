@@ -250,5 +250,34 @@ __all__ = [
     "map_signal_score_decision",
     "map_target_position_decision",
     "score_discrete_target_position_policy",
+    "target_position_observation_members",
     "score_logistic_model_scalar",
 ]
+
+
+def target_position_observation_members(model: Mapping[str, Any]) -> list[str]:
+    """Decode the frozen lag-major input contract into raw registry members.
+
+    Position is runtime context, and lag suffixes are model-input coordinates;
+    neither may be handed to the raw market feature registry as a feature ID.
+    Reject inconsistent lag blocks rather than guessing or stripping any name.
+    """
+    names = model.get("featureNames")
+    lookback = model.get("observationLookbackBars")
+    if (not isinstance(names, list) or not names or
+            any(not isinstance(name,str) or not name for name in names) or
+            isinstance(lookback,bool) or not isinstance(lookback,int) or lookback < 1 or
+            len(names) % lookback or len(names) // lookback < 2):
+        raise MlModelRuntimeError("local_target_position_observation_contract_invalid")
+    width = len(names) // lookback - 1
+    suffix = f"@t-{lookback-1}"
+    if any(not name.endswith(suffix) for name in names[:width]):
+        raise MlModelRuntimeError("local_target_position_observation_contract_invalid")
+    members = [name[:-len(suffix)] for name in names[:width]]
+    if any(not name or name == "current_position" for name in members) or len(set(members)) != len(members):
+        raise MlModelRuntimeError("local_target_position_observation_contract_invalid")
+    expected = [name for lag in range(lookback-1,-1,-1)
+                for name in [*(f"{member}@t-{lag}" for member in members),f"current_position@t-{lag}"]]
+    if names != expected:
+        raise MlModelRuntimeError("local_target_position_observation_contract_invalid")
+    return members
