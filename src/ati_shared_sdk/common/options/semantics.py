@@ -409,7 +409,6 @@ def validate_semantics(name: str, p: dict) -> None:
         require(p["nbf"] < p["exp"] and p["iat"] <= p["exp"],
                 "BUNDLE_EXPIRED", "Invalid bundle validity interval.")
         unique([selection["selection_id"] for selection in p["selections"]], "/selections")
-        require(p["exp"] <= utc_datetime(p["rights"]["retain_until"]).timestamp(), "DATA_ENTITLEMENT_DENIED", "Bundle exceeds retention rights.")
         for selection in p["selections"]:
             require(p["exp"] <= selection_expiry_at(selection).timestamp(),
                     "BUNDLE_EXPIRED", "Bundle outlives its earliest option expiry.")

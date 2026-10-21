@@ -4954,7 +4954,7 @@
       "type": "object",
       "properties": {
         "schema": {
-          "const": "options.exchange/1.0"
+          "const": "options.exchange/2.0"
         },
         "kind": {
           "const": "SELECTION_BUNDLE"
@@ -5019,44 +5019,6 @@
           },
           "minItems": 1,
           "maxItems": 20
-        },
-        "rights": {
-          "type": "object",
-          "properties": {
-            "license_reference": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128
-            },
-            "purpose": {
-              "const": "LOCAL_REVIEW"
-            },
-            "exported_fields": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128
-              },
-              "minItems": 1
-            },
-            "retain_until": {
-              "type": "string",
-              "format": "date-time",
-              "pattern": "Z$"
-            },
-            "raw_market_data_included": {
-              "const": false
-            }
-          },
-          "required": [
-            "license_reference",
-            "purpose",
-            "exported_fields",
-            "retain_until",
-            "raw_market_data_included"
-          ],
-          "additionalProperties": false
         }
       },
       "required": [
@@ -5073,30 +5035,7 @@
         "nbf",
         "exp",
         "payload_hash",
-        "selections",
-        "rights"
-      ],
-      "additionalProperties": false
-    },
-    "JWSProtectedHeader": {
-      "type": "object",
-      "properties": {
-        "alg": {
-          "const": "EdDSA"
-        },
-        "kid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "typ": {
-          "const": "ati-options+jws"
-        }
-      },
-      "required": [
-        "alg",
-        "kid",
-        "typ"
+        "selections"
       ],
       "additionalProperties": false
     },
