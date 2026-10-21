@@ -108,6 +108,43 @@ def _has_rows(output: Mapping[str, Any]) -> bool:
 _WARMUP_PAGE_ROWS = 1024
 
 
+def _warmup_plan(workflow, boundary_node_ids):
+    """Find the market-only boundary and state-machine closure without execution."""
+    nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
+    machines = {key for key, node in nodes.items() if node.type == "feature.state_machine"}
+    incoming = {key: [e for e in workflow.edges if str(e.to_node_id) == key] for key in machines}
+    # An injected output cannot hide a position/control-dependent ancestor.
+    prefix_ids: set[str] = set()
+    while True:
+        added = {
+            key for key, node in nodes.items()
+            if key not in prefix_ids and node.type in MARKET_FEATURE_PREFIX_NODE_TYPES
+            and all(str(e.from_node_id) in prefix_ids and getattr(e, "when", None) is None
+                    for e in workflow.edges if str(e.to_node_id) == key)
+        }
+        if not added:
+            break
+        prefix_ids.update(added)
+    boundary = set(boundary_node_ids) & prefix_ids
+    eligible: set[str] = set()
+    while True:
+        added = {
+            key for key in machines - eligible
+            if incoming[key] and all(
+                str(e.from_node_id) in boundary | eligible and getattr(e, "when", None) is None
+                for e in incoming[key]
+            )
+        }
+        if not added:
+            break
+        eligible.update(added)
+    required_boundaries = {
+        str(e.from_node_id) for key in eligible for e in incoming[key]
+        if str(e.from_node_id) in boundary
+    }
+    return nodes, machines, incoming, boundary, eligible, required_boundaries
+
+
 def _can_page_boundary(nodes, incoming, eligible, output):
     """Conservative single-clock/partition proof; other graphs keep batch semantics."""
     data = output.get("data") if isinstance(output.get("data"), Mapping) else output
@@ -145,13 +182,29 @@ def _can_page_boundary(nodes, incoming, eligible, output):
     return True
 
 
+def supports_paged_state_machine_warmup(workflow: Any, *, boundary_node_id: str, rows: Any) -> bool:
+    """Prove a finite, single-boundary warmup can be continued over ordered pages.
+
+    This read-only admission check can inspect source rows before their wide
+    feature frame exists. It proves graph and row-clock/partition properties,
+    not that the upstream feature computation itself supports exact paging.
+    Callers must prove that separately and remove carried computation rows.
+    """
+    try:
+        nodes, _, incoming, _, eligible, required = _warmup_plan(workflow, {boundary_node_id})
+        return bool(eligible) and required == {boundary_node_id} and _can_page_boundary(
+            nodes, incoming, eligible, {"featureRows": rows})
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def _row_page(output, rows):
     result = dict(output)
     original = output.get("data") if isinstance(output.get("data"), Mapping) else output
     data = dict(original)
-    for field in ("featureRows", "bars"):
-        if field in data:
-            data[field] = rows
+    for row_field in ("featureRows", "bars"):
+        if row_field in data:
+            data[row_field] = rows
     if "featureRows" in data:
         data.update(latest=rows[-1] if rows else None, rows=len(rows))
     if original is output:
@@ -159,15 +212,21 @@ def _row_page(output, rows):
     else:
         result["data"] = data
     artifacts = dict(output.get("artifacts") or {})
-    for field in ("featureRows", "bars"):
-        if field in artifacts:
-            artifacts[field] = rows
+    for row_field in ("featureRows", "bars"):
+        if row_field in artifacts:
+            artifacts[row_field] = rows
     result["artifacts"] = artifacts
     return result
 
 
-async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key, output, before, variables):
-    result = StateMachineFeatureWarmup()
+async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key, output, before, variables,
+                       initial_state=None):
+    if initial_state is not None:
+        checkpoint_nodes = set(initial_state.checkpoints)
+        if ((checkpoint_nodes and checkpoint_nodes != eligible)
+                or set(initial_state.previous_rows) != checkpoint_nodes):
+            raise ValueError("State-machine warmup initial state must contain the complete eligible closure")
+    result = copy.deepcopy(initial_state) if initial_state is not None else StateMachineFeatureWarmup()
     closure = eligible | {boundary_key}
     feature_workflow = workflow.model_copy(deep=True) if hasattr(workflow, "model_copy") else copy.deepcopy(workflow)
     feature_workflow.nodes = [n for n in feature_workflow.nodes if str(n.node_id) in closure]
@@ -178,6 +237,16 @@ async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key
         runtime_variables.pop(key, None)
     data = output.get("data") if isinstance(output.get("data"), Mapping) else output
     rows = data.get("featureRows", data.get("bars", []))
+    if initial_state is not None and initial_state.checkpoints:
+        for key in eligible:
+            saved = initial_state.checkpoints[key]
+            if not isinstance(saved, Mapping) or len(saved) != 1:
+                raise ValueError("State-machine warmup initial state requires a single matching partition")
+            if rows:
+                fields = nodes[key].config.get("partitionBy") or ["symbol"]
+                partition = "|".join(str(rows[0][field]) for field in fields)
+                if set(saved) != {partition}:
+                    raise ValueError("State-machine warmup initial state requires a single matching partition")
     for offset in range(0, len(rows), _WARMUP_PAGE_ROWS):
         page = _closed_prefix(_row_page(output, rows[offset:offset + _WARMUP_PAGE_ROWS]), before=before)
         if not _has_rows(page):
@@ -202,8 +271,7 @@ async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key
         # The next page needs only native checkpoints and the final emitted row.
         # Release every full intermediate node output before opening that page.
         del run, node_run, output_page, page
-    if not result.checkpoints:
-        result.no_history_nodes = sorted(eligible)
+    result.no_history_nodes = sorted(eligible - set(result.checkpoints))
     return result
 
 
@@ -214,62 +282,43 @@ async def prime_state_machine_features(
     precomputed_node_outputs: Mapping[str, Any],
     before: Any,
     variables: Mapping[str, Any] | None = None,
+    initial_state: StateMachineFeatureWarmup | None = None,
 ) -> StateMachineFeatureWarmup:
     """Return canonical checkpoints for the safe market-feature-only closure.
 
     No source, router, decision, risk, exit or execution node is executed. The
     existing precompute boundary is injected, and only feature.state_machine
     nodes run. Unsupported dependencies are reported, rather than evaluated
-    against an invented historical position. This is called once per replay;
-    subsequent chunks restore these exact checkpoints and previous rows.
+    against an invented historical position. An explicit initial_state may
+    continue a proven finite single-boundary warmup over separately computed
+    prefix pages. It is never mutated, and unsupported continuation fails closed
+    rather than restarting from canonical initial state.
     """
     result = StateMachineFeatureWarmup()
-    nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
-    machines = {key for key, n in nodes.items() if n.type == "feature.state_machine"}
+    if initial_state is not None and not isinstance(initial_state, StateMachineFeatureWarmup):
+        raise ValueError("State-machine warmup initial_state must be StateMachineFeatureWarmup")
+    nodes, machines, incoming, boundary, eligible, required_boundaries = _warmup_plan(
+        workflow, {key for key, value in precomputed_node_outputs.items() if isinstance(value, Mapping)})
     if not machines:
+        if initial_state is not None:
+            raise ValueError("State-machine warmup initial state requires a pageable single-boundary closure")
         return result
-    incoming = {key: [e for e in workflow.edges if str(e.to_node_id) == key] for key in machines}
-    # Independently prove the injected boundary is market-only. A caller must
-    # not make a position-dependent feature eligible merely by precomputing it.
-    prefix_ids: set[str] = set()
-    while True:
-        added = {
-            key for key, node in nodes.items()
-            if key not in prefix_ids and node.type in MARKET_FEATURE_PREFIX_NODE_TYPES
-            and all(str(e.from_node_id) in prefix_ids and getattr(e, "when", None) is None
-                    for e in workflow.edges if str(e.to_node_id) == key)
-        }
-        if not added:
-            break
-        prefix_ids.update(added)
-    boundary = {
-        key for key, value in precomputed_node_outputs.items()
-        if key in prefix_ids and isinstance(value, Mapping)
-    }
-    eligible: set[str] = set()
-    while True:
-        added = {
-            key for key in machines - eligible
-            if incoming[key] and all(
-                str(e.from_node_id) in boundary | eligible and getattr(e, "when", None) is None
-                for e in incoming[key]
-            )
-        }
-        if not added:
-            break
-        eligible.update(added)
     result.unprimed_nodes = sorted(machines - eligible)
-    required_boundaries = {
-        str(e.from_node_id) for key in eligible for e in incoming[key]
-        if str(e.from_node_id) in boundary
-    }
     if len(required_boundaries) == 1:
         key = next(iter(required_boundaries))
-        if _can_page_boundary(nodes, incoming, eligible, precomputed_node_outputs[key]):
+        try:
+            pageable = _can_page_boundary(nodes, incoming, eligible, precomputed_node_outputs[key])
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            if initial_state is None:
+                raise
+            raise ValueError("State-machine warmup initial state requires a pageable single-boundary closure") from exc
+        if pageable:
             primed = await _prime_pages(engine, workflow, nodes, incoming, eligible, key,
-                precomputed_node_outputs[key], before, variables)
+                precomputed_node_outputs[key], before, variables, initial_state)
             primed.unprimed_nodes = result.unprimed_nodes
             return primed
+    if initial_state is not None:
+        raise ValueError("State-machine warmup initial state requires a pageable single-boundary closure")
     cropped = {
         key: _closed_prefix(precomputed_node_outputs[key], before=before)
         for key in required_boundaries
