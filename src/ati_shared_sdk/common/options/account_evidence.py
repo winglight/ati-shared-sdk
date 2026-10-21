@@ -491,7 +491,7 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     return reasons
 
 
-def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence) -> AccountReconciliationEvidence:
+def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence, *, _financial_archive=False) -> AccountReconciliationEvidence:
     require(observation.execution_target == ownership.execution_target, "EXECUTION_TARGET_CHANGED", "Broker and Orders evidence scopes must match exactly.")
     broker = {p.contract.contract_id: p for p in observation.positions}
     lots: dict[str, list[OwnedLotEvidence]] = {}
@@ -499,7 +499,11 @@ def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOw
         lots.setdefault(lot.contract_id, []).append(lot)
     # Broker carrying-cost metadata is display information. Unknown units do
     # not invalidate reconciled quantities or prevent a reduce-only exit.
-    reasons = set(observation.quality_reasons) - set(observation.advisory_quality_reasons or [])
+    # Closed financial archives retain opaque provider quality notes instead
+    # of reclassifying them with today's admission policy. All structural
+    # completeness, positions, ownership and lifecycle checks below still run;
+    # the source checksum includes the original, unchanged quality notes.
+    reasons = set() if _financial_archive else set(observation.quality_reasons) - set(observation.advisory_quality_reasons or [])
     reasons.update(ownership.quality_reasons)
     for complete, reason in ((observation.positions_complete, "POSITIONS_INCOMPLETE"),
                             (observation.orders_complete, "ORDERS_INCOMPLETE"),

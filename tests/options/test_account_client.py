@@ -62,6 +62,41 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
     assert not observed.permits_structure('LONG_CALL') and not observed.trading_permission_available
 
 
+def test_closed_archive_context_retains_financial_proof_without_reauthorizing_entry(pair):
+    wire=snapshot(pair)
+    wire['capabilities']['readiness_reasons']=['NEW_ADMISSION_POLICY_REQUIRED']
+    base=reconcile_account(*pair).checkpoint
+    rehash(wire,base)
+    with pytest.raises(ValidationError,match='ACCOUNT_EVIDENCE_INVALID'):
+        AccountEvidenceSnapshot.model_validate(wire)
+    archive=AccountEvidenceSnapshot.model_validate(wire,context={'closed_archive_financial_evidence':True})
+    assert archive.checkpoint==wire['checkpoint'] and archive.model_dump(mode='json')==wire
+    # JSON from an archive still fails the normal current-admission decoder.
+    with pytest.raises(ValidationError,match='ACCOUNT_EVIDENCE_INVALID'):
+        AccountEvidenceSnapshot.model_validate(archive.model_dump(mode='json'))
+    changed=deepcopy(wire)
+    changed['observation']['positions'][0]['signed_contracts']=1
+    changed['observation']['positions'][0]['cost_basis_cash']='240'
+    with pytest.raises(ValidationError,match='ACCOUNT_EVIDENCE_INVALID'):
+        AccountEvidenceSnapshot.model_validate(changed,context={'closed_archive_financial_evidence':True})
+
+
+def test_archive_keeps_legacy_quality_notes_without_reclassifying_admission(pair):
+    wire=snapshot(pair)
+    wire['observation']['quality_reasons']=['LEGACY_COST_UNIT_UNVERIFIED']
+    base=digest(dict(broker=wire['observation'],orders=wire['ownership']))
+    rehash(wire,base)
+    with pytest.raises(ValidationError,match='ACCOUNT_EVIDENCE_INVALID'):
+        AccountEvidenceSnapshot.model_validate(wire)
+    archived=AccountEvidenceSnapshot.model_validate(wire,context={'closed_archive_financial_evidence':True})
+    assert archived.observation.quality_reasons==['LEGACY_COST_UNIT_UNVERIFIED']
+    assert archived.checkpoint==wire['checkpoint']
+    # Real inventory divergence remains a failure even for financial archives.
+    wire['position_diffs'][0]['unallocated_signed_contracts']=1
+    with pytest.raises(ValidationError,match='ACCOUNT_EVIDENCE_INVALID'):
+        AccountEvidenceSnapshot.model_validate(wire,context={'closed_archive_financial_evidence':True})
+
+
 @pytest.mark.parametrize("field,changed", [
     ("approval_status", "DENIED"), ("trading_entitlement", "DENIED"), ("bp_semantics", "OPTIONS_BUYING_POWER"),
     ("readiness_reasons", ["BROKER_MAINTENANCE"]), ("valid_until", "2026-10-05T13:59:59Z"),

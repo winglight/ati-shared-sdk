@@ -12,6 +12,7 @@ from .cancel import OptionUnsentCancellation
 from .reprice import OptionReplaceRequest
 from .recovery import OptionRecovery
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
+from .contract import content_hash
 from .economics import split_inventory
 from .economics import quote_value, signed_net
 from .exit_evaluator import ExitState, evaluate_exit
@@ -391,9 +392,25 @@ class ProtectionDetails(EvidenceModel):
     close_authorization: ProtectionCloseAuthorization | None = None
     entry_authorization: ProtectionEntryAuthorization | None = None
     terminal_receipt: ProtectionTerminalReceipt | None = None
+    never_sent_cancellation: OptionUnsentCancellation | None = None
     replacement_receipt: ProtectionReplacementReceipt | None = None
     residual_exit: bool = False
     recovery: OptionRecovery | None = None
+
+    @model_validator(mode='after')
+    def verify_never_sent_cancellation(self):
+        proof=self.never_sent_cancellation
+        if proof is not None:
+            group=proof.original.order_group
+            require(self.session.status=='CLOSED' and proof.issuer=='risk' and group.action=='OPEN'
+                and group.execution_target.environment=='PAPER'
+                and (group.execution_target,group.protection_session_id,group.round_id,group.plan_hash,group.basket_id)==
+                (self.session.execution_target,self.session.protection_session_id,self.session.round_id,self.session.plan_hash,self.spec.basket_id)
+                and self.entry_authorization is not None and self.entry_authorization.command==proof.original
+                and utc_datetime(proof.canceled_at)>=utc_datetime(proof.original.expires_at)
+                and not any(leg.signed_contracts for leg in self.session.actual_legs),
+                'UNSENT_CANCELLATION_INVALID','Never-sent closure must bind the exact flat expired original PAPER entry.')
+        return self
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
@@ -404,6 +421,8 @@ class ProtectionDetails(EvidenceModel):
             wire.pop("entry_authorization", None)
         if self.terminal_receipt is None:
             wire.pop("terminal_receipt", None)
+        if self.never_sent_cancellation is None:
+            wire.pop('never_sent_cancellation', None)
         if self.replacement_receipt is None:
             wire.pop("replacement_receipt", None)
         if self.recovery is None:
@@ -414,6 +433,31 @@ class ProtectionDetails(EvidenceModel):
         if self.profit_stage_intent_id is None:wire.pop('profit_stage_intent_id',None)
         if not self.completed_partial_close_groups:wire.pop('completed_partial_close_groups',None)
         return wire
+
+
+class ClosedProtectionArchive(EvidenceModel):
+    details: ProtectionDetails
+    retained_payload_hash: Hash
+    omitted_observation_fields: list[Literal['account_evidence']] = Field(default_factory=list,max_length=1)
+    basis: Literal['RETAINED_CLOSED_FINANCIAL_EVIDENCE'] = 'RETAINED_CLOSED_FINANCIAL_EVIDENCE'
+    execution_authority: Literal[False] = False
+
+    @model_validator(mode='after')
+    def closed_only(self):
+        details=self.details
+        require(not self.omitted_observation_fields or details.account_evidence is None,
+            'PROTECTION_ARCHIVE_REQUIRED','An omitted observation must not be presented as current Account evidence.')
+        require(details.session.status=='CLOSED' and details.terminal_receipt is not None
+            and not any(leg.signed_contracts for leg in details.session.actual_legs)
+            and details.terminal_receipt.request.query.context==details.session.execution_target
+            and details.terminal_receipt.request.query.round_id==details.session.round_id
+            and details.terminal_receipt.request.query.protection_session_id==details.session.protection_session_id
+            and details.terminal_receipt.request.query.plan_hash==details.session.plan_hash
+            and details.terminal_receipt.request.query.basket_id==details.spec.basket_id
+            and details.spec.execution_target==details.session.execution_target
+            and content_hash('OptionExecutionSpec',details.spec.model_dump(mode='json'))==details.session.plan_hash,
+            'PROTECTION_ARCHIVE_REQUIRED','Only a terminal-reconciled flat CLOSED session can be read as an archive.')
+        return self
 
 
 def opening_premium(spec, orders):
@@ -680,6 +724,15 @@ class OptionProtectionClient(OptionServiceHttpClient):
 
     async def get(self, session_id: str, target: ExecutionTarget) -> ProtectionDetails:
         return await self._read(session_id, ExecutionTarget.model_validate(target.model_dump(mode="json")))
+
+    async def closed_archive(self, session_id: str, target: ExecutionTarget) -> ClosedProtectionArchive:
+        target=ExecutionTarget.model_validate(target.model_dump(mode='json'))
+        require(type(session_id) is str and 0<len(session_id)<=128,'PROTECTION_REQUEST_INVALID','An exact archive ID is required.')
+        raw=await self._response('/internal/options/v1/protection-sessions/'+quote(session_id,safe='')+'/archive',target)
+        result=ClosedProtectionArchive.model_validate(raw,context={'closed_archive_financial_evidence':True})
+        require(result.details.session.execution_target==target and result.details.session.protection_session_id==session_id,
+            'EXECUTION_TARGET_CHANGED','Risk returned another protection archive.')
+        return result
 
     async def review_overnight(self, session_id, context):
         return await self._read(session_id, context, 'overnight-review', context)

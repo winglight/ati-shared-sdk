@@ -6,7 +6,9 @@ from ..options.errors import OptionDomainError
 
 
 @asynccontextmanager
-async def option_catalog_lock(execution_target, profile_id, generation):
+async def option_catalog_lock(execution_target, profile_id, generation, *, wait_seconds=5):
+    if type(wait_seconds) not in (int, float) or not 0 < wait_seconds <= 30:
+        raise ValueError('Catalog coordination wait must be positive and at most 30 seconds')
     url = os.getenv('REDIS_URL') or os.getenv('ACCOUNT_REDIS_URL') or os.getenv('MARKET_DATA_REDIS_URL')
     if not url:
         yield
@@ -19,7 +21,7 @@ async def option_catalog_lock(execution_target, profile_id, generation):
         # The protected Runner read has a 30-second transport budget. The
         # lease must outlive it, including cancellation and cache cleanup.
         # Contention fails promptly rather than consuming that whole budget.
-        lock = client.lock(key, timeout=60, blocking_timeout=5, thread_local=False)
+        lock = client.lock(key, timeout=60, blocking_timeout=wait_seconds, thread_local=False)
         try:
             acquired = await lock.acquire()
         except RedisError as exc:
