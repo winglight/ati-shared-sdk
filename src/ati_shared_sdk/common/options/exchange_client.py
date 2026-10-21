@@ -9,7 +9,7 @@ from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import strict_json_loads, utc_datetime
 from .errors import require, OptionDomainError
 from .models import ImportReceipt
-from .exchange import SelectionEnvelope
+from .exchange import SelectionDelivery
 
 
 class ExchangeBundleSummary(EvidenceModel):
@@ -141,7 +141,7 @@ class OptionExchangeClient:
             headers={"Authorization": "Bearer " + self.pairing_token}, follow_redirects=False)
         require(response.status_code == 200 and len(response.content) <= 1024 * 1024,
             "EXCHANGE_DELIVERY_UNAVAILABLE", "Paired Studio bundle download is unavailable.")
-        return SelectionEnvelope.model_validate(strict_json_loads(response.content))
+        return SelectionDelivery.model_validate(strict_json_loads(response.content))
 
     async def deliver_receipt(self, receipt):
         receipt = ImportReceipt.model_validate(receipt.model_dump(mode="json", by_alias=True))

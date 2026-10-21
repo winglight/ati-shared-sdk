@@ -1,13 +1,10 @@
-"""Signed declarative template packages; publication never grants execution."""
+"""Plain JSON declarative template definitions; publication never grants execution."""
 from datetime import datetime, timezone
 from typing import Annotated, Literal
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, model_validator, model_serializer, field_validator
 from .account_evidence import EvidenceModel, Hash, Identifier
-from .canonical import canonical_bytes, digest, strict_json_loads
-from .errors import OptionDomainError, require
-from .exchange import encode, decode
+from .canonical import digest
+from .errors import require
 from .policy_templates import PricingTemplateDefinition, TimingTemplateDefinition, ExitTemplateDefinition, SCHEMA_KINDS
 
 PolicyDefinition = Annotated[PricingTemplateDefinition | TimingTemplateDefinition | ExitTemplateDefinition,
@@ -43,57 +40,35 @@ class TemplatePackage(EvidenceModel):
     def pin(self):
         return dict(template_id=self.template_id,version=self.version,kind=SCHEMA_KINDS[self.definition.schema_],content_hash=self.content_hash)
 
-class TemplateEnvelope(EvidenceModel):
+class TemplateDelivery(EvidenceModel):
     content_type: Literal['application/ati-option-template+json'] = 'application/ati-option-template+json'
-    transport_version: Literal['1.0'] = '1.0'
-    jws: str = Field(max_length=1024*1024)
+    transport_version: Literal['2.0'] = '2.0'
+    payload: TemplatePackage
 
-class TemplateHeader(EvidenceModel):
-    alg: Literal['EdDSA'] = 'EdDSA'
-    typ: Literal['ati-option-template+jws'] = 'ati-option-template+jws'
-    kid: Identifier
+    @field_validator('payload', mode='before')
+    @classmethod
+    def definition_fields(cls, value):
+        return value.model_dump(mode='json', by_alias=True) if hasattr(value, 'model_dump') else value
 
-
-def sign_template_package(payload, *, private_key, kid):
-    require(isinstance(private_key,Ed25519PrivateKey),'EXCHANGE_KEY_INVALID','Template signing requires Ed25519.')
-    payload=TemplatePackage.model_validate(payload.model_dump(mode='json',by_alias=True))
-    first=encode(canonical_bytes(TemplateHeader(kid=kid).model_dump(mode='json')))
-    second=encode(canonical_bytes(payload.model_dump(mode='json',by_alias=True)))
-    signature=private_key.sign((first+'.'+second).encode('ascii'))
-    return TemplateEnvelope(jws=first+'.'+second+'.'+encode(signature))
+    @model_serializer
+    def json_definition(self):
+        return dict(transport_version=self.transport_version, content_type=self.content_type,
+            payload=self.payload.model_dump(mode='json', by_alias=True))
 
 
-def verify_template_package(envelope, verifier):
-    require(verifier is not None,'EXCHANGE_TRUST_UNCONFIGURED','Configure installation signing trust first.')
-    envelope=TemplateEnvelope.model_validate(envelope.model_dump(mode='json'))
-    parts=envelope.jws.split('.')
-    require(len(parts)==3,'EXCHANGE_ENCODING_INVALID','A compact JWS has three segments.')
-    first,second,signature=parts
-    try:
-        header=TemplateHeader.model_validate(strict_json_loads(decode(first)))
-    except ValidationError as exc:
-        raise OptionDomainError('EXCHANGE_HEADER_INVALID','Unsupported template signing header.') from exc
-    key=verifier.keys.get(header.kid)
-    require(key is not None and not key.revoked,'EXCHANGE_KEY_UNTRUSTED','Template key is unknown or revoked.')
-    raw=decode(second);sig=decode(signature)
-    require(len(sig)==64,'EXCHANGE_SIGNATURE_INVALID','Ed25519 signatures are 64 bytes.')
-    try:
-        key.public_key.verify(sig,(first+'.'+second).encode('ascii'))
-    except InvalidSignature as exc:
-        raise OptionDomainError('EXCHANGE_SIGNATURE_INVALID','Template signature verification failed.') from exc
-    try:
-        payload=TemplatePackage.model_validate(strict_json_loads(raw))
-    except ValidationError as exc:
-        raise OptionDomainError('TEMPLATE_PACKAGE_INVALID','Unsupported template schema or algorithm.') from exc
-    require(raw==canonical_bytes(payload.model_dump(mode='json',by_alias=True)),
-        'TEMPLATE_PACKAGE_INVALID','Signed template must use canonical JSON.')
-    wanted=verifier.audience
-    require(payload.iss==key.issuer and (payload.aud,payload.tenant_id,payload.instance_id,payload.environment)==
-        (wanted.audience,wanted.tenant_id,wanted.instance_id,wanted.environment),
-        'EXCHANGE_AUDIENCE_MISMATCH','Template issuer or installation audience differs.')
-    now=verifier.clock()
-    require(now.tzinfo is not None,'TIME_INVALID','Verifier clock must be timezone aware.')
-    seconds=now.timestamp();skew=verifier.skew_seconds
-    require(payload.iat<=seconds+skew and payload.nbf<=seconds+skew and seconds<payload.exp,
-        'TEMPLATE_PACKAGE_EXPIRED','Template package is not currently valid.')
+def create_template_delivery(payload):
+    return TemplateDelivery(payload=TemplatePackage.model_validate(payload.model_dump(mode='json', by_alias=True)))
+
+
+def read_template_package(delivery, reader=None):
+    payload = TemplateDelivery.model_validate(delivery.model_dump(mode='json', by_alias=True)).payload
+    if reader is not None:
+        wanted = reader.audience
+        require((payload.aud, payload.tenant_id, payload.instance_id, payload.environment) ==
+            (wanted.audience, wanted.tenant_id, wanted.instance_id, wanted.environment),
+            'EXCHANGE_AUDIENCE_MISMATCH', 'Template belongs to another account delivery scope.')
+    now = reader.clock() if reader is not None else datetime.now(timezone.utc)
+    require(now.tzinfo is not None, 'TIME_INVALID', 'Delivery clock must be timezone aware.')
+    require(payload.iat <= now.timestamp() and payload.nbf <= now.timestamp() < payload.exp,
+        'TEMPLATE_PACKAGE_EXPIRED', 'Template definition is not currently valid.')
     return payload

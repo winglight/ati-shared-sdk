@@ -780,7 +780,7 @@ class IngestExecutionSample(OptionModel):
 
 class SelectionBundlePayload(OptionModel):
     _definition: ClassVar[str | None] = 'SelectionBundlePayload'
-    schema_: Literal['options.exchange/1.0'] = Field(alias='schema')
+    schema_: Literal['options.exchange/2.0'] = Field(alias='schema')
     kind: Literal['SELECTION_BUNDLE']
     bundle_id: str
     iss: str
@@ -794,14 +794,6 @@ class SelectionBundlePayload(OptionModel):
     exp: int
     payload_hash: str
     selections: list[OptionSelection]
-    rights: SelectionBundlePayloadRights
-
-
-class JWSProtectedHeader(OptionModel):
-    _definition: ClassVar[str | None] = 'JWSProtectedHeader'
-    alg: Literal['EdDSA']
-    kid: str
-    typ: Literal['ati-options+jws']
 
 
 class ImportReceipt(OptionModel):
@@ -1151,15 +1143,6 @@ class OptionExecutionSampleDetailsV2InterventionsItem(OptionModel):
     reason: str
 
 
-class SelectionBundlePayloadRights(OptionModel):
-    _definition: ClassVar[str | None] = None
-    license_reference: str
-    purpose: Literal['LOCAL_REVIEW']
-    exported_fields: list[str]
-    retain_until: str
-    raw_market_data_included: Literal[False]
-
-
 class ImportReceiptResultsItem(OptionModel):
     _definition: ClassVar[str | None] = None
     selection_id: str
@@ -1267,7 +1250,6 @@ OptionExecutionSampleV2.model_rebuild()
 OptionExecutionSampleDetailsV2.model_rebuild()
 IngestExecutionSample.model_rebuild()
 SelectionBundlePayload.model_rebuild()
-JWSProtectedHeader.model_rebuild()
 ImportReceipt.model_rebuild()
 OptionAccountSnapshot.model_rebuild()
 EntryGrant.model_rebuild()
@@ -1303,7 +1285,6 @@ OptionExecutionSampleDetailsSampleRef.model_rebuild()
 OptionExecutionSampleDetailsInterventionsItem.model_rebuild()
 OptionExecutionSampleDetailsV2SampleRef.model_rebuild()
 OptionExecutionSampleDetailsV2InterventionsItem.model_rebuild()
-SelectionBundlePayloadRights.model_rebuild()
 ImportReceiptResultsItem.model_rebuild()
 OptionProfileResearchInputsReferenceSurfaceItem.model_rebuild()
 OptionPremiumIncomePolicyShortAbsDelta.model_rebuild()
