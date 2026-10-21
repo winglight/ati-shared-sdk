@@ -313,6 +313,14 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         payload = await self._get("/broker/account/summary", params={"account": account})
         return [dataclass_from_payload(AccountSummaryItem, item) for item in payload]
 
+    async def get_performance_account_scope(self, *, internal_token: str) -> dict[str, Any]:
+        """Verified persisted reporting identity, independent of broker connectivity."""
+        client = await self._ensure_client()
+        response = await client.get("/broker/account/performance-scope", headers={
+            "X-Broker-Admin-Token": internal_token, "X-Service-Identity": "orders-service",
+        })
+        return self._handle_response(response)
+
     async def get_account_pnl(
         self,
         account: str | None = None,

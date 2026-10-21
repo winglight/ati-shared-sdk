@@ -995,6 +995,71 @@ async def replay_history_batch(
                         if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
                             observer.pending_terminal(pending_order, current_time)
                         pending_order = None
+                # A market order with bar_close fills at this observed close,
+                # not as an implicit limit waiting for a later price touch.
+                # Explicit limit signals and next_bar_open retain their pending lifecycle.
+                if (pending_order is not None and pending_order.order_type == "MKT"
+                        and request.execution.fill_model.type == "bar_close"
+                        and str(pending_order.signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"}):
+                    close_price = float(bar["close"])
+                    pending_risk = self._evaluate_pending_order_risk(
+                        risk_spec, pending_order, bar,
+                        bar_index=session.processed_bars + index,
+                    )
+                    blocked = any(str(item.get("action") or "").upper() in {
+                        "REJECT", "REJECT_ORDER", "REJECT_PENDING_ORDER", "CANCEL_PENDING_ORDER"
+                    } for item in pending_risk)
+                    if not blocked:
+                        feedback_ref = (
+                            execution_feedback_ref_from_signal(pending_order.signal)
+                            if session.execution_feedback is not None else None
+                        )
+                        previous_position = position
+                        position, cash = self._apply_signal(
+                            state=state,
+                            signal=pending_order.signal,
+                            bar=bar,
+                            bar_index=session.processed_bars + index,
+                            fill_price=close_price,
+                            cash=cash,
+                            position=position,
+                            ee_spec=ee_spec,
+                            ee_atr=self._entry_ee_atr(ee_atr_values, index, "bar_close"),
+                            point_value=point_value,
+                        )
+                        pending_order.state = "FILLED" if position is not None and position is not previous_position else "REJECTED"
+                        if (session.execution_feedback is not None and position is not None
+                                and position is not previous_position and position.quantity > 0):
+                            # Lifecycle FILLED can still be rejected by final sizing,
+                            # frozen limits or stop validation inside _apply_signal.
+                            session.execution_feedback.record_applied_entry(
+                                pending_order.order_id, feedback_ref, position.quantity,
+                                position.entry_time, symbol=position.symbol, side=position.side.lower(),
+                            )
+                            position.entry_order["executionFeedbackRef"] = feedback_ref
+                        if position is not None and position is not previous_position and position.quantity > 0:
+                            budget = session.filled_entry_budget
+                            budget.timezone_name = trading_timezone(request.execution, position.symbol)
+                            budget.record_fill(
+                                pending_order.order_id, position.entry_time, quantity=position.quantity
+                            )
+                            session.risk_trade_count_by_day = budget.counts()
+                        if position is not None and position.entry_order.get("entryProtectionExit"):
+                            # Only the fixed-reference TP entry contract installs
+                            # this marker. Record the real fill first, then exit at
+                            # that fill before observing any execution-bar range.
+                            position, cash = self._close_if_stop_or_target_hit(
+                                state=state, position=position, bar=bar,
+                                cash=cash, point_value=point_value,
+                            )
+                    if blocked:
+                        pending_order.state = "REJECTED"
+                    session.filled_entry_budget.release(pending_order.order_id)
+                    if observer is not None and getattr(observer, "account_recorder", None) is not None:
+                        observer.pending_terminal(pending_order, self._bar_close_timestamp(bar, request.timeframe))
+                    pending_order = None
+                    if position is not None and position.entry_time >= self._bar_close_timestamp(bar, request.timeframe):
+                        account_risk_bar = {**bar, "open": close_price, "high": close_price, "low": close_price}
         equity = cash
         risk_equity = cash
         if position is not None:
@@ -1117,6 +1182,27 @@ async def replay_history_batch(
         if index == 0 or index == len(bars) - 1 or index % curve_interval == 0:
             state.equity_curve.append({"time": current_time.isoformat(), "value": equity})
             state.drawdown_curve.append({"time": current_time.isoformat(), "value": drawdown})
+        # A frozen economic window ends at its actual last exchange close,
+        # not at a later context bar or the end of an arbitrary replay chunk.
+        # Keep all source bars and the strict equity guard. Settle the already
+        # requested boundary liquidation at its observable price before later
+        # context is replayed, using the same ledger/report path as below.
+        session_equity = getattr(state, "session_equity", None)
+        if (position is not None and request.execution.flatten_at_end
+                and session_equity is not None
+                and session_equity.is_final_session_close(bar)):
+            session_policy.assert_complete(
+                request.execution, position.entry_time, request.timeframe,
+                request.end_time, symbol=position.symbol,
+            )
+            position, cash = self._close_position(
+                state=state, position=position, bar=bar,
+                price=float(bar["close"]), cash=cash, point_value=point_value,
+                reason="flatten_at_end", ee_rule_id=None,
+                exit_time=self._bar_close_timestamp(bar, request.timeframe),
+            )
+            equity_peak = self._record_terminal_equity(state, bar, cash, equity_peak)
+            await self._persist_pending_trades(run_id)
         state.summary.processed_bars = session.processed_bars + index + 1
         state.summary.current_bar_time = current_time
         update_replay_progress(state, batch_processed=index + 1, batch_total=len(bars),
