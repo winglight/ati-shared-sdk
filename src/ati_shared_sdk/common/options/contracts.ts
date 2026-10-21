@@ -854,7 +854,7 @@ export type IngestExecutionSample = {
 };
 
 export type SelectionBundlePayload = {
-  readonly "schema": "options.exchange/1.0";
+  readonly "schema": "options.exchange/2.0";
   readonly "kind": "SELECTION_BUNDLE";
   readonly "bundle_id": string;
   readonly "iss": string;
@@ -868,19 +868,6 @@ export type SelectionBundlePayload = {
   readonly "exp": number;
   readonly "payload_hash": string;
   readonly "selections": ReadonlyArray<OptionSelection>;
-  readonly "rights": {
-  readonly "license_reference": string;
-  readonly "purpose": "LOCAL_REVIEW";
-  readonly "exported_fields": ReadonlyArray<string>;
-  readonly "retain_until": string;
-  readonly "raw_market_data_included": false;
-};
-};
-
-export type JWSProtectedHeader = {
-  readonly "alg": "EdDSA";
-  readonly "kid": string;
-  readonly "typ": "ati-options+jws";
 };
 
 export type ImportReceipt = {
