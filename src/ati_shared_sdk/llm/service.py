@@ -2397,6 +2397,7 @@ class LlmService:
                         else:
                             response_text = str(completion)
                             upstream_token_usage = getattr(completion, "token_usage", None)
+                        _validate_completion_text(response_text, upstream_token_usage)
                         await self._release_request_permit(
                             request_permit,
                             outcome="success",
@@ -2574,10 +2575,6 @@ class LlmService:
                     "All enabled LLM providers are unavailable; "
                     "error_code=LLM_ALL_PROVIDERS_UNAVAILABLE"
                 ) from last_provider_error
-            if isinstance(response_text, str):
-                normalized_text = response_text.strip().lower()
-                if normalized_text in {"", "no response found"}:
-                    raise RuntimeError("No response found from upstream AI service")
             json_payload = extract_json_payload(response_text)
             if json_payload == {}:
                 raise RuntimeError("AI service returned an empty JSON object")
@@ -3397,6 +3394,13 @@ def resolve_llm_log_path(path_value: str | None = None) -> Path:
     return path
 
 
+def _validate_completion_text(text: str, token_usage: dict[str, int] | None) -> None:
+    # An accepted request with no usable output is not provider success. Keep
+    # its receipt and never silently replay potentially charged generation.
+    if not text or text.strip().lower() in {"", "no response found"}:
+        raise LlmIncompleteResponseError("No response found from upstream AI service", token_usage)
+
+
 async def _request_chat_completion(
     *,
     config: LlmProviderConfig,
@@ -3481,8 +3485,7 @@ async def _request_chat_completion(
                     attachments=attachments,
                     is_new_session=not reuse_session,
                 )
-            if not str(result[0] or "").strip():
-                raise RuntimeError("No response found from upstream AI service")
+            _validate_completion_text(str(result[0] or ""), result[1])
             return _LlmCompletionText(result[0], result[1], result[2] if len(result) > 2 else None)
         except Exception as exc:  # noqa: BLE001
             if _is_dashscope_qwen(config) and isinstance(exc, (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError)):
@@ -3642,7 +3645,7 @@ async def _request_chat_completion_once(
         raw_segments.append(trailing_text)
         text_buffer += trailing_text
     _consume_text_buffer(flush=True)
-    if not chunks:
+    if not chunks and not terminal_holder["value"]:
         raw_text = "".join(raw_segments).strip()
         parsed_values = _parse_json_value_sequence(raw_text)
         parsed_any = bool(parsed_values)
@@ -3787,6 +3790,7 @@ async def _request_openai_response_once(
     validate_request_budget(payload, model=config.model, output_tokens=output_limit)
     headers = _build_upstream_headers(token=config.token)
     headers["Accept"] = "text/event-stream" if config.stream else "application/json"
+    delta_parts: list[str] = []
     async with httpx.AsyncClient(timeout=None, http2=False) as client:
         mark_execution_dispatched()
         if not config.stream:
@@ -3796,7 +3800,6 @@ async def _request_openai_response_once(
         else:
             data = None
             last_document: Mapping[str, Any] = {}
-            delta_parts: list[str] = []
             async with client.stream("POST", target_url, headers=headers, json=payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -3828,12 +3831,16 @@ async def _request_openai_response_once(
                     raise LlmIncompleteResponseError("Responses stream interrupted", _response_token_usage(last_document)) from exc
             if data is None:
                 raise LlmIncompleteResponseError("Responses stream ended before completion", _response_token_usage(last_document))
-            if not data.get("output") and not data.get("output_text"):
-                data["output_text"] = "".join(delta_parts)
     if not isinstance(data, Mapping):
         raise LlmIncompleteResponseError("invalid Responses document")
     if data.get("status") not in {None, "completed"} or data.get("error") or data.get("incomplete_details"):
         raise LlmIncompleteResponseError(str(data.get("status") or "response error"), _response_token_usage(data))
+    if any(
+        isinstance(item, Mapping) and item.get("type") == "refusal"
+        for output in data.get("output") or [] if isinstance(output, Mapping)
+        for item in output.get("content") or []
+    ):
+        raise LlmIncompleteResponseError("provider refused the response", _response_token_usage(data))
     text = str(data.get("output_text") or "")
     if not text:
         parts: list[str] = []
@@ -3844,6 +3851,11 @@ async def _request_openai_response_once(
                 if isinstance(item, Mapping) and isinstance(item.get("text"), str):
                     parts.append(item["text"])
         text = "".join(parts)
+    if not text:
+        # Some compatible providers return only reasoning/metadata in the
+        # completed document. Nonempty output does not prove it contains text;
+        # retain the text deltas after (and only after) verified completion.
+        text = "".join(delta_parts)
     return text, _response_token_usage(data), str(data.get("id") or "") or None
 
 
