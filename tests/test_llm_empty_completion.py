@@ -21,6 +21,53 @@ USAGE = {"promptTokens": 4, "completionTokens": 3, "totalTokens": 7}
 PROVIDER_USAGE = {"input_tokens": 4, "output_tokens": 3, "total_tokens": 7}
 
 
+@pytest.mark.asyncio
+async def test_reasoning_only_chat_preserves_safe_response_diagnostics_and_receipt(monkeypatch):
+    receipt = {"prompt_tokens": 26355, "completion_tokens": 30107, "total_tokens": 56462}
+    body = {"choices": [{"message": {"content": "", "reasoning_content": "PRIVATE_REASONING"},
+                         "finish_reason": "stop"}], "usage": receipt}
+    calls = mock_http(monkeypatch, httpx.Response(200, json=body))
+    config = LlmProviderConfig(provider="openai_compatible", provider_id="qwen-fixture",
+        url="https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        model="qwen3.8-flash", stream=False, thinking="enabled", output_mode="json_object",
+        max_output_tokens=65536)
+    async def refresh(): pass
+    logs = []
+    template = LlmPromptTemplate("fixture", "fixture", "Fixture", "Return JSON")
+    service = LlmService(config_store=SimpleNamespace(refresh=refresh, get_config=lambda: config),
+        template_store=SimpleNamespace(refresh=refresh, find_template=lambda *args: template),
+        log_store=SimpleNamespace(log_request=lambda **row: logs.append(row) or "log-fixture"))
+    result = await service.run(module="fixture", variables={})
+    assert not result.ok and "AI_OUTPUT_INCOMPLETE" in result.error
+    assert len(calls) == 1
+    assert result.token_usage["known"] and result.token_usage["totalTokens"] == 56462
+    diagnostics = result.request_payload["providerAttempts"][0]["responseDiagnostics"]
+    assert diagnostics == {"transport": "chat_nonstream", "httpStatus": 200, "choiceCount": 1,
+        "contentChars": 0, "finishReasons": ["stop"], "reasoningChars": len("PRIVATE_REASONING")}
+    assert result.request_payload["effectiveRequestOptions"] == {"stream": False, "thinking": "enabled",
+        "outputMode": "json_object", "maxOutputTokens": 65536}
+    assert "PRIVATE_REASONING" not in json.dumps(logs)
+
+
+@pytest.mark.asyncio
+async def test_qwen_stream_receives_answer_after_reasoning_and_requests_final_usage(monkeypatch):
+    receipt = {"prompt_tokens": 26355, "completion_tokens": 30107, "total_tokens": 56462}
+    body = event({"choices": [{"delta": {"reasoning_content": "PRIVATE_REASONING"}}]})
+    body += event({"choices": [{"delta": {"content": '{"ok":true}'}}]})
+    body += event({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    body += event({"choices": [], "usage": receipt}) + "data: [DONE]\n\n"
+    calls = mock_http(monkeypatch, httpx.Response(200, text=body, headers={"content-type": "text/event-stream"}))
+    result = await _request_chat_completion(config=LlmProviderConfig(provider="openai_compatible",
+        url="https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        model="qwen3.8-flash", stream=True, thinking="enabled", output_mode="json_object",
+        max_output_tokens=65536), prompt="Return JSON", max_attempts=3)
+    assert str(result) == '{"ok":true}'
+    assert result.token_usage["totalTokens"] == 56462 and len(calls) == 1
+    payload = json.loads(calls[0].content)
+    assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
+    assert payload["enable_thinking"] is True and payload["max_tokens"] == 65536
+
+
 def event(value):
     return "data: " + json.dumps(value) + "\n\n"
 

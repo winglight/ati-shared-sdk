@@ -56,6 +56,9 @@ class LlmIncompleteResponseError(RuntimeError):
     def __init__(self, reason: str, token_usage: dict[str, int] | None = None):
         super().__init__(f"AI_OUTPUT_INCOMPLETE: {reason}")
         self.token_usage = token_usage
+        # Counts and fixed protocol labels only; never retain reasoning text or
+        # the upstream document in logs or the public error message.
+        self.response_diagnostics: dict[str, Any] = {}
 
 LOGGER = logging.getLogger(__name__)
 _LOGGER_NAME = "llm.requests"
@@ -2513,6 +2516,8 @@ class LlmService:
                                 "reason": decision.reason,
                                 "statusCode": _upstream_http_status_code(exc),
                                 "error": str(exc).strip() or exc.__class__.__name__,
+                                **({"responseDiagnostics": exc.response_diagnostics}
+                                   if isinstance(exc, LlmIncompleteResponseError) and exc.response_diagnostics else {}),
                             }
                         )
                         self._mark_provider_failure(
@@ -2584,6 +2589,11 @@ class LlmService:
             logged_response_payload = {"text": response_text, "json": json_payload}
         request_payload["providerId"] = selected_config.provider_id
         request_payload["providerAttempts"] = provider_attempts
+        request_payload["effectiveRequestOptions"] = {
+            "stream": selected_config.stream, "thinking": selected_config.thinking,
+            "outputMode": selected_config.output_mode,
+            "maxOutputTokens": selected_config.max_output_tokens,
+        }
 
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
         token_usage = {**(upstream_token_usage if upstream_token_usage is not None else _estimate_token_usage(prompt, response_text)),
@@ -3615,7 +3625,28 @@ async def _request_chat_completion_once(
                         raise LlmIncompleteResponseError("provider declared a failed response", _normalize_token_usage(usage))
                     if choices and choices[0].get("finish_reason") in {"length", "content_filter"}:
                         raise LlmIncompleteResponseError(str(choices[0]["finish_reason"]), _normalize_token_usage(usage))
-                    return _extract_delta_text(data), _normalize_token_usage(usage)
+                    text = _extract_delta_text(data)
+                    receipt = _normalize_token_usage(usage)
+                    try:
+                        _validate_completion_text(text, receipt)
+                    except LlmIncompleteResponseError as exc:
+                        # Empty content with a large receipt is not evidence of
+                        # a completed answer. Preserve safe diagnostic metadata
+                        # before the HTTP document goes out of scope.
+                        messages = [choice.get("message") or {} for choice in choices if isinstance(choice, Mapping)]
+                        reasons = {"stop", "length", "content_filter", "tool_calls", "function_call"}
+                        exc.response_diagnostics = {
+                            "transport": "chat_nonstream", "httpStatus": response.status_code,
+                            "choiceCount": len(choices), "contentChars": len(text),
+                            "finishReasons": [choice.get("finish_reason") if isinstance(choice.get("finish_reason"), str) and choice.get("finish_reason") in reasons
+                                              else "missing" if choice.get("finish_reason") is None else "other"
+                                              for choice in choices if isinstance(choice, Mapping)],
+                            "reasoningChars": sum(len(message.get("reasoning_content") or "")
+                                                  for message in messages if isinstance(message, Mapping)
+                                                  and isinstance(message.get("reasoning_content"), str)),
+                        }
+                        raise
+                    return text, receipt
                 try:
                     async for chunk in response.aiter_bytes():
                         if not chunk:
@@ -4400,6 +4431,10 @@ def _build_chat_request_payload(
         "stream": config.stream,
     }
     if _is_openai_compatible_provider(config.provider):
+        if config.stream and _is_dashscope_qwen(config):
+            # Qwen emits the authoritative token receipt in a final usage-only
+            # frame only when requested. Reasoning tokens are billable too.
+            payload["stream_options"] = {"include_usage": True}
         if config.max_output_tokens is not None:
             payload[config.output_token_parameter] = config.max_output_tokens
         if config.temperature is not None:
