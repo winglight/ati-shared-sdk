@@ -40,6 +40,7 @@ class OptionMarketQuery(OptionMarketContracts):
 
 class OptionMarketEvidence(EvidenceModel):
     query: OptionMarketQuery
+    recovery_context: ExecutionTarget | None = None
     snapshot_id: Identifier
     feed: Identifier
     quotes: list[Quote] = Field(max_length=4)
@@ -57,6 +58,8 @@ class OptionMarketEvidence(EvidenceModel):
     @model_serializer(mode="wrap")
     def preserve_quote_only_snapshot(self, handler):
         wire = handler(self)
+        if self.recovery_context is None:
+            wire.pop('recovery_context', None)
         if self.execution_shape is None:
             wire.pop("execution_shape", None)
         if not self.native_greeks:
@@ -65,6 +68,10 @@ class OptionMarketEvidence(EvidenceModel):
 
     @model_validator(mode="after")
     def verify(self):
+        if self.recovery_context is not None:
+            from .connection_recovery import check_recovery_targets
+            check_recovery_targets(self.query.context, self.recovery_context)
+            require(self.query.purpose != 'ENTRY', 'RECOVERY_REDUCE_ONLY', 'A recovered scope cannot authorize another opening.')
         if self.execution_shape is not None:
             from algo_trader_broker_sdk.options import option_from_payload
             from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
