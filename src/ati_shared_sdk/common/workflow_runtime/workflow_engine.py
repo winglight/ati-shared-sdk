@@ -109,7 +109,7 @@ from .builtin_nodes import (
     SourceOptionChainNode,
     SourceRealtimeSubscriptionNode,
 )
-from .computation_compiler import ComputationCompiler
+from .computation_runtime_cache import compile_runtime_computation_plan, compile_runtime_state_machine_program
 from .computation_contracts import ComputationConfigError
 from .computation_executor import ComputationExecutor
 from .signal_feature_contract import (
@@ -1849,7 +1849,7 @@ class StrategyStudioWorkflowEngine:
                                 )
                 if not legacy_validation_blocking:
                     try:
-                        ComputationCompiler().compile(node.config)
+                        compile_runtime_computation_plan(node.config)
                     except ComputationConfigError as exc:
                         issues.append(
                             StrategyStudioWorkflowValidationIssue(
@@ -1862,7 +1862,7 @@ class StrategyStudioWorkflowEngine:
                         )
             if node.type == "feature.computation_transform":
                 try:
-                    plan = ComputationCompiler().compile(node.config)
+                    plan = compile_runtime_computation_plan(node.config)
                 except ComputationConfigError as exc:
                     issues.append(
                         StrategyStudioWorkflowValidationIssue(
@@ -2022,7 +2022,7 @@ class StrategyStudioWorkflowEngine:
                     )
             if node.type == "feature.state_machine":
                 try:
-                    compile_state_machine_config(
+                    compile_runtime_state_machine_program(
                         node.config,
                         available_features=available_state_machine_features(workflow, node.node_id),
                     )
@@ -4274,7 +4274,7 @@ class StrategyStudioWorkflowEngine:
                 }
             raise RuntimeError("Indicator pack requires market_bars input.")
         try:
-            plan = ComputationCompiler().compile(node.config)
+            plan = compile_runtime_computation_plan(node.config)
             if any(item.kernel is not None and item.kernel.catalog_metadata().get("inputOrderPolicy") == "preserve_event_stream" for item in plan.computations):
                 # Causal event kernels must observe duplicates and unresolved
                 # disorder themselves; sorting silently changes the event stream
@@ -4422,7 +4422,7 @@ class StrategyStudioWorkflowEngine:
         if not rows:
             raise RuntimeError("feature.computation_transform requires non-empty feature rows.")
         try:
-            plan = ComputationCompiler().compile(node.config)
+            plan = compile_runtime_computation_plan(node.config)
             result = ComputationExecutor().execute(
                 plan,
                 rows,
@@ -7080,7 +7080,7 @@ class StrategyStudioWorkflowEngine:
             if target.type in {"feature.indicator_pack", "feature.computation_transform"}:
                 try:
                     typed_required = typed_required.union(
-                        ComputationCompiler().compile(target.config).required_history
+                        compile_runtime_computation_plan(target.config).required_history
                     )
                 except ComputationConfigError:
                     pass
@@ -7123,7 +7123,7 @@ class StrategyStudioWorkflowEngine:
                 try:
                     required = max(
                         required,
-                        compile_state_machine_config(target.config).required_lookback,
+                        compile_runtime_state_machine_program(target.config).required_lookback,
                     )
                 except ValueError:
                     pass

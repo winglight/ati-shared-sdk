@@ -276,7 +276,7 @@ class FeatureCheckpointReplay:
 
 def supports_native_computation_replay(workflow: Any) -> bool:
     """Conservative proof for independent, row-aligned recursive feature graphs."""
-    from ati_shared_sdk.common.workflow_runtime.computation_compiler import ComputationCompiler
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
     from ati_shared_sdk.common.workflow_runtime.computation_replay import supports_computation_replay
     nodes = [node for node in workflow.nodes if node.enabled]
     sources = [node for node in nodes if node.type in {"source.market_bars", "input.market_bars"}]
@@ -308,7 +308,7 @@ def supports_native_computation_replay(workflow: Any) -> bool:
                     or incoming[0].to_input_key != "bars"):
                 return False
             try:
-                if not supports_computation_replay(ComputationCompiler().compile(node.config)):
+                if not supports_computation_replay(compile_runtime_computation_plan(node.config)):
                     return False
             except ValueError:
                 return False
@@ -393,7 +393,7 @@ def supports_stateful_prefix_computation_replay(workflow: Any) -> bool:
     Decisions, state machines and trading continue on the existing per-bar path.
     Unknown prefix nodes keep full-history replay rather than truncate history.
     """
-    from ati_shared_sdk.common.workflow_runtime.computation_compiler import ComputationCompiler
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
     from ati_shared_sdk.common.workflow_runtime.computation_replay import supports_computation_replay
 
     if any(not node.enabled for node in workflow.nodes):
@@ -435,7 +435,7 @@ def supports_stateful_prefix_computation_replay(workflow: Any) -> bool:
             return False
     for node in packs:
         try:
-            if not supports_computation_replay(ComputationCompiler().compile(node.config)):
+            if not supports_computation_replay(compile_runtime_computation_plan(node.config)):
                 return False
         except ValueError:
             return False

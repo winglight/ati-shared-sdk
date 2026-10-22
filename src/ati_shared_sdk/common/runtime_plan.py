@@ -14,7 +14,7 @@ from .strategy_semantics.signal_rule_engine_dsl import (
 from .strategy_semantics.state_machine import compile_state_machine_config
 from .strategy_semantics.market_regime import compile_market_regime_config
 from .strategy_semantics.volume_profile import compile_volume_profile_config
-from .workflow_runtime.computation_compiler import ComputationCompiler
+from .workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
 from .workflow_runtime.row_merge import compile_row_merge_config
 from .workflow_runtime.signal_feature_contract import FIXED_SIGNAL_FEATURES_BY_NODE_TYPE
 
@@ -140,7 +140,7 @@ def compile_strategy_runtime_plan(
         elif node.type == "feature.market_regime_classifier":
             compile_market_regime_config(node.config)
         elif node.type in {"feature.indicator_pack", "feature.computation_transform"}:
-            ComputationCompiler().compile(node.config)
+            compile_runtime_computation_plan(node.config)
         elif node.type == "feature.row_merge":
             compile_row_merge_config(node.config)
         elif node.type == "decision.signal_rule_engine":

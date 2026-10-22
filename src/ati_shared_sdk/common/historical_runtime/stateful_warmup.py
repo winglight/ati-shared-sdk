@@ -155,10 +155,10 @@ def _can_page_boundary(nodes, incoming, eligible, output):
            or nodes[key].config.get("useCache") or nodes[key].config.get("cachePolicy", {}).get("enabled")
            for key in eligible):
         return False
-    from ati_shared_sdk.common.strategy_semantics.state_machine import compile_state_machine_config
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
     for key in eligible:
         try:
-            program = compile_state_machine_config(nodes[key].config)
+            program = compile_runtime_state_machine_program(nodes[key].config)
         except (ValueError, TypeError, KeyError):
             return False  # Preserve the ordinary kernel's error reporting.
         if program.requires_unbounded_history or program.windows.requires_full_history:

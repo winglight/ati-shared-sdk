@@ -1,0 +1,311 @@
+{
+  "scope": "Offline ordinary native replay of unchanged saved OHL graph, deterministic synthetic rows; no researchDataWindow, network I/O or online worker profiling.",
+  "baselineSdk": "9ca319a679fb6908cf9cf87c99687b46a4f899a3",
+  "baselineCloud": "fc1daf5cb3cfaaea217a4b57aea50f024857c132",
+  "cacheLimits": {
+    "entries": 8,
+    "ownedBytes": 16777216,
+    "astNodes": 32768,
+    "perPlanAstNodes": 16384
+  },
+  "fullOutputBytes": 30145595,
+  "fullOutputEqual": true,
+  "annualBaseline": {
+    "synthetic": true,
+    "sourceRows": 9360,
+    "warmupRows": 5360,
+    "scoreRows": 4000,
+    "sessions": 585,
+    "modes": {
+      "candidate": {
+        "seconds": 197.44161777902627,
+        "cpuSeconds": 197.388317249,
+        "peakRssMiB": 194.83203125,
+        "reusedBaseline": false,
+        "sha256": "38f2052de36387b55962ac29bc17de8554226c9b54ece5b97fe4080e5f00f957",
+        "trades": 102,
+        "signals": 596,
+        "chunks": 106,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 212,
+        "historyDays": 315,
+        "validHistory": 252
+      }
+    }
+  },
+  "annualCandidate": {
+    "synthetic": true,
+    "sourceRows": 9360,
+    "warmupRows": 5360,
+    "scoreRows": 4000,
+    "sessions": 585,
+    "modes": {
+      "final": {
+        "seconds": 32.64993285300443,
+        "cpuSeconds": 32.633896649,
+        "peakRssMiB": 201.7421875,
+        "sha256": "38f2052de36387b55962ac29bc17de8554226c9b54ece5b97fe4080e5f00f957",
+        "trades": 102,
+        "signals": 596,
+        "chunks": 106,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 107,
+        "historyDays": 315,
+        "validHistory": 252
+      }
+    }
+  },
+  "candidateLayers": {
+    "compile": {
+      "calls": 1,
+      "wall": 0.07016799197299406,
+      "cpu": 0.07014939399999998
+    },
+    "fixture_transport": {
+      "calls": 106,
+      "wall": 0.19910536234965548,
+      "cpu": 0.19889434399999817
+    },
+    "market_data_adapter": {
+      "calls": 106,
+      "wall": 3.443180784350261,
+      "cpu": 3.435704075999983
+    },
+    "execute": {
+      "calls": 107,
+      "wall": 4.6438845813972875,
+      "cpu": 4.64126106699999
+    },
+    "static_prefix": {
+      "calls": 107,
+      "wall": 5.611425354029052,
+      "cpu": 5.608227635000007
+    },
+    "prepare": {
+      "calls": 106,
+      "wall": 15.244439300266095,
+      "cpu": 0.34473180899999933
+    },
+    "per_bar_workflow": {
+      "calls": 4000,
+      "wall": 12.244639668962918,
+      "cpu": 12.249479662999983
+    }
+  },
+  "denseBaseline": {
+    "mode": "candidate",
+    "warmupRows": 131072,
+    "records": [
+      {
+        "sourceRows": 131082,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 47.73438761901343,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 33
+      },
+      {
+        "sourceRows": 131092,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 15.520909687969834,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 33
+      },
+      {
+        "sourceRows": 131102,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 16.359405705006793,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 33
+      },
+      {
+        "sourceRows": 131112,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 15.093826434982475,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 33
+      }
+    ],
+    "outputs": [
+      "f8a4dfe987f24ae6029a2982cef08c6813380b6d01172d61cefed78ac030b576",
+      "5fe5c78791bb775a0058a1d37a28f652228676ad1d167a345dad0a5d59860dc7",
+      "02e9a7456c841132e3d26ade2432232112a0819d6208a67c839651dcc29774a7",
+      "7c1a660699232f05d9211a322da908615c9285d5af227f8ffccf95157f75c93f"
+    ],
+    "seconds": 98.7992071689805,
+    "cpuSeconds": 98.745608434,
+    "tracing": false,
+    "finalTraceMiB": 0.0,
+    "peakRssMiB": 272.87109375,
+    "processed": 40
+  },
+  "denseCandidate": {
+    "mode": "final",
+    "warmupRows": 131072,
+    "records": [
+      {
+        "sourceRows": 131082,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 43.5990324440063,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 33
+      },
+      {
+        "sourceRows": 131092,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 0.5775897279963829,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 12,
+        "prefixBatches": 1
+      },
+      {
+        "sourceRows": 131102,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 0.5765040359692648,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 12,
+        "prefixBatches": 1
+      },
+      {
+        "sourceRows": 131112,
+        "afterRawLoadTraceMiB": 0.0,
+        "seconds": 0.5657628679764457,
+        "peakTraceMiB": 0.0,
+        "retainedTraceMiB": 0.0,
+        "maxPrefixBatch": 12,
+        "prefixBatches": 1
+      }
+    ],
+    "outputs": [
+      "f8a4dfe987f24ae6029a2982cef08c6813380b6d01172d61cefed78ac030b576",
+      "5fe5c78791bb775a0058a1d37a28f652228676ad1d167a345dad0a5d59860dc7",
+      "02e9a7456c841132e3d26ade2432232112a0819d6208a67c839651dcc29774a7",
+      "7c1a660699232f05d9211a322da908615c9285d5af227f8ffccf95157f75c93f"
+    ],
+    "seconds": 47.41543556196848,
+    "cpuSeconds": 47.382461398,
+    "tracing": false,
+    "finalTraceMiB": 0.0,
+    "peakRssMiB": 280.53125,
+    "processed": 40
+  },
+  "tracedMemoryBaseline": {
+    "mode": "candidate",
+    "warmupRows": 8192,
+    "records": [
+      {
+        "sourceRows": 8202,
+        "afterRawLoadTraceMiB": 2.574000358581543,
+        "seconds": 25.847724323975854,
+        "peakTraceMiB": 44.02201843261719,
+        "retainedTraceMiB": 7.067462921142578,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 3
+      },
+      {
+        "sourceRows": 8212,
+        "afterRawLoadTraceMiB": 7.017178535461426,
+        "seconds": 8.678953704016749,
+        "peakTraceMiB": 29.536581993103027,
+        "retainedTraceMiB": 7.302299499511719,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 3
+      },
+      {
+        "sourceRows": 8222,
+        "afterRawLoadTraceMiB": 7.034214019775391,
+        "seconds": 9.246399052964989,
+        "peakTraceMiB": 29.55150032043457,
+        "retainedTraceMiB": 7.343035697937012,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 3
+      },
+      {
+        "sourceRows": 8232,
+        "afterRawLoadTraceMiB": 7.049751281738281,
+        "seconds": 8.786317176010925,
+        "peakTraceMiB": 29.5664701461792,
+        "retainedTraceMiB": 7.384123802185059,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 3
+      }
+    ],
+    "outputs": [
+      "8992f71ea2d22787cb3363f826b9fd8cf113efb6b92c118ed5e1b7a8d72cfd9c",
+      "ecc723ca00365aa07754fd048a4891062b78c0b5ff9e75a6ef73a96c9aafddbf",
+      "18934825ee59f96042ce27449c15c0952d7ca298af9c0eebd61a6b64bc69e6aa",
+      "847d81d120355bf292c44a12bd96cf17a72ce1aaf936eaaa7c3b43c4ce5e173c"
+    ],
+    "seconds": 65.07536848098971,
+    "cpuSeconds": 65.00601021,
+    "tracing": true,
+    "finalTraceMiB": 5.124581336975098,
+    "peakRssMiB": 208.8984375,
+    "processed": 40
+  },
+  "tracedMemoryCandidate": {
+    "mode": "final",
+    "warmupRows": 8192,
+    "records": [
+      {
+        "sourceRows": 8202,
+        "afterRawLoadTraceMiB": 9.41742992401123,
+        "seconds": 26.327872045047116,
+        "peakTraceMiB": 48.807921409606934,
+        "retainedTraceMiB": 14.147459983825684,
+        "maxPrefixBatch": 4096,
+        "prefixBatches": 3
+      },
+      {
+        "sourceRows": 8212,
+        "afterRawLoadTraceMiB": 13.891976356506348,
+        "seconds": 1.0675789180095308,
+        "peakTraceMiB": 14.589492797851562,
+        "retainedTraceMiB": 14.057321548461914,
+        "maxPrefixBatch": 12,
+        "prefixBatches": 1
+      },
+      {
+        "sourceRows": 8222,
+        "afterRawLoadTraceMiB": 13.904695510864258,
+        "seconds": 0.8254099960322492,
+        "peakTraceMiB": 14.603010177612305,
+        "retainedTraceMiB": 14.070893287658691,
+        "maxPrefixBatch": 12,
+        "prefixBatches": 1
+      },
+      {
+        "sourceRows": 8232,
+        "afterRawLoadTraceMiB": 13.91819953918457,
+        "seconds": 1.1016896460205317,
+        "peakTraceMiB": 14.616448402404785,
+        "retainedTraceMiB": 14.084981918334961,
+        "maxPrefixBatch": 12,
+        "prefixBatches": 1
+      }
+    ],
+    "outputs": [
+      "8992f71ea2d22787cb3363f826b9fd8cf113efb6b92c118ed5e1b7a8d72cfd9c",
+      "ecc723ca00365aa07754fd048a4891062b78c0b5ff9e75a6ef73a96c9aafddbf",
+      "18934825ee59f96042ce27449c15c0952d7ca298af9c0eebd61a6b64bc69e6aa",
+      "847d81d120355bf292c44a12bd96cf17a72ce1aaf936eaaa7c3b43c4ce5e173c"
+    ],
+    "seconds": 32.12242836202495,
+    "cpuSeconds": 32.112057455,
+    "tracing": true,
+    "finalTraceMiB": 4.979101181030273,
+    "peakRssMiB": 213.43359375,
+    "processed": 40
+  }
+}

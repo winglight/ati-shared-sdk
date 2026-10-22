@@ -362,3 +362,24 @@ def test_paper_report_rejects_forged_gate_and_order_partition() -> None:
             maximumAbsPosition=1,
             runtimeErrors=0,
         )
+
+
+def test_conditional_population_cannot_enter_executable_package():
+    from ati_shared_sdk.common.ml_signal import OutputContract
+    from ati_shared_sdk.common.ivu_direction_adapter import HORIZON
+    contract = OutputContract.model_validate({
+        "schemaVersion":"ati.ml_output_contract.v2","decisionContract":"SIGNAL_SCORE","labelSpecRef":"a"*64,
+        "horizonBars":None,"sessionHorizon":HORIZON,"rawOutputKind":"BINARY_PROBABILITY","rawOutputUnit":"PROBABILITY",
+        "classes":[{"label":"UP","event":"positive conditional return","action":"BUY"},
+                   {"label":"DOWN","event":"negative conditional return","action":"SELL"}],
+        "mutuallyExclusiveExhaustive":True,"positiveClass":"UP","probabilitySource":"NATIVE",
+        "probabilityPopulation":{"kind":"CONDITIONAL_NON_NEUTRAL","neutralBandBps":0,"returnMeasure":"SIMPLE_RETURN"}})
+    policy={"schemaVersion":"ml-decision-policy.v2","decisionContract":"SIGNAL_SCORE",
+        "outputContract":contract.model_dump(by_alias=True,mode="json"),"outputContractRef":contract.ref,
+        "confidencePolicy":{"confidenceThreshold":.55},"missingInputAction":"BLOCK_NEW_ENTRY"}
+    value=_unsigned_runtime_spec()
+    value.update(decisionContract="SIGNAL_SCORE",upstreamStrategySpecRef=None)
+    value["runtimeManifest"].update(contractVersion="ml-decision.v2",supportedContracts=["SIGNAL_SCORE"])
+    value["decisionPolicy"]=_artifact("DecisionPolicy.v1","ml-decision-policy.v2",policy)
+    with pytest.raises(ValueError,match="conditional_population_policy_not_frozen"):
+        MlStrategyRuntimeSpec.model_validate(value)

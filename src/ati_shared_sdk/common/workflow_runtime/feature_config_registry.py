@@ -791,9 +791,9 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
         raise ValueError(f"{node_type} template config must be a non-empty object.")
     if node_type == "feature.indicator_pack":
         if config.get("version") == "indicator_pack.v3":
-            from .computation_compiler import ComputationCompiler
+            from .computation_runtime_cache import compile_runtime_computation_plan
 
-            ComputationCompiler().compile(config)
+            compile_runtime_computation_plan(config)
             return
         from .signal_feature_contract import (
             INDICATOR_PACK_CONFIG_VERSION,
@@ -815,9 +815,9 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
                 raise ValueError(f"features[{index}].outputs must not be empty.")
         return
     if node_type == "feature.computation_transform":
-        from .computation_compiler import ComputationCompiler
+        from .computation_runtime_cache import compile_runtime_computation_plan
 
-        ComputationCompiler().compile(config)
+        compile_runtime_computation_plan(config)
         return
     if node_type == "feature.row_merge":
         from .row_merge import compile_row_merge_config
@@ -835,9 +835,9 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
         compile_volume_profile_config(config)
         return
     if node_type == "feature.state_machine":
-        from ati_shared_sdk.common.strategy_semantics import compile_state_machine_config
+        from .computation_runtime_cache import compile_runtime_state_machine_program
 
-        compile_state_machine_config(config)
+        compile_runtime_state_machine_program(config)
         return
     if node_type == "feature.asof_join":
         expected = {
