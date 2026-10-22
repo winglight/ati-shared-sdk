@@ -17,6 +17,7 @@ full-year synthetic equivalence test, not a production market-data rerun.
 
 import argparse
 import cProfile
+from contextlib import nullcontext
 import resource
 from collections import defaultdict
 import asyncio
@@ -289,7 +290,16 @@ def main():
     ]:
         t = time.perf_counter()
         cput = time.process_time()
-        out = asyncio.run(run(cls))
+        try:
+            from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import (
+                computation_plan_scope,
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name != "ati_shared_sdk.common.workflow_runtime.computation_runtime_cache":
+                raise
+            computation_plan_scope = nullcontext  # Unmodified baseline SDK.
+        with computation_plan_scope():
+            out = asyncio.run(run(cls))
         batches = out.pop("prefix_batches", [])
         print(
             "prefix batches",
