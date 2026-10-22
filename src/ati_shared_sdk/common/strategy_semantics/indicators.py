@@ -97,6 +97,10 @@ def linear_regression_series(
     r_squared: list[float | None] = []
     correlations: list[float | None] = []
     window: deque[float] = deque()
+    origin = 0.0
+    updates_since_rebase = 0
+    # Accumulate offsets rather than prices. Periodic rebasing bounds rounding
+    # drift independently of the history length, with O(n) amortized work.
     sum_y = sum_y2 = sum_xy = 0.0
     sum_x = period * (period - 1) / 2.0
     sum_x2 = period * (period - 1) * (2 * period - 1) / 6.0
@@ -105,18 +109,30 @@ def linear_regression_series(
         if raw_value is None:
             window.clear()
             sum_y = sum_y2 = sum_xy = 0.0
+            updates_since_rebase = 0
         else:
             value = float(raw_value)
+            if not window:
+                origin = value
             if len(window) == period:
                 previous_sum_y = sum_y
-                oldest = window.popleft()
+                oldest = window.popleft() - origin
                 sum_xy -= previous_sum_y - oldest
                 sum_y -= oldest
                 sum_y2 -= oldest * oldest
-            sum_xy += len(window) * value
+            offset = value - origin
+            sum_xy += len(window) * offset
             window.append(value)
-            sum_y += value
-            sum_y2 += value * value
+            sum_y += offset
+            sum_y2 += offset * offset
+            updates_since_rebase += 1
+            if len(window) == period and updates_since_rebase >= period:
+                origin = window[0]
+                offsets = [item - origin for item in window]
+                sum_y = math.fsum(offsets)
+                sum_y2 = math.fsum(item * item for item in offsets)
+                sum_xy = math.fsum(index * item for index, item in enumerate(offsets))
+                updates_since_rebase = 0
         if len(window) < period:
             fitted.append(None)
             slopes.append(None)
@@ -125,11 +141,12 @@ def linear_regression_series(
             correlations.append(None)
             continue
         slope = (period * sum_xy - sum_x * sum_y) / denominator
-        intercept = (sum_y - slope * sum_x) / period
+        centered_intercept = (sum_y - slope * sum_x) / period
+        intercept = origin + centered_intercept
         variance_y = period * sum_y2 - sum_y * sum_y
         covariance = period * sum_xy - sum_x * sum_y
         correlation = covariance / math.sqrt(denominator * variance_y) if variance_y > 0 else 0.0
-        fitted.append(intercept + slope * (period - 1))
+        fitted.append(origin + (centered_intercept + slope * (period - 1)))
         slopes.append(slope)
         intercepts.append(intercept)
         r_squared.append(max(0.0, min(1.0, correlation * correlation)))
