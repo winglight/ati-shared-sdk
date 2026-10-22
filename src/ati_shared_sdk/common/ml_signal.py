@@ -11,7 +11,7 @@ import math
 from datetime import datetime
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator, model_serializer
 
 Action = Literal["BUY", "SELL", "HOLD"]
 Probability = StrictFloat | StrictInt
@@ -36,7 +36,8 @@ class OutputContract(SignalModel):
     schema_version: Literal["ati.ml_output_contract.v1"] = Field(default="ati.ml_output_contract.v1", alias="schemaVersion")
     decision_contract: Literal["SIGNAL_SCORE", "CANDIDATE_FILTER"] = Field(alias="decisionContract")
     label_spec_ref: str = Field(alias="labelSpecRef", pattern=r"^[0-9a-f]{64}$")
-    horizon_bars: int = Field(alias="horizonBars", ge=1)
+    horizon_bars: int | None = Field(default=None, alias="horizonBars", ge=1)
+    session_horizon: dict[str, str] | None = Field(default=None, alias="sessionHorizon")
     hold_meaning: Literal["NO_NEW_DIRECTIONAL_ENTRY"] = Field(default="NO_NEW_DIRECTIONAL_ENTRY", alias="holdMeaning")
     raw_output_kind: Literal["BINARY_PROBABILITY", "CLASS_PROBABILITIES", "BINARY_LOGIT"] = Field(alias="rawOutputKind")
     raw_output_unit: Literal["PROBABILITY", "LOG_ODDS"] = Field(alias="rawOutputUnit")
@@ -48,8 +49,23 @@ class OutputContract(SignalModel):
     calibration_quality: Literal["NOT_EVALUATED", "EVALUATED"] = Field(default="NOT_EVALUATED", alias="calibrationQuality")
     selector: Literal["ARGMAX_ABSTAIN_ON_TIE"] = "ARGMAX_ABSTAIN_ON_TIE"
 
+    @model_serializer(mode="wrap")
+    def preserve_legacy_hash(self, handler):
+        result = handler(self)
+        if self.session_horizon is None:
+            result.pop("sessionHorizon", None)
+            result.pop("session_horizon", None)
+        return result
+
     @model_validator(mode="after")
     def validate_semantics(self) -> "OutputContract":
+        if self.session_horizon is None:
+            if self.horizon_bars is None:
+                raise ValueError("ml_output_horizon_required")
+        else:
+            from .ivu_direction_adapter import HORIZON
+            if self.horizon_bars is not None or self.session_horizon != HORIZON or self.decision_contract != "SIGNAL_SCORE":
+                raise ValueError("ml_output_session_horizon_invalid")
         labels = [item.label for item in self.classes]
         if len(set(labels)) != len(labels) or len({item.action for item in self.classes}) != len(labels):
             raise ValueError("ml_output_classes_ambiguous")
