@@ -518,7 +518,8 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     reviewed_reference_changes = {
         "_apply_signal": [
             ("        reference_take_profit = has_reference_take_profit(ee_spec)\n", ""),
-            ('        if reference_take_profit and state.request.execution.fill_model.type == "bar_close":\n'
+            ('        if (state.request.execution.fill_model.type == "bar_close" and (reference_take_profit\n'
+             '                or str(signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"})):\n'
              '            entry_time = max(entry_time, self._bar_close_timestamp(bar, state.request.timeframe))\n', ""),
             ("if not reference_take_profit and effective_stop_price", "if effective_stop_price"),
             ('risk=EERiskState(\n'

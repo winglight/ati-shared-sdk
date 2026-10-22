@@ -36,8 +36,14 @@ def _workflow_from_spec(spec, *, symbol, timeframe, output_type, publishable):
     runtime = ({"riskSpec":projection["riskOverlay"], "eeSpec":projection["exitLifecycle"]} if projection else
         {"riskSpec":spec.risk_management_spec.model_dump(by_alias=True,mode="json",exclude_none=True),
          "eeSpec":spec.exit_engine_spec.model_dump(by_alias=True,mode="json",exclude_none=True)})
+    if not projection:
+        # New canonical research wrappers use the existing, checked v3
+        # projection. Preserve every effective rule rather than submitting a
+        # legacy risk.v2 payload to a v3-only historical parser.
+        from .strategy_v3_runtime import strategy_v3_from_effective_runtime
+        runtime = strategy_v3_from_effective_runtime(runtime['riskSpec'], runtime['eeSpec'], timeframe=timeframe)
     return StrategyStudioWorkflowDefinition.model_validate({
-        "specLayeringMode":"strategy_v3" if projection else "legacy_v2",
+        "specLayeringMode":"strategy_v3",
         "workflowId": spec.metadata.workflow_id, "name": spec.metadata.name,
         "executionProfile": {"mode": "replay", "symbol": symbol, "timeframe": timeframe},
         "outputContract": {"type": output_type, "publishable": publishable},
