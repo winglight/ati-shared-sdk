@@ -23,6 +23,7 @@ class MlFeatureStreamingError(ValueError):
 SUPPORTED_ML_STREAMING_FEATURES = frozenset(
     {
         *H1_FEATURE_NAMES,
+        "ivu_rth_open_volume_share",
         "atr_percentile_60",
         "trend_slope_24",
         "session_progress",
@@ -59,6 +60,8 @@ def stream_registered_ml_features(
     timeframe: str,
     candidates: Sequence[Mapping[str, Any]] | None = None,
     session_calendar: Sequence[Mapping[str, Any]] | None = None,
+    source_ref: str | None = None,
+    symbol: str | None = None,
 ) -> list[dict[str, float | None]]:
     """Evaluate registered causal features incrementally over closed bars."""
 
@@ -72,6 +75,11 @@ def stream_registered_ml_features(
         raise MlFeatureStreamingError(
             f"feature_streaming_members_unsupported:{','.join(unsupported)}"
         )
+    if "ivu_rth_open_volume_share" in normalized_members:
+        from .ivu_direction_adapter import FEATURE_ID, feature_receipts
+        if normalized_members != [FEATURE_ID] or timeframe != "1m" or not session_calendar or not source_ref or symbol not in {"SPY","QQQ"}:
+            raise MlFeatureStreamingError("ivu_stream_context_not_frozen")
+        return [{FEATURE_ID:r["value"]} for r in feature_receipts(rows,calendar=session_calendar,source_ref=source_ref,symbol=symbol)]
     if set(normalized_members).intersection(H1_FEATURE_NAMES):
         if tuple(normalized_members) != H1_FEATURE_NAMES or timeframe != "1m":
             raise MlFeatureStreamingError("h1_feature_profile_contract_invalid")
