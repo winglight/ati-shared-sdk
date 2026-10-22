@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any, Callable
@@ -147,6 +148,60 @@ def _string_lookup(node: ast.AST) -> tuple[str | None, Any, dict[str, Any]]:
     keys = {key for _, _, mapping in parts for key in mapping}
     mapped = {key: operation([mapping.get(key, value) for _, value, mapping in parts]) for key in keys}
     return next(iter(names), None), default, mapped
+
+
+def _string_intervals(node: ast.AST) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Recognize pure same-source unions of lexical half-open string ranges.
+
+    Keep the canonical AST and its fingerprint. This is not date parsing or a
+    calendar cache: only exact built-in string comparisons can use the lookup.
+    Calls, lagged inputs, mixed sources and other comparison operators fall back.
+    """
+    from .formula_feature_engine import _source_name
+
+    if isinstance(node, ast.Expression):
+        node = node.body
+    terms = node.values if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) else [node]
+    name = None
+    intervals = []
+    for term in terms:
+        if (
+            not isinstance(term, ast.BoolOp)
+            or not isinstance(term.op, ast.And)
+            or len(term.values) != 2
+        ):
+            raise _UnsupportedFormula
+        bounds = {}
+        for comparison in term.values:
+            if not isinstance(comparison, ast.Compare) or len(comparison.ops) != 1:
+                raise _UnsupportedFormula
+            kind = type(comparison.ops[0])
+            if kind not in (ast.GtE, ast.Lt) or kind in bounds or len(comparison.comparators) != 1:
+                raise _UnsupportedFormula
+            left, right = comparison.left, comparison.comparators[0]
+            if (
+                not isinstance(left, (ast.Name, ast.Attribute))
+                or not isinstance(right, ast.Constant)
+                or type(right.value) is not str
+            ):
+                raise _UnsupportedFormula
+            source_name = _source_name(left)
+            if source_name is None or (name is not None and source_name != name):
+                raise _UnsupportedFormula
+            name = source_name
+            bounds[kind] = right.value
+        lower, upper = bounds[ast.GtE], bounds[ast.Lt]
+        if lower < upper:
+            intervals.append((lower, upper))
+    if name is None:
+        raise _UnsupportedFormula
+    merged = []
+    for lower, upper in sorted(intervals):
+        if merged and lower <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], upper))
+        else:
+            merged.append((lower, upper))
+    return name, tuple(lower for lower, _ in merged), tuple(upper for _, upper in merged)
 
 
 def try_evaluate_formula_vectorized(
@@ -315,6 +370,22 @@ def try_evaluate_formula_vectorized(
 
     try:
         validate(tree)
+        try:
+            name, starts, ends = _string_intervals(tree)
+        except _UnsupportedFormula:
+            pass
+        else:
+            values = source(name, 0, np.arange(row_count))
+            if any(value is not None and type(value) is not str for value in values):
+                raise _UnsupportedFormula
+
+            def contains(value: str | None) -> bool:
+                if value is None:
+                    return False
+                index = bisect_right(starts, value) - 1
+                return index >= 0 and value < ends[index]
+
+            return [contains(value) for value in values]
         try:
             name, default, mapping = _string_lookup(tree)
         except _UnsupportedFormula:
