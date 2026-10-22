@@ -50,4 +50,3 @@ def build_sequence_model(nn: Any, family: str, feature_count: int) -> Any:
     if family not in constructors:
         raise ValueError(f"sequence_model_family_not_implemented:{family or 'missing'}")
     return constructors[family]()
-

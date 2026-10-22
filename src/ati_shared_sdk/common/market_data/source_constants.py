@@ -19,4 +19,3 @@ SAMPLE_FIELDS = [
     "stored_timestamp", "stored_timestamp_type", "stored_timestamp_timezone", "timestamp_normalization",
     "start_timestamp", "end_timestamp", "available_at", "is_closed",
 ]
-

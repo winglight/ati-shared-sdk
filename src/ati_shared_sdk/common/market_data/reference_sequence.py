@@ -51,7 +51,12 @@ class ReferenceBarSequence(Sequence):
     window, never a growing historical prefix. Slices over 8192 rows fail.
     No new Redis cache keys or on-disk OHLCV copies are created.
     """
-    def __init__(self, locator: str, selection: dict[str, Any], manager: RedisClientManager):
+    def __init__(self, locator: str, selection: dict[str, Any], manager: RedisClientManager, *, explicit_event_clocks: bool = False, microstructure_adapter=None):
+        self.microstructure_adapter = microstructure_adapter
+        if microstructure_adapter is not None:
+            from ati_shared_sdk.common.market_data.read_semantics import microstructure_projection
+            microstructure_projection(microstructure_adapter)
+        self.explicit_event_clocks = explicit_event_clocks
         self.locator, self.selection, self.manager = locator, dict(selection), manager
         from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION
         self.manifest = validate_reference_read_semantics(locator, required_version=BAR_READ_SEMANTICS_VERSION)
@@ -90,7 +95,9 @@ class ReferenceBarSequence(Sequence):
                 iterator = method(self.locator, symbol=self.symbol, timeframe=self.timeframe,
                     start=start or self.start, end=end or self.end,
                     source_version=self.source_version, source_manifest=self.source_manifest,
-                    batch_size=BATCH_ROWS)
+                    batch_size=BATCH_ROWS,
+                    **({"strict_event_evidence":True} if self.explicit_event_clocks and not timing else {}),
+                    **({"microstructure_adapter":self.microstructure_adapter} if self.microstructure_adapter is not None and not timing else {}))
                 async for batch in iterator:
                     if stop.is_set(): break
                     emit(batch)
@@ -141,6 +148,14 @@ class ReferenceBarSequence(Sequence):
             batches.close()
 
     def _normalize(self, row):
+        if getattr(self, "microstructure_adapter", None) is not None:
+            from ati_shared_sdk.common.microstructure_features import MicrostructureAdapter, validate_source_bar, required_source_fields
+            adapter = MicrostructureAdapter.model_validate(self.microstructure_adapter)
+            return validate_source_bar(row, symbol=self.symbol, source_contract=adapter.source_contract,
+                                       required_fields=required_source_fields(adapter.feature_ids))
+        if self.explicit_event_clocks:
+            from ati_shared_sdk.common.ivu_direction_adapter import validate_source_bar
+            return validate_source_bar(row, symbol=self.symbol)
         result = dict(row)
         stamp = _stamp(row["timestamp"])
         result.update(symbol=self.symbol, timeframe=self.timeframe, timestamp=stamp, time=stamp)
@@ -205,10 +220,11 @@ class RedisReferenceMarketBarSource:
 
     async def prepare_market_data_reference(self, symbol, timeframe, *, start, end,
             adjustment_view="raw", require_complete_coverage=True,
-            source_bindings=None, source_evidence=None):
+            source_bindings=None, source_evidence=None, microstructure_adapter=None):
         request = SimpleNamespace(symbols=[symbol], timeframe=timeframe, start_time=start, end_time=end,
             execution=SimpleNamespace(), market_data_snapshot_locator=None, market_data_pinned_read=True,
-            market_data_source_bindings=source_bindings or {}, market_data_adjustment_view=adjustment_view)
+            market_data_source_bindings=source_bindings or {}, market_data_adjustment_view=adjustment_view,
+            microstructure_adapter=microstructure_adapter)
         locator = await self.pipeline.prepare(request, [(symbol,timeframe)],
             require_complete_coverage=require_complete_coverage)
         manifest = decode_reference_locator(locator)
@@ -218,6 +234,7 @@ class RedisReferenceMarketBarSource:
         if source_evidence is not None: source_evidence.update(evidence)
         return {"schemaVersion":REFERENCE_SCHEMA, "source":"studio-market-data.internal-query",
             "snapshotPolicy":"POINT_IN_TIME_QUERY", "coverageComplete":True,
+            **({"microstructureAdapter":microstructure_adapter} if microstructure_adapter is not None else {}),
             "adjustmentView":adjustment_view, "sourceIdentity":evidence,
             "marketDataSelection":{"symbol":symbol,"timeframe":timeframe,"start":start.isoformat(),"end":end.isoformat()},
             "locator":locator, "rowCount":manifest["datasetRowCounts"][f"{symbol}|{timeframe}"]}
@@ -227,7 +244,8 @@ class RedisReferenceMarketBarSource:
         return self.sequence(reference)
 
     def sequence(self, reference):
-        result = ReferenceBarSequence(reference["locator"], reference["marketDataSelection"], self.manager)
+        result = ReferenceBarSequence(reference["locator"], reference["marketDataSelection"], self.manager,
+                                      microstructure_adapter=reference.get("microstructureAdapter"))
         result.reference_payload = reference
         return result
 

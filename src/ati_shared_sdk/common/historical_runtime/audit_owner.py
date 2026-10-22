@@ -59,4 +59,3 @@ class HistoricalAuditOwner:
             original.quantity = trade["quantity"]
             recorder.settlement(trade, original, balance=result[1])
         return result
-

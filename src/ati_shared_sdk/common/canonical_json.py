@@ -61,4 +61,3 @@ def canonical_hash(value: Any) -> str:
 
 def absent_value_hash() -> str:
     return canonical_hash({"atiAbsent": True})
-

@@ -99,4 +99,3 @@ def trade_metrics(trade_events: list[dict[str, Any]], request: StudioSimulationR
         "oppositeSignalExitTrades": reason_counts.get("opposite_signal", 0),
         "endWindowExitTrades": reason_counts.get("end_of_window", 0),
     }
-
