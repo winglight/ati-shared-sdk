@@ -32,12 +32,25 @@ class OutputClass(SignalModel):
     action: Literal["BUY", "SELL", "HOLD", "CANDIDATE"]
 
 
+class ProbabilityPopulation(SignalModel):
+    kind: Literal["CONDITIONAL_NON_NEUTRAL"]
+    neutral_band_bps: StrictFloat | StrictInt = Field(alias="neutralBandBps", ge=0)
+    return_measure: Literal["SIMPLE_RETURN"] = Field(alias="returnMeasure")
+
+    @model_validator(mode="after")
+    def finite_band(self):
+        if not math.isfinite(self.neutral_band_bps):
+            raise ValueError("ml_population_band_not_finite")
+        return self
+
+
 class OutputContract(SignalModel):
-    schema_version: Literal["ati.ml_output_contract.v1"] = Field(default="ati.ml_output_contract.v1", alias="schemaVersion")
+    schema_version: Literal["ati.ml_output_contract.v1", "ati.ml_output_contract.v2"] = Field(default="ati.ml_output_contract.v1", alias="schemaVersion")
+    probability_population: ProbabilityPopulation | None = Field(default=None, alias="probabilityPopulation")
     decision_contract: Literal["SIGNAL_SCORE", "CANDIDATE_FILTER"] = Field(alias="decisionContract")
     label_spec_ref: str = Field(alias="labelSpecRef", pattern=r"^[0-9a-f]{64}$")
     horizon_bars: int | None = Field(default=None, alias="horizonBars", ge=1)
-    session_horizon: dict[str, str] | None = Field(default=None, alias="sessionHorizon")
+    session_horizon: dict[str, Any] | None = Field(default=None, alias="sessionHorizon")
     hold_meaning: Literal["NO_NEW_DIRECTIONAL_ENTRY"] = Field(default="NO_NEW_DIRECTIONAL_ENTRY", alias="holdMeaning")
     raw_output_kind: Literal["BINARY_PROBABILITY", "CLASS_PROBABILITIES", "BINARY_LOGIT"] = Field(alias="rawOutputKind")
     raw_output_unit: Literal["PROBABILITY", "LOG_ODDS"] = Field(alias="rawOutputUnit")
@@ -55,16 +68,24 @@ class OutputContract(SignalModel):
         if self.session_horizon is None:
             result.pop("sessionHorizon", None)
             result.pop("session_horizon", None)
+        if self.probability_population is None:
+            result.pop("probabilityPopulation", None)
+            result.pop("probability_population", None)
         return result
 
     @model_validator(mode="after")
     def validate_semantics(self) -> "OutputContract":
+        if (self.schema_version == "ati.ml_output_contract.v2") != (self.probability_population is not None):
+            raise ValueError("ml_output_population_version_mismatch")
+        if self.probability_population is not None and (self.decision_contract != "SIGNAL_SCORE" or self.session_horizon is None):
+            raise ValueError("ml_conditional_population_event_contract_required")
         if self.session_horizon is None:
             if self.horizon_bars is None:
                 raise ValueError("ml_output_horizon_required")
         else:
             from .ivu_direction_adapter import HORIZON
-            if self.horizon_bars is not None or self.session_horizon != HORIZON or self.decision_contract != "SIGNAL_SCORE":
+            from .microstructure_features import HORIZON as MICRO_HORIZON
+            if self.horizon_bars is not None or self.session_horizon not in (HORIZON, MICRO_HORIZON) or self.decision_contract != "SIGNAL_SCORE":
                 raise ValueError("ml_output_session_horizon_invalid")
         labels = [item.label for item in self.classes]
         if len(set(labels)) != len(labels) or len({item.action for item in self.classes}) != len(labels):
@@ -181,6 +202,10 @@ def select_signal(contract: OutputContract, raw: Any, *, candidate: CandidateBin
         else:
             p = _probability(raw)
         probabilities = [p if item.label == contract.positive_class else 1 - p for item in contract.classes]
+    if contract.probability_population is not None:
+        # Conditional probabilities are not unconditional action confidence.
+        # No execution consumer/policy for this population is frozen yet.
+        return "NOT_READY", "CONDITIONAL_POPULATION_POLICY_NOT_FROZEN", None
     maximum = max(probabilities)
     selected = [i for i, p in enumerate(probabilities) if p == maximum]
     if len(selected) != 1:
@@ -222,7 +247,7 @@ def filter_signal(receipt: MlSignalReceipt, policy: ConfidencePolicy) -> dict[st
             "confidencePassed": passed, "reasonCode": reason, "effectiveAction": action}
 
 
-def validate_signal_policy(policy: Mapping[str, Any]) -> tuple[OutputContract, ConfidencePolicy]:
+def validate_signal_policy_for_diagnostics(policy: Mapping[str, Any]) -> tuple[OutputContract, ConfidencePolicy]:
     if policy.get("schemaVersion") != "ml-decision-policy.v2":
         raise ValueError("ml_standard_signal_policy_required")
     contract = OutputContract.model_validate(policy.get("outputContract"))
@@ -231,6 +256,13 @@ def validate_signal_policy(policy: Mapping[str, Any]) -> tuple[OutputContract, C
         raise ValueError("ml_output_contract_hash_or_role_mismatch")
     if "mapping" in policy or policy.get("missingInputAction") != "BLOCK_NEW_ENTRY":
         raise ValueError("ml_standard_signal_hidden_mapping_forbidden")
+    return contract, confidence
+
+
+def validate_signal_policy(policy: Mapping[str, Any]) -> tuple[OutputContract, ConfidencePolicy]:
+    contract, confidence = validate_signal_policy_for_diagnostics(policy)
+    if contract.probability_population is not None:
+        raise ValueError("ml_conditional_population_policy_not_frozen")
     return contract, confidence
 
 

@@ -142,3 +142,45 @@ def test_signed_shadow_funnel_preserves_states_and_legacy_serialization():
         MlObservationReport(**fields,metrics=metrics,gatePassed=True)
     with pytest.raises(ValueError):
         MlObservationMetrics(**{**metrics.model_dump(by_alias=True),'signalFunnel':{**counts,'ERROR':True}})
+
+
+def conditional_contract():
+    from ati_shared_sdk.common.ivu_direction_adapter import HORIZON
+    value = contract().model_dump(by_alias=True, mode="json")
+    value.update(schemaVersion="ati.ml_output_contract.v2", horizonBars=None,
+                 sessionHorizon=HORIZON, probabilityPopulation={"kind":"CONDITIONAL_NON_NEUTRAL",
+                 "neutralBandBps":0, "returnMeasure":"SIMPLE_RETURN"})
+    return OutputContract.model_validate(value)
+
+
+def test_conditional_population_cannot_be_action_confidence_or_policy():
+    from ati_shared_sdk.common.ml_signal import validate_signal_policy, validate_signal_policy_for_diagnostics
+    c = conditional_contract()
+    for probability in [0, .55, 1]:
+        r = receipt(probability, c)
+        assert r.status == "NOT_READY" and r.signal is None
+        assert filter_signal(r, ConfidencePolicy(confidenceThreshold=0))["effectiveAction"] == "HOLD"
+    policy = {"schemaVersion":"ml-decision-policy.v2", "outputContract":c.model_dump(by_alias=True),
+              "outputContractRef":c.ref, "decisionContract":"SIGNAL_SCORE",
+              "confidencePolicy":{"confidenceThreshold":.55}, "missingInputAction":"BLOCK_NEW_ENTRY"}
+    assert validate_signal_policy_for_diagnostics(policy)[0] == c
+    with pytest.raises(ValueError, match="conditional_population_policy_not_frozen"):
+        validate_signal_policy(policy)
+
+
+@pytest.mark.parametrize("raw", [True, float("nan"), float("inf"), -.1, 1.1, [.6,.4], "0.6"])
+def test_conditional_diagnostics_reject_invalid_probability(raw):
+    with pytest.raises(ValueError):
+        receipt(raw, conditional_contract())
+
+
+def test_legacy_contract_has_no_population_serialization_changes():
+    legacy = contract()
+    dumped = legacy.model_dump(by_alias=True, mode="json")
+    assert dumped["schemaVersion"] == "ati.ml_output_contract.v1"
+    assert "probabilityPopulation" not in dumped
+    assert "sessionHorizon" not in dumped
+    assert OutputContract.model_validate(dumped).ref == legacy.ref
+    assert legacy.ref == "d0c8e8dcd1e6fc53286a2f92250912d0b7ba3536a40ac31ea4c37c9c0cb1b63d"
+    with pytest.raises(ValueError, match="population_version_mismatch"):
+        OutputContract.model_validate({**dumped, "schemaVersion":"ati.ml_output_contract.v2"})
