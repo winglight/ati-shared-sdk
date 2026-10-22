@@ -23,6 +23,8 @@ class MlFeatureStreamingError(ValueError):
 SUPPORTED_ML_STREAMING_FEATURES = frozenset(
     {
         *H1_FEATURE_NAMES,
+        "ivu_rth_open_volume_share",
+        "rel_spread_close", "depth_imb", "microprice_dev", "signed_vol_share_15m",
         "atr_percentile_60",
         "trend_slope_24",
         "session_progress",
@@ -59,6 +61,9 @@ def stream_registered_ml_features(
     timeframe: str,
     candidates: Sequence[Mapping[str, Any]] | None = None,
     session_calendar: Sequence[Mapping[str, Any]] | None = None,
+    source_ref: str | None = None,
+    symbol: str | None = None,
+    microstructure_adapter: Mapping[str, Any] | None = None,
 ) -> list[dict[str, float | None]]:
     """Evaluate registered causal features incrementally over closed bars."""
 
@@ -72,6 +77,18 @@ def stream_registered_ml_features(
         raise MlFeatureStreamingError(
             f"feature_streaming_members_unsupported:{','.join(unsupported)}"
         )
+    from .microstructure_features import FEATURE_IDS, MicrostructureAdapter, feature_receipts as micro_receipts
+    if set(normalized_members).intersection(FEATURE_IDS):
+        adapter = MicrostructureAdapter.model_validate(microstructure_adapter)
+        if tuple(normalized_members) != adapter.feature_ids or timeframe != "1m" or not session_calendar or symbol not in {"SPY","QQQ"}:
+            raise MlFeatureStreamingError("microstructure_stream_context_not_frozen")
+        return [r["featureValues"] if r.get("status") == "OK" and r.get("decisionTime") == r.get("sourceBarEndTime") else {name:None for name in normalized_members}
+                for r in micro_receipts(rows,calendar=session_calendar,adapter=adapter,symbol=symbol)]
+    if "ivu_rth_open_volume_share" in normalized_members:
+        from .ivu_direction_adapter import FEATURE_ID, feature_receipts
+        if normalized_members != [FEATURE_ID] or timeframe != "1m" or not session_calendar or not source_ref or symbol not in {"SPY","QQQ"}:
+            raise MlFeatureStreamingError("ivu_stream_context_not_frozen")
+        return [{FEATURE_ID:r["value"]} for r in feature_receipts(rows,calendar=session_calendar,source_ref=source_ref,symbol=symbol)]
     if set(normalized_members).intersection(H1_FEATURE_NAMES):
         if tuple(normalized_members) != H1_FEATURE_NAMES or timeframe != "1m":
             raise MlFeatureStreamingError("h1_feature_profile_contract_invalid")
