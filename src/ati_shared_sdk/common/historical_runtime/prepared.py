@@ -669,14 +669,14 @@ def run_prepared(
     from ati_shared_sdk.common.workflow_runtime.feature_checkpoint_replay import (
         FeatureCheckpointReplay, supports_native_computation_replay,
     )
-    from ati_shared_sdk.common.strategy_semantics.state_machine import compile_state_machine_config
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
     owner.feature_replay = None
     owner.feature_source_offset = 0
     owner.computation_states = {}
     feature_identity = None
     feature_replay_status = "unsupported"
     if (supports_native_computation_replay(workflow)
-            and all(not compile_state_machine_config(node.config).requires_unbounded_history
+            and all(not compile_runtime_state_machine_program(node.config).requires_unbounded_history
                     for node in workflow.nodes if node.type == "feature.state_machine")):
         feature_identity = _feature_identity(workflow, execution, instrument, all_bars[0])
         owner.feature_replay = FeatureCheckpointReplay(workflow, feature_identity)
