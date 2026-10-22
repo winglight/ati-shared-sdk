@@ -1,0 +1,127 @@
+"""Explicit research windows, separate from instrument venue classification."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ExactSessionProfile:
+    name: str
+    schedule: str
+    timezone: str
+    daily_labels: bool
+
+
+# RTH in Studio research is the US cash-equity window, not CME Globex or
+# product-specific pit hours. Keep this whitelist narrow: metals/energy have
+# different sessions and must not inherit an equity-index research profile.
+_CME_CASH_RTH_INSTRUMENTS = frozenset({"future.MNQ", "future.NQ", "future.MES", "future.ES"})
+
+
+def exact_session_profile(
+    calendar_code: str, session: str, instrument_id: str, timeframe: str,
+) -> ExactSessionProfile:
+    if session == "RTH" and calendar_code == "US_EQUITIES":
+        return ExactSessionProfile("US_EQUITIES_RTH", "XNYS", "America/New_York", True)
+    if (
+        session == "ETH"
+        and calendar_code == "CME_FUTURES"
+        and instrument_id in _CME_CASH_RTH_INSTRUMENTS
+        and timeframe.endswith("m")
+        and timeframe[:-1].isdigit()
+        and int(timeframe[:-1]) > 0
+        and 15 % int(timeframe[:-1]) == 0
+    ):
+        # Exact minute bars must align with both historical quarter-hour
+        # boundaries and short holiday sessions. Daily/hourly source-label
+        # semantics remain a separate, explicitly bounded native contract.
+        return ExactSessionProfile("CME_EQUITY_GLOBEX_ETH", "CME_EQUITY_GLOBEX",
+                                   "America/New_York", False)
+    if (
+        session == "RTH"
+        and calendar_code == "CME_FUTURES"
+        and instrument_id in _CME_CASH_RTH_INSTRUMENTS
+        and timeframe.endswith("m")
+        and timeframe[:-1].isdigit()
+        and int(timeframe[:-1]) > 0
+        and 30 % int(timeframe[:-1]) == 0
+    ):
+        # Require bars that divide both normal and half-day cash windows.
+        # A partial-hour futures OHLC bar may contain post-cash Globex prices;
+        # timestamps alone cannot prove it is clipped to cash RTH. Futures
+        # daily bars likewise represent Globex trade dates, not cash sessions.
+        return ExactSessionProfile("CME_US_CASH_RTH", "XNYS", "America/New_York", False)
+    raise ValueError(
+        f"no exact session profile for calendar={calendar_code}, session={session}, "
+        f"instrument={instrument_id}, timeframe={timeframe}"
+    )
+
+
+def session_profile_metadata_matches(
+    declared_name: str, profile: ExactSessionProfile, *,
+    calendar_code: str, asset_class: str, instrument_id: str, symbol: str,
+) -> bool:
+    """Recognize the historical metadata spelling, never a new session adapter.
+
+    Frozen SPY definitions used US_EQUITY_RTH before the source registry used
+    US_EQUITIES_RTH. Only the identical registered cash-equity profile permits
+    that spelling. Keep the frozen definition and its hash unchanged.
+    """
+    if declared_name == profile.name:
+        return True
+    return (
+        declared_name == "US_EQUITY_RTH"
+        and profile == ExactSessionProfile(
+            "US_EQUITIES_RTH", "XNYS", "America/New_York", True
+        )
+        and calendar_code == "US_EQUITIES"
+        and asset_class in {"equity", "stock", "etf"}
+        and bool(symbol)
+        and instrument_id == f"{asset_class}.{symbol}"
+    )
+
+
+def exact_session_schedule(
+    profile: ExactSessionProfile, instrument_id: str, start: datetime, end: datetime,
+) -> dict[str, Any]:
+    """Resolve one authoritative schedule for the actual requested window.
+
+    Typed UTC boundaries are shared by Redis coverage and Parquet scanning.
+    ETH uses the audited product calendar; its displayed timezone stays New
+    York while the source rules retain their Chicago timezone and DST rules.
+    """
+    if any(not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
+           for value in (start, end)) or start >= end:
+        raise ValueError("exact session schedule requires a valid aware datetime window")
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
+    if profile.name == "CME_EQUITY_GLOBEX_ETH":
+        from ati_shared_sdk.common.market_data.cme_calendar import cme_equity_matching_sessions
+
+        result = cme_equity_matching_sessions(instrument_id, start, end)
+        if any(len(row["matchingIntervals"]) != 1 for row in result["sessions"]):
+            raise ValueError(
+                "exact CME ETH research requires continuous sessions; historical market pauses "
+                "need interval-aware execution support (trade dates before 2021-06-28)"
+            )
+        return {"sessions": result["sessions"], "identity": {
+            "calendarVersion": result["calendarVersion"],
+            "calendarEvidenceHash": result["evidenceHash"],
+            "calendarEvidenceBounds": {
+                key: value.isoformat().replace("+00:00", "Z")
+                for key, value in result["evidenceBounds"].items()
+            },
+            "calendarEvidenceSources": result["evidenceSources"],
+        }}
+    import exchange_calendars as calendars
+
+    calendar = calendars.get_calendar(
+        profile.schedule, start=f"{start.year}-01-01", end=f"{end.year}-12-31",
+    )
+    sessions = []
+    for label, row in calendar.schedule.iterrows():
+        opened = row["open"].to_pydatetime().astimezone(UTC)
+        closed = row["close"].to_pydatetime().astimezone(UTC)
+        sessions.append({"date": label.date().isoformat(), "startTime": opened, "endTime": closed,
+                         "sessionOpen": opened, "sessionClose": closed})
+    return {"sessions": sessions, "identity": {}}
