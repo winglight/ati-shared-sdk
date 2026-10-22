@@ -231,5 +231,3 @@ def validate_source_bar_coverage(
         keys.add(key)
         result.append(normalized)
     return result
-
-

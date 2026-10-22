@@ -209,4 +209,3 @@ class MlOverlaySignalsMixin:
             "coverageComplete": sum(counts.values()) == len(overlay.decisions),
             "orderAuthority": "EXTERNAL_ONLY",
         }
-

@@ -36,4 +36,3 @@ def fit_logistic(
     if not np.all(np.isfinite(weights)) or not math.isfinite(intercept):
         raise error_type("training_numerical_failure")
     return weights, intercept, mean, scale
-

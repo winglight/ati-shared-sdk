@@ -636,6 +636,10 @@ class HistoricalMarketDataPipeline:
                 requirement
             )
         include_regime_source = _workflow_uses_regime_metadata(getattr(request, "workflow_snapshot", None))
+        microstructure_adapter = getattr(request, "microstructure_adapter", None)
+        if microstructure_adapter is not None:
+            from ati_shared_sdk.common.market_data.read_semantics import microstructure_projection
+            microstructure_projection(microstructure_adapter)
         from ati_shared_sdk.common.market_data.input_sessions import request_input_session_contract, input_session_source_bounds
         input_session_contract = request_input_session_contract(request)
         if input_session_contract is not None:
@@ -678,6 +682,7 @@ class HistoricalMarketDataPipeline:
             tuple(sorted(normalized_requirements.items())),
             adjustment_view or "qfq_split",
             include_regime_source,
+            *((json.dumps(microstructure_adapter, sort_keys=True),) if microstructure_adapter is not None else ()),
             research_data_window,
             json.dumps(source_bindings, sort_keys=True), pinned_read,
             historical_model_identity(historical_model),
@@ -711,6 +716,7 @@ class HistoricalMarketDataPipeline:
                         context_rows=context_rows, context_requirements=context_requirements,
                         context_evaluation=context_evaluation, context_read_windows=context_read_windows,
                         include_regime_source=include_regime_source,
+                        **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                         input_session_contract=input_session_contract,
                         allow_leading_warmup=allow_leading_warmup,
                         registered_start_limits=registered_starts,
@@ -852,6 +858,7 @@ class HistoricalMarketDataPipeline:
         context_evaluation: str | None = None,
         context_read_windows: Mapping[str, Mapping[str, str]] | None = None,
         include_regime_source: bool = False,
+        microstructure_adapter: Mapping[str, Any] | None = None,
         allow_leading_warmup: bool = False,
         registered_start_limits: Mapping[tuple[str, str], datetime] | None = None,
         input_session_contract: Mapping[str, Any] | None = None,
@@ -898,6 +905,7 @@ class HistoricalMarketDataPipeline:
                 adjustment_view=adjustment_view,
                 research_data_window=research_data_window,
                 **({"include_regime_source": True} if include_regime_source else {}),
+                **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                 **_historical_read_options(historical_bar_model, resolved_evidence),
                 **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                 **({"source_bindings":source_bindings} if source_bindings else {}),
@@ -1195,6 +1203,7 @@ class HistoricalMarketDataPipeline:
         dataset_end_exclusive: Mapping[tuple[str, str], bool] | None = None,
         source_bindings: Mapping[str, Mapping[str, str]] | None = None,
         include_regime_source: bool = False,
+        microstructure_adapter: Mapping[str, Any] | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
         resolved_evidence: Any = None,
         historical_evidence_authority: Any = None,
@@ -1228,6 +1237,7 @@ class HistoricalMarketDataPipeline:
                 **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                 **({"end_exclusive": True} if any(end_flags.values()) else {}),
                 **({"include_regime_source": True} if include_regime_source else {}),
+                **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
             )
             _validate_manifest_adjustment_view(manifest, adjustment_view)
             _validate_historical_manifest(manifest, historical_bar_model, resolved_evidence)
@@ -1258,6 +1268,7 @@ class HistoricalMarketDataPipeline:
                     **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                     **({"end_exclusive": True} if end_flags[dataset] else {}),
                     **({"include_regime_source": True} if include_regime_source else {}),
+                **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                 )
             )
             _validate_manifest_adjustment_view(manifests[-1], adjustment_view)

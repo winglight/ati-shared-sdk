@@ -32,3 +32,48 @@ BAR_TIMING_FIELDS = (
 BAR_CONTEXT_SOURCE_FIELDS = ("sourceContextSemantics",)
 MNQ_HOURLY_SOURCE_SEMANTICS = "databento_glbx_ohlcv_1h.utc_hour.v1"
 MNQ_DAILY_SOURCE_SEMANTICS = "databento_glbx_ohlcv_1m.chicago_group.v1"
+
+
+# Explicit opt-in. This marker is a physical producer field, never derived from
+# request configuration. Its presence in fields separates prepared query caches.
+MICROSTRUCTURE_PROJECTION_VERSION = "microstructure-minute-v1"
+
+
+def microstructure_projection(adapter):
+    if adapter is None:
+        return ()
+    from ati_shared_sdk.common.microstructure_features import MicrostructureAdapter, required_source_fields
+    checked = MicrostructureAdapter.model_validate(adapter)
+    return required_source_fields(checked.feature_ids, include_target=True)
+
+
+def validate_microstructure_raw(row, *, fields, symbol=None, timeframe=None):
+    """Check source evidence before historical readers normalize timestamps."""
+    if "sourceContractRef" not in fields:
+        return
+    import math
+    import re
+    from datetime import datetime, timedelta
+    from ati_shared_sdk.common.microstructure_features import QUOTE_FIELDS, CARRIER_FIELDS, TARGET_FIELDS
+    if any(name not in row or row[name] is None for name in fields if name in (
+            "timestamp", "end", "symbol", "timeframe", "sourceContractRef",
+            "quoteAvailableAt", "tradeAvailableAt", *QUOTE_FIELDS, *CARRIER_FIELDS, *TARGET_FIELDS)):
+        raise ValueError("microstructure_source_projection_missing")
+    if (row.get("symbol") not in {"SPY", "QQQ"} or row.get("timeframe") != "1m"
+            or (symbol is not None and row["symbol"] != symbol)
+            or (timeframe is not None and timeframe != "1m")):
+        raise ValueError("microstructure_source_identity_mismatch")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sourceContractRef", ""))):
+        raise ValueError("microstructure_source_contract_ref_missing")
+    for name in ("timestamp", "end", "quoteAvailableAt", "tradeAvailableAt"):
+        if name not in fields:
+            continue
+        value = row[name]
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError("microstructure_explicit_utc_clock_required")
+    for name in set(fields) & set((*QUOTE_FIELDS, *CARRIER_FIELDS, *TARGET_FIELDS)):
+        value = row[name]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError("microstructure_source_numeric_invalid")

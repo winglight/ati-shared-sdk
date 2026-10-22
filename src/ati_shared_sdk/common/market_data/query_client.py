@@ -879,6 +879,7 @@ class StudioMarketDataQueryClient:
         pin_source_identity: bool = False,
         end_exclusive: bool = False,
         include_regime_source: bool = False,
+        microstructure_adapter: Mapping[str, Any] | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
         historical_evidence_authority: Mapping[str, Any] | None = None,
         resolved_evidence: Mapping[str, Any] | None = None,
@@ -895,6 +896,7 @@ class StudioMarketDataQueryClient:
             pin_source_identity=pin_source_identity, include_context_source=pin_source_identity,
             end_exclusive=end_exclusive, source_bindings=source_bindings,
             include_regime_source=include_regime_source,
+            **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
             historical_bar_model=historical_bar_model,
             **({"historical_evidence_authority": historical_evidence_authority,
                 "resolved_evidence": resolved_evidence} if historical_evidence_authority is not None or resolved_evidence is not None else {}),
@@ -918,6 +920,7 @@ class StudioMarketDataQueryClient:
         pin_source_identity: bool = False, end_exclusive: bool = False,
         include_context_source: bool = False,
         include_regime_source: bool = False,
+        microstructure_adapter: Mapping[str, Any] | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
         historical_evidence_authority: Mapping[str, Any] | None = None,
         resolved_evidence: Mapping[str, Any] | None = None,
@@ -932,6 +935,13 @@ class StudioMarketDataQueryClient:
             "maxRows": self._max_rows, "maxBytes": self._max_bytes,
             "requireCompleteCoverage": require_complete_coverage,
         }
+        if microstructure_adapter is not None:
+            if adjustment_view != "raw":
+                raise StudioMarketDataQueryError("microstructure_raw_adjustment_required")
+            from ati_shared_sdk.common.market_data.read_semantics import microstructure_projection
+            payload["fields"] = list(dict.fromkeys([*payload["fields"], *microstructure_projection(microstructure_adapter)]))
+            pin_source_identity = True
+            end_exclusive = True
         if is_historical_bar_model(model):
             payload["historicalBarModel"] = model
             payload["fields"] = list(dict.fromkeys([*payload["fields"], *HISTORICAL_MODEL_FIELDS, *HISTORICAL_OBSERVED_FIELDS]))

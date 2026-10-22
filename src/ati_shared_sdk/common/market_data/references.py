@@ -299,6 +299,8 @@ class StudioMarketDataReferenceReader:
         start: datetime, end: datetime, source_version: str, source_manifest: str,
         batch_size: int = _TIMESTAMP_BATCH_SIZE,
         historical_bar_model: Any = None, resolved_evidence: Any = None,
+        strict_event_evidence: bool = False,
+        microstructure_adapter: Any = None,
     ) -> AsyncIterator[list[dict[str, Any]]]:
         """Pinned, complete, end-exclusive OHLCV reads; exhaust before certifying.
 
@@ -309,9 +311,20 @@ class StudioMarketDataReferenceReader:
         async for batch in self._iter_coverage_batches(
             locator, symbol=symbol, timeframe=timeframe, start=start, end=end,
             source_version=source_version, source_manifest=source_manifest,
-            batch_size=batch_size, include_bars=True, historical_bar_model=historical_bar_model, resolved_evidence=resolved_evidence,
+            batch_size=batch_size, include_bars=True, microstructure_adapter=microstructure_adapter, historical_bar_model=historical_bar_model, resolved_evidence=resolved_evidence,
         ):
             for row in batch:
+                if microstructure_adapter is not None:
+                    from ati_shared_sdk.common.microstructure_features import MicrostructureAdapter, validate_source_bar, required_source_fields
+                    adapter = MicrostructureAdapter.model_validate(microstructure_adapter)
+                    validate_source_bar(row, symbol=symbol, source_contract=adapter.source_contract,
+                                        required_fields=required_source_fields(adapter.feature_ids))
+                if strict_event_evidence:
+                    # Dataset identity is checksum/manifest pinned above. A
+                    # timeframe absent from the source can use that identity;
+                    # an explicit conflicting source value must never be lost.
+                    from ati_shared_sdk.common.ivu_direction_adapter import validate_source_bar
+                    validate_source_bar({"timeframe": timeframe.lower().removeprefix("bar_"), **row}, symbol=symbol.upper())
                 stamp = row["timestamp"]
                 if previous is not None and stamp <= previous:
                     raise MarketDataReferenceError("prepared bars are duplicated or unordered across chunks")
@@ -382,6 +395,7 @@ class StudioMarketDataReferenceReader:
         start: datetime, end: datetime, source_version: str, source_manifest: str,
         batch_size: int, include_timing: bool = False, include_bars: bool = False,
         require_context_source: bool = True, historical_bar_model: Any = None, resolved_evidence: Any = None,
+        microstructure_adapter: Any = None,
     ) -> AsyncIterator[list[Any]]:
         import pyarrow as pa
 
@@ -434,6 +448,15 @@ class StudioMarketDataReferenceReader:
                     with pa.ipc.open_stream(payload) as schema_reader:
                         schema = schema_reader.schema
                     _validate_historical_arrow(schema, model_attestations.get(dataset_key))
+                    if microstructure_adapter is not None:
+                        from ati_shared_sdk.common.market_data.read_semantics import microstructure_projection, MICROSTRUCTURE_PROJECTION_VERSION
+                        required = set(microstructure_projection(microstructure_adapter))
+                        metadata = schema.metadata or {}
+                        requested = json.loads(metadata.get(b"ati.requested_fields", b"null"))
+                        if (metadata.get(b"ati.microstructure_projection") != MICROSTRUCTURE_PROJECTION_VERSION.encode()
+                                or not isinstance(requested, list) or not required.issubset(requested)
+                                or not required.issubset(schema.names)):
+                            raise ValueError("microstructure_checksum_covered_projection_missing")
                     timestamp_index = schema.get_field_index("timestamp")
                     if timestamp_index < 0 or not pa.types.is_timestamp(schema.field(timestamp_index).type):
                         raise ValueError("payload requires one typed timestamp column")
