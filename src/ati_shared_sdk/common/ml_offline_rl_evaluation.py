@@ -98,6 +98,22 @@ def logged_action_probabilities(row: Mapping, behavior_policy: Mapping) -> np.nd
                                    exploration=behavior_policy['explorationProbability']))
         if not np.allclose(raw, expected, atol=1e-12, rtol=0):
             raise ValueError("offline_rl_logging_distribution_mismatch")
+    from .ml_rl_logging import FROZEN_POLICY_ID
+    if behavior_policy.get('policyId') == FROZEN_POLICY_ID:
+        posterior = np.asarray(row.get('behaviorPolicyState'), dtype=np.float64)
+        if (posterior.shape != (2,) or not np.isfinite(posterior).all()
+                or np.any(posterior < 0) or not np.isclose(posterior.sum(), 1., atol=1e-12, rtol=0)):
+            raise ValueError('offline_rl_episode_mixture_posterior_invalid')
+        delta = behavior_policy['explorationProbability']
+        target = np.full(3, delta/3.)
+        target[row['targetPolicyAction']+1] += 1-delta
+        trend = causal_trend_logging_distribution(
+            row['observation']['features'][behavior_policy['trendFeatureIndex']],
+            deadband=behavior_policy['deadband'], exploration=delta)
+        expected = ([0.,1.,0.] if row['step'] < behavior_policy['collectionWarmupBars'] else
+                    posterior @ np.vstack([target, trend]))
+        if not np.allclose(raw, expected, atol=1e-12, rtol=0):
+            raise ValueError('offline_rl_logging_distribution_mismatch')
     probabilities = np.asarray(raw, dtype=np.float64)
     if behavior_policy.get("policyId") == "CAUSAL_TREND_POSITION_V1" and probabilities[action + 1] != 1.:
         raise ValueError("offline_rl_deterministic_logger_probability_mismatch")
@@ -264,7 +280,11 @@ def trajectory_importance(*, target_probabilities, behavior_probabilities, actio
     weights=np.zeros(len(logw), dtype=np.float64)
     if finite.any():weights[finite]=np.exp(logw[finite]-np.max(logw[finite]))
     ess=float(weights.sum()**2 / (weights@weights)) if weights.sum() else 0.
-    diagnostics={'schemaVersion':'ml-trajectory-support-diagnostics.v1',
+    normalized = weights / weights.sum() if weights.sum() else weights
+    diagnostics={'maximumNormalizedWeight':float(normalized.max()),
+        'topThreeNormalizedWeightMass':float(np.sort(normalized)[-3:].sum()),
+        'maximumLogTrajectoryWeight':float(logw[finite].max()) if finite.any() else None,
+        'schemaVersion':'ml-trajectory-support-diagnostics.v1',
         'episodes':len(episodes),'eligibleTransitions':len(a),
         'completeMatchingEpisodes':int(finite.sum()),
         'exactZeroFromActionMismatchEpisodes':int((~finite).sum()),
