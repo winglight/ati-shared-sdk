@@ -36,15 +36,30 @@ def configure_exit_profile(policy, identity):
     """The same release exit configuration for quote and conditional drafts."""
     from .canonical import decimal_value
     from .errors import require
-    require(identity in {'T07','T09'},'EXIT_PROFILE_INVALID','Select a supported quote-independent exit profile.')
+    require(identity in {'T07','T08','T09'},'EXIT_PROFILE_INVALID','Select a supported exit profile.')
     result=deepcopy(policy)
+    rule=result.get('rule')
+    mode=rule.get('mode') if rule else None
     if identity=='T07':
+        require(mode is None or mode in {'trailNet','trailLeg','trailSpot'},'EXIT_PROFILE_RULE_CONFLICT',
+            'T07 requires trailing protection; the declared fixed exit rule cannot be discarded.')
+        require(result.get('profit_gate') is None,'EXIT_PROFILE_RULE_CONFLICT',
+            'Profit-gated breakeven is a separate T08 exit policy.')
         require(result.get('trailing_distance') is not None and decimal_value(result['trailing_distance'])>0
             and result.get('trailing_activation_profit') is not None,'TRAILING_TERMS_REQUIRED',
             'Set an explicit trailing distance and activation profit in execution preferences.')
-        result.update(trailing_enabled=True,rule=None)
+        result.update(trailing_enabled=True)
+    elif identity=='T08':
+        require(result.get('profit_gate') is not None,'PROFIT_GATE_TERMS_REQUIRED',
+            'T08 requires explicit profit activation, retention, fees and slippage terms.')
+        require(not result.get('trailing_enabled') and rule is None,'EXIT_PROFILE_RULE_CONFLICT',
+            'T08 protects the combination net value; it cannot mix another trailing or per-leg trigger rule.')
+        result.update(trailing_enabled=False,trailing_activation_profit=None,trailing_distance=None)
     else:
-        result.update(trailing_enabled=False,trailing_activation_profit=None,trailing_distance=None,rule=None,profit_gate=None)
+        require(not result.get('trailing_enabled') and mode in {None,'net','any'}
+            and result.get('profit_gate') is None,'EXIT_PROFILE_RULE_CONFLICT',
+            'T09 requires fixed combination or per-leg SL/TP and a deadline; trailing or profit-gated terms cannot be discarded.')
+        result.update(trailing_enabled=False,trailing_activation_profit=None,trailing_distance=None)
     return result
 
 

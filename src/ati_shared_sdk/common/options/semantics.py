@@ -300,6 +300,11 @@ def validate_semantics(name: str, p: dict) -> None:
             require(p['exit_policy']['trailing_enabled'], 'TRAILING_TERMS_REQUIRED', 'T07 must retain its trailing protection.')
         if 'T08' in release_ids:
             require(p['exit_policy'].get('profit_gate') is not None,'PROFIT_GATE_TERMS_REQUIRED','T08 requires its actual-fill profit gate.')
+        if 'T09' in release_ids:
+            exit_policy=p['exit_policy']
+            require(not exit_policy['trailing_enabled'] and exit_policy.get('profit_gate') is None
+                and (exit_policy.get('rule') or {}).get('mode') in {None,'net','any'},
+                'EXIT_PROFILE_RULE_CONFLICT','T09 retains fixed SL/TP and deadline protection, not a different trailing or profit-gated policy.')
         gate=p['exit_policy'].get('profit_gate')
         if gate and gate.get('stage_close_groups') is not None:
             require(0<gate['stage_close_groups']<p['groups'],'PROFIT_STAGE_GROUPS_INVALID','A stage closes whole groups and must leave at least one group protected.')
