@@ -207,7 +207,7 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
         if deterministic:
             # Same source warmup, zero orders before eligible development dates.
             kind = evaluation['kind']
-            if kind not in {'CANDIDATE','FLAT','LONG','TREND','H1_LOW_VOL_TREND','H2_OPEN_HOUR_TREND'}:
+            if kind not in {'CANDIDATE','FLAT','LONG','TREND','H1_LOW_VOL_TREND','H2_OPEN_HOUR_TREND','H2_POST_WARMUP_TREND'}:
                 raise ValueError('canonical_economic_policy_invalid')
             history = evaluation_history.setdefault(episode, [])
             history.append([float(v) for v in feature]+state+[side])
@@ -225,6 +225,8 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
                     if float(feature[feature_names.index('atr_percentile_60')]) > evaluation['trainVolatilityMedian']: action = 0
                 elif kind == 'H2_OPEN_HOUR_TREND':
                     if (available-opens[day]).total_seconds() > 3600: action = 0
+                elif kind == 'H2_POST_WARMUP_TREND':
+                    if step >= adapter.observationLookbackBars-1+12: action = 0
             probabilities = [float(action == a) for a in (-1,0,1)]
             posterior = None
         row={'episodeId':episode,'sessionId':episode,'step':step,'decisionTime':available.isoformat(),
