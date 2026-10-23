@@ -19,6 +19,10 @@ def tool(name, method, path, description):
 
 
 TOOLS = (
+    tool('funnel', 'GET', '/performance/funnel', 'Read an owned trading-day research-to-execution funnel and evidence packet: distinct combinations, algorithms, stage gaps, no-fill observations and actual PnL. Missing Studio scope or financial evidence stays unknown. No AI invocation or financial mutations.'),
+    tool('save_funnel_scope', 'POST', '/performance/funnel/scopes', 'Record expected research templates and observed Studio selection IDs/hashes/categories for a trading-day analysis scope. Research observations only; not orders, confirmations, fills or performance claims. Preserve source completeness and provenance.'),
+    tool('submit_funnel_analysis', 'POST', '/performance/funnel/analysis', 'Retain external AI hypotheses against the exact current funnel packet hash and owned evidence IDs. Always EXTERNAL_UNVERIFIED; state missing evidence. No trade or parameter changes.'),
+    tool('archive_expired', 'POST', '/baskets/archive-expired', 'Archive owned baskets only after their last native session and completed flat financial reconciliation. Retains all plans, orders and fills; active or uncertain exposure remains visible. Requires archival authorization.'),
     tool('context', 'GET', '/execution-context', 'Read the current selected broker/account/environment/generation. Does not activate or switch accounts.'),
     tool('capabilities', 'GET', '/accounts/current', 'Read current account and adapter capabilities with original evidence clocks.'),
     tool('limits', 'GET', '/accounts/current/limits', 'Read current account-wide limits; mismatched Risk context remains blocked.'),
