@@ -78,6 +78,12 @@ def logged_action_probabilities(row: Mapping, behavior_policy: Mapping) -> np.nd
             raise ValueError("offline_rl_logging_feature_contract_invalid")
         expected = causal_trend_logging_distribution(features[index], deadband=behavior_policy.get("deadband"),
                                                       exploration=behavior_policy.get("explorationProbability"))
+        warmup = behavior_policy.get("collectionWarmupBars", 0)
+        if warmup:
+            if not isinstance(warmup,int) or warmup < 0 or not isinstance(row.get('step'),int):
+                raise ValueError("offline_rl_collection_warmup_invalid")
+            if row['step'] < warmup:
+                expected = [0.,1.,0.]
         if not np.allclose(raw, expected, atol=1e-12, rtol=0.):
             raise ValueError("offline_rl_logging_distribution_mismatch")
     probabilities = np.asarray(raw, dtype=np.float64)
@@ -160,3 +166,41 @@ def deployed_policy_rollout(candidate: Mapping, rows: Sequence[Mapping], *, look
     def choose(state):
         return int(np.argmax(deployed_policy_probabilities(candidate, np.asarray([state]))[0])) - 1
     return causal_episode_rollout(rows, lookback=lookback, choose_action=choose)
+
+
+def logged_policy_summary(rows, *, lookback, choose_action, behavior_policy, discount=1.):
+    """Trajectory WIS on real logged execution, never an invented counterfactual fill.
+
+    A zero-support result is explicitly unestimable. Training can complete while
+    OPE/promotion remains blocked; no zero-return replacement is made.
+    """
+    episodes={}
+    for row in rows:episodes.setdefault(row['episodeId'],[]).append(row)
+    totals=[];weights=[]
+    for episode in episodes.values():
+        ordered=sorted(episode,key=lambda r:r['step'])
+        if len(ordered)<lookback:continue
+        total=0.;weight=1.
+        for i in range(lookback-1,len(ordered)):
+            state=[float(v) for r in ordered[i-lookback+1:i+1]
+                   for v in [*r['observation']['features'],r['observation']['currentPosition']]]
+            action=choose_action(state)
+            if action not in (-1,0,1):raise ValueError('offline_rl_evaluation_action_invalid')
+            row=ordered[i];prop=logged_action_probabilities(row,behavior_policy)[row['behaviorAction']+1]
+            weight*=float(action==row['behaviorAction'])/float(prop)
+            total+=discount**(i-lookback+1)*float(row['reward'])
+        totals.append(total);weights.append(weight)
+    if len(totals)<2:raise ValueError('offline_rl_evaluation_episodes_insufficient')
+    values=np.asarray(totals);w=np.asarray(weights)
+    protocol={'schemaVersion':'ml-logged-canonical-wis.v1','discount':discount,
+              'source':'SDK_CANONICAL_EXECUTION_RECEIPTS','bootstrapReplicates':500}
+    empty={'episodes':len(values),'mean':None,'lower95':None,'upper95':None,
+           'estimable':False,'failureCode':'ZERO_TRAJECTORY_SUPPORT','protocol':protocol}
+    if not np.isfinite(w).all() or w.sum()<=0:return empty
+    mean=float(w@values/w.sum());rng=np.random.default_rng(20261023);boot=[]
+    for _ in range(500):
+        chosen=rng.integers(0,len(values),len(values));mass=w[chosen].sum()
+        if mass<=0:return {**empty,'mean':mean,'failureCode':'BOOTSTRAP_TRAJECTORY_SUPPORT_INSUFFICIENT'}
+        boot.append(float(w[chosen]@values[chosen]/mass))
+    return {'episodes':len(values),'mean':mean,'lower95':float(np.quantile(boot,.025)),
+            'upper95':float(np.quantile(boot,.975)),'estimable':True,'protocol':protocol}
