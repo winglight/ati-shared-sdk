@@ -80,3 +80,27 @@ def test_seeded_logger_distribution_is_causal_and_checkable():
     row['behaviorActionProbabilities']=[.01,.01,.98]
     with pytest.raises(ValueError,match='distribution_mismatch'):
         logged_action_probabilities(row,policy)
+
+
+def test_logged_canonical_policy_with_zero_trajectory_support_is_unestimable():
+    from ati_shared_sdk.common.ml_offline_rl_evaluation import logged_policy_summary
+    rows=[{'episodeId':day,'step':i,'reward':.001,
+           'observation':{'features':[0.], 'currentPosition':0},
+           'behaviorAction':1,'behaviorActionProbabilities':[.1,.1,.8]}
+          for day in ['a','b'] for i in range(4)]
+    result=logged_policy_summary(rows,lookback=2,choose_action=lambda _:0,behavior_policy={'policyId':'external'})
+    assert result['estimable'] is False
+    assert result['mean'] is result['lower95'] is None
+    assert result['failureCode']=='ZERO_TRAJECTORY_SUPPORT'
+
+
+def test_collection_warmup_has_actual_degenerate_propensity():
+    from ati_shared_sdk.common.ml_offline_rl_evaluation import logged_action_probabilities
+    policy={'policyId':'CAUSAL_EPSILON_TREND_POSITION_V1','collectionWarmupBars':3,
+            'trendFeatureIndex':0,'deadband':.0001,'explorationProbability':.3,
+            'explorationProtocol':'EPSILON_UNIFORM_ALL_ACTIONS'}
+    row={'step':1,'behaviorAction':0,'observation':{'features':[.1]},'behaviorActionProbabilities':[0.,1.,0.]}
+    assert logged_action_probabilities(row,policy).tolist()==[0.,1.,0.]
+    row['behaviorActionProbabilities']=[.1,.8,.1]
+    with pytest.raises(ValueError,match='distribution_mismatch'):
+        logged_action_probabilities(row,policy)

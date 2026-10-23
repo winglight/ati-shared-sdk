@@ -583,6 +583,9 @@ async def replay_history_batch(
             raise ValueError(
                 "Workflow did not produce vectorized signal rows for the requested backtest."
             )
+        if getattr(self, "_step_signal_provider", None) is not None:
+            raw_signal = self._step_signal_provider(dict(bar),
+                self._step_snapshot(bar, position, cash, point_value, session, pending_order))
         if isinstance(raw_signal, Mapping):
             state.emitted_signal_count += 1
             signal_time = self._signal_timestamp_value(raw_signal)
@@ -1203,6 +1206,9 @@ async def replay_history_batch(
             )
             equity_peak = self._record_terminal_equity(state, bar, cash, equity_peak)
             await self._persist_pending_trades(run_id)
+        if getattr(self, "_step_observer", None) is not None:
+            self._step_observer(dict(bar), self._step_snapshot(
+                bar, position, cash, point_value, session, pending_order))
         state.summary.processed_bars = session.processed_bars + index + 1
         state.summary.current_bar_time = current_time
         update_replay_progress(state, batch_processed=index + 1, batch_total=len(bars),

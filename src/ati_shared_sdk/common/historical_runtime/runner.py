@@ -30,7 +30,7 @@ from ..workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
     """Same policy core as prepared replay, with bounded input and real progress."""
     def __init__(self, *, run_id, workflow, execution, start, end, signals=None, signal_provider=None,
-                 progress=None, cancellation=None):
+                 progress=None, cancellation=None, step_signal_provider=None, step_observer=None):
         workflow = StrategyStudioWorkflowDefinition.model_validate(workflow)
         if getattr(workflow.workflow_config, 'evaluation_mode', None) not in {None, 'vectorized'}:
             raise ValueError('standalone_stateful_bar_context_not_supported')
@@ -38,6 +38,10 @@ class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
         self.orders, self.orders_by_source = [], {}
         self._supplied_signals = None
         self.signal_provider = signal_provider
+        self._step_signal_provider = step_signal_provider
+        self._step_observer = step_observer
+        self._step_trade_cursor = 0
+        self._step_commission = self._step_closed_quantity = 0.
         if signals is not None:
             self._supplied_signals = defaultdict(list)
             for signal in signals:
@@ -74,6 +78,27 @@ class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
         super().__init__(request,workflow,policies,state,cancellation)
         self._historical_observer = HistoricalReplayAudit(start=start,end=end,timeframe=request.timeframe)
         self._historical_observer.run_identity={'runId':run_id,'workflowId':workflow.workflow_id}
+
+    def _step_snapshot(self, bar, position, cash, point_value, session, pending=None):
+        from ..prop_evaluation import historical_position_equity_observation
+        equity = cash
+        if position is not None:
+            equity, _ = historical_position_equity_observation(cash=cash,
+                entry_price=position.entry_price,side=position.side,quantity=position.quantity,
+                point_value=point_value,bar=bar)
+        for trade in self.state.trades[self._step_trade_cursor:]:
+            self._step_commission += float(trade.commission or 0)
+            self._step_closed_quantity += float(trade.quantity)
+        self._step_trade_cursor = len(self.state.trades)
+        return {"cash":cash,"equity":equity,"pointValue":point_value,
+            "position":None if position is None else {
+                "side":position.side,"quantity":position.quantity,"entryPrice":position.entry_price,
+                "entryTime":position.entry_time,"stopLoss":position.stop_loss,
+                "takeProfit":position.take_profit,"entryBarIndex":position.entry_bar_index},
+            "pendingEntry":pending is not None,"dailyEntryCounts":dict(session.risk_trade_count_by_day),
+            "tradeCount":len(self.state.trades),
+            "commission":self._step_commission,
+            "closedQuantity":self._step_closed_quantity}
 
     def _backtest_fill_commissions(self, execution, symbol, quantity, **kwargs):
         entry,exit_fill=super()._backtest_fill_commissions(execution,symbol,quantity,**kwargs)
