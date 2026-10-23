@@ -56,3 +56,27 @@ def test_changed_calendar_is_rejected_before_replay():
     with pytest.raises(ValueError,match='calendar_hash_mismatch'):
         asyncio.run(collect_episodes(bars,columns={'trend_slope_24':[.001]*len(bars)},
             feature_names=['trend_slope_24'],calendar=calendar,adapter=adapter))
+
+
+@pytest.mark.parametrize('kind',['CANDIDATE','FLAT','LONG','TREND','H1_LOW_VOL_TREND','H2_OPEN_HOUR_TREND'])
+def test_economic_policies_have_same_capital_no_prefix_orders_and_real_receipts(kind):
+    from ati_shared_sdk.common.ml_economic_comparison import summarize_economics
+    bars,calendar,adapter=market()
+    evaluation={'mode':'DETERMINISTIC_ECONOMIC','kind':kind,'episodeIds':{'2025-01-07','2025-01-08'},'trainVolatilityMedian':.5}
+    if kind=='CANDIDATE':
+        evaluation['candidate']={'implementation':'LINEAR_DISCRETE_IQL_V1',
+            'normalization':{'mean':[0.]*44,'scale':[1.]*44},
+            'policy':{'weights':[[0.]*44 for _ in range(3)],'bias':[0.,0.,1.]}}
+    rows,proof=asyncio.run(collect_episodes(bars,columns={
+        'trend_slope_24':[.001]*len(bars),'atr_percentile_60':[.4]*len(bars)},
+        feature_names=['trend_slope_24','atr_percentile_60'],calendar=calendar,adapter=adapter,evaluation=evaluation))
+    assert all(r['behaviorAction']==0 for r in rows if r['episodeId']=='2025-01-06')
+    selected=[r for r in rows if r['episodeId'] in evaluation['episodeIds']]
+    assert selected[0]['executionOutcome']['equityBeforeUsd']==100000
+    assert all(r['executionOutcome']['positionAfter']==0 for r in selected if r['terminal'])
+    result=summarize_economics(selected,initial_cash=100000)
+    assert result['netPnlUsd']==pytest.approx(proof['tradeMetrics']['totalPnl'])
+    if kind=='FLAT':assert result['commissionUsd']==result['netPnlUsd']==0
+    else:assert result['commissionUsd']>0
+    if kind=='H2_OPEN_HOUR_TREND':
+        assert all(r['behaviorAction']==0 for r in selected if r['decisionTime'][11:16]>'15:30')

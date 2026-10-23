@@ -114,6 +114,7 @@ def logging_policy_contract(adapter, feature_names):
 
 async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, progress=None, evaluation=None):
     """Stream source bars once; all state/fill/account changes belong to the SDK runner."""
+    from .ml_offline_rl_evaluation import deployed_policy_probabilities
     adapter = CanonicalRlExecution.model_validate(adapter)
     contract = adapter.model_dump(mode='json'); contract_hash = digest(contract)
     if digest(calendar) != adapter.calendarHash:
@@ -130,7 +131,8 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
     mixture = EpisodeMixtureLogger(logging_contract) if adapter.loggingPolicy == "EPISODE_POLICY_MIXTURE" else None
     frozen_logger = None
     evaluation_history = {}
-    if evaluation is not None:
+    deterministic = evaluation is not None and evaluation.get('mode') == 'DETERMINISTIC_ECONOMIC'
+    if evaluation is not None and not deterministic:
         from .ml_rl_logging import FrozenCandidateLogger, candidate_fingerprint
         from .ml_offline_rl_evaluation import deployed_policy_probabilities
         if evaluation['policy']['candidateFingerprint'] != candidate_fingerprint(evaluation['candidate']):
@@ -202,6 +204,29 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
                 target_action = int(np.argmax(deployed_policy_probabilities(evaluation['candidate'], values)[0]))-1
             probabilities, action, posterior = frozen_logger.step(episode, step,
                 float(feature[feature_names.index('trend_slope_24')]), target_action)
+        if deterministic:
+            # Same source warmup, zero orders before eligible development dates.
+            kind = evaluation['kind']
+            if kind not in {'CANDIDATE','FLAT','LONG','TREND','H1_LOW_VOL_TREND','H2_OPEN_HOUR_TREND'}:
+                raise ValueError('canonical_economic_policy_invalid')
+            history = evaluation_history.setdefault(episode, [])
+            history.append([float(v) for v in feature]+state+[side])
+            action = 0
+            if episode in evaluation['episodeIds'] and step >= adapter.observationLookbackBars-1:
+                slope = float(feature[feature_names.index('trend_slope_24')])
+                action = 1 if slope > adapter.deadband else -1 if slope < -adapter.deadband else 0
+                if kind == 'CANDIDATE':
+                    import numpy as np
+                    values = np.asarray([[v for item in history[-adapter.observationLookbackBars:] for v in item]])
+                    action = int(np.argmax(deployed_policy_probabilities(evaluation['candidate'], values)[0]))-1
+                elif kind == 'FLAT': action = 0
+                elif kind == 'LONG': action = 1
+                elif kind == 'H1_LOW_VOL_TREND':
+                    if float(feature[feature_names.index('atr_percentile_60')]) > evaluation['trainVolatilityMedian']: action = 0
+                elif kind == 'H2_OPEN_HOUR_TREND':
+                    if (available-opens[day]).total_seconds() > 3600: action = 0
+            probabilities = [float(action == a) for a in (-1,0,1)]
+            posterior = None
         row={'episodeId':episode,'sessionId':episode,'step':step,'decisionTime':available.isoformat(),
              'observationAvailableAt':available.isoformat(),'featureAvailableAt':available.isoformat(),
              'observation':{'features':[float(v) for v in feature]+state,'currentPosition':side,
