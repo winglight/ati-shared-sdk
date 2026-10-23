@@ -485,6 +485,18 @@ class HistoricalMarketDataPipeline:
         self._preparation_lock = asyncio.Lock()
         self._active_preparations: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
 
+    def _finish_preparation(self, key: tuple[Any, ...], task: asyncio.Task[dict[str, Any]]) -> None:
+        # Done callbacks run synchronously on the same event loop as prepare's
+        # lock-protected map updates. No await may separate the identity check
+        # from removal: a completed generation must never remove its successor.
+        if self._active_preparations.get(key) is task:
+            self._active_preparations.pop(key, None)
+        # Every waiter may have gone away before this task failed. Retrieving
+        # its exception prevents an unobserved-task warning without changing
+        # the result/exception that any remaining waiter receives.
+        if not task.cancelled():
+            task.exception()
+
     async def revalidate_no_overnight_calendar(self, request: Any) -> None:
         """Authenticate supplied locators against the source service before dispatch.
 
@@ -727,6 +739,7 @@ class HistoricalMarketDataPipeline:
                 )
                 task.preparation_progress = progress
                 self._active_preparations[key] = task
+                task.add_done_callback(lambda completed: self._finish_preparation(key, completed))
         try:
             manifest = await observe_preparation(task, task.preparation_progress, owner_id=owner_id, shared=shared)
         finally:
