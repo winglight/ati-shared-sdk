@@ -560,6 +560,8 @@ class GlobalRiskSettingsResponse(BaseModel):
 
     broker_account_id: str | None = None
     settings: GlobalRiskSettingsPayload
+    defaults: GlobalRiskSettingsPayload | None = None
+    defaultsVersion: str | None = None
 
 
 class AccountRiskIdentityDiagnostics(BaseModel):
@@ -657,11 +659,11 @@ class GlobalRiskHaltDiagnosticsResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    settings_status: str | None = None
-    evaluation_status: str | None = None
-    settings_problem: dict[str, Any] | None = None
     riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
+    settings_status: str | None = None
+    evaluation_status: str | None = None
+    settings_problem: Mapping[str, Any] | None = None
     daily_halt: bool
     halt_active: bool | None = None
     halt_scope: str | None = None
@@ -1422,4 +1424,3 @@ class RiskServiceClient:
                 normalised_rules[str(key)] = entry
             result["rules"] = normalised_rules
         return result
-
