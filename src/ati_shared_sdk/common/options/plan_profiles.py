@@ -46,3 +46,19 @@ def configure_exit_profile(policy, identity):
     else:
         result.update(trailing_enabled=False,trailing_activation_profit=None,trailing_distance=None,rule=None,profit_gate=None)
     return result
+
+
+def execution_algorithm(spec):
+    """Inspect original identities; historical empty plans remain readable."""
+    value=spec.model_dump(mode='json') if hasattr(spec,'model_dump') else spec
+    pins=[p for p in value.get('template_pins',[]) if p.get('kind') in {'PRICING','TIMING','EXIT'}]
+    profile=value.get('plan_profile')
+    selected=bool(pins) and (profile is None or profile_pin(profile) in pins)
+    return dict(profile=profile,pins=pins,selected=selected,custom=not selected,
+        label=' / '.join(p['template_id'].removeprefix('local-release:') for p in pins) if selected else 'UNSELECTED')
+
+
+def require_execution_algorithm(spec):
+    from .errors import require
+    require(execution_algorithm(spec)['selected'],'ALGORITHM_SELECTION_REQUIRED',
+        'Select and adopt an explicit pricing, timing or exit algorithm before reviewing, confirming or enabling a trade plan.')
