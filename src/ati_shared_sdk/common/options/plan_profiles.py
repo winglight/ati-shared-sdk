@@ -1,5 +1,6 @@
 """Versioned Local release policies, separate from signed user templates."""
 from .canonical import digest
+from copy import deepcopy
 
 PLAN_PROFILES = {
     'T08': dict(name='确认利润后保本与分段',kind='EXIT',algorithm='option-exit-1.0.0',
@@ -29,3 +30,19 @@ def profile_pin(identity):
 def is_release_pin(pin):
     identity=pin.get('template_id','').removeprefix('local-release:')
     return identity in PLAN_PROFILES and pin == profile_pin(identity)
+
+
+def configure_exit_profile(policy, identity):
+    """The same release exit configuration for quote and conditional drafts."""
+    from .canonical import decimal_value
+    from .errors import require
+    require(identity in {'T07','T09'},'EXIT_PROFILE_INVALID','Select a supported quote-independent exit profile.')
+    result=deepcopy(policy)
+    if identity=='T07':
+        require(result.get('trailing_distance') is not None and decimal_value(result['trailing_distance'])>0
+            and result.get('trailing_activation_profit') is not None,'TRAILING_TERMS_REQUIRED',
+            'Set an explicit trailing distance and activation profit in execution preferences.')
+        result.update(trailing_enabled=True,rule=None)
+    else:
+        result.update(trailing_enabled=False,trailing_activation_profit=None,trailing_distance=None,rule=None,profit_gate=None)
+    return result
