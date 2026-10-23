@@ -55,6 +55,8 @@ class CanonicalRlExecution(BaseModel):
     explorationProbability: float = Field(default=.3, gt=0, lt=1)
     deadband: float = Field(default=.0001, gt=0, lt=1)
     observationLookbackBars: int = Field(default=16, ge=1, le=64)
+    loggingPolicy: Literal["STEP_EPSILON_TREND", "EPISODE_POLICY_MIXTURE"] = "STEP_EPSILON_TREND"
+    episodeExplorationProbability: float = Field(default=.04, gt=0, lt=1)
 
     @model_validator(mode="after")
     def executable(self):
@@ -94,6 +96,22 @@ def execution_reward(outcome, weights, contract):
     return reward, components
 
 
+def logging_policy_contract(adapter, feature_names):
+    from .ml_rl_logging import POLICY_ID
+    result = {"policyId":"CAUSAL_EPSILON_TREND_POSITION_V1",
+        "source":"SEEDED_STOCHASTIC_RESEARCH_POLICY", "actionSpace":[-1,0,1],
+        "orderAuthority":"NONE", "trendFeature":"trend_slope_24",
+        "trendFeatureIndex":list(feature_names).index("trend_slope_24"),
+        "deadband":adapter.deadband,"explorationProbability":adapter.explorationProbability,
+        "explorationProtocol":"EPSILON_UNIFORM_ALL_ACTIONS", "seed":adapter.behaviorSeed,
+        "collectionWarmupBars":adapter.observationLookbackBars-1}
+    if adapter.loggingPolicy == "EPISODE_POLICY_MIXTURE":
+        result.update(policyId=POLICY_ID, explorationProtocol="EPISODE_COMPONENT_BAYES_CONDITIONAL_WITH_STEP_POSITIVITY",
+            episodeExplorationProbability=adapter.episodeExplorationProbability,
+            components=["CAUSAL_TREND","ALWAYS_SHORT","ALWAYS_FLAT","ALWAYS_LONG"])
+    return result
+
+
 async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, progress=None):
     """Stream source bars once; all state/fill/account changes belong to the SDK runner."""
     adapter = CanonicalRlExecution.model_validate(adapter)
@@ -107,6 +125,9 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
     capital = float(adapter.execution['initialCash'])
     rows=[]; previous=None; ordinal=-1; session_steps={}
     terminal_pending=False
+    logging_contract = logging_policy_contract(adapter, feature_names)
+    from .ml_rl_logging import EpisodeMixtureLogger
+    mixture = EpisodeMixtureLogger(logging_contract) if adapter.loggingPolicy == "EPISODE_POLICY_MIXTURE" else None
     def signed(snapshot):
         p=snapshot['position']
         quantity=0. if p is None else float(p['quantity'])*(1 if p['side']=='LONG' else -1)
@@ -157,11 +178,17 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
         for target,prob in zip((-1,0,1),probabilities,strict=True):
             cumulative+=prob
             if uniform<cumulative:action=target;break
+        posterior = None
+        if mixture is not None:
+            probabilities, action, posterior = mixture.step(episode, step,
+                float(feature[feature_names.index('trend_slope_24')]))
         row={'episodeId':episode,'sessionId':episode,'step':step,'decisionTime':available.isoformat(),
              'observationAvailableAt':available.isoformat(),'featureAvailableAt':available.isoformat(),
              'observation':{'features':[float(v) for v in feature]+state,'currentPosition':side,
                             'missingMask':[False]*(len(feature)+len(state))},
              'behaviorAction':action,'behaviorActionProbabilities':probabilities}
+        if posterior is not None:
+            row['behaviorPolicyState'] = posterior
         previous=(row,snapshot,price)
         if action==side:return None
         signal_action='BUY' if action==1 else 'SELL' if action==-1 else 'EXIT_LONG' if side==1 else 'EXIT_SHORT'
