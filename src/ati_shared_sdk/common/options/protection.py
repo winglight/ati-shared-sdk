@@ -34,12 +34,14 @@ class ProtectionCommand(EvidenceModel):
 
 
 class ProtectionTighten(ProtectionCommand):
+    price_revision: bool = False
     exit_policy: OptionExitPolicy | None = None
 
     @model_serializer(mode="wrap")
     def preserve_wire(self, handler):
         wire = handler(self)
         if self.exit_policy is None: wire.pop("exit_policy", None)
+        if not self.price_revision: wire.pop("price_revision", None)
         return wire
 
     new_stop_value: str

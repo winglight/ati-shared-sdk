@@ -170,3 +170,43 @@ def amend_exit_policy(old, new, state):
             require(D(new.rule.underlying_stop) >= checkpoint if old.rule.underlying_direction == 'UP' else D(new.rule.underlying_stop) <= checkpoint,
                     'STOP_LOOSENING_FORBIDDEN', 'Underlying stop may only tighten.')
     return new
+
+
+def revise_exit_prices(confirmed, old, new, state):
+    """Explicit price revision within the original confirmed risk envelope.
+
+    This does not expand account risk, change algorithms, reset a trail, or
+    rewrite entry costs. Tighten remains a separate, monotone operation.
+    """
+    before, after = old.model_dump(mode="json"), new.model_dump(mode="json")
+    for key in ("initial_stop_value", "take_profit_value", "rule"):
+        before.pop(key, None); after.pop(key, None)
+    require(before == after, "EXIT_OBJECT_CHANGED", "Price revision cannot change the execution policy.")
+    require(D(new.initial_stop_value) >= D(confirmed.initial_stop_value),
+            "CONFIRMED_RISK_FLOOR", "The stop cannot exceed the original confirmed risk envelope.")
+    if old.trailing_enabled:
+        require(D(new.initial_stop_value) >= state.effective_stop,
+                "TRAIL_CHECKPOINT_PROTECTED", "An active trailing checkpoint cannot be reset.")
+    require((old.take_profit_value is None) == (new.take_profit_value is None),
+            "EXIT_OBJECT_CHANGED", "Price revision cannot enable or remove take-profit.")
+    require(bool(old.rule) == bool(new.rule), "EXIT_OBJECT_CHANGED", "Protection object cannot change.")
+    if old.rule and new.rule:
+        old_rule, new_rule = old.rule.model_dump(mode="json"), new.rule.model_dump(mode="json")
+        old_legs = {leg.leg_id: leg for leg in old.rule.leg_prices}
+        approved = {leg.leg_id: leg for leg in confirmed.rule.leg_prices} if confirmed.rule else {}
+        old_rule.pop("leg_prices", None); new_rule.pop("leg_prices", None)
+        require(old_rule == new_rule and set(old_legs) == {leg.leg_id for leg in new.rule.leg_prices},
+                "EXIT_OBJECT_CHANGED", "Price revision must retain the rule and fixed legs.")
+        for leg in new.rule.leg_prices:
+            prior, floor = old_legs[leg.leg_id], approved.get(leg.leg_id)
+            require(floor is not None and leg.entry == prior.entry, "EXIT_OBJECT_CHANGED", "Leg entry is frozen.")
+            long = D(prior.take_profit) > D(prior.entry)
+            require((D(leg.take_profit) > D(leg.entry)) == long,
+                    "EXIT_OBJECT_CHANGED", "Take-profit must retain the fixed leg direction.")
+            require(D(leg.stop) >= D(floor.stop) if long else D(leg.stop) <= D(floor.stop),
+                    "CONFIRMED_RISK_FLOOR", "Leg stop cannot exceed its original confirmed risk envelope.")
+            if old.rule.mode == "trailLeg":
+                checkpoint = state.leg_stops.get(leg.leg_id, D(prior.stop))
+                require(D(leg.stop) >= checkpoint if long else D(leg.stop) <= checkpoint,
+                        "TRAIL_CHECKPOINT_PROTECTED", "A trailing leg checkpoint cannot be reset.")
+    return new
