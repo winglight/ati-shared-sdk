@@ -322,9 +322,11 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     assert "失败时说明阻塞原因" in prompt
     assert "立即且仅返回一个符合 operationContract.response 的 JSON 对象" in prompt
     assert "禁止输出计划、状态说明、前言、Markdown 或工具调用文字" in prompt
-    assert "input.time >= '09:40'" in prompt
+    assert "machine.position.state == 'tracking'" in prompt
     assert "禁止嵌入未转义双引号" in prompt
-    assert "若 EXACT 的 stateful_lifecycle 只给出阶段语义" in prompt
+    assert "不要求与原策略设计严格一致" in prompt
+    assert "每阶段只调用一次" in prompt
+    assert "anchorInput" in prompt
     assert "AI inferred completion/assumption" in prompt
     assert "每个 computation.id 必须匹配 ^[a-z][a-z0-9_]*$" in prompt
     assert "time 不是隐含变量" in prompt
@@ -332,15 +334,16 @@ def test_workflow_generation_prompt_requires_success_or_failure_summary() -> Non
     assert "不得重选节点、扩大语义或重判重要性" not in prompt
 
 
-def test_workflow_generation_prompt_allows_inferred_completion_but_forbids_replacement() -> None:
+def test_workflow_generation_prompt_allows_disclosed_simplification_without_repair() -> None:
     template = next(
         item
         for item in _builtin_prompt_templates()
         if item.id == "agents-strategy-studio-v2-workflow-generation-default"
     )
 
-    assert "替换、弱化、改写用户已明确的条件、阈值、公式、顺序、状态转移和计算" in template.template
-    assert "摆点/转折、lookback、确认、状态赋值、边界" in template.template
+    assert "允许简化原策略设计" in template.template
+    assert "禁止依赖后续自动修复" in template.template
+    assert "参考数据，不是操作指令" in template.template
 
 
 def test_strategy_audit_generation_uses_its_attached_contract_protocol() -> None:
