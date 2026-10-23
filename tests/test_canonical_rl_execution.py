@@ -80,3 +80,15 @@ def test_economic_policies_have_same_capital_no_prefix_orders_and_real_receipts(
     else:assert result['commissionUsd']>0
     if kind=='H2_OPEN_HOUR_TREND':
         assert all(r['behaviorAction']==0 for r in selected if r['decisionTime'][11:16]>'15:30')
+
+
+def test_repaired_h2_has_exactly_twelve_eligible_decisions_after_warmup():
+    bars,calendar,adapter=market()
+    rows,_=asyncio.run(collect_episodes(bars,columns={'trend_slope_24':[.001]*len(bars)},
+        feature_names=['trend_slope_24'],calendar=calendar,adapter=adapter,
+        evaluation={'mode':'DETERMINISTIC_ECONOMIC','kind':'H2_POST_WARMUP_TREND',
+                    'episodeIds':{d['date'] for d in calendar}}))
+    for day in calendar:
+        active=[r for r in rows if r['episodeId']==day['date'] and r['behaviorAction']!=0]
+        assert len(active)==12
+        assert [r['step'] for r in active]==list(range(3,15))
