@@ -366,6 +366,9 @@ class ProtectionReplacementReceipt(EvidenceModel):
         return self
 
 
+from .unaccepted_close import UnacceptedCloseProof
+
+
 class ProtectionDetails(EvidenceModel):
     session: ProtectionSession
     spec: OptionExecutionSpec
@@ -390,6 +393,7 @@ class ProtectionDetails(EvidenceModel):
     overnight_review: dict | None = None
     overnight_approval: dict | None = None
     close_authorization: ProtectionCloseAuthorization | None = None
+    unaccepted_close_proof: UnacceptedCloseProof | None = None
     entry_authorization: ProtectionEntryAuthorization | None = None
     terminal_receipt: ProtectionTerminalReceipt | None = None
     never_sent_cancellation: OptionUnsentCancellation | None = None
@@ -410,6 +414,11 @@ class ProtectionDetails(EvidenceModel):
                 and utc_datetime(proof.canceled_at)>=utc_datetime(proof.original.expires_at)
                 and not any(leg.signed_contracts for leg in self.session.actual_legs),
                 'UNSENT_CANCELLATION_INVALID','Never-sent closure must bind the exact flat expired original PAPER entry.')
+        if self.unaccepted_close_proof is not None:
+            group = self.unaccepted_close_proof.original.order_group
+            require((group.execution_target, group.protection_session_id, group.round_id, group.plan_hash, group.basket_id) ==
+                (self.session.execution_target, self.session.protection_session_id, self.session.round_id,
+                 self.session.plan_hash, self.spec.basket_id), 'UNACCEPTED_CLOSE_INVALID', 'Absence proof belongs to another position.')
         return self
 
     @model_serializer(mode="wrap")
@@ -423,6 +432,8 @@ class ProtectionDetails(EvidenceModel):
             wire.pop("terminal_receipt", None)
         if self.never_sent_cancellation is None:
             wire.pop('never_sent_cancellation', None)
+        if self.unaccepted_close_proof is None:
+            wire.pop('unaccepted_close_proof', None)
         if self.replacement_receipt is None:
             wire.pop("replacement_receipt", None)
         if self.recovery is None:

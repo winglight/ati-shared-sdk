@@ -76,6 +76,29 @@ class OptionsReadClientMixin:
         except (ValidationError, OptionDomainError) as exc:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid current context.", status=502) from exc
 
+    async def recover_option_context(self, request):
+        from ..options.connection_recovery import OptionConnectionRecovery, OptionConnectionRecoveryReceipt
+        request = OptionConnectionRecovery.model_validate(request.model_dump(mode='json'))
+        result = OptionConnectionRecoveryReceipt.model_validate(await self._options_http(
+            '/context/recovery', request.model_dump(mode='json')))
+        if (result.original, result.current) != (request.original, request.current):
+            raise OptionDomainError('RECOVERY_CONTEXT_INVALID', 'Runner recovered another account context.')
+        return result
+
+    async def option_recovery_context(self, scope):
+        from ..options.connection_recovery import OptionConnectionRecoveryReceipt
+        from ..options.account_evidence import account_key
+        result = await self._options_http('/context/recovery/read', dataclass_to_payload(scope))
+        recovery = result.get('recovery')
+        if recovery is None:
+            return None
+        receipt = OptionConnectionRecoveryReceipt.model_validate(recovery)
+        target = receipt.original
+        if (scope.execution_target, scope.account, scope.profile_id, scope.expected_generation, scope.environment) != (
+                account_key(target), target.account_id, target.profile_id, target.expected_generation, target.environment.lower()):
+            raise OptionDomainError('RECOVERY_CONTEXT_INVALID', 'Runner returned another recovery scope.')
+        return receipt
+
     async def qualify_cash_stock(self, request):
         from ..options.cash_exposure import CashQualificationRequest, CashInstrumentEvidence
         request = CashQualificationRequest.model_validate(request.model_dump(mode="json"))

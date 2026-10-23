@@ -147,6 +147,8 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
 
 
 def assess_entry(request, account, market, calendar, policy, *, now, model=None, underlying=None, closed_bars=None):
+    require(account.observation.recovery_context is None and market.recovery_context is None,
+        'RECOVERY_REDUCE_ONLY', 'A recovered historical scope is limited to existing-position reductions.')
     spec, target = request.spec, request.context
     if spec.valuation_scenario and spec.valuation_scenario.opinion_enabled:
         require(now < utc_datetime(spec.valuation_scenario.target_at), 'TARGET_EXPIRED', 'The fixed opinion target has expired; reconfirm a new plan.')

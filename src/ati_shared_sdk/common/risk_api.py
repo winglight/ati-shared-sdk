@@ -609,9 +609,9 @@ class GlobalRiskHaltClearResponse(BaseModel):
 class GlobalRiskHaltThresholds(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    max_drawdown_ratio: float
-    max_loss_streak_trades: int
-    consecutive_loss_days_threshold: int
+    max_drawdown_ratio: float | None
+    max_loss_streak_trades: int | None
+    consecutive_loss_days_threshold: int | None
     daily_max_loss: float | None = None
     single_trade_max_loss: float | None = None
 
@@ -633,10 +633,10 @@ class GlobalRiskHaltMetrics(BaseModel):
 class GlobalRiskHaltTriggers(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    drawdown: bool
-    loss_streak_trades: bool
+    drawdown: bool | None
+    loss_streak_trades: bool | None
     daily_max_loss: bool | None = None
-    loss_streak_days: bool
+    loss_streak_days: bool | None
 
 
 class GlobalRiskHaltSnapshot(BaseModel):
@@ -657,6 +657,9 @@ class GlobalRiskHaltDiagnosticsResponse(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    settings_status: str | None = None
+    evaluation_status: str | None = None
+    settings_problem: dict[str, Any] | None = None
     riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
     daily_halt: bool
@@ -1419,3 +1422,4 @@ class RiskServiceClient:
                 normalised_rules[str(key)] = entry
             result["rules"] = normalised_rules
         return result
+

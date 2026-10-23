@@ -253,6 +253,14 @@ class OptionOrdersClient(OptionServiceHttpClient):
             'UNSENT_CANCELLATION_INVALID','Orders must prove the original expired command never sent.')
         return proof
 
+    async def prove_unaccepted_close(self, command):
+        from .unaccepted_close import UnacceptedCloseProof
+        proof = UnacceptedCloseProof.model_validate(await self._response(
+            '/internal/options/v1/order-groups/prove-unaccepted-close',
+            command.order_group.execution_target, command.model_dump(mode='json')))
+        require(proof.original == command, 'UNACCEPTED_CLOSE_INVALID', 'Orders proved absence for another command.')
+        return proof
+
     async def sync_events(self, target: ExecutionTarget) -> JournalSyncReceipt:
         request = JournalSyncRequest(context=target, limit=100)
         result = JournalSyncReceipt.model_validate(await self._response(

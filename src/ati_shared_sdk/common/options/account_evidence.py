@@ -351,6 +351,7 @@ class StockInventoryEvidence(EvidenceModel):
 
 class BrokerAccountObservation(EvidenceModel):
     execution_target: ExecutionTarget
+    recovery_context: ExecutionTarget | None = None
     snapshot_id: Identifier
     as_of: str
     received_at: str
@@ -382,6 +383,8 @@ class BrokerAccountObservation(EvidenceModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        if self.recovery_context is None:
+            wire.pop('recovery_context', None)
         if self.advisory_quality_reasons is None:
             wire.pop("advisory_quality_reasons", None)
         if self.position_cost_required:
@@ -410,6 +413,9 @@ class BrokerAccountObservation(EvidenceModel):
     @model_validator(mode="after")
     def validate_evidence(self):
         require(utc_datetime(self.as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Account observation cannot precede broker time.")
+        if self.recovery_context is not None:
+            from .connection_recovery import check_recovery_targets
+            check_recovery_targets(self.execution_target, self.recovery_context)
         if self.stock_inventory is not None:
             require(all(item.instrument_id.startswith(self.execution_target.broker + ':') for item in self.stock_inventory.positions)
                 and self.stock_inventory.provider_id in {None, self.execution_target.broker}

@@ -19,6 +19,12 @@ def tool(name, method, path, description):
 
 
 TOOLS = (
+    tool('funnel', 'GET', '/performance/funnel', 'Read an owned trading-day research-to-execution funnel and evidence packet: distinct combinations, algorithms, stage gaps, no-fill observations and actual PnL. Missing Studio scope or financial evidence stays unknown. No AI invocation or financial mutations.'),
+    tool('execution_issues', 'GET', '/performance/execution-issues', 'Read historical execution faults separately from waits, cleanup and scheduling; inspect implementation and PAPER retest status. Regression success never implies a trading pass.'),
+    tool('record_issue_retest', 'POST', '/performance/execution-issues/retests', 'Record a PAPER issue retest from an owned retained round and current native financial projection. Server derives baseline/recovery/failed/pending status; callers cannot claim a pass. Old trades are historical evidence only. No orders or plan changes.'),
+    tool('save_funnel_scope', 'POST', '/performance/funnel/scopes', 'Record expected research templates and observed Studio selection IDs/hashes/categories for a trading-day analysis scope. Research observations only; not orders, confirmations, fills or performance claims. Preserve source completeness and provenance.'),
+    tool('submit_funnel_analysis', 'POST', '/performance/funnel/analysis', 'Retain external AI hypotheses against the exact current funnel packet hash and owned evidence IDs. Always EXTERNAL_UNVERIFIED; state missing evidence. No trade or parameter changes.'),
+    tool('archive_expired', 'POST', '/baskets/archive-expired', 'Archive owned baskets only after their last native session and completed flat financial reconciliation. Retains all plans, orders and fills; active or uncertain exposure remains visible. Requires archival authorization.'),
     tool('context', 'GET', '/execution-context', 'Read the current selected broker/account/environment/generation. Does not activate or switch accounts.'),
     tool('capabilities', 'GET', '/accounts/current', 'Read current account and adapter capabilities with original evidence clocks.'),
     tool('limits', 'GET', '/accounts/current/limits', 'Read current account-wide limits; mismatched Risk context remains blocked.'),
@@ -44,6 +50,9 @@ TOOLS = (
     tool('workspace', 'GET', '/baskets/{basket_id}/workspace', 'Read owned confirmed-plan workspace observations using its exact plan_id. Retain stale/unknown evidence and original account binding; never prepares, confirms, starts or renews a plan.'),
     tool('market_history', 'GET', '/baskets/{basket_id}/market/history', 'Read one bounded native history page for the exact owned plan_id or draft_version. Preserve the original native binding and account guards. No synthetic bars, contract substitution, account switching, subscription or execution authority.'),
     tool('templates', 'GET', '/proposal-templates', 'Read the supported Local pricing/timing/exit rule templates and exact pins.'),
+    tool('algorithm_options', 'GET', '/baskets/{basket_id}/algorithm-options', 'Read exact available algorithm choices and missing inputs for an owned draft or proposal. Returns an evidence packet, never selects or trades.'),
+    tool('recommend_algorithm', 'POST', '/baskets/{basket_id}/algorithm-recommendation', 'Request configured local AI advice, or submit an external AI candidate_id and rationale against the exact packet_hash/CAS. Only available algorithms accepted. Then explicitly save preferences or adopt the proposal with recommendation_id; advice cannot confirm or trade.'),
+    tool('summarize_funnel', 'POST', '/performance/funnel/summarize', 'Request configured local AI to review the program-generated decision report for an exact period/evidence hash. Stores evidence-linked hypotheses and recommendations only; no trade authority.'),
     tool('installed_templates', 'GET', '/templates/installed', 'List installed Local model templates; no implicit installation.'),
     tool('template', 'GET', '/templates/installed/{template_id}/{version}', 'Read the exact installed template definition before selecting its pinned rules.'),
     tool('install_template', 'POST', '/templates/install', 'Administrator-only installation of an existing JSON template using the established validation.'),
@@ -80,6 +89,7 @@ TOOLS = (
     tool('pending_fees', 'GET', '/baskets/{basket_id}/fees/pending', 'Read unallocated native fee evidence with pagination.'),
     tool('allocate_fee', 'POST', '/baskets/{basket_id}/fees/allocate', 'Allocate an explicitly reviewed native fee using the original evidence and idempotency contract.'),
     tool('control_context', 'GET', '/rounds/{round_id}/control-context', 'Read exact current context/CAS needed by a round control.'),
+    tool('recover_connection', 'POST', '/rounds/{round_id}/recover-connection', 'Restore reads, cancellations and reductions of an owned prepared Alpaca PAPER round through the current same-account connection with exact context/CAS, including an unfilled order retained across reconnect. Preserves original plans, fills and financial scope. Requires explicit repair authorization; never permits old-scope opening or changes the current connection generation.'),
     tool('cancel', 'POST', '/rounds/{round_id}/cancel', 'Financial action: cancel the specified round opening order using current context/CAS. Requires user authorization.'),
     tool('close', 'POST', '/rounds/{round_id}/close', 'Financial action: request the existing independently guarded owned-position close. Requires user authorization.'),
     tool('reprice', 'POST', '/rounds/{round_id}/reprice', 'Financial action: change the exact opening limit through existing cancel/replace controls and risk bounds. Requires user authorization.'),
