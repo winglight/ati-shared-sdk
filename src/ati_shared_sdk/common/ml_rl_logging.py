@@ -85,3 +85,80 @@ def validate_episode_logging(rows, policy):
                     or not np.allclose(row.get('behaviorActionProbabilities', []), probabilities, atol=1e-12, rtol=0)
                     or not np.allclose(row.get('behaviorPolicyState', []), posterior, atol=1e-12, rtol=0)):
                 raise ValueError('offline_rl_episode_mixture_history_or_propensity_mismatch')
+
+
+FROZEN_POLICY_ID = 'FROZEN_CANDIDATE_EPISODE_MIXTURE_V1'
+
+
+def candidate_fingerprint(candidate):
+    import json
+    # Identity includes normalization and all parameters, not a display name.
+    return hashlib.sha256(json.dumps(candidate, sort_keys=True, separators=(',', ':'),
+                                    allow_nan=False).encode()).hexdigest()
+
+
+class FrozenCandidateLogger:
+    """Candidate fixed before collection, exact conditional mixture propensity."""
+    def __init__(self, policy):
+        self.policy = policy
+        mass, delta = policy['candidateEpisodeMass'], policy['explorationProbability']
+        if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                for v in (mass, delta)) or not 0 < mass < 1 or not 0 < delta < 1
+                or not isinstance(policy['seed'], int) or isinstance(policy['seed'], bool)):
+            raise ValueError('offline_rl_frozen_candidate_logger_configuration_invalid')
+        self.prior = np.array([mass, 1-mass], dtype=np.float64)
+        self.state = {}
+
+    def step(self, episode, step, slope, target_action):
+        if target_action not in (-1, 0, 1) or isinstance(target_action, bool):
+            raise ValueError('offline_rl_frozen_candidate_action_invalid')
+        if episode not in self.state:
+            self.state[episode] = (self.prior.copy(),
+                draw(self.prior, uniform(self.policy['seed'], episode+':component')), 0)
+        posterior, component, expected_step = self.state[episode]
+        if step != expected_step:
+            raise ValueError('offline_rl_episode_mixture_step_discontinuity')
+        before = posterior.copy()
+        if step < self.policy['collectionWarmupBars']:
+            probabilities, action = np.array([0., 1., 0.]), 0
+        else:
+            from .ml_offline_rl_evaluation import causal_trend_logging_distribution
+            delta = self.policy['explorationProbability']
+            target = np.full(3, delta/3.)
+            target[target_action+1] += 1-delta
+            distributions = np.vstack([target, causal_trend_logging_distribution(slope,
+                deadband=self.policy['deadband'], exploration=delta)])
+            probabilities = posterior @ distributions
+            action = draw(distributions[component], uniform(self.policy['seed'], f'{episode}:{step}'))-1
+            posterior = posterior * distributions[:, action+1] / probabilities[action+1]
+            posterior /= posterior.sum()
+        self.state[episode] = (posterior, component, step+1)
+        return probabilities.tolist(), action, before.tolist()
+
+
+def validate_candidate_logging(rows, policy, candidate, *, lookback):
+    if (policy.get('policyId') != FROZEN_POLICY_ID
+            or policy.get('candidateFingerprint') != candidate_fingerprint(candidate)
+            or policy.get('collectionWarmupBars') != lookback-1):
+        raise ValueError('offline_rl_frozen_candidate_binding_mismatch')
+    from .ml_offline_rl_evaluation import deployed_policy_probabilities
+    logger = FrozenCandidateLogger(policy)
+    episodes = {}
+    for row in rows:
+        episodes.setdefault(row['episodeId'], []).append(row)
+    for episode, items in episodes.items():
+        ordered = sorted(items, key=lambda r:r['step'])
+        for index, row in enumerate(ordered):
+            if row['step'] != index:
+                raise ValueError('offline_rl_frozen_candidate_episode_incomplete')
+            target = 0
+            if index >= lookback-1:
+                state = [v for r in ordered[index-lookback+1:index+1]
+                         for v in [*r['observation']['features'], r['observation']['currentPosition']]]
+                target = int(np.argmax(deployed_policy_probabilities(candidate, np.asarray([state]))[0]))-1
+            probabilities, action, posterior = logger.step(episode, index,
+                row['observation']['features'][policy['trendFeatureIndex']], target)
+            if (row.get('targetPolicyAction') != target or row['behaviorAction'] != action
+                    or not np.allclose(row.get('behaviorActionProbabilities', []), probabilities, atol=1e-12, rtol=0)
+                    or not np.allclose(row.get('behaviorPolicyState', []), posterior, atol=1e-12, rtol=0)):
+                raise ValueError('offline_rl_frozen_candidate_history_or_propensity_mismatch')
