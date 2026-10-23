@@ -86,6 +86,18 @@ def logged_action_probabilities(row: Mapping, behavior_policy: Mapping) -> np.nd
                 expected = [0.,1.,0.]
         if not np.allclose(raw, expected, atol=1e-12, rtol=0.):
             raise ValueError("offline_rl_logging_distribution_mismatch")
+    from .ml_rl_logging import POLICY_ID, components
+    if behavior_policy.get("policyId") == POLICY_ID:
+        posterior = np.asarray(row.get("behaviorPolicyState"), dtype=np.float64)
+        if (posterior.shape != (4,) or not np.isfinite(posterior).all()
+                or np.any(posterior < 0) or not np.isclose(posterior.sum(), 1., atol=1e-12, rtol=0)):
+            raise ValueError("offline_rl_episode_mixture_posterior_invalid")
+        slope = row['observation']['features'][behavior_policy['trendFeatureIndex']]
+        expected = ([0.,1.,0.] if row['step'] < behavior_policy['collectionWarmupBars'] else
+            posterior @ components(slope, deadband=behavior_policy['deadband'],
+                                   exploration=behavior_policy['explorationProbability']))
+        if not np.allclose(raw, expected, atol=1e-12, rtol=0):
+            raise ValueError("offline_rl_logging_distribution_mismatch")
     probabilities = np.asarray(raw, dtype=np.float64)
     if behavior_policy.get("policyId") == "CAUSAL_TREND_POSITION_V1" and probabilities[action + 1] != 1.:
         raise ValueError("offline_rl_deterministic_logger_probability_mismatch")
@@ -176,24 +188,31 @@ def logged_policy_summary(rows, *, lookback, choose_action, behavior_policy, dis
     """
     episodes={}
     for row in rows:episodes.setdefault(row['episodeId'],[]).append(row)
-    totals=[];weights=[]
+    totals=[];targets=[];behaviors=[];actions=[];identifiers=[]
+    from .ml_rl_logging import validate_episode_logging
+    validate_episode_logging(rows, behavior_policy)
     for episode in episodes.values():
         ordered=sorted(episode,key=lambda r:r['step'])
         if len(ordered)<lookback:continue
-        total=0.;weight=1.
+        total=0.
         for i in range(lookback-1,len(ordered)):
             state=[float(v) for r in ordered[i-lookback+1:i+1]
                    for v in [*r['observation']['features'],r['observation']['currentPosition']]]
             action=choose_action(state)
             if action not in (-1,0,1):raise ValueError('offline_rl_evaluation_action_invalid')
-            row=ordered[i];prop=logged_action_probabilities(row,behavior_policy)[row['behaviorAction']+1]
-            weight*=float(action==row['behaviorAction'])/float(prop)
+            row=ordered[i]
+            targets.append([float(action==a) for a in (-1,0,1)])
+            behaviors.append(logged_action_probabilities(row,behavior_policy))
+            actions.append(row['behaviorAction']);identifiers.append(row['episodeId'])
             total+=discount**(i-lookback+1)*float(row['reward'])
-        totals.append(total);weights.append(weight)
+        totals.append(total)
     if len(totals)<2:raise ValueError('offline_rl_evaluation_episodes_insufficient')
-    values=np.asarray(totals);w=np.asarray(weights)
+    importance=trajectory_importance(target_probabilities=targets, behavior_probabilities=behaviors,
+        actions=actions,episode_ids=identifiers)
+    values=np.asarray(totals);w=importance['weights']
     protocol={'schemaVersion':'ml-logged-canonical-wis.v1','discount':discount,
-              'source':'SDK_CANONICAL_EXECUTION_RECEIPTS','bootstrapReplicates':500}
+              'source':'SDK_CANONICAL_EXECUTION_RECEIPTS','bootstrapReplicates':500,
+              'supportDiagnostics':importance['diagnostics']}
     empty={'episodes':len(values),'mean':None,'lower95':None,'upper95':None,
            'estimable':False,'failureCode':'ZERO_TRAJECTORY_SUPPORT','protocol':protocol}
     if not np.isfinite(w).all() or w.sum()<=0:return empty
@@ -204,3 +223,77 @@ def logged_policy_summary(rows, *, lookback, choose_action, behavior_policy, dis
         boot.append(float(w[chosen]@values[chosen]/mass))
     return {'episodes':len(values),'mean':mean,'lower95':float(np.quantile(boot,.025)),
             'upper95':float(np.quantile(boot,.975)),'estimable':True,'protocol':protocol}
+
+
+def trajectory_importance(*, target_probabilities, behavior_probabilities, actions, episode_ids):
+    """Exact zero stays zero; common log scaling preserves WIS and Kish ESS.
+
+    A positive path lost through floating-point products is a numerical issue;
+    an action with zero target probability is a mathematical zero. No clipping,
+    smoothing, dropping episodes or policy softening is permitted here.
+    """
+    target = np.asarray(target_probabilities, dtype=np.float64)
+    behavior = np.asarray(behavior_probabilities, dtype=np.float64)
+    a = np.asarray(actions)
+    if (target.ndim != 2 or target.shape[1] != 3 or behavior.shape != target.shape
+            or a.shape != (len(target),) or len(episode_ids) != len(target) or not len(target)
+            or not np.isfinite(target).all() or not np.isfinite(behavior).all()
+            or np.any(target < 0) or np.any(behavior < 0)
+            or not np.allclose(target.sum(axis=1), 1., atol=1e-12, rtol=0)
+            or not np.allclose(behavior.sum(axis=1), 1., atol=1e-12, rtol=0)
+            or not np.isin(a, [-1,0,1]).all() or a.dtype.kind == 'b'):
+        raise ValueError('offline_rl_importance_input_invalid')
+    selected = a.astype(np.int64)+1
+    pi = target[np.arange(len(a)), selected]
+    mu = behavior[np.arange(len(a)), selected]
+    if np.any(mu <= 0):
+        raise ValueError('offline_rl_importance_logged_action_has_zero_propensity')
+    episodes = {}
+    for i, episode in enumerate(episode_ids):
+        episodes.setdefault(episode, []).append(i)
+    logs=[]; prefixes=[]; mismatch_prefixes=[]; lengths=[]; maximum=0.
+    unsupported = np.sum(target*(behavior == 0), axis=1)
+    for indexes in episodes.values():
+        lengths.append(len(indexes))
+        exact_zero = next((j for j,i in enumerate(indexes) if pi[i] == 0), None)
+        prefixes.append(len(indexes) if exact_zero is None else exact_zero)
+        if exact_zero is not None:mismatch_prefixes.append(exact_zero)
+        logs.append(-math.inf if exact_zero is not None else math.fsum(math.log(pi[i])-math.log(mu[i]) for i in indexes))
+        maximum = max(maximum, max(float(pi[i]/mu[i]) for i in indexes))
+    logw=np.asarray(logs); finite=np.isfinite(logw)
+    weights=np.zeros(len(logw), dtype=np.float64)
+    if finite.any():weights[finite]=np.exp(logw[finite]-np.max(logw[finite]))
+    ess=float(weights.sum()**2 / (weights@weights)) if weights.sum() else 0.
+    diagnostics={'schemaVersion':'ml-trajectory-support-diagnostics.v1',
+        'episodes':len(episodes),'eligibleTransitions':len(a),
+        'completeMatchingEpisodes':int(finite.sum()),
+        'exactZeroFromActionMismatchEpisodes':int((~finite).sum()),
+        'positiveWeightsBelowFloatRange':int(np.sum(logw[finite] < math.log(float(np.nextafter(0.,1.))))),
+        'positiveWeightsAboveFloatRange':int(np.sum(logw[finite] > math.log(np.finfo(np.float64).max))),
+        'matchingActionRate':float(np.mean(pi > 0)),
+        'maximumMatchingPrefixSteps':max(prefixes),
+        'firstMismatchHistogram':{str(k):mismatch_prefixes.count(k) for k in sorted(set(mismatch_prefixes))},
+        'episodeLengthHistogram':{str(k):lengths.count(k) for k in sorted(set(lengths))},
+        'maximumStepRatio':maximum,'targetActionSupport':float(np.mean(1.-unsupported)),
+        'effectiveEpisodes':ess,'effectiveEpisodeFraction':ess/len(episodes),
+        'weightComputation':'LOG_SPACE_COMMON_SCALE_NO_CLIPPING',
+        'failureCause':'NO_COMPLETE_MATCHING_TRAJECTORIES' if not finite.any() else None}
+    return {'weights':weights,'logWeights':logw,'diagnostics':diagnostics}
+
+
+def logging_design_control(rows, *, lookback, behavior_policy):
+    """A predeclared causal trend control, never a trained model's admission."""
+    from .ml_rl_logging import validate_episode_logging
+    validate_episode_logging(rows, behavior_policy)
+    eligible=[r for r in rows if r['step'] >= lookback-1]
+    targets=[]
+    for r in eligible:
+        slope=r['observation']['features'][behavior_policy['trendFeatureIndex']]
+        deadband=behavior_policy['deadband']
+        action=1 if slope>deadband else -1 if slope < -deadband else 0
+        targets.append([float(action==a) for a in (-1,0,1)])
+    diagnostic=trajectory_importance(target_probabilities=targets,
+        behavior_probabilities=[logged_action_probabilities(r,behavior_policy) for r in eligible],
+        actions=[r['behaviorAction'] for r in eligible],episode_ids=[r['episodeId'] for r in eligible])['diagnostics']
+    return {'policyId':'PREDECLARED_CAUSAL_TREND_CONTROL','qualifiedLearnedCandidate':False,
+            'purpose':'SAMPLING_DESIGN_POSITIVE_CONTROL_ONLY','trajectoryDiagnostics':diagnostic}
