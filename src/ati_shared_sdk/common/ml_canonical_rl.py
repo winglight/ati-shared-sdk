@@ -112,7 +112,7 @@ def logging_policy_contract(adapter, feature_names):
     return result
 
 
-async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, progress=None):
+async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, progress=None, evaluation=None):
     """Stream source bars once; all state/fill/account changes belong to the SDK runner."""
     adapter = CanonicalRlExecution.model_validate(adapter)
     contract = adapter.model_dump(mode='json'); contract_hash = digest(contract)
@@ -128,6 +128,15 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
     logging_contract = logging_policy_contract(adapter, feature_names)
     from .ml_rl_logging import EpisodeMixtureLogger
     mixture = EpisodeMixtureLogger(logging_contract) if adapter.loggingPolicy == "EPISODE_POLICY_MIXTURE" else None
+    frozen_logger = None
+    evaluation_history = {}
+    if evaluation is not None:
+        from .ml_rl_logging import FrozenCandidateLogger, candidate_fingerprint
+        from .ml_offline_rl_evaluation import deployed_policy_probabilities
+        if evaluation['policy']['candidateFingerprint'] != candidate_fingerprint(evaluation['candidate']):
+            raise ValueError('offline_rl_frozen_candidate_binding_mismatch')
+        frozen_logger = FrozenCandidateLogger(evaluation['policy'])
+        evaluation_dates = frozenset(evaluation['episodeIds'])
     def signed(snapshot):
         p=snapshot['position']
         quantity=0. if p is None else float(p['quantity'])*(1 if p['side']=='LONG' else -1)
@@ -182,11 +191,24 @@ async def collect_episodes(bars, *, columns, feature_names, calendar, adapter, p
         if mixture is not None:
             probabilities, action, posterior = mixture.step(episode, step,
                 float(feature[feature_names.index('trend_slope_24')]))
+        target_action = None
+        if frozen_logger is not None and episode in evaluation_dates:
+            history = evaluation_history.setdefault(episode, [])
+            history.append([float(v) for v in feature]+state+[side])
+            target_action = 0
+            if step >= adapter.observationLookbackBars-1:
+                import numpy as np
+                values = np.asarray([[v for item in history[-adapter.observationLookbackBars:] for v in item]])
+                target_action = int(np.argmax(deployed_policy_probabilities(evaluation['candidate'], values)[0]))-1
+            probabilities, action, posterior = frozen_logger.step(episode, step,
+                float(feature[feature_names.index('trend_slope_24')]), target_action)
         row={'episodeId':episode,'sessionId':episode,'step':step,'decisionTime':available.isoformat(),
              'observationAvailableAt':available.isoformat(),'featureAvailableAt':available.isoformat(),
              'observation':{'features':[float(v) for v in feature]+state,'currentPosition':side,
                             'missingMask':[False]*(len(feature)+len(state))},
              'behaviorAction':action,'behaviorActionProbabilities':probabilities}
+        if target_action is not None:
+            row['targetPolicyAction'] = target_action
         if posterior is not None:
             row['behaviorPolicyState'] = posterior
         previous=(row,snapshot,price)
