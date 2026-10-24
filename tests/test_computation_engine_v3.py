@@ -577,3 +577,36 @@ def test_new_kernel_runs_by_registry_mapping_without_engine_dispatch_changes() -
 
     assert [row["doubled"] for row in result.feature_rows] == [202.0, 204.0, 206.0]
 
+
+
+@pytest.mark.parametrize('tag', ['series<number>', 'series<boolean>', 'series<string>'])
+def test_annotated_single_series_decodes_without_rewriting_config_or_coercing_values(tag):
+    from copy import deepcopy
+    config = {'version': 'computation_transform.v1', 'computations': [{
+        'id': 'echo', 'kind': 'formula',
+        'implementation': {'name': 'feature_formula', 'version': '2.0.0'},
+        'inputs': {'value': {'type': tag, 'ref': 'source.close'}},
+        'parameters': {'expression': 'input.value', 'language': 'feature_formula.v2'},
+        'condition': {'type': 'always'}, 'outputs': {'value': 'echoValue'}}]}
+    original = deepcopy(config)
+    plain = deepcopy(config)
+    plain['computations'][0]['inputs']['value']['type'] = 'series'
+    compiler = ComputationCompiler()
+    annotated_plan, plain_plan = compiler.compile(config), compiler.compile(plain)
+    from dataclasses import replace
+    import ast
+    left, right = annotated_plan.computations[0], plain_plan.computations[0]
+    assert replace(left, formula_tree=None) == replace(right, formula_tree=None)
+    assert ast.dump(left.formula_tree) == ast.dump(right.formula_tree)
+    assert annotated_plan.canonical_config == original and config == original
+    executor = ComputationExecutor()
+    assert executor.execute(annotated_plan, _bars(3), variables={}, node_config=config).feature_rows == executor.execute(plain_plan, _bars(3), variables={}, node_config=plain).feature_rows
+
+
+@pytest.mark.parametrize('tag', ['series<object>', 'series<float>', 'number', 'bar', 'Series<number>'])
+def test_unknown_annotated_reference_types_still_fail(tag):
+    compiler = ComputationCompiler()
+    with pytest.raises(ComputationConfigError) as error:
+        compiler._parse_reference({'type': tag, 'ref': 'source.close'}, path='inputs.value',
+            computation_id='fixture', source_version='computation_transform.v1')
+    assert error.value.code == 'computation_input_type_mismatch'

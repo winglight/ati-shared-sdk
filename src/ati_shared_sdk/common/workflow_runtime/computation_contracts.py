@@ -17,6 +17,11 @@ COMPUTATION_TRANSFORM_V1 = "computation_transform.v1"
 FORMULA_IMPLEMENTATION_NAME = "feature_formula"
 FORMULA_IMPLEMENTATION_VERSION = "2.0.0"
 FORMULA_LANGUAGE_VERSION = FORMULA_COMPUTATION_LANGUAGE_VERSION
+# Catalog element-type annotations describe the same single row series. They
+# do not select another resolver or coerce the underlying values.
+ANNOTATED_SERIES_REFERENCE_TYPES = frozenset({
+    "series<number>", "series<boolean>", "series<string>",
+})
 
 
 @dataclass(frozen=True)
@@ -89,4 +94,5 @@ __all__ = [
     "INDICATOR_PACK_V2",
     "INDICATOR_PACK_V3",
     "TypedReference",
+    "ANNOTATED_SERIES_REFERENCE_TYPES",
 ]

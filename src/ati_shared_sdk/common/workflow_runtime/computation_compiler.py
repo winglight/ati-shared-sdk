@@ -16,6 +16,7 @@ from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels.base import validate_and_materialize_parameters
 
 from .computation_contracts import (
+    ANNOTATED_SERIES_REFERENCE_TYPES,
     FORMULA_IMPLEMENTATION_NAME,
     FORMULA_IMPLEMENTATION_VERSION,
     FORMULA_LANGUAGE_VERSION,
@@ -414,6 +415,8 @@ class ComputationCompiler:
         if not isinstance(value, Mapping):
             raise ComputationConfigError("computation_input_type_mismatch", "Input reference must be an object.", path=path, computation_id=computation_id)
         value_type = str(value.get("type") or "").strip()
+        if value_type in ANNOTATED_SERIES_REFERENCE_TYPES:
+            value_type = "series"
         allowed_fields = {"type", "refs"} if value_type == "seriesList" else {"type", "ref"}
         self._reject_unknown_fields(value, allowed_fields, path=path, computation_id=computation_id)
         refs = value.get("refs") if value_type == "seriesList" else [value.get("ref")]
