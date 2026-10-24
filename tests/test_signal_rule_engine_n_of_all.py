@@ -330,3 +330,45 @@ def test_signal_template_projects_side_specific_dynamic_entry_prices() -> None:
         ("BUY", 101.25),
         ("SELL", 98.75),
     ]
+
+
+@pytest.mark.parametrize('version', ['signal_rule_engine.dsl.v1', 'signal_rule_engine.dsl.v2', DSL_V3_VERSION])
+def test_explicit_feature_namespace_matches_bare_reference_in_validation_and_execution(version):
+    from copy import deepcopy
+    bars = _bars(2)
+    rows = [{**bars[0], 'ready': False}, {**bars[1], 'ready': True}]
+    rule = _rule('ready', 'feature.ready')
+    if version == DSL_V3_VERSION:
+        config = {'version': version, 'direction': 'long_only', 'anchorInput': 'main',
+            'alignment': {'mode': 'exact', 'onMissing': 'unknown'}, 'unknownPolicy': 'no_signal',
+            'featureSets': [{'inputAlias': 'main', 'entryCombine': 'all', 'entryRules': [rule], 'exitRules': []}],
+            'featureSetCombine': {'entry': 'all', 'exit': 'any'}}
+        def evaluate(value):
+            return evaluate_signal_rule_engine_feature_sets_vectorized({'main': rows}, bars, value, symbol='MNQ', timeframe='1m')
+    else:
+        config = {'version': version, 'direction': 'long_only', 'combine': 'all', 'entryRules': [rule], 'exitRules': []}
+        def evaluate(value):
+            return evaluate_signal_rule_engine_vectorized(bars, rows, value, symbol='MNQ', timeframe='1m')
+    before = deepcopy(config)
+    plain = deepcopy(config)
+    (plain['featureSets'][0] if version == DSL_V3_VERSION else plain)['entryRules'][0]['left']['ref'] = 'ready'
+    assert evaluate(config).signals == evaluate(plain).signals
+    assert [s['barIndex'] for s in evaluate(config).signals] == [1]
+    assert config == before
+
+
+def test_exact_legacy_feature_name_wins_over_namespace_resolution():
+    bars = _bars(1)
+    rows = [{**bars[0], 'ready': True, 'feature.ready': False}]
+    config = {'version': DSL_VERSION, 'direction': 'long_only', 'combine': 'all',
+        'entryRules': [_rule('ready', 'feature.ready')], 'exitRules': []}
+    assert not evaluate_signal_rule_engine_vectorized(bars, rows, config, symbol='MNQ', timeframe='1m').signals
+
+
+@pytest.mark.parametrize('ref', ['source.ready', 'input.ready', 'main.ready', 'feature.READY', 'feature.missing'])
+def test_feature_namespace_does_not_guess_missing_fields_or_other_scopes(ref):
+    config = {'version': DSL_VERSION, 'direction': 'long_only', 'combine': 'all',
+        'entryRules': [_rule('ready', ref)], 'exitRules': []}
+    with pytest.raises(SignalRuleEngineDslError) as error:
+        compile_signal_rule_engine_config(config, available_features={'ready'})
+    assert error.value.code == 'signal_rule_dsl_unknown_feature'
