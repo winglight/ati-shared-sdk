@@ -109,6 +109,9 @@ class SourceMarketBarsNode(_RunnerBackedNode):
                 "symbol": {"type": "string"},
                 "timeframe": {"type": "string"},
                 "lookbackBars": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
+                "requireExplicitRuntimeInput": {"type": "boolean"},
+                "requireAvailabilityAtBarEnd": {"type": "boolean"},
+                "requireCausalSourceClocks": {"type": "boolean"},
             },
         },
         uiSchema={"fields": [
@@ -236,6 +239,7 @@ class FeatureIndicatorPackNode(_RunnerBackedNode):
             "required": ["version"],
             "properties": {
                 "version": {"type": "string", "enum": ["indicator_pack.v2", "indicator_pack.v3"]},
+                "preserveSourceAvailability": {"type": "boolean"},
                 "hmaLen": {"type": "integer", "minimum": 1},
                 "rsiLen": {"type": "integer", "minimum": 1},
                 "adxLen": {"type": "integer", "minimum": 1},
@@ -462,6 +466,7 @@ def _computation_transform_schema() -> dict[str, Any]:
         "required": ["version", "computations"],
         "properties": {
             "version": {"type": "string", "const": "computation_transform.v1"},
+            "preserveSourceAvailability": {"type": "boolean"},
             "computations": computations,
         },
     }
@@ -1144,6 +1149,8 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                         "signal_rule_engine.dsl.v3",
                     ],
                 },
+                "entryExecutionGate": {"type": "string", "const": "flat_no_pending.v1"},
+                "requireCausalAvailability": {"type": "boolean"},
                 "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
                 "combine": {"type": "string", "enum": ["all", "any", "n_of_all"]},
                 "minimumMatches": {

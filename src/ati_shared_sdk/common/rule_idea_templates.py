@@ -54,6 +54,10 @@ _TEMPLATES = {
 
 
 def _template(template_id: str, version: str):
+    if template_id == 'rule.first_applied_entry_cycle' and version == '1':
+        return _applied_entry_template()
+    if template_id == 'rule.closed_higher_timeframe' and version == '2':
+        return _closed_context_v2_template()
     if template_id in _FAMILY_TEMPLATES and version == '1':
         return _family_template(template_id)
     if version != '1' or template_id not in _TEMPLATES:
@@ -78,13 +82,20 @@ def rule_idea_template_catalog() -> dict[str, Any]:
         item = _template(key, '1')
         items.append({name: item[name] for name in ('templateId', 'version', 'name', 'templateHash', 'runtimeModel')}
                      | {'status': 'SUPPORTED', 'track': 'RULE'}
+                     | ({'nativeExecutionSupported': True, 'nativeModes': ['backtest', 'simulation'],
+                         'runtimeCapability': 'APPLIED_ENTRY_FEEDBACK_AND_TYPED_POSITION_PENDING'}
+                        if key == 'rule.first_applied_entry_cycle' else {})
                      | ({'status': 'PREVIEW_ONLY_EXPLICIT_SOURCES',
                          'runtimeAdapterSupport': 'EXPLICIT_SOURCE_ENVELOPES_REQUIRED',
                          'preparedHistoricalReplay': 'UNSUPPORTED_MULTI_TIMEFRAME',
                          'nativeExecutionSupported': False, 'requiredInputBindings': ['bars', 'contextBars']}
                         if key == 'rule.closed_higher_timeframe' else {}))
+    native = _closed_context_v2_template()
+    items.append({key: native[key] for key in ('templateId', 'version', 'name', 'templateHash', 'runtimeModel')}
+                 | {'status': 'SUPPORTED', 'track': 'RULE', 'nativeExecutionSupported': True,
+                    'nativeAdapterVersion': 'native-explicit-market-sources.v1'})
     return {'schemaVersion': TEMPLATE_SCHEMA, 'templates': items,
-            'unsupportedFamilies': ['FIRST_TRIGGER_SINGLE_POSITION'],
+            'unsupportedFamilies': [],
             'exitSpecFamilies': ['FIXED_POINTS_EXIT', 'ATR_MULTIPLE_EXIT', 'PRIOR_LOW_REFERENCE_EXIT'],
             'signalOnlyFamilies': ['CLOCK_EVENT', 'SESSION_VWAP', 'CLOSED_HIGHER_TIMEFRAME',
                                    'FIRST_TRIGGER_SIGNAL_CYCLE'],
@@ -94,6 +105,10 @@ def rule_idea_template_catalog() -> dict[str, Any]:
 
 def preview_rule_idea_template(template_id: str, version: str, parameters: dict[str, Any]) -> dict[str, Any]:
     """Validate, build and compile one definition. Does not run or save it."""
+    if template_id == 'rule.closed_higher_timeframe' and version == '2':
+        return _preview_closed_context_v2(parameters)
+    if template_id == 'rule.first_applied_entry_cycle' and version == '1':
+        return _preview_applied_entry_cycle(parameters)
     if template_id in _FAMILY_TEMPLATES:
         if version != '1':
             raise ValueError('Unsupported immutable rule idea template/version')
@@ -210,7 +225,14 @@ class StructureExitParameters(CloseChangeParameters):
     takeProfitRR: float = Field(gt=0, le=1000)
 
 
+class AppliedEntryParameters(FixedExitParameters):
+    pass
+
+
 _FAMILY_TEMPLATES = {
+    'rule.first_applied_entry_cycle': (AppliedEntryParameters, 'First actual applied entry with single-position ownership',
+        'Positive close-change remains eligible until an actual entry fill consumes the cycle; native position/pending-order admission blocks duplicates, and a later negative close-change rearms after consumption.',
+        ['FIRST_TRIGGER_SINGLE_POSITION'], ['source.market_bars', 'feature.indicator_pack', 'source.execution_feedback', 'feature.row_merge', 'feature.state_machine', 'decision.signal_rule_engine', 'execution.trade_signal_batch']),
     'rule.close_change_prior_low_exit': (StructureExitParameters, 'Close change with prior-low reference stop and RR target',
         'Positive close-change momentum with a stop at the minimum low of the declared prior closed-bar window minus explicit tick offset; freeze that signal reference into shared EE.',
         ['PRIOR_LOW_REFERENCE_EXIT'], ['source.market_bars', 'feature.indicator_pack', 'decision.signal_rule_engine', 'execution.trade_signal_batch']),
@@ -427,3 +449,108 @@ def _preview_close_change_exit(item, params, binding_hash):
     result.update(template=item, parameters=params, parameterBindingHash=binding_hash,
                   definition=definition, definitionHash=_hash(definition))
     return result
+
+
+
+def _closed_context_v2_template():
+    item = _family_template('rule.closed_higher_timeframe')
+    item.update(version='2', builderVersion='causal-native-rule-families.2',
+        name='Available closed slower context with native source binding',
+        contextSemantic='BACKWARD_ASOF_CLOSED_ACTUAL_AVAILABILITY',
+        availabilityRestriction='UNKNOWN_CLOCK_REJECTED_LATE_AND_REVISION_CLOCK_PROPAGATED',
+        nativeExecutionSupported=True, nativeAdapterVersion='native-explicit-market-sources.v1',
+        preparedHistoricalReplay='UNSUPPORTED_MULTI_TIMEFRAME',
+        runtimeAdapterSupport='NATIVE_BACKTEST_SIMULATION_EXPLICIT_SOURCES',
+        executionWarning='Native Backtest/Simulation adapter required; prepared Report and local live/Paper adapters remain separate capabilities.')
+    item.pop('templateHash', None)
+    item['templateHash'] = _hash(item)
+    return item
+
+
+def _preview_closed_context_v2(parameters):
+    result = _preview_family('rule.closed_higher_timeframe', parameters)
+    item, params = _closed_context_v2_template(), result['parameters']
+    binding = _hash({'templateHash': item['templateHash'], 'parameters': params})
+    definition = result['definition']
+    definition['workflowId'] = 'rule-template-' + binding[:24]
+    definition['name'] = item['name']
+    for node in definition['nodes']:
+        if node['type'] == 'source.market_bars':
+            node['config'].update(requireAvailabilityAtBarEnd=False, requireCausalSourceClocks=True)
+        if node['type'] == 'feature.indicator_pack':
+            node['config']['preserveSourceAvailability'] = True
+        if node['type'] == 'decision.signal_rule_engine':
+            node['config']['requireCausalAvailability'] = True
+    definition['metadata']['ruleIdeaTemplate'] = {key: item[key] for key in ('templateId', 'version', 'templateHash', 'builderVersion')}
+    definition['metadata']['ruleIdeaTemplate']['parameterBindingHash'] = binding
+    _validate_generated_definition(definition)
+    result.update(template=item, definition=definition, parameterBindingHash=binding,
+                  definitionHash=_hash(definition), nativeExecutionSupported=True)
+    return result
+
+
+def _validate_generated_definition(definition):
+    workflow = StrategyStudioWorkflowDefinition.model_validate(definition)
+    errors = [i for i in StrategyStudioWorkflowEngine().validate(workflow) if i.severity == 'error']
+    if errors:
+        raise ValueError('Generated native template invalid: ' + '; '.join(i.message for i in errors))
+
+
+def _preview_applied_entry_cycle(parameters):
+    key = 'rule.first_applied_entry_cycle'
+    params = AppliedEntryParameters.model_validate(parameters).model_dump(mode='json')
+    item = _applied_entry_template()
+    binding = _hash({'templateHash': item['templateHash'], 'parameters': params})
+    base = _preview_family('rule.close_change_fixed_exit', params)
+    definition = base['definition']
+    definition.update(workflowId='rule-template-' + binding[:24], name=item['name'],
+        workflowConfig={'stateful': True, 'evaluationMode': 'stateful_bar'},
+        runtimeSemanticsSpec={'schemaVersion': 'runtime_semantics.v1', 'featureOwner': 'stage_graph', 'signalOwner': 'stage_graph',
+            'riskOwner': 'risk_management_spec', 'exitOwner': 'exit_engine_spec',
+            'statefulFeatureRuntime': {'checkpointScope': 'deployment_node_partition', 'outOfOrderPolicy': 'fail',
+                'gapPolicy': 'require_replay', 'versionMismatchPolicy': 'require_replay'}})
+    definition['nodes'].extend([
+        {'nodeId': 'fills', 'type': 'source.execution_feedback', 'title': 'Actual applied entries only', 'config': {'version': 'execution_feedback.v1'}},
+        {'nodeId': 'ledgerFeatures', 'type': 'feature.row_merge', 'title': 'Exact source/feedback decision clock',
+         'config': {'version': 'row_merge.v1', 'primaryInputAlias': 'market', 'joinKeys': ['symbol', 'timestamp'],
+            'collisionPolicy': 'error', 'missingRowPolicy': 'error', 'inputs': [
+                {'inputAlias': 'market', 'select': [{'field': name} for name in ['open', 'high', 'low', 'close', 'volume', 'timeframe', 'closeChange']]},
+                {'inputAlias': 'fills', 'select': [{'field': 'entryFillRefs'}, {'field': 'entryFillSequence'}]}]}},
+        {'nodeId': 'appliedCycle', 'type': 'feature.state_machine', 'title': 'Consume applied fill and explicitly rearm',
+         'config': {'version': 'feature_state_machine.v1', 'partitionBy': ['symbol'], 'orderBy': 'timestamp',
+            'evaluation': {'trigger': 'bar_close', 'transitionPolicy': 'first_match', 'assignments': 'simultaneous', 'nullConditionPolicy': 'false'},
+            'machines': [{'id': 'cycle', 'initialState': 'ARMED', 'variables': {'seen': {'type': 'number', 'initial': 0}},
+                'transitions': [
+                    {'id': 'consumeApplied', 'from': '*', 'to': 'USED', 'priority': 100,
+                     'when': 'entryFillSequence > seen', 'set': {'seen': 'entryFillSequence'}},
+                    {'id': 'rearm', 'from': 'USED', 'to': 'ARMED', 'priority': 0,
+                     'when': f"entryFillSequence <= seen and closeChange < {-params['threshold']!r}"}]}],
+            'exports': {'appliedEntryReady': f"machine.cycle.state == 'ARMED' and closeChange > {params['threshold']!r}"}}}])
+    definition['edges'] = [e for e in definition['edges'] if not (e['fromNodeId'] == 'features' and e['toNodeId'] == 'signal')]
+    definition['edges'].extend([_edge('features', 'ledgerFeatures', 'features', 'market'),
+        _edge('fills', 'ledgerFeatures', 'features', 'fills'), _edge('ledgerFeatures', 'appliedCycle', 'features'),
+        _edge('appliedCycle', 'signal', 'features', 'primary')])
+    signal = next(n for n in definition['nodes'] if n['nodeId'] == 'signal')['config']
+    signal['entryExecutionGate'] = 'flat_no_pending.v1'
+    signal['featureSets'][0]['entryRules'] = [_rule('actualEntryCycle', 'appliedEntryReady')]
+    signal['signalTemplate'] = {'metadata': {'executionFeedbackRef': {'type': 'constant', 'value': 'template:' + binding}}}
+    definition['metadata']['ruleIdeaTemplate'] = {name: item[name] for name in ('templateId', 'version', 'templateHash', 'builderVersion')}
+    definition['metadata']['ruleIdeaTemplate']['parameterBindingHash'] = binding
+    _validate_generated_definition(definition)
+    base.update(template=item, parameters=params, definition=definition, definitionHash=_hash(definition),
+                parameterBindingHash=binding, nativeExecutionSupported=True)
+    return base
+
+
+def _applied_entry_template():
+    item = _family_template('rule.first_applied_entry_cycle')
+    item.update(builderVersion='causal-native-rule-families.2', nativeExecutionSupported=True,
+        positionScope='NATIVE_APPLIED_POSITION_AND_PENDING_ORDER_LEDGER',
+        stateOrigin='CANONICAL_ARMED_FIXED_SOURCE_ORIGIN_AND_SHARED_CHECKPOINT',
+        feedbackVisibility='APPLIED_ENTRY_NEXT_DECISION_BAR',
+        nativeModes=['backtest', 'simulation'], preparedHistoricalReplay='UNSUPPORTED_EXECUTION_FEEDBACK',
+        requiredExecutionCapabilities=['execution.applied_entry_feedback.v1', 'execution.native_position_pending_snapshot.v1'],
+        executionWarning='Historical native Backtest/Simulation only; no live/Paper provider asserted.')
+    item.pop('templateHash', None)
+    item['templateHash'] = _hash(item)
+    return item

@@ -66,7 +66,7 @@ class ComputationCompiler:
     def compile(self, config: Mapping[str, Any]) -> CompiledComputationPlan:
         canonical = canonicalize_indicator_pack_config(config)
         source_version = str(canonical.get("sourceVersion") or canonical.get("version") or "")
-        allowed_pack_fields = {"version", "computations"}
+        allowed_pack_fields = {"version", "computations", "preserveSourceAvailability"}
         if source_version == INDICATOR_PACK_V2:
             allowed_pack_fields.add("sourceVersion")
         unknown_pack_fields = sorted(set(canonical) - allowed_pack_fields)

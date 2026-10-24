@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -74,7 +75,7 @@ class ComputationExecutor:
             rows = [*replay_state.get("previous_source_rows", []), *rows]
         feature_rows = _base_feature_rows(rows, variables)
         if replay_state is not None:
-            feature_rows[:replay_offset] = [dict(row) for row in prior_rows]
+            feature_rows[:replay_offset] = [deepcopy(row) for row in prior_rows]
             for index in range(replay_offset, len(feature_rows)):
                 feature_rows[index]["barIndex"] = replay_state.get("count", 0) + index - replay_offset
         if plan.source_version == COMPUTATION_TRANSFORM_V1:
@@ -195,6 +196,11 @@ class ComputationExecutor:
                 if index < len(feature_rows) and isinstance(compatibility_row, Mapping):
                     for name, value in compatibility_row.items():
                         feature_rows[index].setdefault(name, value)
+        if replay_state is not None and replay_offset:
+            # Retained rows are context, not freshly evaluated observations.
+            # In particular do not rewrite their causal evidence as cold-start
+            # warmup while evaluating a formula on the bounded suffix.
+            feature_rows[:replay_offset] = [deepcopy(row) for row in prior_rows]
         if replay_state is not None and len(feature_rows) > replay_offset:
             from .computation_replay import replay_timestamp, formula_replay_history
             replay_state["last_time"] = replay_timestamp(rows[-1])
@@ -232,6 +238,12 @@ class ComputationExecutor:
     ) -> Mapping[str, Sequence[Any]]:
         if computation.kernel is None:
             raise RuntimeError(f"Indicator computation `{computation.computation_id}` has no resolved kernel.")
+        from ..historical_runtime.event_trace import emit_trace
+        emit_trace('COMPUTATION', nodeId=context.variables.get('__executionTraceNodeId__'),
+            computationId=computation.computation_id, implementation=computation.implementation_name,
+            implementationVersion=computation.implementation_version, rowCount=len(context.rows),
+            mode='RECURSIVE_CHECKPOINT' if context.replay_state is not None else 'FULL_REPLAY',
+            numericOperations='NOT_COUNTED')
         all_outputs = computation.kernel.compute(context, resolved_inputs, computation.parameters)
         selected = {port: all_outputs[port] for port in computation.outputs}
         definitions = {port.name: port for port in computation.kernel.definition.output_ports}
@@ -253,6 +265,11 @@ class ComputationExecutor:
         series: Mapping[str, Sequence[Any]],
         rows: Sequence[Mapping[str, Any]],
     ) -> Mapping[str, Sequence[Any]]:
+        from ..historical_runtime.event_trace import emit_trace
+        emit_trace('COMPUTATION', nodeId=context.variables.get('__executionTraceNodeId__'),
+            computationId=computation.computation_id, implementation=computation.implementation_name,
+            implementationVersion=computation.implementation_version, rowCount=len(rows),
+            mode='FORMULA_EVALUATION', numericOperations='NOT_COUNTED')
         if computation.formula_tree is None:
             raise RuntimeError(f"Formula computation `{computation.computation_id}` has no compiled AST.")
         expression_series = dict(series)
@@ -262,7 +279,8 @@ class ComputationExecutor:
                     expression_series[f"__input_{name}"] = values
         values: list[Any] = []
         uses_safe_log = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"ln", "log"} for node in ast.walk(computation.formula_tree))
-        needs_quality = uses_safe_log or context.cached(("causal_output_clocks",)) is not None
+        preserve_source_clock = context.node_config.get("preserveSourceAvailability") is True
+        needs_quality = uses_safe_log or preserve_source_clock or context.cached(("causal_output_clocks",)) is not None
         if not needs_quality:
             batched_values = try_evaluate_formula_vectorized(
                 computation.formula_tree, expression_series, len(rows),
@@ -283,6 +301,8 @@ class ComputationExecutor:
             effective_rows = context.cached(("causal_effective_rows",)) or context.rows
             for index, source in enumerate(effective_rows):
                 times = [_timestamp_to_iso(source.get("availableAt")), _timestamp_to_iso(source.get("revisionAvailableAt"))]
+                if preserve_source_clock:
+                    times.append(_timestamp_to_iso(source.get("end")))
                 times.extend(_timestamp_to_iso(value) for value in clocks.get(index, []))
                 times = [value for value in times if value is not None]
                 actual_availability.append(max(times, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))) if times else None)
@@ -439,7 +459,8 @@ def _kernel_node_config(plan: CompiledComputationPlan, original: Mapping[str, An
         for item in plan.computations
         if item.kind == "indicator"
     ]
-    return {"version": "indicator_pack.v2", "features": features}
+    return {"version": "indicator_pack.v2", "features": features,
+            **({'preserveSourceAvailability': True} if original.get('preserveSourceAvailability') is True else {})}
 
 
 def _number(value: Any) -> float | None:

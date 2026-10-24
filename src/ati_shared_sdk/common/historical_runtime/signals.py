@@ -30,7 +30,7 @@ class HistoricalWorkflowSignalsMixin:
         computation_replay_states: dict[str, Any] | None = None,
         feature_checkpoint_replay: Any | None = None,
     ) -> list[Mapping[str, Any] | None] | None:
-        inputs = self._build_vector_workflow_inputs(bars, request, market_data)
+        inputs = self._build_vector_workflow_inputs(bars, request, market_data, workflow=workflow)
         engine = self._historical_workflow_engine
         run_workflow = (partial(feature_checkpoint_replay.run, engine)
                         if feature_checkpoint_replay is not None else engine.run)
@@ -271,6 +271,7 @@ class HistoricalWorkflowSignalsMixin:
         bars: list[dict[str, Any]],
         request: StudioBacktestRunCreateRequest,
         market_data: _BacktestMarketData | None = None,
+        *, workflow: Any | None = None,
     ) -> dict[str, Any]:
         inputs: dict[str, Any] = {
             "bars": bars,
