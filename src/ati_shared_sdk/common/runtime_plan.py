@@ -16,7 +16,9 @@ from .strategy_semantics.market_regime import compile_market_regime_config
 from .strategy_semantics.volume_profile import compile_volume_profile_config
 from .workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
 from .workflow_runtime.row_merge import compile_row_merge_config
-from .workflow_runtime.signal_feature_contract import FIXED_SIGNAL_FEATURES_BY_NODE_TYPE
+from .workflow_runtime.signal_feature_contract import (
+    FIXED_SIGNAL_FEATURES_BY_NODE_TYPE, declared_feature_output_fields,
+)
 
 
 CAPABILITY_BY_NODE_VERSION = {
@@ -102,7 +104,10 @@ def compile_strategy_runtime_plan(
                         if name:
                             feature_catalog.add(name)
         elif node.type == "feature.state_machine":
-            feature_catalog.update(str(key) for key in (node.config.get("exports") or {}))
+            # Compile the same declared row contract as Workflow validation.
+            # Native owner fields exist only for the explicit typed-context
+            # opt-in; declaring them does not supply the execution provider.
+            feature_catalog.update(declared_feature_output_fields(normalized.stage_graph_spec, node.node_id))
         elif node.type == "feature.asof_join":
             feature_catalog.update(str(item) for item in (node.config.get("outputFeatures") or []))
         elif node.type == "feature.market_regime_classifier":
