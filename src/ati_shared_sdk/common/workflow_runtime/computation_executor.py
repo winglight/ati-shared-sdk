@@ -374,7 +374,9 @@ class ComputationExecutor:
 def _base_feature_rows(rows: Sequence[Mapping[str, Any]], variables: Mapping[str, Any]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
-        timestamp = _timestamp_to_iso(row.get("time") or row.get("timestamp") or row.get("end") or row.get("start"))
+        # Feature rows carry local HH:MM:SS in `time`; it must not shadow the
+        # canonical instant when another computation node consumes the frame.
+        timestamp = _timestamp_to_iso(row.get("timestamp") or row.get("time") or row.get("end") or row.get("start"))
         timeframe = str(row.get("timeframe") or row.get("interval") or variables.get("timeframe") or "5m")
         end = _timestamp_to_iso(row.get("end"))
         if end is None and timestamp is not None:
@@ -395,7 +397,7 @@ def _base_feature_rows(rows: Sequence[Mapping[str, Any]], variables: Mapping[str
                 "eventTime": timestamp,
                 "availableAt": end,
                 "is_closed": True,
-                "time": formula_feature_market_time(row.get("time") or row.get("timestamp") or row.get("end") or row.get("start")),
+                "time": formula_feature_market_time(timestamp),
                 "timeframe": timeframe,
             }
         )

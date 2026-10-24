@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -136,6 +137,7 @@ class CompiledStateMachineProgram:
     exports: Mapping[str, CompiledExpression]
     required_lookback: int
     requires_unbounded_history: bool = False
+    export_shorthand_names: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -338,25 +340,36 @@ def compile_state_machine_config(
             transitions=ordered_transitions,
         ))
     exports = {str(name): compile_expression(str(expression), path=f"config.exports.{name}") for name, expression in dict(config.get("exports") or {}).items()}
-    machine_variable_names = frozenset(
-        str(name)
-        for machine in machines
-        for name in machine.variables
-    )
+    variable_owners: dict[str, list[str]] = {}
+    shorthand_names: set[str] = set()
+    for machine in machines:
+        for variable in machine.variables:
+            variable_owners.setdefault(str(variable), []).append(machine.machine_id)
     for name, expression in exports.items():
         path = f"config.exports.{name}"
         _reject_bare_parameter_references(expression, parameter_names, path=path)
-        bare_machine_variables = sorted(expression.names & machine_variable_names)
-        if bare_machine_variables:
-            variable_name = bare_machine_variables[0]
-            raise StateMachineError(
-                (
-                    f"State-machine variable '{variable_name}' is not available at export scope; "
-                    "reference it through 'machine.<machineId>.variables'."
-                ),
-                code="state_machine_export_reference_invalid",
-                path=path,
-            )
+        bindings = {}
+        for variable in sorted(expression.names & variable_owners.keys()):
+            owners = variable_owners[variable]
+            if len(owners) != 1 or variable in upstream_names | window_names | {"machine", "barIndex", "parameters"} | WINDOW_FUNCTIONS:
+                raise StateMachineError(
+                    f"Ambiguous export variable '{variable}'; reference it through 'machine.<machineId>.variables'.",
+                    code="state_machine_export_reference_invalid", path=path,
+                )
+            bindings[variable] = owners[0]
+        if bindings:
+            shorthand_names.update(bindings)
+            # A language shorthand, resolved before validation/execution. Keep
+            # the saved config and its hash intact; never rewrite a model graph.
+            class QualifyVariables(ast.NodeTransformer):
+                def visit_Name(self, node):
+                    if node.id not in bindings:
+                        return node
+                    return ast.copy_location(ast.parse(
+                        f"machine[{bindings[node.id]!r}].variables[{node.id!r}]", mode="eval").body, node)
+            tree = ast.fix_missing_locations(QualifyVariables().visit(copy.deepcopy(expression.tree)))
+            expression = compile_expression(ast.unparse(tree), path=path)
+            exports[name] = expression
         if available_features is not None:
             _reject_unknown_expression_references(
                 expression,
@@ -387,6 +400,7 @@ def compile_state_machine_config(
         config=dict(config), config_hash=hashlib.sha256((WINDOW_DSL_VERSION + ":" + canonical).encode()).hexdigest(),
         partition_by=tuple(config.get("partitionBy") or ["symbol"]), windows=windows,
         machines=tuple(machines), exports=exports, required_lookback=lookback, requires_unbounded_history=unbounded,
+        export_shorthand_names=frozenset(shorthand_names),
     )
 
 
@@ -397,6 +411,14 @@ def scan_state_machine(
     checkpoints: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> StateMachineScanResult:
     compiled = program if isinstance(program, CompiledStateMachineProgram) else compile_state_machine_config(program)
+    # Direct/incremental callers may compile before their feature schema exists.
+    # Apply the same no-shadowing rule against the actual incoming row fields.
+    collisions = sorted({name for row in rows for name in compiled.export_shorthand_names.intersection(row)})
+    if collisions:
+        raise StateMachineError(
+            f"Ambiguous export variable '{collisions[0]}'; reference it through 'machine.<machineId>.variables'.",
+            code="state_machine_export_reference_invalid", path="config.exports",
+        )
     normalized = normalize_feature_frame(rows, partition_by=compiled.partition_by)
     partitions = partition_feature_frame(normalized, compiled.partition_by)
     all_rows: list[dict[str, Any]] = []

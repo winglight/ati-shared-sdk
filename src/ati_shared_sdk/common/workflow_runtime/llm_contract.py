@@ -342,7 +342,7 @@ def _workflow_rules() -> dict[str, Any]:
             "Use the closed feature_state_machine.v1 schema from nodeRegistry; never invent states/actions/events or pseudo operations.",
             "evaluation is bar_close, first_match, simultaneous, and nullConditionPolicy=false.",
             "Config parameters are referenced only as parameters.<name> in windows, transitions, storeOps, and exports.",
-            "Machine variables are bare only inside that machine's transitions.",
+            "Machine variables are bare inside that machine's transitions; an export may also use a bare variable when exactly one machine declares it and it does not collide with an upstream field, window, parameter, or reserved name.",
             "Exports reference variables as machine.<machineId>.variables.<name>; use subscript syntax for a non-identifier machine id.",
             "Every transition has a unique id/from/to/when; assignments use set and bounded-store mutations use storeOps.",
             "Higher numeric priority values are evaluated first. Specific entry/exit transitions must outrank broader tracking, continue, reset, and fallback transitions from the same state.",
@@ -448,7 +448,7 @@ def _known_failure_prevention() -> list[dict[str, str]]:
         },
         {
             "failure": "state_machine_bare_export_variable",
-            "prevention": "Use machine.<machineId>.variables.<name>; bare machine variables are unavailable at export scope.",
+            "prevention": "Prefer machine.<machineId>.variables.<name>; bare export variables require a unique machine owner and no upstream/window/parameter/reserved-name collision.",
         },
         {
             "failure": "state_machine_pseudo_dsl",

@@ -109,9 +109,13 @@ def test_state_machine_rejects_bare_parameter_reference() -> None:
     assert "parameters.threshold" in str(exc_info.value)
 
 
-def test_state_machine_rejects_bare_machine_variable_export() -> None:
+def test_state_machine_rejects_ambiguous_bare_machine_variable_export() -> None:
     config = _valid_config()
     config["exports"] = {"entry_price": "entry_price"}
+    from copy import deepcopy
+    other = deepcopy(config['machines'][0])
+    other['id'] = 'other'
+    config['machines'].append(other)
 
     with pytest.raises(StateMachineError) as exc_info:
         compile_state_machine_config(config)
