@@ -648,6 +648,7 @@ def evaluate_runtime_risk_rule(
             params=params,
             default_quantity=default_quantity,
             point_value_resolver=point_value_resolver,
+            runtime_context=runtime_context,
         )
     if scope == "order" and rule_type == "duplicate_order_guard":
         return evaluate_duplicate_order_guard_rule(
@@ -1540,9 +1541,27 @@ def evaluate_max_risk_per_trade_rule(
     params: Mapping[str, Any],
     default_quantity: float,
     point_value_resolver: Callable[[str], float | None] | None = None,
+    runtime_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     quantity = order_quantity(signal, default_quantity=default_quantity)
     max_risk = first_float_param(params, "maxRiskPerTrade", "max_risk_per_trade", "maxRisk", "value")
+    budget_evidence = {}
+    if params.get('riskBudgetScope') is not None:
+        from .pretrade_risk import ExecutionAccountRiskSnapshot
+        owner = (runtime_context or {}).get('executionAccountRiskSnapshot')
+        try:
+            if (params['riskBudgetScope'] != 'remaining_session_after_fees'
+                    or not isinstance(owner, ExecutionAccountRiskSnapshot)
+                    or max_risk is None or max_risk <= 0):
+                raise ValueError('entry_session_risk_owner_unavailable')
+            configured = max_risk
+            max_risk, remaining = owner.available_price_risk(signal, max_risk)
+            budget_evidence = {'configuredMaxRiskPerTrade': configured,
+                'remainingSessionBudget': remaining, 'roundTripCommission': owner.round_trip_commission}
+        except (ValueError, TypeError, OverflowError):
+            return {'ruleId': rule_id, 'type': rule_type, 'scope': scope, 'decision': 'block',
+                'reason': 'remaining session risk requires matching actual execution owner and fees',
+                'metrics': {'riskBudgetScope': params['riskBudgetScope'], 'ownerAvailable': False}}
     estimated_risk = estimate_order_risk(
         signal,
         quantity=quantity,
@@ -1563,7 +1582,7 @@ def evaluate_max_risk_per_trade_rule(
             if missing_inputs
             else "max risk per trade passed"
         ),
-        "metrics": {"quantity": quantity, "estimatedRisk": estimated_risk, "maxRiskPerTrade": max_risk},
+        "metrics": {"quantity": quantity, "estimatedRisk": estimated_risk, "maxRiskPerTrade": max_risk, **budget_evidence},
     }
 
 

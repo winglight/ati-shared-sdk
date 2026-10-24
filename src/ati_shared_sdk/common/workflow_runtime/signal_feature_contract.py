@@ -146,6 +146,9 @@ def declared_feature_output_fields(
         for upstream_id in incoming({"features", "primary", "contextFeatures"}):
             fields.update(declared_feature_output_fields(workflow, upstream_id, _seen=seen))
     if node_type == "feature.state_machine":
+        if config.get('executionPositionContext') == 'native_flat_pending.v1':
+            from ..execution_position_context import EXECUTION_POSITION_FEATURES
+            fields.update(EXECUTION_POSITION_FEATURES)
         exports = config.get("exports")
         if isinstance(exports, Mapping):
             fields.update(str(name).strip() for name in exports if str(name).strip())
@@ -383,6 +386,8 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
     enforces the identical names against the materialized feature rows.
     """
     features = set(DEFAULT_SIGNAL_RULE_FEATURES)
+    # The shared computation frame supplies these deterministic source clocks.
+    features.update({'time', 'end', 'eventTime', 'availableAt', 'is_closed', 'barIndex'})
     nodes = list(getattr(workflow, "nodes", ()) or ())
     if signal_node_id is None:
         signal_nodes = [
@@ -529,6 +534,10 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
     nodes_by_id = {
         getattr(node, "node_id", None): node for node in nodes if getattr(node, "node_id", None)
     }
+    target = nodes_by_id.get(state_machine_node_id)
+    if target is not None and target.config.get('executionPositionContext') == 'native_flat_pending.v1':
+        from ..execution_position_context import EXECUTION_POSITION_FEATURES
+        features.update(EXECUTION_POSITION_FEATURES)
     edges = list(getattr(workflow, "edges", ()) or ())
     pending = [
         getattr(edge, "from_node_id", None)

@@ -61,3 +61,31 @@ Results are publishable only after the caller verifies the frozen input/engine
 manifest and current fenced job identity. Cancellation and partial failures must
 never publish a partial day. Capability must remain unavailable in an integration
 until its full end-to-end parity and transaction tests pass.
+
+## Explicit execution-owner context for stateful research
+
+Historical `stateful_bar` workflows can opt a `feature.state_machine` into
+`executionPositionContext: native_flat_pending.v1`. The native owner supplies a
+workflow-, symbol-, timeframe- and clock-bound typed snapshot; serialized maps
+and directly prepared scans without this owner are rejected. Reserved execution
+fields are overwritten for the current row only. Ordinary state machines retain
+their existing behavior. This contract does not enable unsupported Paper adapters.
+
+A pre-entry `max_risk_per_trade` rule may explicitly set
+`riskBudgetScope: remaining_session_after_fees`. It checks the smaller of the
+configured per-trade budget and actual session loss allowance remaining after
+realized cash changes, less actual round-trip commission. Missing/mismatched owner
+facts fail closed; static rules without this option keep their prior behavior.
+
+For known clock targets, signal metadata can explicitly select
+`nextBarOpenContract: exact_next_open.v1` and a finite
+`expectedNextBarOpenEpoch`. A missing target expires an entry rather than filling
+it late. Missing an exit target fails the run technically rather than inventing
+a fill. DSL v3 `exitSignalTemplate` accepts typed `metadata` only, to carry this
+same contract through exit signals. Default order lifecycle behavior is unchanged.
+
+Fixed-point take profit accepts either scalar `value` or exact, mutually exclusive
+`valueBySide: {long: ..., short: ...}` with finite positive distances, anchored at
+the actual filled entry. Formula expressions now support up to 128 declared
+dependencies for multi-year calendar unions; the separate 256 AST-node and 4096
+character caps, declared names, causal history and sandbox validation still apply.

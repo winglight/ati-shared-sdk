@@ -655,6 +655,7 @@ class FeatureStateMachineNode(_RunnerBackedNode):
             "required": ["version", "partitionBy", "orderBy", "evaluation", "machines", "exports"],
             "properties": {
                 "version": {"type": "string", "const": "feature_state_machine.v1"},
+                "executionPositionContext": {"type": "string", "const": "native_flat_pending.v1"},
                 "partitionBy": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                 "orderBy": {"type": "string", "const": "timestamp"},
                 "evaluation": {
@@ -1178,6 +1179,8 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                     "type": "object",
                 },
                 "signalTemplate": _signal_template_schema(),
+                "exitSignalTemplate": {"type": "object", "additionalProperties": False,
+                    "properties": {"metadata": {"type": "object"}}},
                 "anchorInput": {"type": "string"},
                 "alignment": {"type": "object"},
                 "featureSets": {

@@ -1029,7 +1029,8 @@ def _evaluate_emergency_exit_rule(
 
 
 def _fixed_take_profit_distance(context: EEContext, rule: EERuleSpec) -> float:
-    value = float(rule.params["value"])
+    value = float(rule.params['valueBySide'][context.position.side]
+                  if 'valueBySide' in rule.params else rule.params["value"])
     if rule.params["mode"] == "atr_multiple":
         if context.risk.initial_atr is None:
             raise ValueError("ATR take profit requires the persisted entry ATR; current ATR cannot replace it")

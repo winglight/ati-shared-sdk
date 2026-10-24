@@ -61,7 +61,9 @@ class FormulaFeatureLimits:
     max_expression_length: int = 4096
     max_ast_nodes: int = 256
     max_derived_features: int = 64
-    max_dependencies: int = 64
+    # Long-window calendars may combine more than 64 declared session parts.
+    # The independent 256-node AST and 4096-character caps still bound work.
+    max_dependencies: int = 128
     max_lookback_bars: int = 10_000
     max_lookback_sessions: int = 250
 

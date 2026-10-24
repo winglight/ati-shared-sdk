@@ -507,6 +507,15 @@ def require_executable_ee_rule(
             return False
         return math.isfinite(number) and number > 0 and (not fraction or number <= 1)
 
+    side_values = params.get('valueBySide')
+    if 'valueBySide' in params:
+        if semantic != 'take_profit.fixed_points':
+            raise ValueError(f'EE rule {rule_id}: valueBySide is supported only for take_profit.fixed_points.')
+        if 'value' in params:
+            raise ValueError(f'EE rule {rule_id}: value and valueBySide are mutually exclusive.')
+        if (not isinstance(side_values, Mapping) or set(side_values) != {'long','short'}
+                or any(not positive(side_values[side]) for side in ('long','short'))):
+            raise ValueError(f'EE rule {rule_id}: valueBySide requires exactly long and short finite positive distances.')
     positive_key = {
         "hard_stop.fixed_points": "value",
         "hard_stop.percent": "value",
@@ -515,6 +524,8 @@ def require_executable_ee_rule(
         "take_profit.atr_multiple": "value",
         "take_profit.rr": "rr",
     }.get(semantic)
+    if semantic == 'take_profit.fixed_points' and 'valueBySide' in params:
+        positive_key = None
     if positive_key is not None and not positive(params.get(positive_key)):
         raise ValueError(f"EE rule {rule_id}: {semantic} requires finite positive {positive_key}.")
     if semantic == "take_profit.reference_price":
@@ -727,6 +738,17 @@ def get_ee_rule_registry() -> dict[str, dict[str, Any]]:
     return {rule_id: dict(metadata) for rule_id, metadata in _EE_RULES.items()}
 
 
+def _fixed_take_profit_params_schema() -> dict[str, Any]:
+    return {'type':'object', 'required':['mode'],
+        'description':'Fixed point distance from the actual filled entry; choose scalar value or the complete static long/short map.',
+        'properties':{'mode':{'const':'fixed_points'},
+            'value':{'type':'number','exclusiveMinimum':0},
+            'valueBySide':{'type':'object','additionalProperties':False,'required':['long','short'],
+                'properties':{side:{'type':'number','exclusiveMinimum':0} for side in ('long','short')}}},
+        'oneOf':[{'required':['value'],'not':{'required':['valueBySide']}},
+                 {'required':['valueBySide'],'not':{'required':['value']}}]}
+
+
 def get_ee_requirement_materialization_contract() -> dict[str, Any]:
     """Describe which Strategy Intent EE requirements can become static Runtime Specs."""
 
@@ -758,8 +780,10 @@ def get_ee_requirement_materialization_contract() -> dict[str, Any]:
         "graphProducerInputPolicy": (
             "runtimeSpecs.eeSpec rules are static configuration and cannot consume "
             "producerRequirementId feature inputs. Feature-dependent targets, triggers, "
-            "conditions, or side-specific values remain deferred until the dynamic EE "
+            "conditions, or feature-dependent side-specific values remain deferred until the dynamic EE "
             "runtime and interaction contract is implemented."
+            " take_profit.fixed_points supports a complete static valueBySide long/short map "
+            "selected by the filled position side, mutually exclusive with scalar value."
             " The narrow take_profit.reference_price exception binds a named signal.referenceLevels "
             "value once at entry; it does not enable arbitrary graph producer inputs or moving targets."
         ),
@@ -769,6 +793,13 @@ def get_ee_requirement_materialization_contract() -> dict[str, Any]:
             "field or graph producer input is present."
         ),
         "staticRuleContracts": {
+            "take_profit.fixed_points": {
+                "requiredParams": ["mode"],
+                "valueAlternatives": ["value", "valueBySide"],
+                "valueBySideShape": {"long":"finite number > 0", "short":"finite number > 0"},
+                "anchor": "actual filled entry price and position side",
+                "triggerParamsSchema": _fixed_take_profit_params_schema(),
+            },
             "take_profit.reference_price": {
                 "requiredParams": ["mode", "reference"],
                 "supportedParams": ["mode", "reference", "orderType"],
@@ -927,6 +958,12 @@ def ee_requirement_materialization_issue(
                     f"to contain numeric atRR > 0 and closePercent in (0, 1]; levels[{index}] "
                     "is invalid."
                 )
+    if normalized_mode == 'take_profit.fixed_points':
+        try:
+            require_executable_ee_rule('takeProfit', values, rule_id=normalized_mode,
+                layer='profit',expected_semantic=normalized_mode)
+        except ValueError as error:
+            return str(error)
     return None
 
 
@@ -1165,6 +1202,8 @@ def build_strategy_exit_lifecycle_v3_json_schema() -> dict[str, Any]:
                             "then": {
                                 "properties": {
                                     "layer": {"const": metadata["layer"]},
+                                    **({"triggerParams": _fixed_take_profit_params_schema()}
+                                       if semantic == 'take_profit.fixed_points' else {}),
                                     **({"triggerParams": {
                                         "type": "object",
                                         "properties": ({

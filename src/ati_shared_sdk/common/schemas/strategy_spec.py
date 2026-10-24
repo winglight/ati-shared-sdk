@@ -216,7 +216,10 @@ class EERuleSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_main_protection(self) -> "EERuleSpec":
-        if self.type.replace("_", "").lower() == "takeprofit" and self.params.get("mode") in {"fixed_points", "atr_multiple"}:
+        if 'valueBySide' in self.params:
+            from ati_shared_sdk.common.risk_ee_spec import require_executable_ee_rule
+            require_executable_ee_rule(self.type,self.params,rule_id=self.rule_id,layer=self.layer)
+        elif self.type.replace("_", "").lower() == "takeprofit" and self.params.get("mode") in {"fixed_points", "atr_multiple"}:
             value = self.params.get("value")
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError("Fixed/ATR take profit requires a finite positive value")

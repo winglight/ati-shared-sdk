@@ -51,3 +51,40 @@ class ExecutionPositionContextSnapshot:
         return {'type': 'feature_set', 'data': {'symbol': self.symbol, 'timeframe': self.timeframe,
                 'latest': row, 'featureRows': [row]}, 'meta': {'executionOwner': 'APPLIED_NATIVE_LEDGER'},
                 'artifacts': {'featureRows': [dict(row)]}, 'trace': {}, 'stats': {'rows': 1}}
+
+
+EXECUTION_POSITION_FEATURES = frozenset({
+    'executionIsFlat', 'executionQuantity', 'executionPendingEntry', 'executionPendingExit',
+    'executionLocalDate', 'executionBarStartTime', 'executionBarCloseTime',
+    'executionTimestampEpoch', 'executionBarEndEpoch',
+})
+
+
+def require_execution_position_snapshot(value, *, workflow_hash, symbol, timeframe, timestamp, runtime_mode):
+    """Verify the existing native provider before exposing its current row."""
+    from .workflow_timeframes import normalize_workflow_timeframe_token
+    if runtime_mode not in {'backtest', 'simulation', 'research', 'replay'}:
+        raise ValueError('execution_position_runtime_unsupported')
+    if not isinstance(value, ExecutionPositionContextSnapshot):
+        raise ValueError('execution_position_provider_unavailable')
+    if (value.workflow_hash != workflow_hash or value.symbol != str(symbol).upper()
+            or normalize_workflow_timeframe_token(value.timeframe) != normalize_workflow_timeframe_token(timeframe)):
+        raise ValueError('execution_position_scope_mismatch')
+    stamp = timestamp if isinstance(timestamp, datetime) else datetime.fromisoformat(str(timestamp).replace('Z','+00:00'))
+    if stamp.tzinfo is None or stamp.utcoffset() is None or stamp.astimezone(UTC).isoformat() != value.timestamp:
+        raise ValueError('execution_position_clock_mismatch')
+    return value
+
+
+def execution_position_feature_row(snapshot, *, timezone):
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    from .workflow_timeframes import require_fixed_bar_timeframe_seconds
+    stamp = datetime.fromisoformat(snapshot.timestamp.replace('Z', '+00:00'))
+    end = stamp + timedelta(seconds=require_fixed_bar_timeframe_seconds(snapshot.timeframe))
+    zone = ZoneInfo(timezone)
+    return {**snapshot.to_feature_set()['data']['latest'],
+        'executionLocalDate': stamp.astimezone(zone).date().isoformat(),
+        'executionBarStartTime': stamp.astimezone(zone).strftime('%H:%M:%S'),
+        'executionBarCloseTime': end.astimezone(zone).strftime('%H:%M:%S'),
+        'executionTimestampEpoch': stamp.timestamp(), 'executionBarEndEpoch': end.timestamp()}

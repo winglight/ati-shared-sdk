@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Mapping, Sequence
 
@@ -75,6 +76,19 @@ class PendingExitOrder(BaseModel):
         return max(self.quantity - self.filled_quantity, 0.0)
 
 
+def _exact_next_open_epoch(signal: Mapping[str, Any], created_at: Any) -> float | None:
+    metadata = signal.get('metadata')
+    if not isinstance(metadata, Mapping) or metadata.get('nextBarOpenContract') is None:
+        return None
+    if metadata['nextBarOpenContract'] != 'exact_next_open.v1':
+        raise ValueError('exact_next_bar_open_contract_invalid')
+    expected = metadata.get('expectedNextBarOpenEpoch')
+    if (type(expected) not in (int, float) or not math.isfinite(expected)
+            or expected < datetime.fromisoformat(_timestamp(created_at).replace('Z','+00:00')).timestamp()):
+        raise ValueError('exact_next_bar_open_clock_invalid')
+    return float(expected)
+
+
 def create_pending_entry_order(
     signal: Mapping[str, Any],
     *,
@@ -90,6 +104,7 @@ def create_pending_entry_order(
     if order_type == "LMT" and limit is None:
         raise ValueError("Limit entry orders require signal.entryPrice or signal.limitPrice.")
     created_at = _timestamp(timestamp)
+    _exact_next_open_epoch(signal, created_at)
     pending = PendingEntryOrder(
         orderId=_stable_order_id("entry", signal, bar_index, created_at),
         symbol=str(signal.get("symbol") or "").strip().upper(), side=side, orderType=order_type,
@@ -114,6 +129,15 @@ def advance_pending_entry_order(
     if pending.last_evaluated_timestamp == timestamp:
         return pending, None
     pending.last_evaluated_timestamp = timestamp
+    expected_open = _exact_next_open_epoch(pending.signal, pending.created_at)
+    if expected_open is not None:
+        observed_open = datetime.fromisoformat(timestamp.replace('Z','+00:00')).timestamp()
+        if observed_open > expected_open:
+            pending.state = 'EXPIRED'
+            return pending, _event(pending, timestamp, 'order.pending.expired', 'EXPIRED',
+                'exact_next_bar_open_unavailable', trace={'expectedOpenEpoch':expected_open})
+        if observed_open < expected_open:
+            return pending, None
     reject = next(
         (
             item
@@ -191,6 +215,7 @@ def create_pending_exit_order(
     if order_type == "LMT" and limit is None:
         raise ValueError("Limit exit orders require signal.exitPrice or signal.limitPrice.")
     created_at = _timestamp(timestamp)
+    _exact_next_open_epoch(signal, created_at)
     pending = PendingExitOrder(
         orderId=_stable_order_id("exit", signal, bar_index, created_at),
         symbol=str(position.get("symbol") or signal.get("symbol") or "").strip().upper(),
@@ -230,6 +255,15 @@ def advance_pending_exit_order(
     if pending.last_evaluated_timestamp == timestamp:
         return pending, None
     pending.last_evaluated_timestamp = timestamp
+    expected_open = _exact_next_open_epoch(pending.signal, pending.created_at)
+    if expected_open is not None:
+        observed_open = datetime.fromisoformat(timestamp.replace('Z','+00:00')).timestamp()
+        if observed_open > expected_open:
+            # A reduce-only exit cannot be abandoned or retrospectively filled.
+            # Missing its contracted quote makes this run technically invalid.
+            raise ValueError('exact_next_bar_open_exit_unavailable')
+        if observed_open < expected_open:
+            return pending, None
     reject = next(
         (
             item
