@@ -3678,7 +3678,48 @@ class StrategyStudioWorkflowEngine:
         context: WorkflowExecutionContext,
     ) -> dict[str, Any]:
         config = dict(node.config)
-        runtime_bars = context.inputs.get(node.node_id) or context.inputs.get("bars")
+        if config.get("requireExplicitRuntimeInput") is True:
+            # Opt-in source identity fence for generated multi-timeframe graphs.
+            # Generic bars must never silently become a slower context source.
+            runtime_bars = context.inputs.get(node.node_id)
+            if not isinstance(runtime_bars, Mapping):
+                raise RuntimeError(f"explicit_market_bars_binding_required:{node.node_id}")
+            expected_symbol = _normalize_symbol(config.get("symbol"))
+            expected_timeframe = normalize_workflow_timeframe_token(config.get("timeframe"))
+            bound_symbol = _normalize_symbol(runtime_bars.get("symbol"))
+            bound_timeframe = normalize_workflow_timeframe_token(runtime_bars.get("timeframe"))
+            if (not expected_symbol or not expected_timeframe or bound_symbol != expected_symbol
+                    or bound_timeframe != expected_timeframe):
+                raise RuntimeError(f"explicit_market_bars_identity_mismatch:{node.node_id}")
+            bound_rows = runtime_bars.get("bars")
+            if not isinstance(bound_rows, Sequence) or isinstance(bound_rows, (str, bytes)):
+                raise RuntimeError(f"explicit_market_bars_rows_required:{node.node_id}")
+            for row in bound_rows:
+                if not isinstance(row, Mapping):
+                    raise RuntimeError(f"explicit_market_bars_row_invalid:{node.node_id}")
+                if ((row.get("symbol") is not None and _normalize_symbol(row["symbol"]) != expected_symbol)
+                        or (row.get("timeframe") is not None
+                            and normalize_workflow_timeframe_token(row["timeframe"]) != expected_timeframe)
+                        or any(row[key] is not True for key in ("is_closed", "isClosed") if key in row)):
+                    raise RuntimeError(f"explicit_market_bars_row_identity_or_closed_mismatch:{node.node_id}")
+                if config.get("requireAvailabilityAtBarEnd") is True:
+                    # Legacy numeric formulas expose bar-end availability. Do
+                    # not feed them a late/unknown source clock and silently
+                    # make a delayed higher-timeframe observation actionable.
+                    from ..strategy_semantics.feature_frame import parse_utc_timestamp
+                    try:
+                        start_at = parse_utc_timestamp(row.get("timestamp") or row.get("start"), path="timestamp")
+                        end_at = (parse_utc_timestamp(row["end"], path="end") if row.get("end") is not None
+                                  else start_at + timedelta(seconds=_interval_seconds(expected_timeframe)))
+                        if end_at <= start_at:
+                            raise ValueError("invalid_bar_end")
+                        for clock in ("availableAt", "revisionAvailableAt"):
+                            if clock in row and parse_utc_timestamp(row[clock], path=clock) > end_at:
+                                raise ValueError("late_source_clock")
+                    except ValueError as exc:
+                        raise RuntimeError(f"explicit_market_bars_availability_unsupported:{node.node_id}") from exc
+        else:
+            runtime_bars = context.inputs.get(node.node_id) or context.inputs.get("bars")
         runtime_payload = runtime_bars if isinstance(runtime_bars, Mapping) else None
         runtime_payload_bars = runtime_payload.get("bars") if runtime_payload is not None else None
         bars = (

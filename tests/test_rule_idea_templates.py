@@ -74,7 +74,7 @@ def test_parameters_reject_invalid_boundaries_and_executable_fields(changed):
         preview(**changed)
 
 
-@pytest.mark.parametrize('key,version', [('rule.session_vwap','1'),(IDS[0],'2'),(IDS[0],'latest')])
+@pytest.mark.parametrize('key,version', [('rule.structure_reference_exit','1'),(IDS[0],'2'),(IDS[0],'latest')])
 def test_unsupported_mechanisms_and_versions_are_never_approximated(key, version):
     with pytest.raises(ValueError, match='Unsupported'):
         preview_rule_idea_template(key, version, PARAMS)
@@ -82,9 +82,10 @@ def test_unsupported_mechanisms_and_versions_are_never_approximated(key, version
 
 def test_catalog_is_summary_only_and_does_not_claim_other_families():
     result = rule_idea_template_catalog()
-    assert [i['templateId'] for i in result['templates']] == IDS
+    assert [i['templateId'] for i in result['templates']][:2] == IDS
+    assert len(result['templates']) == 9
     assert all('definition' not in i and 'parameterSchema' not in i for i in result['templates'])
-    assert {'SESSION_VWAP','CLOSED_HIGHER_TIMEFRAME','FIRST_TRIGGER_SINGLE_POSITION'} <= set(result['unsupportedFamilies'])
+    assert {'FIRST_TRIGGER_SINGLE_POSITION'} <= set(result['unsupportedFamilies'])
     old = deepcopy(result)
     result['templates'][0]['name'] = 'changed'
     assert rule_idea_template_catalog() == old
