@@ -95,7 +95,8 @@ def liquidation(execution: Any, bar: Mapping[str, Any], timeframe: str, position
     exits = []
     for calendar, params, rule_id in _policies(execution, symbol=symbol, liquidation_only=True):
         candidate = historical_session_liquidation(calendar, bar, timeframe, position_entry,
-            force_close_before_close_minutes=params.get("forceCloseBeforeCloseMinutes", 0))
+            force_close_before_close_minutes=params.get("forceCloseBeforeCloseMinutes", 0),
+            deadline_bar_open=getattr(execution, "researchObservedBarPolicy", None) is not None)
         if candidate is not None:
             exits.append({**candidate, "ruleId": rule_id, "reason": "no_overnight_positions"}
                          if params else {"timestamp": candidate["timestamp"], "price": candidate["price"]})

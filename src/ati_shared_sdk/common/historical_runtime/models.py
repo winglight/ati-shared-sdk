@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import math
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
+from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 
 class StudioBacktestSlippageModel(BaseModel):
@@ -23,8 +24,31 @@ class StudioBacktestFillModel(BaseModel):
 
     type: Literal["next_bar_open", "bar_close"] = "next_bar_open"
 
+class ResearchObservedBarPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schemaVersion: Literal["research-observed-bar-days.v1"]
+    timezone: str
+    flatTime: str | None = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d:00$")
+
+    @model_validator(mode="after")
+    def valid_zone(self):
+        try:
+            ZoneInfo(self.timezone)
+        except (KeyError, ValueError) as exc:
+            raise ValueError("observed bar policy requires a valid IANA timezone") from exc
+        return self
+
+
 class StudioBacktestExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
+    researchObservedBarPolicy: ResearchObservedBarPolicy | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_policy_absence(self, handler):
+        result = handler(self)
+        if self.researchObservedBarPolicy is None:
+            result.pop("researchObservedBarPolicy", None)
+        return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(
         default=None,

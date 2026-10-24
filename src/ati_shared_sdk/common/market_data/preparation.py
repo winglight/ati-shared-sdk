@@ -189,6 +189,9 @@ def request_uses_no_overnight_risk(request: Any) -> bool:
 
 def request_requires_session_calendar(request: Any) -> bool:
     """Source/session evidence is required even when a Study allows overnight."""
+    from ati_shared_sdk.common.market_data.observed_bar_sessions import policy_for_request
+    if policy_for_request(request) is not None:
+        return False
     limits = getattr(getattr(request, 'execution', None), 'hardLimits', None)
     study = (getattr(request, 'worker_context', None) or {}).get('__cloudStudyOperationId__')
     return request_uses_no_overnight_risk(request) or bool(
@@ -365,6 +368,10 @@ def validate_request_no_overnight_calendar(request: Any) -> None:
     An uploaded or pre-existing locator cannot acquire that proof merely by
     supplying lookalike execution windows in a later request.
     """
+    from ati_shared_sdk.common.market_data.observed_bar_sessions import policy_for_request, validate_prepared
+    if policy_for_request(request) is not None:
+        validate_prepared(request, decode_reference_locator(request.market_data_snapshot_locator))
+        return
     if not request_requires_session_calendar(request):
         return
     from ati_shared_sdk.common.session_risk import SessionCalendar
@@ -504,6 +511,10 @@ class HistoricalMarketDataPipeline:
         ingress must compare calendar claims with independent source evidence;
         workers consume the verified persisted request without HTTP.
         """
+        from ati_shared_sdk.common.market_data.observed_bar_sessions import policy_for_request
+        if policy_for_request(request) is not None:
+            validate_request_no_overnight_calendar(request)
+            return
         if not request_requires_session_calendar(request):
             return
         validate_request_no_overnight_calendar(request)
@@ -671,8 +682,10 @@ class HistoricalMarketDataPipeline:
             allow_leading_warmup = False  # A bound run must satisfy history at its unchanged score start.
             for dataset, lower in registered_starts.items():
                 normalized_starts[dataset] = max(normalized_starts.get(dataset, request.start_time), lower)
-        tail_plan = await registered_empty_tail_plan(self._query_client, request, unique,
-            normalized_starts, normalized_ends, source_bindings, sources=bound_sources)
+        from ati_shared_sdk.common.market_data.observed_bar_sessions import policy_for_request
+        tail_plan = ({} if policy_for_request(request) is not None else
+            await registered_empty_tail_plan(self._query_client, request, unique,
+                normalized_starts, normalized_ends, source_bindings, sources=bound_sources))
         if tail_plan:
             allow_leading_warmup = False
             for dataset, proof in tail_plan.items():
@@ -841,6 +854,10 @@ class HistoricalMarketDataPipeline:
             # Proof belongs to this request, not the shared preparation task.
             manifest = dict(manifest)
             manifest["noOvernightSessionCalendarHash"] = _no_overnight_calendar_hash(request.execution)
+        from ati_shared_sdk.common.market_data.observed_bar_sessions import bind_prepared as bind_observed_days
+        manifest = await bind_observed_days(request, manifest, self._cache_reader,
+            params=_request_no_overnight_params(request),
+            read_options=_historical_read_options(historical_model, resolved_evidence))
         from ati_shared_sdk.common.market_data.input_sessions import bind_prepared_input_sessions
         manifest = bind_prepared_input_sessions(request, manifest)
         if tail_plan:

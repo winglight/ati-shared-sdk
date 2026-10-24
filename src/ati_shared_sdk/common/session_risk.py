@@ -167,6 +167,7 @@ def historical_session_liquidation(
     *,
     force_close_before_close_minutes: float = 0,
     symbol: str | None = None,
+    deadline_bar_open: bool = False,
 ) -> dict[str, Any] | None:
     """Return only a price observable by the position's own session deadline.
 
@@ -194,15 +195,15 @@ def historical_session_liquidation(
     cutoff = session_cutoff(session.closed, offset)
     if cutoff < session.opened:
         raise SessionPolicyError("SESSION_CUTOFF_INVALID", "force-close cutoff precedes this exchange session")
-    if end < cutoff:
+    if end < cutoff or (deadline_bar_open and start < cutoff):
         return None
-    if start >= session.closed or start > cutoff:
+    if (start >= session.closed and not (deadline_bar_open and start == cutoff)) or start > cutoff:
         raise SessionPolicyError("SESSION_LIQUIDATION_MISSED", "no bar was available to liquidate before the frozen session close cutoff")
-    fill_at = cutoff if end == cutoff else start
+    fill_at = cutoff if end == cutoff and not deadline_bar_open else start
     if fill_at < entered or fill_at < session.opened:
         raise SessionPolicyError("SESSION_LIQUIDATION_PRICE_UNAVAILABLE", "no causal liquidation price is available after position entry and before session cutoff")
     try:
-        raw_price = bar["close"] if end == cutoff else bar["open"]
+        raw_price = bar["close"] if end == cutoff and not deadline_bar_open else bar["open"]
         if isinstance(raw_price, bool):
             raise ValueError("boolean price")
         price = float(raw_price)
@@ -216,7 +217,7 @@ def historical_session_liquidation(
         "sessionOpen": session.opened,
         "sessionClose": session.closed,
         "forceCloseCutoff": cutoff,
-        "priceSource": "close" if end == cutoff else "open",
+        "priceSource": "close" if end == cutoff and not deadline_bar_open else "open",
     }
 
 

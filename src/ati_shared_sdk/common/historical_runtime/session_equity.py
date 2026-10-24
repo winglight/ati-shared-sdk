@@ -19,6 +19,7 @@ from .bar_coverage import (
     canonical_bar_coverage_policy, evaluate_bar_coverage, missing_bar_ranges,
     sum_bar_coverage, validate_bar_coverage, validate_session_bar_coverage,
 )
+from ati_shared_sdk.common.market_data.observed_bar_sessions import OBSERVATION_BASIS, EQUITY_VERSION
 
 SESSION_EQUITY_SCHEMA_VERSION = "research-session-equity.v1"
 TOLERANT_SESSION_EQUITY_SCHEMA_VERSION = "research-session-equity.v2"
@@ -140,10 +141,19 @@ def frozen_request_allows_overnight_equity(request: Mapping[str, Any]) -> bool:
 
 class ResearchSessionEquity:
     def __init__(self, *, rows: Any, start: Any, end: Any, timeframe: str, initial_cash: float,
-                 coverage_policy: Any = None, overnight_allowed: bool = False):
+                 coverage_policy: Any = None, overnight_allowed: bool = False, observed_bar_policy: Any = None):
         if not isinstance(overnight_allowed, bool):
             raise ValueError("overnight eligibility must be an explicit boolean")
         self.overnight_allowed = overnight_allowed
+        self.observed_bar_days = bool(isinstance(rows, list) and rows
+            and all(isinstance(row, Mapping) and row.get("observationBasis") == OBSERVATION_BASIS for row in rows))
+        self.accounting_timezone = rows[0].get("accountingTimezone") if self.observed_bar_days else None
+        if self.observed_bar_days and (not isinstance(observed_bar_policy, Mapping)
+                or observed_bar_policy.get("schemaVersion") != "research-observed-bar-days.v1"
+                or observed_bar_policy.get("timezone") != self.accounting_timezone):
+            raise ValueError("observed bar days require an owned execution policy")
+        if self.observed_bar_days and (coverage_policy is not None or overnight_allowed):
+            raise ValueError("observed bar days require explicit intraday flat accounting without calendar coverage")
         self.manifest = eligible_session_manifest(rows, start, end)
         if not self.manifest:
             raise ValueError("no complete frozen session is eligible for session equity")
@@ -273,15 +283,16 @@ class ResearchSessionEquity:
             self.bar_counts[index] = self.bar_counts.get(index, 0) + 1
             if self.coverage_policy is not None:
                 self.observed_starts.setdefault(index, set()).add(opened)
-            if closed == self.closes[index]:
-                if index in self.observations:
+            if closed == self.closes[index] or self.observed_bar_days:
+                if index in self.observations and not self.observed_bar_days:
                     raise ValueError("duplicate closing observation for frozen session")
                 row = self.manifest[index]
                 self.observations[index] = {
                     "sessionId": row["date"], "date": row["date"],
                     "sessionOpen": row["sessionOpen"], "sessionClose": row["sessionClose"],
                     "observationTime": _text(closed), "equity": equity,
-                    "flat": not exposed_after, "source": "replay_session_close",
+                    "flat": not exposed_after,
+                    "source": "replay_observed_bar_day" if self.observed_bar_days else "replay_session_close",
                     "observedBarCount": self.bar_counts[index],
                 }
                 if self.overnight_allowed:
@@ -342,7 +353,7 @@ class ResearchSessionEquity:
         incomplete = [row["date"] for index, row in enumerate(self.manifest)
                       if self.bar_counts.get(index, 0) != (1 if self.timeframe == "1d" else
                           math.ceil((self.closes[index] - self.opens[index]) / self.step))]
-        if incomplete and self.coverage_policy is None:
+        if incomplete and self.coverage_policy is None and not self.observed_bar_days:
             raise ValueError("incomplete frozen session replay bars: " + ", ".join(incomplete[:5]))
         replay_coverage = None
         if self.coverage_policy is not None:
@@ -391,7 +402,8 @@ class ResearchSessionEquity:
                 f"trade_count={trade_count}, session_count={len(self.manifest)})"
             )
         contract = {
-            "schemaVersion": (OVERNIGHT_SESSION_EQUITY_SCHEMA_VERSION if self.overnight_allowed else
+            "schemaVersion": (EQUITY_VERSION if self.observed_bar_days else
+                              OVERNIGHT_SESSION_EQUITY_SCHEMA_VERSION if self.overnight_allowed else
                               TOLERANT_SESSION_EQUITY_SCHEMA_VERSION if self.coverage_policy is not None
                               else SESSION_EQUITY_SCHEMA_VERSION), "status": "VERIFIED",
             "sessionCount": len(output), "manifestHash": session_manifest_hash(self.manifest),
@@ -401,6 +413,8 @@ class ResearchSessionEquity:
             "outsideSessionFirstObservationTime": _text(self.outside_first) if self.outside_first else None,
             "outsideSessionLastObservationTime": _text(self.outside_last) if self.outside_last else None,
         }
+        if self.observed_bar_days:
+            contract.update(observationBasis=OBSERVATION_BASIS, timezone=self.accounting_timezone)
         if self.overnight_allowed:
             contract.update(overnightAllowed=True, accountingBasis=OVERNIGHT_ACCOUNTING_BASIS,
                             terminalFlat=True, tradeRealizations=list(self.trade_realizations))

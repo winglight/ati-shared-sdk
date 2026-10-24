@@ -19,10 +19,13 @@ def test_execution_schema_names_aliases_defaults_and_validation_are_unchanged():
     assert models.HistoricalExecutionConfig is models.StudioBacktestExecutionConfig
     assert models.HistoricalFillModel is models.StudioBacktestFillModel
     assert models.HistoricalSlippageModel is models.StudioBacktestSlippageModel
-    assert (
-        models.HistoricalExecutionConfig.model_json_schema()
-        == ReferenceExecution.model_json_schema()
-    )
+    schema = models.HistoricalExecutionConfig.model_json_schema()
+    # The sole schema addition is a strict optional owned-research policy;
+    # absent policy must retain every legacy field/default and serialized byte.
+    added = schema["properties"].pop("researchObservedBarPolicy")
+    assert added["default"] is None
+    assert schema["$defs"].pop("ResearchObservedBarPolicy")["additionalProperties"] is False
+    assert schema == ReferenceExecution.model_json_schema()
     assert models.HistoricalExecutionConfig().model_dump(
         by_alias=True
     ) == ReferenceExecution().model_dump(by_alias=True)
@@ -101,7 +104,15 @@ def test_holding_limit_legacy_migration_is_identical(legacy, timeframe):
 
 
 def test_session_policy_module_is_mechanically_identical():
-    assert ast.dump(ast.parse(inspect.getsource(session_policy))) == ast.dump(
+    actual = ast.parse(inspect.getsource(session_policy))
+    calls = [node for node in ast.walk(actual) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "historical_session_liquidation"]
+    assert len(calls) == 1
+    added = [keyword for keyword in calls[0].keywords if keyword.arg == "deadline_bar_open"]
+    assert len(added) == 1
+    assert ast.unparse(added[0].value) == "getattr(execution, 'researchObservedBarPolicy', None) is not None"
+    calls[0].keywords.remove(added[0])
+    assert ast.dump(actual) == ast.dump(
         ast.parse(inspect.getsource(reference_session))
     )
 

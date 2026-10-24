@@ -129,6 +129,8 @@ async def replay_history_batch(
         state.daily_pnl.clear()
         state.daily_equity.clear()
         frozen_sessions = getattr(request.execution, "researchSessionWindows", None)
+        from ati_shared_sdk.common.market_data.observed_bar_sessions import policy_for_request
+        observed_policy = policy_for_request(request)
         state.session_equity = (
             ResearchSessionEquity(
                 rows=frozen_sessions,
@@ -138,6 +140,7 @@ async def replay_history_batch(
                 initial_cash=request.execution.initial_cash,
                 coverage_policy=getattr(request.execution, "researchBarCoveragePolicy", None),
                 overnight_allowed=overnight_equity_allowed(request.execution, risk_spec),
+                **({"observed_bar_policy": observed_policy} if observed_policy is not None else {}),
             )
             if frozen_sessions is not None
             else None
