@@ -357,6 +357,7 @@ class HistoricalEconomicsMixin:
         last_realized_loss_at: datetime | None = None,
         exit_engine_spec: Any = None,
         entry_atr: float | None = None,
+        entry_cash: float | None = None,
     ) -> bool:
         from ati_shared_sdk.common.pretrade_risk import bind_pretrade_risk_rule
 
@@ -376,6 +377,18 @@ class HistoricalEconomicsMixin:
                     continue
                 if str(rule.get("type") or rule.get("ruleType") or "") in {"max_position_age", "max_unrealized_loss"}:
                     continue
+                account_risk = None
+                if (rule.get('params') or {}).get('riskBudgetScope') == 'remaining_session_after_fees':
+                    from ati_shared_sdk.common.pretrade_risk import ExecutionAccountRiskSnapshot
+                    quantity = abs(float(signal.get('quantity') or request.execution.default_quantity or 1.))
+                    fee = self._round_trip_commission(request.execution, symbol, quantity,
+                        entry_price=float(signal.get('close') or signal.get('price') or 0.))
+                    try:
+                        account_risk = ExecutionAccountRiskSnapshot.from_owner(session.account_rule_state,
+                            symbol=symbol, timestamp=signal.get('timestamp'), cash=entry_cash,
+                            round_trip_commission=fee)
+                    except (ValueError, TypeError):
+                        pass  # The shared rule fails closed when owner facts are unavailable.
                 decision = evaluate_runtime_risk_rule(
                     bind_pretrade_risk_rule(rule, scope=scope, exit_engine_spec=exit_engine_spec),
                     scope=scope,
@@ -387,6 +400,7 @@ class HistoricalEconomicsMixin:
                     positions_by_symbol={symbol: 0.0},
                     point_value_resolver=self._point_value,
                     runtime_context={
+                        'executionAccountRiskSnapshot': account_risk,
                         **self._historical_policies.session_policy.runtime_context(request.execution, request.timeframe, symbol=symbol),
                         "clock": {"timestamp": signal.get("timestamp")},
                         "lifecycle": {"lastRealizedLossAt": last_realized_loss_at},

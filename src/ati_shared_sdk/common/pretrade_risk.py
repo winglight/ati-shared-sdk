@@ -6,9 +6,42 @@ They never calculate indicators, change a configured rule, or invent a stop.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Mapping
 
 from .risk_ee_spec import resolve_ee_rule_semantic
+
+
+@dataclass(frozen=True)
+class ExecutionAccountRiskSnapshot:
+    """Current execution-owner facts; a serialized signal is not an account."""
+    symbol: str
+    timestamp: str
+    session_start_balance: float
+    cash: float
+    daily_loss_amount: float
+    round_trip_commission: float
+
+    @classmethod
+    def from_owner(cls, account, *, symbol, timestamp, cash, round_trip_commission):
+        from .prop_evaluation import AccountRuleState
+        if not isinstance(account, AccountRuleState) or account.current_session is None:
+            raise ValueError('entry_session_risk_owner_unavailable')
+        stamp = timestamp if isinstance(timestamp, datetime) else datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+        values = (account.session_start_balance, cash, account.daily_loss_amount, round_trip_commission)
+        if (stamp.tzinfo is None or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                or account.daily_loss_amount <= 0 or round_trip_commission < 0):
+            raise ValueError('entry_session_risk_owner_invalid')
+        return cls(str(symbol).upper(), stamp.isoformat(), *map(float, values))
+
+    def available_price_risk(self, signal, configured_limit):
+        stamp = signal.get('timestamp')
+        stamp = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+        if str(signal.get('symbol', '')).upper() != self.symbol or stamp != datetime.fromisoformat(self.timestamp):
+            raise ValueError('entry_session_risk_scope_mismatch')
+        remaining = self.daily_loss_amount + self.cash - self.session_start_balance
+        return max(0., min(configured_limit, remaining) - self.round_trip_commission), remaining
 
 
 def _number(value: Any) -> float | None:

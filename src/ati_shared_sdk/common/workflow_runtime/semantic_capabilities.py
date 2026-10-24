@@ -602,6 +602,22 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
 }
 
 
+_CAPABILITIES['feature.state_machine'].append({
+    'capabilityId': 'execution.native_state_machine_position_context.v1',
+    'requirementKinds': ['execution_position_state_transition'],
+    'behaviorModes': ['flat_first_trigger_consumption'], 'ownershipScopes': ['native_execution_ledger'],
+    'configSelector': {'executionPositionContext': 'native_flat_pending.v1'},
+    'inputs': {'executionOwner': {'valueTypes': ['typed_execution_position_snapshot'],
+        'clockRoles': ['decision_clock'], 'cardinality': 'one'}},
+    'output': {'valueType': 'feature_set', 'clock': 'input_clock', 'cardinality': 'one_current_row'},
+    'statefulness': 'partitioned_ordered_state',
+    'guarantees': ['actual_applied_position', 'pending_entry_exit_context', 'current_row_only',
+        'workflow_and_clock_scope', 'serialized_provider_rejected', 'reserved_fields_overridden'],
+    'exclusions': ['position_inference', 'historical_position_backfill', 'paper', 'live'],
+    'environmentCoverage': ['research', 'backtest', 'simulation', 'replay'], 'priority': 100,
+})
+
+
 def semantic_capabilities_for(node_type: str) -> list[dict[str, Any]]:
     """Return an isolated descriptor copy for a registered node type."""
 

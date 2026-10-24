@@ -31,7 +31,7 @@ STATE_MACHINE_VERSION = "feature_state_machine.v1"
 _HISTORY_VALUE_ENCODING = "window_values.v1"
 
 _CONFIG_FIELDS = frozenset(
-    {"version", "partitionBy", "orderBy", "evaluation", "parameters", "windows", "stores", "machines", "exports"}
+    {"version", "partitionBy", "orderBy", "evaluation", "parameters", "windows", "stores", "machines", "exports", "executionPositionContext"}
 )
 _EVALUATION_FIELDS = frozenset({"trigger", "transitionPolicy", "assignments", "nullConditionPolicy"})
 _MACHINE_FIELDS = frozenset({"id", "initialState", "variables", "stores", "transitions"})
@@ -194,6 +194,8 @@ def compile_state_machine_config(
     _reject_unknown_fields(config, _CONFIG_FIELDS, path="config")
     if config.get("version") != STATE_MACHINE_VERSION:
         raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
+    if config.get('executionPositionContext') not in (None, 'native_flat_pending.v1'):
+        raise StateMachineError('Unsupported execution position context.', code='execution_position_context_invalid', path='config.executionPositionContext')
     evaluation = config.get("evaluation") or {}
     if not isinstance(evaluation, Mapping):
         raise StateMachineError("evaluation must be an object.", code="state_machine_policy_invalid", path="config.evaluation")
@@ -409,8 +411,27 @@ def scan_state_machine(
     program: CompiledStateMachineProgram | Mapping[str, Any],
     *,
     checkpoints: Mapping[str, Mapping[str, Any]] | None = None,
+    execution_position_context: Any = None,
+    execution_position_timezone: str | None = None,
+    execution_position_runtime_mode: str | None = None,
 ) -> StateMachineScanResult:
     compiled = program if isinstance(program, CompiledStateMachineProgram) else compile_state_machine_config(program)
+    if compiled.config.get('executionPositionContext') is not None:
+        from ..execution_position_context import (ExecutionPositionContextSnapshot,
+            require_execution_position_snapshot, execution_position_feature_row)
+        if not isinstance(execution_position_context, ExecutionPositionContextSnapshot):
+            raise ValueError('execution_position_provider_unavailable')
+        if len(rows) != 1 or execution_position_timezone is None:
+            raise ValueError('execution_position_current_row_required')
+        row = dict(rows[0])
+        if row.get('is_closed', row.get('isClosed', True)) is not True:
+            raise ValueError('execution_position_closed_bar_required')
+        snapshot = require_execution_position_snapshot(execution_position_context,
+            workflow_hash=execution_position_context.workflow_hash, symbol=row.get('symbol'),
+            timeframe=row.get('timeframe'), timestamp=row.get('timestamp'),
+            runtime_mode=execution_position_runtime_mode)
+        row.update(execution_position_feature_row(snapshot, timezone=execution_position_timezone))
+        rows = [row]
     # Direct/incremental callers may compile before their feature schema exists.
     # Apply the same no-shadowing rule against the actual incoming row fields.
     collisions = sorted({name for row in rows for name in compiled.export_shorthand_names.intersection(row)})

@@ -2020,6 +2020,13 @@ class StrategyStudioWorkflowEngine:
                             nodeId=node.node_id,
                         )
                     )
+            if (node.type == 'feature.state_machine' and node.config.get('executionPositionContext') is not None
+                    and (node.config.get('executionPositionContext') != 'native_flat_pending.v1'
+                         or workflow.workflow_config.stateful is not True
+                         or workflow.workflow_config.evaluation_mode != 'stateful_bar')):
+                issues.append(StrategyStudioWorkflowValidationIssue(severity='error',
+                    path=f'nodes[{index}].config.executionPositionContext', nodeId=node.node_id,
+                    code='execution_position_context_invalid', message='Typed execution position context requires native stateful_bar.'))
             if node.type == "feature.state_machine":
                 try:
                     compile_runtime_state_machine_program(
@@ -5037,6 +5044,24 @@ class StrategyStudioWorkflowEngine:
     ) -> dict[str, Any]:
         features = inputs.get("features")
         feature_rows = self._extract_feature_rows(features)
+        if node.config.get('executionPositionContext') is not None:
+            from ..execution_position_context import (EXECUTION_POSITION_INPUT_KEY,
+                require_execution_position_snapshot, execution_position_feature_row)
+            from ..execution_feedback import execution_feedback_workflow_hash
+            if (node.config.get('executionPositionContext') != 'native_flat_pending.v1'
+                    or context.workflow.workflow_config.stateful is not True
+                    or context.workflow.workflow_config.evaluation_mode != 'stateful_bar'):
+                raise ValueError('execution_position_context_invalid')
+            bar = context.inputs.get('bar')
+            if not isinstance(bar, Mapping):
+                raise ValueError('execution_position_current_row_required')
+            if bar.get('is_closed', bar.get('isClosed', True)) is not True:
+                raise ValueError('execution_position_closed_bar_required')
+            snapshot = require_execution_position_snapshot(context.inputs.get(EXECUTION_POSITION_INPUT_KEY),
+                workflow_hash=execution_feedback_workflow_hash(context.workflow),
+                symbol=context.variables.get('symbol') or context.workflow.execution_profile.symbol,
+                timeframe=context.variables.get('timeframe') or context.workflow.execution_profile.timeframe,
+                timestamp=bar.get('timestamp'), runtime_mode=context.variables.get('runtimeMode'))
         incremental_replay = bool(context.variables.get("__statefulIncrementalReplay__"))
         checkpoints = context.variables.get("stateMachineCheckpoints")
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
@@ -5107,6 +5132,20 @@ class StrategyStudioWorkflowEngine:
                             },
                             "stats": {"rows": 1, "processedRows": 0, "transitions": 0},
                         }
+        if node.config.get('executionPositionContext') is not None:
+            if len(feature_rows) != 1:
+                raise ValueError('execution_position_current_row_required')
+            row = dict(feature_rows[0])
+            raw_stamp = row.get('timestamp')
+            stamp = raw_stamp if isinstance(raw_stamp, datetime) else datetime.fromisoformat(str(raw_stamp).replace('Z','+00:00'))
+            if (str(row.get('symbol', '')).upper() != snapshot.symbol
+                    or normalize_workflow_timeframe_token(row.get('timeframe')) != normalize_workflow_timeframe_token(snapshot.timeframe)
+                    or stamp.tzinfo is None or stamp.astimezone(UTC).isoformat() != snapshot.timestamp):
+                raise ValueError('execution_position_feature_scope_mismatch')
+            # Override reserved provider fields, including serialized upstream
+            # spoofs. Never apply today's position snapshot to historical rows.
+            row.update(execution_position_feature_row(snapshot, timezone=context.workflow.execution_profile.timezone))
+            feature_rows = [row]
         if not feature_rows:
             raise RuntimeError("feature.state_machine requires a new feature row.")
         compile_key = hashlib.sha256(
@@ -5116,7 +5155,11 @@ class StrategyStudioWorkflowEngine:
         if compiled_program is None:
             compiled_program = compile_state_machine_config(node.config)
             self._compiled_state_machine_cache[compile_key] = compiled_program
-        result = scan_state_machine(feature_rows, compiled_program, checkpoints=checkpoint_for_node)
+        result = scan_state_machine(feature_rows, compiled_program, checkpoints=checkpoint_for_node,
+            **({'execution_position_context': snapshot,
+                'execution_position_timezone': context.workflow.execution_profile.timezone,
+                'execution_position_runtime_mode': context.variables.get('runtimeMode')}
+               if node.config.get('executionPositionContext') is not None else {}))
         latest = dict(result.feature_rows[-1]) if result.feature_rows else {}
         output_feature_rows = list(result.feature_rows)
         output_context_rows = 0

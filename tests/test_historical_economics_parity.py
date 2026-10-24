@@ -512,6 +512,26 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
         current = current.replace(
             "bind_pretrade_risk_rule(rule, scope=scope, exit_engine_spec=exit_engine_spec)", "rule")
         current = current.replace("signal=risk_signal", "signal=signal")
+        # Opt-in remaining-session admission is verified separately against real
+        # owner account facts. Normalize only its exact reviewed addition here.
+        reviewed_account_admission = """                account_risk = None
+                if (rule.get('params') or {}).get('riskBudgetScope') == 'remaining_session_after_fees':
+                    from ati_shared_sdk.common.pretrade_risk import ExecutionAccountRiskSnapshot
+                    quantity = abs(float(signal.get('quantity') or request.execution.default_quantity or 1.))
+                    fee = self._round_trip_commission(request.execution, symbol, quantity,
+                        entry_price=float(signal.get('close') or signal.get('price') or 0.))
+                    try:
+                        account_risk = ExecutionAccountRiskSnapshot.from_owner(session.account_rule_state,
+                            symbol=symbol, timestamp=signal.get('timestamp'), cash=entry_cash,
+                            round_trip_commission=fee)
+                    except (ValueError, TypeError):
+                        pass  # The shared rule fails closed when owner facts are unavailable.
+"""
+        for addition in (reviewed_account_admission,
+                         "        entry_cash: float | None = None,\n",
+                         "                        'executionAccountRiskSnapshot': account_risk,\n"):
+            assert current.count(addition) == 1
+            current = current.replace(addition, "", 1)
 
     # New reference-target behavior has its own fill/cost/replay tests. Strip
     # only these exact reviewed additions; every legacy AST remains compared.

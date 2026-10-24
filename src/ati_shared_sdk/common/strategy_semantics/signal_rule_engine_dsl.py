@@ -179,6 +179,8 @@ def compile_signal_rule_engine_config(
         direction=direction,
         node_id=node_id,
     )
+    if config.get('exitSignalTemplate') is not None:
+        _fail('exitSignalTemplate requires signal_rule_engine.dsl.v3.', code='signal_rule_exit_template_version_required', path='config.exitSignalTemplate', node_id=node_id)
     signal_template = config.get("signalTemplate") or {}
     if version == DSL_V2_VERSION:
         if not isinstance(signal_template, Mapping):
@@ -506,6 +508,12 @@ def _compile_signal_rule_engine_v3(
             available_bar_fields=available_bar_fields,
         )
     _validate_template_side_coverage(signal_template, direction=direction, node_id=node_id)
+    exit_template = config.get('exitSignalTemplate') or {}
+    if not isinstance(exit_template, Mapping) or set(exit_template) - {'metadata'}:
+        _fail('exitSignalTemplate supports typed metadata only.', code='signal_rule_exit_template_invalid', path='config.exitSignalTemplate', node_id=node_id)
+    for path, operand in _iter_template_operands(exit_template):
+        _validate_operand(operand, path=f'config.exitSignalTemplate.{path}', node_id=node_id,
+            rule_id=None, available_features=available_features, available_bar_fields=available_bar_fields)
     return CompiledSignalRuleEngine(
         config=config,
         entry_rules=(),
@@ -940,7 +948,7 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                 price = _number(row_context.get("close")) or _number(row_context.get("price"))
                 template = (
                     _materialize_signal_template(
-                        compiled.signal_template,
+                        compiled.signal_template if phase == 'entry' else (compiled.config.get('exitSignalTemplate') or {}),
                         side=side,
                         index=index,
                         rows=anchor_rows,
@@ -948,8 +956,6 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
                         parameters=params,
                         node_id=node_id,
                     )
-                    if phase == "entry"
-                    else {}
                 )
                 template_price = _number(template.pop("entryPrice", None)) if template else None
                 if template_price is not None:

@@ -573,8 +573,9 @@ async def replay_history_batch(
                 position,
                 replay_context=session.stateful_workflow,
                 **({'pending_order': pending_order, 'pending_exit_order': pending_exit_order}
-                   if any(n.enabled and n.type == 'decision.signal_rule_engine'
-                          and n.config.get('entryExecutionGate') == 'flat_no_pending.v1' for n in workflow.nodes) else {}),
+                   if any(n.enabled and (n.type == 'decision.signal_rule_engine'
+                          and n.config.get('entryExecutionGate') == 'flat_no_pending.v1'
+                          or n.type == 'feature.state_machine' and n.config.get('executionPositionContext') == 'native_flat_pending.v1') for n in workflow.nodes) else {}),
             )
             if raw_signal is not None:
                 state.stateful_signal_count += 1
@@ -975,6 +976,7 @@ async def replay_history_batch(
                     session,
                     exit_engine_spec=ee_spec,
                     entry_atr=ee_atr_values[index] if ee_atr_values is not None else None,
+                    entry_cash=cash,
                     last_realized_loss_at=next(
                         (trade.exit_time for trade in reversed(state.trades) if trade.pnl < 0),
                         None,
