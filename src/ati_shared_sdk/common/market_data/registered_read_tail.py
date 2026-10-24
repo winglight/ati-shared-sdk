@@ -145,9 +145,14 @@ async def registered_empty_tail_plan(client, request, datasets, starts, ends, so
         if not binding:
             raise ValueError('registered_empty_tail_unbound_input')
         source = await _bound_source(client, symbol, timeframe, binding, sources)
+        read_start, read_end = starts.get((symbol,timeframe),request.start_time), ends.get((symbol,timeframe),request.end_time)
+        if read_end <= instant(source['endExclusive']):
+            # No suffix lies outside this exact registered source. Its native
+            # query still enforces the full window, file bytes and coverage;
+            # an equity-only empty-tail proof must not reject in-bounds futures.
+            continue
         if source.get('assetClass') not in {'stock', 'etf'}:
             raise ValueError('registered_empty_tail_source_identity_mismatch')
-        read_start, read_end = starts.get((symbol,timeframe),request.start_time), ends.get((symbol,timeframe),request.end_time)
         if rth:
             proof = prove_empty_tail(source, dataset_key=key, logical_start=request.start_time,
                 logical_end=request.end_time, read_start=read_start, read_end=read_end)
