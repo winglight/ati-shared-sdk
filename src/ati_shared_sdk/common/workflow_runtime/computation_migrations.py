@@ -26,7 +26,10 @@ _RAW_REFS = frozenset({"symbol", "timestamp", "time", "timeframe", "barIndex", "
 def canonicalize_indicator_pack_config(config: Mapping[str, Any]) -> dict[str, Any]:
     version = str(config.get("version") or INDICATOR_PACK_V2).strip()
     if version in {INDICATOR_PACK_V3, COMPUTATION_TRANSFORM_V1}:
-        return deepcopy(dict(config))
+        result = deepcopy(dict(config))
+        result.pop('preserveSourceAvailability', None)
+        result.update(_source_clock_contract(config))
+        return result
     if version != INDICATOR_PACK_V2:
         raise ComputationConfigError("computation_config_invalid", f"Unsupported indicator pack version `{version}`.", path="version")
     return _adapt_v2(config)
@@ -136,7 +139,7 @@ def migrate_indicator_pack_v2_to_v3(config: Mapping[str, Any]) -> dict[str, Any]
             "outputs": dict(compiled.outputs),
         })
 
-    migrated = {"version": INDICATOR_PACK_V3, "computations": computations}
+    migrated = {"version": INDICATOR_PACK_V3, "computations": computations, **_source_clock_contract(config)}
     ComputationCompiler().compile(migrated)
     return migrated
 
@@ -243,7 +246,8 @@ def _adapt_v2(config: Mapping[str, Any]) -> dict[str, Any]:
                     "legacyFormula": True,
                 }
             )
-    return {"version": INDICATOR_PACK_V3, "sourceVersion": INDICATOR_PACK_V2, "computations": computations}
+    return {"version": INDICATOR_PACK_V3, "sourceVersion": INDICATOR_PACK_V2, "computations": computations,
+            **_source_clock_contract(config)}
 
 
 def _indicator_instance(
@@ -273,3 +277,11 @@ def _normalize_ref(value: Any) -> str:
 
 
 __all__ = ["canonicalize_indicator_pack_config", "migrate_indicator_pack_v2_to_v3"]
+
+
+def _source_clock_contract(config):
+    value = config.get('preserveSourceAvailability', False)
+    if type(value) is not bool:
+        raise ComputationConfigError('computation_config_invalid',
+            'preserveSourceAvailability must be an explicit boolean.', path='preserveSourceAvailability')
+    return {'preserveSourceAvailability': True} if value else {}

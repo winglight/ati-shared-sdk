@@ -392,6 +392,21 @@ _CAPABILITIES: dict[str, list[dict[str, Any]]] = {
             "exclusions": ["reusable_feature_output", "labeled_classifier", "general_lifecycle"],
             "environmentCoverage": ["research", "backtest", "simulation", "paper", "live", "replay"],
             "priority": 100,
+        },
+        {
+            "capabilityId": "execution.native_position_pending_snapshot.v1",
+            "requirementKinds": ["execution_position_admission"],
+            "behaviorModes": ["flat_no_pending_entries"],
+            "ownershipScopes": ["native_execution_ledger"],
+            "configSelector": {"entryExecutionGate": "flat_no_pending.v1"},
+            "inputs": {"executionOwner": {"valueTypes": ["typed_execution_position_snapshot"],
+                "clockRoles": ["decision_clock"], "cardinality": "one"}},
+            "output": {"valueType": "decision_result", "clock": "anchor_input", "cardinality": "anchor_rows"},
+            "statefulness": "snapshot_only_no_second_ledger",
+            "guarantees": ["actual_applied_position", "pending_entry_exit_gate", "workflow_and_clock_scope", "serialized_provider_rejected"],
+            "exclusions": ["position_inference", "paper", "live", "broker_event_reconstruction"],
+            "environmentCoverage": ["research", "backtest", "simulation", "replay"],
+            "priority": 100,
         }
     ],
     "decision.ml_signal_score": [

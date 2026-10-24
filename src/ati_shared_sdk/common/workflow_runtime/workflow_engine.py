@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 import hashlib
@@ -2140,6 +2140,17 @@ class StrategyStudioWorkflowEngine:
                         )
                     )
             if node.type == "decision.signal_rule_engine":
+                if node.config.get('entryExecutionGate') is not None:
+                    valid_gate = (node.config.get('entryExecutionGate') == 'flat_no_pending.v1'
+                        and node.config.get('version') == DSL_V3_VERSION
+                        and workflow.workflow_config.stateful is True
+                        and workflow.workflow_config.evaluation_mode == 'stateful_bar'
+                        and any(n.enabled and n.type == 'source.execution_feedback' for n in workflow.nodes))
+                    if not valid_gate:
+                        issues.append(StrategyStudioWorkflowValidationIssue(severity='error',
+                            path=f'nodes[{index}].config.entryExecutionGate', nodeId=node.node_id,
+                            code='execution_position_gate_contract_invalid',
+                            message='Native entry gate requires DSL v3, stateful_bar and the registered applied-entry feedback provider.'))
                 entry_rules_missing = False
                 if node.config.get("version") != DSL_V3_VERSION:
                     entry_rules = node.config.get("entryRules")
@@ -3702,6 +3713,11 @@ class StrategyStudioWorkflowEngine:
                             and normalize_workflow_timeframe_token(row["timeframe"]) != expected_timeframe)
                         or any(row[key] is not True for key in ("is_closed", "isClosed") if key in row)):
                     raise RuntimeError(f"explicit_market_bars_row_identity_or_closed_mismatch:{node.node_id}")
+                if config.get("requireCausalSourceClocks") is True:
+                    from ..strategy_semantics.feature_frame import parse_utc_timestamp
+                    for clock in ("availableAt", "revisionAvailableAt"):
+                        if clock in row:
+                            parse_utc_timestamp(row[clock], path=clock)
                 if config.get("requireAvailabilityAtBarEnd") is True:
                     # Legacy numeric formulas expose bar-end availability. Do
                     # not feed them a late/unknown source clock and silently
@@ -4326,6 +4342,7 @@ class StrategyStudioWorkflowEngine:
                 rows,
                 variables={
                     **dict(context.variables),
+                    "__executionTraceNodeId__": node.node_id,
                     "symbol": context.variables.get("symbol") or context.workflow.execution_profile.symbol,
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
@@ -4469,6 +4486,7 @@ class StrategyStudioWorkflowEngine:
                 rows,
                 variables={
                     **dict(context.variables),
+                    "__executionTraceNodeId__": node.node_id,
                     "symbol": context.variables.get("symbol") or context.workflow.execution_profile.symbol,
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
@@ -4900,6 +4918,64 @@ class StrategyStudioWorkflowEngine:
                 node_id=node.node_id,
                 compiled=compiled_signal_rules,
             )
+        if node.config.get("requireCausalAvailability") is True:
+            from ..strategy_semantics.feature_frame import parse_utc_timestamp
+            allowed = set()
+            for row in feature_rows:
+                try:
+                    decision = parse_utc_timestamp(row.get("decisionTime") or row.get("end"), path="decisionTime")
+                    clocks = [parse_utc_timestamp(row.get("availableAt"), path="availableAt")]
+                    if row.get("revisionAvailableAt") is not None:
+                        clocks.append(parse_utc_timestamp(row["revisionAvailableAt"], path="revisionAvailableAt"))
+                    if max(clocks) <= decision and row.get("is_closed", True) is True:
+                        allowed.add(parse_utc_timestamp(row["timestamp"], path="timestamp"))
+                except ValueError:
+                    continue
+            def causal(rows):
+                return [r for r in rows if parse_utc_timestamp(r["timestamp"], path="timestamp") in allowed]
+            signals, runtime = causal(evaluation.signals), causal(evaluation.runtime_signals)
+            evaluation = replace(evaluation, signals=signals, runtime_signals=runtime,
+                latest_signal=(runtime or signals or [None])[-1],
+                rule_traces={**evaluation.rule_traces, 'causalAvailability': {
+                    'eligibleRows': len(allowed), 'blockedSignals': len(evaluation.signals) - len(signals)}})
+        gate = node.config.get("entryExecutionGate")
+        if gate is not None:
+            if gate != "flat_no_pending.v1" or context.workflow.workflow_config.evaluation_mode != "stateful_bar":
+                raise ValueError("execution_position_gate_contract_invalid")
+            from ..execution_position_context import EXECUTION_POSITION_INPUT_KEY, ExecutionPositionContextSnapshot
+            snapshot = context.inputs.get(EXECUTION_POSITION_INPUT_KEY)
+            if not isinstance(snapshot, ExecutionPositionContextSnapshot):
+                raise ValueError("execution_position_provider_required")
+            if (snapshot.workflow_hash != execution_feedback_workflow_hash(context.workflow)
+                    or snapshot.symbol != str(context.workflow.execution_profile.symbol).upper()
+                    or snapshot.timeframe != context.workflow.execution_profile.timeframe):
+                raise ValueError("execution_position_scope_mismatch")
+            bar = context.inputs.get("bar")
+            raw = bar.get("timestamp") if isinstance(bar, Mapping) else None
+            stamp = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if stamp.tzinfo is None or stamp.astimezone(UTC).isoformat() != snapshot.timestamp:
+                raise ValueError("execution_position_clock_mismatch")
+            blocked = bool(snapshot.quantity or snapshot.pending_entry_order_id or snapshot.pending_exit_order_id)
+            def admitted(rows):
+                return [row for row in rows if not blocked or str(row.get("action", "")).upper()
+                        not in {"BUY", "SELL", "OPEN", "ENTRY", "REVERSE"}]
+            if blocked:
+                from ..historical_runtime.event_trace import emit_trace, trace_source_key
+                for candidate in evaluation.signals:
+                    if str(candidate.get('action', '')).upper() in {'BUY', 'SELL', 'OPEN', 'ENTRY', 'REVERSE'}:
+                        emit_trace('EXECUTION_GATE', timestamp=snapshot.timestamp,
+                            source_key=trace_source_key(candidate), contract=gate,
+                            positionQuantity=snapshot.quantity,
+                            pendingEntry=snapshot.pending_entry_order_id is not None,
+                            pendingExit=snapshot.pending_exit_order_id is not None)
+            signals, runtime_signals = admitted(evaluation.signals), admitted(evaluation.runtime_signals)
+            evaluation = replace(evaluation, signals=signals, runtime_signals=runtime_signals,
+                latest_signal=(runtime_signals or signals or [None])[-1],
+                rule_traces={**evaluation.rule_traces, 'executionGate': {
+                    'contract': gate, 'quantity': snapshot.quantity,
+                    'pendingEntry': snapshot.pending_entry_order_id is not None,
+                    'pendingExit': snapshot.pending_exit_order_id is not None,
+                    'blockedEntries': len(evaluation.signals) - len(signals)}})
         if "__nativeComputationReplayStates__" in context.variables:
             # The DSL evaluates a bounded frame locally. Keep the immutable
             # source index in emitted receipts when that frame is continued.

@@ -34,6 +34,7 @@ from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
 from .state import _OpenPosition, _ReplaySession
 from .contracts import HistoricalReplayPolicies
 from .execution_feedback import bind_execution_feedback
+from .event_trace import emit_trace, trace_signal_batch, trace_source_key
 from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
 from zoneinfo import ZoneInfo
 
@@ -489,6 +490,7 @@ async def replay_history_batch(
                     bar,
                     bar_index=session.processed_bars + index,
                 )
+                applied_entry = False
                 pending_order, lifecycle_event = advance_pending_entry_order(
                     pending_order,
                     bar,
@@ -521,6 +523,13 @@ async def replay_history_batch(
                             )),
                         point_value=point_value,
                     )
+                    applied_entry = position is not None and position is not previous_position and position.quantity > 0
+                    if applied_entry:
+                        position.entry_order['nativeOrderId'] = pending_order.order_id
+                        position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
+                        emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
+                            orderId=pending_order.order_id, quantity=position.quantity, price=position.entry_price)
+
                     if (session.execution_feedback is not None and position is not None
                             and position is not previous_position and position.quantity > 0):
                         # Lifecycle FILLED can still be rejected by final sizing,
@@ -546,6 +555,10 @@ async def replay_history_batch(
                             cash=cash, point_value=point_value,
                         )
                 if pending_order.state != "PENDING_ORDER":
+                    emit_trace('ORDER_TERMINAL', timestamp=current_time,
+                        source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
+                        lifecycleState=pending_order.state, appliedEntry=applied_entry,
+                        reason=(lifecycle_event.reason if lifecycle_event is not None else None))
                     session.filled_entry_budget.release(pending_order.order_id)
                     if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
                         observer.pending_terminal(pending_order, current_time)
@@ -559,6 +572,9 @@ async def replay_history_batch(
                 market_data,
                 position,
                 replay_context=session.stateful_workflow,
+                **({'pending_order': pending_order, 'pending_exit_order': pending_exit_order}
+                   if any(n.enabled and n.type == 'decision.signal_rule_engine'
+                          and n.config.get('entryExecutionGate') == 'flat_no_pending.v1' for n in workflow.nodes) else {}),
             )
             if raw_signal is not None:
                 state.stateful_signal_count += 1
@@ -603,6 +619,7 @@ async def replay_history_batch(
         if observer is not None:
             raw_signal = observer.source_batch(raw_signal, bar, session.processed_bars + index,
                                                position=position, pending=pending_order)
+        raw_signal = trace_signal_batch(raw_signal, bar, session.processed_bars + index)
         signal = self._select_backtest_signal(raw_signal, position=position)
         # Capture admission against the position observed by this source batch.
         # A protective/account exit later in this bar cannot turn a previously
@@ -832,6 +849,8 @@ async def replay_history_batch(
                     if isinstance(raw_signal, Mapping)
                     else [],
                 )
+                emit_trace('EE_DECISION', timestamp=bar_close_time, source_key=position.entry_order.get('sourceSignalKey'),
+                    action=decision.action.type, ruleId=decision.source.rule_id)
                 signal = exit_signal
                 if observer is not None:
                     observer.exit_checks += 1
@@ -924,6 +943,11 @@ async def replay_history_batch(
             and not session.account_rule_state.session_locked
         )
         for signal in entry_candidates:
+            if signal is not None and self._is_entry_signal(signal):
+                emit_trace('OPPORTUNITY', timestamp=self._bar_close_timestamp(bar, request.timeframe),
+                    source_key=trace_source_key(signal), positionOpen=position is not None,
+                    pendingEntry=pending_order is not None, pendingExit=pending_exit_order is not None,
+                    accountAllowed=account_rules_allow_entry)
             can_enter = (
                 signal is not None
                 and self._is_entry_signal(signal)
@@ -991,6 +1015,8 @@ async def replay_history_batch(
                     if budget.reserve(
                         pending_order.order_id, current_time, limit=daily_entry_limit(risk_spec)
                     ):
+                        emit_trace('ORDER', timestamp=current_time, source_key=trace_source_key(signal),
+                            orderId=pending_order.order_id, state='SUBMITTED', quantity=pending_order.quantity)
                         self._record_entry_risk_state(signal, request, session)
                         if observer is not None and getattr(observer, "account_recorder", None) is not None:
                             observer.pending_submitted(pending_order, current_time)
@@ -1031,6 +1057,12 @@ async def replay_history_batch(
                             point_value=point_value,
                         )
                         pending_order.state = "FILLED" if position is not None and position is not previous_position else "REJECTED"
+                        if position is not None and position is not previous_position and position.quantity > 0:
+                            position.entry_order['nativeOrderId'] = pending_order.order_id
+                            position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
+                            emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
+                                orderId=pending_order.order_id, quantity=position.quantity, price=position.entry_price)
+
                         if (session.execution_feedback is not None and position is not None
                                 and position is not previous_position and position.quantity > 0):
                             # Lifecycle FILLED can still be rejected by final sizing,
@@ -1057,6 +1089,10 @@ async def replay_history_batch(
                             )
                     if blocked:
                         pending_order.state = "REJECTED"
+                    emit_trace('ORDER_TERMINAL', timestamp=self._bar_close_timestamp(bar, request.timeframe),
+                        source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
+                        lifecycleState=pending_order.state,
+                        appliedEntry=(position is not None and not blocked and position is not previous_position))
                     session.filled_entry_budget.release(pending_order.order_id)
                     if observer is not None and getattr(observer, "account_recorder", None) is not None:
                         observer.pending_terminal(pending_order, self._bar_close_timestamp(bar, request.timeframe))

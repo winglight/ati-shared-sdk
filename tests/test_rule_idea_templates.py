@@ -83,9 +83,10 @@ def test_unsupported_mechanisms_and_versions_are_never_approximated(key, version
 def test_catalog_is_summary_only_and_does_not_claim_other_families():
     result = rule_idea_template_catalog()
     assert [i['templateId'] for i in result['templates']][:2] == IDS
-    assert len(result['templates']) == 9
+    assert len(result['templates']) == 11
     assert all('definition' not in i and 'parameterSchema' not in i for i in result['templates'])
-    assert {'FIRST_TRIGGER_SINGLE_POSITION'} <= set(result['unsupportedFamilies'])
+    assert result['unsupportedFamilies'] == []
+    assert any(t['templateId'] == 'rule.first_applied_entry_cycle' for t in result['templates'])
     old = deepcopy(result)
     result['templates'][0]['name'] = 'changed'
     assert rule_idea_template_catalog() == old

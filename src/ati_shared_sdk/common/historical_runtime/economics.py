@@ -400,7 +400,12 @@ class HistoricalEconomicsMixin:
                 if observer is not None:
                     observer.rule_decision(rule, decision)
                 if decision is not None and str(decision.get("decision") or "").lower() == "block":
+                    from .event_trace import emit_trace, trace_source_key
+                    emit_trace('RISK', timestamp=signal.get('timestamp'), source_key=trace_source_key(signal),
+                        allowed=False, ruleId=rule.get('ruleId'), decision=decision)
                     return False
+        from .event_trace import emit_trace, trace_source_key
+        emit_trace('RISK', timestamp=signal.get('timestamp'), source_key=trace_source_key(signal), allowed=True)
         return True
 
     @staticmethod
@@ -963,6 +968,12 @@ class HistoricalEconomicsMixin:
             **shadow_trade_evidence,
         )
         state.trades.append(trade)
+        from .event_trace import emit_trace
+        emit_trace('EE' if ee_rule_id else 'EXIT', timestamp=exit_time,
+            source_key=position.entry_order.get('sourceSignalKey'),
+            orderId=position.entry_order.get('nativeOrderId'), tradeId=trade.trade_id,
+            ruleId=ee_rule_id, reason=reason, quantity=position.quantity, price=price,
+            grossPnl=gross_pnl, commission=commission, netPnl=pnl)
         state.markers.append(
             {
                 "time": exit_time.isoformat(),
