@@ -562,6 +562,32 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
         assert addition in current
         current = current.replace(addition, original)
 
+    # Reviewed passive observations read the decision/fill facts already owned
+    # here. event_trace only writes its ContextVar sidecar: it does not mutate
+    # signal, decision, position, cash or trade. Normalize these exact imports
+    # and calls, preserving every branch, return, calculation and state write.
+    # Do not remove arbitrary emit_trace calls or statements by node type/name.
+    reviewed_passive_trace_calls = {
+        "_entry_risk_allows": [
+            ('                    from .event_trace import emit_trace, trace_source_key\n'
+             "                    emit_trace('RISK', timestamp=signal.get('timestamp'), source_key=trace_source_key(signal),\n"
+             "                        allowed=False, ruleId=rule.get('ruleId'), decision=decision)\n"),
+            ('        from .event_trace import emit_trace, trace_source_key\n'
+             "        emit_trace('RISK', timestamp=signal.get('timestamp'), source_key=trace_source_key(signal), allowed=True)\n"),
+        ],
+        "_close_position": [
+            ('        from .event_trace import emit_trace\n'
+             "        emit_trace('EE' if ee_rule_id else 'EXIT', timestamp=exit_time,\n"
+             "            source_key=position.entry_order.get('sourceSignalKey'),\n"
+             "            orderId=position.entry_order.get('nativeOrderId'), tradeId=trade.trade_id,\n"
+             '            ruleId=ee_rule_id, reason=reason, quantity=position.quantity, price=price,\n'
+             '            grossPnl=gross_pnl, commission=commission, netPnl=pnl)\n'),
+        ],
+    }
+    for addition in reviewed_passive_trace_calls.get(name, []):
+        assert current.count(addition) == 1
+        current = current.replace(addition, "", 1)
+
     class AdapterImports(ast.NodeTransformer):
         def visit_ImportFrom(self, node):
             if node.module in {"research_session_policy", "research_execution_policy"}:
