@@ -27,6 +27,8 @@ class HistoricalOwnerHelpers:
             state.session_equity.settle_terminal(
                 bar, cash=cash, trades=state.trades[state.session_equity.trade_count:],
             )
+        if getattr(state, "data_day_equity", None) is not None:
+            state.data_day_equity.settle_terminal(bar, cash=cash)
         equity_peak = max(equity_peak, cash)
         drawdown = equity_peak - cash
         state.max_drawdown = max(state.max_drawdown, drawdown)
@@ -121,3 +123,4 @@ class HistoricalOwnerHelpers:
             defaults_mapping["orderType"] = "MKT"
             resolved["defaults"] = defaults_mapping
         return resolved
+
