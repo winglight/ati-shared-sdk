@@ -119,3 +119,5 @@ def test_shared_replay_records_only_economic_bars_and_final_costs(monkeypatch):
     assert contract['observedBarCount'] == len(args['bars'])
     assert contract['observedBarCount'] < len(args['bars']) + len(args['warmup_bars'])
     assert rows[0]['date'] == '2026-01-05'
+    assert rows[0]['equity'] == pytest.approx(result['endingCash'])
+    assert rows[0]['pnl'] == pytest.approx(result['netPnl'])
