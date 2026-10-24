@@ -1014,6 +1014,19 @@ def _rules(value: Any, *, path: str, node_id: str | None, require_enabled: bool)
     return rules
 
 
+def _feature_reference_key(ref: str, fields: Collection[str]) -> str:
+    """Resolve an explicit feature namespace without rewriting saved rules.
+
+    Exact field names always win, including legacy names containing a dot.
+    Only the documented feature namespace may qualify an existing row field.
+    """
+    if ref in fields:
+        return ref
+    if ref.startswith("feature.") and ref[8:] in fields:
+        return ref[8:]
+    return ref
+
+
 def _validate_operand(
     operand: Any,
     *,
@@ -1030,7 +1043,7 @@ def _validate_operand(
         ref = str(operand.get("ref") or "").strip()
         if not ref:
             _fail("Feature operand ref is required.", code="signal_rule_dsl_invalid_operand", path=f"{path}.ref", node_id=node_id, rule_id=rule_id)
-        if ref not in available_features:
+        if _feature_reference_key(ref, available_features) not in available_features:
             _fail(f"Unknown feature ref: {ref}", code="signal_rule_dsl_unknown_feature", path=f"{path}.ref", node_id=node_id, rule_id=rule_id)
     elif operand_type == "bar":
         field = str(operand.get("field") or "").strip()
@@ -1295,7 +1308,7 @@ def _operand_value(
     operand_type = str(operand.get("type") or "").strip().lower()
     if operand_type == "feature":
         ref = str(operand.get("ref") or "").strip()
-        return rows[index].get(ref)
+        return rows[index].get(_feature_reference_key(ref, rows[index]))
     if operand_type == "bar":
         return bars[index].get(str(operand.get("field") or "").strip())
     if operand_type == "constant":
