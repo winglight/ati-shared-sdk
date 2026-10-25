@@ -166,11 +166,18 @@ def _compute(context, inputs, parameters):
     multiplier = float(parameters["volatilityMultiplier"])
     session_open_time = _session_time(parameters["sessionOpenTime"], "sessionOpenTime")
     session_close_time = _session_time(parameters["sessionCloseTime"], "sessionCloseTime")
-    history: dict[int, list[tuple[str, float]]] = defaultdict(list)
-    current_session: str | None = None
-    current_open: float | None = None
-    previous_close: float | None = None
-    last_rth_close: float | None = None
+    # The batch and continuation paths execute the same loop. Retain the exact
+    # per-bucket suffix, including the current session's upsert semantics.
+    saved_state = getattr(context, "replay_state", None)
+    state = saved_state if saved_state is not None else {}
+    identity = dict(parameters)
+    if state.setdefault("parameters", identity) != identity:
+        raise ValueError("intraday_noise_checkpoint_parameters_changed")
+    history = defaultdict(list, {int(key): list(values) for key, values in state.get("history", {}).items()})
+    current_session = state.get("currentSession")
+    current_open = state.get("currentOpen")
+    previous_close = state.get("previousClose")
+    last_rth_close = state.get("lastRthClose")
     upper: list[float | None] = []
     lower: list[float | None] = []
     average_move: list[float | None] = []
@@ -215,8 +222,12 @@ def _compute(context, inputs, parameters):
 
         if close_value is not None and anchor_open not in {None, 0.0}:
             _upsert(history[bucket], session, abs(close_value / anchor_open - 1.0))
+            history[bucket] = history[bucket][-sessions:]
             last_rth_close = close_value
 
+    state.update(history={str(key): values for key, values in history.items()},
+                 currentSession=current_session, currentOpen=current_open,
+                 previousClose=previous_close, lastRthClose=last_rth_close)
     return {
         "upper": upper,
         "lower": lower,

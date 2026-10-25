@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Mapping
@@ -30,6 +31,7 @@ class HistoricalWorkflowSignalsMixin:
         computation_replay_states: dict[str, Any] | None = None,
         feature_checkpoint_replay: Any | None = None,
     ) -> list[Mapping[str, Any] | None] | None:
+        preparation_started = time.perf_counter()
         inputs = self._build_vector_workflow_inputs(bars, request, market_data, workflow=workflow)
         engine = self._historical_workflow_engine
         run_workflow = (partial(feature_checkpoint_replay.run, engine)
@@ -83,6 +85,8 @@ class HistoricalWorkflowSignalsMixin:
                     f"{failure_detail}"
                 )
             raise RuntimeError("Backtest vectorized workflow execution did not complete without an error detail.")
+        from .event_trace import record_node_performance
+        record_node_performance("__signal_preparation__", "workflow", time.perf_counter() - preparation_started)
         if feature_trace_sink is not None:
             feature_trace_sink.extend(self._extract_historical_feature_trace(run))
         rows = _engine_extract_signal_rows(run.output)

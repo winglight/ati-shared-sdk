@@ -13,6 +13,7 @@ import json
 import math
 import os
 import traceback
+from time import perf_counter
 from types import CodeType
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from uuid import uuid4
@@ -3471,6 +3472,7 @@ class StrategyStudioWorkflowEngine:
                     resolved_inputs[list_key].append(input_value)
                 resolved_inputs[edge.to_input_key] = input_value
             node_started_at = datetime.now(UTC)
+            node_started_clock = perf_counter()
             cache_key = self._build_cache_key(node, resolved_inputs)
             cache_enabled = node.node_id not in feedback_nodes and self._is_cache_enabled(node)
             stream_events = 1
@@ -3508,6 +3510,8 @@ class StrategyStudioWorkflowEngine:
                 outputs[node.node_id] = output
                 finished_at = datetime.now(UTC)
                 duration_ms = (finished_at - node_started_at).total_seconds() * 1000.0
+                from ..historical_runtime.event_trace import record_node_performance
+                record_node_performance(node.node_id, node.type, perf_counter() - node_started_clock)
                 stream_events += 1
                 metrics = {
                     "cacheEnabled": cache_enabled,
@@ -4498,6 +4502,8 @@ class StrategyStudioWorkflowEngine:
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
                 node_config=node.config,
+                replay_state=(context.variables["__nativeComputationReplayStates__"].setdefault(node.node_id, {})
+                              if "__nativeComputationReplayStates__" in context.variables else None),
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
