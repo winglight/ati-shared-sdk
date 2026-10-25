@@ -145,6 +145,9 @@ async def replay_history_batch(
             if frozen_sessions is not None
             else None
         )
+        from .data_day_equity import ObservedDataDayEquity
+        state.data_day_equity = (ObservedDataDayEquity.for_request(request)
+                                 if frozen_sessions is None else None)
         state.report_bars.clear()
         state.max_drawdown = 0.0
         state.max_drawdown_pct = 0.0
@@ -1215,6 +1218,9 @@ async def replay_history_batch(
                 exposed_after=position is not None,
                 trades=state.trades[trade_count_before:],
             )
+        if getattr(state, "data_day_equity", None) is not None:
+            state.data_day_equity.observe_bar(bar, equity=equity,
+                                             trades=state.trades[trade_count_before:])
         # Report days use the declared market zone, independently of the
         # UTC instant and the account policy's Chicago trading session.
         state.daily_equity[
@@ -1302,3 +1308,4 @@ async def replay_history_batch(
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
     return session
+
