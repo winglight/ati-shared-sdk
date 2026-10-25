@@ -500,6 +500,20 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     )
     current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
 
+    if name == "_point_value":
+        # BUG380: frozen equity/ETF identity intentionally precedes symbol-based
+        # futures inference. Whitelist only this exact reviewed adapter; the
+        # legacy fallback and every other AST node remain strictly compared.
+        # Scope, identity, fallback and restoration are covered behaviorally.
+        reviewed = (
+            "        from .instrument_context import frozen_instrument_value\n"
+            '        frozen = frozen_instrument_value(symbol, "pointValue")\n'
+            "        if frozen is not None:\n"
+            "            return float(frozen)\n"
+        )
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, "", 1)
+
     if name == "_commission_rate":
         # BUG377 removes the duplicate fee table without repricing historical
         # model-only runs. Explicit current defaults use v2; no-profile replay
@@ -639,3 +653,32 @@ def test_neutral_trade_record_retains_original_field_aliases_and_validation():
 
     assert fields(shared.HistoricalTradeFact) == fields(StudioBacktestTradeRecord)
     assert shared.HistoricalTradeFact.model_config == StudioBacktestTradeRecord.model_config
+
+
+@pytest.mark.parametrize("symbol, expected", [
+    ("ES", 50.0), ("MES", 5.0), ("MNQ", 2.0), ("AAPL", 1.0),
+    ("UNKNOWN", 1.0),
+])
+def test_point_value_without_frozen_context_preserves_legacy_economics(symbol, expected):
+    assert HistoricalEconomicsMixin._point_value(symbol) == expected
+    assert HistoricalEconomicsMixin._point_value(symbol) == LegacyRunner._point_value(symbol)
+
+
+@pytest.mark.parametrize("mutation", [
+    ('return float(resolve_index_future_point_value(symbol) or 1.0)',
+     'return float(resolve_index_future_point_value(symbol) or 2.0)'),
+    ('return float(frozen)', 'return float(frozen) * 2'),
+])
+def test_point_value_ast_whitelist_rejects_unreviewed_economic_changes(monkeypatch, mutation):
+    original_getsource = inspect.getsource
+
+    def mutated_getsource(obj):
+        source = original_getsource(obj)
+        if obj is HistoricalEconomicsMixin._point_value:
+            assert source.count(mutation[0]) == 1
+            return source.replace(*mutation, 1)
+        return source
+
+    monkeypatch.setattr(inspect, "getsource", mutated_getsource)
+    with pytest.raises(AssertionError):
+        test_all_economic_methods_have_only_whitelisted_adapter_changes("_point_value")

@@ -23,3 +23,58 @@ def test_context_is_restored_after_failure_and_explicit_equity_identity_beats_fu
     assert execution_price_increment('ABC')==.01
     assert replay(instrument=inst(.0001,'ES'))==(.0001,1)
     assert HistoricalEconomicsMixin._point_value('ES')==50
+
+
+@pytest.mark.parametrize("asset_class", ["equity", "etf"])
+def test_frozen_point_value_matches_identity_not_futures_symbol(asset_class):
+    @with_frozen_instrument
+    def values(*, instrument):
+        return tuple(HistoricalEconomicsMixin._point_value(symbol)
+                     for symbol in ("ES", "es", "MES", "UNKNOWN"))
+
+    instrument = dict(inst(.01, "eS"), assetClass=asset_class)
+    assert values(instrument=instrument) == (1.0, 1.0, 5.0, 1.0)
+    assert HistoricalEconomicsMixin._point_value("ES") == 50.0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_nested_point_value_scope_restores_outer_and_default(fail):
+    @with_frozen_instrument
+    def inner(*, instrument):
+        assert HistoricalEconomicsMixin._point_value("ES") == 50.0
+        assert HistoricalEconomicsMixin._point_value("MES") == 1.0
+        if fail:
+            raise RuntimeError("cancelled")
+
+    @with_frozen_instrument
+    def outer(*, instrument):
+        assert HistoricalEconomicsMixin._point_value("ES") == 1.0
+        if fail:
+            with pytest.raises(RuntimeError, match="cancelled"):
+                inner(instrument=inst(.01, "MES"))
+        else:
+            inner(instrument=inst(.01, "MES"))
+        assert HistoricalEconomicsMixin._point_value("ES") == 1.0
+        assert HistoricalEconomicsMixin._point_value("MES") == 5.0
+
+    outer(instrument=inst(.01, "ES"))
+    assert HistoricalEconomicsMixin._point_value("ES") == 50.0
+    assert HistoricalEconomicsMixin._point_value("MES") == 5.0
+
+
+def test_parallel_point_values_are_isolated_from_other_frozen_identities():
+    from threading import Barrier
+    barrier = Barrier(2)
+
+    @with_frozen_instrument
+    def values(*, instrument):
+        barrier.wait(timeout=5)
+        return (HistoricalEconomicsMixin._point_value("ES"),
+                HistoricalEconomicsMixin._point_value("MES"))
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda symbol: values(instrument=inst(.01, symbol)),
+                                ["ES", "MES"]))
+    assert results == [(1.0, 5.0), (50.0, 1.0)]
+    assert HistoricalEconomicsMixin._point_value("ES") == 50.0
+    assert HistoricalEconomicsMixin._point_value("MES") == 5.0
