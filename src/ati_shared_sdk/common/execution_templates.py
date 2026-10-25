@@ -551,7 +551,7 @@ FEE_PROFILE_ALPACA_US_EQUITY_PAPER = FeeProfile(
     sourceRefs=[SourceRef(label="Alpaca Brokerage Fee Schedule", url="https://files.alpaca.markets/disclosures/library/BrokFeeSched.pdf", verifiedAt=_VERIFIED_AT)],
 )
 
-FEE_PROFILE_IBKR_DEFAULT = FeeProfile(
+FEE_PROFILE_IBKR_DEFAULT_V1 = FeeProfile(
     feeProfileId="fee_profile.ibkr_default.v1",
     version="1",
     name="IBKR Default",
@@ -566,6 +566,20 @@ FEE_PROFILE_IBKR_DEFAULT = FeeProfile(
 )
 
 
+# Never rewrite a registered fee table: persisted v1 requests must replay with
+# their original economics. New default requests use the corrected MNQ/MES
+# round-turn rates; all other instruments and stock caps remain unchanged.
+_ibkr_default_v2 = FEE_PROFILE_IBKR_DEFAULT_V1.model_dump(
+    by_alias=True, exclude={"profile_hash"}, mode="json",
+)
+_ibkr_default_v2.update(
+    feeProfileId="fee_profile.ibkr_default.v2", version="2",
+    effectiveFrom="2026-10-25T00:00:00Z",
+)
+_ibkr_default_v2["components"][0]["productRates"].update(MNQ="1.22", MES="1.22")
+FEE_PROFILE_IBKR_DEFAULT = FeeProfile.model_validate(_ibkr_default_v2)
+
+
 SPEC_TEMPLATE_REGISTRY: dict[str, SpecTemplate] = {
     RISK_TOPSTEP_50K.template_id: RISK_TOPSTEP_50K,
     EE_TOPSTEP_50K.template_id: EE_TOPSTEP_50K,
@@ -573,7 +587,7 @@ SPEC_TEMPLATE_REGISTRY: dict[str, SpecTemplate] = {
 
 FEE_PROFILE_REGISTRY: dict[str, FeeProfile] = {
     profile.fee_profile_id: profile
-    for profile in (FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ, FEE_PROFILE_TOPSTEP_FUTURES, FEE_PROFILE_ALPACA_US_EQUITY_PAPER)
+    for profile in (FEE_PROFILE_IBKR_DEFAULT_V1, FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ, FEE_PROFILE_TOPSTEP_FUTURES, FEE_PROFILE_ALPACA_US_EQUITY_PAPER)
 }
 
 # The registry retains superseded profiles so persisted historical runs remain
@@ -584,17 +598,27 @@ FEE_PROFILE_CATALOG_IDS = (
     FEE_PROFILE_ALPACA_US_EQUITY_PAPER.fee_profile_id,
 )
 
-RUN_TEMPLATE_DEFAULT = TaskTemplate(
+RUN_TEMPLATE_DEFAULT_V1 = TaskTemplate(
     templateId="run_template.default",
     templateVersion="1",
     name="Default",
     appliesTo=["backtest", "simulation"],
     defaultsByRunType={
-        "backtest": {"execution": {"initialCash": 100000, "defaultQuantity": 1, "feeProfileId": FEE_PROFILE_IBKR_DEFAULT.fee_profile_id, "commissionModel": "IBKR_DEFAULT", "fillModel": "next_bar_open", "flattenAtEnd": True}, "monteCarlo": {"enabled": True, "profile": "deployment_readiness", "iterationCount": 2000}},
-        "simulation": {"execution": {"initialCash": 100000, "defaultQuantity": 1, "feeProfileId": FEE_PROFILE_IBKR_DEFAULT.fee_profile_id, "commissionModel": "IBKR_DEFAULT", "fillModel": "next_bar_open", "slippageTicks": [0, 1, 2]}, "monteCarloStress": {"enabled": True, "profile": "execution_readiness", "iterationCount": 1000}},
+        "backtest": {"execution": {"initialCash": 100000, "defaultQuantity": 1, "feeProfileId": FEE_PROFILE_IBKR_DEFAULT_V1.fee_profile_id, "commissionModel": "IBKR_DEFAULT", "fillModel": "next_bar_open", "flattenAtEnd": True}, "monteCarlo": {"enabled": True, "profile": "deployment_readiness", "iterationCount": 2000}},
+        "simulation": {"execution": {"initialCash": 100000, "defaultQuantity": 1, "feeProfileId": FEE_PROFILE_IBKR_DEFAULT_V1.fee_profile_id, "commissionModel": "IBKR_DEFAULT", "fillModel": "next_bar_open", "slippageTicks": [0, 1, 2]}, "monteCarloStress": {"enabled": True, "profile": "execution_readiness", "iterationCount": 1000}},
     },
     reportProfileRef={"profileId": "report_profile.default.v1"},
 )
+
+# Versioned default selection, separate from historical template resolution.
+_run_template_default_v2 = RUN_TEMPLATE_DEFAULT_V1.model_dump(
+    by_alias=True, exclude={"template_hash"}, mode="json",
+)
+_run_template_default_v2["templateVersion"] = "2"
+for _run_defaults in _run_template_default_v2["defaultsByRunType"].values():
+    _run_defaults["execution"]["feeProfileId"] = FEE_PROFILE_IBKR_DEFAULT.fee_profile_id
+RUN_TEMPLATE_DEFAULT = TaskTemplate.model_validate(_run_template_default_v2)
+
 
 RUN_TEMPLATE_TOPSTEP_50K = TaskTemplate(
     templateId="run_template.topstep_50k_combine",
@@ -686,7 +710,9 @@ def resolve_spec_template(template_id: str, *, version: str | None = None) -> Sp
 
 
 def resolve_task_template(template_id: str, *, version: str | None = None) -> TaskTemplate:
-    template = TASK_TEMPLATE_REGISTRY.get(template_id)
+    template = (RUN_TEMPLATE_DEFAULT_V1
+        if template_id == RUN_TEMPLATE_DEFAULT_V1.template_id and version == "1"
+        else TASK_TEMPLATE_REGISTRY.get(template_id))
     if template is None or (version is not None and template.template_version != version):
         raise KeyError(f"unknown task template: {template_id}@{version or 'latest'}")
     return template.model_copy(deep=True)

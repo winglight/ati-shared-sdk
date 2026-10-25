@@ -32,7 +32,9 @@ from ati_shared_sdk.common.ee_engine import (
     EEContext, EEPosition, EERiskState, estimate_ee_atr, extract_ee_atr_period,
     initialize_ee_entry_protection, reference_take_profit_price_from_signal, has_reference_take_profit,
 )
-from ati_shared_sdk.common.execution_templates import FeeFill, calculate_fill_fees, resolve_fee_profile
+from ati_shared_sdk.common.execution_templates import (
+    FEE_PROFILE_IBKR_DEFAULT_V1, FeeFill, calculate_fill_fees, resolve_fee_profile,
+)
 from ati_shared_sdk.common.order_lifecycle import PendingEntryOrder, historical_bar_close_time
 from ati_shared_sdk.common.order_runner import ExecutionQuote, ExitExecutionIntent, build_exit_execution_plan
 from ati_shared_sdk.common.pricing_defaults import extract_index_future_root, resolve_index_future_point_value
@@ -1097,10 +1099,18 @@ class HistoricalEconomicsMixin:
         if model in {"", "none", "zero", "no_commission"}:
             return "per_contract", 0.0
         if model in {"ibkr_default", "ibkr", "interactive_brokers"}:
-            root = extract_index_future_root(symbol)
             if resolve_index_future_point_value(symbol) is not None:
-                rate = IBKR_DEFAULT_MICRO_FUTURES_COMMISSION if root in MICRO_FUTURES_ROOTS else IBKR_DEFAULT_FUTURES_COMMISSION
-                return "per_contract", rate
+                # Model-only execution predates versioned profiles and must
+                # replay with legacy v1 economics. New defaults select v2
+                # explicitly; never silently reprice a frozen no-profile run.
+                root = extract_index_future_root(symbol)
+                if root not in FEE_PROFILE_IBKR_DEFAULT_V1.components[0].product_rates:
+                    # Preserve legacy model-only pricing for other index futures.
+                    return "per_contract", IBKR_DEFAULT_FUTURES_COMMISSION
+                charge = calculate_fill_fees(FEE_PROFILE_IBKR_DEFAULT_V1, FeeFill(
+                    product=symbol, assetClass="FUT", side="buy", quantity=1, price=1,
+                ))
+                return "per_contract", float(charge.total)
             return "per_share", IBKR_DEFAULT_US_STOCK_PER_SHARE_COMMISSION
         if model.startswith("fixed:"):
             try:
