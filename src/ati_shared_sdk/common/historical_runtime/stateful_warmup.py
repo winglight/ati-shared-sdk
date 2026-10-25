@@ -130,7 +130,10 @@ def _warmup_plan(workflow, boundary_node_ids):
     while True:
         added = {
             key for key in machines - eligible
-            if incoming[key] and all(
+            # This implicit dependency has no graph edge. Native owner context
+            # exists only during scored per-bar replay, never market-only warmup.
+            if nodes[key].config.get("executionPositionContext") is None
+            and incoming[key] and all(
                 str(e.from_node_id) in boundary | eligible and getattr(e, "when", None) is None
                 for e in incoming[key]
             )
