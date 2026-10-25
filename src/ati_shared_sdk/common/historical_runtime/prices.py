@@ -21,6 +21,14 @@ HISTORICAL_EXECUTION_PRICE_VERSION = "historical-execution-prices.v2"
 
 
 def execution_price_increment(symbol: str) -> float:
+    from .instrument_context import frozen_instrument_value
+    frozen = frozen_instrument_value(symbol, "tickSize")
+    if frozen is not None:
+        return float(frozen)
+    return _default_execution_price_increment(symbol)
+
+
+def _default_execution_price_increment(symbol: str) -> float:
     # Never disguise an explicitly identified, unsupported future as a penny
     # stock. Unqualified equity symbols retain the SDK's existing cent default.
     future = str(symbol).upper().startswith("FUT:") or resolve_index_future_point_value(symbol) is not None

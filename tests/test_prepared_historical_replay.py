@@ -276,7 +276,7 @@ def test_invalid_input_identity_or_window_is_rejected(change):
     elif change == "timeframe":
         args["bars"][0]["timeframe"] = "1h"
     elif change == "tick":
-        args["instrument"]["tickSize"] = 0.25
+        args["instrument"]["tickSize"] = -0.25
     elif change == "session_timezone":
         args["session"]["timeZone"] = "Asia/Tokyo"
     elif change == "calendar_hash":

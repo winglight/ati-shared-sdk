@@ -39,6 +39,7 @@ from .owner_helpers import HistoricalOwnerHelpers, normalize_utc_datetime
 from .replay import replay_history_batch
 from .warmup import ExecutionBars
 from .prices import execution_price_increment
+from .instrument_context import with_frozen_instrument
 from ati_shared_sdk.common.ee_engine import extract_ee_atr_period
 from ati_shared_sdk.common.execution_templates import resolve_fee_profile
 
@@ -474,6 +475,7 @@ class _PreparedOwner(
             raise asyncio.CancelledError()
 
 
+@with_frozen_instrument
 def run_prepared(
     *,
     workflow,

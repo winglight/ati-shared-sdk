@@ -81,6 +81,7 @@ class MarketDataRangeResponse(BaseModel):
     symbol: str = Field(...)
     timeframe: str = Field(...)
     count: int = Field(..., ge=0)
+    source_coverage: dict[str, Any] | None = Field(None, alias="sourceCoverage")
     items: list[MarketDataBarPayload] = Field(default_factory=list)
     start: datetime | None = Field(None)
     end: datetime | None = Field(None)
@@ -1302,6 +1303,13 @@ class MarketDataServiceClient:
                 await _close()
             except Exception:
                 LOGGER.debug("Failed to close market data client", exc_info=True)
+
+    async def fetch_verified_historical(self, *, symbol: str, timeframe: str,
+                                        start: datetime, end: datetime) -> MarketDataRangeResponse:
+        payload = await self._request("GET", "/market/historical/verified", params={
+            "symbol": symbol, "timeframe": timeframe,
+            "start": _ensure_utc(start).isoformat(), "end": _ensure_utc(end).isoformat()}, request_timeout=90.0)
+        return MarketDataRangeResponse.model_validate(payload)
 
     async def fetch_historical(
         self,
@@ -2875,6 +2883,7 @@ class MarketDataServiceClient:
         json: Mapping[str, Any] | None = None,
         expect_mapping: bool = True,
         retry_attempts: int | None = None,
+        request_timeout: float | httpx.Timeout | None = None,
     ) -> Any:
         def _error_detail(exc: BaseException) -> str:
             text = str(exc).strip()
@@ -2889,6 +2898,7 @@ class MarketDataServiceClient:
         if not self._base_url:
             await self._wait_until_ready()
         request_headers = self._build_request_headers()
+        timeout_options = {"timeout": request_timeout} if request_timeout is not None else {}
         target_path = path.strip()
         if target_path.startswith("/"):
             target_path = target_path.lstrip("/")
@@ -2911,6 +2921,7 @@ class MarketDataServiceClient:
                     params=params,
                     json=json,
                     headers=request_headers or None,
+                    **timeout_options,
                 )
             except RuntimeError as exc:
                 text = str(exc)
@@ -2929,6 +2940,7 @@ class MarketDataServiceClient:
                             params=params,
                             json=json,
                             headers=request_headers or None,
+                    **timeout_options,
                         )
                     except Exception:
                         try:
@@ -2944,6 +2956,7 @@ class MarketDataServiceClient:
                                 params=params,
                                 json=json,
                                 headers=request_headers or None,
+                    **timeout_options,
                             )
                         except Exception:
                             raise MarketDataServiceUnavailable("Event loop is closed", retryable=True)

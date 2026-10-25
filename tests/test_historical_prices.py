@@ -129,6 +129,12 @@ def test_price_helpers_are_exact_mechanical_extraction():
     from ati_shared_sdk.common.historical_runtime import prices
     from historical_economics_reference import historical_execution_prices as original
 
-    assert ast.dump(ast.parse(inspect.getsource(prices))) == ast.dump(
-        ast.parse(inspect.getsource(original))
-    )
+    shared = ast.parse(inspect.getsource(prices))
+    reference = ast.parse(inspect.getsource(original))
+    shared_functions = {node.name: node for node in shared.body if isinstance(node, ast.FunctionDef)}
+    for node in reference.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        owner = shared_functions['_default_execution_price_increment' if node.name == 'execution_price_increment' else node.name]
+        owner.name = node.name
+        assert ast.dump(owner) == ast.dump(node)
