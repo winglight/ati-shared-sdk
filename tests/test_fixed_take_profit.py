@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 from ati_shared_sdk.common.ee_engine import EEContext, EEPosition, EEMarketSnapshot, evaluate_ee, initialize_ee_entry_protection
 from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_exit
 
@@ -40,10 +41,25 @@ def test_active_context_cannot_reconstruct_entry_atr_from_later_quote():
     assert stop.action.type == 'EXIT_POSITION', 'missing ATR must not disable protective exits'
 
 
-@pytest.mark.parametrize('value', [0, -1, float('nan'), float('inf'), True, None])
-def test_invalid_distance_is_rejected(value):
+@pytest.mark.parametrize('mode', ['atr_multiple', 'fixed_points'])
+@pytest.mark.parametrize('value', [0, -1, True, False, None])
+def test_invalid_distance_is_rejected(mode, value):
     with pytest.raises(ValueError, match='finite positive'):
-        compiled('atr_multiple', value)
+        compiled(mode, value)
+
+
+@pytest.mark.parametrize('mode', ['atr_multiple', 'fixed_points'])
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), float('-inf')])
+def test_nonfinite_distance_is_rejected_at_schema_boundary(mode, value):
+    # Canonical decimal validation rejects these before semantic distance checks.
+    with pytest.raises(ValidationError) as error:
+        compiled(mode, value)
+    errors = error.value.errors()
+    assert len(errors) == 1
+    assert errors[0]['loc'] == ('rules', 1, 'triggerParams')
+    assert errors[0]['type'] == 'value_error'
+    assert errors[0]['msg'] == 'Value error, decimal values must be finite'
+
 
 
 def test_entry_initialization_rejects_missing_atr_instead_of_inventing_distance():
