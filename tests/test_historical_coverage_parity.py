@@ -9,9 +9,28 @@ from historical_economics_reference import research_bar_coverage as original_cov
 from historical_economics_reference import research_session_equity as original_equity
 
 
-def test_session_equity_changes_only_allowlisted_cash_reconciliation_methods():
-    current = ast.parse(inspect.getsource(session_equity))
+def _assert_session_equity_parity(source):
+    current = ast.parse(source)
     expected = ast.parse(inspect.getsource(original_equity))
+    # Audit exactly the observed-days extension, not arbitrary imports/signatures.
+    observed_import = ast.parse(
+        "from ati_shared_sdk.common.market_data.observed_bar_sessions "
+        "import OBSERVATION_BASIS, EQUITY_VERSION"
+    ).body[0]
+    imports = [node for node in current.body if isinstance(node, ast.ImportFrom)
+               and node.module == observed_import.module]
+    assert len(imports) == 1
+    assert ast.dump(imports[0]) == ast.dump(observed_import)
+    current.body.remove(imports[0])
+    recorder = next(node for node in current.body
+                    if isinstance(node, ast.ClassDef) and node.name == "ResearchSessionEquity")
+    initializer = next(node for node in recorder.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    extension = ast.parse("def extension(*, observed_bar_policy: Any = None): pass").body[0].args
+    assert ast.dump(initializer.args.kwonlyargs[-1]) == ast.dump(extension.kwonlyargs[0])
+    assert ast.dump(initializer.args.kw_defaults[-1]) == ast.dump(extension.kw_defaults[0])
+    initializer.args.kwonlyargs.pop()
+    initializer.args.kw_defaults.pop()
     # The new read-only close predicate does not change any original validator.
     # Its replay integration is exercised by terminal session tail regressions.
     for node in ast.walk(current):
@@ -37,6 +56,25 @@ def test_session_equity_changes_only_allowlisted_cash_reconciliation_methods():
     # All other bodies, helpers, constants, imports and method signatures remain
     # mechanically identical to the frozen reference.
     assert ast.dump(current) == ast.dump(expected)
+
+
+def test_session_equity_changes_only_allowlisted_cash_reconciliation_methods():
+    _assert_session_equity_parity(inspect.getsource(session_equity))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("import OBSERVATION_BASIS, EQUITY_VERSION", "import OBSERVATION_BASIS, EQUITY_VERSION, MARKER"),
+    ("observed_bar_policy: Any = None", "observed_bar_policy: Any = False"),
+    ("observed_bar_policy: Any = None", "observed_bar_policy: str = None"),
+    ("overnight_allowed: bool = False", "overnight_allowed: bool = True"),
+    ("abs_tol=1e-8", "abs_tol=1e-7"),
+    ('"research-session-equity.v1"', '"research-session-equity.v99"'),
+])
+def test_session_equity_parity_rejects_unapproved_mutations(old, new):
+    source = inspect.getsource(session_equity)
+    assert source.count(old) == 1
+    with pytest.raises(AssertionError):
+        _assert_session_equity_parity(source.replace(old, new))
 
 
 def test_every_core_coverage_function_and_constant_is_mechanically_identical():
@@ -117,3 +155,54 @@ def test_core_has_no_cloud_context_storage_or_broker_import():
         assert all(
             not (n.module or "").startswith(("cloud_", "strategy_studio_service")) for n in imports
         )
+
+
+def _observed_tracker(*, observed=True, policy=None, **options):
+    opened = datetime(2026, 10, 16, 13, 30, tzinfo=UTC)
+    closed = opened + timedelta(minutes=3)
+    row = dict(date="2026-10-16", startTime=opened.isoformat(), endTime=closed.isoformat(),
+               sessionOpen=opened.isoformat(), sessionClose=closed.isoformat())
+    if observed:
+        row.update(observationBasis=session_equity.OBSERVATION_BASIS, accountingTimezone="UTC")
+    return session_equity.ResearchSessionEquity(
+        rows=[row], start=opened, end=closed, timeframe="1m", initial_cash=100000,
+        observed_bar_policy=policy, **options), opened
+
+
+_OBSERVED_POLICY = {"schemaVersion": "research-observed-bar-days.v1", "timezone": "UTC"}
+
+
+@pytest.mark.parametrize("policy", [None, {}, {**_OBSERVED_POLICY, "timezone": "America/New_York"},
+                                    {**_OBSERVED_POLICY, "schemaVersion": "unknown"}])
+def test_observed_equity_requires_matching_explicit_policy(policy):
+    with pytest.raises(ValueError, match="require an owned execution policy"):
+        _observed_tracker(policy=policy)
+
+
+@pytest.mark.parametrize("options", [{"overnight_allowed": True},
+                                     {"coverage_policy": bar_coverage.BAR_COVERAGE_POLICY}])
+def test_observed_equity_does_not_mix_calendar_or_overnight_accounting(options):
+    with pytest.raises(ValueError, match="require explicit intraday flat accounting"):
+        _observed_tracker(policy=_OBSERVED_POLICY, **options)
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_sparse_observations_require_observed_policy_and_preserve_economics(observed):
+    tracker, opened = _observed_tracker(observed=observed, policy=_OBSERVED_POLICY)
+    # Observe only the final bar: opt-in changes coverage, not cash reconciliation.
+    tracker.observe_bar({"timestamp": opened + timedelta(minutes=2), "close": 100},
+                        equity=100000, exposed_before=False, exposed_after=False)
+    if not observed:
+        with pytest.raises(ValueError, match="incomplete frozen session replay bars"):
+            tracker.finalize(ending_equity=100000, trade_count=0)
+        return
+    rows, contract = tracker.finalize(ending_equity=100000, trade_count=0)
+    assert len(rows) == 1
+    assert rows[0]["equity"] == 100000 and rows[0]["pnl"] == 0 and rows[0]["flat"] is True
+    assert rows[0]["source"] == "replay_observed_bar_day"
+    assert contract["schemaVersion"] == session_equity.EQUITY_VERSION
+    assert contract["observationBasis"] == session_equity.OBSERVATION_BASIS
+    assert contract["timezone"] == "UTC" and contract["status"] == "VERIFIED"
+    assert "coveragePolicy" not in contract and "overnightAllowed" not in contract
+    with pytest.raises(ValueError, match="does not reconcile with final economic PnL"):
+        tracker.finalize(ending_equity=100001, trade_count=0)
