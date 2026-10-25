@@ -52,6 +52,7 @@ from .prices import (
     execution_price_increment, protective_bar_fill,
 )
 from .state import _OpenPosition, _ReplaySession
+from .quantities import executable_quantity
 
 # Consumers retain their own request/state models, with this structural contract.
 _RunState = Any
@@ -149,6 +150,7 @@ def size_frozen_position(execution: Any, position: Any, *, equity: float, point_
         price=position.entry_price, stop_price=position.stop_loss, point_value=point_value, equity=equity)
     if reason:
         return reason
+    quantity = executable_quantity(position.symbol, quantity)
     reason = frozen_entry_limit_reason(execution, side=position.side, quantity=quantity,
         price=position.entry_price, point_value=point_value, equity=equity)
     if reason:
@@ -657,7 +659,9 @@ class HistoricalEconomicsMixin:
         action: str,
         quantity: float | None,
         close_percent: float | None,
+        symbol: str = "",
     ) -> float:
+        position_quantity = executable_quantity(symbol, position_quantity)
         if action != "PARTIAL_EXIT":
             return position_quantity
         # Native SDK actions carry the total context quantity even for a
@@ -666,9 +670,9 @@ class HistoricalEconomicsMixin:
             ratio = float(close_percent)
             if ratio > 1:
                 ratio /= 100.0
-            return min(max(position_quantity * ratio, 0.0), position_quantity)
+            return executable_quantity(symbol, min(max(position_quantity * ratio, 0.0), position_quantity), reduction=True)
         if quantity is not None and quantity > 0:
-            return min(float(quantity), position_quantity)
+            return executable_quantity(symbol, min(float(quantity), position_quantity), reduction=True)
         return position_quantity
 
     def _apply_exit_fill(
@@ -687,7 +691,9 @@ class HistoricalEconomicsMixin:
         exit_time: datetime | None = None,
         exit_signal: Mapping[str, Any] | None = None,
     ) -> tuple[_OpenPosition | None, float]:
+        position.quantity = executable_quantity(position.symbol, position.quantity)
         quantity = min(max(float(fill_quantity), 0.0), position.quantity)
+        quantity = executable_quantity(position.symbol, quantity)
         if quantity <= 0:
             return position, cash
         closed_slice = replace(position, quantity=quantity)
@@ -819,6 +825,7 @@ class HistoricalEconomicsMixin:
         exit_signal: Mapping[str, Any] | None = None,
         protection_fill: ProtectiveBarFill | None = None,
     ) -> tuple[None, float]:
+        position.quantity = executable_quantity(position.symbol, position.quantity)
         raw_exit_price = float(price)
         exit_order_side = "SELL" if position.side == "LONG" else "BUY"
         price = self._adverse_slippage_price(
