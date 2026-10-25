@@ -158,6 +158,56 @@ def test_precomputed_feature_cannot_hide_position_dependency():
     assert state.unprimed_nodes == ["first", "second"]
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_native_position_contract_excludes_implicit_dependency_and_its_descendants(parallel):
+    from ati_shared_sdk.common.historical_runtime.stateful_warmup import supports_paged_state_machine_warmup
+
+    workflow = graph(parallel=parallel)
+    workflow.nodes[1].config["executionPositionContext"] = "native_flat_pending.v1"
+    data = rows()
+    original = copy.deepcopy(workflow.model_dump())
+    state = prime(StrategyStudioWorkflowEngine(), workflow, data, data[4]["timestamp"])
+    expected = ["second"] if parallel else []
+    assert sorted(state.checkpoints) == expected
+    assert sorted(state.previous_rows) == expected
+    assert state.unprimed_nodes == (["first"] if parallel else ["first", "second"])
+    assert supports_paged_state_machine_warmup(workflow, boundary_node_id="prefix", rows=data) is parallel
+    assert workflow.model_dump() == original
+    if parallel:
+        assert state.previous_rows["second"]["count2"] == 4
+
+
+@pytest.mark.parametrize("quantity,pending_entry,pending_exit", [(0., None, None), (1., None, None), (0., "entry", None), (0., None, "exit")])
+def test_unprimed_native_position_machine_uses_actual_scored_bar_owner(quantity, pending_entry, pending_exit):
+    from ati_shared_sdk.common.execution_feedback import execution_feedback_workflow_hash
+    from ati_shared_sdk.common.execution_position_context import EXECUTION_POSITION_INPUT_KEY, ExecutionPositionContextSnapshot
+
+    raw = graph().model_dump(by_alias=True)
+    raw["workflowConfig"] = {"stateful": True, "evaluationMode": "stateful_bar"}
+    raw["executionProfile"] = {"symbol": "QQQ", "timeframe": "30m"}
+    raw["nodes"][1]["config"].update(executionPositionContext="native_flat_pending.v1")
+    raw["nodes"][1]["config"]["exports"]["eligible"] = "executionIsFlat and not executionPendingEntry and not executionPendingExit"
+    workflow = StrategyStudioWorkflowDefinition.model_validate(raw)
+    data = rows()
+    state = prime(StrategyStudioWorkflowEngine(), workflow, data, data[4]["timestamp"])
+    assert state.checkpoints == {} and state.unprimed_nodes == ["first", "second"]
+    row = data[4]
+    snapshot = ExecutionPositionContextSnapshot(execution_feedback_workflow_hash(workflow), "QQQ", "30m",
+        row["timestamp"], quantity, "long" if quantity else None, pending_entry, pending_exit)
+    result = asyncio.run(StrategyStudioWorkflowEngine().run(workflow,
+        inputs={"bar": row, EXECUTION_POSITION_INPUT_KEY: snapshot},
+        precomputed_node_outputs={"prefix": output([row])},
+        variables={"runtimeMode": "backtest", "symbol": "QQQ", "timeframe": "30m",
+                   "__statefulIncrementalReplay__": True, "stateMachineCheckpoints": state.checkpoints,
+                   "stateMachinePreviousRows": state.previous_rows},
+        validate_workflow=False, emit_events=False, trusted_internal_replay=True))
+    assert result.status == "completed", result.error
+    actual = {node.node_id: node.output["data"]["latest"] for node in result.node_runs}
+    assert actual["first"]["count"] == 1
+    assert actual["first"]["eligible"] is (quantity == 0 and pending_entry is None and pending_exit is None)
+    assert actual["second"]["count2"] == 1
+
+
 @pytest.mark.parametrize("page_rows", [1, 2, 3])
 @pytest.mark.parametrize("parallel", [False, True])
 def test_small_pages_match_complete_scan_state_and_scored_tail(monkeypatch, page_rows, parallel):
