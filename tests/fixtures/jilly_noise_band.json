@@ -1,0 +1,1346 @@
+{
+  "category": "research",
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "historyLookback": "180d",
+        "metadata": {
+          "source": "market_source"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MES|bar_5m",
+        "symbol": "MES",
+        "timeframe": "5m"
+      }
+    ]
+  },
+  "description": "OPEN-SOURCE SCRIPT Updated # Jilly's Noise Band\n\nM Micro E-mini Nasdaq-100 Index Futures CME O 29,838.50 H 29,846.00 L 29,795.50 C 29,800.50 29,800.50 ∅ −38.00 (−0.13%) Vol 6.71 K 0.00 (0.00%) Noise Band 14 1 Gap-adjusted 30 Band + VWAP 0.5 Checkpoints 0930-1600 America/New_York 5 Top Right 5 1.8 ∅ ∅ ∅ ∅ ∅ 0.00 USD 246 Jilly's Noise Band\n\nOVERVIEW\nJilly's Noise Band is an intraday breakout tool. At regular checkpoints through the session it asks one question: has price moved further from today's open than it normally does by this time of day? Most of the time, intraday price wanders inside a \"noise\" range around the open. A close outside that range is a larger-than-usual move for that point in the session, which can signal directional imbalance (momentum). The indicator draws the range, marks breakout signals, manages a stop and tracks hypothetical results on your chart.\n\nBASIS\nThe approach follows the intraday momentum \"noise area\" framework described by Carlo Zarattini, Andrew Aziz and Andrea Barbon in \"Beat the Market: An Effective Intraday Momentum Strategy for S&P500 ETF (SPY)\" (2024). The key idea is that the expected size of an intraday move depends on the time of day. So the boundary for a meaningful breakout should not be fixed: it widens as the session progresses, scaled by how far price actually travelled from the open at that same time on recent days. This script implements that idea with a configurable lookback, band width, checkpoint frequency, reference price and stop logic.\n\nHOW THE BAND IS BUILT\n- Anchor: the session open (the 09:30 New York bar).\n- For every minute of the session, the script records how far the close is from that day's open, in percent.\n- σ(t), the typical move at time t, is the average of that distance at the same minute over the previous N sessions. The current session is never included, so the band does not look ahead or repaint.\n- Upper band = reference × (1 + k × σ(t)); Lower band = reference × (1 − k × σ(t)).\n- Reference = today's open (default). In Gap-adjusted mode, the upper band uses the higher of the open and the prior session close and the lower band uses the lower of the two, so a gap that is simply filling back is not treated as a breakout.\n- Session VWAP is anchored at the session open.\nBecause σ(t) grows through the day, the band starts narrow after the open and widens toward the close.\n\nSIGNALS\nSignals are evaluated only at checkpoints, on the bar close every 5, 15, 30 or 60 minutes after the open.\n- Long: the checkpoint close is above the upper band (and, with the Band + VWAP, VWAP or Fixed stop modes, at or above VWAP).\n- Short: the checkpoint close is below the lower band (and, with those same modes, at or below VWAP).\n- Fills are shown at the open of the next bar (L / S markers), the earliest a signal can be acted on.\n- One position at a time. An opposite signal reverses the position (⇄).\n- Every open position is closed at 15:59. Nothing is held overnight.\n\nSTOP OPTIONS\n- Band + VWAP (default): a trailing stop at the further of the band and VWAP (long: max of upper band and VWAP; short: min of lower band and VWAP), checked at checkpoints. ✕ marks the exit.\n- Band: a trailing stop at the band only.\n- VWAP: a trailing stop at VWAP only.\n- Fixed (entry price): a fixed stop set once at the fill, at entry ∓ m × the band half-width at the signal (\"Fixed stop × band deviation\", default 0.5). It behaves like a resting stop order checked on every bar (SL marker) and replaces the trailing stop. Trades otherwise exit on a reversal or at 15:59.\n\nON-CHART TOOLS\n- SL/TP boxes (fixed stop mode): a red box from entry to stop, and a green box from entry to current price while the trade is in profit. Boxes project a few bars ahead while the trade is open, are trimmed at the exit and show the trade's net result.\n- Daily P&L: each session's net result is printed mid-session on the open line (\"Daily: +$…\"). It sits below the line on days VWAP finished above the open and above the line on days VWAP finished below. Green if positive, red if negative.\n- Performance table: trades, win rate, profit factor, net P&L and max drawdown (all / long / short), plus a buy-and-hold comparison from the first trade.\n- Optional: active stop line, position shading, checkpoint dots and a status table (position, band levels, stop, warm-up progress).\n- Alerts: long signal, short signal, exit.\n\nHOW TO USE\n1. Apply it to an intraday chart. A 1-minute chart gives exact checkpoint and 15:59 timing. Any minute chart whose interval divides the checkpoint cadence also works (for example a 5-minute chart with 30-minute checkpoints).\n2. Load enough history. The band needs N complete sessions (14 by default) before the first signal. Turn on the status table to see warm-up progress.\n3. Set \"Contracts\" (contracts, shares or units) and \"Round-trip cost per contract\" to match your instrument and broker. The boxes, daily labels and table then reflect your size and costs. P&L uses the symbol's point value.\n4. Choose a stop mode and checkpoint cadence. Slower cadences (30–60 minutes) trade less and filter more noise; faster cadences react sooner but trade more often.\n5. Set alerts to be notified on the signal bar close. The indicator's modeled fill is the next bar's open.\n6. On continuous futures, consider enabling back-adjustment when using the Gap-adjusted reference so contract rolls don't distort the prior close.\n\nINPUTS\n- Lookback N: number of prior sessions used for σ(t).\n- Band multiplier k: band width in multiples of the typical move.\n- Reference: Open or Gap-adjusted.\n- Checkpoint cadence: 5 / 15 / 30 / 60 minutes.\n- Stop: Band + VWAP, Band, VWAP or Fixed (entry price), plus \"Fixed stop × band deviation\".\n- Display: markers, SL/TP boxes and projection, daily P&L, performance table and position, contracts, round-trip cost, VWAP, open line, shading and colors.\n\nNOTES\n- The band, checkpoints and 15:59 exit are built around the 09:30–16:00 New York session. Use it on instruments that trade during that window, such as stocks, ETFs and index futures.\n- Table and label results are hypothetical. They use the indicator's modeled fills (next-bar open, stop price, 15:59 open) over the history loaded on your chart, and they do not account for real-world factors such as partial fills, queue position or data-feed differences.\n- Half-day sessions are included. An open position is closed at the last bar of a shortened session.\n\nDISCLAIMER\nThis script is for research and educational purposes only and is not financial advice. Past or simulated performance does not guarantee future results. Test it on your own instruments and settings before relying on it. Release Notes - Fixed (band): a fixed stop set at the signal, at the band minus m × the band half-width for longs (plus for shorts), using the same \"Fixed stop × band deviation\" input. Signals whose stop would already be beyond the signal close are skipped. Otherwise it behaves like Fixed (entry price). Release Notes - Trailing stop check (trailing modes only): Checkpoints, 15 min or 5 min. At 15 or 5 min the trailing stop is also checked on every 15- or 5-minute bar close, exiting at the next bar's open, while entries stay on the checkpoints. Release Notes Updated credit to original authors. I am not in anyway affiliated with authors of \"noise band\" concept. Release Notes • [Update] Performance table: P&L now also shown separately for longs and shorts.\n• [New] Performance table: Expectancy row in the performance table, shown above P&L for all trades, longs and shorts. It is the average net result per closed trade after costs: green when positive, red when negative. Release Notes • [Update] Status Table: Removed the status table (position / bands / stop); the performance table covers what is needed. Release Notes [Update] Session: the session input now sets the start, the length and the flat time (overnight sessions supported). Previously the 09:30 start and the 6.5-hour length were fixed, so other hours stopped all signals. Open trades now close at the session end. At the default 09:30–16:00 this means a 16:00 flat instead of the 15:59 bar open; set 0930-1559 for the previous behavior. Credit Redditor: benwick0815 ## Open-source script\n\nIn true TradingView spirit, the creator of this script has made it open-source, so that traders can review and verify its functionality. Kudos to the author! While you can use it for free, remember that republishing the code is subject to our [House Rules](https://www.tradingview.com/support/solutions/43000590599/) . [jillyhatt](https://www.tradingview.com/u/jillyhatt/) [Bands and Channels](https://www.tradingview.com/scripts/bandsandchannels/) [Trend Analysis](https://www.tradingview.com/scripts/trendanalysis/) [Volatility](https://www.tradingview.com/scripts/volatility/) ## Disclaimer\n\nThe information and publications are not meant to be, and do not constitute, financial, investment, trading, or other types of advice or recommendations supplied or endorsed by TradingView. Read more in the [Terms of Use](https://www.tradingview.com/policies/#disclaimer-regarding-investment-decisions-and-trading) . [Bands and Channels](https://www.tradingview.com/scripts/bandsandchannels/) [Trend Analysis](https://www.tradingview.com/scripts/trendanalysis/) [Volatility](https://www.tradingview.com/scripts/volatility/) ## Open-source script\n\nIn true TradingView spirit, the creator of this script has made it open-source, so that traders can review and verify its functionality. Kudos to the author! While you can use it for free, remember that republishing the code is subject to our [House Rules](https://www.tradingview.com/support/solutions/43000590599/) . [jillyhatt](https://www.tradingview.com/u/jillyhatt/) ## Disclaimer\n\nThe information and publications are not meant to be, and do not constitute, financial, investment, trading, or other types of advice or recommendations supplied or endorsed by TradingView. Read more in the [Terms of Use](https://www.tradingview.com/policies/#disclaimer-regarding-investment-decisions-and-trading) .",
+  "edges": [
+    {
+      "fromNodeId": "market_source",
+      "fromPath": "$.data.bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "bars",
+      "toNodeId": "bars_frame",
+      "when": null
+    },
+    {
+      "fromNodeId": "market_source",
+      "fromPath": "$.data.bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "bars",
+      "toNodeId": "vwap_indicator",
+      "when": null
+    },
+    {
+      "fromNodeId": "bars_frame",
+      "fromPath": "$",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "lifecycle_state_machine",
+      "when": null
+    },
+    {
+      "fromNodeId": "lifecycle_state_machine",
+      "fromPath": "$",
+      "toInputAlias": "lifecycle",
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "merged_features",
+      "when": null
+    },
+    {
+      "fromNodeId": "vwap_indicator",
+      "fromPath": "$",
+      "toInputAlias": "vwap",
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "merged_features",
+      "when": null
+    },
+    {
+      "fromNodeId": "merged_features",
+      "fromPath": "$",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "strategy_features",
+      "when": null
+    },
+    {
+      "fromNodeId": "strategy_features",
+      "fromPath": "$",
+      "toInputAlias": "main",
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "entry_decision",
+      "when": null
+    },
+    {
+      "fromNodeId": "entry_decision",
+      "fromPath": "$",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "decision",
+      "toNodeId": "signal_batch",
+      "when": null
+    }
+  ],
+  "entryWorkflow": true,
+  "executionProfile": {
+    "duration": "180d",
+    "maxConcurrency": 1,
+    "mode": "research",
+    "subscriptionTargets": [
+      {
+        "historyLookback": "180d",
+        "metadata": {
+          "source": "market_source"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MES|bar_5m",
+        "symbol": "MES",
+        "timeframe": "5m"
+      }
+    ],
+    "symbol": "MES",
+    "timeframe": "5m",
+    "timezone": "America/New_York"
+  },
+  "layout": {},
+  "metadata": {
+    "bindingState": "current",
+    "designAdvisories": [],
+    "designFidelityVerified": false,
+    "generatedFromAgent": true,
+    "generatedFromResearch": true,
+    "generationSummary": "Core Graph generated from the resolved binding plan. EXACT selected contracts: source.market_bars, empty feature.indicator_pack bars frame, feature.state_machine lifecycle, session_vwap indicator_pack, feature.row_merge, feature.computation_transform with registered intraday_noise_area and formula booleans, one shared decision.signal_rule_engine with direction long_short and side-specific entry rules, and execution.trade_signal_batch. AI inferred completion and equivalences: state-machine expressions cannot reference an implicit time variable and the required empty bars frame does not expose time, so the New York session lifecycle is approximated causally from the 5m row clock with minute_key initialized to 5, reset at minute_key >= 390, and checkpoint marked after thresholds 25/55/85/115/145/175/205/235/265/295/325/355. The exported up_reference and down_reference are simplified to session_open; gap-adjusted band behavior is retained through the registered intraday_noise_area timestamp and session parameters, and the executable gates remain checkpoint close above upper band with close at or above session VWAP, and checkpoint close below lower band with close at or below session VWAP. Downgraded or omitted items: exits, trailing or fixed stops, session-flat rules, order price limits, Risk/EE, time_window_gate, runtime order settings, and simulation settings are server-owned and not emitted; exitRules are empty because only terminal entry gates were selected. No Runtime or server-owned market fields were added.",
+    "generationValidationPolicy": "executable_only.v1",
+    "promptProfile": {
+      "classificationConfidence": 0.0,
+      "primaryMechanism": "BREAKOUT_VOLATILITY_EXPANSION",
+      "promptProfileId": "prompt_profile.breakout_volatility.v1",
+      "userConfirmed": false
+    },
+    "r02ConfigurationHash": "592ff73ad3a5d7af1c48ca730f347dfb4c0bf535993d26c6a21dd406a96e6b61",
+    "researchEvaluationId": null,
+    "researchSourceId": "project_5f7a44c2c094469a9645da0b239306d8",
+    "runtimeTemplateSelection": {
+      "context": {
+        "assetClass": "future",
+        "timeframe": "5m"
+      },
+      "ee": {
+        "confidence": 0.78,
+        "match": "nearest_registered",
+        "reasons": [
+          "compression_boundary_then_confirmed_break",
+          "5m"
+        ],
+        "selectionMode": "auto",
+        "templateId": "ee_template.breakout_partial_profit",
+        "uncoveredGoals": [
+          "{\"title\":\"teqXMgUG Jilly s Noise Band\",\"files\":[{\"name\":\"idea.json\",\"mime_type\":\"application/json\",\"content\":\"{\\\"sourceId\\\":\\\"src_65689de717454c51\\\",\\\"sourceType\\\":\\\"tradingview\\\",\\\"title\\\":\\\"Jilly's Noise Band — Indicator by jillyhatt — TradingView\\\",\\\"url\\\":\\\"https://www.tradingview.com/script/teqXMgUG-Jilly-s-Noise-Band/\\\",\\\"description\\\":{\\\"attachmentRef\\\":\\\"user-input.md\\\"},\\\"symbolsMentioned\\\":[\\\"MES\\\"],\\\"timeframesMentioned\\\":[\\\"5m\\\"],\\\"rightsStatus\\\":\\\"public_summary\\\"}\"},{\"name\":\"evaluation.json\",\"mime_type\":\"application/json\",\"content\":\"{\\\"hypothesis\\\":{\\\"attachmentRef\\\":\\\"notes.txt\\\"},\\\"capabilityReviewStatus\\\":\\\"NOT_REVIEWED\\\"}\"},{\"name\":\"user-input.md\",\"mime_type\":\"text/markdown\",\"content\":\"OPEN-SOURCE SCRIPT Updated # Jilly's Noise Band\\n\\nM Micro E-mini Nasdaq-100 Index Futures CME O 29,838.50 H 29,846.00 L 29,795.50 C 29,800.50 29,800.50 ∅ −38.00 (−0.13%) Vol 6.71 K 0.00 (0.00%) Noise Band 14 1 Gap-adjusted 30 Band + VWAP 0.5 Checkpoints 0930-1600 America/New_York 5 Top Right 5 1.8 ∅ ∅ ∅ ∅ ∅ 0.00 USD 246 Jilly's Noise Band\\n\\nOVERVIEW\\nJilly's Noise Band is an intraday breakout tool. At regular checkpoints through the session it asks one question: has price moved further from today's open than it normally does by this time of day? Most of the time, intraday price wanders inside a \\\"noise\\\" range around the open. A close outside that range is a larger-than-usual move for that point in the session, which can signal directional imbalance (momentum). The indicator draws the range, marks breakout signals, manages a stop and tracks hypothetical results on your chart.\\n\\nBASIS\\nThe approach follows the intraday momentum \\\"noise area\\\" framework described by Carlo Zarattini, Andrew Aziz and Andrea Barbon in \\\"Beat the Market: An Effective Intraday Momentum Strategy for S&P500 ETF (SPY)\\\" (2024). The key idea is that the expected size of an intraday move depends on the time of day. So the boundary for a meaningful breakout should not be fixed: it widens as the session progresses, scaled by how far price actually travelled from the open at that same time on recent days. This script implements that idea with a configurable lookback, band width, checkpoint frequency, reference price and stop logic.\\n\\nHOW THE BAND IS BUILT\\n- Anchor: the session open (the 09:30 New York bar).\\n- For every minute of the session, the script records how far the close is from that day's open, in percent.\\n- σ(t), the typical move at time t, is the average of that distance at the same minute over the previous N sessions. The current session is never included, so the band does not look ahead or repaint.\\n- Upper band = reference × (1 + k × σ(t)); Lower band = reference × (1 − k × σ(t)).\\n- Reference = today's open (default). In Gap-adjusted mode, the upper band uses the higher of the open and the prior session close and the lower band uses the lower of the two, so a gap that is simply filling back is not treated as a breakout.\\n- Session VWAP is anchored at the session open.\\nBecause σ(t) grows through the day, the band starts narrow after the open and widens toward the close.\\n\\nSIGNALS\\nSignals are evaluated only at checkpoints, on the bar close every 5, 15, 30 or 60 minutes after the open.\\n- Long: the checkpoint close is above the upper band (and, with the Band + VWAP, VWAP or Fixed stop modes, at or above VWAP).\\n- Short: the checkpoint close is below the lower band (and, with those same modes, at or below VWAP).\\n- Fills are shown at the open of the next bar (L / S markers), the earliest a signal can be acted on.\\n- One position at a time. An opposite signal reverses the position (⇄).\\n- Every open position is closed at 15:59. Nothing is held overnight.\\n\\nSTOP OPTIONS\\n- Band + VWAP (default): a trailing stop at the further of the band and VWAP (long: max of upper band and VWAP; short: min of lower band and VWAP), checked at checkpoints. ✕ marks the exit.\\n- Band: a trailing stop at the band only.\\n- VWAP: a trailing stop at VWAP only.\\n- Fixed (entry price): a fixed stop set once at the fill, at entry ∓ m × the band half-width at the signal (\\\"Fixed stop × band deviation\\\", default 0.5). It behaves like a resting stop order checked on every bar (SL marker) and replaces the trailing stop. Trades otherwise exit on a reversal or at 15:59.\\n\\nON-CHART TOOLS\\n- SL/TP boxes (fixed stop mode): a red box from entry to stop, and a green box from entry to current price while the trade is in profit. Boxes project a few bars ahead while the trade is open, are trimmed at the exit and show the trade's net result.\\n- Daily P&L: each session's net result is printed mid-session on the open line (\\\"Daily: +$…\\\"). It sits below the line on days VWAP finished above the open and above the line on days VWAP finished below. Green if positive, red if negative.\\n- Performance table: trades, win rate, profit factor, net P&L and max drawdown (all / long / short), plus a buy-and-hold comparison from the first trade.\\n- Optional: active stop line, position shading, checkpoint dots and a status table (position, band levels, stop, warm-up progress).\\n- Alerts: long signal, short signal, exit.\\n\\nHOW TO USE\\n1. Apply it to an intraday chart. A 1-minute chart gives exact checkpoint and 15:59 timing. Any minute chart whose interval divides the checkpoint cadence also works (for example a 5-minute chart with 30-minute checkpoints).\\n2. Load enough history. The band needs N complete sessions (14 by default) before the first signal. Turn on the status table to see warm-up progress.\\n3. Set \\\"Contracts\\\" (contracts, shares or units) and \\\"Round-trip cost per contract\\\" to match your instrument and broker. The boxes, daily labels and table then reflect your size and costs. P&L uses the symbol's point value.\\n4. Choose a stop mode and checkpoint cadence. Slower cadences (30–60 minutes) trade less and filter more noise; faster cadences react sooner but trade more often.\\n5. Set alerts to be notified on the signal bar close. The indicator's modeled fill is the next bar's open.\\n6. On continuous futures, consider enabling back-adjustment when using the Gap-adjusted reference so contract rolls don't distort the prior close.\\n\\nINPUTS\\n- Lookback N: number of prior sessions used for σ(t).\\n- Band multiplier k: band width in multiples of the typical move.\\n- Reference: Open or Gap-adjusted.\\n- Checkpoint cadence: 5 / 15 / 30 / 60 minutes.\\n- Stop: Band + VWAP, Band, VWAP or Fixed (entry price), plus \\\"Fixed stop × band deviation\\\".\\n- Display: markers, SL/TP boxes and projection, daily P&L, performance table and position, contracts, round-trip cost, VWAP, open line, shading and colors.\\n\\nNOTES\\n- The band, checkpoints and 15:59 exit are built around the 09:30–16:00 New York session. Use it on instruments that trade during that window, such as stocks, ETFs and index futures.\\n- Table and label results are hypothetical. They use the indicator's modeled fills (next-bar open, stop price, 15:59 open) over the history loaded on your chart, and they do not account for real-world factors such as partial fills, queue position or data-feed differences.\\n- Half-day sessions are included. An open position is closed at the last bar of a shortened session.\\n\\nDISCLAIMER\\nThis script is for research and educational purposes only and is not financial advice. Past or simulated performance does not guarantee future results. Test it on your own instruments and settings before relying on it. Release Notes - Fixed (band): a fixed stop set at the signal, at the band minus m × the band half-width for longs (plus for shorts), using the same \\\"Fixed stop × band deviation\\\" input. Signals whose stop would already be beyond the signal close are skipped. Otherwise it behaves like Fixed (entry price). Release Notes - Trailing stop check (trailing modes only): Checkpoints, 15 min or 5 min. At 15 or 5 min the trailing stop is also checked on every 15- or 5-minute bar close, exiting at the next bar's open, while entries stay on the checkpoints. Release Notes Updated credit to original authors. I am not in anyway affiliated with authors of \\\"noise band\\\" concept. Release Notes • [Update] Performance table: P&L now also shown separately for longs and shorts.\\n• [New] Performance table: Expectancy row in the performance table, shown above P&L for all trades, longs and shorts. It is the average net result per closed trade after costs: green when positive, red when negative. Release Notes • [Update] Status Table: Removed the status table (position / bands / stop); the performance table covers what is needed. Release Notes [Update] Session: the session input now sets the start, the length and the flat time (overnight sessions supported). Previously the 09:30 start and the 6.5-hour length were fixed, so other hours stopped all signals. Open trades now close at the session end. At the default 09:30–16:00 this means a 16:00 flat instead of the 15:59 bar open; set 0930-1559 for the previous behavior. Credit Redditor: benwick0815 ## Open-source script\\n\\nIn true TradingView spirit, the creator of this script has made it open-source, so that traders can review and verify its functionality. Kudos to the author! While you can use it for free, remember that republishing the code is subject to our [House Rules](https://www.tradingview.com/support/solutions/43000590599/) . [jillyhatt](https://www.tradingview.com/u/jillyhatt/) [Bands and Channels](https://www.tradingview.com/scripts/bandsandchannels/) [Trend Analysis](https://www.tradingview.com/scripts/trendanalysis/) [Volatility](https://www.tradingview.com/scripts/volatility/) ## Disclaimer\\n\\nThe information and publications are not meant to be, and do not constitute, financial, investment, trading, or other types of advice or recommendations supplied or endorsed by TradingView. Read more in the [Terms of Use](https://www.tradingview.com/policies/#disclaimer-regarding-investment-decisions-and-trading) . [Bands and Channels](https://www.tradingview.com/scripts/bandsandchannels/) [Trend Analysis](https://www.tradingview.com/scripts/trendanalysis/) [Volatility](https://www.tradingview.com/scripts/volatility/) ## Open-source script\\n\\nIn true TradingView spirit, the creator of this script has made it open-source, so that traders can review and verify its functionality. Kudos to the author! While you can use it for free, remember that republishing the code is subject to our [House Rules](https://www.tradingview.com/support/solutions/43000590599/) . [jillyhatt](https://www.tradingview.com/u/jillyhatt/) ## Disclaimer\\n\\nThe information and publications are not meant to be, and do not constitute, financial, investment, trading, or other types of advice or recommendations supplied or endorsed by TradingView. Read more in the [Terms of Use](https://www.tradingview.com/policies/#disclaimer-regarding-investment-decisions-and-trading) .\"},{\"name\":\"pinescript.pine\",\"mime_type\":\"text/plain\",\"content\":\"//@version=6\\n// ─────────────────────────────────────────────────────────────────────────────\\n//  Jilly's Noise Band\\n//\\n//  Intraday breakout indicator built on a time-of-day-adaptive \\\"noise band\\\"\\n//  around the session open. Price closing outside the band at a checkpoint\\n//  signals a move larger than the usual noise for that time of day.\\n//\\n//  Credit: the noise band (\\\"noise area\\\") concept, its time-of-day σ, the\\n//  gap-adjusted reference and the band / VWAP trailing stop come from\\n//  Carlo Zarattini, Andrew Aziz and Andrea Barbon, \\\"Beat the Market: An\\n//  Effective Intraday Momentum Strategy for S&P500 ETF (SPY)\\\" (2024). This\\n//  script is an independent Pine implementation of that idea. The fixed and\\n//  interval stop options, SL/TP boxes, daily P&L and performance table are\\n//  additions and are not part of the original work.\\n//\\n//  Defaults: N = 14, k = 1.0, 30-min checkpoints, open-anchored reference,\\n//  band + VWAP trailing stop, session 09:30–16:00 New York, flat at the\\n//  session end. Built for index futures (e.g. MNQ / NQ) on a 1-minute chart.\\n//  The session input sets the start, the length and the flat time, so it can\\n//  be moved to another market's hours (e.g. 0900-1730 Europe/Berlin).\\n//\\n//  Band\\n//    move(t)  = |close at t / session open − 1|, t = minutes since the session\\n//               start at the bar close\\n//    σ(t)     = mean of move(t) over the prior N sessions (today excluded)\\n//    Upper    = ref × (1 + k·σ(t))     Lower = ref × (1 − k·σ(t))\\n//    ref      = session open (or max/min of open and prior session close when\\n//               Reference = Gap-adjusted)\\n//    VWAP     = session VWAP of hlc3 anchored at the session start\\n//\\n//  Signals – evaluated only at checkpoints (bar closes at start + cadence·j)\\n//    Exit    long if close < stop, short if close > stop\\n//            stop: long max(Upper, VWAP), short min(Lower, VWAP)  (Band + VWAP)\\n//            \\\"Trailing stop check\\\" = 15 min / 5 min also checks the stop on\\n//            every 15- / 5-minute bar close between checkpoints (exits only)\\n//    Entry   when flat: LONG if close > Upper and close ≥ long stop,\\n//            SHORT if close < Lower and close ≤ short stop. A stop-out straight\\n//            into the opposite signal is a reversal.\\n//    Fills   at the OPEN OF THE NEXT BAR. Markers are drawn on that fill bar.\\n//    Flat    at the close of the session's last bar (the session end).\\n//\\n//  Stop = Fixed (entry price) or Fixed (band) – replaces the trailing stop\\n//    stop    Fixed (entry price): long entry − m × dev, short entry + m × dev,\\n//            set once at the fill.\\n//            Fixed (band): long Upper − m × dev, short Lower + m × dev, using\\n//            the band at the signal, set once at the signal; a signal whose stop\\n//            is already beyond the signal close is skipped.\\n//            Both are rounded to the tick. dev = band half-width at the signal\\n//            (Upper − ref for longs, ref − Lower for shorts),\\n//            m = \\\"Fixed stop × band deviation\\\"\\n//    Exit    resting stop checked on every bar: fills at the stop, or at the bar\\n//            open if it opens through the stop (marker \\\"SL\\\"); a reversal at a\\n//            checkpoint; or the session-end flat. No trailing exit.\\n//    Entry   same rule as Band + VWAP (close beyond the band and beyond VWAP).\\n//    Boxes   red = entry → stop; green = entry → current price while in profit\\n//            (there is no take-profit). Projected \\\"Box projection\\\" bars ahead\\n//            while open, trimmed at the exit bar, and stamped with the trade's\\n//            net $ at the outer edge of the box the exit landed in.\\n//\\n//  Daily P&L: each session's summed net $ of closed trades, centred mid-session\\n//  on the session-open center line — under it when VWAP finished above the open\\n//  (VWAP up), above it when VWAP finished below; green if positive, red if\\n//  negative, same text size as the per-trade box stamps.\\n//\\n//  Performance table: trades, win %, PF, net P&L, max DD, buy-and-hold P&L /\\n//  max DD from the first trade, first trade time. Net of the \\\"Round-trip cost\\n//  per contract\\\" input for \\\"Contracts\\\". Hypothetical results from the\\n//  indicator's modeled fills over the loaded chart history.\\n//\\n//  Chart: a 1-minute chart gives exact checkpoint timing. Any chart whose\\n//  minutes divide the cadence works. σ needs N completed sessions of chart\\n//  history before the first signal; a session whose first bar is not at the\\n//  session start (history beginning mid-session) is skipped.\\n//\\n//  Notes: half-days are included in σ, and an open position is flattened at\\n//  the last bar of a session that ends early. The Gap-adjusted reference uses\\n//  the prior session's close as charted, so on a continuous contract it is\\n//  affected by roll gaps unless back-adjustment is enabled.\\n//\\n//  For research and educational use only. Not financial advice. Simulated\\n//  results do not guarantee future performance.\\n// ─────────────────────────────────────────────────────────────────────────────\\nindicator(\\\"Jilly's Noise Band\\\", shorttitle = \\\"Noise Band\\\", overlay = true, max_labels_count = 500, max_boxes_count = 500)\\n\\n// ── Inputs ───────────────────────────────────────────────────────────────────\\ngrpB     = \\\"Band\\\"\\nN        = input.int(14, \\\"Lookback N (sessions)\\\", minval = 2, maxval = 60, group = grpB)\\nk        = input.float(1.0, \\\"Band multiplier k\\\", minval = 0.1, step = 0.05, group = grpB)\\nrefMode  = input.string(\\\"Open\\\", \\\"Reference\\\", options = [\\\"Open\\\", \\\"Gap-adjusted\\\"], group = grpB)\\n\\ngrpT     = \\\"Trading\\\"\\ncadence  = input.int(30, \\\"Checkpoint cadence (min)\\\", options = [5, 15, 30, 60], group = grpT)\\nexitMode = input.string(\\\"Band + VWAP\\\", \\\"Stop\\\", options = [\\\"Band + VWAP\\\", \\\"Band\\\", \\\"VWAP\\\", \\\"Fixed (entry price)\\\", \\\"Fixed (band)\\\"], group = grpT,\\n                        tooltip = \\\"Band + VWAP / Band / VWAP: trailing stop checked at checkpoints (Band + VWAP is the default). Fixed (entry price): resting stop at entry ∓ multiple × band deviation, set at the fill. Fixed (band): resting stop at the band ∓ multiple × band deviation, set at the signal (long: upper band − m·dev; short: lower band + m·dev).\\\")\\nfixedMult = input.float(0.5, \\\"Fixed stop × band deviation\\\", minval = 0.1, step = 0.1, group = grpT,\\n                        tooltip = \\\"Used by the two Fixed stop modes. Deviation = band half-width at the signal.\\\")\\nstopCheck = input.string(\\\"Checkpoints\\\", \\\"Trailing stop check\\\", options = [\\\"Checkpoints\\\", \\\"15 min\\\", \\\"5 min\\\"], group = grpT,\\n                        tooltip = \\\"Trailing modes (Band + VWAP / Band / VWAP) only. Checkpoints: the stop is checked on the checkpoint closes. 15 min / 5 min: also checked on every 15- or 5-minute bar close; a close beyond the stop exits at the next bar open. Entries stay on the checkpoints. The chart interval must divide the check interval.\\\")\\n\\ngrpS     = \\\"Session\\\"\\nsess     = input.session(\\\"0930-1600\\\", \\\"Session\\\", group = grpS,\\n     tooltip = \\\"Trading session in the timezone below. Its start anchors the open, the moves and the VWAP; the bands use the minutes since the start; open trades are closed at its end. Overnight sessions (end before start) are supported.\\\")\\ntz       = input.string(\\\"America/New_York\\\", \\\"Timezone\\\", group = grpS)\\n\\ngrpD     = \\\"Display\\\"\\nshowSig  = input.bool(true, \\\"Entry / exit markers\\\", group = grpD)\\nshowStop = input.bool(true, \\\"Active stop\\\", group = grpD)\\nshowTradeBoxes = input.bool(true, \\\"Show SL/TP boxes\\\", group = grpD,\\n     tooltip = \\\"Fixed stop only. Red box = entry to stop; green box = entry to current price while the trade is in profit (this strategy has no take-profit). Projected ahead while the trade is open, trimmed at exit, and stamped with the trade's $ P&L.\\\")\\nboxLead  = input.int(5, \\\"Box projection (bars ahead)\\\", minval = 0, group = grpD)\\nshowDaily = input.bool(true, \\\"Daily P&L on the center line\\\", group = grpD,\\n     tooltip = \\\"At the end of each session: the day's summed net $ of closed trades, placed on the session-open center line — under it when VWAP finished above the open, above it when VWAP finished below. Green if positive, red if negative.\\\")\\nshowStats = input.bool(true, \\\"Show performance table\\\", group = grpD,\\n     tooltip = \\\"Closed-trade stats over this chart's history: fills at the modeled prices (next-bar open, stop price, session-end close), net of the round-trip cost below. Hypothetical and indicative only.\\\")\\nstatsPos = input.string(\\\"Bottom Right\\\", \\\"Table position\\\", options = [\\\"Top Left\\\", \\\"Top Right\\\", \\\"Top Center\\\", \\\"Middle Left\\\", \\\"Middle Right\\\", \\\"Bottom Left\\\", \\\"Bottom Right\\\", \\\"Bottom Center\\\"], group = grpD)\\nqty      = input.int(1, \\\"Contracts (table / box $)\\\", minval = 1, group = grpD)\\nrtCost   = input.float(1.80, \\\"Round-trip cost per contract ($)\\\", minval = 0, step = 0.1, group = grpD,\\n     tooltip = \\\"Default $1.80 = $0.40/side commission + 1 tick ($0.50) slippage per side on MNQ. Set this to your own costs.\\\")\\nshowVwap = input.bool(true, \\\"Session VWAP\\\", group = grpD)\\nshowOpen = input.bool(true, \\\"Reference (open) line\\\", group = grpD)\\nshowCk   = input.bool(false, \\\"Checkpoint dots\\\", group = grpD)\\nshowBg   = input.bool(true, \\\"Shade time in position\\\", group = grpD)\\ncBand    = input.color(#2a78d6, \\\"Band\\\", group = grpD)\\ncVwap    = input.color(#eb6834, \\\"VWAP\\\", group = grpD)\\n\\n// ── Constants ────────────────────────────────────────────────────────────────\\n// Session start and length from the session input (\\\"HHMM-HHMM\\\", optional \\\":days\\\"); it may wrap past midnight.\\nhhmm(string t) => int(str.tonumber(str.substring(t, 0, 2))) * 60 + int(str.tonumber(str.substring(t, 2, 4)))\\nsessParts = str.split(str.split(sess, \\\":\\\").get(0), \\\"-\\\")\\nSTART_MIN = hhmm(sessParts.get(0))\\nEND_MIN   = hhmm(sessParts.get(1))\\nRTH_MIN   = (END_MIN - START_MIN + 1440) % 1440 == 0 ? 1440 : (END_MIN - START_MIN + 1440) % 1440   // session length, minutes\\nisFixedBand = exitMode == \\\"Fixed (band)\\\"\\nisFixed  = exitMode == \\\"Fixed (entry price)\\\" or isFixedBand\\n// the entry rule (and the trailing stop when not fixed); fixed mode keeps the default Band + VWAP entry rule\\ntrailMode = isFixed ? \\\"Band + VWAP\\\" : exitMode\\n// SL/TP box colours\\ncRisk    = color.new(color.red, 85)\\ncRiskB   = color.new(color.red, 50)\\ncProfit  = color.new(color.green, 85)\\ncProfitB = color.new(color.green, 50)\\n\\ncheckMin = stopCheck == \\\"15 min\\\" ? 15 : stopCheck == \\\"5 min\\\" ? 5 : 0   // 0 = checkpoints only\\nif barstate.isfirst and checkMin > 0 and timeframe.isminutes and checkMin % timeframe.multiplier != 0\\n    runtime.error(\\\"Noise Band: the chart interval must divide the trailing stop check interval (\\\" + stopCheck + \\\").\\\")\\nif barstate.isfirst and (not timeframe.isminutes or cadence % timeframe.multiplier != 0)\\n    runtime.error(\\\"Noise Band: use a minute chart whose interval divides the checkpoint cadence (1-minute recommended).\\\")\\n\\n// ── State ────────────────────────────────────────────────────────────────────\\ninRTH   = not na(time(timeframe.period, sess, tz))\\nnewSess = inRTH and not inRTH[1]\\nendedEarly = inRTH[1] and not inRTH          // first bar after an RTH session\\n\\nvar matrix<float> mv = matrix.new<float>(N + 1, RTH_MIN + 1, na)   // ring buffer: N prior days + today\\nvar int   dayCount   = 0\\nvar int   row        = 0\\nvar float dayOpen    = na\\nvar float priorClose = na\\nvar float lastRthCl  = na\\nvar int   sessStart  = na\\nvar float cumPV      = 0.0\\nvar float cumV       = 0.0\\nvar int   lastKey    = 0\\nvar float lastMove   = na\\n\\nvar int   pos        = 0        // position after the latest checkpoint decision\\nvar float entryPx    = na       // fill price of the open position\\nvar int   heldSide   = 0        // side actually filled (lags pos by one bar)\\nvar int   pendClose  = 0        // side to close at this bar's open (0 = none)\\nvar int   pendEntry  = 0        // side to open at this bar's open (0 = none)\\nvar bool  pendRev    = false\\nvar float pendDev    = na       // band half-width at the signal, for the fixed stop\\nvar float pendStop   = na       // Fixed (band): stop level fixed at the signal\\nvar float fixedStop  = na\\nvar int   entryBar   = na\\nvar box   riskBox    = na\\nvar box   profBox    = na\\n\\n// Daily P&L label state (the day's running total lives in `stats`: dayUsd / dayN)\\nvar bool  dailyDone   = false\\nvar float lastVw      = na      // VWAP at the latest RTH bar (for half-days)\\n\\n// Buy & hold benchmark for the table: long from the first trade's entry, marked on bar closes\\nvar float bhPx        = na\\nvar int   firstTradeT = na\\nvar float bhPk        = 0.0\\nvar float bhDD        = 0.0\\n\\nbool longSig  = false\\nbool shortSig = false\\nbool exitSig  = false\\n\\ndrawExit(float px, string txt, string tip) =>\\n    if showSig\\n        label.new(bar_index, px, txt, style = label.style_label_center, color = color.new(chart.fg_color, 85),\\n                  textcolor = chart.fg_color, size = size.small, tooltip = tip + \\\" @ \\\" + str.tostring(px, format.mintick))\\n\\ncloseAt(float px) =>\\n    heldSide * (px - entryPx)\\n\\n// Signed dollar string for box text: +$1,250 / −$450\\nusd(float v) =>\\n    (v < 0 ? \\\"−$\\\" : \\\"+$\\\") + str.tostring(math.abs(v), \\\"#,##0\\\")\\n\\nposFromStr(string s) =>\\n    switch s\\n        \\\"Top Left\\\"      => position.top_left\\n        \\\"Top Right\\\"     => position.top_right\\n        \\\"Top Center\\\"    => position.top_center\\n        \\\"Middle Left\\\"   => position.middle_left\\n        \\\"Middle Right\\\"  => position.middle_right\\n        \\\"Bottom Left\\\"   => position.bottom_left\\n        \\\"Bottom Right\\\"  => position.bottom_right\\n        => position.bottom_center\\n\\nfPct(int w, int n) =>\\n    n > 0 ? str.tostring(100.0 * w / n, \\\"#.#\\\") + \\\"%\\\" : \\\"—\\\"\\n\\nfPF(float gp, float gl) =>\\n    gl > 0 ? str.tostring(gp / gl, \\\"#.##\\\") : gp > 0 ? \\\"∞\\\" : \\\"—\\\"\\n\\n// Expectancy: net $ per closed trade, green when positive, red when negative\\nfExp(float net, int n) =>\\n    n > 0 ? (net < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(net / n), \\\"#,##0.00\\\") : \\\"—\\\"\\n\\ncExp(float net, int n) =>\\n    n == 0 ? color.white : net >= 0 ? color.new(color.green, 0) : color.new(color.red, 0)\\n\\n// Closed-trade performance stats (one object so helper functions can update it)\\ntype Stats\\n    int   cntL = 0\\n    int   cntS = 0\\n    int   winL = 0\\n    int   winS = 0\\n    float gpL  = 0.0\\n    float glL  = 0.0\\n    float gpS  = 0.0\\n    float glS  = 0.0\\n    float eq   = 0.0\\n    float eqPk = 0.0\\n    float mdd  = 0.0\\n    float dayUsd = 0.0      // net $ of trades closed in the current session (reset each session)\\n    int   dayN   = 0\\n\\nvar Stats stats = Stats.new()\\n\\n// Net $ of a closed trade for the table and box text\\ntradeUsd(float pts) =>\\n    pts * syminfo.pointvalue * qty - rtCost * qty\\n\\nrecordTrade(Stats s, int side, float pnl) =>\\n    if side == 1\\n        s.cntL += 1\\n        if pnl > 0\\n            s.winL += 1\\n            s.gpL  += pnl\\n        else\\n            s.glL  += -pnl\\n    else\\n        s.cntS += 1\\n        if pnl > 0\\n            s.winS += 1\\n            s.gpS  += pnl\\n        else\\n            s.glS  += -pnl\\n    s.eq   += pnl\\n    s.eqPk := math.max(s.eqPk, s.eq)\\n    s.mdd  := math.max(s.mdd, s.eqPk - s.eq)\\n    s.dayUsd += pnl\\n    s.dayN   += 1\\n    pnl\\n\\n// Day total centred mid-session on the session-open center line: under it when VWAP finished above the\\n// open (VWAP up), above it when VWAP finished below. Same text size as the per-trade box stamps.\\ndrawDaily(int tMid, float center, float vwEnd, float total, int n) =>\\n    if showDaily and n > 0 and not na(center)\\n        label.new(tMid, center, \\\"Daily: \\\" + usd(total), xloc = xloc.bar_time,\\n                  style = vwEnd >= center ? label.style_label_up : label.style_label_down,\\n                  color = color.new(color.white, 100), size = size.small,\\n                  textcolor = total > 0 ? color.green : total < 0 ? color.red : chart.fg_color,\\n                  tooltip = \\\"Day net P&L: \\\" + usd(total) + \\\" over \\\" + str.tostring(n) + (n == 1 ? \\\" trade\\\" : \\\" trades\\\"))\\n\\n// Freeze the trade's boxes at its exit: both are trimmed to the exit bar; the profit box shows\\n// entry → exit price for a winner and is removed for a loser. The trade's net $ is stamped at the\\n// outer edge of the box the exit landed in (stop / losing exit → red box, winning exit → green box).\\ncloseBoxes(box rb, box pb, float exitPx, int exitBar, int side, float entry, int startBar, float pnl, bool stopHit) =>\\n    won = side * (exitPx - entry) > 0\\n    box pbx = pb\\n    if not na(rb)\\n        box.set_right(rb, exitBar)\\n    if won and not na(pb)\\n        box.set_top(pb, math.max(entry, exitPx))\\n        box.set_bottom(pb, math.min(entry, exitPx))\\n        box.set_right(pb, exitBar)\\n    else if won and showTradeBoxes and not na(rb)\\n        pbx := box.new(startBar, math.max(entry, exitPx), exitBar, math.min(entry, exitPx), border_color = cProfitB, bgcolor = cProfit)\\n    else if not na(pb)\\n        box.delete(pb)\\n        pbx := na\\n    inRed = stopHit or not won\\n    box tgt = inRed ? rb : pbx\\n    if not na(tgt)\\n        // outer edge: long stop → bottom, long profit → top, short stop → top, short profit → bottom\\n        atBottom = inRed == (side == 1)\\n        box.set_text(tgt, usd(pnl))\\n        box.set_text_halign(tgt, text.align_center)\\n        box.set_text_valign(tgt, atBottom ? text.align_bottom : text.align_top)\\n        box.set_text_color(tgt, pnl > 0 ? color.green : color.red)\\n        box.set_text_size(tgt, size.small)\\n    won                     // explicit return so the if-chains' mixed branch types are not the function's value\\n\\n// ── Fills decided at the previous bar's checkpoint happen at this bar's open ──\\nif pendClose != 0 and heldSide != 0\\n    pnlX = recordTrade(stats, heldSide, tradeUsd(closeAt(open)))\\n    closeBoxes(riskBox, profBox, open, bar_index, heldSide, entryPx, entryBar, pnlX, false)\\n    riskBox   := na\\n    profBox   := na\\n    fixedStop := na\\n    drawExit(open, pendRev ? \\\"⇄\\\" : \\\"✕\\\", pendRev ? \\\"Reverse\\\" : \\\"Stop exit\\\")\\n    heldSide := 0\\n    entryPx  := na\\nif pendEntry != 0\\n    heldSide := pendEntry\\n    entryPx  := open\\n    entryBar := bar_index\\n    if na(bhPx)\\n        bhPx        := open      // buy-and-hold benchmark anchors at the first trade's entry\\n        firstTradeT := time\\n    if isFixed\\n        // a real stop order sits on a tick\\n        fixedStop := math.round_to_mintick(isFixedBand ? pendStop : open - pendEntry * fixedMult * pendDev)\\n        if showTradeBoxes\\n            riskBox := box.new(bar_index, math.max(open, fixedStop), bar_index + boxLead, math.min(open, fixedStop),\\n                               border_color = cRiskB, bgcolor = cRisk)\\n    if showSig\\n        label.new(bar_index, open, pendEntry == 1 ? \\\"L\\\" : \\\"S\\\",\\n                  style = pendEntry == 1 ? label.style_label_up : label.style_label_down,\\n                  color = pendEntry == 1 ? color.teal : color.red, textcolor = color.white, size = size.small,\\n                  tooltip = (pendEntry == 1 ? \\\"Long\\\" : \\\"Short\\\") + \\\" fill @ \\\" + str.tostring(open, format.mintick))\\npendClose := 0\\npendEntry := 0\\npendRev   := false\\n\\n// A session that ended before its scheduled end (half-day, missing bars): flatten at the last session close.\\nif endedEarly and heldSide != 0\\n    pnlE = recordTrade(stats, heldSide, tradeUsd(closeAt(close[1])))\\n    closeBoxes(riskBox, profBox, close[1], bar_index - 1, heldSide, entryPx, entryBar, pnlE, false)\\n    riskBox   := na\\n    profBox   := na\\n    fixedStop := na\\n    if showSig\\n        label.new(bar_index - 1, close[1], \\\"✕\\\", style = label.style_label_center, color = color.new(chart.fg_color, 85),\\n                  textcolor = chart.fg_color, size = size.small, tooltip = \\\"Session ended early: flat @ \\\" + str.tostring(close[1], format.mintick))\\n    heldSide := 0\\n    entryPx  := na\\n    pos      := 0\\n\\n// A session that ended early never reaches its scheduled end: post the day total on its last bar.\\nif endedEarly and not dailyDone\\n    drawDaily(int((sessStart + time[1]) / 2), dayOpen, lastVw, stats.dayUsd, stats.dayN)   // midpoint of the short session\\n    dailyDone := true\\n\\n// ── New session ──────────────────────────────────────────────────────────────\\n// A session whose first bar is not at the session start (chart history starting mid-session) is skipped entirely.\\nvar bool validDay = false\\nif newSess\\n    validDay   := hour(time, tz) * 60 + minute(time, tz) == START_MIN\\n    priorClose := lastRthCl\\n    if validDay\\n        dayCount += 1\\n        row      := dayCount % (N + 1)\\n        for c = 0 to RTH_MIN\\n            mv.set(row, c, na)\\n    dayOpen   := open\\n    sessStart := time\\n    cumPV     := 0.0\\n    cumV      := 0.0\\n    lastKey   := 0\\n    lastMove  := na\\n    pos       := 0\\n    heldSide  := 0\\n    entryPx   := na\\n    fixedStop := na\\n    riskBox   := na\\n    profBox   := na\\n    stats.dayUsd := 0.0\\n    stats.dayN   := 0\\n    dailyDone    := false\\n\\n// ── Band, VWAP, signals ──────────────────────────────────────────────────────\\nif inRTH\\n    lastRthCl := close          // becomes the prior RTH close for the next session (Gap-adjusted reference)\\n\\nfloat sig = na\\nfloat UB  = na\\nfloat LB  = na\\nfloat vw  = na\\nfloat longStop  = na\\nfloat shortStop = na\\nfloat upRef     = na\\nfloat dnRef     = na\\nbool  isCheck   = false\\n\\nif inRTH and not na(sessStart) and validDay\\n    key     = int(math.round((time_close - sessStart) / 60000.0))   // minutes since the session start at the bar close\\n    cumPV += hlc3 * volume\\n    cumV  += volume\\n    vw := cumV > 0 ? cumPV / cumV : close\\n    lastVw := vw\\n\\n    if key >= 1 and key <= RTH_MIN\\n        m = math.abs(close / dayOpen - 1)\\n        // missing minutes carry the previous move forward\\n        if not na(lastMove) and key > lastKey + 1\\n            for c = lastKey + 1 to key - 1\\n                mv.set(row, c, lastMove)\\n        // σ from the N prior sessions only; today's value is stored after\\n        if dayCount > N\\n            s   = 0.0\\n            cnt = 0\\n            for r = 0 to N\\n                if r != row\\n                    v = mv.get(r, key)\\n                    if not na(v)\\n                        s   += v\\n                        cnt += 1\\n            sig := cnt == N ? s / N : na\\n        mv.set(row, key, m)\\n        lastKey  := key\\n        lastMove := m\\n\\n    if not na(sig)\\n        upRef := refMode == \\\"Open\\\" ? dayOpen : math.max(dayOpen, nz(priorClose, dayOpen))\\n        dnRef := refMode == \\\"Open\\\" ? dayOpen : math.min(dayOpen, nz(priorClose, dayOpen))\\n        UB := upRef * (1 + k * sig)\\n        LB := dnRef * (1 - k * sig)\\n        longStop  := trailMode == \\\"Band + VWAP\\\" ? math.max(UB, vw) : trailMode == \\\"Band\\\" ? UB : vw\\n        shortStop := trailMode == \\\"Band + VWAP\\\" ? math.min(LB, vw) : trailMode == \\\"Band\\\" ? LB : vw\\n\\n    // Fixed stop: resting order, checked on every bar (including the fill bar, after the open).\\n    if isFixed and heldSide != 0 and not na(fixedStop)\\n        hit = heldSide == 1 ? low <= fixedStop : high >= fixedStop\\n        if hit\\n            px = heldSide == 1 ? math.min(open, fixedStop) : math.max(open, fixedStop)\\n            pnlS = recordTrade(stats, heldSide, tradeUsd(closeAt(px)))\\n            closeBoxes(riskBox, profBox, px, bar_index, heldSide, entryPx, entryBar, pnlS, true)\\n            riskBox   := na\\n            profBox   := na\\n            fixedStop := na\\n            drawExit(px, \\\"SL\\\", \\\"Fixed stop\\\")\\n            heldSide := 0\\n            entryPx  := na\\n            pos      := 0\\n            exitSig  := true\\n\\n    // Session end: flat at the close of the session's last bar (after this bar's stop check).\\n    if key >= RTH_MIN and heldSide != 0\\n        pnlF = recordTrade(stats, heldSide, tradeUsd(closeAt(close)))\\n        closeBoxes(riskBox, profBox, close, bar_index, heldSide, entryPx, entryBar, pnlF, false)\\n        riskBox   := na\\n        profBox   := na\\n        fixedStop := na\\n        drawExit(close, \\\"✕\\\", \\\"Session-end flat\\\")\\n        heldSide := 0\\n        entryPx  := na\\n        pos      := 0\\n        exitSig  := true\\n\\n    isCheck := key % cadence == 0 and key < RTH_MIN and not na(sig)\\n    if isCheck\\n        // Fixed (band): the stop is known now; skip a signal whose stop is already beyond the signal close\\n        slL = UB - fixedMult * (UB - upRef)\\n        slS = LB + fixedMult * (dnRef - LB)\\n        goL = close > UB and close >= longStop and (not isFixedBand or slL < close)\\n        goS = close < LB and close <= shortStop and (not isFixedBand or slS > close)\\n        // fixed stop: no trailing exit, only a reversal into the opposite signal\\n        ex  = isFixed ? (pos == 1 and goS) or (pos == -1 and goL) : (pos == 1 and close < longStop) or (pos == -1 and close > shortStop)\\n        prev = pos\\n        if ex\\n            pos := 0\\n        newL = pos == 0 and goL and prev != 1\\n        newS = pos == 0 and goS and prev != -1\\n        if ex\\n            pendClose := prev\\n            pendRev   := newL or newS\\n            exitSig   := true\\n        if newL\\n            pos       := 1\\n            pendEntry := 1\\n            pendDev   := UB - upRef\\n            pendStop  := slL\\n            longSig   := true\\n        else if newS\\n            pos       := -1\\n            pendEntry := -1\\n            pendDev   := dnRef - LB\\n            pendStop  := slS\\n            shortSig  := true\\n    // Between checkpoints: optional trailing-stop check every 15 / 5 minutes (exits only; fill at the next bar open)\\n    else if checkMin > 0 and not isFixed and pos != 0 and key % checkMin == 0 and key < RTH_MIN and not na(sig)\\n        if (pos == 1 and close < longStop) or (pos == -1 and close > shortStop)\\n            pendClose := pos\\n            pos       := 0\\n            exitSig   := true\\n\\n    // Day total, posted on the session's last bar (after the session-end flat, so every trade is in it),\\n    // centred mid-session\\n    if key >= RTH_MIN and not dailyDone\\n        drawDaily(sessStart + RTH_MIN * 30000, dayOpen, vw, stats.dayUsd, stats.dayN)   // + half the session in ms\\n        dailyDone := true\\n\\n// ── Live risk / profit boxes for an open fixed-stop trade ───────────────────\\n// Both boxes are projected `boxLead` bars ahead while the trade is open (trimmed at exit).\\nif isFixed and showTradeBoxes and heldSide != 0 and not na(riskBox)\\n    box.set_right(riskBox, bar_index + boxLead)\\n    if heldSide * (close - entryPx) > 0\\n        if na(profBox)\\n            profBox := box.new(entryBar, math.max(entryPx, close), bar_index + boxLead, math.min(entryPx, close),\\n                               border_color = cProfitB, bgcolor = cProfit)\\n        else\\n            box.set_top(profBox, math.max(entryPx, close))\\n            box.set_bottom(profBox, math.min(entryPx, close))\\n            box.set_right(profBox, bar_index + boxLead)\\n    else if not na(profBox)\\n        box.delete(profBox)\\n        profBox := na\\n\\n// Buy & hold benchmark equity (bar closes since the first trade's entry)\\nif barstate.isconfirmed and not na(bhPx)\\n    bhEqNow = (close - bhPx) * syminfo.pointvalue * qty\\n    bhPk := math.max(bhPk, bhEqNow)\\n    bhDD := math.max(bhDD, bhPk - bhEqNow)\\n\\n// ── Plots ────────────────────────────────────────────────────────────────────\\nplot(UB, \\\"Upper band\\\", color = cBand, linewidth = 2, style = plot.style_linebr)\\nplot(LB, \\\"Lower band\\\", color = cBand, linewidth = 2, style = plot.style_linebr)\\nplot(showVwap and inRTH ? vw : na, \\\"Session VWAP\\\", color = cVwap, linewidth = 2, style = plot.style_linebr)\\nrefLine = refMode == \\\"Open\\\" ? dayOpen : na\\nplot(showOpen and inRTH ? refLine : na, \\\"Session open\\\", color = color.new(chart.fg_color, 55), style = plot.style_linebr)\\nactiveStop = isFixed ? (heldSide != 0 ? fixedStop : na) : pos == 1 ? longStop : pos == -1 ? shortStop : na\\nplot(showStop ? activeStop : na, \\\"Active stop\\\", color = isFixed ? color.red : chart.fg_color, linewidth = 1,\\n     style = isFixed ? plot.style_linebr : plot.style_circles)\\nplotshape(showCk and isCheck, \\\"Checkpoint\\\", shape.circle, location.bottom, color.new(chart.fg_color, 60), size = size.tiny)\\nbgcolor(showBg and heldSide == 1 ? color.new(color.teal, 92) : showBg and heldSide == -1 ? color.new(color.red, 92) : na)\\n\\n// ── Alerts (fire on the checkpoint bar close; the fill is the next bar's open) ─\\nalertcondition(longSig, \\\"Noise Band long\\\", \\\"Noise Band LONG on {{ticker}}: checkpoint close {{close}} above the upper band; fill at next bar open\\\")\\nalertcondition(shortSig, \\\"Noise Band short\\\", \\\"Noise Band SHORT on {{ticker}}: checkpoint close {{close}} below the lower band; fill at next bar open\\\")\\nalertcondition(exitSig, \\\"Noise Band exit\\\", \\\"Noise Band EXIT on {{ticker}} at {{close}}\\\")\\n\\n// ── Performance table ────────────────────────────────────────────────────────\\nvar table statsTbl = na\\nif showStats and barstate.islast\\n    if not na(statsTbl)\\n        table.delete(statsTbl)\\n    statsTbl := table.new(posFromStr(statsPos), 4, 10, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 50))\\n    color hdrBg = color.new(color.blue, 70)\\n    color lblBg = color.new(color.black, 50)\\n    int tot  = stats.cntL + stats.cntS\\n    int wins = stats.winL + stats.winS\\n    float bhEq = na(bhPx) ? na : (close - bhPx) * syminfo.pointvalue * qty\\n    table.cell(statsTbl, 0, 0, \\\"Noise Band\\\",  text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 0, \\\"All\\\",         text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 2, 0, \\\"Long\\\",        text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 3, 0, \\\"Short\\\",       text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 0, 1, \\\"Trades\\\",      text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 1, str.tostring(tot),        text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 1, str.tostring(stats.cntL), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 3, 1, str.tostring(stats.cntS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 0, 2, \\\"Win %\\\",       text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 2, fPct(wins, tot),              text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 2, fPct(stats.winL, stats.cntL), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 3, 2, fPct(stats.winS, stats.cntS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 0, 3, \\\"PF\\\",          text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 3, fPF(stats.gpL + stats.gpS, stats.glL + stats.glS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 3, fPF(stats.gpL, stats.glL), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 3, 3, fPF(stats.gpS, stats.glS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 0, 4, \\\"Expectancy\\\",  text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 4, fExp(stats.eq, tot), text_color = cExp(stats.eq, tot), text_size = size.small)\\n    table.cell(statsTbl, 2, 4, fExp(stats.gpL - stats.glL, stats.cntL), text_color = cExp(stats.gpL - stats.glL, stats.cntL), text_size = size.small)\\n    table.cell(statsTbl, 3, 4, fExp(stats.gpS - stats.glS, stats.cntS), text_color = cExp(stats.gpS - stats.glS, stats.cntS), text_size = size.small)\\n    table.cell(statsTbl, 0, 5, \\\"P&L\\\",         text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 5, (stats.eq < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(stats.eq), \\\"#.##\\\"),\\n         text_color = stats.eq >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    float netL = stats.gpL - stats.glL\\n    float netS = stats.gpS - stats.glS\\n    table.cell(statsTbl, 2, 5, stats.cntL == 0 ? \\\"—\\\" : (netL < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(netL), \\\"#.##\\\"),\\n         text_color = stats.cntL == 0 ? color.white : netL >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 3, 5, stats.cntS == 0 ? \\\"—\\\" : (netS < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(netS), \\\"#.##\\\"),\\n         text_color = stats.cntS == 0 ? color.white : netS >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 0, 6, \\\"Closed-trade Max DD\\\", text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 6, \\\"$\\\" + str.tostring(stats.mdd, \\\"#.##\\\"), text_color = color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 2, 6, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 6, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 0, 7, \\\"B&H P&L\\\",     text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 7, na(bhEq) ? \\\"—\\\" : (bhEq < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(bhEq), \\\"#.##\\\"),\\n         text_color = na(bhEq) or bhEq >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 2, 7, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 7, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 0, 8, \\\"B&H Max DD\\\",  text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 8, na(bhPx) ? \\\"—\\\" : \\\"$\\\" + str.tostring(bhDD, \\\"#.##\\\"), text_color = color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 2, 8, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 8, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 0, 9, \\\"First trade\\\", text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 9, na(firstTradeT) ? \\\"—\\\" : str.format_time(firstTradeT, \\\"dd MMM yy HH:mm\\\", tz),\\n         text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 9, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 9, \\\"\\\", text_size = size.small)\"},{\"name\":\"notes.txt\",\"mime_type\":\"text/plain\",\"content\":\"Determine whether “https://www.tradingview.com/script/teqXMgUG-Jilly-s-Noise-Band/” can be expressed as an executable, reproducible and robust strategy.\"}]}",
+          "{\"symbol\":\"MES\",\"timeframe\":\"5m\",\"precedence\":\"Persisted explicit selection is binding; compatible request, persisted selection, project intent, then unambiguous source metadata.\",\"rules\":\"Preserve the supplied symbol and timeframe exactly. If a concrete market is missing, request selection; never invent a market or use template defaults.\"}"
+        ]
+      },
+      "promptProfileId": "prompt_profile.breakout_volatility.v1",
+      "registryDigest": "95a4927cf0315dab0d418e1372ea27cac3afa3cec637ff610922780f90a2e1e2",
+      "risk": {
+        "confidence": 0.86,
+        "match": "mechanism_and_runtime_context",
+        "reasons": [
+          "compression_boundary_then_confirmed_break",
+          "5m",
+          "No pyramid safety baseline"
+        ],
+        "selectionMode": "auto",
+        "templateId": "risk_template.balanced_intraday",
+        "uncoveredGoals": [
+          "{\"title\":\"teqXMgUG Jilly s Noise Band\",\"files\":[{\"name\":\"idea.json\",\"mime_type\":\"application/json\",\"content\":\"{\\\"sourceId\\\":\\\"src_65689de717454c51\\\",\\\"sourceType\\\":\\\"tradingview\\\",\\\"title\\\":\\\"Jilly's Noise Band — Indicator by jillyhatt — TradingView\\\",\\\"url\\\":\\\"https://www.tradingview.com/script/teqXMgUG-Jilly-s-Noise-Band/\\\",\\\"description\\\":{\\\"attachmentRef\\\":\\\"user-input.md\\\"},\\\"symbolsMentioned\\\":[\\\"MES\\\"],\\\"timeframesMentioned\\\":[\\\"5m\\\"],\\\"rightsStatus\\\":\\\"public_summary\\\"}\"},{\"name\":\"evaluation.json\",\"mime_type\":\"application/json\",\"content\":\"{\\\"hypothesis\\\":{\\\"attachmentRef\\\":\\\"notes.txt\\\"},\\\"capabilityReviewStatus\\\":\\\"NOT_REVIEWED\\\"}\"},{\"name\":\"user-input.md\",\"mime_type\":\"text/markdown\",\"content\":\"OPEN-SOURCE SCRIPT Updated # Jilly's Noise Band\\n\\nM Micro E-mini Nasdaq-100 Index Futures CME O 29,838.50 H 29,846.00 L 29,795.50 C 29,800.50 29,800.50 ∅ −38.00 (−0.13%) Vol 6.71 K 0.00 (0.00%) Noise Band 14 1 Gap-adjusted 30 Band + VWAP 0.5 Checkpoints 0930-1600 America/New_York 5 Top Right 5 1.8 ∅ ∅ ∅ ∅ ∅ 0.00 USD 246 Jilly's Noise Band\\n\\nOVERVIEW\\nJilly's Noise Band is an intraday breakout tool. At regular checkpoints through the session it asks one question: has price moved further from today's open than it normally does by this time of day? Most of the time, intraday price wanders inside a \\\"noise\\\" range around the open. A close outside that range is a larger-than-usual move for that point in the session, which can signal directional imbalance (momentum). The indicator draws the range, marks breakout signals, manages a stop and tracks hypothetical results on your chart.\\n\\nBASIS\\nThe approach follows the intraday momentum \\\"noise area\\\" framework described by Carlo Zarattini, Andrew Aziz and Andrea Barbon in \\\"Beat the Market: An Effective Intraday Momentum Strategy for S&P500 ETF (SPY)\\\" (2024). The key idea is that the expected size of an intraday move depends on the time of day. So the boundary for a meaningful breakout should not be fixed: it widens as the session progresses, scaled by how far price actually travelled from the open at that same time on recent days. This script implements that idea with a configurable lookback, band width, checkpoint frequency, reference price and stop logic.\\n\\nHOW THE BAND IS BUILT\\n- Anchor: the session open (the 09:30 New York bar).\\n- For every minute of the session, the script records how far the close is from that day's open, in percent.\\n- σ(t), the typical move at time t, is the average of that distance at the same minute over the previous N sessions. The current session is never included, so the band does not look ahead or repaint.\\n- Upper band = reference × (1 + k × σ(t)); Lower band = reference × (1 − k × σ(t)).\\n- Reference = today's open (default). In Gap-adjusted mode, the upper band uses the higher of the open and the prior session close and the lower band uses the lower of the two, so a gap that is simply filling back is not treated as a breakout.\\n- Session VWAP is anchored at the session open.\\nBecause σ(t) grows through the day, the band starts narrow after the open and widens toward the close.\\n\\nSIGNALS\\nSignals are evaluated only at checkpoints, on the bar close every 5, 15, 30 or 60 minutes after the open.\\n- Long: the checkpoint close is above the upper band (and, with the Band + VWAP, VWAP or Fixed stop modes, at or above VWAP).\\n- Short: the checkpoint close is below the lower band (and, with those same modes, at or below VWAP).\\n- Fills are shown at the open of the next bar (L / S markers), the earliest a signal can be acted on.\\n- One position at a time. An opposite signal reverses the position (⇄).\\n- Every open position is closed at 15:59. Nothing is held overnight.\\n\\nSTOP OPTIONS\\n- Band + VWAP (default): a trailing stop at the further of the band and VWAP (long: max of upper band and VWAP; short: min of lower band and VWAP), checked at checkpoints. ✕ marks the exit.\\n- Band: a trailing stop at the band only.\\n- VWAP: a trailing stop at VWAP only.\\n- Fixed (entry price): a fixed stop set once at the fill, at entry ∓ m × the band half-width at the signal (\\\"Fixed stop × band deviation\\\", default 0.5). It behaves like a resting stop order checked on every bar (SL marker) and replaces the trailing stop. Trades otherwise exit on a reversal or at 15:59.\\n\\nON-CHART TOOLS\\n- SL/TP boxes (fixed stop mode): a red box from entry to stop, and a green box from entry to current price while the trade is in profit. Boxes project a few bars ahead while the trade is open, are trimmed at the exit and show the trade's net result.\\n- Daily P&L: each session's net result is printed mid-session on the open line (\\\"Daily: +$…\\\"). It sits below the line on days VWAP finished above the open and above the line on days VWAP finished below. Green if positive, red if negative.\\n- Performance table: trades, win rate, profit factor, net P&L and max drawdown (all / long / short), plus a buy-and-hold comparison from the first trade.\\n- Optional: active stop line, position shading, checkpoint dots and a status table (position, band levels, stop, warm-up progress).\\n- Alerts: long signal, short signal, exit.\\n\\nHOW TO USE\\n1. Apply it to an intraday chart. A 1-minute chart gives exact checkpoint and 15:59 timing. Any minute chart whose interval divides the checkpoint cadence also works (for example a 5-minute chart with 30-minute checkpoints).\\n2. Load enough history. The band needs N complete sessions (14 by default) before the first signal. Turn on the status table to see warm-up progress.\\n3. Set \\\"Contracts\\\" (contracts, shares or units) and \\\"Round-trip cost per contract\\\" to match your instrument and broker. The boxes, daily labels and table then reflect your size and costs. P&L uses the symbol's point value.\\n4. Choose a stop mode and checkpoint cadence. Slower cadences (30–60 minutes) trade less and filter more noise; faster cadences react sooner but trade more often.\\n5. Set alerts to be notified on the signal bar close. The indicator's modeled fill is the next bar's open.\\n6. On continuous futures, consider enabling back-adjustment when using the Gap-adjusted reference so contract rolls don't distort the prior close.\\n\\nINPUTS\\n- Lookback N: number of prior sessions used for σ(t).\\n- Band multiplier k: band width in multiples of the typical move.\\n- Reference: Open or Gap-adjusted.\\n- Checkpoint cadence: 5 / 15 / 30 / 60 minutes.\\n- Stop: Band + VWAP, Band, VWAP or Fixed (entry price), plus \\\"Fixed stop × band deviation\\\".\\n- Display: markers, SL/TP boxes and projection, daily P&L, performance table and position, contracts, round-trip cost, VWAP, open line, shading and colors.\\n\\nNOTES\\n- The band, checkpoints and 15:59 exit are built around the 09:30–16:00 New York session. Use it on instruments that trade during that window, such as stocks, ETFs and index futures.\\n- Table and label results are hypothetical. They use the indicator's modeled fills (next-bar open, stop price, 15:59 open) over the history loaded on your chart, and they do not account for real-world factors such as partial fills, queue position or data-feed differences.\\n- Half-day sessions are included. An open position is closed at the last bar of a shortened session.\\n\\nDISCLAIMER\\nThis script is for research and educational purposes only and is not financial advice. Past or simulated performance does not guarantee future results. Test it on your own instruments and settings before relying on it. Release Notes - Fixed (band): a fixed stop set at the signal, at the band minus m × the band half-width for longs (plus for shorts), using the same \\\"Fixed stop × band deviation\\\" input. Signals whose stop would already be beyond the signal close are skipped. Otherwise it behaves like Fixed (entry price). Release Notes - Trailing stop check (trailing modes only): Checkpoints, 15 min or 5 min. At 15 or 5 min the trailing stop is also checked on every 15- or 5-minute bar close, exiting at the next bar's open, while entries stay on the checkpoints. Release Notes Updated credit to original authors. I am not in anyway affiliated with authors of \\\"noise band\\\" concept. Release Notes • [Update] Performance table: P&L now also shown separately for longs and shorts.\\n• [New] Performance table: Expectancy row in the performance table, shown above P&L for all trades, longs and shorts. It is the average net result per closed trade after costs: green when positive, red when negative. Release Notes • [Update] Status Table: Removed the status table (position / bands / stop); the performance table covers what is needed. Release Notes [Update] Session: the session input now sets the start, the length and the flat time (overnight sessions supported). Previously the 09:30 start and the 6.5-hour length were fixed, so other hours stopped all signals. Open trades now close at the session end. At the default 09:30–16:00 this means a 16:00 flat instead of the 15:59 bar open; set 0930-1559 for the previous behavior. Credit Redditor: benwick0815 ## Open-source script\\n\\nIn true TradingView spirit, the creator of this script has made it open-source, so that traders can review and verify its functionality. Kudos to the author! While you can use it for free, remember that republishing the code is subject to our [House Rules](https://www.tradingview.com/support/solutions/43000590599/) . [jillyhatt](https://www.tradingview.com/u/jillyhatt/) [Bands and Channels](https://www.tradingview.com/scripts/bandsandchannels/) [Trend Analysis](https://www.tradingview.com/scripts/trendanalysis/) [Volatility](https://www.tradingview.com/scripts/volatility/) ## Disclaimer\\n\\nThe information and publications are not meant to be, and do not constitute, financial, investment, trading, or other types of advice or recommendations supplied or endorsed by TradingView. Read more in the [Terms of Use](https://www.tradingview.com/policies/#disclaimer-regarding-investment-decisions-and-trading) . [Bands and Channels](https://www.tradingview.com/scripts/bandsandchannels/) [Trend Analysis](https://www.tradingview.com/scripts/trendanalysis/) [Volatility](https://www.tradingview.com/scripts/volatility/) ## Open-source script\\n\\nIn true TradingView spirit, the creator of this script has made it open-source, so that traders can review and verify its functionality. Kudos to the author! While you can use it for free, remember that republishing the code is subject to our [House Rules](https://www.tradingview.com/support/solutions/43000590599/) . [jillyhatt](https://www.tradingview.com/u/jillyhatt/) ## Disclaimer\\n\\nThe information and publications are not meant to be, and do not constitute, financial, investment, trading, or other types of advice or recommendations supplied or endorsed by TradingView. Read more in the [Terms of Use](https://www.tradingview.com/policies/#disclaimer-regarding-investment-decisions-and-trading) .\"},{\"name\":\"pinescript.pine\",\"mime_type\":\"text/plain\",\"content\":\"//@version=6\\n// ─────────────────────────────────────────────────────────────────────────────\\n//  Jilly's Noise Band\\n//\\n//  Intraday breakout indicator built on a time-of-day-adaptive \\\"noise band\\\"\\n//  around the session open. Price closing outside the band at a checkpoint\\n//  signals a move larger than the usual noise for that time of day.\\n//\\n//  Credit: the noise band (\\\"noise area\\\") concept, its time-of-day σ, the\\n//  gap-adjusted reference and the band / VWAP trailing stop come from\\n//  Carlo Zarattini, Andrew Aziz and Andrea Barbon, \\\"Beat the Market: An\\n//  Effective Intraday Momentum Strategy for S&P500 ETF (SPY)\\\" (2024). This\\n//  script is an independent Pine implementation of that idea. The fixed and\\n//  interval stop options, SL/TP boxes, daily P&L and performance table are\\n//  additions and are not part of the original work.\\n//\\n//  Defaults: N = 14, k = 1.0, 30-min checkpoints, open-anchored reference,\\n//  band + VWAP trailing stop, session 09:30–16:00 New York, flat at the\\n//  session end. Built for index futures (e.g. MNQ / NQ) on a 1-minute chart.\\n//  The session input sets the start, the length and the flat time, so it can\\n//  be moved to another market's hours (e.g. 0900-1730 Europe/Berlin).\\n//\\n//  Band\\n//    move(t)  = |close at t / session open − 1|, t = minutes since the session\\n//               start at the bar close\\n//    σ(t)     = mean of move(t) over the prior N sessions (today excluded)\\n//    Upper    = ref × (1 + k·σ(t))     Lower = ref × (1 − k·σ(t))\\n//    ref      = session open (or max/min of open and prior session close when\\n//               Reference = Gap-adjusted)\\n//    VWAP     = session VWAP of hlc3 anchored at the session start\\n//\\n//  Signals – evaluated only at checkpoints (bar closes at start + cadence·j)\\n//    Exit    long if close < stop, short if close > stop\\n//            stop: long max(Upper, VWAP), short min(Lower, VWAP)  (Band + VWAP)\\n//            \\\"Trailing stop check\\\" = 15 min / 5 min also checks the stop on\\n//            every 15- / 5-minute bar close between checkpoints (exits only)\\n//    Entry   when flat: LONG if close > Upper and close ≥ long stop,\\n//            SHORT if close < Lower and close ≤ short stop. A stop-out straight\\n//            into the opposite signal is a reversal.\\n//    Fills   at the OPEN OF THE NEXT BAR. Markers are drawn on that fill bar.\\n//    Flat    at the close of the session's last bar (the session end).\\n//\\n//  Stop = Fixed (entry price) or Fixed (band) – replaces the trailing stop\\n//    stop    Fixed (entry price): long entry − m × dev, short entry + m × dev,\\n//            set once at the fill.\\n//            Fixed (band): long Upper − m × dev, short Lower + m × dev, using\\n//            the band at the signal, set once at the signal; a signal whose stop\\n//            is already beyond the signal close is skipped.\\n//            Both are rounded to the tick. dev = band half-width at the signal\\n//            (Upper − ref for longs, ref − Lower for shorts),\\n//            m = \\\"Fixed stop × band deviation\\\"\\n//    Exit    resting stop checked on every bar: fills at the stop, or at the bar\\n//            open if it opens through the stop (marker \\\"SL\\\"); a reversal at a\\n//            checkpoint; or the session-end flat. No trailing exit.\\n//    Entry   same rule as Band + VWAP (close beyond the band and beyond VWAP).\\n//    Boxes   red = entry → stop; green = entry → current price while in profit\\n//            (there is no take-profit). Projected \\\"Box projection\\\" bars ahead\\n//            while open, trimmed at the exit bar, and stamped with the trade's\\n//            net $ at the outer edge of the box the exit landed in.\\n//\\n//  Daily P&L: each session's summed net $ of closed trades, centred mid-session\\n//  on the session-open center line — under it when VWAP finished above the open\\n//  (VWAP up), above it when VWAP finished below; green if positive, red if\\n//  negative, same text size as the per-trade box stamps.\\n//\\n//  Performance table: trades, win %, PF, net P&L, max DD, buy-and-hold P&L /\\n//  max DD from the first trade, first trade time. Net of the \\\"Round-trip cost\\n//  per contract\\\" input for \\\"Contracts\\\". Hypothetical results from the\\n//  indicator's modeled fills over the loaded chart history.\\n//\\n//  Chart: a 1-minute chart gives exact checkpoint timing. Any chart whose\\n//  minutes divide the cadence works. σ needs N completed sessions of chart\\n//  history before the first signal; a session whose first bar is not at the\\n//  session start (history beginning mid-session) is skipped.\\n//\\n//  Notes: half-days are included in σ, and an open position is flattened at\\n//  the last bar of a session that ends early. The Gap-adjusted reference uses\\n//  the prior session's close as charted, so on a continuous contract it is\\n//  affected by roll gaps unless back-adjustment is enabled.\\n//\\n//  For research and educational use only. Not financial advice. Simulated\\n//  results do not guarantee future performance.\\n// ─────────────────────────────────────────────────────────────────────────────\\nindicator(\\\"Jilly's Noise Band\\\", shorttitle = \\\"Noise Band\\\", overlay = true, max_labels_count = 500, max_boxes_count = 500)\\n\\n// ── Inputs ───────────────────────────────────────────────────────────────────\\ngrpB     = \\\"Band\\\"\\nN        = input.int(14, \\\"Lookback N (sessions)\\\", minval = 2, maxval = 60, group = grpB)\\nk        = input.float(1.0, \\\"Band multiplier k\\\", minval = 0.1, step = 0.05, group = grpB)\\nrefMode  = input.string(\\\"Open\\\", \\\"Reference\\\", options = [\\\"Open\\\", \\\"Gap-adjusted\\\"], group = grpB)\\n\\ngrpT     = \\\"Trading\\\"\\ncadence  = input.int(30, \\\"Checkpoint cadence (min)\\\", options = [5, 15, 30, 60], group = grpT)\\nexitMode = input.string(\\\"Band + VWAP\\\", \\\"Stop\\\", options = [\\\"Band + VWAP\\\", \\\"Band\\\", \\\"VWAP\\\", \\\"Fixed (entry price)\\\", \\\"Fixed (band)\\\"], group = grpT,\\n                        tooltip = \\\"Band + VWAP / Band / VWAP: trailing stop checked at checkpoints (Band + VWAP is the default). Fixed (entry price): resting stop at entry ∓ multiple × band deviation, set at the fill. Fixed (band): resting stop at the band ∓ multiple × band deviation, set at the signal (long: upper band − m·dev; short: lower band + m·dev).\\\")\\nfixedMult = input.float(0.5, \\\"Fixed stop × band deviation\\\", minval = 0.1, step = 0.1, group = grpT,\\n                        tooltip = \\\"Used by the two Fixed stop modes. Deviation = band half-width at the signal.\\\")\\nstopCheck = input.string(\\\"Checkpoints\\\", \\\"Trailing stop check\\\", options = [\\\"Checkpoints\\\", \\\"15 min\\\", \\\"5 min\\\"], group = grpT,\\n                        tooltip = \\\"Trailing modes (Band + VWAP / Band / VWAP) only. Checkpoints: the stop is checked on the checkpoint closes. 15 min / 5 min: also checked on every 15- or 5-minute bar close; a close beyond the stop exits at the next bar open. Entries stay on the checkpoints. The chart interval must divide the check interval.\\\")\\n\\ngrpS     = \\\"Session\\\"\\nsess     = input.session(\\\"0930-1600\\\", \\\"Session\\\", group = grpS,\\n     tooltip = \\\"Trading session in the timezone below. Its start anchors the open, the moves and the VWAP; the bands use the minutes since the start; open trades are closed at its end. Overnight sessions (end before start) are supported.\\\")\\ntz       = input.string(\\\"America/New_York\\\", \\\"Timezone\\\", group = grpS)\\n\\ngrpD     = \\\"Display\\\"\\nshowSig  = input.bool(true, \\\"Entry / exit markers\\\", group = grpD)\\nshowStop = input.bool(true, \\\"Active stop\\\", group = grpD)\\nshowTradeBoxes = input.bool(true, \\\"Show SL/TP boxes\\\", group = grpD,\\n     tooltip = \\\"Fixed stop only. Red box = entry to stop; green box = entry to current price while the trade is in profit (this strategy has no take-profit). Projected ahead while the trade is open, trimmed at exit, and stamped with the trade's $ P&L.\\\")\\nboxLead  = input.int(5, \\\"Box projection (bars ahead)\\\", minval = 0, group = grpD)\\nshowDaily = input.bool(true, \\\"Daily P&L on the center line\\\", group = grpD,\\n     tooltip = \\\"At the end of each session: the day's summed net $ of closed trades, placed on the session-open center line — under it when VWAP finished above the open, above it when VWAP finished below. Green if positive, red if negative.\\\")\\nshowStats = input.bool(true, \\\"Show performance table\\\", group = grpD,\\n     tooltip = \\\"Closed-trade stats over this chart's history: fills at the modeled prices (next-bar open, stop price, session-end close), net of the round-trip cost below. Hypothetical and indicative only.\\\")\\nstatsPos = input.string(\\\"Bottom Right\\\", \\\"Table position\\\", options = [\\\"Top Left\\\", \\\"Top Right\\\", \\\"Top Center\\\", \\\"Middle Left\\\", \\\"Middle Right\\\", \\\"Bottom Left\\\", \\\"Bottom Right\\\", \\\"Bottom Center\\\"], group = grpD)\\nqty      = input.int(1, \\\"Contracts (table / box $)\\\", minval = 1, group = grpD)\\nrtCost   = input.float(1.80, \\\"Round-trip cost per contract ($)\\\", minval = 0, step = 0.1, group = grpD,\\n     tooltip = \\\"Default $1.80 = $0.40/side commission + 1 tick ($0.50) slippage per side on MNQ. Set this to your own costs.\\\")\\nshowVwap = input.bool(true, \\\"Session VWAP\\\", group = grpD)\\nshowOpen = input.bool(true, \\\"Reference (open) line\\\", group = grpD)\\nshowCk   = input.bool(false, \\\"Checkpoint dots\\\", group = grpD)\\nshowBg   = input.bool(true, \\\"Shade time in position\\\", group = grpD)\\ncBand    = input.color(#2a78d6, \\\"Band\\\", group = grpD)\\ncVwap    = input.color(#eb6834, \\\"VWAP\\\", group = grpD)\\n\\n// ── Constants ────────────────────────────────────────────────────────────────\\n// Session start and length from the session input (\\\"HHMM-HHMM\\\", optional \\\":days\\\"); it may wrap past midnight.\\nhhmm(string t) => int(str.tonumber(str.substring(t, 0, 2))) * 60 + int(str.tonumber(str.substring(t, 2, 4)))\\nsessParts = str.split(str.split(sess, \\\":\\\").get(0), \\\"-\\\")\\nSTART_MIN = hhmm(sessParts.get(0))\\nEND_MIN   = hhmm(sessParts.get(1))\\nRTH_MIN   = (END_MIN - START_MIN + 1440) % 1440 == 0 ? 1440 : (END_MIN - START_MIN + 1440) % 1440   // session length, minutes\\nisFixedBand = exitMode == \\\"Fixed (band)\\\"\\nisFixed  = exitMode == \\\"Fixed (entry price)\\\" or isFixedBand\\n// the entry rule (and the trailing stop when not fixed); fixed mode keeps the default Band + VWAP entry rule\\ntrailMode = isFixed ? \\\"Band + VWAP\\\" : exitMode\\n// SL/TP box colours\\ncRisk    = color.new(color.red, 85)\\ncRiskB   = color.new(color.red, 50)\\ncProfit  = color.new(color.green, 85)\\ncProfitB = color.new(color.green, 50)\\n\\ncheckMin = stopCheck == \\\"15 min\\\" ? 15 : stopCheck == \\\"5 min\\\" ? 5 : 0   // 0 = checkpoints only\\nif barstate.isfirst and checkMin > 0 and timeframe.isminutes and checkMin % timeframe.multiplier != 0\\n    runtime.error(\\\"Noise Band: the chart interval must divide the trailing stop check interval (\\\" + stopCheck + \\\").\\\")\\nif barstate.isfirst and (not timeframe.isminutes or cadence % timeframe.multiplier != 0)\\n    runtime.error(\\\"Noise Band: use a minute chart whose interval divides the checkpoint cadence (1-minute recommended).\\\")\\n\\n// ── State ────────────────────────────────────────────────────────────────────\\ninRTH   = not na(time(timeframe.period, sess, tz))\\nnewSess = inRTH and not inRTH[1]\\nendedEarly = inRTH[1] and not inRTH          // first bar after an RTH session\\n\\nvar matrix<float> mv = matrix.new<float>(N + 1, RTH_MIN + 1, na)   // ring buffer: N prior days + today\\nvar int   dayCount   = 0\\nvar int   row        = 0\\nvar float dayOpen    = na\\nvar float priorClose = na\\nvar float lastRthCl  = na\\nvar int   sessStart  = na\\nvar float cumPV      = 0.0\\nvar float cumV       = 0.0\\nvar int   lastKey    = 0\\nvar float lastMove   = na\\n\\nvar int   pos        = 0        // position after the latest checkpoint decision\\nvar float entryPx    = na       // fill price of the open position\\nvar int   heldSide   = 0        // side actually filled (lags pos by one bar)\\nvar int   pendClose  = 0        // side to close at this bar's open (0 = none)\\nvar int   pendEntry  = 0        // side to open at this bar's open (0 = none)\\nvar bool  pendRev    = false\\nvar float pendDev    = na       // band half-width at the signal, for the fixed stop\\nvar float pendStop   = na       // Fixed (band): stop level fixed at the signal\\nvar float fixedStop  = na\\nvar int   entryBar   = na\\nvar box   riskBox    = na\\nvar box   profBox    = na\\n\\n// Daily P&L label state (the day's running total lives in `stats`: dayUsd / dayN)\\nvar bool  dailyDone   = false\\nvar float lastVw      = na      // VWAP at the latest RTH bar (for half-days)\\n\\n// Buy & hold benchmark for the table: long from the first trade's entry, marked on bar closes\\nvar float bhPx        = na\\nvar int   firstTradeT = na\\nvar float bhPk        = 0.0\\nvar float bhDD        = 0.0\\n\\nbool longSig  = false\\nbool shortSig = false\\nbool exitSig  = false\\n\\ndrawExit(float px, string txt, string tip) =>\\n    if showSig\\n        label.new(bar_index, px, txt, style = label.style_label_center, color = color.new(chart.fg_color, 85),\\n                  textcolor = chart.fg_color, size = size.small, tooltip = tip + \\\" @ \\\" + str.tostring(px, format.mintick))\\n\\ncloseAt(float px) =>\\n    heldSide * (px - entryPx)\\n\\n// Signed dollar string for box text: +$1,250 / −$450\\nusd(float v) =>\\n    (v < 0 ? \\\"−$\\\" : \\\"+$\\\") + str.tostring(math.abs(v), \\\"#,##0\\\")\\n\\nposFromStr(string s) =>\\n    switch s\\n        \\\"Top Left\\\"      => position.top_left\\n        \\\"Top Right\\\"     => position.top_right\\n        \\\"Top Center\\\"    => position.top_center\\n        \\\"Middle Left\\\"   => position.middle_left\\n        \\\"Middle Right\\\"  => position.middle_right\\n        \\\"Bottom Left\\\"   => position.bottom_left\\n        \\\"Bottom Right\\\"  => position.bottom_right\\n        => position.bottom_center\\n\\nfPct(int w, int n) =>\\n    n > 0 ? str.tostring(100.0 * w / n, \\\"#.#\\\") + \\\"%\\\" : \\\"—\\\"\\n\\nfPF(float gp, float gl) =>\\n    gl > 0 ? str.tostring(gp / gl, \\\"#.##\\\") : gp > 0 ? \\\"∞\\\" : \\\"—\\\"\\n\\n// Expectancy: net $ per closed trade, green when positive, red when negative\\nfExp(float net, int n) =>\\n    n > 0 ? (net < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(net / n), \\\"#,##0.00\\\") : \\\"—\\\"\\n\\ncExp(float net, int n) =>\\n    n == 0 ? color.white : net >= 0 ? color.new(color.green, 0) : color.new(color.red, 0)\\n\\n// Closed-trade performance stats (one object so helper functions can update it)\\ntype Stats\\n    int   cntL = 0\\n    int   cntS = 0\\n    int   winL = 0\\n    int   winS = 0\\n    float gpL  = 0.0\\n    float glL  = 0.0\\n    float gpS  = 0.0\\n    float glS  = 0.0\\n    float eq   = 0.0\\n    float eqPk = 0.0\\n    float mdd  = 0.0\\n    float dayUsd = 0.0      // net $ of trades closed in the current session (reset each session)\\n    int   dayN   = 0\\n\\nvar Stats stats = Stats.new()\\n\\n// Net $ of a closed trade for the table and box text\\ntradeUsd(float pts) =>\\n    pts * syminfo.pointvalue * qty - rtCost * qty\\n\\nrecordTrade(Stats s, int side, float pnl) =>\\n    if side == 1\\n        s.cntL += 1\\n        if pnl > 0\\n            s.winL += 1\\n            s.gpL  += pnl\\n        else\\n            s.glL  += -pnl\\n    else\\n        s.cntS += 1\\n        if pnl > 0\\n            s.winS += 1\\n            s.gpS  += pnl\\n        else\\n            s.glS  += -pnl\\n    s.eq   += pnl\\n    s.eqPk := math.max(s.eqPk, s.eq)\\n    s.mdd  := math.max(s.mdd, s.eqPk - s.eq)\\n    s.dayUsd += pnl\\n    s.dayN   += 1\\n    pnl\\n\\n// Day total centred mid-session on the session-open center line: under it when VWAP finished above the\\n// open (VWAP up), above it when VWAP finished below. Same text size as the per-trade box stamps.\\ndrawDaily(int tMid, float center, float vwEnd, float total, int n) =>\\n    if showDaily and n > 0 and not na(center)\\n        label.new(tMid, center, \\\"Daily: \\\" + usd(total), xloc = xloc.bar_time,\\n                  style = vwEnd >= center ? label.style_label_up : label.style_label_down,\\n                  color = color.new(color.white, 100), size = size.small,\\n                  textcolor = total > 0 ? color.green : total < 0 ? color.red : chart.fg_color,\\n                  tooltip = \\\"Day net P&L: \\\" + usd(total) + \\\" over \\\" + str.tostring(n) + (n == 1 ? \\\" trade\\\" : \\\" trades\\\"))\\n\\n// Freeze the trade's boxes at its exit: both are trimmed to the exit bar; the profit box shows\\n// entry → exit price for a winner and is removed for a loser. The trade's net $ is stamped at the\\n// outer edge of the box the exit landed in (stop / losing exit → red box, winning exit → green box).\\ncloseBoxes(box rb, box pb, float exitPx, int exitBar, int side, float entry, int startBar, float pnl, bool stopHit) =>\\n    won = side * (exitPx - entry) > 0\\n    box pbx = pb\\n    if not na(rb)\\n        box.set_right(rb, exitBar)\\n    if won and not na(pb)\\n        box.set_top(pb, math.max(entry, exitPx))\\n        box.set_bottom(pb, math.min(entry, exitPx))\\n        box.set_right(pb, exitBar)\\n    else if won and showTradeBoxes and not na(rb)\\n        pbx := box.new(startBar, math.max(entry, exitPx), exitBar, math.min(entry, exitPx), border_color = cProfitB, bgcolor = cProfit)\\n    else if not na(pb)\\n        box.delete(pb)\\n        pbx := na\\n    inRed = stopHit or not won\\n    box tgt = inRed ? rb : pbx\\n    if not na(tgt)\\n        // outer edge: long stop → bottom, long profit → top, short stop → top, short profit → bottom\\n        atBottom = inRed == (side == 1)\\n        box.set_text(tgt, usd(pnl))\\n        box.set_text_halign(tgt, text.align_center)\\n        box.set_text_valign(tgt, atBottom ? text.align_bottom : text.align_top)\\n        box.set_text_color(tgt, pnl > 0 ? color.green : color.red)\\n        box.set_text_size(tgt, size.small)\\n    won                     // explicit return so the if-chains' mixed branch types are not the function's value\\n\\n// ── Fills decided at the previous bar's checkpoint happen at this bar's open ──\\nif pendClose != 0 and heldSide != 0\\n    pnlX = recordTrade(stats, heldSide, tradeUsd(closeAt(open)))\\n    closeBoxes(riskBox, profBox, open, bar_index, heldSide, entryPx, entryBar, pnlX, false)\\n    riskBox   := na\\n    profBox   := na\\n    fixedStop := na\\n    drawExit(open, pendRev ? \\\"⇄\\\" : \\\"✕\\\", pendRev ? \\\"Reverse\\\" : \\\"Stop exit\\\")\\n    heldSide := 0\\n    entryPx  := na\\nif pendEntry != 0\\n    heldSide := pendEntry\\n    entryPx  := open\\n    entryBar := bar_index\\n    if na(bhPx)\\n        bhPx        := open      // buy-and-hold benchmark anchors at the first trade's entry\\n        firstTradeT := time\\n    if isFixed\\n        // a real stop order sits on a tick\\n        fixedStop := math.round_to_mintick(isFixedBand ? pendStop : open - pendEntry * fixedMult * pendDev)\\n        if showTradeBoxes\\n            riskBox := box.new(bar_index, math.max(open, fixedStop), bar_index + boxLead, math.min(open, fixedStop),\\n                               border_color = cRiskB, bgcolor = cRisk)\\n    if showSig\\n        label.new(bar_index, open, pendEntry == 1 ? \\\"L\\\" : \\\"S\\\",\\n                  style = pendEntry == 1 ? label.style_label_up : label.style_label_down,\\n                  color = pendEntry == 1 ? color.teal : color.red, textcolor = color.white, size = size.small,\\n                  tooltip = (pendEntry == 1 ? \\\"Long\\\" : \\\"Short\\\") + \\\" fill @ \\\" + str.tostring(open, format.mintick))\\npendClose := 0\\npendEntry := 0\\npendRev   := false\\n\\n// A session that ended before its scheduled end (half-day, missing bars): flatten at the last session close.\\nif endedEarly and heldSide != 0\\n    pnlE = recordTrade(stats, heldSide, tradeUsd(closeAt(close[1])))\\n    closeBoxes(riskBox, profBox, close[1], bar_index - 1, heldSide, entryPx, entryBar, pnlE, false)\\n    riskBox   := na\\n    profBox   := na\\n    fixedStop := na\\n    if showSig\\n        label.new(bar_index - 1, close[1], \\\"✕\\\", style = label.style_label_center, color = color.new(chart.fg_color, 85),\\n                  textcolor = chart.fg_color, size = size.small, tooltip = \\\"Session ended early: flat @ \\\" + str.tostring(close[1], format.mintick))\\n    heldSide := 0\\n    entryPx  := na\\n    pos      := 0\\n\\n// A session that ended early never reaches its scheduled end: post the day total on its last bar.\\nif endedEarly and not dailyDone\\n    drawDaily(int((sessStart + time[1]) / 2), dayOpen, lastVw, stats.dayUsd, stats.dayN)   // midpoint of the short session\\n    dailyDone := true\\n\\n// ── New session ──────────────────────────────────────────────────────────────\\n// A session whose first bar is not at the session start (chart history starting mid-session) is skipped entirely.\\nvar bool validDay = false\\nif newSess\\n    validDay   := hour(time, tz) * 60 + minute(time, tz) == START_MIN\\n    priorClose := lastRthCl\\n    if validDay\\n        dayCount += 1\\n        row      := dayCount % (N + 1)\\n        for c = 0 to RTH_MIN\\n            mv.set(row, c, na)\\n    dayOpen   := open\\n    sessStart := time\\n    cumPV     := 0.0\\n    cumV      := 0.0\\n    lastKey   := 0\\n    lastMove  := na\\n    pos       := 0\\n    heldSide  := 0\\n    entryPx   := na\\n    fixedStop := na\\n    riskBox   := na\\n    profBox   := na\\n    stats.dayUsd := 0.0\\n    stats.dayN   := 0\\n    dailyDone    := false\\n\\n// ── Band, VWAP, signals ──────────────────────────────────────────────────────\\nif inRTH\\n    lastRthCl := close          // becomes the prior RTH close for the next session (Gap-adjusted reference)\\n\\nfloat sig = na\\nfloat UB  = na\\nfloat LB  = na\\nfloat vw  = na\\nfloat longStop  = na\\nfloat shortStop = na\\nfloat upRef     = na\\nfloat dnRef     = na\\nbool  isCheck   = false\\n\\nif inRTH and not na(sessStart) and validDay\\n    key     = int(math.round((time_close - sessStart) / 60000.0))   // minutes since the session start at the bar close\\n    cumPV += hlc3 * volume\\n    cumV  += volume\\n    vw := cumV > 0 ? cumPV / cumV : close\\n    lastVw := vw\\n\\n    if key >= 1 and key <= RTH_MIN\\n        m = math.abs(close / dayOpen - 1)\\n        // missing minutes carry the previous move forward\\n        if not na(lastMove) and key > lastKey + 1\\n            for c = lastKey + 1 to key - 1\\n                mv.set(row, c, lastMove)\\n        // σ from the N prior sessions only; today's value is stored after\\n        if dayCount > N\\n            s   = 0.0\\n            cnt = 0\\n            for r = 0 to N\\n                if r != row\\n                    v = mv.get(r, key)\\n                    if not na(v)\\n                        s   += v\\n                        cnt += 1\\n            sig := cnt == N ? s / N : na\\n        mv.set(row, key, m)\\n        lastKey  := key\\n        lastMove := m\\n\\n    if not na(sig)\\n        upRef := refMode == \\\"Open\\\" ? dayOpen : math.max(dayOpen, nz(priorClose, dayOpen))\\n        dnRef := refMode == \\\"Open\\\" ? dayOpen : math.min(dayOpen, nz(priorClose, dayOpen))\\n        UB := upRef * (1 + k * sig)\\n        LB := dnRef * (1 - k * sig)\\n        longStop  := trailMode == \\\"Band + VWAP\\\" ? math.max(UB, vw) : trailMode == \\\"Band\\\" ? UB : vw\\n        shortStop := trailMode == \\\"Band + VWAP\\\" ? math.min(LB, vw) : trailMode == \\\"Band\\\" ? LB : vw\\n\\n    // Fixed stop: resting order, checked on every bar (including the fill bar, after the open).\\n    if isFixed and heldSide != 0 and not na(fixedStop)\\n        hit = heldSide == 1 ? low <= fixedStop : high >= fixedStop\\n        if hit\\n            px = heldSide == 1 ? math.min(open, fixedStop) : math.max(open, fixedStop)\\n            pnlS = recordTrade(stats, heldSide, tradeUsd(closeAt(px)))\\n            closeBoxes(riskBox, profBox, px, bar_index, heldSide, entryPx, entryBar, pnlS, true)\\n            riskBox   := na\\n            profBox   := na\\n            fixedStop := na\\n            drawExit(px, \\\"SL\\\", \\\"Fixed stop\\\")\\n            heldSide := 0\\n            entryPx  := na\\n            pos      := 0\\n            exitSig  := true\\n\\n    // Session end: flat at the close of the session's last bar (after this bar's stop check).\\n    if key >= RTH_MIN and heldSide != 0\\n        pnlF = recordTrade(stats, heldSide, tradeUsd(closeAt(close)))\\n        closeBoxes(riskBox, profBox, close, bar_index, heldSide, entryPx, entryBar, pnlF, false)\\n        riskBox   := na\\n        profBox   := na\\n        fixedStop := na\\n        drawExit(close, \\\"✕\\\", \\\"Session-end flat\\\")\\n        heldSide := 0\\n        entryPx  := na\\n        pos      := 0\\n        exitSig  := true\\n\\n    isCheck := key % cadence == 0 and key < RTH_MIN and not na(sig)\\n    if isCheck\\n        // Fixed (band): the stop is known now; skip a signal whose stop is already beyond the signal close\\n        slL = UB - fixedMult * (UB - upRef)\\n        slS = LB + fixedMult * (dnRef - LB)\\n        goL = close > UB and close >= longStop and (not isFixedBand or slL < close)\\n        goS = close < LB and close <= shortStop and (not isFixedBand or slS > close)\\n        // fixed stop: no trailing exit, only a reversal into the opposite signal\\n        ex  = isFixed ? (pos == 1 and goS) or (pos == -1 and goL) : (pos == 1 and close < longStop) or (pos == -1 and close > shortStop)\\n        prev = pos\\n        if ex\\n            pos := 0\\n        newL = pos == 0 and goL and prev != 1\\n        newS = pos == 0 and goS and prev != -1\\n        if ex\\n            pendClose := prev\\n            pendRev   := newL or newS\\n            exitSig   := true\\n        if newL\\n            pos       := 1\\n            pendEntry := 1\\n            pendDev   := UB - upRef\\n            pendStop  := slL\\n            longSig   := true\\n        else if newS\\n            pos       := -1\\n            pendEntry := -1\\n            pendDev   := dnRef - LB\\n            pendStop  := slS\\n            shortSig  := true\\n    // Between checkpoints: optional trailing-stop check every 15 / 5 minutes (exits only; fill at the next bar open)\\n    else if checkMin > 0 and not isFixed and pos != 0 and key % checkMin == 0 and key < RTH_MIN and not na(sig)\\n        if (pos == 1 and close < longStop) or (pos == -1 and close > shortStop)\\n            pendClose := pos\\n            pos       := 0\\n            exitSig   := true\\n\\n    // Day total, posted on the session's last bar (after the session-end flat, so every trade is in it),\\n    // centred mid-session\\n    if key >= RTH_MIN and not dailyDone\\n        drawDaily(sessStart + RTH_MIN * 30000, dayOpen, vw, stats.dayUsd, stats.dayN)   // + half the session in ms\\n        dailyDone := true\\n\\n// ── Live risk / profit boxes for an open fixed-stop trade ───────────────────\\n// Both boxes are projected `boxLead` bars ahead while the trade is open (trimmed at exit).\\nif isFixed and showTradeBoxes and heldSide != 0 and not na(riskBox)\\n    box.set_right(riskBox, bar_index + boxLead)\\n    if heldSide * (close - entryPx) > 0\\n        if na(profBox)\\n            profBox := box.new(entryBar, math.max(entryPx, close), bar_index + boxLead, math.min(entryPx, close),\\n                               border_color = cProfitB, bgcolor = cProfit)\\n        else\\n            box.set_top(profBox, math.max(entryPx, close))\\n            box.set_bottom(profBox, math.min(entryPx, close))\\n            box.set_right(profBox, bar_index + boxLead)\\n    else if not na(profBox)\\n        box.delete(profBox)\\n        profBox := na\\n\\n// Buy & hold benchmark equity (bar closes since the first trade's entry)\\nif barstate.isconfirmed and not na(bhPx)\\n    bhEqNow = (close - bhPx) * syminfo.pointvalue * qty\\n    bhPk := math.max(bhPk, bhEqNow)\\n    bhDD := math.max(bhDD, bhPk - bhEqNow)\\n\\n// ── Plots ────────────────────────────────────────────────────────────────────\\nplot(UB, \\\"Upper band\\\", color = cBand, linewidth = 2, style = plot.style_linebr)\\nplot(LB, \\\"Lower band\\\", color = cBand, linewidth = 2, style = plot.style_linebr)\\nplot(showVwap and inRTH ? vw : na, \\\"Session VWAP\\\", color = cVwap, linewidth = 2, style = plot.style_linebr)\\nrefLine = refMode == \\\"Open\\\" ? dayOpen : na\\nplot(showOpen and inRTH ? refLine : na, \\\"Session open\\\", color = color.new(chart.fg_color, 55), style = plot.style_linebr)\\nactiveStop = isFixed ? (heldSide != 0 ? fixedStop : na) : pos == 1 ? longStop : pos == -1 ? shortStop : na\\nplot(showStop ? activeStop : na, \\\"Active stop\\\", color = isFixed ? color.red : chart.fg_color, linewidth = 1,\\n     style = isFixed ? plot.style_linebr : plot.style_circles)\\nplotshape(showCk and isCheck, \\\"Checkpoint\\\", shape.circle, location.bottom, color.new(chart.fg_color, 60), size = size.tiny)\\nbgcolor(showBg and heldSide == 1 ? color.new(color.teal, 92) : showBg and heldSide == -1 ? color.new(color.red, 92) : na)\\n\\n// ── Alerts (fire on the checkpoint bar close; the fill is the next bar's open) ─\\nalertcondition(longSig, \\\"Noise Band long\\\", \\\"Noise Band LONG on {{ticker}}: checkpoint close {{close}} above the upper band; fill at next bar open\\\")\\nalertcondition(shortSig, \\\"Noise Band short\\\", \\\"Noise Band SHORT on {{ticker}}: checkpoint close {{close}} below the lower band; fill at next bar open\\\")\\nalertcondition(exitSig, \\\"Noise Band exit\\\", \\\"Noise Band EXIT on {{ticker}} at {{close}}\\\")\\n\\n// ── Performance table ────────────────────────────────────────────────────────\\nvar table statsTbl = na\\nif showStats and barstate.islast\\n    if not na(statsTbl)\\n        table.delete(statsTbl)\\n    statsTbl := table.new(posFromStr(statsPos), 4, 10, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 50))\\n    color hdrBg = color.new(color.blue, 70)\\n    color lblBg = color.new(color.black, 50)\\n    int tot  = stats.cntL + stats.cntS\\n    int wins = stats.winL + stats.winS\\n    float bhEq = na(bhPx) ? na : (close - bhPx) * syminfo.pointvalue * qty\\n    table.cell(statsTbl, 0, 0, \\\"Noise Band\\\",  text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 0, \\\"All\\\",         text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 2, 0, \\\"Long\\\",        text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 3, 0, \\\"Short\\\",       text_color = color.white, bgcolor = hdrBg, text_size = size.small)\\n    table.cell(statsTbl, 0, 1, \\\"Trades\\\",      text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 1, str.tostring(tot),        text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 1, str.tostring(stats.cntL), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 3, 1, str.tostring(stats.cntS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 0, 2, \\\"Win %\\\",       text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 2, fPct(wins, tot),              text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 2, fPct(stats.winL, stats.cntL), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 3, 2, fPct(stats.winS, stats.cntS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 0, 3, \\\"PF\\\",          text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 3, fPF(stats.gpL + stats.gpS, stats.glL + stats.glS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 3, fPF(stats.gpL, stats.glL), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 3, 3, fPF(stats.gpS, stats.glS), text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 0, 4, \\\"Expectancy\\\",  text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 4, fExp(stats.eq, tot), text_color = cExp(stats.eq, tot), text_size = size.small)\\n    table.cell(statsTbl, 2, 4, fExp(stats.gpL - stats.glL, stats.cntL), text_color = cExp(stats.gpL - stats.glL, stats.cntL), text_size = size.small)\\n    table.cell(statsTbl, 3, 4, fExp(stats.gpS - stats.glS, stats.cntS), text_color = cExp(stats.gpS - stats.glS, stats.cntS), text_size = size.small)\\n    table.cell(statsTbl, 0, 5, \\\"P&L\\\",         text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 5, (stats.eq < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(stats.eq), \\\"#.##\\\"),\\n         text_color = stats.eq >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    float netL = stats.gpL - stats.glL\\n    float netS = stats.gpS - stats.glS\\n    table.cell(statsTbl, 2, 5, stats.cntL == 0 ? \\\"—\\\" : (netL < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(netL), \\\"#.##\\\"),\\n         text_color = stats.cntL == 0 ? color.white : netL >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 3, 5, stats.cntS == 0 ? \\\"—\\\" : (netS < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(netS), \\\"#.##\\\"),\\n         text_color = stats.cntS == 0 ? color.white : netS >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 0, 6, \\\"Closed-trade Max DD\\\", text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 6, \\\"$\\\" + str.tostring(stats.mdd, \\\"#.##\\\"), text_color = color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 2, 6, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 6, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 0, 7, \\\"B&H P&L\\\",     text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 7, na(bhEq) ? \\\"—\\\" : (bhEq < 0 ? \\\"-$\\\" : \\\"$\\\") + str.tostring(math.abs(bhEq), \\\"#.##\\\"),\\n         text_color = na(bhEq) or bhEq >= 0 ? color.new(color.green, 0) : color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 2, 7, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 7, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 0, 8, \\\"B&H Max DD\\\",  text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 8, na(bhPx) ? \\\"—\\\" : \\\"$\\\" + str.tostring(bhDD, \\\"#.##\\\"), text_color = color.new(color.red, 0), text_size = size.small)\\n    table.cell(statsTbl, 2, 8, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 8, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 0, 9, \\\"First trade\\\", text_color = color.white, bgcolor = lblBg, text_size = size.small)\\n    table.cell(statsTbl, 1, 9, na(firstTradeT) ? \\\"—\\\" : str.format_time(firstTradeT, \\\"dd MMM yy HH:mm\\\", tz),\\n         text_color = color.white, text_size = size.small)\\n    table.cell(statsTbl, 2, 9, \\\"\\\", text_size = size.small)\\n    table.cell(statsTbl, 3, 9, \\\"\\\", text_size = size.small)\"},{\"name\":\"notes.txt\",\"mime_type\":\"text/plain\",\"content\":\"Determine whether “https://www.tradingview.com/script/teqXMgUG-Jilly-s-Noise-Band/” can be expressed as an executable, reproducible and robust strategy.\"}]}",
+          "{\"symbol\":\"MES\",\"timeframe\":\"5m\",\"precedence\":\"Persisted explicit selection is binding; compatible request, persisted selection, project intent, then unambiguous source metadata.\",\"rules\":\"Preserve the supplied symbol and timeframe exactly. If a concrete market is missing, request selection; never invent a market or use template defaults.\"}"
+        ]
+      },
+      "schemaVersion": "runtime-template-selection.v1",
+      "strategyType": "BREAKOUT_VOLATILITY_EXPANSION"
+    },
+    "semanticBinding": {
+      "authority": "agents_service.semantic_resolution",
+      "bindings": [
+        {
+          "allowDegradation": false,
+          "capabilityId": "stateful.ordered_lifecycle.v1",
+          "criticality": "identity",
+          "implementationMode": "ordered_lifecycle",
+          "materializationStepIds": [
+            "bars_frame_0d6e4079e367"
+          ],
+          "nodeType": "feature.state_machine",
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "ordered_lifecycle",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "session_lifecycle",
+          "requirementKind": "stateful_lifecycle",
+          "requirementName": "Freeze session open and prior close each New York session and emit first checkpoint every 30 minutes.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "session_lifecycle"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "feature.row_aligned_computation.v1",
+          "criticality": "identity",
+          "implementationMode": "registered_indicator",
+          "implementationRef": {
+            "name": "intraday_noise_area",
+            "registry": "computationCatalog",
+            "version": "1.0.0"
+          },
+          "materializationStepIds": [
+            "merge_528e24d5caf7",
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "feature.computation_transform",
+          "producerRequirementIds": [
+            "session_lifecycle"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "registered_indicator",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "noise_band",
+          "requirementKind": "feature_computation",
+          "requirementName": "Time-of-day upper and lower noise band from prior-session distance from open.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "noise_band"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "feature.reusable_computation.v1",
+          "criticality": "identity",
+          "implementationMode": "registered_indicator",
+          "implementationRef": {
+            "name": "session_vwap",
+            "registry": "computationCatalog",
+            "version": "1.0.0"
+          },
+          "nodeType": "feature.indicator_pack",
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "registered_indicator",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "session_vwap",
+          "requirementKind": "feature_computation",
+          "requirementName": "Current-session VWAP anchored at session open for default Band VWAP filter.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "session_vwap"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "feature.row_aligned_computation.v1",
+          "criticality": "identity",
+          "implementationMode": "reusable_boolean",
+          "implementationRef": {
+            "name": "feature_formula",
+            "registry": "formulaFeatureContract",
+            "version": "feature_formula.v2"
+          },
+          "materializationStepIds": [
+            "merge_528e24d5caf7",
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "feature.computation_transform",
+          "producerRequirementIds": [
+            "noise_band",
+            "session_lifecycle"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "reusable_boolean",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "upper_break",
+          "requirementKind": "feature_computation",
+          "requirementName": "Checkpoint close is above upper noise band.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "upper_break"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "feature.row_aligned_computation.v1",
+          "criticality": "identity",
+          "implementationMode": "reusable_boolean",
+          "implementationRef": {
+            "name": "feature_formula",
+            "registry": "formulaFeatureContract",
+            "version": "feature_formula.v2"
+          },
+          "materializationStepIds": [
+            "merge_528e24d5caf7",
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "feature.computation_transform",
+          "producerRequirementIds": [
+            "noise_band",
+            "session_lifecycle"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "reusable_boolean",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "lower_break",
+          "requirementKind": "feature_computation",
+          "requirementName": "Checkpoint close is below lower noise band.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "lower_break"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "feature.row_aligned_computation.v1",
+          "criticality": "identity",
+          "implementationMode": "reusable_boolean",
+          "implementationRef": {
+            "name": "feature_formula",
+            "registry": "formulaFeatureContract",
+            "version": "feature_formula.v2"
+          },
+          "materializationStepIds": [
+            "merge_528e24d5caf7",
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "feature.computation_transform",
+          "producerRequirementIds": [
+            "session_vwap"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "reusable_boolean",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "vwap_long_filter",
+          "requirementKind": "feature_computation",
+          "requirementName": "Checkpoint close is at or above session VWAP.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "vwap_long_filter"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "feature.row_aligned_computation.v1",
+          "criticality": "identity",
+          "implementationMode": "reusable_boolean",
+          "implementationRef": {
+            "name": "feature_formula",
+            "registry": "formulaFeatureContract",
+            "version": "feature_formula.v2"
+          },
+          "materializationStepIds": [
+            "merge_528e24d5caf7",
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "feature.computation_transform",
+          "producerRequirementIds": [
+            "session_vwap"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "reusable_boolean",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "vwap_short_filter",
+          "requirementKind": "feature_computation",
+          "requirementName": "Checkpoint close is at or below session VWAP.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "vwap_short_filter"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "decision.entry_exit_gate.v1",
+          "criticality": "identity",
+          "implementationMode": "entry_gate",
+          "materializationStepIds": [
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "decision.signal_rule_engine",
+          "producerRequirementIds": [
+            "upper_break",
+            "vwap_long_filter"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "entry_gate",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "long_entry",
+          "requirementKind": "decision_gate",
+          "requirementName": "Terminal long entry when checkpoint close breaks upper band and meets VWAP.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "long_entry"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "capabilityId": "decision.entry_exit_gate.v1",
+          "criticality": "identity",
+          "implementationMode": "entry_gate",
+          "materializationStepIds": [
+            "transform_c602e6b5d53c"
+          ],
+          "nodeType": "decision.signal_rule_engine",
+          "producerRequirementIds": [
+            "lower_break",
+            "vwap_short_filter"
+          ],
+          "reason": "The registered capability matches requirement kind, behavior, ownership, clock role, and cardinality.",
+          "requestedBehaviorMode": "entry_gate",
+          "requiredCompanionNodeTypes": [],
+          "requirementId": "short_entry",
+          "requirementKind": "decision_gate",
+          "requirementName": "Terminal short entry when checkpoint close breaks lower band and meets VWAP.",
+          "semanticLoss": [],
+          "sourceRequirementIds": [
+            "short_entry"
+          ],
+          "status": "EXACT",
+          "targetKind": "workflow_node"
+        },
+        {
+          "allowDegradation": false,
+          "criticality": "platform_required",
+          "reason": "The platform requires an executable EE safety baseline when no source EE preference is materializable. This binding authorizes only the attached canonical default and does not implement an OMITTED source requirement.",
+          "requirement": {
+            "rules": [
+              {
+                "enabled": true,
+                "layer": "risk",
+                "ruleId": "hard_stop.atr_multiple",
+                "semantic": "hard_stop.atr_multiple",
+                "triggerParams": {
+                  "atrPeriod": 14,
+                  "mode": "atr_multiple",
+                  "unit": "atr",
+                  "value": 1.0
+                }
+              },
+              {
+                "enabled": true,
+                "layer": "profit",
+                "ruleId": "take_profit.rr",
+                "semantic": "take_profit.rr",
+                "triggerParams": {
+                  "mode": "risk_reward",
+                  "rr": 2.0
+                }
+              }
+            ],
+            "schemaVersion": "strategy-exit-lifecycle.v3"
+          },
+          "requirementId": "platform.runtime.eeSpec.baseline",
+          "sourceRequirementIds": [],
+          "status": "EXACT",
+          "strategySemanticStatus": "NOT_SOURCE_IMPLEMENTATION",
+          "systemRequiredDefault": true,
+          "targetKind": "runtime_spec",
+          "targetPath": "runtimeSpecs.eeSpec",
+          "workflowDisposition": "system_required_default"
+        }
+      ],
+      "blockedRequirementIds": [],
+      "compatibleVersions": [
+        "strategy_intent.v5",
+        "strategy_semantic_capabilities.v1"
+      ],
+      "contractVersion": "semantic_binding_plan.v2",
+      "generatedAt": "2026-10-24T03:57:01.630238Z",
+      "intentDigest": "sha256:b0e9b2d43c3f3c7dfcac2e9a9316875c17bb135f750171ed51da3fb1da174ff8",
+      "intentSchemaVersion": "strategy_intent.v5",
+      "marketCatalogDigest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "materializationSteps": [
+        {
+          "capabilityId": "feature.row_aligned_merge.v1",
+          "clockPolicy": "same_clock_strict",
+          "collisionPolicy": "error",
+          "consumerRequirementIds": [
+            "long_entry",
+            "lower_break",
+            "noise_band",
+            "short_entry",
+            "upper_break",
+            "vwap_long_filter",
+            "vwap_short_filter"
+          ],
+          "joinKeys": [
+            "symbol",
+            "timestamp"
+          ],
+          "kind": "row_aligned_merge",
+          "missingRowPolicy": "error",
+          "nodeType": "feature.row_merge",
+          "producerRequirementIds": [
+            "session_lifecycle",
+            "session_vwap"
+          ],
+          "stepId": "merge_528e24d5caf7"
+        },
+        {
+          "capabilityId": "feature.row_aligned_computation.v1",
+          "kind": "row_aligned_computation",
+          "nodeType": "feature.computation_transform",
+          "preserveInputFields": true,
+          "producerRequirementIds": [
+            "session_lifecycle",
+            "session_vwap"
+          ],
+          "requirementIds": [
+            "lower_break",
+            "noise_band",
+            "upper_break",
+            "vwap_long_filter",
+            "vwap_short_filter"
+          ],
+          "stepId": "transform_c602e6b5d53c",
+          "upstreamStepIds": [
+            "merge_528e24d5caf7"
+          ]
+        },
+        {
+          "config": {
+            "computations": [],
+            "version": "indicator_pack.v3"
+          },
+          "consumerRequirementIds": [
+            "session_lifecycle"
+          ],
+          "fromPath": "$.data.bars",
+          "inputKey": "bars",
+          "kind": "market_bars_to_feature_frame",
+          "nodeType": "feature.indicator_pack",
+          "outputFromPath": "$",
+          "requiredOutputFields": [
+            "symbol",
+            "timestamp",
+            "timeframe",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+          ],
+          "rule": "Copy this empty adapter config exactly. Connect this source's market bars to bars, then its full feature_set to the root consumers' features input. Preserve every row and field; add no indicator or signal.",
+          "sourceId": "main",
+          "stepId": "bars_frame_0d6e4079e367"
+        }
+      ],
+      "registryDigest": "sha256:2865bc1275995dffa9ba34d976cbd909cac602894812f9e07580b9c6150236a6",
+      "role": "binding_facts",
+      "selectedNodeTypes": [
+        "decision.signal_rule_engine",
+        "execution.trade_signal_batch",
+        "feature.computation_transform",
+        "feature.indicator_pack",
+        "feature.row_merge",
+        "feature.state_machine",
+        "source.market_bars"
+      ],
+      "status": "RESOLVED",
+      "systemRequiredDefaults": {
+        "runtimeSpecs.eeSpec": {
+          "bindingRequirementId": "platform.runtime.eeSpec.baseline",
+          "reason": "A new executable Workflow requires a non-empty EE Spec even when every source EE preference is OMITTED. Materialize this canonical platform safety baseline exactly, disclose it separately, and never claim it implements an OMITTED source requirement.",
+          "source": "platform_safety_baseline",
+          "strategySemanticStatus": "NOT_SOURCE_IMPLEMENTATION",
+          "value": {
+            "rules": [
+              {
+                "enabled": true,
+                "layer": "risk",
+                "ruleId": "hard_stop.atr_multiple",
+                "semantic": "hard_stop.atr_multiple",
+                "triggerParams": {
+                  "atrPeriod": 14,
+                  "mode": "atr_multiple",
+                  "unit": "atr",
+                  "value": 1.0
+                }
+              },
+              {
+                "enabled": true,
+                "layer": "profit",
+                "ruleId": "take_profit.rr",
+                "semantic": "take_profit.rr",
+                "triggerParams": {
+                  "mode": "risk_reward",
+                  "rr": 2.0
+                }
+              }
+            ],
+            "schemaVersion": "strategy-exit-lifecycle.v3"
+          }
+        }
+      }
+    },
+    "strategyIntentImplementationPlan": {},
+    "strategyIntentSummary": "Capability preparation for BREAKOUT_VOLATILITY_EXPANSION",
+    "workflowGenerationContractVersion": "2026-09-30.1"
+  },
+  "metricsSpec": {},
+  "name": "teqXMgUG Jilly s Noise Band",
+  "nodes": [
+    {
+      "config": {
+        "symbol": "MES",
+        "timeframe": "5m"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "market_source",
+      "title": "MES 5m bars",
+      "type": "source.market_bars"
+    },
+    {
+      "config": {
+        "computations": [],
+        "version": "indicator_pack.v3"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "bars_frame",
+      "title": "Bars feature frame",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "evaluation": {
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false",
+          "transitionPolicy": "first_match",
+          "trigger": "bar_close"
+        },
+        "exports": {
+          "sessionLifecycleDownReference": "machine.lifecycle.variables.down_reference",
+          "sessionLifecycleIsCheckpoint": "machine.lifecycle.variables.is_checkpoint",
+          "sessionLifecycleMinuteKey": "machine.lifecycle.variables.minute_key",
+          "sessionLifecyclePriorClose": "machine.lifecycle.variables.prior_close",
+          "sessionLifecycleSessionOpen": "machine.lifecycle.variables.session_open",
+          "sessionLifecycleUpReference": "machine.lifecycle.variables.up_reference"
+        },
+        "machines": [
+          {
+            "id": "lifecycle",
+            "initialState": "boot",
+            "transitions": [
+              {
+                "from": "boot",
+                "id": "lifecycle_boot",
+                "priority": 950,
+                "set": {
+                  "down_reference": "open",
+                  "is_checkpoint": false,
+                  "last_close": "close",
+                  "minute_key": 5,
+                  "prior_close": 0,
+                  "session_open": "open",
+                  "up_reference": "open"
+                },
+                "to": "in_session",
+                "when": "session_open == 0"
+              },
+              {
+                "from": "in_session",
+                "id": "lifecycle_session_boundary",
+                "priority": 900,
+                "set": {
+                  "down_reference": "open",
+                  "is_checkpoint": false,
+                  "last_close": "close",
+                  "minute_key": 5,
+                  "prior_close": "last_close",
+                  "session_open": "open",
+                  "up_reference": "open"
+                },
+                "to": "in_session",
+                "when": "minute_key >= 390"
+              },
+              {
+                "from": "in_session",
+                "id": "lifecycle_tick_update",
+                "priority": 500,
+                "set": {
+                  "is_checkpoint": "minute_key == 25 or minute_key == 55 or minute_key == 85 or minute_key == 115 or minute_key == 145 or minute_key == 175 or minute_key == 205 or minute_key == 235 or minute_key == 265 or minute_key == 295 or minute_key == 325 or minute_key == 355",
+                  "last_close": "close",
+                  "minute_key": "minute_key + 5"
+                },
+                "to": "in_session",
+                "when": "true"
+              }
+            ],
+            "variables": {
+              "down_reference": 0,
+              "is_checkpoint": false,
+              "last_close": 0,
+              "minute_key": 0,
+              "prior_close": 0,
+              "session_open": 0,
+              "up_reference": 0
+            }
+          }
+        ],
+        "orderBy": [
+          "timestamp"
+        ],
+        "parameters": {
+          "bar_minutes": 5,
+          "cadence_minutes": 30,
+          "session_length_minutes": 390
+        },
+        "partitionBy": [
+          "symbol"
+        ],
+        "version": "feature_state_machine.v1"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "lifecycle_state_machine",
+      "title": "Session lifecycle",
+      "type": "feature.state_machine"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "session_vwap",
+            "implementation": {
+              "name": "session_vwap",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "ref": "bar.hlc3",
+                "type": "series"
+              },
+              "volume": {
+                "ref": "bar.volume",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "value": "sessionVwapValue"
+            },
+            "parameters": {
+              "resetTime": "09:30:00",
+              "sessionTimezone": "America/New_York"
+            }
+          }
+        ],
+        "version": "indicator_pack.v3"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "vwap_indicator",
+      "title": "Session VWAP",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "collisionPolicy": "error",
+        "inputs": [
+          {
+            "inputAlias": "lifecycle",
+            "select": [
+              {
+                "field": "open"
+              },
+              {
+                "field": "high"
+              },
+              {
+                "field": "low"
+              },
+              {
+                "field": "close"
+              },
+              {
+                "field": "volume"
+              },
+              {
+                "field": "sessionLifecycleSessionOpen"
+              },
+              {
+                "field": "sessionLifecyclePriorClose"
+              },
+              {
+                "field": "sessionLifecycleUpReference"
+              },
+              {
+                "field": "sessionLifecycleDownReference"
+              },
+              {
+                "field": "sessionLifecycleMinuteKey"
+              },
+              {
+                "field": "sessionLifecycleIsCheckpoint"
+              }
+            ]
+          },
+          {
+            "inputAlias": "vwap",
+            "select": [
+              {
+                "field": "sessionVwapValue"
+              }
+            ]
+          }
+        ],
+        "joinKeys": [
+          "symbol",
+          "timestamp"
+        ],
+        "missingRowPolicy": "error",
+        "primaryInputAlias": "lifecycle",
+        "version": "row_merge.v1"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "merged_features",
+      "title": "Lifecycle and VWAP row merge",
+      "type": "feature.row_merge"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "noise_band",
+            "implementation": {
+              "name": "intraday_noise_area",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "close": {
+                "ref": "source.close",
+                "type": "series"
+              },
+              "open": {
+                "ref": "source.open",
+                "type": "series"
+              },
+              "timestamp": {
+                "ref": "source.timestamp",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "averageMove": "noiseAverageMove",
+              "lower": "noiseLower",
+              "previousClose": "noisePreviousClose",
+              "sessionOpen": "noiseSessionOpen",
+              "upper": "noiseUpper"
+            },
+            "parameters": {
+              "bucketMinutes": 5,
+              "minimumPeriods": 14,
+              "sessionCloseTime": "16:00",
+              "sessionOpenTime": "09:30",
+              "sessionTimezone": "America/New_York",
+              "sessions": 14,
+              "volatilityMultiplier": 1.0
+            }
+          },
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "upper_break",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "close": {
+                "ref": "source.close",
+                "type": "series"
+              },
+              "isCheckpoint": {
+                "ref": "source.sessionLifecycleIsCheckpoint",
+                "type": "series"
+              },
+              "upper": {
+                "ref": "feature.noiseUpper",
+                "type": "series"
+              }
+            },
+            "kind": "formula",
+            "outputs": {
+              "value": "upperBreakValue"
+            },
+            "parameters": {
+              "expression": "input.isCheckpoint and input.close > input.upper",
+              "language": "feature_formula.v2"
+            }
+          },
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "lower_break",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "close": {
+                "ref": "source.close",
+                "type": "series"
+              },
+              "isCheckpoint": {
+                "ref": "source.sessionLifecycleIsCheckpoint",
+                "type": "series"
+              },
+              "lower": {
+                "ref": "feature.noiseLower",
+                "type": "series"
+              }
+            },
+            "kind": "formula",
+            "outputs": {
+              "value": "lowerBreakValue"
+            },
+            "parameters": {
+              "expression": "input.isCheckpoint and input.close < input.lower",
+              "language": "feature_formula.v2"
+            }
+          },
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "vwap_long_filter",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "close": {
+                "ref": "source.close",
+                "type": "series"
+              },
+              "isCheckpoint": {
+                "ref": "source.sessionLifecycleIsCheckpoint",
+                "type": "series"
+              },
+              "vwap": {
+                "ref": "source.sessionVwapValue",
+                "type": "series"
+              }
+            },
+            "kind": "formula",
+            "outputs": {
+              "value": "vwapLongFilterValue"
+            },
+            "parameters": {
+              "expression": "input.isCheckpoint and input.close >= input.vwap",
+              "language": "feature_formula.v2"
+            }
+          },
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "vwap_short_filter",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "close": {
+                "ref": "source.close",
+                "type": "series"
+              },
+              "isCheckpoint": {
+                "ref": "source.sessionLifecycleIsCheckpoint",
+                "type": "series"
+              },
+              "vwap": {
+                "ref": "source.sessionVwapValue",
+                "type": "series"
+              }
+            },
+            "kind": "formula",
+            "outputs": {
+              "value": "vwapShortFilterValue"
+            },
+            "parameters": {
+              "expression": "input.isCheckpoint and input.close <= input.vwap",
+              "language": "feature_formula.v2"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "strategy_features",
+      "title": "Noise band and entry filters",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "anchorInput": "main",
+        "direction": "long_short",
+        "featureSets": [
+          {
+            "entryCombine": "all",
+            "entryRules": [
+              {
+                "id": "long_upper_break",
+                "left": {
+                  "ref": "upperBreakValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "long"
+              },
+              {
+                "id": "long_vwap_filter",
+                "left": {
+                  "ref": "vwapLongFilterValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "long"
+              },
+              {
+                "id": "short_lower_break",
+                "left": {
+                  "ref": "lowerBreakValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "short"
+              },
+              {
+                "id": "short_vwap_filter",
+                "left": {
+                  "ref": "vwapShortFilterValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "short"
+              }
+            ],
+            "exitCombine": "all",
+            "exitRules": [],
+            "inputAlias": "main"
+          }
+        ],
+        "version": "signal_rule_engine.dsl.v3"
+      },
+      "description": null,
+      "enabled": true,
+      "nodeId": "entry_decision",
+      "title": "Noise band entry gate",
+      "type": "decision.signal_rule_engine"
+    },
+    {
+      "config": {},
+      "description": null,
+      "enabled": true,
+      "nodeId": "signal_batch",
+      "title": "Trade signal output",
+      "type": "execution.trade_signal_batch"
+    }
+  ],
+  "origin": {
+    "agentId": null,
+    "sourceType": "agent_generated"
+  },
+  "outputContract": {
+    "publishable": true,
+    "type": "trade_signal_batch"
+  },
+  "outputNodeId": "signal_batch",
+  "packageBinding": {
+    "packageKey": null,
+    "versionLabel": null
+  },
+  "rate": null,
+  "runtimeBindings": {},
+  "runtimeSemanticsSpec": {
+    "exitOwner": "exit_engine_spec",
+    "featureOwner": "stage_graph",
+    "riskOwner": "risk_management_spec",
+    "schemaVersion": "runtime_semantics.v1",
+    "signalOwner": "stage_graph",
+    "statefulFeatureRuntime": {
+      "checkpointScope": "deployment_node_partition",
+      "gapPolicy": "require_replay",
+      "outOfOrderPolicy": "fail",
+      "versionMismatchPolicy": "require_replay"
+    }
+  },
+  "runtimeSpecs": {
+    "eeSpec": {
+      "rules": [
+        {
+          "enabled": true,
+          "layer": "risk",
+          "ruleId": "hard_stop.atr_multiple",
+          "semantic": "hard_stop.atr_multiple",
+          "triggerParams": {
+            "atrPeriod": 14,
+            "mode": "atr_multiple",
+            "unit": "atr",
+            "value": 2.5
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "take_profit.rr",
+          "semantic": "take_profit.rr",
+          "triggerParams": {
+            "mode": "risk_reward",
+            "rr": 5.0
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "partial_take_profit.rr_ladder",
+          "semantic": "partial_take_profit.rr_ladder",
+          "triggerParams": {
+            "levels": [
+              {
+                "atRR": 1.25,
+                "closePercent": 0.33
+              }
+            ]
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "break_even.after_rr",
+          "semantic": "break_even.after_rr",
+          "triggerParams": {
+            "activateAtRR": 1.0,
+            "offset": 0
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "trailing_stop.atr",
+          "semantic": "trailing_stop.atr",
+          "triggerParams": {
+            "activateAtRR": 1.5,
+            "atrMultiple": 2.2,
+            "atrPeriod": 14,
+            "monotonic": true
+          }
+        }
+      ],
+      "schemaVersion": "strategy-exit-lifecycle.v3"
+    },
+    "riskSpec": {
+      "rules": [
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "sessions": [
+              "RTH",
+              "ETH"
+            ],
+            "timezone": "America/New_York",
+            "windows": [
+              {
+                "endUtcDaylight": "20:00",
+                "endUtcStandard": "21:00",
+                "label": "RTH",
+                "startUtcDaylight": "13:30",
+                "startUtcStandard": "14:30",
+                "windowId": "RTH"
+              },
+              {
+                "endUtcDaylight": "13:30",
+                "endUtcStandard": "14:30",
+                "label": "ETH overnight",
+                "startUtcDaylight": "22:00",
+                "startUtcStandard": "23:00",
+                "windowId": "ETH.1"
+              },
+              {
+                "endUtcDaylight": "21:00",
+                "endUtcStandard": "22:00",
+                "label": "ETH afternoon",
+                "startUtcDaylight": "20:00",
+                "startUtcStandard": "21:00",
+                "windowId": "ETH.2"
+              }
+            ]
+          },
+          "phase": "pre_trade",
+          "ruleId": "time_window_gate",
+          "ruleType": "time_window_gate",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "cooldownSeconds": 900
+          },
+          "phase": "pre_trade",
+          "ruleId": "cooldown_after_realized_loss",
+          "ruleType": "cooldown_after_realized_loss",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxTradesPerDay": 6
+          },
+          "phase": "pre_trade",
+          "ruleId": "daily_trade_limit",
+          "ruleType": "daily_trade_limit",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxQuantity": 1
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_order_quantity",
+          "ruleType": "max_order_quantity",
+          "subjectScope": "order_intent"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxRiskPerTrade": 500
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_risk_per_trade",
+          "ruleType": "max_risk_per_trade",
+          "subjectScope": "order_intent"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxOpenPositions": 1
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_open_positions",
+          "ruleType": "max_open_positions",
+          "subjectScope": "position_group"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxSymbolPosition": 2
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_symbol_position",
+          "ruleType": "max_symbol_position",
+          "subjectScope": "position_group"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxAgeSeconds": 14400
+          },
+          "phase": "continuous",
+          "ruleId": "max_position_age",
+          "ruleType": "max_position_age",
+          "subjectScope": "position_group"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxUnrealizedLoss": 500
+          },
+          "phase": "continuous",
+          "ruleId": "max_unrealized_loss",
+          "ruleType": "max_unrealized_loss",
+          "subjectScope": "position_group"
+        }
+      ],
+      "schemaVersion": "strategy-risk-overlay.v3"
+    }
+  },
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "settings": {},
+  "specLayeringMode": "strategy_v3",
+  "status": "draft",
+  "tags": [
+    "agent-generated",
+    "strategy-intent"
+  ],
+  "tradePlan": {},
+  "uiLayout": {},
+  "universeSpec": {
+    "currency": "USD",
+    "exchange": null,
+    "instrumentType": null,
+    "primaryTimeframe": "5m",
+    "symbols": [
+      "MES"
+    ]
+  },
+  "workflowConfig": {
+    "assetFamily": "NON_OPTION",
+    "conditionalRoutingEnabled": null,
+    "evaluationMode": null,
+    "liveTradingEnabled": false,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "runtimeMode": "research",
+    "simulationSupported": true,
+    "stateful": true,
+    "timezone": "America/New_York"
+  },
+  "workflowId": "audit-branch_9999a19f97434a5bad9d1e3a0520a689"
+}

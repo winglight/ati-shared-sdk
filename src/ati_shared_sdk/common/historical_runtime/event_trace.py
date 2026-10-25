@@ -27,6 +27,13 @@ class NativeExecutionTrace:
         self.final = False
         self.computations = Counter()
         self.computation_rows = Counter()
+        self.node_performance = {}
+
+    def record_node_performance(self, node_id, node_type, seconds):
+        key = f"{node_id}|{node_type}"
+        item = self.node_performance.setdefault(key, {"calls": 0, "seconds": 0.0})
+        item['calls'] += 1
+        item['seconds'] += seconds
 
     def emit(self, kind, *, timestamp=None, source_key=None, **facts):
         def safe(value):
@@ -76,6 +83,13 @@ def emit_trace(kind, **facts):
     trace = _active.get()
     if trace is not None:
         trace.emit(kind, **facts)
+
+
+def record_node_performance(node_id, node_type, seconds):
+    """Passive timing sidecar: never changes deterministic event evidence."""
+    trace = _active.get()
+    if trace is not None:
+        trace.record_node_performance(node_id, node_type, seconds)
 
 
 def trace_signal_batch(raw, bar, index):

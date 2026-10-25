@@ -12,7 +12,7 @@ from typing import Any
 
 from .computation_contracts import CompiledComputationPlan
 
-_NATIVE_KERNELS = {"ema", "rsi", "sma", "atr", "session_vwap", "decimal_scale", "autocorrelation_common_mean_v1",
+_NATIVE_KERNELS = {"ema", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
@@ -30,13 +30,15 @@ def formula_replay_history(tree: ast.AST) -> int:
 
 
 def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
+    feature_input = plan.source_version == "computation_transform.v1"
     for item in plan.computations:
         if item.condition.condition_type != "always":
             return False
         if item.kind == "indicator":
             if (item.implementation_name not in _NATIVE_KERNELS
                     or item.implementation_version != "1.0.0"
-                    or any(not ref.startswith("bar.") for port in item.inputs.values() for ref in port.refs)):
+                    or any(not ref.startswith("source." if feature_input else "bar.")
+                           for port in item.inputs.values() for ref in port.refs)):
                 return False
             if item.implementation_name == "atr" and item.inputs["timestamp"].refs != ("bar.timestamp",):
                 return False
@@ -45,6 +47,16 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
                 return False
             if item.required_history.has_calendar_windows or item.required_history.bar_warmup > 64:
                 return False
+            if feature_input:
+                # Only current-row expressions over compiler-resolved inputs
+                # and earlier computations are proven for feature transforms.
+                syntax = (ast.Expression, ast.Constant, ast.Attribute, ast.Name, ast.Load,
+                    ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Add, ast.Sub,
+                    ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.USub, ast.UAdd,
+                    ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+                if any(not isinstance(part, syntax) for part in ast.walk(item.formula_tree)):
+                    return False
+                continue
             # Fixed raw-bar windows use the executor's compiled history suffix.
             # Session aggregates, nested windows and dynamic history remain on
             # the ordinary batch path. Evaluation stays in the native AST engine.
