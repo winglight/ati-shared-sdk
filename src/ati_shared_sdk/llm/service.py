@@ -1836,7 +1836,9 @@ class LlmService:
         log_store: LlmLogStore,
         upstream_5xx_notifier: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
         request_governor: LlmRequestGovernor | None = None,
+        execution_router: Any = None,
     ) -> None:
+        self._execution_router = execution_router
         self._config_store = config_store
         self._template_store = template_store
         self._log_store = log_store
@@ -2014,6 +2016,17 @@ class LlmService:
         Accept the removed max_providers keyword only for rolling-upgrade
         compatibility; its value cannot restrict or expand the provider chain.
         """
+        from ati_shared_sdk.common.local_execution_context import current_execution_resolution
+        resolution = current_execution_resolution()
+        if self._execution_router is not None:
+            routed = await self._execution_router(self, module=module, variables=variables,
+                template_id=template_id, request_id=request_id,
+                routing_subject_resolver=routing_subject_resolver,
+                timeout_seconds=timeout_seconds)
+            if routed is not None:
+                return routed
+        if resolution and resolution.get('ai', {}).get('mode') == 'EXTERNAL':
+            raise ValueError('HOSTED_AI_FORBIDDEN_FOR_EXTERNAL_OPERATION')
         unknown = set(legacy_options) - {"max_providers"}
         if unknown:
             raise TypeError("Unsupported LLM task option: " + sorted(unknown)[0])

@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 
 class ExecutionContract(BaseModel):
@@ -45,11 +45,26 @@ class ExecutionSubmission(ExecutionContract):
     preferred_locations: list[ExecutionLocation] = Field(
         default_factory=list, alias="preferredLocations"
     )
+    allowed_locations: list[ExecutionLocation] | None = Field(default=None, min_length=1, alias="allowedLocations")
+    allowed_worker_ids: set[str] | None = Field(default=None, min_length=1, alias="allowedWorkerIds")
+    execution_scope: dict[str, str] | None = Field(default=None, alias="executionScope")
     image_template_id: str = Field(alias="imageTemplateId", min_length=1, max_length=191)
     command: list[str] = Field(min_length=1)
     environment_refs: list[str] = Field(default_factory=list, alias="environmentRefs")
     priority: int = Field(default=100, ge=0, le=1000)
     max_attempts: int = Field(default=1, alias="maxAttempts", ge=1, le=20)
+
+
+    @model_serializer(mode="wrap")
+    def serialize_placement(self, handler, info):
+        # Preserve existing submission hashes when no hard placement is supplied.
+        payload = handler(self)
+        for name, alias in (("allowed_locations", "allowedLocations"),
+                            ("allowed_worker_ids", "allowedWorkerIds"),
+                            ("execution_scope", "executionScope")):
+            if getattr(self, name) is None:
+                payload.pop(alias if info.by_alias else name, None)
+        return payload
 
 
 class ExecutionHandle(ExecutionContract):
