@@ -500,6 +500,15 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     )
     current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
 
+    if name == "_commission_rate":
+        # BUG377 removes the duplicate fee table without repricing historical
+        # model-only runs. Explicit current defaults use v2; no-profile replay
+        # uses immutable v1. Behavioral cases are in test_ibkr_fee_profile_versions.
+        reviewed = '        if model in {"ibkr_default", "ibkr", "interactive_brokers"}:\n            if resolve_index_future_point_value(symbol) is not None:\n                # Model-only execution predates versioned profiles and must\n                # replay with legacy v1 economics. New defaults select v2\n                # explicitly; never silently reprice a frozen no-profile run.\n                root = extract_index_future_root(symbol)\n                if root not in FEE_PROFILE_IBKR_DEFAULT_V1.components[0].product_rates:\n                    # Preserve legacy model-only pricing for other index futures.\n                    return "per_contract", IBKR_DEFAULT_FUTURES_COMMISSION\n                charge = calculate_fill_fees(FEE_PROFILE_IBKR_DEFAULT_V1, FeeFill(\n                    product=symbol, assetClass="FUT", side="buy", quantity=1, price=1,\n                ))\n                return "per_contract", float(charge.total)\n            return "per_share", IBKR_DEFAULT_US_STOCK_PER_SHARE_COMMISSION\n'
+        original = '        if model in {"ibkr_default", "ibkr", "interactive_brokers"}:\n            root = extract_index_future_root(symbol)\n            if resolve_index_future_point_value(symbol) is not None:\n                rate = IBKR_DEFAULT_MICRO_FUTURES_COMMISSION if root in MICRO_FUTURES_ROOTS else IBKR_DEFAULT_FUTURES_COMMISSION\n                return "per_contract", rate\n            return "per_share", IBKR_DEFAULT_US_STOCK_PER_SHARE_COMMISSION\n'
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, original, 1)
+
     if name == "_entry_risk_allows":
         # This reviewed adapter change binds the existing live EE stop context.
         # Keep the rest of the legacy AST exact; behavioral coverage lives in
