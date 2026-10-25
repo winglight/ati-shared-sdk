@@ -448,7 +448,14 @@ def test_missing_explicit_session_policy_fails_closed():
     ],
 )
 def test_frozen_guard_code_is_mechanically_identical(name):
-    assert ast.dump(ast.parse(inspect.getsource(getattr(shared, name)))) == ast.dump(
+    current = inspect.getsource(getattr(shared, name))
+    if name == "size_frozen_position":
+        # BUG381 intentionally rejects fractional futures after frozen sizing.
+        # Every surrounding risk/limit operation remains legacy-identical.
+        reviewed = "    quantity = executable_quantity(position.symbol, quantity)\n"
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, "", 1)
+    assert ast.dump(ast.parse(current)) == ast.dump(
         ast.parse(inspect.getsource(getattr(legacy_policy, name)))
     )
 
@@ -499,6 +506,31 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
         "self._historical_policies.session_policy.entry_time(", "frozen_entry_time("
     )
     current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
+
+    # BUG381 is a reviewed economic correction, not an adapter-only rename:
+    # futures fills must be whole contracts. Whitelist the exact boundaries;
+    # equities still compare against the immutable legacy economic fixtures,
+    # while test_historical_contract_quantities covers the new futures behavior.
+    reviewed_quantity_changes = {
+        "_ee_exit_quantity": [
+            ('        symbol: str = "",\n', ""),
+            ('        position_quantity = executable_quantity(symbol, position_quantity)\n', ""),
+            ('return executable_quantity(symbol, min(max(position_quantity * ratio, 0.0), position_quantity), reduction=True)',
+             'return min(max(position_quantity * ratio, 0.0), position_quantity)'),
+            ('return executable_quantity(symbol, min(float(quantity), position_quantity), reduction=True)',
+             'return min(float(quantity), position_quantity)'),
+        ],
+        "_apply_exit_fill": [
+            ('        position.quantity = executable_quantity(position.symbol, position.quantity)\n', ""),
+            ('        quantity = executable_quantity(position.symbol, quantity)\n', ""),
+        ],
+        "_close_position": [
+            ('        position.quantity = executable_quantity(position.symbol, position.quantity)\n', ""),
+        ],
+    }
+    for reviewed, original in reviewed_quantity_changes.get(name, []):
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, original, 1)
 
     if name == "_point_value":
         # BUG380: frozen equity/ETF identity intentionally precedes symbol-based
@@ -682,3 +714,23 @@ def test_point_value_ast_whitelist_rejects_unreviewed_economic_changes(monkeypat
     monkeypatch.setattr(inspect, "getsource", mutated_getsource)
     with pytest.raises(AssertionError):
         test_all_economic_methods_have_only_whitelisted_adapter_changes("_point_value")
+
+
+@pytest.mark.parametrize("name, original, changed", [
+    ("_ee_exit_quantity", "reduction=True", "reduction=False"),
+    ("_apply_exit_fill", "position.quantity - quantity", "position.quantity - quantity * 2"),
+    ("_close_position", "gross_pnl - commission", "gross_pnl + commission"),
+])
+def test_quantity_whitelist_still_rejects_unreviewed_economic_changes(monkeypatch, name, original, changed):
+    original_getsource = inspect.getsource
+
+    def mutated_getsource(obj):
+        source = original_getsource(obj)
+        if obj is getattr(HistoricalEconomicsMixin, name):
+            assert original in source
+            return source.replace(original, changed, 1)
+        return source
+
+    monkeypatch.setattr(inspect, "getsource", mutated_getsource)
+    with pytest.raises(AssertionError):
+        test_all_economic_methods_have_only_whitelisted_adapter_changes(name)
