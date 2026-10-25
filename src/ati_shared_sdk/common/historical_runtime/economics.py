@@ -1196,6 +1196,10 @@ class HistoricalEconomicsMixin:
 
     @staticmethod
     def _point_value(symbol: str) -> float:
+        from .instrument_context import frozen_instrument_value
+        frozen = frozen_instrument_value(symbol, "pointValue")
+        if frozen is not None:
+            return float(frozen)
         return float(resolve_index_future_point_value(symbol) or 1.0)
 
     def _estimate_atr(self, bars: list[dict[str, Any]], index: int, ee_spec: ExitEngineSpec) -> float | None:

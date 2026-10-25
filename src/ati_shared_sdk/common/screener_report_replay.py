@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 ARCHIVE_VERSION = "screener-report-archive.v1"
 SELECTION_VERSION = "screener-combination.v1"
+CONFIRMED_SELECTION_VERSION = "screener-observed-candidates.v2"
 _COMPLETE = frozenset({"COMPLETE", "COMPLETE_EMPTY"})
 
 
@@ -202,6 +203,65 @@ class DaySelection:
     selections: tuple[SelectedInstance, ...]
     state: str
     selection_version: str = SELECTION_VERSION
+
+
+CANDIDATE_ARCHIVE_VERSION = "screener-candidate-history.v1"
+
+
+def select_candidate_events(*, events: Sequence[Mapping[str, Any]],
+                            session_open: datetime, session_close: datetime) -> DaySelection:
+    """Replay the historical CANDIDATE projection displayed by Screeners.
+
+    Each distinct cycle counts once. At every 20-minute checkpoint only records
+    committed by that time can participate, including the later FILTERED record
+    that removes a pending candidate. Supplemental readiness does not gate the
+    primary candidate list. The three daily slots are never released/reused.
+    """
+    opened, closed = _utc(session_open), _utc(session_close)
+    if not opened < closed:
+        raise ScanEvidenceError("SCAN_SESSION_BOUNDS_INVALID")
+    ordered = []
+    for event in events:
+        content = {k: v for k, v in event.items() if k != "contentHash"}
+        if payload_hash(content) != event.get("contentHash"):
+            raise ScanEvidenceError("SCAN_HASH_MISMATCH")
+        available = parse_timestamp(event["availableAt"])
+        cycle_at = parse_timestamp(event["cycleAt"])
+        if cycle_at > available:
+            raise ScanEvidenceError("SCAN_CAUSAL_CLOCK_INVALID")
+        if type(event["rank"]) is not int or event["rank"] < 1:
+            raise ScanEvidenceError("SCAN_RANK_INVALID")
+        ordered.append((available, int(event["eventId"]), event))
+    ordered.sort(key=lambda item: item[:2])
+    selected, used, latest = [], set(), {}
+    index, checkpoint = 0, opened
+    visible_statuses = {"PENDING_FIELDS", "PENDING", "PARTIAL_DATA", "WATCHING", "ERROR"}
+    while checkpoint < closed:
+        while index < len(ordered) and ordered[index][0] <= checkpoint:
+            event = ordered[index][2]
+            latest[(event["cycleId"], event["instrumentId"])] = event
+            index += 1
+        if latest:
+            # The latest cycle replaces the displayed list, including an empty
+            # visible list after FILTERED updates. Do not resurrect an older one.
+            current_cycle = max(latest.values(), key=lambda e: (parse_timestamp(e["cycleAt"]), e["cycleId"]))["cycleId"]
+            visible = [e for e in latest.values() if e["summaryVisible"] is True and e["status"] in visible_statuses]
+            appearances = {}
+            for event in visible:
+                appearances.setdefault(event["instrumentId"], []).append(event["contentHash"])
+            for event in sorted((e for e in visible if e["cycleId"] == current_cycle), key=lambda e: (e["rank"], e["instrumentId"])):
+                evidence = appearances[event["instrumentId"]]
+                if event["instrumentId"] in used or len(evidence) < 3:
+                    continue
+                selected.append(SelectedInstance(
+                    len(selected) + 1, event["instrumentId"], event["symbol"], checkpoint,
+                    event["rank"], len(evidence), event["cycleId"], int(event["eventId"]), event["contentHash"],
+                    tuple(sorted(evidence)), canonical_json(event["contract"])))
+                used.add(event["instrumentId"])
+                if len(selected) == 3:
+                    return DaySelection(tuple(selected), "SELECTED", CONFIRMED_SELECTION_VERSION)
+        checkpoint += timedelta(minutes=20)
+    return DaySelection(tuple(selected), "SELECTED" if selected else "COMPLETE_NO_SELECTION", CONFIRMED_SELECTION_VERSION)
 
 
 def select_report_instances(*, scans: Sequence[ScanRevision], plan: ScanPlan,
