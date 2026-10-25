@@ -502,6 +502,9 @@ def _refresh_expiration_state_with_anchor(
     install_anchor: Mapping[str, Any] | None = None,
     require_remote_install_anchor: bool = False,
 ) -> dict[str, Any]:
+    if str(state.get('license_state') or '') == 'revoked':
+        state['activation_required'] = True
+        return state
     lease = state.get("runtime_lease")
     if not isinstance(lease, Mapping):
         if state.get("cloud_unbound_at"):
@@ -740,8 +743,43 @@ class LocalLicenseManager:
             raise RuntimeError("local license Redis state is invalid")
         return payload
 
+    def _connector_grant(self) -> dict[str, Any] | None:
+        path = os.environ.get('ATI_CONNECTOR_RUNTIME_GRANT', '').strip()
+        if not path or not Path(path).is_file():
+            return None
+        value = json.loads(Path(path).read_text())
+        return value if isinstance(value, dict) and value else None
+
     def load_state(self) -> dict[str, Any]:
         with self._lock:
+            grant = self._connector_grant()
+            if grant and grant.get('status') == 'revoked':
+                payload = self._read_redis_state_unlocked()
+                if payload and (payload.get('cloud_authorization') or {}).get('connector_managed'):
+                    payload.update(license_state='revoked', activation_required=True, allowed_services=[],
+                                   environment_id=None, runtime_lease=None)
+                    payload['cloud_authorization']['enabled'] = False
+                    self._write_state_unlocked(payload)
+                    self._cache_state_unlocked(payload)
+            if grant and grant.get('lease'):
+                payload = self._read_redis_state_unlocked()
+                identity = grant['installation']
+                if payload and payload.get('environment_id') and payload.get('environment_id') != grant['environment']['id']:
+                    raise RuntimeError('connector_installation_identity_conflict')
+                if payload is None:
+                    payload = _default_state(install_secret=secrets.token_hex(32))
+                if (payload.get('cloud_authorization') or {}).get('runtime_access_token') != grant['runtimeToken']:
+                    payload.update(install_id=identity['installId'], machine_fingerprint_hash=identity['fingerprint'])
+                    local_lease = _cloud_runtime_lease_to_local(state=payload, environment=grant['environment'], lease=grant['lease'])
+                    payload.update(environment_id=local_lease['sub'], runtime_lease=local_lease,
+                        allowed_services=list(local_lease.get('allowed_services') or []),
+                        license_state='active', activation_required=False)
+                    payload['cloud_authorization'] = dict(enabled=True, connector_managed=True,
+                        gateway_url=default_cloud_gateway_url(), environment_id=local_lease['sub'],
+                        runtime_lease_id=local_lease['cloud_lease_id'], runtime_access_token=grant['runtimeToken'],
+                        runtime_access_token_expires_at=grant['runtimeTokenExpiresAt'])
+                    self._write_state_unlocked(payload)
+                    self._cache_state_unlocked(payload)
             if self._redis_cache_is_fresh_unlocked():
                 return self._refresh_cached_state_unlocked()
             payload = self._read_redis_state_unlocked()
@@ -1676,9 +1714,21 @@ class LocalLicenseManager:
             return self.snapshot()
         return self.heartbeat_runtime_lease()
 
+    def unbind_cloud_environment(self) -> None:
+        state = self.load_state()
+        authorization = dict(state.get('cloud_authorization') or {})
+        environment_id = state.get('environment_id')
+        if not environment_id or not authorization.get('enabled'):
+            return
+        self._cloud_request('POST', f'/cloud/me/local-environments/{environment_id}/unbind',
+            base_url=default_cloud_gateway_url(), session_token=authorization.get('session_token') or '',
+            runtime_access_token=_usable_runtime_access_token(authorization))
+
     def revalidate_cloud_binding(self) -> dict[str, Any]:
         state = self.load_state()
         cloud_authorization = dict(state.get("cloud_authorization") or {})
+        if cloud_authorization.get('connector_managed'):
+            return self.snapshot()
         environment_id = str(
             state.get("environment_id") or cloud_authorization.get("environment_id") or ""
         ).strip()
@@ -1740,6 +1790,8 @@ class LocalLicenseManager:
     def renew_runtime_lease(self) -> dict[str, Any]:
         state = self.load_state()
         cloud_authorization = dict(state.get("cloud_authorization") or {})
+        if cloud_authorization.get('connector_managed'):
+            return self.snapshot()
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
         if cloud_license_sync_enabled() and cloud_lease_id:
             resolved_base_url = default_cloud_gateway_url()
@@ -1817,6 +1869,8 @@ class LocalLicenseManager:
     def heartbeat_runtime_lease(self) -> dict[str, Any]:
         state = self.load_state()
         cloud_authorization = dict(state.get("cloud_authorization") or {})
+        if cloud_authorization.get('connector_managed'):
+            return self.snapshot()
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
         if cloud_license_sync_enabled() and cloud_lease_id:
             resolved_base_url = default_cloud_gateway_url()
