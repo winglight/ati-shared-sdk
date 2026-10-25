@@ -38,7 +38,7 @@ from .event_trace import emit_trace, trace_signal_batch, trace_source_key
 from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
 from zoneinfo import ZoneInfo
 
-HISTORICAL_REPLAY_VERSION = "shared-historical-replay.v1"
+HISTORICAL_REPLAY_VERSION = "shared-historical-replay.v2-whole-futures-contracts"
 _BACKTEST_MARKET_ZONE = ZoneInfo("America/New_York")
 
 
@@ -862,7 +862,18 @@ async def replay_history_batch(
                 if observer is not None:
                     observer.exit_checks += 1
                 action = decision.action.type
-                if action in {"EXIT_POSITION", "PARTIAL_EXIT"}:
+                exit_quantity = (
+                    self._ee_exit_quantity(
+                        position.quantity,
+                        action=action,
+                        quantity=decision.action.quantity,
+                        close_percent=decision.action.close_percent,
+                        symbol=position.symbol,
+                    ) if action in {"EXIT_POSITION", "PARTIAL_EXIT"} else 0.0
+                )
+                # A percentage below one futures contract cannot produce a
+                # zero-sized order, execution plan or fractional fill.
+                if action in {"EXIT_POSITION", "PARTIAL_EXIT"} and exit_quantity > 0:
                     target_price = float(decision.action.target_price or bar["close"])
                     order_runner_fill_price, order_runner_plan = (
                         self._resolve_order_runner_backtest_fill(
@@ -872,12 +883,12 @@ async def replay_history_batch(
                                 "symbol": position.symbol,
                                 "action": "SELL" if position.side == "LONG" else "BUY",
                                 "positionSide": position.side,
-                                "quantity": position.quantity,
+                                "quantity": exit_quantity,
                                 "targetStopPrice": target_price,
                                 "triggerPrice": float(bar["close"]),
                                 "reason": decision.action.reason,
                             },
-                            quantity=position.quantity,
+                            quantity=exit_quantity,
                             price=float(bar["close"]),
                             bar=bar,
                         )
@@ -894,12 +905,6 @@ async def replay_history_batch(
                             # Doing so strands the position and corrupts chart/progress/PnL state.
                             can_close_position = False
                     if can_close_position:
-                        exit_quantity = self._ee_exit_quantity(
-                            position.quantity,
-                            action=action,
-                            quantity=decision.action.quantity,
-                            close_percent=decision.action.close_percent,
-                        )
                         if request.execution.fill_model.type == "next_bar_open":
                             if pending_exit_order is None:
                                 pending_exit_order, _ = create_pending_exit_order(
