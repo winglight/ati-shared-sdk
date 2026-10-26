@@ -288,6 +288,7 @@ def _state_machine_environment_key() -> tuple[Any, ...]:
     return (
         state_machine.compile_state_machine_config,
         state_machine.STATE_MACHINE_VERSION,
+        state_machine.MARKET_CLOCK_VERSION,
         state_machine.WINDOW_DSL_VERSION,
         frozenset(state_machine.WINDOW_FUNCTIONS),
         state_machine.compile_expression,
