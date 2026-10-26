@@ -460,9 +460,16 @@ class AccountReconciliationEvidence(EvidenceModel):
     blocking_reasons: list[str]
 
 
+def broker_permission_reason(reason: str) -> bool:
+    """Broker eligibility metadata is advisory; native order submission decides."""
+    return reason.startswith(('OPTIONS_APPROVAL_', 'TRADING_ENTITLEMENT_', 'ACCOUNT_PERMISSION_')) or reason in {
+        'IB_ACCOUNT_NOT_READY', 'IB_CONNECTION_READ_ONLY',
+    }
+
+
 def account_readiness_reasons(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence,
                               capabilities: OptionAccountCapabilities, now: datetime) -> set[str]:
-    """Permission and freshness reasons shared by Account and its consumers.
+    """Financial evidence freshness reasons shared by Account and consumers.
 
     This complements inventory reconciliation. Historical lineage reasons can
     require additional Account-owned records and must not be removed here.
@@ -473,7 +480,8 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     require(all(utc_datetime(value) <= now for value in
                 (observation.received_at, ownership.as_of, capabilities.snapshot_at)),
             "TIME_INVALID", "Account evidence is in the future.")
-    reasons = set(capabilities.readiness_reasons) - set(capabilities.advisory_reasons or [])
+    reasons = {reason for reason in capabilities.readiness_reasons
+        if not broker_permission_reason(reason)} - set(capabilities.advisory_reasons or [])
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
     if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
@@ -482,16 +490,6 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
         reasons.add("OWNERSHIP_STALE")
     if now >= utc_datetime(capabilities.valid_until):
         reasons.add("ACCOUNT_CAPABILITIES_EXPIRED")
-    for value, allowed, reason in (
-        (capabilities.approval_status, "ALLOWED", "OPTIONS_APPROVAL_"),
-        (capabilities.trading_entitlement, "ALLOWED", "TRADING_ENTITLEMENT_"),
-    ):
-        if reason == "OPTIONS_APPROVAL_" and capabilities.broker_decides_approval:
-            continue
-        if reason == "TRADING_ENTITLEMENT_" and capabilities.trading_permission_available:
-            continue
-        if value != allowed:
-            reasons.add(reason + value)
     if capabilities.bp_semantics != observation.bp_semantics:
         reasons.add("BP_SEMANTICS_MISMATCH")
     return reasons
