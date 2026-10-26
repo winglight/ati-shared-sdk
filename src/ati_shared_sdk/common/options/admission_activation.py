@@ -75,17 +75,6 @@ class AccountAdmissionReceipt(EvidenceModel):
     activated_at: str
 
 
-class AccountContextReceipt(EvidenceModel):
-    context: ExecutionTarget
-    command_id: Identifier
-    request_hash: Hash
-    account_checkpoint: Hash
-    budget_revision: int = Field(ge=1)
-    evidence_hash: Hash
-    reconciled_at: str
-    execution_authority: Literal[False] = False
-
-
 class AccountAdmissionState(EvidenceModel):
     context: ExecutionTarget
     retained_context: ExecutionTarget | None
