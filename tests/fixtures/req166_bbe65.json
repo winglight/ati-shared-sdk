@@ -1,0 +1,922 @@
+{
+  "sourceStudyId": "study_18e1fac33a1c1e56_007d1d7c53774f60",
+  "definition": {
+    "schemaVersion": "strategy-studio-workflow.v3",
+    "workflowId": "internal-bbe65-v1-5m",
+    "name": "BBE-65 V1 5m explicit economic timeframe variant",
+    "category": "research",
+    "tags": [
+      "BBE-65",
+      "V1",
+      "5m",
+      "OBSERVED_RTH",
+      "research-only"
+    ],
+    "status": "draft",
+    "entryWorkflow": true,
+    "executionProfile": {
+      "mode": "backtest",
+      "symbol": "MNQ",
+      "timeframe": "5m",
+      "duration": "30000 bars",
+      "timezone": "America/New_York",
+      "maxConcurrency": 1,
+      "subscriptionTargets": [
+        {
+          "subscriptionId": "MNQ|bar_5m",
+          "symbol": "MNQ",
+          "stream": "bars",
+          "timeframe": "5m",
+          "historyLookback": "30000 bars",
+          "realtimeRequired": true,
+          "metadata": {
+            "source": "bars"
+          }
+        }
+      ]
+    },
+    "outputContract": {
+      "type": "trade_signal_batch",
+      "publishable": true
+    },
+    "workflowConfig": {
+      "assetFamily": "NON_OPTION",
+      "runtimeMode": "backtest",
+      "timezone": "America/New_York",
+      "stateful": true,
+      "evaluationMode": "stateful_bar",
+      "positionScope": "STRATEGY_DEPLOYMENT",
+      "previewSupported": true,
+      "simulationSupported": true,
+      "liveTradingEnabled": false
+    },
+    "universeSpec": {
+      "symbols": [
+        "MNQ"
+      ],
+      "currency": "USD",
+      "primaryTimeframe": "5m"
+    },
+    "dataSubscriptionSpec": {
+      "subscriptions": [
+        {
+          "subscriptionId": "MNQ|bar_5m",
+          "symbol": "MNQ",
+          "stream": "bars",
+          "timeframe": "5m",
+          "historyLookback": "30000 bars",
+          "realtimeRequired": true,
+          "metadata": {
+            "source": "bars"
+          }
+        }
+      ]
+    },
+    "runtimeSpecs": {
+      "riskSpec": {
+        "schemaVersion": "strategy-risk-overlay.v3",
+        "rules": [
+          {
+            "ruleId": "BBE-65.planned-risk",
+            "ruleType": "max_risk_per_trade",
+            "subjectScope": "order_intent",
+            "phase": "pre_trade",
+            "enabled": true,
+            "hardConstraint": true,
+            "action": "block",
+            "params": {
+              "maxRiskPerTrade": 98.28
+            }
+          },
+          {
+            "ruleId": "BBE-65.one-position",
+            "ruleType": "max_open_positions",
+            "subjectScope": "position_group",
+            "phase": "pre_trade",
+            "enabled": true,
+            "hardConstraint": true,
+            "action": "block",
+            "params": {
+              "maxOpenPositions": 1
+            }
+          },
+          {
+            "ruleId": "BBE-65.quantity",
+            "ruleType": "max_order_quantity",
+            "subjectScope": "order_intent",
+            "phase": "pre_trade",
+            "enabled": true,
+            "hardConstraint": true,
+            "action": "block",
+            "params": {
+              "maxQuantity": 1
+            }
+          },
+          {
+            "ruleId": "BBE-65.rawOpenMin",
+            "ruleType": "pending_order_reference_invalidation",
+            "subjectScope": "order_intent",
+            "phase": "pending_order",
+            "enabled": true,
+            "hardConstraint": true,
+            "action": "block",
+            "params": {
+              "reference": "rawOpenMin",
+              "leftPath": "market.open",
+              "rightPath": "signal.referenceLevels.rawOpenMin",
+              "operator": "lt"
+            }
+          },
+          {
+            "ruleId": "BBE-65.rawOpenMax",
+            "ruleType": "pending_order_reference_invalidation",
+            "subjectScope": "order_intent",
+            "phase": "pending_order",
+            "enabled": true,
+            "hardConstraint": true,
+            "action": "block",
+            "params": {
+              "reference": "rawOpenMax",
+              "leftPath": "market.open",
+              "rightPath": "signal.referenceLevels.rawOpenMax",
+              "operator": "gt"
+            }
+          }
+        ]
+      },
+      "eeSpec": {
+        "schemaVersion": "strategy-exit-lifecycle.v3",
+        "rules": [
+          {
+            "ruleId": "BBE-65.SL",
+            "layer": "risk",
+            "semantic": "hard_stop.reference_price",
+            "enabled": true,
+            "triggerParams": {
+              "reference": "structureStop",
+              "tickSize": 0.25,
+              "offsetTicks": 0
+            }
+          },
+          {
+            "ruleId": "BBE-65.TP",
+            "layer": "profit",
+            "semantic": "take_profit.reference_price",
+            "enabled": true,
+            "triggerParams": {
+              "mode": "reference_price",
+              "reference": "fixedTarget",
+              "orderType": "limit"
+            }
+          },
+          {
+            "ruleId": "BBE-65.timeout",
+            "layer": "risk",
+            "semantic": "time_stop.max_holding",
+            "enabled": true,
+            "triggerParams": {
+              "maxHoldingSeconds": 2100
+            }
+          },
+          {
+            "ruleId": "BBE-65.clock",
+            "layer": "state",
+            "semantic": "reverse_signal.reduce_then_close",
+            "enabled": true,
+            "triggerParams": {
+              "ownershipScope": "any_route",
+              "policy": "close_only"
+            }
+          }
+        ]
+      }
+    },
+    "specLayeringMode": "strategy_v3",
+    "runtimeSemanticsSpec": {
+      "schemaVersion": "runtime_semantics.v1",
+      "featureOwner": "stage_graph",
+      "signalOwner": "stage_graph",
+      "riskOwner": "risk_management_spec",
+      "exitOwner": "exit_engine_spec",
+      "statefulFeatureRuntime": {
+        "checkpointScope": "deployment_node_partition",
+        "outOfOrderPolicy": "fail",
+        "gapPolicy": "require_replay",
+        "versionMismatchPolicy": "require_replay"
+      }
+    },
+    "metricsSpec": {},
+    "tradePlan": {},
+    "runtimeBindings": {},
+    "uiLayout": {},
+    "origin": {
+      "sourceType": "manual"
+    },
+    "packageBinding": {},
+    "nodes": [
+      {
+        "nodeId": "bars",
+        "type": "source.market_bars",
+        "title": "Closed MNQ minutes",
+        "enabled": true,
+        "config": {
+          "symbol": "MNQ",
+          "timeframe": "5m",
+          "lookbackBars": 5000
+        }
+      },
+      {
+        "nodeId": "features",
+        "type": "feature.indicator_pack",
+        "title": "Causal raw fields",
+        "enabled": true,
+        "config": {
+          "version": "indicator_pack.v2",
+          "features": [],
+          "derivedFeatures": {
+            "rawClose": "close"
+          }
+        }
+      },
+      {
+        "nodeId": "observed_rth_aggregate",
+        "type": "feature.state_machine",
+        "title": "observed_rth_aggregate",
+        "enabled": true,
+        "config": {
+          "version": "feature_state_machine.v1",
+          "partitionBy": [
+            "symbol"
+          ],
+          "orderBy": "timestamp",
+          "evaluation": {
+            "trigger": "bar_close",
+            "transitionPolicy": "first_match",
+            "assignments": "simultaneous",
+            "nullConditionPolicy": "false"
+          },
+          "windows": {
+            "rth": "executionBarStartTime >= \"09:30:00\" and executionBarStartTime < \"16:00:00\""
+          },
+          "machines": [
+            {
+              "id": "day",
+              "initialState": "ACTIVE",
+              "variables": {
+                "d": {
+                  "type": "string",
+                  "initial": ""
+                },
+                "n": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "h": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "l": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "c": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "last": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "gaps": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "prevC": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "prevH": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "prevL": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "prevN": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "prevGaps": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "emit": {
+                  "type": "number",
+                  "initial": -1
+                }
+              },
+              "transitions": [
+                {
+                  "id": "roll",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 200,
+                  "when": "executionLocalDate != d",
+                  "set": {
+                    "d": "executionLocalDate",
+                    "prevC": "c",
+                    "prevH": "h",
+                    "prevL": "l",
+                    "prevN": "n",
+                    "prevGaps": "gaps",
+                    "emit": "barIndex if n > 0 else -1",
+                    "n": "1 if rth else 0",
+                    "h": "high if rth else 0",
+                    "l": "low if rth else 0",
+                    "c": "close if rth else 0",
+                    "last": "executionTimestampEpoch if rth else 0",
+                    "gaps": "0"
+                  }
+                },
+                {
+                  "id": "first",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 100,
+                  "when": "rth and n == 0",
+                  "set": {
+                    "n": "1",
+                    "h": "high",
+                    "l": "low",
+                    "c": "close",
+                    "last": "executionTimestampEpoch",
+                    "gaps": "0"
+                  }
+                },
+                {
+                  "id": "append",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 0,
+                  "when": "rth and n > 0",
+                  "set": {
+                    "n": "n+1",
+                    "h": "max(h,high)",
+                    "l": "min(l,low)",
+                    "c": "close",
+                    "last": "executionTimestampEpoch",
+                    "gaps": "gaps+max(0,(executionTimestampEpoch-last)/300-1)"
+                  }
+                }
+              ]
+            }
+          ],
+          "exports": {
+            "observedDayReady": "machine.day.variables.emit == barIndex",
+            "observedDayClose": "machine.day.variables.prevC",
+            "observedDayHigh": "machine.day.variables.prevH",
+            "observedDayLow": "machine.day.variables.prevL",
+            "observedDayBars": "machine.day.variables.prevN",
+            "observedDayGaps": "machine.day.variables.prevGaps"
+          },
+          "executionPositionContext": "native_flat_pending.v1"
+        }
+      },
+      {
+        "nodeId": "observed_rth_regime",
+        "type": "feature.state_machine",
+        "title": "observed_rth_regime",
+        "enabled": true,
+        "config": {
+          "version": "feature_state_machine.v1",
+          "partitionBy": [
+            "symbol"
+          ],
+          "orderBy": "timestamp",
+          "evaluation": {
+            "trigger": "bar_close",
+            "transitionPolicy": "first_match",
+            "assignments": "simultaneous",
+            "nullConditionPolicy": "false"
+          },
+          "windows": {},
+          "machines": [
+            {
+              "id": "ema",
+              "initialState": "ACTIVE",
+              "variables": {
+                "n": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "e20": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "e50": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "pc": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "ph": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "pl": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "bars": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "gaps": {
+                  "type": "number",
+                  "initial": 0
+                }
+              },
+              "transitions": [
+                {
+                  "id": "observed-close",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 0,
+                  "when": "observedDayReady",
+                  "set": {
+                    "n": "n+1",
+                    "e20": "observedDayClose if n == 0 else 2/21*observedDayClose+19/21*e20",
+                    "e50": "observedDayClose if n == 0 else 2/51*observedDayClose+49/51*e50",
+                    "pc": "observedDayClose",
+                    "ph": "observedDayHigh",
+                    "pl": "observedDayLow",
+                    "bars": "observedDayBars",
+                    "gaps": "observedDayGaps"
+                  }
+                }
+              ]
+            }
+          ],
+          "exports": {
+            "priorRthClose": "machine.ema.variables.pc",
+            "priorRthHigh": "machine.ema.variables.ph",
+            "priorRthLow": "machine.ema.variables.pl",
+            "rthEma20": "machine.ema.variables.e20",
+            "rthEma50": "machine.ema.variables.e50",
+            "observedRthDays": "machine.ema.variables.n",
+            "regimeReady": "machine.ema.variables.n >= 50",
+            "observedPriorRthBars": "machine.ema.variables.bars",
+            "observedPriorRthGaps": "machine.ema.variables.gaps",
+            "regimeBull": "machine.ema.variables.pc > machine.ema.variables.e20 and machine.ema.variables.pc > machine.ema.variables.e50",
+            "regimeBear": "machine.ema.variables.pc <= machine.ema.variables.e20 and machine.ema.variables.pc <= machine.ema.variables.e50"
+          }
+        }
+      },
+      {
+        "nodeId": "opening_range",
+        "type": "feature.state_machine",
+        "title": "opening_range",
+        "enabled": true,
+        "config": {
+          "version": "feature_state_machine.v1",
+          "partitionBy": [
+            "symbol"
+          ],
+          "orderBy": "timestamp",
+          "evaluation": {
+            "trigger": "bar_close",
+            "transitionPolicy": "first_match",
+            "assignments": "simultaneous",
+            "nullConditionPolicy": "false"
+          },
+          "windows": {
+            "orBar": "executionBarStartTime >= \"09:30:00\" and executionBarStartTime < \"09:45:00\""
+          },
+          "machines": [
+            {
+              "id": "orng",
+              "initialState": "ACTIVE",
+              "variables": {
+                "date": {
+                  "type": "string",
+                  "initial": ""
+                },
+                "n": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "h": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "l": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "lastEpoch": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "good": {
+                  "type": "boolean",
+                  "initial": false
+                }
+              },
+              "transitions": [
+                {
+                  "id": "start",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 100,
+                  "when": "orBar and date != executionLocalDate",
+                  "set": {
+                    "date": "executionLocalDate",
+                    "n": "1",
+                    "h": "high",
+                    "l": "low",
+                    "lastEpoch": "executionTimestampEpoch",
+                    "good": "executionBarStartTime == \"09:30:00\""
+                  }
+                },
+                {
+                  "id": "grow",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 0,
+                  "when": "orBar and date == executionLocalDate",
+                  "set": {
+                    "n": "n+1",
+                    "h": "max(h,high)",
+                    "l": "min(l,low)",
+                    "lastEpoch": "executionTimestampEpoch",
+                    "good": "good and executionTimestampEpoch-lastEpoch == 300"
+                  }
+                }
+              ]
+            }
+          ],
+          "exports": {
+            "orHigh": "machine.orng.variables.h",
+            "orLow": "machine.orng.variables.l",
+            "orReady": "machine.orng.variables.date == executionLocalDate and machine.orng.variables.n == 3 and machine.orng.variables.good and executionBarStartTime >= \"09:45:00\""
+          },
+          "executionPositionContext": "native_flat_pending.v1"
+        }
+      },
+      {
+        "nodeId": "or_candidate",
+        "type": "feature.state_machine",
+        "title": "or_candidate",
+        "enabled": true,
+        "config": {
+          "version": "feature_state_machine.v1",
+          "partitionBy": [
+            "symbol"
+          ],
+          "orderBy": "timestamp",
+          "evaluation": {
+            "trigger": "bar_close",
+            "transitionPolicy": "first_match",
+            "assignments": "simultaneous",
+            "nullConditionPolicy": "false"
+          },
+          "windows": {
+            "inWindow": "executionBarStartTime >= \"10:00:00\" and executionBarCloseTime < \"12:00:00\"",
+            "longSLRaw": "min(low,shift(low,1))-1",
+            "shortSLRaw": "max(high,shift(high,1))+1",
+            "longSL": "round(longSLRaw/0.25)*0.25",
+            "shortSL": "round(shortSLRaw/0.25)*0.25",
+            "longTargetRaw": "(orHigh+orLow)/2",
+            "shortTargetRaw": "longTargetRaw",
+            "rawLong": "orReady and orHigh-orLow >= 2.5 and not regimeBear and close < orLow and close > open and shift(low,1) < orLow-0.75",
+            "rawShort": "orReady and orHigh-orLow >= 2.5 and not regimeBull and close > orHigh and close < open and shift(high,1) > orHigh+0.75",
+            "longTarget": "round(longTargetRaw/.25)*.25",
+            "shortTarget": "round(shortTargetRaw/.25)*.25",
+            "qualLong": "regimeReady and inWindow and rawLong and close-longSLRaw >= 10 and close-longSLRaw <= 15 and longTargetRaw-close >= 1.5*(close-longSLRaw)",
+            "qualShort": "regimeReady and inWindow and rawShort and shortSLRaw-close >= 10 and shortSLRaw-close <= 15 and close-shortTargetRaw >= 1.5*(shortSLRaw-close)",
+            "side": "1 if qualLong else -1 if qualShort else 0",
+            "structureStop": "longSL if qualLong else shortSL",
+            "fixedTarget": "longTarget if qualLong else shortTarget",
+            "signalRR": "(longTargetRaw-close)/(close-longSLRaw) if qualLong else (close-shortTargetRaw)/(shortSLRaw-close) if qualShort else None",
+            "rawOpenMin": "structureStop+10-.25 if qualLong else max(structureStop-15,(fixedTarget+1.5*structureStop)/(1+1.5))+.25",
+            "rawOpenMax": "min(structureStop+15,(fixedTarget+1.5*structureStop)/(1+1.5))-.25 if qualLong else structureStop-10+.25",
+            "qualityPass": "True"
+          },
+          "machines": [],
+          "exports": {
+            "side": "side",
+            "qualityPass": "qualityPass",
+            "structureStop": "structureStop",
+            "fixedTarget": "fixedTarget",
+            "rawOpenMin": "rawOpenMin",
+            "rawOpenMax": "rawOpenMax"
+          },
+          "executionPositionContext": "native_flat_pending.v1"
+        }
+      },
+      {
+        "nodeId": "or_opportunities",
+        "type": "feature.state_machine",
+        "title": "or_opportunities",
+        "enabled": true,
+        "config": {
+          "version": "feature_state_machine.v1",
+          "partitionBy": [
+            "symbol"
+          ],
+          "orderBy": "timestamp",
+          "evaluation": {
+            "trigger": "bar_close",
+            "transitionPolicy": "first_match",
+            "assignments": "simultaneous",
+            "nullConditionPolicy": "false"
+          },
+          "windows": {},
+          "machines": [
+            {
+              "id": "count",
+              "initialState": "ACTIVE",
+              "variables": {
+                "date": {
+                  "type": "string",
+                  "initial": ""
+                },
+                "used": {
+                  "type": "number",
+                  "initial": 0
+                },
+                "fired": {
+                  "type": "number",
+                  "initial": -1
+                }
+              },
+              "transitions": [
+                {
+                  "id": "newdate",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 100,
+                  "when": "date != executionLocalDate",
+                  "set": {
+                    "date": "executionLocalDate",
+                    "used": "1 if side != 0 else 0",
+                    "fired": "barIndex if side != 0 else -1"
+                  }
+                },
+                {
+                  "id": "consume",
+                  "from": "*",
+                  "to": "ACTIVE",
+                  "priority": 0,
+                  "when": "date == executionLocalDate and side != 0 and used < 1",
+                  "set": {
+                    "used": "used+1",
+                    "fired": "barIndex"
+                  }
+                }
+              ]
+            }
+          ],
+          "exports": {
+            "longEntry": "machine.count.variables.fired == barIndex and side == 1 and qualityPass",
+            "shortEntry": "machine.count.variables.fired == barIndex and side == -1 and qualityPass",
+            "qualifiedSignalsToday": "machine.count.variables.used",
+            "exitClock": "executionBarCloseTime == \"15:55:00\""
+          },
+          "executionPositionContext": "native_flat_pending.v1"
+        }
+      },
+      {
+        "nodeId": "observed_clock",
+        "type": "feature.state_machine",
+        "title": "observed_clock",
+        "enabled": true,
+        "config": {
+          "version": "feature_state_machine.v1",
+          "partitionBy": [
+            "symbol"
+          ],
+          "orderBy": "timestamp",
+          "evaluation": {
+            "trigger": "bar_close",
+            "transitionPolicy": "first_match",
+            "assignments": "simultaneous",
+            "nullConditionPolicy": "false"
+          },
+          "windows": {},
+          "machines": [],
+          "exports": {
+            "longEntry": "longEntry and executionLocalDate not in parameters.blackouts",
+            "shortEntry": "shortEntry and executionLocalDate not in parameters.blackouts",
+            "exitClock": "executionBarCloseTime == \"15:55:00\""
+          },
+          "parameters": {
+            "blackouts": []
+          },
+          "executionPositionContext": "native_flat_pending.v1"
+        }
+      },
+      {
+        "nodeId": "BBE-65_signal",
+        "type": "decision.signal_rule_engine",
+        "title": "BBE-65 frozen signal",
+        "enabled": true,
+        "config": {
+          "version": "signal_rule_engine.dsl.v3",
+          "direction": "long_short",
+          "alignment": {
+            "mode": "exact",
+            "onMissing": "unknown"
+          },
+          "anchorInput": "primary",
+          "featureSetCombine": {
+            "entry": "all",
+            "exit": "any"
+          },
+          "featureSets": [
+            {
+              "inputAlias": "primary",
+              "entryCombine": "all",
+              "entryRules": [
+                {
+                  "id": "long",
+                  "left": {
+                    "type": "feature",
+                    "ref": "longEntry"
+                  },
+                  "operator": "is_true",
+                  "right": {
+                    "type": "constant",
+                    "value": true
+                  },
+                  "side": "long"
+                },
+                {
+                  "id": "short",
+                  "left": {
+                    "type": "feature",
+                    "ref": "shortEntry"
+                  },
+                  "operator": "is_true",
+                  "right": {
+                    "type": "constant",
+                    "value": true
+                  },
+                  "side": "short"
+                }
+              ],
+              "exitRules": [
+                {
+                  "id": "clock",
+                  "left": {
+                    "type": "feature",
+                    "ref": "exitClock"
+                  },
+                  "operator": "is_true",
+                  "right": {
+                    "type": "constant",
+                    "value": true
+                  },
+                  "side": "both"
+                }
+              ]
+            }
+          ],
+          "signalTemplate": {
+            "entryPrice": {
+              "type": "feature",
+              "ref": "close"
+            },
+            "referenceLevels": {
+              "structureStop": {
+                "type": "feature",
+                "ref": "structureStop"
+              },
+              "fixedTarget": {
+                "type": "feature",
+                "ref": "fixedTarget"
+              },
+              "rawOpenMin": {
+                "type": "feature",
+                "ref": "rawOpenMin"
+              },
+              "rawOpenMax": {
+                "type": "feature",
+                "ref": "rawOpenMax"
+              }
+            },
+            "metadata": {
+              "expectedNextBarOpenEpoch": {
+                "type": "feature",
+                "ref": "executionBarEndEpoch"
+              },
+              "nextBarOpenContract": {
+                "type": "constant",
+                "value": "exact_next_open.v1"
+              }
+            }
+          },
+          "exitSignalTemplate": {
+            "metadata": {
+              "expectedNextBarOpenEpoch": {
+                "type": "feature",
+                "ref": "executionBarEndEpoch"
+              },
+              "nextBarOpenContract": {
+                "type": "constant",
+                "value": "exact_next_open.v1"
+              }
+            }
+          },
+          "unknownPolicy": "no_signal"
+        }
+      },
+      {
+        "nodeId": "BBE-65_signals",
+        "type": "execution.trade_signal_batch",
+        "title": "Historical signals",
+        "enabled": true,
+        "config": {}
+      }
+    ],
+    "edges": [
+      {
+        "fromNodeId": "bars",
+        "toNodeId": "features",
+        "toInputKey": "bars",
+        "fromPath": "$.data.bars"
+      },
+      {
+        "fromNodeId": "features",
+        "toNodeId": "observed_rth_aggregate",
+        "toInputKey": "features",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "observed_rth_aggregate",
+        "toNodeId": "observed_rth_regime",
+        "toInputKey": "features",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "observed_rth_regime",
+        "toNodeId": "opening_range",
+        "toInputKey": "features",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "opening_range",
+        "toNodeId": "or_candidate",
+        "toInputKey": "features",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "or_candidate",
+        "toNodeId": "or_opportunities",
+        "toInputKey": "features",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "or_opportunities",
+        "toNodeId": "observed_clock",
+        "toInputKey": "features",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "observed_clock",
+        "toNodeId": "BBE-65_signal",
+        "toInputKey": "features",
+        "toInputAlias": "primary",
+        "fromPath": "$"
+      },
+      {
+        "fromNodeId": "BBE-65_signal",
+        "toNodeId": "BBE-65_signals",
+        "toInputKey": "decision",
+        "fromPath": "$"
+      }
+    ],
+    "outputNodeId": "BBE-65_signals",
+    "layout": {},
+    "settings": {},
+    "metadata": {
+      "researchOnly": true,
+      "qualification": "NOT_EVALUATED",
+      "notMaterialized": true,
+      "builder": "reversion_builders.v1",
+      "requiresVerifiedSessionManifest": false,
+      "dailyBasis": "OBSERVED_RTH",
+      "completeExchangeCoverage": false,
+      "blackoutDates": [],
+      "flatClock": "15:55:00 New York; disclosed fixed clock variant; no backward inference from final bar",
+      "timeframeVariant": "V1",
+      "originalC0Timeframe": "1m",
+      "optimizationCount": 1,
+      "changes": "OR remains 09:30-09:45 using exactly 3 continuous 5m bars; two-bar outside reversal and structure now 10min; fixed 35min holding, 10-15 point risk and RR1.5 unchanged"
+    }
+  },
+  "sourcePlanSha256": "20ec9ce04dd25da7b2ec8be0ddae25ce679383acaa8018af16ca6c29c86208d0"
+}

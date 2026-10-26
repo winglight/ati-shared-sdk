@@ -656,6 +656,10 @@ class FeatureStateMachineNode(_RunnerBackedNode):
             "properties": {
                 "version": {"type": "string", "const": "feature_state_machine.v1"},
                 "executionPositionContext": {"type": "string", "const": "native_flat_pending.v1"},
+                "marketClockContext": {"type": "object", "additionalProperties": False,
+                    "required": ["version", "timezone"], "properties": {
+                        "version": {"type": "string", "const": "bar_clock.v1"},
+                        "timezone": {"type": "string", "const": "America/New_York"}}},
                 "partitionBy": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                 "orderBy": {"type": "string", "const": "timestamp"},
                 "evaluation": {

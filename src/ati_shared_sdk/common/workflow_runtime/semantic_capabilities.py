@@ -618,6 +618,21 @@ _CAPABILITIES['feature.state_machine'].append({
 })
 
 
+_CAPABILITIES['feature.state_machine'].append({
+    'capabilityId': 'market.state_machine_bar_clock.v1',
+    'requirementKinds': ['market_clock_state_transition'],
+    'behaviorModes': ['causal_market_warmup'], 'ownershipScopes': ['canonical_closed_bar'],
+    'configSelector': {'marketClockContext': {'version': 'bar_clock.v1', 'timezone': 'America/New_York'}},
+    'inputs': {'features': {'valueTypes': ['feature_set'], 'clockRoles': ['bar_start'], 'cardinality': 'many'}},
+    'output': {'valueType': 'feature_set', 'clock': 'input_clock', 'cardinality': 'same_as_input'},
+    'statefulness': 'partitioned_ordered_state',
+    'guarantees': ['aware_utc_duration', 'ny_date_time_iso_weekday', 'reserved_fields_validated',
+        'no_ledger_dependency', 'checkpoint_asset_timeframe_scope', 'unchanged_availability'],
+    'exclusions': ['account_state', 'pending_orders', 'historical_position_backfill', 'calendar_bar_synthesis'],
+    'environmentCoverage': ['research', 'backtest', 'simulation', 'replay'], 'priority': 100,
+})
+
+
 def semantic_capabilities_for(node_type: str) -> list[dict[str, Any]]:
     """Return an isolated descriptor copy for a registered node type."""
 
