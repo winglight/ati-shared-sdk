@@ -79,16 +79,6 @@ class OptionEntryClient(OptionServiceHttpClient):
             'ADMISSION_RECEIPT_CONFLICT','Risk activated another account or command.')
         return result
 
-    async def reconcile_account(self, request):
-        from .admission_activation import AccountAdmissionActivate, AccountContextReceipt
-        request = AccountAdmissionActivate.model_validate(request.model_dump(mode='json'))
-        body = request.model_dump(mode='json')
-        result = AccountContextReceipt.model_validate(await self._response(
-            '/internal/exposure/v1/accounts/reconcile', request.context, body))
-        require((result.context, result.command_id, result.request_hash) == (request.context, request.command_id, digest(body)),
-            'ADMISSION_RECEIPT_CONFLICT', 'Risk reconciled another account or command.')
-        return result
-
     async def account_readiness(self, target):
         from .admission_activation import AccountAdmissionState
         result = AccountAdmissionState.model_validate(await self._response('/internal/exposure/v1/accounts/readiness',target))
