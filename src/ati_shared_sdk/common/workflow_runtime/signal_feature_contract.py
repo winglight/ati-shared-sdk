@@ -146,6 +146,10 @@ def declared_feature_output_fields(
         for upstream_id in incoming({"features", "primary", "contextFeatures"}):
             fields.update(declared_feature_output_fields(workflow, upstream_id, _seen=seen))
     if node_type == "feature.state_machine":
+        if config.get('marketClockContext') is not None:
+            from ..market_clock_context import MARKET_CLOCK_FEATURES, validate_market_clock_config
+            validate_market_clock_config(config['marketClockContext'])
+            fields.update(MARKET_CLOCK_FEATURES)
         if config.get('executionPositionContext') == 'native_flat_pending.v1':
             from ..execution_position_context import EXECUTION_POSITION_FEATURES
             fields.update(EXECUTION_POSITION_FEATURES)
@@ -535,6 +539,10 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
         getattr(node, "node_id", None): node for node in nodes if getattr(node, "node_id", None)
     }
     target = nodes_by_id.get(state_machine_node_id)
+    if target is not None and target.config.get('marketClockContext') is not None:
+        from ..market_clock_context import MARKET_CLOCK_FEATURES, validate_market_clock_config
+        validate_market_clock_config(target.config['marketClockContext'])
+        features.update(MARKET_CLOCK_FEATURES)
     if target is not None and target.config.get('executionPositionContext') == 'native_flat_pending.v1':
         from ..execution_position_context import EXECUTION_POSITION_FEATURES
         features.update(EXECUTION_POSITION_FEATURES)

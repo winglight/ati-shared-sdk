@@ -12,6 +12,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .feature_frame import normalize_feature_frame, partition_feature_frame
+from ..market_clock_context import (MARKET_CLOCK_FEATURES, MARKET_CLOCK_VERSION,
+    validate_market_clock_config, project_market_clock_rows, market_clock_partition_scope)
 from .window_dsl import (
     CompiledExpression,
     coerce_expression_number,
@@ -31,7 +33,7 @@ STATE_MACHINE_VERSION = "feature_state_machine.v1"
 _HISTORY_VALUE_ENCODING = "window_values.v1"
 
 _CONFIG_FIELDS = frozenset(
-    {"version", "partitionBy", "orderBy", "evaluation", "parameters", "windows", "stores", "machines", "exports", "executionPositionContext"}
+    {"version", "partitionBy", "orderBy", "evaluation", "parameters", "windows", "stores", "machines", "exports", "executionPositionContext", "marketClockContext"}
 )
 _EVALUATION_FIELDS = frozenset({"trigger", "transitionPolicy", "assignments", "nullConditionPolicy"})
 _MACHINE_FIELDS = frozenset({"id", "initialState", "variables", "stores", "transitions"})
@@ -196,6 +198,20 @@ def compile_state_machine_config(
         raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
     if config.get('executionPositionContext') not in (None, 'native_flat_pending.v1'):
         raise StateMachineError('Unsupported execution position context.', code='execution_position_context_invalid', path='config.executionPositionContext')
+    market_clock = config.get('marketClockContext')
+    if 'marketClockContext' in config:
+        try:
+            validate_market_clock_config(market_clock)
+        except ValueError as exc:
+            raise StateMachineError(str(exc), code='market_clock_context_invalid', path='config.marketClockContext') from exc
+    # These are provider-owned names, never strategy variables/windows/exports.
+    declared = set(config.get('windows') or {}) | set(config.get('exports') or {}) | set(config.get('parameters') or {}) | set(config.get('stores') or {})
+    for raw in config.get('machines') or []:
+        if isinstance(raw, Mapping):
+            declared.update(raw.get('variables') or {})
+            declared.update(raw.get('stores') or {})
+    if declared & MARKET_CLOCK_FEATURES:
+        raise StateMachineError('Market clock fields are reserved.', code='market_clock_reserved_field', path='config')
     evaluation = config.get("evaluation") or {}
     if not isinstance(evaluation, Mapping):
         raise StateMachineError("evaluation must be an object.", code="state_machine_policy_invalid", path="config.evaluation")
@@ -207,6 +223,8 @@ def compile_state_machine_config(
     parameter_names = frozenset(str(name) for name in dict(config.get("parameters") or {}))
     windows = compile_window_program(config.get("windows") or {})
     upstream_names = frozenset(str(name) for name in (available_features or ()))
+    if market_clock is not None:
+        upstream_names |= MARKET_CLOCK_FEATURES
     window_names = frozenset(windows.outputs)
     for name, expression in windows.outputs.items():
         _reject_bare_parameter_references(
@@ -378,6 +396,14 @@ def compile_state_machine_config(
                 upstream_names | window_names | {"machine", "barIndex", "parameters"},
                 path=path,
             )
+    clock_expressions = [*windows.outputs.values(), *exports.values()]
+    for machine in machines:
+        for transition in machine.transitions:
+            clock_expressions.extend([transition.when, *transition.assignments.values()])
+            for operation in transition.store_ops:
+                clock_expressions.extend(value for value in operation.values() if isinstance(value, CompiledExpression))
+    if market_clock is None and any(expr.names & MARKET_CLOCK_FEATURES for expr in clock_expressions):
+        raise StateMachineError('Market clock references require explicit context.', code='market_clock_context_required', path='config')
     canonical = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     lookbacks = [windows.required_lookback]
     unbounded = windows.requires_unbounded_history and not windows.prefix_outputs
@@ -399,7 +425,7 @@ def compile_state_machine_config(
                         lookbacks.append(expression_required_lookback(expression, windows, excluded_names=excluded))
     lookback = max(lookbacks, default=0)
     return CompiledStateMachineProgram(
-        config=dict(config), config_hash=hashlib.sha256((WINDOW_DSL_VERSION + ":" + canonical).encode()).hexdigest(),
+        config=dict(config), config_hash=hashlib.sha256((WINDOW_DSL_VERSION + (":" + MARKET_CLOCK_VERSION if market_clock is not None else "") + ":" + canonical).encode()).hexdigest(),
         partition_by=tuple(config.get("partitionBy") or ["symbol"]), windows=windows,
         machines=tuple(machines), exports=exports, required_lookback=lookback, requires_unbounded_history=unbounded,
         export_shorthand_names=frozenset(shorthand_names),
@@ -432,6 +458,8 @@ def scan_state_machine(
             runtime_mode=execution_position_runtime_mode)
         row.update(execution_position_feature_row(snapshot, timezone=execution_position_timezone))
         rows = [row]
+    if compiled.config.get("marketClockContext") is not None:
+        rows = project_market_clock_rows(rows, compiled.config["marketClockContext"])
     # Direct/incremental callers may compile before their feature schema exists.
     # Apply the same no-shadowing rule against the actual incoming row fields.
     collisions = sorted({name for row in rows for name in compiled.export_shorthand_names.intersection(row)})
@@ -448,6 +476,11 @@ def scan_state_machine(
     for partition, partition_rows in partitions.items():
         partition_key = "|".join(str(item) for item in partition)
         checkpoint = dict((checkpoints or {}).get(partition_key) or {})
+        clock_scope = None
+        if compiled.config.get('marketClockContext') is not None:
+            clock_scope = market_clock_partition_scope(partition_rows, compiled.config['marketClockContext'])
+            if checkpoint and checkpoint.get('marketClockScope') != clock_scope:
+                raise StateMachineError('Market clock partition changed; replay is required.', code='state_machine_replay_required', path=f'checkpoints.{partition_key}.marketClockScope')
         if checkpoint and checkpoint.get("configHash") != compiled.config_hash:
             raise StateMachineError("Checkpoint config hash mismatch; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}")
         if checkpoint.get("lastInputTimestamp") and partition_rows and partition_rows[0].get("timestamp") <= checkpoint["lastInputTimestamp"]:
@@ -578,6 +611,8 @@ def scan_state_machine(
                 for row in (window_rows if compiled.requires_unbounded_history else window_rows[-compiled.required_lookback:] if compiled.required_lookback else [])
             ],
         }
+        if clock_scope is not None:
+            output_checkpoints[partition_key]["marketClockScope"] = clock_scope
         if use_prefix:
             output_checkpoints[partition_key]["windowPrefixStates"] = _encode_history_value(prefix_states)
     return StateMachineScanResult(all_rows, output_checkpoints, traces, compiled.required_lookback)
