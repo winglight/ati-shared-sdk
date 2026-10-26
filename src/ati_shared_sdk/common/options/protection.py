@@ -77,10 +77,13 @@ class ProtectionGroupEvidence(EvidenceModel):
     progress_reasons: list[Identifier]
     dispatch_attempted: bool = False
     reprice_request: OptionReplaceRequest | None = None
+    rejection_reason: str | None = Field(default=None, max_length=4096)
 
     @model_serializer(mode="wrap")
     def preserve_earlier_wire(self, handler):
         wire = handler(self)
+        if self.rejection_reason is None:
+            wire.pop('rejection_reason', None)
         if self.reprice_request is None:
             wire.pop("reprice_request", None)
         if not self.dispatch_attempted:

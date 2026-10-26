@@ -68,7 +68,6 @@ def _assess_preparation(request, account, calendar, policy, capabilities, *, now
     family=structure_family([leg.model_dump(mode='json') for leg in spec.legs])
     require(utc_datetime(native.observed_at)<=now<utc_datetime(native.expires_at),
         'CAPABILITY_EXPIRED','Native route metadata must be current.')
-    require(account.capabilities.permits_structure(family),'ACCOUNT_PERMISSION_DENIED','This account does not permit the structure.')
     shapes=[s for s in native.shapes if s.structure==family and s.route=='NATIVE'
         and execution_status_available(s.capability.status,target) and s.net_tick is not None
         and len(spec.legs)<=s.max_legs and all(abs(leg.ratio)<=s.max_ratio for leg in spec.legs)

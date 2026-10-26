@@ -62,6 +62,19 @@ def test_snapshot_roundtrip_and_independent_freshness_bounds(pair):
     assert not observed.permits_structure('LONG_CALL') and not observed.trading_permission_available
 
 
+@pytest.mark.parametrize('status', ['DENIED', 'UNKNOWN'])
+def test_broker_permission_metadata_never_blocks_account_evidence(pair, status):
+    wire = snapshot(pair)
+    wire['capabilities'].update(approval_status=status, permitted_structures=[], trading_entitlement=status,
+        readiness_reasons=['OPTIONS_APPROVAL_'+status, 'TRADING_ENTITLEMENT_'+status, 'ACCOUNT_PERMISSION_DENIED',
+            'IB_ACCOUNT_NOT_READY', 'IB_CONNECTION_READ_ONLY'])
+    rehash(wire, reconcile_account(*pair).checkpoint)
+    result = AccountEvidenceSnapshot.model_validate(wire)
+    assert result.complete
+    assert result.require_fresh(utc_datetime(result.recorded_at)) is result
+    assert result.capabilities.approval_status == status
+
+
 def test_closed_archive_context_retains_financial_proof_without_reauthorizing_entry(pair):
     wire=snapshot(pair)
     wire['capabilities']['readiness_reasons']=['NEW_ADMISSION_POLICY_REQUIRED']
@@ -98,7 +111,7 @@ def test_archive_keeps_legacy_quality_notes_without_reclassifying_admission(pair
 
 
 @pytest.mark.parametrize("field,changed", [
-    ("approval_status", "DENIED"), ("trading_entitlement", "DENIED"), ("bp_semantics", "OPTIONS_BUYING_POWER"),
+    ("bp_semantics", "OPTIONS_BUYING_POWER"),
     ("readiness_reasons", ["BROKER_MAINTENANCE"]), ("valid_until", "2026-10-05T13:59:59Z"),
 ])
 def test_correct_digest_cannot_hide_permission_or_freshness_denial(pair, field, changed):

@@ -55,6 +55,12 @@ def test_preparation_checks_fixed_cash_without_claiming_quotes_or_greeks(golden)
     assert all(key not in metrics.model_dump() for key in ('reservation_id','entry_authorization','market'))
 
 
+def test_broker_structure_approval_is_not_a_preparation_gate(golden):
+    values=inputs(golden)
+    values[1].capabilities.permits_structure=lambda _:False
+    assert assess(values).required_cash
+
+
 @pytest.mark.parametrize('change,code',[
     ('entry','PLAN_PREPARATION_SCOPE_INVALID'),('fees','FEE_ESTIMATE_UNAVAILABLE'),
     ('cash','ACCOUNT_BP_EXCEEDED'),('risk','PLAN_RISK_LIMIT_EXCEEDED'),
