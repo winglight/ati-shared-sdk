@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 import json
 import os
 import platform
@@ -1254,7 +1255,11 @@ class LocalLicenseManager:
         )
 
     def snapshot(self) -> dict[str, Any]:
-        state = self.load_state()
+        return self._snapshot_from_state(self.load_state())
+
+    @staticmethod
+    def _snapshot_from_state(state: dict[str, Any]) -> dict[str, Any]:
+        state = deepcopy(state)
         state.pop("install_secret", None)
         state["onboarding_reason"] = _license_onboarding_reason(state)
         cloud_authorization = dict(state.get("cloud_authorization") or {})
@@ -1269,12 +1274,25 @@ class LocalLicenseManager:
         return state
 
     def cloud_authorization_context(self) -> dict[str, Any]:
+        return self._cloud_context_from_state(self.load_state())
+
+    def delegated_authorization_context(self) -> dict[str, Any]:
+        """Capture identity and forwarding credentials from ONE state revision.
+
+        Delegated clients must not fall back to an unrelated environment cookie.
+        Returned context is sensitive and must remain server-side, never logged.
+        """
         state = self.load_state()
+        return {'snapshot': self._snapshot_from_state(state),
+                'context': self._cloud_context_from_state(state, allow_default_session=False)}
+
+    @staticmethod
+    def _cloud_context_from_state(state: dict[str, Any], *, allow_default_session: bool = True) -> dict[str, Any]:
         authorization = state.get("cloud_authorization")
         cloud_authorization = authorization if isinstance(authorization, Mapping) else {}
         gateway_url = default_cloud_gateway_url()
         session_token = str(
-            cloud_authorization.get("session_token") or default_cloud_session_token()
+            cloud_authorization.get("session_token") or (default_cloud_session_token() if allow_default_session else '')
         ).strip()
         runtime_access_token = _usable_runtime_access_token(cloud_authorization)
         headers: dict[str, str] = {}
