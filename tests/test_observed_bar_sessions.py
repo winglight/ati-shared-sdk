@@ -70,3 +70,45 @@ def test_zero_or_existing_offset_has_same_actual_flat_clock(offset):
     selected = historical_session_liquidation(rows, bar, "5m", datetime(2025,11,2,7,tzinfo=UTC),
         symbol="MES", force_close_before_close_minutes=offset, deadline_bar_open=True)
     assert selected["timestamp"] == bar["timestamp"] and selected["price"] == 105.
+
+
+
+def default_request():
+    r=request();r.market_data_source_bindings={}
+    r.worker_context.update({k:'offline-fixture' for k in ('__cloudTenantId__','__cloudUserId__',
+      '__cloudStudyId__','__cloudStudyEvaluationId__','__cloudStudyAttemptId__','__cloudStudyDataPolicyApprovalRef__')})
+    return r
+
+
+def test_owned_default_market_service_policy_does_not_require_auxiliary_registry():
+    r=default_request()
+    assert policy_for_request(r)==POLICY
+    assert r.market_data_source_bindings=={}
+
+
+@pytest.mark.parametrize('key',['__cloudTenantId__','__cloudUserId__','__cloudStudyId__',
+  '__cloudStudyEvaluationId__','__cloudStudyAttemptId__','__cloudStudyDataPolicyApprovalRef__'])
+def test_default_route_requires_complete_internal_study_identity(key):
+    r=default_request();r.worker_context.pop(key)
+    with pytest.raises(ValueError):policy_for_request(r)
+
+
+@pytest.mark.parametrize('source',['uploaded_dataset','inline',None,'unknown'])
+def test_default_observed_route_does_not_admit_non_market_sources(source):
+    r=default_request();r.data_source.type=source
+    with pytest.raises(ValueError):policy_for_request(r)
+
+
+@pytest.mark.parametrize('bindings',[None,[],False,'',42])
+def test_malformed_source_contract_cannot_select_default(bindings):
+    r=default_request();r.market_data_source_bindings=bindings
+    with pytest.raises(ValueError):policy_for_request(r)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manifest',[{}, {'sourceDatasetVersions':{'MES|5m':'v'}},
+    {'sourceManifestHashes':{'MES|5m':'h'}}])
+async def test_default_binding_still_requires_real_prepared_source_identity(manifest):
+    from ati_shared_sdk.common.market_data.observed_bar_sessions import bind_prepared
+    r=default_request();r.symbols=['MES'];r.timeframe='5m'
+    with pytest.raises(ValueError,match='primary_source_missing'):
+        await bind_prepared(r,manifest,None,params=[])
