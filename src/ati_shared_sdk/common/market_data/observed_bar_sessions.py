@@ -40,9 +40,21 @@ def policy_for_request(request):
         source = getattr(request, "dataSource", None)
     complete = source.get("requireCompleteCoverage") if isinstance(source, Mapping) else getattr(source, "require_complete_coverage", None)
     bindings = getattr(request, "market_data_source_bindings", None)
+    source_type = source.get("type") if isinstance(source, Mapping) else getattr(source, "type", None)
+    # Cloud owns admission/grant validation and atomic Study registration. These
+    # internal fields describe that persisted request, not a caller credential.
+    # Default-provider reads have no registry binding; physical source identities
+    # are still mandatory in bind_prepared/validate_prepared below.
+    default_owned = (isinstance(bindings, Mapping) and not bindings
+        and source_type == "market_data_service"
+        and all(isinstance(context.get(key), str) and context[key].strip() for key in (
+            "__cloudTenantId__", "__cloudUserId__", "__cloudStudyId__",
+            "__cloudStudyEvaluationId__", "__cloudStudyAttemptId__",
+            "__cloudStudyDataPolicyApprovalRef__")))
     if not (isinstance(context.get("__cloudStudyOperationId__"), str)
             and context["__cloudStudyOperationId__"].strip()
-            and complete is False and isinstance(bindings, Mapping) and bindings):
+            and complete is False and isinstance(bindings, Mapping)
+            and (bool(bindings) or default_owned)):
         raise ValueError("observed_bar_days_requires_owned_study_pinned_source_and_missing_bar_option")
     if (not isinstance(policy, Mapping) or set(policy) != {"schemaVersion", "timezone", "flatTime"}
             or policy.get("schemaVersion") != POLICY_VERSION
