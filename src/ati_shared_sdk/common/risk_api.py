@@ -605,6 +605,11 @@ class GlobalRiskHaltClearResponse(BaseModel):
     cleared: bool
     legacyCleared: StrictBool | None = None
     currentAccountRiskStillApplies: StrictBool | None = None
+    resetScopeHash: str | None = None
+    targetChanged: StrictBool | None = None
+    resetRequestId: str | None = None
+    replayed: StrictBool | None = None
+    haltStateHash: str | None = None
     requiresLegacyAcknowledgement: StrictBool | None = None
 
 
@@ -660,6 +665,7 @@ class GlobalRiskHaltDiagnosticsResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     riskIdentity: AccountRiskIdentityDiagnostics | None = None
+    haltStateHash: str | None = None
     broker_account_id: str | None = None
     settings_status: str | None = None
     evaluation_status: str | None = None
@@ -1109,8 +1115,17 @@ class RiskServiceClient:
         payload = await self._request("GET", "/risk/global-status", params={"broker_account_id": broker_account_id})
         return GlobalRiskStatusResponse.model_validate(payload or {})
 
-    async def clear_global_halt(self, broker_account_id: str) -> GlobalRiskHaltClearResponse:
-        payload = await self._request("POST", "/risk/global-halt/clear", params={"broker_account_id": broker_account_id})
+    async def clear_global_halt(self, broker_account_id: str, *, expected_scope_hash: str | None = None,
+                                reset_request_id: str | None = None, expected_halt_state_hash: str | None = None) -> GlobalRiskHaltClearResponse:
+        params = {"broker_account_id": broker_account_id}
+        if expected_scope_hash is not None:
+            params["expected_scope_hash"] = expected_scope_hash
+        if reset_request_id is not None:
+            params["reset_request_id"] = reset_request_id
+        if expected_halt_state_hash is not None:
+            params["expected_halt_state_hash"] = expected_halt_state_hash
+        # An unknown response must not silently clear a later, genuine risk event.
+        payload = await self._request("POST", "/risk/global-halt/clear", params=params, retry_attempts=0)
         return GlobalRiskHaltClearResponse.model_validate(payload or {"cleared": False})
 
     async def acknowledge_legacy_global_halt(
@@ -1424,3 +1439,4 @@ class RiskServiceClient:
                 normalised_rules[str(key)] = entry
             result["rules"] = normalised_rules
         return result
+
