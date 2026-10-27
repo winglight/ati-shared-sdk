@@ -31,6 +31,7 @@ class StateMachineFeatureWarmup:
     previous_rows: dict[str, Any] = field(default_factory=dict)
     unprimed_nodes: list[str] = field(default_factory=list)
     no_history_nodes: list[str] = field(default_factory=list)
+    computation_replay_states: dict[str, Any] = field(default_factory=dict)
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -112,7 +113,19 @@ def _warmup_plan(workflow, boundary_node_ids):
     """Find the market-only boundary and state-machine closure without execution."""
     nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
     machines = {key for key, node in nodes.items() if node.type == "feature.state_machine"}
-    incoming = {key: [e for e in workflow.edges if str(e.to_node_id) == key] for key in machines}
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
+    from ati_shared_sdk.common.workflow_runtime.computation_replay import supports_computation_replay
+    transforms = set()
+    for key, node in nodes.items():
+        if node.type != "feature.computation_transform":
+            continue
+        try:
+            if supports_computation_replay(compile_runtime_computation_plan(node.config)):
+                transforms.add(key)
+        except (ValueError, TypeError, KeyError):
+            continue  # Unsupported dependencies remain explicitly unprimed.
+    candidates = machines | transforms
+    incoming = {key: [e for e in workflow.edges if str(e.to_node_id) == key] for key in candidates}
     # An injected output cannot hide a position/control-dependent ancestor.
     prefix_ids: set[str] = set()
     while True:
@@ -129,7 +142,7 @@ def _warmup_plan(workflow, boundary_node_ids):
     eligible: set[str] = set()
     while True:
         added = {
-            key for key in machines - eligible
+            key for key in candidates - eligible - boundary
             # This implicit dependency has no graph edge. Native owner context
             # exists only during scored per-bar replay, never market-only warmup.
             if nodes[key].config.get("executionPositionContext") is None
@@ -141,6 +154,26 @@ def _warmup_plan(workflow, boundary_node_ids):
         if not added:
             break
         eligible.update(added)
+    # A market-only machine behind an unsupported transform must not silently
+    # start cold while its upstream machine is reported as primed. Position or
+    # control dependencies remain deliberately outside this structural proof.
+    structural = set(eligible)
+    structural_candidates = machines | {key for key, node in nodes.items()
+                                        if node.type == "feature.computation_transform"}
+    while True:
+        added = {key for key in structural_candidates - structural - boundary
+                 if nodes[key].config.get("executionPositionContext") is None
+                 and any(str(e.to_node_id) == key for e in workflow.edges)
+                 and all(str(e.from_node_id) in boundary | structural and getattr(e, "when", None) is None
+                         for e in workflow.edges if str(e.to_node_id) == key)}
+        if not added:
+            break
+        structural.update(added)
+    if structural - eligible:
+        raise ValueError("State-machine warmup requires native computation replay for mixed dependencies")
+    # Keep every proven market-only transform, including tails feeding a
+    # decision or a position-owned machine. Those consumers are not warmed,
+    # but their market inputs still require the same canonical kernel prefix.
     required_boundaries = {
         str(e.from_node_id) for key in eligible for e in incoming[key]
         if str(e.from_node_id) in boundary
@@ -160,6 +193,8 @@ def _can_page_boundary(nodes, incoming, eligible, output):
         return False
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
     for key in eligible:
+        if nodes[key].type != "feature.state_machine":
+            continue
         try:
             program = compile_runtime_state_machine_program(nodes[key].config)
         except (ValueError, TypeError, KeyError):
@@ -167,6 +202,8 @@ def _can_page_boundary(nodes, incoming, eligible, output):
         if program.requires_unbounded_history or program.windows.requires_full_history:
             return False
     partitions, last = {}, None
+    has_transforms = any(nodes[key].type == "feature.computation_transform" for key in eligible)
+    transform_partition = None
     for row in rows:
         if not isinstance(row, Mapping):
             return False
@@ -174,7 +211,14 @@ def _can_page_boundary(nodes, incoming, eligible, output):
         if last is not None and stamp <= last:
             return False  # The original kernel owns sorting/duplicate rejection.
         last = stamp
+        if has_transforms:
+            current_partition = (row.get("symbol"), row.get("timeframe"))
+            if not current_partition[0] or (transform_partition is not None and current_partition != transform_partition):
+                return False
+            transform_partition = current_partition
         for key in eligible:
+            if nodes[key].type != "feature.state_machine":
+                continue
             fields = nodes[key].config.get("partitionBy") or ["symbol"]
             if any(field not in row for field in fields):
                 return False
@@ -224,9 +268,13 @@ def _row_page(output, rows):
 
 async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key, output, before, variables,
                        initial_state=None):
+    machines = {key for key in eligible if nodes[key].type == "feature.state_machine"}
+    transforms = eligible - machines
     if initial_state is not None:
         checkpoint_nodes = set(initial_state.checkpoints)
-        if ((checkpoint_nodes and checkpoint_nodes != eligible)
+        computation_nodes = set(initial_state.computation_replay_states)
+        initialized = bool(checkpoint_nodes or computation_nodes)
+        if ((initialized and (checkpoint_nodes != machines or computation_nodes != transforms))
                 or set(initial_state.previous_rows) != checkpoint_nodes):
             raise ValueError("State-machine warmup initial state must contain the complete eligible closure")
     result = copy.deepcopy(initial_state) if initial_state is not None else StateMachineFeatureWarmup()
@@ -240,8 +288,13 @@ async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key
         runtime_variables.pop(key, None)
     data = output.get("data") if isinstance(output.get("data"), Mapping) else output
     rows = data.get("featureRows", data.get("bars", []))
+    if initial_state is not None and rows:
+        for key in transforms:
+            prior = initial_state.computation_replay_states.get(key, {}).get("previous_source_rows", [])
+            if prior and any(prior[-1].get(field) != rows[0].get(field) for field in ("symbol", "timeframe")):
+                raise ValueError("State-machine warmup initial state requires a single matching partition")
     if initial_state is not None and initial_state.checkpoints:
-        for key in eligible:
+        for key in machines:
             saved = initial_state.checkpoints[key]
             if not isinstance(saved, Mapping) or len(saved) != 1:
                 raise ValueError("State-machine warmup initial state requires a single matching partition")
@@ -258,23 +311,26 @@ async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key
             "__statefulIncrementalReplay__": True, "stateMachineCheckpoints": result.checkpoints,
             "stateMachinePreviousRows": result.previous_rows},
             precomputed_node_outputs={boundary_key: page}, validate_workflow=False,
-            emit_events=False, trusted_internal_replay=True)
+            emit_events=False, trusted_internal_replay=True,
+            computation_replay_states=result.computation_replay_states if transforms else None)
         if run.status != "completed":
             raise ValueError(f"State-machine feature warmup failed: {run.error or run.status}")
         advanced = set()
         for node_run in run.node_runs:
             key = str(node_run.node_id)
-            if key in eligible and str(node_run.status) == "completed":
+            if key in machines and str(node_run.status) == "completed":
                 output_page = node_run.output
                 result.checkpoints[key] = copy.deepcopy(output_page["artifacts"]["stateMachineCheckpoints"])
                 result.previous_rows[key] = dict(output_page["data"]["latest"])
                 advanced.add(key)
-        if advanced != eligible:
+        if advanced != machines or set(result.computation_replay_states) != transforms:
             raise ValueError("State-machine feature warmup omitted a required checkpoint")
         # The next page needs only native checkpoints and the final emitted row.
         # Release every full intermediate node output before opening that page.
-        del run, node_run, output_page, page
-    result.no_history_nodes = sorted(eligible - set(result.checkpoints))
+        del run, node_run, page
+        if advanced:
+            del output_page
+    result.no_history_nodes = sorted(machines - set(result.checkpoints))
     return result
 
 
@@ -290,8 +346,9 @@ async def prime_state_machine_features(
     """Return canonical checkpoints for the safe market-feature-only closure.
 
     No source, router, decision, risk, exit or execution node is executed. The
-    existing precompute boundary is injected, and only feature.state_machine
-    nodes run. Unsupported dependencies are reported, rather than evaluated
+    existing precompute boundary is injected. Market-only state machines and
+    their proven native-checkpoint computation transforms run. Unsupported
+    dependencies are reported, rather than evaluated
     against an invented historical position. An explicit initial_state may
     continue a proven finite single-boundary warmup over separately computed
     prefix pages. It is never mutated, and unsupported continuation fails closed
@@ -320,6 +377,10 @@ async def prime_state_machine_features(
                 precomputed_node_outputs[key], before, variables, initial_state)
             primed.unprimed_nodes = result.unprimed_nodes
             return primed
+    if eligible - machines:
+        # Do not batch-prime transforms without a proven continuation state:
+        # that would cold-start recursive kernels on the first scored suffix.
+        raise ValueError("Mixed computation warmup requires a pageable single-boundary closure")
     if initial_state is not None:
         raise ValueError("State-machine warmup initial state requires a pageable single-boundary closure")
     cropped = {
