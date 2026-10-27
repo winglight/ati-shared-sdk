@@ -142,7 +142,17 @@ class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
         self.state.report_bars.clear()
         self.state.markers.clear()
 
-    async def run(self, batches, *, total_bars=None):
+    def _validate_context_bar_clock(self, bar, step):
+        stamp = bar['timestamp']
+        if bar.get('start') is not None and self._coerce_timestamp(bar['start']) != stamp:
+            raise ValueError('bar_start_mismatch')
+        if bar.get('end') is not None and self._coerce_timestamp(bar['end']) != stamp + step:
+            raise ValueError('bar_end_mismatch')
+        for field in ('availableAt', 'available_at', 'eventTime', 'revisionAvailableAt', 'revision_available_at'):
+            if bar.get(field) is not None and self._coerce_timestamp(bar[field]) > stamp + step:
+                raise ValueError('bar_not_causally_available')
+
+    async def run(self, batches, *, total_bars=None, unscored_context=None):
         self._declared_total_bars = total_bars
         iterator=iter(batches)
         previous=None
@@ -150,6 +160,20 @@ class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
         observed=0
         ee=resolve_historical_exit(self.workflow)
         prefix=[]
+        requirements = None
+        if unscored_context is not None:
+            from .prepared import _bars, history_requirements
+            from ..history_requirements import HistoryCoveragePlanner
+            from datetime import timedelta
+            prefix = _bars(unscored_context)
+            step = timedelta(seconds=self._timeframe_seconds(self.request.timeframe))
+            for bar in prefix:
+                self._validate_context_bar_clock(bar, step)
+                if (bar['timestamp'] + step > self.request.start_time
+                        or bar.get('symbol') != self.request.symbols[0]
+                        or bar.get('timeframe') != self.request.timeframe):
+                    raise ValueError('invalid_unscored_context_identity_or_window')
+            requirements = history_requirements(self.workflow)
         period=max(extract_ee_atr_period(ee),1)+1
         try:
             page=next(iterator,None)
@@ -168,13 +192,30 @@ class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
                     bar['timestamp']=stamp
                     normalized.append(bar)
                     previous=stamp
-                rows=ExecutionBars(normalized,history_context=prefix+normalized)
+                if requirements is not None:
+                    normalized = _bars(normalized)
+                    for bar in normalized:
+                        self._validate_context_bar_clock(bar, step)
+                    if any(bar.get('symbol') != self.request.symbols[0] or bar.get('timeframe') != self.request.timeframe for bar in normalized):
+                        raise ValueError('scored_bar_identity_mismatch')
+                context = prefix + normalized
+                if requirements is not None:
+                    if not observed and extract_ee_atr_period(ee) > 0 and len(prefix) < extract_ee_atr_period(ee) + 1:
+                        raise ValueError('insufficient_ee_warmup')
+                    for requirement in requirements.values():
+                        coverage = HistoryCoveragePlanner().first_evaluation(context, requirement, normalized[0]['timestamp'])
+                        if not coverage.ready:
+                            raise ValueError('insufficient_causal_warmup')
+                rows=ExecutionBars(normalized,history_context=context)
                 market=SimpleNamespace(primary_symbol=self.request.symbols[0],primary_timeframe=self.request.timeframe,
-                    primary_bars=rows,bars_by_subscription={},bars_by_key={},subscriptions=[])
+                    primary_bars=rows,
+                    bars_by_subscription={key: context for key in requirements or {}}, bars_by_key={},
+                    subscriptions=[SimpleNamespace(node_id=key, symbol=self.request.symbols[0], timeframe=self.request.timeframe)
+                                   for key in requirements or {}])
                 session=await replay_history_batch(self,self.run_id,self.workflow,market,ee,session,
                     policies=self._historical_policies,total_bars=total_bars,final_chunk=following is None)
                 observed+=len(page)
-                prefix=(prefix+normalized)[-period:]
+                prefix = context if requirements is not None else context[-period:]
                 page=following
             if not observed or (total_bars is not None and observed!=total_bars):
                 raise ValueError('replay_population_incomplete')
