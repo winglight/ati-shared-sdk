@@ -114,6 +114,13 @@ async def replay_history_batch(
     request = state.request
     bars = market_data.primary_bars
     risk_spec = self._effective_risk_spec(workflow, request)
+    source_entry_limit = getattr(request.execution, "strategyEntryCountLimit", None)
+    risk_entry_limit = daily_entry_limit(risk_spec)
+    active_entry_limits = [value for value in (risk_entry_limit,
+        source_entry_limit.maxFilledEntriesPerTradingDay if source_entry_limit is not None else 0) if value > 0]
+    entry_count_limit = min(active_entry_limits, default=0)
+    def entry_day_timezone(symbol):
+        return source_entry_limit.timezone if source_entry_limit is not None else trading_timezone(request.execution, symbol)
     observer = getattr(self, "_historical_observer", None)
     if session is None:
         state.trades.clear()
@@ -502,6 +509,7 @@ async def replay_history_batch(
                     bar,
                     bar_index=session.processed_bars + index,
                     risk_decisions=pending_risk,
+                    entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
                 )
                 if (
                     lifecycle_event is not None
@@ -547,7 +555,7 @@ async def replay_history_batch(
                         position.entry_order["executionFeedbackRef"] = feedback_ref
                     if position is not None and position.quantity > 0:
                         budget = session.filled_entry_budget
-                        budget.timezone_name = trading_timezone(request.execution, position.symbol)
+                        budget.timezone_name = entry_day_timezone(position.symbol)
                         budget.record_fill(
                             pending_order.order_id, position.entry_time, quantity=position.quantity
                         )
@@ -955,6 +963,15 @@ async def replay_history_batch(
             and not session.account_rule_state.session_locked
         )
         for signal in entry_candidates:
+            source_count_allows_entry = True
+            source_count_time = current_time
+            if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal):
+                source_count_time = (source_entry_limit.next_open_time(signal, current_time)
+                    if request.execution.fill_model.type == "next_bar_open"
+                    else self._bar_close_timestamp(bar, request.timeframe))
+                session.filled_entry_budget.timezone_name = source_entry_limit.timezone
+                source_count_allows_entry = session.filled_entry_budget.has_capacity(
+                    source_count_time, limit=source_entry_limit.maxFilledEntriesPerTradingDay)
             if signal is not None and self._is_entry_signal(signal):
                 emit_trace('OPPORTUNITY', timestamp=self._bar_close_timestamp(bar, request.timeframe),
                     source_key=trace_source_key(signal), positionOpen=position is not None,
@@ -967,6 +984,7 @@ async def replay_history_batch(
                 and pending_order is None
                 and pending_exit_order is None
                 and account_rules_allow_entry
+                and source_count_allows_entry
                 and session_policy.entry_time(
                     request.execution,
                     current_time,
@@ -1001,6 +1019,8 @@ async def replay_history_batch(
                     reason = "pending_order"
                 elif not account_rules_allow_entry:
                     reason = "account_risk_locked"
+                elif not source_count_allows_entry:
+                    reason = "strategy_filled_entry_count_limit"
                 elif session_policy.entry_time(request.execution, current_time, request.timeframe,
                         at_close=True, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
                     reason = "session_entry_blocked"
@@ -1011,6 +1031,10 @@ async def replay_history_batch(
                     reason = "risk_blocked"
                 observer.entry_gate(signal, allowed=can_enter, reason=reason, position=position,
                     pending=pending_order, event_time=self._bar_close_timestamp(bar, request.timeframe))
+            if (not source_count_allows_entry and signal is not None and self._is_entry_signal(signal)):
+                emit_trace('STRATEGY_ENTRY_LIMIT', timestamp=current_time, source_key=trace_source_key(signal),
+                    reason="strategy_filled_entry_count_limit",
+                    maxFilledEntriesPerTradingDay=source_entry_limit.maxFilledEntriesPerTradingDay)
             admit = getattr(self, "_admit_historical_entry", None)
             if can_enter and (admit is None or await admit(signal, bar, session)):
                 if session.execution_feedback is not None:
@@ -1021,12 +1045,13 @@ async def replay_history_batch(
                     order_spec=entry_order_spec,
                     bar_index=session.processed_bars + index,
                     timestamp=current_time,
+                    entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
                 )
                 if pending_order is not None:
                     budget = session.filled_entry_budget
-                    budget.timezone_name = trading_timezone(request.execution, pending_order.symbol)
+                    budget.timezone_name = entry_day_timezone(pending_order.symbol)
                     if budget.reserve(
-                        pending_order.order_id, current_time, limit=daily_entry_limit(risk_spec)
+                        pending_order.order_id, source_count_time, limit=entry_count_limit
                     ):
                         emit_trace('ORDER', timestamp=current_time, source_key=trace_source_key(signal),
                             orderId=pending_order.order_id, state='SUBMITTED', quantity=pending_order.quantity)
@@ -1087,7 +1112,7 @@ async def replay_history_batch(
                             position.entry_order["executionFeedbackRef"] = feedback_ref
                         if position is not None and position is not previous_position and position.quantity > 0:
                             budget = session.filled_entry_budget
-                            budget.timezone_name = trading_timezone(request.execution, position.symbol)
+                            budget.timezone_name = entry_day_timezone(position.symbol)
                             budget.record_fill(
                                 pending_order.order_id, position.entry_time, quantity=position.quantity
                             )

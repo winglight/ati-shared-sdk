@@ -6,6 +6,7 @@ The optional Strategy Risk rule uses separately selected session evidence.
 from datetime import datetime, timedelta
 from typing import Any, Mapping
 
+from ati_shared_sdk.common.strategy_execution import StrategySessionClose
 from ati_shared_sdk.common.session_risk import (
     ExchangeSession, SessionCalendar, SessionPolicyError, historical_session_liquidation,
     no_overnight_rule_params, session_entry_time, session_utc,
@@ -50,6 +51,10 @@ def _policies(execution: Any, *, symbol: str | None = None, liquidation_only: bo
     limits = _limits(execution)
     if limits.get("overnightAllowed") is False or (not liquidation_only and limits.get("rthOnly") is True):
         yield _calendar(execution, symbol=symbol), {}, "research.frozen.overnight"
+    source_close = getattr(execution, "strategySessionClose", None)
+    if source_close is not None:
+        source_close = StrategySessionClose.model_validate(source_close)
+        yield _calendar(execution, strategy=True, symbol=symbol), source_close.model_dump(), "strategy.session_close"
     params = getattr(execution, "_no_overnight_params", None)
     if params is not None:
         yield _calendar(execution, strategy=True, symbol=symbol), params, "no_overnight_positions"

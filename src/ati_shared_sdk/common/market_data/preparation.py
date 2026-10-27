@@ -152,9 +152,13 @@ def _request_no_overnight_params(request: Any) -> list[dict[str, Any]]:
     """Match native risk switches without requiring calendars for legacy requests."""
     from ati_shared_sdk.common.session_risk import no_overnight_rule_params
 
+    from ati_shared_sdk.common.strategy_execution import StrategySessionClose
+    close = getattr(getattr(request, "execution", None), "strategySessionClose", None)
+    source_params = ([StrategySessionClose.model_validate(close).model_dump()]
+                     if close is not None else [])
     risk = getattr(request, "risk", None)
     if risk is not None and not getattr(risk, "enabled", False):
-        return []
+        return source_params
     workflow = getattr(request, "workflow_snapshot", None)
     runtime = getattr(workflow, "runtime_specs", None)
     specs = [getattr(runtime, "risk_spec", None)]
@@ -179,7 +183,7 @@ def _request_no_overnight_params(request: Any) -> list[dict[str, Any]]:
             patch = overrides.get("riskSpec") if isinstance(overrides, Mapping) else None
             if isinstance(patch, Mapping):
                 specs.append(merged(base, patch))
-    return [params for spec in specs if isinstance(spec, Mapping)
+    return source_params + [params for spec in specs if isinstance(spec, Mapping)
             if (params := no_overnight_rule_params(spec)) is not None]
 
 

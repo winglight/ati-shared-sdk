@@ -10,6 +10,7 @@ import math
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 from zoneinfo import ZoneInfo
+from ati_shared_sdk.common.strategy_execution import StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 
 class StudioBacktestSlippageModel(BaseModel):
@@ -42,12 +43,16 @@ class ResearchObservedBarPolicy(BaseModel):
 class StudioBacktestExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     researchObservedBarPolicy: ResearchObservedBarPolicy | None = None
+    strategyEntryPriceBounds: StrategyEntryPriceBounds | None = None
+    strategySessionClose: StrategySessionClose | None = None
+    strategyEntryCountLimit: StrategyEntryCountLimit | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        if self.researchObservedBarPolicy is None:
-            result.pop("researchObservedBarPolicy", None)
+        for key in ("researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit"):
+            if getattr(self, key) is None:
+                result.pop(key, None)
         return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(
@@ -81,6 +86,12 @@ class StudioBacktestExecutionConfig(BaseModel):
         default=0, ge=0, alias="maxHoldingBars",
         description="Maximum number of complete primary bars to hold; 0 disables the task holding limit.",
     )
+
+    @model_validator(mode="after")
+    def validate_strategy_entry_fill(self):
+        if self.strategyEntryPriceBounds is not None and self.fill_model.type != "next_bar_open":
+            raise ValueError("strategy entry price bounds require next_bar_open")
+        return self
 
     def migrate_holding_limit(self, timeframe: str) -> None:
         """Read legacy minute requests, but persist only the canonical bar count."""
