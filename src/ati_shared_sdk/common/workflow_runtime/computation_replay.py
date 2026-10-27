@@ -31,13 +31,16 @@ def formula_replay_history(tree: ast.AST) -> int:
 
 def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
     feature_input = plan.source_version == "computation_transform.v1"
+    available_features: set[str] = set()
     for item in plan.computations:
         if item.condition.condition_type != "always":
             return False
         if item.kind == "indicator":
             if (item.implementation_name not in _NATIVE_KERNELS
                     or item.implementation_version != "1.0.0"
-                    or any(not ref.startswith("source." if feature_input else "bar.")
+                    or any(not (ref.startswith("source." if feature_input else "bar.")
+                                 or (feature_input and ref.startswith("feature.")
+                                     and ref.split(".", 1)[1] in available_features))
                            for port in item.inputs.values() for ref in port.refs)):
                 return False
             if item.implementation_name == "atr" and item.inputs["timestamp"].refs != ("bar.timestamp",):
@@ -56,6 +59,7 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
                     ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
                 if any(not isinstance(part, syntax) for part in ast.walk(item.formula_tree)):
                     return False
+                available_features.update(item.outputs.values())
                 continue
             # Fixed raw-bar windows use the executor's compiled history suffix.
             # Session aggregates, nested windows and dynamic history remain on
@@ -90,6 +94,7 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
                 return False
         else:
             return False
+        available_features.update(item.outputs.values())
     return True
 
 

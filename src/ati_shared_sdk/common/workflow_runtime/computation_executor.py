@@ -28,7 +28,18 @@ class ComputationExecutor:
             "formula": self._execute_formula,
         }
 
-    def execute(
+    def execute(self, plan, rows, *, variables, node_config, replay_state=None,
+                allow_context_only=False):
+        # A failed downstream kernel must not partially advance a checkpoint.
+        staged = deepcopy(replay_state) if replay_state is not None else None
+        result = self._execute(plan, rows, variables=variables, node_config=node_config,
+                               replay_state=staged, allow_context_only=allow_context_only)
+        if replay_state is not None:
+            replay_state.clear()
+            replay_state.update(staged)
+        return result
+
+    def _execute(
         self,
         plan: CompiledComputationPlan,
         rows: Sequence[Mapping[str, Any]],
@@ -36,6 +47,7 @@ class ComputationExecutor:
         variables: Mapping[str, Any],
         node_config: Mapping[str, Any],
         replay_state: dict[str, Any] | None = None,
+        allow_context_only: bool = False,
     ) -> ComputationExecutionResult:
         replay_offset = 0
         prior_rows = []
@@ -55,6 +67,13 @@ class ComputationExecutor:
             last_time = replay_state.get("last_time")
             rows = [row for row, stamp in zip(rows, times) if last_time is None or stamp > last_time]
             if not rows:
+                if allow_context_only and replay_state.get("previous_rows"):
+                    return ComputationExecutionResult(
+                        feature_rows=tuple(deepcopy(replay_state["previous_rows"])),
+                        feature_names=plan.output_aliases,
+                        required_history=plan.required_history,
+                        source_rows=tuple(deepcopy(replay_state["previous_source_rows"])),
+                    )
                 raise ValueError("computation_replay_page_not_advanced")
             if any(item.implementation_name == "atr" for item in plan.computations):
                 # Ordinary ATR infers its interval from the entire prefix.
@@ -74,6 +93,17 @@ class ComputationExecutor:
             replay_offset = len(prior_rows)
             rows = [*replay_state.get("previous_source_rows", []), *rows]
         feature_rows = _base_feature_rows(rows, variables)
+        if plan.source_version == COMPUTATION_TRANSFORM_V1:
+            # Feature transforms preserve upstream causal evidence. A later
+            # availability or an open bar cannot become closed/on-time merely
+            # because the same row passes through a mathematical projection.
+            for target, source in zip(feature_rows, rows):
+                for field in ("eventTime", "availableAt", "is_closed", "isClosed", "closed"):
+                    if field in source:
+                        target[field] = source[field]
+                closure = [source[field] for field in ("is_closed", "isClosed", "closed") if field in source]
+                if closure:
+                    target["is_closed"] = all(value is True for value in closure)
         if replay_state is not None:
             feature_rows[:replay_offset] = [deepcopy(row) for row in prior_rows]
             for index in range(replay_offset, len(feature_rows)):
@@ -101,6 +131,11 @@ class ComputationExecutor:
             clocks = context.memoize(("causal_output_clocks",), lambda: {})
             for alias in inherited_aliases:
                 quality[alias] = [dict(row.get("computationEvidence", {}).get(alias) or {"value": None, "status": "invalid", "reason": "missing_input", "reasons": ["missing_input"]}) for row in rows]
+            for index, source in enumerate(rows):
+                if source.get("availableAt") is not None:
+                    clocks[index] = [source["availableAt"]]
+        if plan.source_version == COMPUTATION_TRANSFORM_V1:
+            clocks = context.memoize(("causal_output_clocks",), lambda: {})
             for index, source in enumerate(rows):
                 if source.get("availableAt") is not None:
                     clocks[index] = [source["availableAt"]]
