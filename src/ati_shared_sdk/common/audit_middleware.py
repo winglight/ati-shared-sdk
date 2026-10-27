@@ -168,6 +168,10 @@ class AuditHTTPMiddleware:
         route = request.url.path
         caller = _derive_caller(request)
         query_params = {key: value for key, value in request.query_params.multi_items()}
+        if '/mcp/oauth' in route or '/auth/oauth' in route:
+            # OAuth requests can carry a code, state, PKCE binding or a callback
+            # query. Record route/status only, never protocol credentials.
+            query_params = {}
         status_code = 0
         body_chunks: list[bytes] = []
         body_bytes_captured = 0
