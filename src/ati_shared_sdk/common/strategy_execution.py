@@ -1,0 +1,96 @@
+"""Explicit source-strategy execution semantics, independent of account Risk.
+
+These opt-in contracts contain only an entry's frozen price references and a
+calendar cutoff or a source-required count of actually filled entries. They cannot
+express account cash, loss or leverage budgets.
+Absent contracts preserve existing requests and live Risk behavior.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any, Literal, Mapping
+from zoneinfo import ZoneInfo
+from datetime import datetime, UTC
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class StrategyEntryPriceBounds(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schemaVersion: Literal["strategy-entry-price-bounds.v1"]
+    minSignalPath: str | None = Field(default=None, pattern=r"^referenceLevels\.[A-Za-z_][A-Za-z0-9_]*$")
+    maxSignalPath: str | None = Field(default=None, pattern=r"^referenceLevels\.[A-Za-z_][A-Za-z0-9_]*$")
+
+    @model_validator(mode="after")
+    def nonempty(self):
+        if self.minSignalPath is None and self.maxSignalPath is None:
+            raise ValueError("strategy entry price bounds require at least one reference")
+        return self
+
+    def resolve(self, signal: Mapping[str, Any]) -> tuple[float | None, float | None]:
+        refs = signal.get("referenceLevels")
+        values = []
+        for path in (self.minSignalPath, self.maxSignalPath):
+            if path is None:
+                values.append(None)
+                continue
+            value = refs.get(path.split(".", 1)[1]) if isinstance(refs, Mapping) else None
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError("strategy entry price reference must be a finite number")
+            values.append(float(value))
+        lower, upper = values
+        if lower is not None and upper is not None and lower > upper:
+            raise ValueError("strategy entry minimum price exceeds maximum price")
+        return lower, upper
+
+
+class StrategySessionClose(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schemaVersion: Literal["strategy-session-close.v1"]
+    noEntryBeforeCloseMinutes: float = Field(ge=0, allow_inf_nan=False)
+    forceCloseBeforeCloseMinutes: float = Field(ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def ordered_cutoffs(self):
+        if self.noEntryBeforeCloseMinutes < self.forceCloseBeforeCloseMinutes:
+            raise ValueError("noEntryBeforeCloseMinutes must be >= forceCloseBeforeCloseMinutes")
+        return self
+
+
+class StrategyEntryCountLimit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schemaVersion: Literal["strategy-entry-count-limit.v1"]
+    maxFilledEntriesPerTradingDay: int = Field(gt=0)
+    timezone: str
+
+    @model_validator(mode="after")
+    def valid_timezone(self):
+        try:
+            ZoneInfo(self.timezone)
+        except (KeyError, ValueError) as exc:
+            raise ValueError("strategy entry count requires a valid IANA timezone") from exc
+        return self
+
+    def next_open_time(self, signal: Mapping[str, Any], created_at: Any) -> datetime:
+        # Reuse the exact next-open lifecycle contract. A signal day is not a
+        # fill day; missing clocks cannot be silently guessed across sessions.
+        from .order_lifecycle import _exact_next_open_epoch
+        epoch = _exact_next_open_epoch(signal, created_at)
+        if epoch is None:
+            raise ValueError("strategy entry count requires exact_next_open.v1 for next-open execution")
+        return datetime.fromtimestamp(epoch, tz=UTC)
+
+
+# Context/semantic registry for adapters: these are execution, never Risk rules.
+STRATEGY_EXECUTION_SEMANTICS = {
+    "strategy-entry-count-limit.v1": {"owner": "filled_entry_budget.FilledEntryBudget",
+        "countBasis": "applied_entry_order_first_fill", "scope": "source_strategy"},
+    "strategy-entry-price-bounds.v1": {
+        "priceBasis": "raw_next_open", "interval": "inclusive",
+        "referenceOwner": "pending_order.signal.referenceLevels",
+        "owner": "order_lifecycle.advance_pending_entry_order",
+    },
+    "strategy-session-close.v1": {
+        "calendar": "execution.noOvernightSessionWindows",
+        "owner": "historical_runtime.session_policy",
+    },
+}

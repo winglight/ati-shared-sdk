@@ -114,6 +114,9 @@ def overnight_equity_allowed(execution: Any, effective_risk_spec: Any = None) ->
     """Accounting must not weaken an enabled strategy/task-template day-flat rule."""
     from ati_shared_sdk.common.session_risk import no_overnight_rule_params
 
+    source_close = execution.get("strategySessionClose") if isinstance(execution, Mapping) else getattr(execution, "strategySessionClose", None)
+    if source_close is not None:
+        return False
     limits = execution.get("hardLimits") if isinstance(execution, Mapping) else getattr(execution, "hardLimits", None)
     return (isinstance(limits, Mapping) and limits.get("overnightAllowed") is True
             and no_overnight_rule_params(effective_risk_spec) is None)

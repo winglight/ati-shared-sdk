@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ from typing import Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from .workflow_timeframes import workflow_timeframe_seconds
+from .strategy_execution import StrategyEntryPriceBounds
 
 
 OrderLifecycleState = Literal[
@@ -95,6 +97,7 @@ def create_pending_entry_order(
     order_spec: Mapping[str, Any],
     bar_index: int,
     timestamp: Any,
+    entry_price_bounds: StrategyEntryPriceBounds | None = None,
 ) -> tuple[PendingEntryOrder, OrderLifecycleEvent]:
     defaults = order_spec.get("defaults") if isinstance(order_spec.get("defaults"), Mapping) else order_spec
     order_type = str(signal.get("orderType") or defaults.get("orderType") or "LMT").upper()
@@ -103,6 +106,11 @@ def create_pending_entry_order(
     limit = _number(signal.get("entryPrice") or signal.get("limitPrice") or signal.get("price"))
     if order_type == "LMT" and limit is None:
         raise ValueError("Limit entry orders require signal.entryPrice or signal.limitPrice.")
+    if entry_price_bounds is not None:
+        if order_type != "MKT":
+            raise ValueError("strategy entry price bounds require a market next-open order")
+        entry_price_bounds.resolve(signal)
+        signal = copy.deepcopy(dict(signal))
     created_at = _timestamp(timestamp)
     _exact_next_open_epoch(signal, created_at)
     pending = PendingEntryOrder(
@@ -122,6 +130,7 @@ def advance_pending_entry_order(
     *,
     bar_index: int,
     risk_decisions: Sequence[Mapping[str, Any]] = (),
+    entry_price_bounds: StrategyEntryPriceBounds | None = None,
 ) -> tuple[PendingEntryOrder, OrderLifecycleEvent | None]:
     timestamp = _timestamp(bar.get("timestamp") or bar.get("end"))
     if pending.state != "PENDING_ORDER":
@@ -165,9 +174,23 @@ def advance_pending_entry_order(
     if (pending.max_age_bars is not None and age_bars >= pending.max_age_bars) or (pending.max_age_seconds is not None and age_seconds >= pending.max_age_seconds):
         pending.state = "EXPIRED"
         return pending, _event(pending, timestamp, "order.pending.expired", "EXPIRED", "pending_order_ttl_expired", trace={"ageBars": age_bars, "ageSeconds": age_seconds})
+    if entry_price_bounds is not None:
+        # Source signal references are frozen with the pending order. Raw open
+        # is tested once; adverse slippage/structural SL remain owned by replay.
+        if pending.order_type != "MKT":
+            raise ValueError("strategy entry price bounds require a market next-open order")
+        lower, upper = entry_price_bounds.resolve(pending.signal)
+        raw_open = bar.get("open")
+        if type(raw_open) not in (int, float) or not math.isfinite(raw_open):
+            raise ValueError("strategy entry price bounds require a finite observed open")
+        if (lower is not None and raw_open < lower) or (upper is not None and raw_open > upper):
+            pending.state = "CANCELLED"
+            return pending, _event(pending, timestamp, "order.pending.cancelled", "CANCELLED",
+                "strategy_entry_price_outside_reference", trace={"price": raw_open,
+                "minimumPrice": lower, "maximumPrice": upper, "priceBasis": "raw_next_open"})
     fill_price: float | None = None
     if pending.order_type == "MKT":
-        fill_price = _number(bar.get("open") or bar.get("close"))
+        fill_price = float(bar["open"]) if entry_price_bounds is not None else _number(bar.get("open") or bar.get("close"))
     elif pending.limit_price is not None:
         low, high = _number(bar.get("low")), _number(bar.get("high"))
         if pending.side == "BUY" and low is not None and low <= pending.limit_price:

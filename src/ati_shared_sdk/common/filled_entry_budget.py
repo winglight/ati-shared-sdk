@@ -41,14 +41,21 @@ class FilledEntryBudget:
         with self._lock:
             return sum(key!=exclude_order_id for key in self._reserved)
 
+    def has_capacity(self, timestamp, *, limit, session_day=None):
+        """Read the same filled/reserved facts without consuming a reservation."""
+        day=trading_day_key(timestamp,timezone_name=self.timezone_name,session_day=session_day)
+        if day is None: raise ValueError("entry_budget_identity_or_clock_missing")
+        with self._lock:
+            used=sum(value==day for value in self._filled.values())+len(self._reserved)
+            return limit<=0 or used<limit
+
     def reserve(self, order_id, timestamp, *, limit, session_day=None):
         key=str(order_id or "").strip()
         day=trading_day_key(timestamp,timezone_name=self.timezone_name,session_day=session_day)
         if not key or day is None: raise ValueError("entry_budget_identity_or_clock_missing")
         with self._lock:
             if key in self._filled or key in self._reserved: return True
-            used=sum(value==day for value in self._filled.values())+len(self._reserved)
-            if limit>0 and used>=limit: return False
+            if not self.has_capacity(timestamp,limit=limit,session_day=session_day): return False
             self._reserved[key]=day
             return True
 
