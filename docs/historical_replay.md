@@ -89,3 +89,38 @@ Fixed-point take profit accepts either scalar `value` or exact, mutually exclusi
 the actual filled entry. Formula expressions now support up to 128 declared
 dependencies for multi-year calendar unions; the separate 256 AST-node and 4096
 character caps, declared names, causal history and sandbox validation still apply.
+
+## Native continuation through mixed market-feature graphs
+
+Stateful research warmup may traverse market-only state machines and supported
+`feature.computation_transform` nodes, including transforms before an
+execution-position-dependent node. The position-dependent node and its descendants
+are never evaluated with invented warmup positions. A mixed closure requires a
+proven ordered, single-boundary, single-partition source and finite state-machine
+history; unsupported mixed continuation fails closed instead of cold-seeding a
+recursive indicator at the scoring boundary.
+
+Transforms can feed a supported native indicator from an earlier computed
+`feature.*` alias (for example EMA21 to SMA4). Each kernel retains its own original
+SDK checkpoint. `StateMachineFeatureWarmup.computation_replay_states` is separate
+from state-machine checkpoints and from the static prefix checkpoint. Adapters
+must carry all three across their applicable boundaries, bind the same symbol,
+timeframe, timezone and interval, and commit a scored bar's state only after the
+whole bar completes successfully.
+
+`meta.incrementalReplayContextRows` marks already-owned context, not new bars.
+An incremental transform verifies that context against its retained source row,
+keeps the original computed context output, and marks its actual output context.
+A context-only frame is a no-op; unmarked duplicates, changed context, disorder,
+plan/source changes and missing recursive checkpoints fail closed. A short suffix
+is never substituted for the canonical EMA history.
+
+Feature transforms preserve input availability and closure flags. Warmup includes
+only rows closed and available by the scoring boundary, and never executes signal,
+risk, exit or economic nodes. This does not expand legacy raw-bar projection or
+provider point-in-time guarantees.
+
+Cloud adapters using this contract require the matching SDK capability. Updating
+Cloud sources alone is insufficient: its image's `ati_shared_sdk` named build
+context must include this SDK revision. Source changes or tests are not evidence
+that any deployed worker is running that revision.
