@@ -28,6 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+local-data = ["databento>=0.88,<1"]
 test = ["pytest>=8.0", "pytest-asyncio>=1.0"]
 
 [tool.setuptools.packages.find]
@@ -48,3 +49,4 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F"]
 ignore = ["E203", "E266", "E501"]
+
