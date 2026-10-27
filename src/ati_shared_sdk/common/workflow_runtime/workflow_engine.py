@@ -4490,8 +4490,35 @@ class StrategyStudioWorkflowEngine:
         rows = self._extract_feature_rows(inputs.get("features"))
         if not rows:
             raise RuntimeError("feature.computation_transform requires non-empty feature rows.")
+        features = inputs.get("features")
+        meta = features.get("meta", {}) if isinstance(features, Mapping) else {}
+        raw_context_rows = meta.get("incrementalReplayContextRows", 0) if isinstance(meta, Mapping) else 0
+        if type(raw_context_rows) is not int or not 0 <= raw_context_rows <= len(rows):
+            raise ValueError("computation_replay_context_metadata_invalid")
+        states = context.variables.get("__nativeComputationReplayStates__")
+        replay_state = states.setdefault(node.node_id, {}) if states is not None else None
+        output_context_rows = raw_context_rows
         try:
             plan = compile_runtime_computation_plan(node.config)
+            incremental = bool(context.variables.get("__statefulIncrementalReplay__"))
+            needs_history = any(item.kind == "indicator" or item.required_history.bar_warmup
+                                or item.required_history.has_calendar_windows for item in plan.computations)
+            if replay_state is None and needs_history and (incremental or raw_context_rows):
+                # A two-row suffix cannot seed an EMA, even if its envelope is valid.
+                raise ValueError("computation_incremental_checkpoint_required")
+            if replay_state is not None:
+                from .computation_replay import replay_timestamp
+                output_context_rows = len(replay_state.get("previous_rows", []))
+                if incremental or raw_context_rows:
+                    last_time = replay_state.get("last_time")
+                    carried = rows[:raw_context_rows]
+                    prior = replay_state.get("previous_source_rows", [])
+                    if carried and (len(carried) > len(prior) or
+                                    carried != prior[-len(carried):]):
+                        raise ValueError("computation_replay_context_mismatch")
+                    if last_time is not None and any(replay_timestamp(row) <= last_time
+                                                     for row in rows[raw_context_rows:]):
+                        raise ValueError("computation_replay_unmarked_duplicate")
             result = ComputationExecutor().execute(
                 plan,
                 rows,
@@ -4502,8 +4529,8 @@ class StrategyStudioWorkflowEngine:
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
                 node_config=node.config,
-                replay_state=(context.variables["__nativeComputationReplayStates__"].setdefault(node.node_id, {})
-                              if "__nativeComputationReplayStates__" in context.variables else None),
+                replay_state=replay_state,
+                allow_context_only=bool(raw_context_rows == len(rows)),
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
@@ -4520,6 +4547,7 @@ class StrategyStudioWorkflowEngine:
             },
             "meta": {
                 "featureNames": sorted(latest),
+                "incrementalReplayContextRows": output_context_rows,
                 "preservedInputFields": sorted(set(rows[-1]) if rows else set()),
                 "computationPlan": {
                     "sourceVersion": plan.source_version,
@@ -5001,7 +5029,8 @@ class StrategyStudioWorkflowEngine:
                     continue
                 seen_receipts.add(id(receipt))
                 local_index = receipt.get("barIndex")
-                if type(local_index) is int and 0 <= local_index < len(feature_rows):
+                if (type(local_index) is int and 0 <= local_index < len(feature_rows)
+                        and type(feature_rows[local_index].get("barIndex")) is int):
                     receipt["barIndex"] = feature_rows[local_index]["barIndex"]
         latest_feature = evaluation.feature_rows[-1] if evaluation.feature_rows else latest
         if contract_identity:
