@@ -32,6 +32,7 @@ from ati_shared_sdk.common.prop_evaluation import (
 )
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
 from .state import _OpenPosition, _ReplaySession
+from .ee_context_copy import clone_ee_context
 from .contracts import HistoricalReplayPolicies
 from .execution_feedback import bind_execution_feedback
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
@@ -44,7 +45,7 @@ _BACKTEST_MARKET_ZONE = ZoneInfo("America/New_York")
 
 def evaluate_exit_batch(ee_spec, context, market, signals):
     """Advance EE once, ranking alternative producers against the same position."""
-    selected_context = context.model_copy(deep=True)
+    selected_context = clone_ee_context(context)
     selected = evaluate_ee(ee_spec, selected_context, market)
     selected_signal = None
     terminal = {"EXIT_POSITION", "PARTIAL_EXIT", "FREEZE_EE"}
@@ -56,7 +57,7 @@ def evaluate_exit_batch(ee_spec, context, market, signals):
         action, side = ee_signal_context_from_action(signal.get("action"), signal.get("side"))
         if action is None:
             continue
-        candidate_context = context.model_copy(deep=True)
+        candidate_context = clone_ee_context(context)
         candidate = evaluate_ee(
             ee_spec,
             candidate_context,
@@ -1338,4 +1339,5 @@ async def replay_history_batch(
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
     return session
+
 
