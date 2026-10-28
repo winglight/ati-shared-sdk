@@ -369,3 +369,154 @@ def test_config_snapshot_and_plan_cannot_disagree_during_catalogue_read(monkeypa
         second = compile_runtime_computation_plan(source)
         assert second.computations[0].formula_tree.body.comparators[0].value == 9
         assert second is not first
+
+
+
+def indicator_config(version="computation_transform.v1", *, mixed=False):
+    from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR_REGISTRY
+    items = []
+    for name, length in (("ema", 5), ("sma", 3)):
+        item = copy.deepcopy(INDICATOR_REGISTRY.resolve(name, "1.0.0").definition.default_instance())
+        item["id"] = name
+        item["parameters"]["length"] = length
+        item["outputs"] = {"value": name}
+        items.append(item)
+    if mixed:
+        items.extend(config()["computations"])
+    if version == "computation_transform.v1":
+        for item in items:
+            for operand in item["inputs"].values():
+                operand["ref"] = operand["ref"].replace("bar.", "source.")
+    return {"version": version, "computations": items}
+
+
+@pytest.mark.parametrize("version", ["computation_transform.v1", "indicator_pack.v3"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_indicator_transform_borrows_plan_not_market_or_checkpoint_state(version, mixed):
+    from datetime import UTC, datetime, timedelta
+    import math
+
+    cfg = indicator_config(version, mixed=mixed)
+    before = copy.deepcopy(cfg)
+    reference = ComputationCompiler().compile(cfg)
+    rows = [{"symbol": "TEST", "timeframe": "1m", "timestamp":
+             (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=i)).isoformat(),
+             "close": 100 + math.sin(i / 3), "is_closed": True} for i in range(40)]
+    variables = {"symbol": "TEST", "timeframe": "1m", "__replayIntervalSeconds__": 60}
+    expected_state, actual_state = {}, {}
+    executor = ComputationExecutor()
+    with computation_plan_scope():
+        borrowed = compile_runtime_computation_plan(cfg)
+        for row in rows:
+            plan = compile_runtime_computation_plan(copy.deepcopy(cfg))
+            assert plan is borrowed
+            expected = executor.execute(reference, [row], variables=variables,
+                                        node_config=cfg, replay_state=expected_state)
+            actual = executor.execute(plan, [row], variables=variables,
+                                      node_config=cfg, replay_state=actual_state)
+            assert actual == expected
+            assert actual_state == expected_state
+        assert borrowed.fingerprint == reference.fingerprint
+        # Interleaved streams must own separate indicators and source clocks.
+        other = {}
+        first = executor.execute(borrowed, rows[:1], variables=variables,
+                                 node_config=cfg, replay_state=other)
+        fresh = executor.execute(reference, rows[:1], variables=variables,
+                                 node_config=cfg, replay_state={})
+        assert first == fresh
+        assert other != actual_state
+    assert cfg == before
+
+
+def test_indicator_config_nested_changes_invalidate_borrowed_plan():
+    source = indicator_config()
+    with computation_plan_scope():
+        first = compile_runtime_computation_plan(source)
+        source["computations"][0]["parameters"]["length"] = 8
+        second = compile_runtime_computation_plan(source)
+        assert second is not first and second.fingerprint != first.fingerprint
+        source["computations"][0]["parameters"]["length"] = 5
+        assert compile_runtime_computation_plan(source) is first
+        source["computations"][0]["outputs"]["value"] = "renamed"
+        assert compile_runtime_computation_plan(source) is not first
+
+
+def test_native_catalog_hot_hits_do_not_rebuild_catalog(monkeypatch):
+    # Count the expensive work without replacing the getter (custom getters
+    # deliberately retain the dynamic catalogue fallback contract).
+    calls = []
+    original = feature_config_registry.json.dumps
+    def counted(value, *args, **kwargs):
+        if isinstance(value, dict) and value.get("schemaVersion") == "computation_catalog.v2":
+            calls.append(1)
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(feature_config_registry.json, "dumps", counted)
+    with computation_plan_scope():
+        first = compile_runtime_computation_plan(indicator_config())
+        initial = len(calls)
+        for _ in range(100):
+            assert compile_runtime_computation_plan(indicator_config()) is first
+        assert len(calls) == initial
+        assert initial <= 3
+        assert cache_module._active_cache.get().catalog_observation is not None
+    assert cache_module._active_cache.get() is None
+
+
+def test_catalog_observation_is_single_bounded_and_cleared(monkeypatch):
+    with computation_plan_scope():
+        holder = cache_module._active_cache.get()
+        compile_runtime_computation_plan(indicator_config())
+        assert holder.catalog_observation is not None
+    assert holder.catalog_observation is None
+    monkeypatch.setattr(cache_module, "_MAX_KEY_BYTES", 1)
+    with computation_plan_scope():
+        holder = cache_module._active_cache.get()
+        holder.catalog_fingerprint(feature_config_registry.get_computation_catalog)
+        assert holder.catalog_observation is None
+
+
+def test_indicator_custom_compiler_global_registry_cannot_borrow_native_catalog_token(monkeypatch):
+    from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR_REGISTRY
+    from ati_shared_sdk.common.strategy_semantics.indicator_kernels.factory import CallableIndicatorKernel
+    native = INDICATOR_REGISTRY.resolve("ema", "1.0.0")
+    history = [5]
+    custom = IndicatorRegistry()
+    custom.register(CallableIndicatorKernel(native.definition, native._compute,
+                    required_history=lambda parameters: history[0]))
+    monkeypatch.setattr(compiler_module, "INDICATOR_REGISTRY", custom)
+    cfg = indicator_config()
+    cfg["computations"] = cfg["computations"][:1]
+    compiler = ComputationCompiler(indicator_registry=custom)
+    with computation_plan_scope():
+        first = compile_runtime_computation_plan(cfg, compiler=compiler)
+        history[0] = 100
+        second = compile_runtime_computation_plan(cfg, compiler=compiler)
+        public = compiler.compile(cfg)
+        assert second is not first
+        assert second.required_history == public.required_history
+        assert first.required_history != second.required_history
+
+
+def test_unsupported_indicator_error_compiles_only_once(monkeypatch, compile_calls):
+    original = feature_config_registry.get_computation_catalog
+    monkeypatch.setattr(feature_config_registry, "get_computation_catalog", lambda: original())
+    cfg = indicator_config()
+    cfg["computations"][0]["parameters"]["length"] = 0
+    with computation_plan_scope():
+        with pytest.raises(ComputationConfigError):
+            compile_runtime_computation_plan(cfg)
+    assert len(compile_calls) == 1
+
+
+def test_custom_catalogue_cannot_change_captured_indicator_kind(monkeypatch):
+    source = indicator_config()
+    original = feature_config_registry.get_computation_catalog
+    def catalogue():
+        source["computations"] = config()["computations"]
+        source["version"] = "indicator_pack.v3"
+        return original()
+    monkeypatch.setattr(feature_config_registry, "get_computation_catalog", catalogue)
+    with computation_plan_scope():
+        plan = compile_runtime_computation_plan(source)
+        assert [item.kind for item in plan.computations] == ["indicator", "indicator"]
+        assert not cache_module._active_cache.get().entries
