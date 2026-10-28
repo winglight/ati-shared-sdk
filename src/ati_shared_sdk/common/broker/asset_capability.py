@@ -5,26 +5,11 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .errors import BrokerCapabilityError, BrokerContractError
+from ..asset_class import _ASSET_ALIASES, normalize_asset_class
 
 
-_ASSET_ALIASES = {
-    "STOCK": "STK",
-    "EQUITY": "STK",
-    "US_EQUITY": "STK",
-    "FUTURE": "FUT",
-    "FUTURES": "FUT",
-    "OPTION": "OPT",
-    "OPTIONS": "OPT",
-    "IOPT": "OPT",
-    # Legacy symbol inference emits CRYPTO for USD/USDT spot pairs. The
-    # manifest vocabulary is explicit about spot versus perpetual products.
-    "CRYPTO": "CRYPTO_SPOT",
-}
 
 
-def normalize_asset_class(value: Any) -> str:
-    token = str(value or "").strip().upper()
-    return _ASSET_ALIASES.get(token, token)
 
 
 def require_broker_capability(
