@@ -23,20 +23,23 @@ from .reprice import OptionEntryReplacementTerms
 from .model_entry import OptionModelEntryPolicy, OptionModelEntryEvidence, MODEL_ENTRY_VERSION
 from .semantics import SUPPORTED_STRUCTURES, structure_family, execution_status_available
 from .premium_income import cash_secured_put_collateral
+from .paper_entry_model import PaperEntryModelEvidence
 
 
 class OptionEntryPolicyEvidence(EvidenceModel):
     """Server-provisioned bounds for one exact plan and account.
 
-    This is not a user risk limit or a browser-supplied estimate. The source
-    must cover interim assignment/funding and all fees, not just expiry payoff.
+    This is not a user risk limit or a browser-supplied estimate. Certified
+    sources cover interim assignment/funding and fees, not just expiry payoff.
+    PAPER_MODEL_ESTIMATE instead retains its explicitly limited source/model
+    assumptions and cannot claim a broker certificate or future-fee guarantee.
     """
     context: ExecutionTarget
     plan_hash: Hash
     policy_id: Identifier
     revision: int = Field(ge=1)
     source_ref: Identifier
-    method: Literal["BROKER_WHAT_IF", "CERTIFIED_CONSERVATIVE"]
+    method: Literal["BROKER_WHAT_IF", "CERTIFIED_CONSERVATIVE", "PAPER_MODEL_ESTIMATE"]
     certification: Literal["PAPER_CERTIFIED", "LIVE_CERTIFIED"] | None = None
     required_cash_bound: str
     required_buying_power_bound: str
@@ -46,6 +49,14 @@ class OptionEntryPolicyEvidence(EvidenceModel):
     closing_fee_cash: str | None
     as_of: str
     expires_at: str
+    paper_model: PaperEntryModelEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_policy(self, handler):
+        wire = handler(self)
+        if self.paper_model is None:
+            wire.pop("paper_model", None)
+        return wire
 
     @field_validator("required_cash_bound", "required_buying_power_bound", "incremental_risk_cash_bound",
                      "assignment_cash_requirement", "opening_fee_cash", "closing_fee_cash")
@@ -53,12 +64,18 @@ class OptionEntryPolicyEvidence(EvidenceModel):
     def cash(cls, value):
         if value is None:
             return None
-        require(decimal_value(value) >= 0, "EXPOSURE_ESTIMATE_INVALID", "Certified bounds cannot be negative.")
+        require(decimal_value(value) >= 0, "EXPOSURE_ESTIMATE_INVALID", "Funding and fee amounts cannot be negative.")
         return decimal_string(decimal_value(value))
 
     @model_validator(mode="after")
     def dates(self):
         require(utc_datetime(self.as_of) < utc_datetime(self.expires_at), "EXPOSURE_ESTIMATE_EXPIRED", "Policy evidence needs bounded validity.")
+        require((self.method == "PAPER_MODEL_ESTIMATE") == (self.paper_model is not None),
+                "PAPER_MODEL_EVIDENCE_INVALID", "Only the explicit PAPER model method may carry model evidence.")
+        if self.paper_model is not None:
+            expected = self.paper_model.replay()
+            require(all(getattr(self, name) == value for name, value in expected.items()),
+                    "PAPER_MODEL_EVIDENCE_INVALID", "PAPER model policy differs from its retained source replay.")
         return self
 
 
@@ -259,9 +276,13 @@ def _financial_metrics(spec,policy,risk_price,terms,account):
     """The same cash arithmetic for current admission and immutable archives."""
     with localcontext() as context:
         context.prec = 160
-        fees = decimal_value(policy.opening_fee_cash) * (terms.opening_attempts if terms else 1) + decimal_value(policy.closing_fee_cash)
-        if terms:
+        attempts = spec.order_policy.max_attempts if policy.method == "PAPER_MODEL_ESTIMATE" else (terms.opening_attempts if terms else 1)
+        fees = decimal_value(policy.opening_fee_cash) * attempts + decimal_value(policy.closing_fee_cash)
+        if terms and policy.method != "PAPER_MODEL_ESTIMATE":
             fees = max(fees, decimal_value(terms.prior_fee_bound_cash) + decimal_value(policy.opening_fee_cash))
+        elif terms:
+            require(decimal_value(terms.prior_fee_bound_cash) <= fees,
+                    "PAPER_MODEL_FEE_RESERVE_EXCEEDED", "Prior modeled fees exceed the frozen all-attempt reserve.")
         payoff = expiry_risk(spec.legs, entry_signed_price=decimal_string(risk_price), groups=spec.groups,
             total_fee_bound_cash=decimal_string(fees))
         require(not payoff.unbounded and payoff.max_loss_cash is not None, "UNBOUNDED_RISK", "Opening risk must be bounded.")
