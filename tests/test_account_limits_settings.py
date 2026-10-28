@@ -35,10 +35,13 @@ def test_invalid_amounts_fail(amount):
         update(max_open_risk_cash=amount)
 
 
-def test_old_view_receipts_remain_readable():
-    value = AccountLimitsView(context=TARGET, resource_version=1, configured=True,
+@pytest.mark.parametrize("configured", [False, True])
+def test_old_view_receipts_remain_readable(configured):
+    value = AccountLimitsView(context=TARGET, resource_version=int(configured), configured=configured,
         max_open_risk_cash='10', bp_limit_cash='20', server_max_open_risk_cash='100',
         server_bp_limit_cash='100', open_risk_cash='0', claimed_risk_cash='0',
         claimed_bp_cash='0', updated_by='owner', updated_at='2026-10-28T11:00:00Z',
         as_of='2026-10-28T11:00:00Z')
     assert value.max_open_risk_cash == '10'
+    assert value.budget_available is False
+    assert value.configured is configured
