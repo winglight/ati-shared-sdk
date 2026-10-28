@@ -1,4 +1,4 @@
-"""User limits on shared account admission, bounded by Risk's server policy."""
+"""Account-owned user settings, independent of runtime admission evidence."""
 from pydantic import Field, field_validator
 
 from .account_evidence import EvidenceModel, Identifier
@@ -25,16 +25,25 @@ class AccountLimitsUpdate(EvidenceModel):
 
 
 class AccountLimitsView(EvidenceModel):
+    """Saved settings and optional, same-connection budget diagnostics.
+
+    Null amounts with configured=False mean first setup, not zero or defaults.
+    Deprecated server_* values are not editing ceilings. budget_available is
+    diagnostic only: neither missing nor stale admission blocks a settings save.
+    The default supports reading immutable receipts written before this field.
+    """
     context: ExecutionTarget
     resource_version: int = Field(ge=0)
     configured: bool
-    max_open_risk_cash: str
-    bp_limit_cash: str
-    server_max_open_risk_cash: str
-    server_bp_limit_cash: str
-    open_risk_cash: str
-    claimed_risk_cash: str
-    claimed_bp_cash: str
+    budget_available: bool = False
+    max_open_risk_cash: str | None = None
+    bp_limit_cash: str | None = None
+    server_max_open_risk_cash: str | None = None
+    server_bp_limit_cash: str | None = None
+    open_risk_cash: str | None = None
+    claimed_risk_cash: str | None = None
+    claimed_bp_cash: str | None = None
     updated_by: Identifier | None
     updated_at: str | None
     as_of: str
+
