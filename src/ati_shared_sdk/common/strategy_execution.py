@@ -11,7 +11,7 @@ import math
 from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo
 from datetime import datetime, UTC
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
 
 class StrategyEntryPriceBounds(BaseModel):
@@ -48,6 +48,14 @@ class StrategySessionClose(BaseModel):
     schemaVersion: Literal["strategy-session-close.v1"]
     noEntryBeforeCloseMinutes: float = Field(ge=0, allow_inf_nan=False)
     forceCloseBeforeCloseMinutes: float = Field(ge=0, allow_inf_nan=False)
+    liquidationPricePolicy: Literal["deadline_bar_open"] | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_price_policy_absence(self, handler):
+        result = handler(self)
+        if self.liquidationPricePolicy is None:
+            result.pop("liquidationPricePolicy", None)
+        return result
 
     @model_validator(mode="after")
     def ordered_cutoffs(self):
@@ -92,5 +100,7 @@ STRATEGY_EXECUTION_SEMANTICS = {
     "strategy-session-close.v1": {
         "calendar": "execution.noOvernightSessionWindows",
         "owner": "historical_runtime.session_policy",
+        "optionalLiquidationPricePolicy": "deadline_bar_open",
+        "defaultLiquidationPricePolicy": "existing_causal_session_price",
     },
 }
