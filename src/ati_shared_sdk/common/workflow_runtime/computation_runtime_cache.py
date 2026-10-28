@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from . import computation_compiler as compiler_module
 from .computation_compiler import ComputationCompiler
 from .computation_contracts import CompiledComputationPlan
+from .runtime_catalog_cache import runtime_catalog_token
 
 if TYPE_CHECKING:
     from ati_shared_sdk.common.strategy_semantics.state_machine import CompiledStateMachineProgram
@@ -49,14 +50,14 @@ def _config_snapshot(config: Any) -> str | None:
     if (
         type(config) is not dict
         or type(config.get("version")) is not str
-        or config["version"] != "indicator_pack.v3"
+        or config["version"] not in {"indicator_pack.v3", "computation_transform.v1"}
     ):
         return None
     items = config.get("computations")
     if type(items) is not list or not items or len(items) > _MAX_CONFIG_ITEMS:
         return None
     if any(
-        type(item) is not dict or type(item.get("kind")) is not str or item["kind"] != "formula"
+        type(item) is not dict or type(item.get("kind")) is not str or item["kind"] not in {"formula", "indicator"}
         for item in items
     ):
         return None
@@ -130,18 +131,23 @@ def _default_compiler(compiler: ComputationCompiler) -> bool:
     )
 
 
-def _environment_key() -> tuple[Any, ...]:
+def _environment_key(cache: "_PlanCache") -> tuple[Any, ...]:
     from .feature_config_registry import get_computation_catalog
 
+    fingerprint, catalogue_token = cache.catalog_fingerprint(get_computation_catalog)
     return (
         compiler_module.INDICATOR_REGISTRY,
-        get_computation_catalog()["fingerprint"],
+        fingerprint,
         compiler_module.FORMULA_LANGUAGE_VERSION,
         compiler_module.FORMULA_IMPLEMENTATION_NAME,
         compiler_module.FORMULA_IMPLEMENTATION_VERSION,
         ComputationCompiler.compile,
         ComputationCompiler._compile_formula,
         ComputationCompiler._compile_expression,
+        ComputationCompiler._compile_indicator,
+        compiler_module.canonicalize_indicator_pack_config,
+        catalogue_token,
+        catalogue_token is not None,
     )
 
 
@@ -180,6 +186,28 @@ class _PlanCache:
         self.closed = False
         self.bytes = 0
         self.ast_nodes = 0
+        # Single bounded catalogue observation, never a process-global cache.
+        self.catalog_observation: tuple[Any, str] | None = None
+
+    def catalog_fingerprint(self, getter: Any) -> tuple[str, Any]:
+        token = runtime_catalog_token()
+        if token is None:
+            # Custom/dynamic implementations retain their original observation.
+            return getter()["fingerprint"], None
+        with self.lock:
+            observed = self.catalog_observation
+            if not self.closed and observed is not None and observed[0] == token:
+                return observed[1], token
+        fingerprint = getter()["fingerprint"]
+        # Do not publish a catalogue assembled across a mutation, or late work
+        # from a cancelled attempt. Compilation is independently checked below.
+        if runtime_catalog_token() == token:
+            size, _ = _entry_size((token,), fingerprint)
+            if size <= min(_MAX_KEY_BYTES, _MAX_CACHE_BYTES):
+                with self.lock:
+                    if not self.closed:
+                        self.catalog_observation = (token, fingerprint)
+        return fingerprint, token
 
     def get(self, key: tuple[Any, ...]) -> Any:
         with self.lock:
@@ -218,6 +246,7 @@ class _PlanCache:
             self.closed = True
             self.entries.clear()
             self.bytes = self.ast_nodes = 0
+            self.catalog_observation = None
 
 
 _active_cache: ContextVar[_PlanCache | None] = ContextVar("runtime_computation_plans", default=None)
@@ -257,23 +286,35 @@ def compile_runtime_computation_plan(
     snapshot = _config_snapshot(config)
     if snapshot is None:
         return compiler.compile(config)
+    captured_config = json.loads(snapshot)
+    has_indicator = any(item["kind"] == "indicator" for item in captured_config["computations"])
     try:
-        environment = _environment_key()
+        environment = _environment_key(cache)
+        ordinary_indicator = False
+        if has_indicator:
+            from ..strategy_semantics import indicator_kernels
+            # The compiler global can be replaced independently of the catalogue
+            # registry. Never use its token to bless a different custom registry.
+            if (not environment[-1]
+                    or compiler._indicator_registry is not indicator_kernels.INDICATOR_REGISTRY):
+                ordinary_indicator = True
         key = (snapshot, *environment)
         hash(key)
     except Exception:
         # Never change an invalid config's original validation/error ordering.
         return compiler.compile(config)
+    if ordinary_indicator:
+        return compiler.compile(captured_config)
     cached = cache.get(key)
     if cached is not None:
         return cached
     # Compile precisely the snapshot that produced the key, not a mutable
     # caller dictionary that could have changed during catalogue inspection.
-    plan = compiler.compile(json.loads(snapshot))
+    plan = compiler.compile(captured_config)
     if plan.catalog_fingerprint != environment[1]:
         return plan
     try:
-        if environment != _environment_key():
+        if environment != _environment_key(cache):
             return plan
     except Exception:
         return plan
@@ -364,3 +405,4 @@ __all__ = [
     "compile_runtime_computation_plan",
     "compile_runtime_state_machine_program",
 ]
+
