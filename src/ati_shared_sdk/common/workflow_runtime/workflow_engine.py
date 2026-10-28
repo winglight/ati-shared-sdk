@@ -23,6 +23,7 @@ from ati_shared_sdk.common.execution_feedback import (
     EXECUTION_FEEDBACK_INPUT_KEY, EXECUTION_FEEDBACK_VERSION,
     ExecutionFeedbackSnapshot, execution_feedback_dependent_node_ids,
     execution_feedback_workflow_hash, project_execution_feedback_merge_frames,
+    validate_execution_feedback_ref,
 )
 from ati_shared_sdk.common.market_data.api import MarketDataBarPayload, MarketDataServiceClient
 from ati_shared_sdk.common.market_hours import is_market_open, is_us_equity_holiday
@@ -1524,6 +1525,31 @@ class StrategyStudioWorkflowEngine:
                     required.add(edge.from_node_id)
                     changed = True
         for index, node in enumerate(workflow.nodes):
+            # Native replay requires a producer identity for every admitted entry,
+            # including producers outside the feedback-dependent branch. Reject
+            # an omitted/invalid static identity before queuing any research work;
+            # dynamic operands remain subject to the strict runtime guard.
+            if node.enabled and node.type == "decision.signal_rule_engine":
+                template = node.config.get("signalTemplate")
+                metadata = template.get("metadata") if isinstance(template, Mapping) else None
+                operand = metadata.get("executionFeedbackRef") if isinstance(metadata, Mapping) else None
+                valid = isinstance(operand, Mapping)
+                operand_type = str(operand.get("type") or "").strip().lower() if valid else ""
+                if operand_type == "constant":
+                    try:
+                        validate_execution_feedback_ref(operand.get("value"))
+                    except ValueError:
+                        valid = False
+                elif operand_type in {"feature", "parameter"}:
+                    valid = bool(str(operand.get("ref") or "").strip())
+                elif operand_type == "bar":
+                    valid = bool(str(operand.get("field") or "").strip())
+                else:
+                    valid = False
+                if not valid:
+                    fail("execution_feedback_ref_invalid",
+                         f"Entry producer `{node.node_id}` requires a typed signalTemplate.metadata.executionFeedbackRef operand when execution feedback is enabled. Supply a stable non-empty string identity (or a feature/parameter/bar operand resolving to one) in a new validated workflow revision; do not mutate a frozen audit workflow.",
+                         f"nodes[{index}].config.signalTemplate.metadata.executionFeedbackRef")
             if node.node_id in required and not node.enabled:
                 fail("execution_feedback_skipped_consumer_unsupported", "Feedback consumers and their dependencies must be enabled every bar.", f"nodes[{index}].enabled")
             if node.node_id in dependent and self._is_cache_enabled(node):
@@ -7618,4 +7644,5 @@ class StrategyStudioWorkflowEngine:
             source_payload = inputs.get(source_key) if isinstance(source_key, str) and source_key.strip() else source_envelope
             mapped[target_key] = _json_path_get(source_payload, source_path)
         return mapped
+
 

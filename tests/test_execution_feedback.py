@@ -53,6 +53,53 @@ def workflow_store(graph):
     return ExecutionFeedbackLedger(scope(workflow_hash=execution_feedback_workflow_hash(graph)))
 
 
+def workflow_with_entry_ref(operand, *, feedback=True, enabled=True):
+    document = workflow().model_dump(mode="json", by_alias=True)
+    if not feedback:
+        document["nodes"] = []
+    document["nodes"].append({"nodeId": "entry", "type": "decision.signal_rule_engine",
+        "title": "Entry", "enabled": enabled,
+        "config": {"signalTemplate": {"metadata": {} if operand is None else {"executionFeedbackRef": operand}}}})
+    return StrategyStudioWorkflowDefinition.model_validate(document)
+
+
+@pytest.mark.parametrize("operand", [None, "untyped", {}, {"type": "constant", "value": None},
+    {"type": "constant", "value": 123}, {"type": "constant", "value": ""},
+    {"type": "constant", "value": " padded"}, {"type": "constant", "value": "a\nb"},
+    {"type": "constant", "value": "a" * 513}, {"type": "feature", "ref": ""},
+    {"type": "parameter"}, {"type": "unknown"}])
+def test_feedback_rejects_missing_or_invalid_entry_ref_at_admission(operand):
+    graph = workflow_with_entry_ref(operand)
+    before = graph.model_dump()
+    issues = StrategyStudioWorkflowEngine().validate(graph)
+    ref_issues = [i for i in issues if i.code == "execution_feedback_ref_invalid"]
+    assert len(ref_issues) == 1
+    assert ref_issues[0].path == "nodes[1].config.signalTemplate.metadata.executionFeedbackRef"
+    assert "new validated workflow revision" in ref_issues[0].message
+    assert graph.model_dump() == before
+
+
+@pytest.mark.parametrize("operand", [{"type": "constant", "value": "zone|QQQ|timestamp"},
+    {"type": "feature", "ref": "feature.timestamp"}, {"type": "parameter", "ref": "entryRef"},
+    {"type": "bar", "field": "timestamp"}])
+def test_feedback_admission_preserves_typed_dynamic_and_valid_static_refs(operand):
+    assert not StrategyStudioWorkflowEngine()._execution_feedback_validation_issues(workflow_with_entry_ref(operand))
+
+
+def test_entry_ref_requirement_does_not_apply_without_feedback_or_to_disabled_producer():
+    engine = StrategyStudioWorkflowEngine()
+    assert not engine._execution_feedback_validation_issues(workflow_with_entry_ref(None, feedback=False))
+    assert not engine._execution_feedback_validation_issues(workflow_with_entry_ref(None, enabled=False))
+
+
+@pytest.mark.asyncio
+async def test_trusted_replay_cannot_bypass_entry_ref_admission():
+    run = await StrategyStudioWorkflowEngine().run(workflow_with_entry_ref(None),
+        validate_workflow=False, trusted_internal_replay=True)
+    assert run.status == "failed"
+    assert any(i.code == "execution_feedback_ref_invalid" for i in run.validation_issues)
+
+
 def test_fill_is_hidden_on_observation_bar_and_appears_once_next_bar():
     store = ledger()
     original = store.begin_bar(0, ORIGIN)
@@ -479,3 +526,4 @@ def test_forged_typed_snapshot_cannot_claim_future_receipt():
     receipt = replace(snapshot.receipts[0], timestamp=(ORIGIN + timedelta(minutes=6)).isoformat())
     with pytest.raises(ValueError, match="receipt_clock_invalid"):
         replace(snapshot, receipts=(receipt,))
+
