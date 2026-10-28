@@ -89,6 +89,7 @@ class OrderSubmissionRequest:
     invoker_type: str | None = None
     invoker_price: float | None = None
     metrics_owner_id: StrategyIdentifier | None = None
+    outside_rth: bool | None = None
 
     def as_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {}
