@@ -19,6 +19,9 @@ def tool(name, method, path, description):
 
 
 TOOLS = (
+    tool('algorithm_providers', 'GET', '/algorithm-providers', 'Read the versioned deterministic price providers and actual capabilities. No model call or execution authority.'),
+    tool('gex_price_advice', 'POST', '/baskets/{basket_id}/algorithm-price-advice', 'Generate retained chain-only GEX shape and native American-model fixed-leg price groups with explicit quote source/horizon. Research preparation only; no readiness prerequisite, plan saving, adoption, AI or orders. Preserve source clocks, missing inputs, full result/hash and original key on uncertainty.'),
+    tool('gex_price_result', 'GET', '/baskets/{basket_id}/algorithm-price-advice/{result_id}', 'Read exact owned frozen GEX price advice without recomputing or extending TTL. Any adoption must explicitly select complete groups and retain source evidence; actual runtime edits still use protected native controls.'),
     tool('funnel', 'GET', '/performance/funnel', 'Read an owned trading-day research-to-execution funnel and evidence packet: distinct combinations, algorithms, stage gaps, no-fill observations and actual PnL. Missing Studio scope or financial evidence stays unknown. No AI invocation or financial mutations.'),
     tool('execution_issues', 'GET', '/performance/execution-issues', 'Read historical execution faults separately from waits, cleanup and scheduling; inspect implementation and PAPER retest status. Regression success never implies a trading pass.'),
     tool('record_issue_retest', 'POST', '/performance/execution-issues/retests', 'Record a PAPER issue retest from an owned retained round and current native financial projection. Server derives baseline/recovery/failed/pending status; callers cannot claim a pass. Old trades are historical evidence only. No orders or plan changes.'),
