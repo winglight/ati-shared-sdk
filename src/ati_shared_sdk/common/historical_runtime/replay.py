@@ -90,6 +90,617 @@ async def _cooperate_replay(last_yield: float) -> float:
     return last_yield
 
 
+def _advance_lot_open(
+    self, *, state, request, session, position, pending_order, pending_exit_order,
+    bar, index, current_time, cash, point_value, ee_spec, ee_atr_values,
+    session_policy, market_close_rule, observer, entry_day_timezone,
+    risk_spec, portfolio_positions=None, on_fill=None,
+):
+    """One lot's opening fills; all lots use the same native cash/fee owner."""
+    if position is not None:
+        forced = session_policy.liquidation(
+            request.execution,
+            bar,
+            request.timeframe,
+            position.entry_time,
+            symbol=position.symbol,
+        )
+        if forced is not None and session_policy.is_bar_open_liquidation(forced, bar):
+            self._update_excursion(position, float(forced["price"]))
+            position, cash = self._close_position(
+                state=state,
+                position=position,
+                bar=bar,
+                price=float(forced["price"]),
+                cash=cash,
+                point_value=point_value,
+                reason=forced.get("reason", "market_close_protection"),
+                ee_rule_id=forced.get("ruleId", "market_close_protection.default"),
+                exit_time=forced["timestamp"],
+            )
+            if state.trades and forced.get("reason") == "no_overnight_positions":
+                state.trades[-1].risk_trigger = session_policy.liquidation_evidence(forced)
+            if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                observer.pending_terminal(pending_order, current_time)
+            pending_order = None
+            pending_exit_order = None
+    if pending_exit_order is not None:
+        pending_exit_order, lifecycle_event = advance_pending_exit_order(
+            pending_exit_order,
+            bar,
+            bar_index=session.processed_bars + index,
+        )
+        if (
+            lifecycle_event is not None
+            and lifecycle_event.state in {"PARTIALLY_FILLED", "FILLED"}
+            and lifecycle_event.price is not None
+            and position is not None
+        ):
+            fill_quantity = float(lifecycle_event.trace.get("fillQuantity") or 0.0)
+            position, cash = self._apply_exit_fill(
+                state=state,
+                position=position,
+                bar=bar,
+                fill_price=lifecycle_event.price,
+                fill_quantity=fill_quantity,
+                cash=cash,
+                point_value=point_value,
+                reason=str(pending_exit_order.signal.get("reason") or "strategy_exit"),
+                ee_rule_id=(
+                    str(pending_exit_order.signal.get("eeRuleId"))
+                    if pending_exit_order.signal.get("eeRuleId")
+                    else None
+                ),
+                exit_signal=pending_exit_order.signal,
+            )
+        if pending_exit_order.state not in {"PENDING_ORDER", "PARTIALLY_FILLED"}:
+            pending_exit_order = None
+    if pending_order is not None:
+        if not session_policy.pending_entry_allowed(
+            request.execution,
+            pending_order.created_at,
+            current_time,
+            request.timeframe,
+            symbol=pending_order.symbol,
+            order_type=pending_order.order_type,
+        ) or self._market_close_entry_blocked(
+            market_close_rule,
+            current_time,
+            symbol=str(pending_order.symbol or request.symbols[0]).strip().upper(),
+        ):
+            state.markers.append(
+                {
+                    "time": current_time.isoformat(),
+                    "position": "aboveBar",
+                    "color": "#dc2626",
+                    "shape": "square",
+                    "text": "Pending entry cancelled: session deadline",
+                }
+            )
+            session.filled_entry_budget.release(pending_order.order_id)
+            if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                observer.pending_terminal(pending_order, current_time)
+            pending_order = None
+        else:
+            pending_risk = self._evaluate_pending_order_risk(
+                risk_spec,
+                pending_order,
+                bar,
+                bar_index=session.processed_bars + index,
+            )
+            applied_entry = False
+            pending_order, lifecycle_event = advance_pending_entry_order(
+                pending_order,
+                bar,
+                bar_index=session.processed_bars + index,
+                risk_decisions=pending_risk,
+                entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
+            )
+            if (
+                lifecycle_event is not None
+                and lifecycle_event.state == "FILLED"
+                and lifecycle_event.price is not None
+            ):
+                feedback_ref = (
+                    execution_feedback_ref_from_signal(pending_order.signal)
+                    if session.execution_feedback is not None else None
+                )
+                previous_position = position
+                position, cash = self._apply_signal(
+                    state=state,
+                    signal=pending_order.signal,
+                    bar=bar,
+                    bar_index=session.processed_bars + index,
+                    fill_price=lifecycle_event.price,
+                    cash=cash,
+                    position=position,
+                    ee_spec=ee_spec,
+                    ee_atr=(session.previous_bar_ee_atr
+                        if index == 0 and request.execution.fill_model.type == "next_bar_open"
+                        else self._entry_ee_atr(
+                            ee_atr_values, index, request.execution.fill_model.type,
+                        )),
+                    point_value=point_value,
+                    **({"portfolio_positions": portfolio_positions()} if portfolio_positions is not None else {}),
+                )
+                applied_entry = position is not None and position is not previous_position and position.quantity > 0
+                if applied_entry:
+                    position.entry_order['nativeOrderId'] = pending_order.order_id
+                    position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
+                    if on_fill is not None:
+                        on_fill(pending_order, position)
+                    emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
+                        orderId=pending_order.order_id, quantity=position.quantity, price=position.entry_price)
+
+                if (session.execution_feedback is not None and position is not None
+                        and position is not previous_position and position.quantity > 0):
+                    # Lifecycle FILLED can still be rejected by final sizing,
+                    # frozen limits or stop validation inside _apply_signal.
+                    session.execution_feedback.record_applied_entry(
+                        pending_order.order_id, feedback_ref, position.quantity,
+                        position.entry_time, symbol=position.symbol, side=position.side.lower(),
+                    )
+                    position.entry_order["executionFeedbackRef"] = feedback_ref
+                if position is not None and position.quantity > 0:
+                    budget = session.filled_entry_budget
+                    budget.timezone_name = entry_day_timezone(position.symbol)
+                    budget.record_fill(
+                        pending_order.order_id, position.entry_time, quantity=position.quantity
+                    )
+                    session.risk_trade_count_by_day = budget.counts()
+                if position is not None and position.entry_order.get("entryProtectionExit"):
+                    # Only the fixed-reference TP entry contract installs
+                    # this marker. Record the real fill first, then exit at
+                    # that fill before observing any execution-bar range.
+                    position, cash = self._close_if_stop_or_target_hit(
+                        state=state, position=position, bar=bar,
+                        cash=cash, point_value=point_value,
+                    )
+            if pending_order.state != "PENDING_ORDER":
+                emit_trace('ORDER_TERMINAL', timestamp=current_time,
+                    source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
+                    lifecycleState=pending_order.state, appliedEntry=applied_entry,
+                    reason=(lifecycle_event.reason if lifecycle_event is not None else None))
+                session.filled_entry_budget.release(pending_order.order_id)
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+    return position, cash, pending_order, pending_exit_order
+
+
+def _advance_lot_exits(
+    self, *, state, request, session, position, pending_order, pending_exit_order,
+    bar, index, cash, point_value, signal, raw_signal, ee_spec, ee_atr_values,
+    session_policy, market_close_rule, risk_spec, order_spec, observer, current_time,
+):
+    """The canonical protective/session/Risk/EE phase, evaluated per real lot."""
+    if position is not None:
+        self._update_excursion(position, float(bar["close"]))
+        market_close_exit = self._historical_market_close_exit(
+            market_close_rule,
+            bar,
+            request.timeframe,
+            symbol=position.symbol,
+        )
+        liquidation = session_policy.liquidation
+
+        frozen_close = liquidation(
+            request.execution,
+            bar,
+            request.timeframe,
+            position.entry_time,
+            symbol=position.symbol,
+        )
+        if frozen_close is not None and (
+            market_close_exit is None
+            or frozen_close["timestamp"] < market_close_exit["timestamp"]
+        ):
+            market_close_exit = frozen_close
+        if (
+            market_close_exit is not None
+            and market_close_exit.get("reason") == "no_overnight_positions"
+            and not session_policy.is_bar_open_liquidation(market_close_exit, bar)
+        ):
+            # A protective fill observable within the completed bar
+            # precedes the close-price session liquidation.
+            position, cash = self._close_if_stop_or_target_hit(
+                state=state, position=position, bar=bar, cash=cash, point_value=point_value
+            )
+        if position is not None and market_close_exit is not None:
+            position, cash = self._close_position(
+                state=state,
+                position=position,
+                bar=bar,
+                price=float(market_close_exit["price"]),
+                cash=cash,
+                point_value=point_value,
+                reason=market_close_exit.get("reason", "market_close_protection"),
+                ee_rule_id=market_close_exit.get("ruleId", "market_close_protection.default"),
+                exit_time=market_close_exit["timestamp"],
+            )
+            if state.trades and market_close_exit.get("reason") == "no_overnight_positions":
+                state.trades[-1].risk_trigger = session_policy.liquidation_evidence(
+                    market_close_exit
+                )
+            if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                observer.pending_terminal(pending_order, current_time)
+            pending_order = None
+            pending_exit_order = None
+        elif position is not None:
+            position, cash = self._close_if_stop_or_target_hit(
+                state=state,
+                position=position,
+                bar=bar,
+                cash=cash,
+                point_value=point_value,
+            )
+    if position is not None:
+        position_risk = self._position_risk_exit_decision(
+            risk_spec,
+            position=position,
+            bar=bar,
+            point_value=point_value,
+            timeframe=request.timeframe,
+        )
+        if position_risk is not None:
+            rule_id = str(
+                position_risk.get("ruleId") or position_risk.get("type") or "strategy_risk"
+            )
+            position, cash = self._close_position(
+                state=state,
+                position=position,
+                bar=bar,
+                price=float(bar["close"]),
+                cash=cash,
+                point_value=point_value,
+                reason=str(
+                    position_risk.get("reason") or "strategy position risk limit breached"
+                ),
+                ee_rule_id=rule_id,
+                exit_time=self._bar_close_timestamp(bar, request.timeframe),
+            )
+            if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                observer.pending_terminal(pending_order, current_time)
+            pending_order = None
+            pending_exit_order = None
+    if position is not None:
+        if ee_spec is not None and position.ee_context is not None:
+            bar_close_time = self._bar_close_timestamp(bar, request.timeframe)
+            signal_action, signal_side = ee_signal_context_from_action(
+                signal.get("action") if isinstance(signal, Mapping) else None,
+                signal.get("side") if isinstance(signal, Mapping) else None,
+            )
+            position.ee_context.state_metrics.holding_bars += 1
+            position.ee_context.state_metrics.holding_seconds = int(
+                max((bar_close_time - position.entry_time).total_seconds(), 0.0)
+            )
+            ee_timeframe = (
+                ee_spec.strategy_ee_spec.runtime.timeframe
+                if ee_spec.strategy_ee_spec is not None
+                else None
+            )
+            decision, position.ee_context, exit_signal = evaluate_exit_batch(
+                ee_spec,
+                position.ee_context,
+                EEMarketSnapshot(
+                    price=float(bar["close"]),
+                    **ee_completed_bar_fields(bar),
+                    timestamp=bar_close_time.isoformat(),
+                    timeframe=ee_timeframe,
+                    atr=ee_atr_values[index] if ee_atr_values is not None else None,
+                    barIndex=session.processed_bars + index,
+                    isBarClose=True,
+                    confirmedTimeframes=[ee_timeframe] if ee_timeframe else [],
+                ),
+                raw_signal.get("_backtestCandidates", [raw_signal])
+                if isinstance(raw_signal, Mapping)
+                else [],
+            )
+            emit_trace('EE_DECISION', timestamp=bar_close_time, source_key=position.entry_order.get('sourceSignalKey'),
+                action=decision.action.type, ruleId=decision.source.rule_id)
+            signal = exit_signal
+            if observer is not None:
+                observer.exit_checks += 1
+            action = decision.action.type
+            exit_quantity = (
+                self._ee_exit_quantity(
+                    position.quantity,
+                    action=action,
+                    quantity=decision.action.quantity,
+                    close_percent=decision.action.close_percent,
+                    symbol=position.symbol,
+                ) if action in {"EXIT_POSITION", "PARTIAL_EXIT"} else 0.0
+            )
+            # A percentage below one futures contract cannot produce a
+            # zero-sized order, execution plan or fractional fill.
+            if action in {"EXIT_POSITION", "PARTIAL_EXIT"} and exit_quantity > 0:
+                target_price = float(decision.action.target_price or bar["close"])
+                order_runner_fill_price, order_runner_plan = (
+                    self._resolve_order_runner_backtest_fill(
+                        order_spec=order_spec,
+                        signal={
+                            **dict(signal or {}),
+                            "symbol": position.symbol,
+                            "action": "SELL" if position.side == "LONG" else "BUY",
+                            "positionSide": position.side,
+                            "quantity": exit_quantity,
+                            "targetStopPrice": target_price,
+                            "triggerPrice": float(bar["close"]),
+                            "reason": decision.action.reason,
+                        },
+                        quantity=exit_quantity,
+                        price=float(bar["close"]),
+                        bar=bar,
+                    )
+                )
+                # EXIT_POSITION/PARTIAL_EXIT are market decisions. A
+                # theoretical EE threshold is not a retroactive fill.
+                close_price = float(bar["close"])
+                can_close_position = True
+                if order_runner_plan is not None:
+                    if order_runner_fill_price is not None:
+                        close_price = order_runner_fill_price
+                    else:
+                        # A rejected protective exit must not skip the remainder of this bar.
+                        # Doing so strands the position and corrupts chart/progress/PnL state.
+                        can_close_position = False
+                if can_close_position:
+                    if request.execution.fill_model.type == "next_bar_open":
+                        if pending_exit_order is None:
+                            pending_exit_order, _ = create_pending_exit_order(
+                                {
+                                    "symbol": position.symbol,
+                                    "side": position.side,
+                                    "quantity": position.quantity,
+                                    "ownerRouteKey": position.owner_route_key,
+                                    "entryRouteEpisodeId": position.entry_route_episode_id,
+                                },
+                                {
+                                    **dict(signal or {}),
+                                    "symbol": position.symbol,
+                                    "action": "SELL" if position.side == "LONG" else "BUY",
+                                    "intent": "EXIT",
+                                    "quantity": exit_quantity,
+                                    "reason": decision.action.reason,
+                                    "eeRuleId": decision.source.rule_id,
+                                    **({"strategyIntentId": f"lot-exit:{position.entry_order['nativeLotId']}:{session.processed_bars + index}:{decision.source.rule_id}"}
+                                       if position.entry_order.get("nativeLotId") else {}),
+                                },
+                                order_spec={"defaults": {"orderType": "MKT"}},
+                                bar_index=session.processed_bars + index,
+                                timestamp=bar_close_time,
+                                quantity=exit_quantity,
+                                next_open_schedule=getattr(request.execution, "strategyNextOpenSchedule", None),
+                            )
+                            binding = pending_exit_order.signal.get("metadata", {}).get("nextOpenScheduleBinding")
+                            if binding is not None:
+                                emit_trace("NEXT_OPEN_SCHEDULE", timestamp=bar_close_time,
+                                    orderId=pending_exit_order.order_id, intent="EXIT", **binding)
+                    else:
+                        position, cash = self._apply_exit_fill(
+                            state=state,
+                            position=position,
+                            bar=bar,
+                            fill_price=close_price,
+                            fill_quantity=exit_quantity,
+                            cash=cash,
+                            point_value=point_value,
+                            reason=decision.action.reason,
+                            ee_rule_id=decision.source.rule_id,
+                            order_runner_plan=order_runner_plan,
+                            exit_time=bar_close_time,
+                            exit_signal=signal,
+                        )
+            elif action in {"PLACE_STOP", "MOVE_STOP", "PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
+                if decision.action.target_price is not None:
+                    if action in {"PLACE_STOP", "MOVE_STOP"}:
+                        position.stop_loss = float(decision.action.target_price)
+                    elif action in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
+                        position.take_profit = float(decision.action.target_price)
+    return position, cash, pending_order, pending_exit_order, signal
+
+
+async def _advance_entry(
+    self, *, state, request, session, signal, position, pending_order, pending_exit_order,
+    bar, index, current_time, cash, point_value, ee_spec, ee_atr_values,
+    session_policy, market_close_rule, risk_spec, entry_order_spec, observer,
+    entry_day_timezone, source_entry_limit, entry_count_limit, account_rules_allow_entry,
+    portfolio_positions=None, on_reserve=None, on_fill=None,
+):
+    """Canonical entry admission/order/fill phase used by every holding policy."""
+    account_risk_bar = None
+    if (signal is not None and self._is_entry_signal(signal)
+            and getattr(request.execution, "strategyNextOpenSchedule", None) is not None):
+        signal = request.execution.strategyNextOpenSchedule.bind(signal,
+            created_at=current_time, symbol=str(signal.get("symbol") or request.symbols[0]))
+        binding = signal.get("metadata", {}).get("nextOpenScheduleBinding")
+        if binding is not None:
+            emit_trace("NEXT_OPEN_SCHEDULE", timestamp=self._bar_close_timestamp(bar, request.timeframe),
+                source_key=trace_source_key(signal), intent="ENTRY", **binding)
+    source_count_allows_entry = True
+    source_count_time = current_time
+    if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal):
+        source_count_time = (source_entry_limit.next_open_time(signal, current_time)
+            if request.execution.fill_model.type == "next_bar_open"
+            else self._bar_close_timestamp(bar, request.timeframe))
+        session.filled_entry_budget.timezone_name = source_entry_limit.timezone
+        source_count_allows_entry = session.filled_entry_budget.has_capacity(
+            source_count_time, limit=source_entry_limit.maxFilledEntriesPerTradingDay)
+    if signal is not None and self._is_entry_signal(signal):
+        emit_trace('OPPORTUNITY', timestamp=self._bar_close_timestamp(bar, request.timeframe),
+            source_key=trace_source_key(signal), positionOpen=position is not None,
+            pendingEntry=pending_order is not None, pendingExit=pending_exit_order is not None,
+            accountAllowed=account_rules_allow_entry)
+    can_enter = (
+        signal is not None
+        and self._is_entry_signal(signal)
+        and position is None
+        and pending_order is None
+        and pending_exit_order is None
+        and account_rules_allow_entry
+        and source_count_allows_entry
+        and session_policy.entry_time(
+            request.execution,
+            current_time,
+            request.timeframe,
+            at_close=True,
+            symbol=str(signal.get("symbol") or request.symbols[0]),
+        )
+        is not None
+        and not self._market_close_entry_blocked(
+            market_close_rule,
+            signal.get("timestamp") or current_time,
+            symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper(),
+        )
+        and self._entry_risk_allows(
+            risk_spec,
+            signal,
+            request,
+            session,
+            exit_engine_spec=ee_spec,
+            entry_atr=ee_atr_values[index] if ee_atr_values is not None else None,
+            entry_cash=cash,
+            **({"portfolio_positions": portfolio_positions()} if portfolio_positions is not None else {}),
+            last_realized_loss_at=next(
+                (trade.exit_time for trade in reversed(state.trades) if trade.pnl < 0),
+                None,
+            ),
+        )
+    )
+    if observer is not None and getattr(observer, "account_recorder", None) is not None and self._is_entry_signal(signal):
+        if position is not None:
+            reason = "position_already_open"
+        elif pending_order is not None or pending_exit_order is not None:
+            reason = "pending_order"
+        elif not account_rules_allow_entry:
+            reason = "account_risk_locked"
+        elif not source_count_allows_entry:
+            reason = "strategy_filled_entry_count_limit"
+        elif session_policy.entry_time(request.execution, current_time, request.timeframe,
+                at_close=True, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
+            reason = "session_entry_blocked"
+        elif self._market_close_entry_blocked(market_close_rule, signal.get("timestamp") or current_time,
+                symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper()):
+            reason = "market_close_entry_blocked"
+        else:
+            reason = "risk_blocked"
+        observer.entry_gate(signal, allowed=can_enter, reason=reason, position=position,
+            pending=pending_order, event_time=self._bar_close_timestamp(bar, request.timeframe))
+    if (not source_count_allows_entry and signal is not None and self._is_entry_signal(signal)):
+        emit_trace('STRATEGY_ENTRY_LIMIT', timestamp=current_time, source_key=trace_source_key(signal),
+            reason="strategy_filled_entry_count_limit",
+            maxFilledEntriesPerTradingDay=source_entry_limit.maxFilledEntriesPerTradingDay)
+    admit = getattr(self, "_admit_historical_entry", None)
+    if can_enter and (admit is None or await admit(signal, bar, session)):
+        if session.execution_feedback is not None:
+            # Freeze a valid ref before the entry intent is created.
+            execution_feedback_ref_from_signal(signal)
+        pending_order, _ = create_pending_entry_order(
+            signal,
+            order_spec=entry_order_spec,
+            bar_index=session.processed_bars + index,
+            timestamp=current_time,
+            entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
+        )
+        if pending_order is not None and on_reserve is not None:
+            if not on_reserve(pending_order):
+                pending_order = None
+        if pending_order is not None:
+            budget = session.filled_entry_budget
+            budget.timezone_name = entry_day_timezone(pending_order.symbol)
+            if budget.reserve(
+                pending_order.order_id, source_count_time, limit=entry_count_limit
+            ):
+                emit_trace('ORDER', timestamp=current_time, source_key=trace_source_key(signal),
+                    orderId=pending_order.order_id, state='SUBMITTED', quantity=pending_order.quantity)
+                self._record_entry_risk_state(signal, request, session)
+                if observer is not None and getattr(observer, "account_recorder", None) is not None:
+                    observer.pending_submitted(pending_order, current_time)
+            else:
+                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
+                    observer.pending_terminal(pending_order, current_time)
+                pending_order = None
+        # A market order with bar_close fills at this observed close,
+        # not as an implicit limit waiting for a later price touch.
+        # Explicit limit signals and next_bar_open retain their pending lifecycle.
+        if (pending_order is not None and pending_order.order_type == "MKT"
+                and request.execution.fill_model.type == "bar_close"
+                and str(pending_order.signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"}):
+            close_price = float(bar["close"])
+            pending_risk = self._evaluate_pending_order_risk(
+                risk_spec, pending_order, bar,
+                bar_index=session.processed_bars + index,
+            )
+            blocked = any(str(item.get("action") or "").upper() in {
+                "REJECT", "REJECT_ORDER", "REJECT_PENDING_ORDER", "CANCEL_PENDING_ORDER"
+            } for item in pending_risk)
+            if not blocked:
+                feedback_ref = (
+                    execution_feedback_ref_from_signal(pending_order.signal)
+                    if session.execution_feedback is not None else None
+                )
+                previous_position = position
+                position, cash = self._apply_signal(
+                    state=state,
+                    signal=pending_order.signal,
+                    bar=bar,
+                    bar_index=session.processed_bars + index,
+                    fill_price=close_price,
+                    cash=cash,
+                    position=position,
+                    ee_spec=ee_spec,
+                    ee_atr=self._entry_ee_atr(ee_atr_values, index, "bar_close"),
+                    point_value=point_value,
+                    **({"portfolio_positions": portfolio_positions()} if portfolio_positions is not None else {}),
+                )
+                pending_order.state = "FILLED" if position is not None and position is not previous_position else "REJECTED"
+                if position is not None and position is not previous_position and position.quantity > 0:
+                    position.entry_order['nativeOrderId'] = pending_order.order_id
+                    position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
+                    if on_fill is not None:
+                        on_fill(pending_order, position)
+                    emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
+                        orderId=pending_order.order_id, quantity=position.quantity, price=position.entry_price)
+
+                if (session.execution_feedback is not None and position is not None
+                        and position is not previous_position and position.quantity > 0):
+                    # Lifecycle FILLED can still be rejected by final sizing,
+                    # frozen limits or stop validation inside _apply_signal.
+                    session.execution_feedback.record_applied_entry(
+                        pending_order.order_id, feedback_ref, position.quantity,
+                        position.entry_time, symbol=position.symbol, side=position.side.lower(),
+                    )
+                    position.entry_order["executionFeedbackRef"] = feedback_ref
+                if position is not None and position is not previous_position and position.quantity > 0:
+                    budget = session.filled_entry_budget
+                    budget.timezone_name = entry_day_timezone(position.symbol)
+                    budget.record_fill(
+                        pending_order.order_id, position.entry_time, quantity=position.quantity
+                    )
+                    session.risk_trade_count_by_day = budget.counts()
+                if position is not None and position.entry_order.get("entryProtectionExit"):
+                    # Only the fixed-reference TP entry contract installs
+                    # this marker. Record the real fill first, then exit at
+                    # that fill before observing any execution-bar range.
+                    position, cash = self._close_if_stop_or_target_hit(
+                        state=state, position=position, bar=bar,
+                        cash=cash, point_value=point_value,
+                    )
+            if blocked:
+                pending_order.state = "REJECTED"
+            emit_trace('ORDER_TERMINAL', timestamp=self._bar_close_timestamp(bar, request.timeframe),
+                source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
+                lifecycleState=pending_order.state,
+                appliedEntry=(position is not None and not blocked and position is not previous_position))
+            session.filled_entry_budget.release(pending_order.order_id)
+            if observer is not None and getattr(observer, "account_recorder", None) is not None:
+                observer.pending_terminal(pending_order, self._bar_close_timestamp(bar, request.timeframe))
+            pending_order = None
+            if position is not None and position.entry_time >= self._bar_close_timestamp(bar, request.timeframe):
+                account_risk_bar = {**bar, "open": close_price, "high": close_price, "low": close_price}
+    return position, cash, pending_order, pending_exit_order, account_risk_bar
+
+
 async def replay_history_batch(
     self,
     run_id: str,
@@ -199,6 +810,8 @@ async def replay_history_batch(
         session, workflow, request, run_id,
         runtime_mode=getattr(self, "_historical_execution_mode", "backtest"),
     )
+    from .portfolio import bind_entry_capacity
+    capacity = bind_entry_capacity(session, workflow, request, run_id)
     ee_atr_values = self._estimate_atr_series(bars, ee_spec) if ee_spec is not None else None
     # Order Spec is a live-trading execution policy. Historical backtests
     # must be controlled only by request.execution (for example
@@ -398,6 +1011,16 @@ async def replay_history_batch(
             "Using optimized workflow signals for matching symbol/timeframe/date range.",
             self._signal_log_context(signals),
         )
+    if capacity is not None:
+        from .portfolio import replay_portfolio_batch
+        return await replay_portfolio_batch(self, run_id=run_id, workflow=workflow,
+            market_data=market_data, ee_spec=ee_spec, session=session, policies=policies,
+            total_bars=total_bars, final_chunk=final_chunk, signals=signals,
+            stateful_bar_evaluation=stateful_bar_evaluation, risk_spec=risk_spec,
+            ee_atr_values=ee_atr_values, entry_order_spec=entry_order_spec,
+            market_close_rule=market_close_rule, observer=observer,
+            entry_day_timezone=entry_day_timezone, source_entry_limit=source_entry_limit,
+            entry_count_limit=entry_count_limit, curve_interval=curve_interval, notify_interval=notify_interval)
     last_cooperative_yield = time.monotonic()
     for index, bar in enumerate(bars):
         # A thousand synchronous incremental bars can starve meter renewal even
@@ -416,171 +1039,14 @@ async def replay_history_batch(
         raw_signal = signals[index] if signals is not None else None
         # Session safety runs before pending fills, so a missing cutoff bar
         # cannot be hidden by a next-session pending exit fill.
-        if position is not None:
-            forced = session_policy.liquidation(
-                request.execution,
-                bar,
-                request.timeframe,
-                position.entry_time,
-                symbol=position.symbol,
-            )
-            if forced is not None and session_policy.is_bar_open_liquidation(forced, bar):
-                self._update_excursion(position, float(forced["price"]))
-                position, cash = self._close_position(
-                    state=state,
-                    position=position,
-                    bar=bar,
-                    price=float(forced["price"]),
-                    cash=cash,
-                    point_value=point_value,
-                    reason=forced.get("reason", "market_close_protection"),
-                    ee_rule_id=forced.get("ruleId", "market_close_protection.default"),
-                    exit_time=forced["timestamp"],
-                )
-                if state.trades and forced.get("reason") == "no_overnight_positions":
-                    state.trades[-1].risk_trigger = session_policy.liquidation_evidence(forced)
-                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
-                    observer.pending_terminal(pending_order, current_time)
-                pending_order = None
-                pending_exit_order = None
-        if pending_exit_order is not None:
-            pending_exit_order, lifecycle_event = advance_pending_exit_order(
-                pending_exit_order,
-                bar,
-                bar_index=session.processed_bars + index,
-            )
-            if (
-                lifecycle_event is not None
-                and lifecycle_event.state in {"PARTIALLY_FILLED", "FILLED"}
-                and lifecycle_event.price is not None
-                and position is not None
-            ):
-                fill_quantity = float(lifecycle_event.trace.get("fillQuantity") or 0.0)
-                position, cash = self._apply_exit_fill(
-                    state=state,
-                    position=position,
-                    bar=bar,
-                    fill_price=lifecycle_event.price,
-                    fill_quantity=fill_quantity,
-                    cash=cash,
-                    point_value=point_value,
-                    reason=str(pending_exit_order.signal.get("reason") or "strategy_exit"),
-                    ee_rule_id=(
-                        str(pending_exit_order.signal.get("eeRuleId"))
-                        if pending_exit_order.signal.get("eeRuleId")
-                        else None
-                    ),
-                    exit_signal=pending_exit_order.signal,
-                )
-            if pending_exit_order.state not in {"PENDING_ORDER", "PARTIALLY_FILLED"}:
-                pending_exit_order = None
-        if pending_order is not None:
-            if not session_policy.pending_entry_allowed(
-                request.execution,
-                pending_order.created_at,
-                current_time,
-                request.timeframe,
-                symbol=pending_order.symbol,
-                order_type=pending_order.order_type,
-            ) or self._market_close_entry_blocked(
-                market_close_rule,
-                current_time,
-                symbol=str(pending_order.symbol or request.symbols[0]).strip().upper(),
-            ):
-                state.markers.append(
-                    {
-                        "time": current_time.isoformat(),
-                        "position": "aboveBar",
-                        "color": "#dc2626",
-                        "shape": "square",
-                        "text": "Pending entry cancelled: session deadline",
-                    }
-                )
-                session.filled_entry_budget.release(pending_order.order_id)
-                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
-                    observer.pending_terminal(pending_order, current_time)
-                pending_order = None
-            else:
-                pending_risk = self._evaluate_pending_order_risk(
-                    risk_spec,
-                    pending_order,
-                    bar,
-                    bar_index=session.processed_bars + index,
-                )
-                applied_entry = False
-                pending_order, lifecycle_event = advance_pending_entry_order(
-                    pending_order,
-                    bar,
-                    bar_index=session.processed_bars + index,
-                    risk_decisions=pending_risk,
-                    entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
-                )
-                if (
-                    lifecycle_event is not None
-                    and lifecycle_event.state == "FILLED"
-                    and lifecycle_event.price is not None
-                ):
-                    feedback_ref = (
-                        execution_feedback_ref_from_signal(pending_order.signal)
-                        if session.execution_feedback is not None else None
-                    )
-                    previous_position = position
-                    position, cash = self._apply_signal(
-                        state=state,
-                        signal=pending_order.signal,
-                        bar=bar,
-                        bar_index=session.processed_bars + index,
-                        fill_price=lifecycle_event.price,
-                        cash=cash,
-                        position=position,
-                        ee_spec=ee_spec,
-                        ee_atr=(session.previous_bar_ee_atr
-                            if index == 0 and request.execution.fill_model.type == "next_bar_open"
-                            else self._entry_ee_atr(
-                                ee_atr_values, index, request.execution.fill_model.type,
-                            )),
-                        point_value=point_value,
-                    )
-                    applied_entry = position is not None and position is not previous_position and position.quantity > 0
-                    if applied_entry:
-                        position.entry_order['nativeOrderId'] = pending_order.order_id
-                        position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
-                        emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
-                            orderId=pending_order.order_id, quantity=position.quantity, price=position.entry_price)
-
-                    if (session.execution_feedback is not None and position is not None
-                            and position is not previous_position and position.quantity > 0):
-                        # Lifecycle FILLED can still be rejected by final sizing,
-                        # frozen limits or stop validation inside _apply_signal.
-                        session.execution_feedback.record_applied_entry(
-                            pending_order.order_id, feedback_ref, position.quantity,
-                            position.entry_time, symbol=position.symbol, side=position.side.lower(),
-                        )
-                        position.entry_order["executionFeedbackRef"] = feedback_ref
-                    if position is not None and position.quantity > 0:
-                        budget = session.filled_entry_budget
-                        budget.timezone_name = entry_day_timezone(position.symbol)
-                        budget.record_fill(
-                            pending_order.order_id, position.entry_time, quantity=position.quantity
-                        )
-                        session.risk_trade_count_by_day = budget.counts()
-                    if position is not None and position.entry_order.get("entryProtectionExit"):
-                        # Only the fixed-reference TP entry contract installs
-                        # this marker. Record the real fill first, then exit at
-                        # that fill before observing any execution-bar range.
-                        position, cash = self._close_if_stop_or_target_hit(
-                            state=state, position=position, bar=bar,
-                            cash=cash, point_value=point_value,
-                        )
-                if pending_order.state != "PENDING_ORDER":
-                    emit_trace('ORDER_TERMINAL', timestamp=current_time,
-                        source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
-                        lifecycleState=pending_order.state, appliedEntry=applied_entry,
-                        reason=(lifecycle_event.reason if lifecycle_event is not None else None))
-                    session.filled_entry_budget.release(pending_order.order_id)
-                    if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
-                        observer.pending_terminal(pending_order, current_time)
-                    pending_order = None
+        position, cash, pending_order, pending_exit_order = _advance_lot_open(
+            self, state=state, request=request, session=session, position=position,
+            pending_order=pending_order, pending_exit_order=pending_exit_order,
+            bar=bar, index=index, current_time=current_time, cash=cash,
+            point_value=point_value, ee_spec=ee_spec, ee_atr_values=ee_atr_values,
+            session_policy=session_policy, market_close_rule=market_close_rule,
+            observer=observer, entry_day_timezone=entry_day_timezone, risk_spec=risk_spec,
+        )
         if stateful_bar_evaluation:
             raw_signal = await self._run_stateful_workflow_bar(
                 workflow,
@@ -748,414 +1214,32 @@ async def replay_history_batch(
                 pending_exit_order = None
                 if state.trades and intrabar_account_risk_trigger is not None:
                     state.trades[-1].risk_trigger = dict(intrabar_account_risk_trigger)
-        if position is not None:
-            self._update_excursion(position, float(bar["close"]))
-            market_close_exit = self._historical_market_close_exit(
-                market_close_rule,
-                bar,
-                request.timeframe,
-                symbol=position.symbol,
-            )
-            liquidation = session_policy.liquidation
-
-            frozen_close = liquidation(
-                request.execution,
-                bar,
-                request.timeframe,
-                position.entry_time,
-                symbol=position.symbol,
-            )
-            if frozen_close is not None and (
-                market_close_exit is None
-                or frozen_close["timestamp"] < market_close_exit["timestamp"]
-            ):
-                market_close_exit = frozen_close
-            if (
-                market_close_exit is not None
-                and market_close_exit.get("reason") == "no_overnight_positions"
-                and not session_policy.is_bar_open_liquidation(market_close_exit, bar)
-            ):
-                # A protective fill observable within the completed bar
-                # precedes the close-price session liquidation.
-                position, cash = self._close_if_stop_or_target_hit(
-                    state=state, position=position, bar=bar, cash=cash, point_value=point_value
-                )
-            if position is not None and market_close_exit is not None:
-                position, cash = self._close_position(
-                    state=state,
-                    position=position,
-                    bar=bar,
-                    price=float(market_close_exit["price"]),
-                    cash=cash,
-                    point_value=point_value,
-                    reason=market_close_exit.get("reason", "market_close_protection"),
-                    ee_rule_id=market_close_exit.get("ruleId", "market_close_protection.default"),
-                    exit_time=market_close_exit["timestamp"],
-                )
-                if state.trades and market_close_exit.get("reason") == "no_overnight_positions":
-                    state.trades[-1].risk_trigger = session_policy.liquidation_evidence(
-                        market_close_exit
-                    )
-                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
-                    observer.pending_terminal(pending_order, current_time)
-                pending_order = None
-                pending_exit_order = None
-            elif position is not None:
-                position, cash = self._close_if_stop_or_target_hit(
-                    state=state,
-                    position=position,
-                    bar=bar,
-                    cash=cash,
-                    point_value=point_value,
-                )
-        if position is not None:
-            position_risk = self._position_risk_exit_decision(
-                risk_spec,
-                position=position,
-                bar=bar,
-                point_value=point_value,
-                timeframe=request.timeframe,
-            )
-            if position_risk is not None:
-                rule_id = str(
-                    position_risk.get("ruleId") or position_risk.get("type") or "strategy_risk"
-                )
-                position, cash = self._close_position(
-                    state=state,
-                    position=position,
-                    bar=bar,
-                    price=float(bar["close"]),
-                    cash=cash,
-                    point_value=point_value,
-                    reason=str(
-                        position_risk.get("reason") or "strategy position risk limit breached"
-                    ),
-                    ee_rule_id=rule_id,
-                    exit_time=self._bar_close_timestamp(bar, request.timeframe),
-                )
-                if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
-                    observer.pending_terminal(pending_order, current_time)
-                pending_order = None
-                pending_exit_order = None
-        if position is not None:
-            if ee_spec is not None and position.ee_context is not None:
-                bar_close_time = self._bar_close_timestamp(bar, request.timeframe)
-                signal_action, signal_side = ee_signal_context_from_action(
-                    signal.get("action") if isinstance(signal, Mapping) else None,
-                    signal.get("side") if isinstance(signal, Mapping) else None,
-                )
-                position.ee_context.state_metrics.holding_bars += 1
-                position.ee_context.state_metrics.holding_seconds = int(
-                    max((bar_close_time - position.entry_time).total_seconds(), 0.0)
-                )
-                ee_timeframe = (
-                    ee_spec.strategy_ee_spec.runtime.timeframe
-                    if ee_spec.strategy_ee_spec is not None
-                    else None
-                )
-                decision, position.ee_context, exit_signal = evaluate_exit_batch(
-                    ee_spec,
-                    position.ee_context,
-                    EEMarketSnapshot(
-                        price=float(bar["close"]),
-                        **ee_completed_bar_fields(bar),
-                        timestamp=bar_close_time.isoformat(),
-                        timeframe=ee_timeframe,
-                        atr=ee_atr_values[index] if ee_atr_values is not None else None,
-                        barIndex=session.processed_bars + index,
-                        isBarClose=True,
-                        confirmedTimeframes=[ee_timeframe] if ee_timeframe else [],
-                    ),
-                    raw_signal.get("_backtestCandidates", [raw_signal])
-                    if isinstance(raw_signal, Mapping)
-                    else [],
-                )
-                emit_trace('EE_DECISION', timestamp=bar_close_time, source_key=position.entry_order.get('sourceSignalKey'),
-                    action=decision.action.type, ruleId=decision.source.rule_id)
-                signal = exit_signal
-                if observer is not None:
-                    observer.exit_checks += 1
-                action = decision.action.type
-                exit_quantity = (
-                    self._ee_exit_quantity(
-                        position.quantity,
-                        action=action,
-                        quantity=decision.action.quantity,
-                        close_percent=decision.action.close_percent,
-                        symbol=position.symbol,
-                    ) if action in {"EXIT_POSITION", "PARTIAL_EXIT"} else 0.0
-                )
-                # A percentage below one futures contract cannot produce a
-                # zero-sized order, execution plan or fractional fill.
-                if action in {"EXIT_POSITION", "PARTIAL_EXIT"} and exit_quantity > 0:
-                    target_price = float(decision.action.target_price or bar["close"])
-                    order_runner_fill_price, order_runner_plan = (
-                        self._resolve_order_runner_backtest_fill(
-                            order_spec=order_spec,
-                            signal={
-                                **dict(signal or {}),
-                                "symbol": position.symbol,
-                                "action": "SELL" if position.side == "LONG" else "BUY",
-                                "positionSide": position.side,
-                                "quantity": exit_quantity,
-                                "targetStopPrice": target_price,
-                                "triggerPrice": float(bar["close"]),
-                                "reason": decision.action.reason,
-                            },
-                            quantity=exit_quantity,
-                            price=float(bar["close"]),
-                            bar=bar,
-                        )
-                    )
-                    # EXIT_POSITION/PARTIAL_EXIT are market decisions. A
-                    # theoretical EE threshold is not a retroactive fill.
-                    close_price = float(bar["close"])
-                    can_close_position = True
-                    if order_runner_plan is not None:
-                        if order_runner_fill_price is not None:
-                            close_price = order_runner_fill_price
-                        else:
-                            # A rejected protective exit must not skip the remainder of this bar.
-                            # Doing so strands the position and corrupts chart/progress/PnL state.
-                            can_close_position = False
-                    if can_close_position:
-                        if request.execution.fill_model.type == "next_bar_open":
-                            if pending_exit_order is None:
-                                pending_exit_order, _ = create_pending_exit_order(
-                                    {
-                                        "symbol": position.symbol,
-                                        "side": position.side,
-                                        "quantity": position.quantity,
-                                        "ownerRouteKey": position.owner_route_key,
-                                        "entryRouteEpisodeId": position.entry_route_episode_id,
-                                    },
-                                    {
-                                        **dict(signal or {}),
-                                        "symbol": position.symbol,
-                                        "action": "SELL" if position.side == "LONG" else "BUY",
-                                        "intent": "EXIT",
-                                        "quantity": exit_quantity,
-                                        "reason": decision.action.reason,
-                                        "eeRuleId": decision.source.rule_id,
-                                    },
-                                    order_spec={"defaults": {"orderType": "MKT"}},
-                                    bar_index=session.processed_bars + index,
-                                    timestamp=bar_close_time,
-                                    quantity=exit_quantity,
-                                    next_open_schedule=getattr(request.execution, "strategyNextOpenSchedule", None),
-                                )
-                                binding = pending_exit_order.signal.get("metadata", {}).get("nextOpenScheduleBinding")
-                                if binding is not None:
-                                    emit_trace("NEXT_OPEN_SCHEDULE", timestamp=bar_close_time,
-                                        orderId=pending_exit_order.order_id, intent="EXIT", **binding)
-                        else:
-                            position, cash = self._apply_exit_fill(
-                                state=state,
-                                position=position,
-                                bar=bar,
-                                fill_price=close_price,
-                                fill_quantity=exit_quantity,
-                                cash=cash,
-                                point_value=point_value,
-                                reason=decision.action.reason,
-                                ee_rule_id=decision.source.rule_id,
-                                order_runner_plan=order_runner_plan,
-                                exit_time=bar_close_time,
-                                exit_signal=signal,
-                            )
-                elif action in {"PLACE_STOP", "MOVE_STOP", "PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
-                    if decision.action.target_price is not None:
-                        if action in {"PLACE_STOP", "MOVE_STOP"}:
-                            position.stop_loss = float(decision.action.target_price)
-                        elif action in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
-                            position.take_profit = float(decision.action.target_price)
+        position, cash, pending_order, pending_exit_order, signal = _advance_lot_exits(
+            self, state=state, request=request, session=session, position=position,
+            pending_order=pending_order, pending_exit_order=pending_exit_order,
+            bar=bar, index=index, cash=cash, point_value=point_value,
+            signal=signal, raw_signal=raw_signal, ee_spec=ee_spec,
+            ee_atr_values=ee_atr_values, session_policy=session_policy,
+            market_close_rule=market_close_rule, risk_spec=risk_spec,
+            order_spec=order_spec, observer=observer, current_time=current_time,
+        )
         account_rules_allow_entry = session.account_rule_state is None or (
             not session.account_rule_state.hard_breach
             and not session.account_rule_state.session_locked
         )
         for signal in entry_candidates:
-            if (signal is not None and self._is_entry_signal(signal)
-                    and getattr(request.execution, "strategyNextOpenSchedule", None) is not None):
-                signal = request.execution.strategyNextOpenSchedule.bind(signal,
-                    created_at=current_time, symbol=str(signal.get("symbol") or request.symbols[0]))
-                binding = signal.get("metadata", {}).get("nextOpenScheduleBinding")
-                if binding is not None:
-                    emit_trace("NEXT_OPEN_SCHEDULE", timestamp=self._bar_close_timestamp(bar, request.timeframe),
-                        source_key=trace_source_key(signal), intent="ENTRY", **binding)
-            source_count_allows_entry = True
-            source_count_time = current_time
-            if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal):
-                source_count_time = (source_entry_limit.next_open_time(signal, current_time)
-                    if request.execution.fill_model.type == "next_bar_open"
-                    else self._bar_close_timestamp(bar, request.timeframe))
-                session.filled_entry_budget.timezone_name = source_entry_limit.timezone
-                source_count_allows_entry = session.filled_entry_budget.has_capacity(
-                    source_count_time, limit=source_entry_limit.maxFilledEntriesPerTradingDay)
-            if signal is not None and self._is_entry_signal(signal):
-                emit_trace('OPPORTUNITY', timestamp=self._bar_close_timestamp(bar, request.timeframe),
-                    source_key=trace_source_key(signal), positionOpen=position is not None,
-                    pendingEntry=pending_order is not None, pendingExit=pending_exit_order is not None,
-                    accountAllowed=account_rules_allow_entry)
-            can_enter = (
-                signal is not None
-                and self._is_entry_signal(signal)
-                and position is None
-                and pending_order is None
-                and pending_exit_order is None
-                and account_rules_allow_entry
-                and source_count_allows_entry
-                and session_policy.entry_time(
-                    request.execution,
-                    current_time,
-                    request.timeframe,
-                    at_close=True,
-                    symbol=str(signal.get("symbol") or request.symbols[0]),
-                )
-                is not None
-                and not self._market_close_entry_blocked(
-                    market_close_rule,
-                    signal.get("timestamp") or current_time,
-                    symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper(),
-                )
-                and self._entry_risk_allows(
-                    risk_spec,
-                    signal,
-                    request,
-                    session,
-                    exit_engine_spec=ee_spec,
-                    entry_atr=ee_atr_values[index] if ee_atr_values is not None else None,
-                    entry_cash=cash,
-                    last_realized_loss_at=next(
-                        (trade.exit_time for trade in reversed(state.trades) if trade.pnl < 0),
-                        None,
-                    ),
-                )
+            position, cash, pending_order, pending_exit_order, filled_risk_bar = await _advance_entry(
+                self, state=state, request=request, session=session, signal=signal,
+                position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
+                bar=bar, index=index, current_time=current_time, cash=cash,
+                point_value=point_value, ee_spec=ee_spec, ee_atr_values=ee_atr_values,
+                session_policy=session_policy, market_close_rule=market_close_rule,
+                risk_spec=risk_spec, entry_order_spec=entry_order_spec, observer=observer,
+                entry_day_timezone=entry_day_timezone, source_entry_limit=source_entry_limit,
+                entry_count_limit=entry_count_limit, account_rules_allow_entry=account_rules_allow_entry,
             )
-            if observer is not None and getattr(observer, "account_recorder", None) is not None and self._is_entry_signal(signal):
-                if position is not None:
-                    reason = "position_already_open"
-                elif pending_order is not None or pending_exit_order is not None:
-                    reason = "pending_order"
-                elif not account_rules_allow_entry:
-                    reason = "account_risk_locked"
-                elif not source_count_allows_entry:
-                    reason = "strategy_filled_entry_count_limit"
-                elif session_policy.entry_time(request.execution, current_time, request.timeframe,
-                        at_close=True, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
-                    reason = "session_entry_blocked"
-                elif self._market_close_entry_blocked(market_close_rule, signal.get("timestamp") or current_time,
-                        symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper()):
-                    reason = "market_close_entry_blocked"
-                else:
-                    reason = "risk_blocked"
-                observer.entry_gate(signal, allowed=can_enter, reason=reason, position=position,
-                    pending=pending_order, event_time=self._bar_close_timestamp(bar, request.timeframe))
-            if (not source_count_allows_entry and signal is not None and self._is_entry_signal(signal)):
-                emit_trace('STRATEGY_ENTRY_LIMIT', timestamp=current_time, source_key=trace_source_key(signal),
-                    reason="strategy_filled_entry_count_limit",
-                    maxFilledEntriesPerTradingDay=source_entry_limit.maxFilledEntriesPerTradingDay)
-            admit = getattr(self, "_admit_historical_entry", None)
-            if can_enter and (admit is None or await admit(signal, bar, session)):
-                if session.execution_feedback is not None:
-                    # Freeze a valid ref before the entry intent is created.
-                    execution_feedback_ref_from_signal(signal)
-                pending_order, _ = create_pending_entry_order(
-                    signal,
-                    order_spec=entry_order_spec,
-                    bar_index=session.processed_bars + index,
-                    timestamp=current_time,
-                    entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
-                )
-                if pending_order is not None:
-                    budget = session.filled_entry_budget
-                    budget.timezone_name = entry_day_timezone(pending_order.symbol)
-                    if budget.reserve(
-                        pending_order.order_id, source_count_time, limit=entry_count_limit
-                    ):
-                        emit_trace('ORDER', timestamp=current_time, source_key=trace_source_key(signal),
-                            orderId=pending_order.order_id, state='SUBMITTED', quantity=pending_order.quantity)
-                        self._record_entry_risk_state(signal, request, session)
-                        if observer is not None and getattr(observer, "account_recorder", None) is not None:
-                            observer.pending_submitted(pending_order, current_time)
-                    else:
-                        if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
-                            observer.pending_terminal(pending_order, current_time)
-                        pending_order = None
-                # A market order with bar_close fills at this observed close,
-                # not as an implicit limit waiting for a later price touch.
-                # Explicit limit signals and next_bar_open retain their pending lifecycle.
-                if (pending_order is not None and pending_order.order_type == "MKT"
-                        and request.execution.fill_model.type == "bar_close"
-                        and str(pending_order.signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"}):
-                    close_price = float(bar["close"])
-                    pending_risk = self._evaluate_pending_order_risk(
-                        risk_spec, pending_order, bar,
-                        bar_index=session.processed_bars + index,
-                    )
-                    blocked = any(str(item.get("action") or "").upper() in {
-                        "REJECT", "REJECT_ORDER", "REJECT_PENDING_ORDER", "CANCEL_PENDING_ORDER"
-                    } for item in pending_risk)
-                    if not blocked:
-                        feedback_ref = (
-                            execution_feedback_ref_from_signal(pending_order.signal)
-                            if session.execution_feedback is not None else None
-                        )
-                        previous_position = position
-                        position, cash = self._apply_signal(
-                            state=state,
-                            signal=pending_order.signal,
-                            bar=bar,
-                            bar_index=session.processed_bars + index,
-                            fill_price=close_price,
-                            cash=cash,
-                            position=position,
-                            ee_spec=ee_spec,
-                            ee_atr=self._entry_ee_atr(ee_atr_values, index, "bar_close"),
-                            point_value=point_value,
-                        )
-                        pending_order.state = "FILLED" if position is not None and position is not previous_position else "REJECTED"
-                        if position is not None and position is not previous_position and position.quantity > 0:
-                            position.entry_order['nativeOrderId'] = pending_order.order_id
-                            position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
-                            emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
-                                orderId=pending_order.order_id, quantity=position.quantity, price=position.entry_price)
-
-                        if (session.execution_feedback is not None and position is not None
-                                and position is not previous_position and position.quantity > 0):
-                            # Lifecycle FILLED can still be rejected by final sizing,
-                            # frozen limits or stop validation inside _apply_signal.
-                            session.execution_feedback.record_applied_entry(
-                                pending_order.order_id, feedback_ref, position.quantity,
-                                position.entry_time, symbol=position.symbol, side=position.side.lower(),
-                            )
-                            position.entry_order["executionFeedbackRef"] = feedback_ref
-                        if position is not None and position is not previous_position and position.quantity > 0:
-                            budget = session.filled_entry_budget
-                            budget.timezone_name = entry_day_timezone(position.symbol)
-                            budget.record_fill(
-                                pending_order.order_id, position.entry_time, quantity=position.quantity
-                            )
-                            session.risk_trade_count_by_day = budget.counts()
-                        if position is not None and position.entry_order.get("entryProtectionExit"):
-                            # Only the fixed-reference TP entry contract installs
-                            # this marker. Record the real fill first, then exit at
-                            # that fill before observing any execution-bar range.
-                            position, cash = self._close_if_stop_or_target_hit(
-                                state=state, position=position, bar=bar,
-                                cash=cash, point_value=point_value,
-                            )
-                    if blocked:
-                        pending_order.state = "REJECTED"
-                    emit_trace('ORDER_TERMINAL', timestamp=self._bar_close_timestamp(bar, request.timeframe),
-                        source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
-                        lifecycleState=pending_order.state,
-                        appliedEntry=(position is not None and not blocked and position is not previous_position))
-                    session.filled_entry_budget.release(pending_order.order_id)
-                    if observer is not None and getattr(observer, "account_recorder", None) is not None:
-                        observer.pending_terminal(pending_order, self._bar_close_timestamp(bar, request.timeframe))
-                    pending_order = None
-                    if position is not None and position.entry_time >= self._bar_close_timestamp(bar, request.timeframe):
-                        account_risk_bar = {**bar, "open": close_price, "high": close_price, "low": close_price}
+            if filled_risk_bar is not None:
+                account_risk_bar = filled_risk_bar
         equity = cash
         risk_equity = cash
         if position is not None:

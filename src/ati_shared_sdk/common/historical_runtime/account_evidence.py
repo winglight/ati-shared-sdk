@@ -79,6 +79,7 @@ def account_rule_configuration(risk_spec: Mapping[str, Any], execution: Any,
             "effectiveDailyLossAmount": amount,
             "sessionTimezone": "America/Chicago", "sessionReopenTime": "17:00",
             "riskSpec": copy.deepcopy(dict(risk_spec)), "riskSpecDigest": evidence_digest(risk_spec),
+            **({"entryCapacitySpec": raw["entryCapacitySpec"]} if raw.get("entryCapacitySpec") is not None else {}),
             "currency": raw.get("currency"),
             "currencySource": "execution.currency" if raw.get("currency") is not None else "unspecified",
             **copy.deepcopy(dict(pre_fold_evidence or {})), "rules": rules}
@@ -170,11 +171,20 @@ class AccountDecisionRecorder:
 
     def advance(self, state: Any, transition: Any, *, phase: str, event_time: Any,
                 position: Any = None, settled_trade: Mapping[str, Any] | None = None,
-                bar: Mapping[str, Any]) -> None:
+                bar: Mapping[str, Any], positions: Any = None) -> None:
         source_key = (position.entry_order.get("sourceSignalKey") if position is not None else None)
         proof = self.sources.get(source_key)
         first_post_fill = (phase == "bar_account_observation" and proof is not None and
                            proof.get("fillSequence") is not None and "firstPostFillSequence" not in proof)
+        first_post_fill_keys = []
+        if positions is not None:
+            for lot in positions:
+                key = lot.entry_order.get("sourceSignalKey")
+                candidate = self.sources.get(key)
+                if (phase == "bar_account_observation" and candidate is not None
+                        and candidate.get("fillSequence") is not None and "firstPostFillSequence" not in candidate):
+                    first_post_fill_keys.append(key)
+            first_post_fill = bool(first_post_fill_keys)
         if first_post_fill:
             phase = "post_fill_account_observation"
         event = self._event("advance", phase, event_time,
@@ -187,6 +197,9 @@ class AccountDecisionRecorder:
             sourceSignalKey=source_key, position=self.position_identity(position),
             barClock={"timestamp": str(bar.get("timestamp") or bar.get("time")),
                       **({"end": str(bar["end"])} if bar.get("end") is not None else {})})
+        if positions is not None:
+            event["positions"] = [self.position_identity(lot) for lot in positions]
+            event["postFillSourceSignalKeys"] = first_post_fill_keys
         if settled_trade is not None:
             event.update(settledTradeId=settled_trade["tradeId"], settledPnl=settled_trade["pnl"],
                          settledQuantity=settled_trade["quantity"])
@@ -198,7 +211,10 @@ class AccountDecisionRecorder:
         self.latest = event
         if phase != "realized_settlement":
             self.bar_observation = event
-        if first_post_fill:
+        if positions is not None:
+            for key in first_post_fill_keys:
+                self.sources[key]["firstPostFillSequence"] = event["sequence"]
+        elif first_post_fill:
             proof["firstPostFillSequence"] = event["sequence"]
         self._advance_count += 1
         self._advance_hash.update(json.dumps(event, sort_keys=True, separators=(",", ":"),

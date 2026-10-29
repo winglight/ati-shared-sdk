@@ -45,7 +45,35 @@ class _ReplaySession:
     account_rule_state: AccountRuleState | None = None
     stateful_workflow: Any | None = None
     # Same lifetime as positions/pending orders; never restore in isolation.
+    entry_capacity: Any | None = None
     execution_feedback: Any | None = None
     risk_trade_count_by_day: dict[str, int] = field(default_factory=dict)
     risk_last_order_by_key: dict[str, datetime] = field(default_factory=dict)
     filled_entry_budget: FilledEntryBudget = field(default_factory=FilledEntryBudget)
+
+    def __getstate__(self):
+        # Native daily-entry budgets already expose a versioned checkpoint;
+        # serialize those facts instead of a process-local thread lock. The
+        # report owner persists its own trades/curves alongside this session.
+        state = dict(vars(self))
+        budget = state.pop("filled_entry_budget").snapshot()
+        return {
+            "schemaVersion": "historical-replay-session.v1",
+            "state": state,
+            "filledEntryBudget": budget,
+        }
+
+    def __setstate__(self, checkpoint):
+        from dataclasses import fields
+
+        if (
+            checkpoint.get("schemaVersion") != "historical-replay-session.v1"
+            or set(checkpoint) != {"schemaVersion", "state", "filledEntryBudget"}
+            or set(checkpoint["state"])
+            != {item.name for item in fields(self)} - {"filled_entry_budget"}
+        ):
+            raise ValueError("historical_replay_checkpoint_version_mismatch")
+        self.__dict__.update(checkpoint["state"])
+        self.filled_entry_budget = FilledEntryBudget.restore(checkpoint["filledEntryBudget"])
+        if self.entry_capacity is not None:
+            self.entry_capacity.assert_invariants()

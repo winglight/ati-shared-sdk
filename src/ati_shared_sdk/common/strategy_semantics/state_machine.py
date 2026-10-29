@@ -196,7 +196,7 @@ def compile_state_machine_config(
     _reject_unknown_fields(config, _CONFIG_FIELDS, path="config")
     if config.get("version") != STATE_MACHINE_VERSION:
         raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
-    if config.get('executionPositionContext') not in (None, 'native_flat_pending.v1'):
+    if config.get('executionPositionContext') not in (None, 'native_flat_pending.v1', 'native_entry_capacity.v1'):
         raise StateMachineError('Unsupported execution position context.', code='execution_position_context_invalid', path='config.executionPositionContext')
     market_clock = config.get('marketClockContext')
     if 'marketClockContext' in config:
@@ -445,7 +445,14 @@ def scan_state_machine(
     if compiled.config.get('executionPositionContext') is not None:
         from ..execution_position_context import (ExecutionPositionContextSnapshot,
             require_execution_position_snapshot, execution_position_feature_row)
-        if not isinstance(execution_position_context, ExecutionPositionContextSnapshot):
+        if compiled.config.get('executionPositionContext') == 'native_entry_capacity.v1':
+            from ..historical_runtime.entry_capacity import (EntryCapacitySnapshot,
+                require_entry_capacity_snapshot, entry_capacity_feature_row)
+            if not isinstance(execution_position_context, EntryCapacitySnapshot):
+                raise ValueError('entry_capacity_native_provider_required')
+            require_execution_position_snapshot = require_entry_capacity_snapshot
+            execution_position_feature_row = entry_capacity_feature_row
+        elif not isinstance(execution_position_context, ExecutionPositionContextSnapshot):
             raise ValueError('execution_position_provider_unavailable')
         if len(rows) != 1 or execution_position_timezone is None:
             raise ValueError('execution_position_current_row_required')

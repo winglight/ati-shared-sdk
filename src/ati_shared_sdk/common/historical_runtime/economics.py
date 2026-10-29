@@ -362,6 +362,7 @@ class HistoricalEconomicsMixin:
         exit_engine_spec: Any = None,
         entry_atr: float | None = None,
         entry_cash: float | None = None,
+        portfolio_positions: Any = None,
     ) -> bool:
         from ati_shared_sdk.common.pretrade_risk import bind_pretrade_risk_rule
 
@@ -401,7 +402,7 @@ class HistoricalEconomicsMixin:
                     symbols=request.symbols,
                     trade_count_by_day=session.risk_trade_count_by_day,
                     last_order_by_key=session.risk_last_order_by_key,
-                    positions_by_symbol={symbol: 0.0},
+                    positions_by_symbol={symbol: sum(p.quantity * (1 if p.side == "LONG" else -1) for p in portfolio_positions)} if portfolio_positions is not None else {symbol: 0.0},
                     point_value_resolver=self._point_value,
                     runtime_context={
                         'executionAccountRiskSnapshot': account_risk,
@@ -523,6 +524,7 @@ class HistoricalEconomicsMixin:
         ee_spec: ExitEngineSpec | None,
         ee_atr: float | None,
         point_value: float,
+        portfolio_positions: Any = None,
     ) -> tuple[_OpenPosition | None, float]:
         intent = str(signal.get("intent") or signal.get("action") or "").upper()
         # Exit-like workflow signals are evaluated by EE before this entry
@@ -564,10 +566,11 @@ class HistoricalEconomicsMixin:
         if (state.request.execution.fill_model.type == "bar_close" and (reference_take_profit
                 or str(signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"})):
             entry_time = max(entry_time, self._bar_close_timestamp(bar, state.request.timeframe))
-        existing_notional = abs(position.quantity * fill_price * point_value) if position else 0.0
+        held = portfolio_positions if portfolio_positions is not None else ([position] if position is not None else [])
+        existing_notional = sum(abs(p.quantity * fill_price * point_value) for p in held)
         entry_equity = cash
-        if position is not None:
-            entry_equity += (fill_price - position.entry_price) * position.quantity * point_value * (1 if position.side == "LONG" else -1)
+        for held_position in held:
+            entry_equity += (fill_price - held_position.entry_price) * held_position.quantity * point_value * (1 if held_position.side == "LONG" else -1)
         limit_reason = frozen_entry_limit_reason(state.request.execution, side=normalized_side,
             quantity=quantity, price=fill_price, point_value=point_value, equity=entry_equity,
             gross_notional=existing_notional, symbol_notional=existing_notional)
@@ -575,6 +578,8 @@ class HistoricalEconomicsMixin:
             state.markers.append({"time": entry_time.isoformat(), "position": "aboveBar", "color": "#dc2626",
                                   "shape": "square", "text": f"Entry blocked: {limit_reason}", "price": fill_price})
             return position, cash
+        if getattr(state.request.execution, "entryCapacitySpec", None) is not None and quantity != 1:
+            raise ValueError("entry_capacity_requires_one_contract_signal")
         ee_context = None
         if ee_spec is not None:
             risk_snapshot = signal.get("risk") if isinstance(signal.get("risk"), Mapping) else {}
@@ -648,6 +653,8 @@ class HistoricalEconomicsMixin:
         if sizing_reason:
             state.markers[-1]["text"] = f"Entry blocked: {sizing_reason}"
             return position, cash
+        if getattr(state.request.execution, "entryCapacitySpec", None) is not None and new_position.quantity != 1:
+            raise ValueError("entry_capacity_requires_one_contract_sizing")
         new_position.entry_order.update(filledEntryQuantity=new_position.quantity,
             timestamp=signal.get('timestamp'), sourceSignalKey=signal.get('sourceSignalKey'))
         return new_position, cash
