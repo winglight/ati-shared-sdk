@@ -265,6 +265,25 @@ class Confirmation(OptionModel):
     manual_override_reason: str | None
 
 
+class OptionPlanSpec(OptionModel):
+    _definition: ClassVar[str | None] = 'OptionPlanSpec'
+    protocol: Literal['option-plan/1.0']
+    basket_id: str
+    selection_hash: str
+    plan_version: int
+    legs: list[EconomicLeg]
+    groups: int
+    entry_policy: OptionEntryPolicy
+    order_policy: OptionOrderPolicy
+    risk_policy: OptionRiskPolicy
+    exit_policy: OptionExitPolicy
+    template_pins: list[TemplatePin]
+    algorithm_versions: AlgorithmVersions
+    confirmation: Confirmation
+    valuation_scenario: OptionValuationScenario | None = None
+    plan_profile: Literal['T02', 'T07', 'T09', 'T10', 'T04', 'T06', 'T08'] | None = None
+
+
 class OptionExecutionSpec(OptionModel):
     _definition: ClassVar[str | None] = 'OptionExecutionSpec'
     protocol: Literal['option-execution/1.0']
@@ -286,12 +305,23 @@ class OptionExecutionSpec(OptionModel):
     plan_profile: Literal['T02', 'T07', 'T09', 'T10', 'T04', 'T06', 'T08'] | None = None
 
 
+class LegacyPlanVersion(OptionModel):
+    _definition: ClassVar[str | None] = 'LegacyPlanVersion'
+    plan_id: str
+    basket_id: str
+    version: int
+    spec: OptionExecutionSpec
+    content_hash: str
+    resource_version: int
+    status: Literal['CONFIRMED', 'SUPERSEDED']
+
+
 class PlanVersion(OptionModel):
     _definition: ClassVar[str | None] = 'PlanVersion'
     plan_id: str
     basket_id: str
     version: int
-    spec: OptionExecutionSpec
+    spec: OptionPlanSpec
     content_hash: str
     resource_version: int
     status: Literal['CONFIRMED', 'SUPERSEDED']
@@ -496,7 +526,7 @@ class StartBasket(OptionModel):
     expected_version: int
     plan_hash: str
     trade_date: str
-    execution_target: ExecutionTarget
+    execution_target: ExecutionTarget | None = None
 
 
 class CloseBasket(OptionModel):
@@ -1201,7 +1231,9 @@ OptionRiskPolicy.model_rebuild()
 OptionExitPolicy.model_rebuild()
 AlgorithmVersions.model_rebuild()
 Confirmation.model_rebuild()
+OptionPlanSpec.model_rebuild()
 OptionExecutionSpec.model_rebuild()
+LegacyPlanVersion.model_rebuild()
 PlanVersion.model_rebuild()
 ExecutionLeg.model_rebuild()
 OrderGroup.model_rebuild()

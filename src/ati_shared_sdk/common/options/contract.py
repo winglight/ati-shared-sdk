@@ -77,7 +77,7 @@ def _validate_wire(name: str, value: Any) -> dict | list:
 def content_hash(name: str, value: dict) -> str:
     """Hash precisely the V9.2 definition fields after schema-directed normalization."""
     payload = validate_wire(name, value)
-    if name == "PlanVersion":
+    if name in {"PlanVersion", "LegacyPlanVersion"}:
         payload = payload["spec"]
     else:
         excludes = {

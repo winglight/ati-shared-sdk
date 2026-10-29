@@ -193,7 +193,7 @@ def validate_semantics(name: str, p: dict) -> None:
         if p["direction"] == "RANGE":
             require(p["target_low"] is not None and p["target_high"] is not None and
                     D(p["target_low"]) < D(p["target_high"]), "SPEC_INVALID", "Range view needs ordered price bounds.")
-    elif name in ("OptionStrategyVersion", "OptionSelection", "PlanVersion", "OptionExecutionSample", "OptionExecutionSampleV2", "ImportReceipt"):
+    elif name in ("OptionStrategyVersion", "OptionSelection", "PlanVersion", "LegacyPlanVersion", "OptionExecutionSample", "OptionExecutionSampleV2", "ImportReceipt"):
         require(p["content_hash"] == content_hash(name, p), "CONTENT_HASH_CONFLICT", "Content hash differs from canonical definition.", "/content_hash")
         if name == "OptionSelection":
             validate_legs(p["legs"], p["structure"])
@@ -206,7 +206,7 @@ def validate_semantics(name: str, p: dict) -> None:
             if p["target_at"]:
                 target_date = utc_datetime(p["target_at"]).astimezone(ZoneInfo("America/New_York")).date()
                 require(target_date <= date.fromisoformat(p["legs"][0]["contract"]["expiry"]), "TARGET_AFTER_EXPIRY", "View target exceeds expiry.")
-        elif name == "PlanVersion":
+        elif name in {"PlanVersion", "LegacyPlanVersion"}:
             require(p["version"] == p["spec"]["plan_version"] and p["basket_id"] == p["spec"]["basket_id"], "SPEC_INVALID", "Plan wrapper and SPEC differ.")
         elif name in ("OptionExecutionSample", "OptionExecutionSampleV2"):
             if name == "OptionExecutionSample":
@@ -275,7 +275,7 @@ def validate_semantics(name: str, p: dict) -> None:
             require(p["trailing_enabled"] == p["rule"]["mode"].startswith("trail"), "EXIT_RULE_INVALID", "Trailing flag differs from the selected exit rule.")
             require(not p["rule"]["keep_take_profit"] or p["take_profit_value"] is not None,
                     "EXIT_RULE_INVALID", "Keeping take profit requires a confirmed value.")
-    elif name == "OptionExecutionSpec":
+    elif name in {"OptionExecutionSpec", "OptionPlanSpec"}:
         from .plan_profiles import is_release_pin, profile_pin
         profile = p.get('plan_profile')
         if profile:
@@ -309,7 +309,8 @@ def validate_semantics(name: str, p: dict) -> None:
         if gate and gate.get('stage_close_groups') is not None:
             require(0<gate['stage_close_groups']<p['groups'],'PROFIT_STAGE_GROUPS_INVALID','A stage closes whole groups and must leave at least one group protected.')
         structure_family(p["legs"])
-        validate_bindings(p["legs"], p["bindings"], p["execution_target"])
+        if name == "OptionExecutionSpec":
+            validate_bindings(p["legs"], p["bindings"], p["execution_target"])
         require(utc_datetime(p["entry_policy"]["entry_deadline"]) < utc_datetime(p["exit_policy"]["due_at"]), "SPEC_INVALID", "Entry deadline must precede exit deadline.")
         require(sum(abs(leg["ratio"]) for leg in p["legs"]) * p["groups"] <= p["risk_policy"]["max_contracts"], "QUANTITY_EXCEEDED", "Plan exceeds max contracts.")
         schedule = p["entry_policy"].get("schedule")

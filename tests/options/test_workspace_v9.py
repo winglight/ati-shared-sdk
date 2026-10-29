@@ -5,7 +5,7 @@ import pytest
 from ati_shared_sdk.common.options.canonical import utc_datetime
 from ati_shared_sdk.common.options.contract import content_hash
 from ati_shared_sdk.common.options.errors import OptionDomainError
-from ati_shared_sdk.common.options.models import OptionExitPolicy,OptionExecutionSpec,OptionValuationScenario,PlanVersion
+from ati_shared_sdk.common.options.models import OptionExitPolicy,OptionExecutionSpec,OptionValuationScenario,LegacyPlanVersion as PlanVersion
 from ati_shared_sdk.common.options.exit_evaluator import ExitState,evaluate_exit,amend_exit_policy
 from ati_shared_sdk.common.options.schedule import entry_window,within_entry_window,automatic_day_eligible
 from ati_shared_sdk.common.options.workspace_pricing import workspace_prices
@@ -81,7 +81,7 @@ def test_amendments_cannot_change_object_or_loosen_distance(golden):
 def test_new_extensions_do_not_change_old_confirmed_hashes(golden):
     plan=PlanVersion.model_validate(golden['plan'])
     assert plan.model_dump(mode='json')==golden['plan']
-    assert content_hash('PlanVersion',plan.model_dump(mode='json'))==golden['plan']['content_hash']
+    assert content_hash('LegacyPlanVersion',plan.model_dump(mode='json'))==golden['plan']['content_hash']
 
 def daily():
     return N(entry_policy=N(schedule=N(valid_from='2026-10-30',valid_to='2026-11-05',entry_start='09:30',entry_end='10:30'),mode='DAILY_FIRST_APPROVED'),exit_policy=N(due_at='2026-11-05T20:45:00Z'),confirmation=N(confirmed_at='2026-10-30T13:31:00Z'))

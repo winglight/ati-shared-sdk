@@ -1731,6 +1731,94 @@
       ],
       "additionalProperties": false
     },
+    "OptionPlanSpec": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": "option-plan/1.0"
+        },
+        "basket_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "selection_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "plan_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "legs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EconomicLeg"
+          },
+          "minItems": 1,
+          "maxItems": 4
+        },
+        "groups": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "entry_policy": {
+          "$ref": "#/$defs/OptionEntryPolicy"
+        },
+        "order_policy": {
+          "$ref": "#/$defs/OptionOrderPolicy"
+        },
+        "risk_policy": {
+          "$ref": "#/$defs/OptionRiskPolicy"
+        },
+        "exit_policy": {
+          "$ref": "#/$defs/OptionExitPolicy"
+        },
+        "template_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TemplatePin"
+          },
+          "minItems": 0
+        },
+        "algorithm_versions": {
+          "$ref": "#/$defs/AlgorithmVersions"
+        },
+        "confirmation": {
+          "$ref": "#/$defs/Confirmation"
+        },
+        "valuation_scenario": {
+          "$ref": "#/$defs/OptionValuationScenario"
+        },
+        "plan_profile": {
+          "enum": [
+            "T02",
+            "T07",
+            "T09",
+            "T10",
+            "T04",
+            "T06",
+            "T08"
+          ]
+        }
+      },
+      "required": [
+        "protocol",
+        "basket_id",
+        "selection_hash",
+        "plan_version",
+        "legs",
+        "groups",
+        "entry_policy",
+        "order_policy",
+        "risk_policy",
+        "exit_policy",
+        "template_pins",
+        "algorithm_versions",
+        "confirmation"
+      ],
+      "additionalProperties": false
+    },
     "OptionExecutionSpec": {
       "type": "object",
       "properties": {
@@ -1832,7 +1920,7 @@
       ],
       "additionalProperties": false
     },
-    "PlanVersion": {
+    "LegacyPlanVersion": {
       "type": "object",
       "properties": {
         "plan_id": {
@@ -1851,6 +1939,53 @@
         },
         "spec": {
           "$ref": "#/$defs/OptionExecutionSpec"
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "resource_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "CONFIRMED",
+            "SUPERSEDED"
+          ]
+        }
+      },
+      "required": [
+        "plan_id",
+        "basket_id",
+        "version",
+        "spec",
+        "content_hash",
+        "resource_version",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "PlanVersion": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "basket_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "spec": {
+          "$ref": "#/$defs/OptionPlanSpec"
         },
         "content_hash": {
           "type": "string",
@@ -2914,8 +3049,7 @@
       "required": [
         "expected_version",
         "plan_hash",
-        "trade_date",
-        "execution_target"
+        "trade_date"
       ],
       "additionalProperties": false
     },

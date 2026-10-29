@@ -283,6 +283,24 @@ export type Confirmation = {
   readonly "manual_override_reason": string | null;
 };
 
+export type OptionPlanSpec = {
+  readonly "protocol": "option-plan/1.0";
+  readonly "basket_id": string;
+  readonly "selection_hash": string;
+  readonly "plan_version": number;
+  readonly "legs": ReadonlyArray<EconomicLeg>;
+  readonly "groups": number;
+  readonly "entry_policy": OptionEntryPolicy;
+  readonly "order_policy": OptionOrderPolicy;
+  readonly "risk_policy": OptionRiskPolicy;
+  readonly "exit_policy": OptionExitPolicy;
+  readonly "template_pins": ReadonlyArray<TemplatePin>;
+  readonly "algorithm_versions": AlgorithmVersions;
+  readonly "confirmation": Confirmation;
+  readonly "valuation_scenario"?: OptionValuationScenario;
+  readonly "plan_profile"?: "T02" | "T07" | "T09" | "T10" | "T04" | "T06" | "T08";
+};
+
 export type OptionExecutionSpec = {
   readonly "protocol": "option-execution/1.0";
   readonly "basket_id": string;
@@ -303,11 +321,21 @@ export type OptionExecutionSpec = {
   readonly "plan_profile"?: "T02" | "T07" | "T09" | "T10" | "T04" | "T06" | "T08";
 };
 
-export type PlanVersion = {
+export type LegacyPlanVersion = {
   readonly "plan_id": string;
   readonly "basket_id": string;
   readonly "version": number;
   readonly "spec": OptionExecutionSpec;
+  readonly "content_hash": string;
+  readonly "resource_version": number;
+  readonly "status": "CONFIRMED" | "SUPERSEDED";
+};
+
+export type PlanVersion = {
+  readonly "plan_id": string;
+  readonly "basket_id": string;
+  readonly "version": number;
+  readonly "spec": OptionPlanSpec;
   readonly "content_hash": string;
   readonly "resource_version": number;
   readonly "status": "CONFIRMED" | "SUPERSEDED";
@@ -504,7 +532,7 @@ export type StartBasket = {
   readonly "expected_version": number;
   readonly "plan_hash": string;
   readonly "trade_date": string;
-  readonly "execution_target": ExecutionTarget;
+  readonly "execution_target"?: ExecutionTarget;
 };
 
 export type CloseBasket = {
