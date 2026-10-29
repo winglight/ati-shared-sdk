@@ -42,6 +42,24 @@ def test_explicit_risk_override_and_declared_distance_keep_precedence():
     assert resolve_pretrade_risk_distance({}, ee('fixed_points',4), 10) == 4
 
 
+def test_fixed_mnq_stop_binds_without_atr_and_enforces_quantity_and_budget():
+    rule = {'type': 'max_risk_per_trade', 'params': {'maxRiskPerTrade': 86.78}}
+    original = copy.deepcopy(rule)
+    bound = bind_pretrade_risk_rule(rule, scope='order', exit_engine_spec=ee('fixed_points', 40))
+    assert bound['params']['stopDistancePoints'] == 40
+    for quantity, expected in [(1, 'allow'), (2, 'block')]:
+        result = evaluate_runtime_risk_rule(bound, scope='order', signal={'symbol': 'MNQ', 'quantity': quantity},
+            default_quantity=quantity, point_value_resolver=lambda symbol: 2)
+        assert result['decision'] == expected
+        assert result['metrics']['estimatedRisk'] == quantity * 80
+    assert rule == original
+
+
+def test_disabled_fixed_stop_does_not_invent_planned_risk():
+    rule = {'type': 'max_risk_per_trade', 'params': {'maxRiskPerTrade': 86.78}}
+    assert bind_pretrade_risk_rule(rule, scope='order', exit_engine_spec=ee('fixed_points', 40, enabled=False)) is rule
+
+
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), "invalid", -2, 0])
 def test_invalid_explicit_risk_override_never_falls_back_to_ee(invalid):
     rule = {"type":"max_risk_per_trade", "params":{"maxRiskPerTrade":100,"atrMultiple":invalid}}
