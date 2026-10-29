@@ -153,6 +153,10 @@ def declared_feature_output_fields(
         if config.get('executionPositionContext') == 'native_flat_pending.v1':
             from ..execution_position_context import EXECUTION_POSITION_FEATURES
             fields.update(EXECUTION_POSITION_FEATURES)
+        if config.get('executionPositionContext') == 'native_entry_capacity.v1':
+            from ..execution_position_context import EXECUTION_POSITION_FEATURES
+            from ..historical_runtime.entry_capacity import ENTRY_CAPACITY_FEATURES
+            fields.update(EXECUTION_POSITION_FEATURES | ENTRY_CAPACITY_FEATURES)
         exports = config.get("exports")
         if isinstance(exports, Mapping):
             fields.update(str(name).strip() for name in exports if str(name).strip())
@@ -546,6 +550,10 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
     if target is not None and target.config.get('executionPositionContext') == 'native_flat_pending.v1':
         from ..execution_position_context import EXECUTION_POSITION_FEATURES
         features.update(EXECUTION_POSITION_FEATURES)
+    if target is not None and target.config.get('executionPositionContext') == 'native_entry_capacity.v1':
+        from ..execution_position_context import EXECUTION_POSITION_FEATURES
+        from ..historical_runtime.entry_capacity import ENTRY_CAPACITY_FEATURES
+        features.update(EXECUTION_POSITION_FEATURES | ENTRY_CAPACITY_FEATURES)
     edges = list(getattr(workflow, "edges", ()) or ())
     pending = [
         getattr(edge, "from_node_id", None)

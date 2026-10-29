@@ -655,7 +655,7 @@ class FeatureStateMachineNode(_RunnerBackedNode):
             "required": ["version", "partitionBy", "orderBy", "evaluation", "machines", "exports"],
             "properties": {
                 "version": {"type": "string", "const": "feature_state_machine.v1"},
-                "executionPositionContext": {"type": "string", "const": "native_flat_pending.v1"},
+                "executionPositionContext": {"type": "string", "enum": ["native_flat_pending.v1", "native_entry_capacity.v1"]},
                 "marketClockContext": {"type": "object", "additionalProperties": False,
                     "required": ["version", "timezone"], "properties": {
                         "version": {"type": "string", "const": "bar_clock.v1"},
@@ -1154,7 +1154,7 @@ class DecisionSignalRuleEngineNode(_RunnerBackedNode):
                         "signal_rule_engine.dsl.v3",
                     ],
                 },
-                "entryExecutionGate": {"type": "string", "const": "flat_no_pending.v1"},
+                "entryExecutionGate": {"type": "string", "enum": ["flat_no_pending.v1", "entry_capacity.v1"]},
                 "requireCausalAvailability": {"type": "boolean"},
                 "direction": {"type": "string", "enum": ["long_only", "short_only", "long_short"]},
                 "combine": {"type": "string", "enum": ["all", "any", "n_of_all"]},
