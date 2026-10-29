@@ -90,6 +90,12 @@ class StrategyEntryCountLimit(BaseModel):
 
 # Context/semantic registry for adapters: these are execution, never Risk rules.
 STRATEGY_EXECUTION_SEMANTICS = {
+    "strategy-next-open-schedule.v1": {
+        "owner": "next_open_schedule.StrategyNextOpenSchedule",
+        "input": "execution.strategyNextOpenSchedule",
+        "clockBasis": "explicit_frozen_scheduled_closures",
+        "missingReopenPolicy": "exact_next_open.v1_fail_closed",
+    },
     "strategy-entry-count-limit.v1": {"owner": "filled_entry_budget.FilledEntryBudget",
         "countBasis": "applied_entry_order_first_fill", "scope": "source_strategy"},
     "strategy-entry-price-bounds.v1": {

@@ -60,7 +60,8 @@ def validate(workflow, execution, instrument, symbol, timeframe):
     if not required <= set(execution):
         raise ValueError('explicit_execution_cost_quantity_and_fill_required')
     allowed = required | {'currency','commissionPerContract','researchQuantity','allowPyramiding','maxHoldingBars',
-                          'hardLimits','intradayFlatPolicy','strategyEntryPriceBounds','strategyEntryCountLimit','strategySessionClose'}
+                          'hardLimits','intradayFlatPolicy','strategyEntryPriceBounds','strategyEntryCountLimit','strategySessionClose',
+                          'strategyNextOpenSchedule'}
     if set(execution) - allowed:
         raise ValueError('unsupported_execution_field')
     cash=execution['initialCash']

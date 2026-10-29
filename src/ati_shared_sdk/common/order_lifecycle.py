@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .workflow_timeframes import workflow_timeframe_seconds
 from .strategy_execution import StrategyEntryPriceBounds
+from .next_open_schedule import StrategyNextOpenSchedule
 
 
 OrderLifecycleState = Literal[
@@ -98,7 +99,10 @@ def create_pending_entry_order(
     bar_index: int,
     timestamp: Any,
     entry_price_bounds: StrategyEntryPriceBounds | None = None,
+    next_open_schedule: StrategyNextOpenSchedule | None = None,
 ) -> tuple[PendingEntryOrder, OrderLifecycleEvent]:
+    if next_open_schedule is not None:
+        signal = next_open_schedule.bind(signal, created_at=timestamp, symbol=str(signal.get("symbol") or ""))
     defaults = order_spec.get("defaults") if isinstance(order_spec.get("defaults"), Mapping) else order_spec
     order_type = str(signal.get("orderType") or defaults.get("orderType") or "LMT").upper()
     order_type = "LMT" if order_type in {"LIMIT", "LMT"} else "MKT"
@@ -211,7 +215,11 @@ def create_pending_exit_order(
     bar_index: int,
     timestamp: Any,
     quantity: float | None = None,
+    next_open_schedule: StrategyNextOpenSchedule | None = None,
 ) -> tuple[PendingExitOrder, OrderLifecycleEvent]:
+    if next_open_schedule is not None:
+        signal = next_open_schedule.bind(signal, created_at=timestamp,
+            symbol=str(position.get("symbol") or signal.get("symbol") or ""))
     defaults = order_spec.get("defaults") if isinstance(order_spec.get("defaults"), Mapping) else order_spec
     exit_defaults = order_spec.get("exit") if isinstance(order_spec.get("exit"), Mapping) else {}
     order_type = str(

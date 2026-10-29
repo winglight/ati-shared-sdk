@@ -113,6 +113,9 @@ async def replay_history_batch(
     replay_bar_status = policies.replay_bar_status
     state = self._state(run_id)
     request = state.request
+    next_open_schedule = getattr(request.execution, "strategyNextOpenSchedule", None)
+    if next_open_schedule is not None:
+        next_open_schedule.require_window(request.symbols, request.start_time, request.end_time)
     bars = market_data.primary_bars
     risk_spec = self._effective_risk_spec(workflow, request)
     source_entry_limit = getattr(request.execution, "strategyEntryCountLimit", None)
@@ -937,7 +940,12 @@ async def replay_history_batch(
                                     bar_index=session.processed_bars + index,
                                     timestamp=bar_close_time,
                                     quantity=exit_quantity,
+                                    next_open_schedule=getattr(request.execution, "strategyNextOpenSchedule", None),
                                 )
+                                binding = pending_exit_order.signal.get("metadata", {}).get("nextOpenScheduleBinding")
+                                if binding is not None:
+                                    emit_trace("NEXT_OPEN_SCHEDULE", timestamp=bar_close_time,
+                                        orderId=pending_exit_order.order_id, intent="EXIT", **binding)
                         else:
                             position, cash = self._apply_exit_fill(
                                 state=state,
@@ -964,6 +972,14 @@ async def replay_history_batch(
             and not session.account_rule_state.session_locked
         )
         for signal in entry_candidates:
+            if (signal is not None and self._is_entry_signal(signal)
+                    and getattr(request.execution, "strategyNextOpenSchedule", None) is not None):
+                signal = request.execution.strategyNextOpenSchedule.bind(signal,
+                    created_at=current_time, symbol=str(signal.get("symbol") or request.symbols[0]))
+                binding = signal.get("metadata", {}).get("nextOpenScheduleBinding")
+                if binding is not None:
+                    emit_trace("NEXT_OPEN_SCHEDULE", timestamp=self._bar_close_timestamp(bar, request.timeframe),
+                        source_key=trace_source_key(signal), intent="ENTRY", **binding)
             source_count_allows_entry = True
             source_count_time = current_time
             if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal):
