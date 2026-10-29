@@ -981,7 +981,7 @@ class OptionSelectionSpecContractFilters(OptionModel):
 
 class OptionSelectionSpecQuotePolicy(OptionModel):
     _definition: ClassVar[str | None] = None
-    allowed_feed_classes: list[Literal['OPRA', 'INDICATIVE']]
+    allowed_feed_classes: list[Literal['OPRA', 'INDICATIVE', 'PROVIDER_NATIVE']]
     max_age_ms: int
     max_cross_leg_skew_ms: int
     min_leg_open_interest: int

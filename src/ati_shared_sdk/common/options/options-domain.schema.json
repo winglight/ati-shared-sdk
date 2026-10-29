@@ -624,11 +624,12 @@
                 "type": "string",
                 "enum": [
                   "OPRA",
-                  "INDICATIVE"
+                  "INDICATIVE",
+                  "PROVIDER_NATIVE"
                 ]
               },
               "minItems": 1,
-              "maxItems": 2
+              "maxItems": 3
             },
             "max_age_ms": {
               "type": "integer",
@@ -5964,4 +5965,3 @@
     }
   }
 }
-
