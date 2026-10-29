@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serial
 from .workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from .historical_runtime.models import StudioBacktestSlippageModel
 from .next_open_schedule import StrategyNextOpenSchedule
+from .historical_runtime.entry_capacity import HistoricalEntryCapacitySpec
 from .ml_signal import ConfidencePolicy, MlSignalReceipt, OutputContract, filter_signal, validate_signal_context
 
 def _validate_standard_overlay(overlay, candidate=False):
@@ -38,12 +39,15 @@ def _validate_standard_overlay(overlay, candidate=False):
 class StudioSimulationExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     strategyNextOpenSchedule: StrategyNextOpenSchedule | None = None
+    entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")
     def preserve_schedule_absence(self, handler):
         result = handler(self)
         if self.strategyNextOpenSchedule is None:
             result.pop("strategyNextOpenSchedule", None)
+        if self.entryCapacitySpec is None:
+            result.pop("entryCapacitySpec", None)
         return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(
@@ -76,6 +80,12 @@ class StudioSimulationExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_slippage_stress_ticks(self) -> "StudioSimulationExecutionConfig":
+        if self.entryCapacitySpec is not None:
+            if self.default_quantity != 1 or getattr(self, "allowPyramiding", False):
+                raise ValueError("entry capacity requires single-contract independent entries")
+            quantity = getattr(self, "researchQuantity", None)
+            if quantity is not None and quantity != {"mode": "FIXED", "fixed": 1}:
+                raise ValueError("entry capacity cannot use scaled research sizing")
         if self.strategyNextOpenSchedule is not None and self.fill_model != "next_bar_open":
             raise ValueError("strategy next-open schedule requires next_bar_open")
         if not math.isfinite(self.slippage_model.ticks) or not math.isfinite(self.slippage_model.tick_size):

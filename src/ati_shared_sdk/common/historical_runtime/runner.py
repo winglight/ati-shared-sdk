@@ -90,6 +90,19 @@ class HistoricalReplayRunner(HistoricalAuditOwner, _PreparedOwner):
             self._step_commission += float(trade.commission or 0)
             self._step_closed_quantity += float(trade.quantity)
         self._step_trade_cursor = len(self.state.trades)
+        capacity = getattr(session, "entry_capacity", None)
+        if capacity is not None:
+            from .portfolio import portfolio_equity
+            from .entry_capacity import EntryCapacitySnapshot
+            equity, _ = portfolio_equity(capacity, cash, point_value, bar,
+                timeframe=self.request.timeframe, close_timestamp=self._bar_close_timestamp)
+            snapshot = EntryCapacitySnapshot.from_owner(capacity, bar["timestamp"])
+            return {"cash": cash, "equity": equity, "pointValue": point_value,
+                "positions": [p.to_context() for p in snapshot.positions],
+                "occupiedEntries": snapshot.occupied_entries, "maxConcurrentEntries": snapshot.maximum,
+                "pendingEntry": bool(snapshot.pending_entry_ids), "pendingExit": bool(snapshot.pending_exit_ids),
+                "dailyEntryCounts": dict(session.risk_trade_count_by_day), "tradeCount": len(self.state.trades),
+                "commission": self._step_commission, "closedQuantity": self._step_closed_quantity}
         return {"cash":cash,"equity":equity,"pointValue":point_value,
             "position":None if position is None else {
                 "side":position.side,"quantity":position.quantity,"entryPrice":position.entry_price,

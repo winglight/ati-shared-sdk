@@ -116,6 +116,8 @@ def _workflow(value):
 
 def capability(workflow, execution):
     try:
+        if execution.get("entryCapacitySpec") is not None:
+            raise ValueError("entry_capacity_native_stream_required")
         if has_execution_feedback(workflow):
             raise ValueError("execution_feedback_runtime_unsupported:prepared_report")
         workflow = _workflow(workflow)

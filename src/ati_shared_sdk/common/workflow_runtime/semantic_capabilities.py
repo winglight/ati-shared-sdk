@@ -661,3 +661,35 @@ __all__ = [
     "semantic_capabilities_for",
     "semantic_capability_catalog",
 ]
+
+
+_CAPABILITIES['decision.signal_rule_engine'].append({
+    'capabilityId': 'execution.native_entry_capacity_snapshot.v1',
+    'requirementKinds': ['execution_position_admission'],
+    'behaviorModes': ['one_contract_multi_entry'], 'ownershipScopes': ['native_execution_ledger'],
+    'configSelector': {'entryExecutionGate': 'entry_capacity.v1'},
+    'inputs': {'executionOwner': {'valueTypes': ['typed_entry_capacity_snapshot'],
+        'clockRoles': ['decision_clock'], 'cardinality': 'one'}},
+    'output': {'valueType': 'decision_result', 'clock': 'anchor_input', 'cardinality': 'anchor_rows'},
+    'statefulness': 'snapshot_only_no_second_ledger',
+    'guarantees': ['one_contract_per_lot', 'open_and_pending_share_capacity', 'single_direction',
+        'opposite_signals_preserved_for_ee', 'workflow_and_clock_scope', 'serialized_provider_rejected'],
+    'exclusions': ['independent_backtests', 'account_risk_budget', 'paper', 'live', 'broker_event_reconstruction'],
+    'environmentCoverage': ['research', 'backtest', 'simulation', 'replay'], 'priority': 100,
+})
+
+
+_CAPABILITIES['feature.state_machine'].append({
+    'capabilityId': 'execution.native_state_machine_entry_capacity.v1',
+    'requirementKinds': ['execution_position_state_transition'],
+    'behaviorModes': ['one_contract_multi_entry'], 'ownershipScopes': ['native_execution_ledger'],
+    'configSelector': {'executionPositionContext': 'native_entry_capacity.v1'},
+    'inputs': {'executionOwner': {'valueTypes': ['typed_entry_capacity_snapshot'],
+        'clockRoles': ['decision_clock'], 'cardinality': 'one'}},
+    'output': {'valueType': 'feature_set', 'clock': 'input_clock', 'cardinality': 'one_current_row'},
+    'statefulness': 'partitioned_ordered_state',
+    'guarantees': ['actual_applied_lots', 'pending_entry_exit_counts', 'one_contract_capacity',
+        'workflow_and_clock_scope', 'serialized_provider_rejected', 'reserved_fields_overridden'],
+    'exclusions': ['flat_position_spoof', 'position_inference', 'paper', 'live'],
+    'environmentCoverage': ['research', 'backtest', 'simulation', 'replay'], 'priority': 100,
+})

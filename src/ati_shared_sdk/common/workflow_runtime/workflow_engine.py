@@ -2048,7 +2048,7 @@ class StrategyStudioWorkflowEngine:
                         )
                     )
             if (node.type == 'feature.state_machine' and node.config.get('executionPositionContext') is not None
-                    and (node.config.get('executionPositionContext') != 'native_flat_pending.v1'
+                    and (node.config.get('executionPositionContext') not in {'native_flat_pending.v1', 'native_entry_capacity.v1'}
                          or workflow.workflow_config.stateful is not True
                          or workflow.workflow_config.evaluation_mode != 'stateful_bar')):
                 issues.append(StrategyStudioWorkflowValidationIssue(severity='error',
@@ -2175,7 +2175,7 @@ class StrategyStudioWorkflowEngine:
                     )
             if node.type == "decision.signal_rule_engine":
                 if node.config.get('entryExecutionGate') is not None:
-                    valid_gate = (node.config.get('entryExecutionGate') == 'flat_no_pending.v1'
+                    valid_gate = (node.config.get('entryExecutionGate') in {'flat_no_pending.v1', 'entry_capacity.v1'}
                         and node.config.get('version') == DSL_V3_VERSION
                         and workflow.workflow_config.stateful is True
                         and workflow.workflow_config.evaluation_mode == 'stateful_bar'
@@ -5006,7 +5006,11 @@ class StrategyStudioWorkflowEngine:
                 rule_traces={**evaluation.rule_traces, 'causalAvailability': {
                     'eligibleRows': len(allowed), 'blockedSignals': len(evaluation.signals) - len(signals)}})
         gate = node.config.get("entryExecutionGate")
-        if gate is not None:
+        if gate == "entry_capacity.v1":
+            from ..historical_runtime.entry_capacity import apply_entry_capacity_gate
+            evaluation = apply_entry_capacity_gate(evaluation, workflow=context.workflow,
+                inputs=context.inputs, runtime_mode=context.variables.get("runtimeMode"))
+        elif gate is not None:
             if gate != "flat_no_pending.v1" or context.workflow.workflow_config.evaluation_mode != "stateful_bar":
                 raise ValueError("execution_position_gate_contract_invalid")
             from ..execution_position_context import EXECUTION_POSITION_INPUT_KEY, ExecutionPositionContextSnapshot
@@ -5109,7 +5113,7 @@ class StrategyStudioWorkflowEngine:
             from ..execution_position_context import (EXECUTION_POSITION_INPUT_KEY,
                 require_execution_position_snapshot, execution_position_feature_row)
             from ..execution_feedback import execution_feedback_workflow_hash
-            if (node.config.get('executionPositionContext') != 'native_flat_pending.v1'
+            if (node.config.get('executionPositionContext') not in {'native_flat_pending.v1', 'native_entry_capacity.v1'}
                     or context.workflow.workflow_config.stateful is not True
                     or context.workflow.workflow_config.evaluation_mode != 'stateful_bar'):
                 raise ValueError('execution_position_context_invalid')
@@ -5118,6 +5122,12 @@ class StrategyStudioWorkflowEngine:
                 raise ValueError('execution_position_current_row_required')
             if bar.get('is_closed', bar.get('isClosed', True)) is not True:
                 raise ValueError('execution_position_closed_bar_required')
+            if node.config.get('executionPositionContext') == 'native_entry_capacity.v1':
+                from ..historical_runtime.entry_capacity import (ENTRY_CAPACITY_INPUT_KEY,
+                    require_entry_capacity_snapshot, entry_capacity_feature_row)
+                EXECUTION_POSITION_INPUT_KEY = ENTRY_CAPACITY_INPUT_KEY
+                require_execution_position_snapshot = require_entry_capacity_snapshot
+                execution_position_feature_row = entry_capacity_feature_row
             snapshot = require_execution_position_snapshot(context.inputs.get(EXECUTION_POSITION_INPUT_KEY),
                 workflow_hash=execution_feedback_workflow_hash(context.workflow),
                 symbol=context.variables.get('symbol') or context.workflow.execution_profile.symbol,
