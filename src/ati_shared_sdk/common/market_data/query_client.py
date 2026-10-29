@@ -880,6 +880,7 @@ class StudioMarketDataQueryClient:
         end_exclusive: bool = False,
         include_regime_source: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
+        daily_clock_owner_ref: str | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
         historical_evidence_authority: Mapping[str, Any] | None = None,
         resolved_evidence: Mapping[str, Any] | None = None,
@@ -897,6 +898,7 @@ class StudioMarketDataQueryClient:
             end_exclusive=end_exclusive, source_bindings=source_bindings,
             include_regime_source=include_regime_source,
             **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
+            daily_clock_owner_ref=daily_clock_owner_ref,
             historical_bar_model=historical_bar_model,
             **({"historical_evidence_authority": historical_evidence_authority,
                 "resolved_evidence": resolved_evidence} if historical_evidence_authority is not None or resolved_evidence is not None else {}),
@@ -921,6 +923,7 @@ class StudioMarketDataQueryClient:
         include_context_source: bool = False,
         include_regime_source: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
+        daily_clock_owner_ref: str | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
         historical_evidence_authority: Mapping[str, Any] | None = None,
         resolved_evidence: Mapping[str, Any] | None = None,
@@ -935,6 +938,15 @@ class StudioMarketDataQueryClient:
             "maxRows": self._max_rows, "maxBytes": self._max_bytes,
             "requireCompleteCoverage": require_complete_coverage,
         }
+        if daily_clock_owner_ref is not None:
+            from ati_shared_sdk.common.market_data.daily_clock_transport import DAILY_CLOCK_FIELDS
+            if (len(datasets) != 1 or datasets[0][1] != "1d" or adjustment_view != "raw"
+                    or not payload["datasets"][0].get("sourceVersionId") or is_historical_bar_model(model)):
+                raise StudioMarketDataQueryError("daily_clock_requires_single_pinned_raw_daily_source")
+            payload["dailyClockOwnerRef"] = daily_clock_owner_ref
+            payload["fields"] = list(dict.fromkeys([*payload["fields"], *BAR_CONTEXT_SOURCE_FIELDS, *DAILY_CLOCK_FIELDS]))
+            pin_source_identity = True
+            end_exclusive = True
         if microstructure_adapter is not None:
             if adjustment_view != "raw":
                 raise StudioMarketDataQueryError("microstructure_raw_adjustment_required")
@@ -976,6 +988,16 @@ class StudioMarketDataQueryClient:
             created["referenceSelectionStartedAt"] = selection_started_at
         try:
             _validate_source_bindings(created, datasets, source_bindings)
+            if daily_clock_owner_ref is not None:
+                from ati_shared_sdk.common.market_data.daily_clock_transport import validate_owner_receipt, DAILY_CLOCK_PROJECTION_VERSION
+                if (created.get("dailyClockProjectionVersion") != DAILY_CLOCK_PROJECTION_VERSION
+                        or created.get("sourceIdentityPinned") is not True or created.get("endExclusive") is not True):
+                    raise StudioMarketDataQueryError("daily_clock_query_projection_missing")
+                validate_owner_receipt(created.get("dailyClockOwnerReceipt"), owner_ref=daily_clock_owner_ref,
+                    source_version_id=payload["datasets"][0]["sourceVersionId"],
+                    instrument_id=f"future.{datasets[0][0]}",start=start,end=end)
+            elif created.get("dailyClockOwnerReceipt") is not None:
+                raise StudioMarketDataQueryError("daily_clock_unexpected_owner_receipt")
             if normalize_historical_bar_model(created.get("historicalBarModel")) != model:
                 raise StudioMarketDataQueryError("historical_bar_model_query_binding_mismatch")
             if model.get("sourceEvidenceId", "").startswith("hbe-"):
@@ -1036,6 +1058,8 @@ class StudioMarketDataQueryClient:
         return {
             "datasets": list(datasets), "startTime": _utc(start).isoformat(), "endTime": _utc(end).isoformat(),
             "adjustmentView": adjustment_view,
+            **({"dailyClockOwnerReceipt": copy.deepcopy(query_session["dailyClockOwnerReceipt"]),
+                "dailyClockProjectionVersion": query_session["dailyClockProjectionVersion"]} if query_session.get("dailyClockOwnerReceipt") is not None else {}),
             **({"historicalBarModel": normalize_historical_bar_model(query_session["historicalBarModel"]),
                 "historicalBarAttestations": copy.deepcopy(query_session.get("historicalBarAttestations", {}))}
                if is_historical_bar_model(query_session.get("historicalBarModel")) else {}),

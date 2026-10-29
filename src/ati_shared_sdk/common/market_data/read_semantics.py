@@ -77,3 +77,8 @@ def validate_microstructure_raw(row, *, fields, symbol=None, timeframe=None):
         value = row[name]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError("microstructure_source_numeric_invalid")
+
+
+# Optional projection only; legacy market-bars-read.v2 identity is unchanged.
+DAILY_CLOCK_PROJECTION_VERSION = "daily-clock-projection.v1"
+DAILY_CLOCK_FIELDS = ("dailyClockProof", "dailyClockReceipt")

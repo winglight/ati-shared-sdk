@@ -614,6 +614,19 @@ class HistoricalMarketDataPipeline:
         )
         if set(source_bindings) - {"|".join(d) for d in unique}:
             raise ValueError("market_data_source_binding_dataset_not_used")
+        daily_contract = getattr(getattr(request,"execution",None),"dailyExecutionClock",None)
+        if hasattr(daily_contract,"model_dump"):
+            daily_contract = daily_contract.model_dump(by_alias=True)
+        daily_clock_owner_ref = None
+        if daily_contract is not None:
+            if (not isinstance(daily_contract,Mapping) or set(daily_contract) != {"schemaVersion","ownerRef","sourceVersionId"}
+                    or daily_contract["schemaVersion"] != "daily-execution-clock.v1" or len(unique) != 1
+                    or not isinstance(daily_contract["ownerRef"],str) or not daily_contract["ownerRef"].strip()
+                    or unique[0][1] != "1d" or adjustment_view != "raw"
+                    or (source_bindings.get("|".join(unique[0])) or {}).get("sourceVersionId") != daily_contract["sourceVersionId"]):
+                raise ValueError("daily_clock_execution_source_binding_mismatch")
+            daily_clock_owner_ref = daily_contract["ownerRef"]
+            pinned_read = True
         source_coverage = validate_request_research_bar_coverage(request, datasets=unique)
         if source_coverage is not None:
             # Exact, window-scoped source evidence supersedes the legacy
@@ -696,7 +709,10 @@ class HistoricalMarketDataPipeline:
                 normalized_ends[dataset] = instant(proof.read_end_exclusive)
         from ati_shared_sdk.common.market_data.warmup_prefix import request_prefixes
         warmup_bindings = request_prefixes(request)
+        if daily_clock_owner_ref is not None and warmup_bindings:
+            raise ValueError("daily_clock_cross_source_warmup_unsupported")
         key = (
+            *((json.dumps(daily_contract, sort_keys=True),) if daily_contract is not None else ()),
             json.dumps(warmup_bindings, sort_keys=True),
             tuple((dataset, proof.read_end_exclusive) for dataset, proof in sorted(tail_plan.items())),
             tuple(sorted(registered_starts.items())),
@@ -746,6 +762,7 @@ class HistoricalMarketDataPipeline:
                         context_evaluation=context_evaluation, context_read_windows=context_read_windows,
                         include_regime_source=include_regime_source,
                         **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
+                        **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                         input_session_contract=input_session_contract,
                         allow_leading_warmup=allow_leading_warmup,
                         registered_start_limits=registered_starts,
@@ -770,6 +787,10 @@ class HistoricalMarketDataPipeline:
         _validate_manifest_adjustment_view(manifest, adjustment_view)
         _validate_bound_source_manifest(manifest, source_bindings)
         _validate_historical_manifest(manifest, historical_model, resolved_evidence)
+        if daily_clock_owner_ref is not None:
+            from ati_shared_sdk.common.market_data.daily_clock_transport import manifest_owner
+            manifest_owner(manifest,symbol=unique[0][0],timeframe=unique[0][1],
+                           start=request.start_time,end=request.end_time,owner_ref=daily_clock_owner_ref)
         if source_coverage is not None:
             _validate_source_coverage_identity(source_coverage, manifest)
             from ati_shared_sdk.common.market_data.coverage_contract import validate_prepared_context_history
@@ -893,6 +914,7 @@ class HistoricalMarketDataPipeline:
         context_read_windows: Mapping[str, Mapping[str, str]] | None = None,
         include_regime_source: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
+        daily_clock_owner_ref: str | None = None,
         allow_leading_warmup: bool = False,
         registered_start_limits: Mapping[tuple[str, str], datetime] | None = None,
         input_session_contract: Mapping[str, Any] | None = None,
@@ -940,6 +962,7 @@ class HistoricalMarketDataPipeline:
                 research_data_window=research_data_window,
                 **({"include_regime_source": True} if include_regime_source else {}),
                 **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
+                **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                 **_historical_read_options(historical_bar_model, resolved_evidence),
                 **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                 **({"source_bindings":source_bindings} if source_bindings else {}),
@@ -1238,10 +1261,13 @@ class HistoricalMarketDataPipeline:
         source_bindings: Mapping[str, Mapping[str, str]] | None = None,
         include_regime_source: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
+        daily_clock_owner_ref: str | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
         resolved_evidence: Any = None,
         historical_evidence_authority: Any = None,
     ) -> dict[str, Any]:
+        if daily_clock_owner_ref is not None and (len(datasets) != 1 or datasets[0][1] != "1d"):
+            raise ValueError("daily_clock_single_dataset_required")
         if is_historical_bar_model(historical_bar_model):
             pin_source_identity = True
         effective_starts = {
@@ -1272,6 +1298,7 @@ class HistoricalMarketDataPipeline:
                 **({"end_exclusive": True} if any(end_flags.values()) else {}),
                 **({"include_regime_source": True} if include_regime_source else {}),
                 **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
+                **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
             )
             _validate_manifest_adjustment_view(manifest, adjustment_view)
             _validate_historical_manifest(manifest, historical_bar_model, resolved_evidence)
@@ -1303,6 +1330,7 @@ class HistoricalMarketDataPipeline:
                     **({"end_exclusive": True} if end_flags[dataset] else {}),
                     **({"include_regime_source": True} if include_regime_source else {}),
                 **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
+                **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                 )
             )
             _validate_manifest_adjustment_view(manifests[-1], adjustment_view)

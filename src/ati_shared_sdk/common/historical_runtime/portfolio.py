@@ -432,6 +432,7 @@ async def replay_portfolio_batch(
     curve_interval,
     notify_interval,
 ):
+    from .daily_clock import daily_clock_for_request, opening_view, bind_daily_signal
     from .replay import _advance_lot_open, _advance_lot_exits, _advance_entry, _cooperate_replay
 
     state, request = owner._state(run_id), owner._state(run_id).request
@@ -442,9 +443,13 @@ async def replay_portfolio_batch(
         session.point_value,
         session.equity_peak,
     )
+    daily_clock = daily_clock_for_request(request, market_data.primary_bars)
     last_yield = time.monotonic()
     for index, bar in enumerate(bars):
         last_yield = await _cooperate_replay(last_yield)
+        source_bar = bar
+        if daily_clock is not None:
+            bar, session.daily_clock_previous = daily_clock.view(source_bar, session.daily_clock_previous)
         stamp, absolute = bar["timestamp"], session.processed_bars + index
         exposed_before, trade_cursor = bool(book.open_positions), len(state.trades)
         if session.execution_feedback is not None:
@@ -460,7 +465,7 @@ async def replay_portfolio_batch(
                 position=lot.position,
                 pending_order=lot.pending_order,
                 pending_exit_order=lot.pending_exit_order,
-                bar=bar,
+                bar=opening_view(bar),
                 index=index,
                 current_time=stamp,
                 cash=cash,
@@ -483,6 +488,8 @@ async def replay_portfolio_batch(
                 pending_exit,
                 receipt=f"open:{lot.order_id}:{absolute}",
             )
+        if daily_clock is not None:
+            stamp = bar["end"]
         raw_signal = signals[index] if signals is not None else None
         if stateful_bar_evaluation:
             from .entry_capacity import EntryCapacitySnapshot
@@ -506,8 +513,9 @@ async def replay_portfolio_batch(
             raise ValueError("entry_capacity_signal_provider_unavailable")
         if getattr(owner, "_step_signal_provider", None) is not None:
             raw_signal = owner._step_signal_provider(
-                dict(bar), owner._step_snapshot(bar, None, cash, point_value, session, None)
+                dict(source_bar), owner._step_snapshot(bar, None, cash, point_value, session, None)
             )
+        raw_signal = bind_daily_signal(raw_signal, bar)
         if isinstance(raw_signal, Mapping):
             state.emitted_signal_count += 1
             signal_time = owner._signal_timestamp_value(raw_signal)
@@ -792,6 +800,7 @@ async def replay_portfolio_batch(
         if session.execution_feedback is not None:
             session.execution_feedback.commit_bar(absolute)
         book.assert_invariants()
+    terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
     if final_chunk:
         for position in book.open_positions:
             policies.session_policy.assert_complete(
@@ -807,21 +816,21 @@ async def replay_portfolio_batch(
                 book,
                 state=state,
                 session=session,
-                bar=bars[-1],
+                bar=terminal_bar,
                 cash=cash,
                 point_value=point_value,
                 observer=observer,
                 reason="flatten_at_end",
-                exit_time=owner._bar_close_timestamp(bars[-1], request.timeframe),
+                exit_time=owner._bar_close_timestamp(terminal_bar, request.timeframe),
             )
-            equity_peak = owner._record_terminal_equity(state, bars[-1], cash, equity_peak)
+            equity_peak = owner._record_terminal_equity(state, terminal_bar, cash, equity_peak)
             await owner._persist_pending_trades(run_id)
     if final_chunk and bars:
         _cancel_pending(
             book,
             session,
             observer,
-            owner._bar_close_timestamp(bars[-1], request.timeframe),
+            owner._bar_close_timestamp(terminal_bar, request.timeframe),
             owner=owner,
         )
     session.cash, session.equity_peak = cash, equity_peak
@@ -829,3 +838,4 @@ async def replay_portfolio_batch(
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
     return session
+
