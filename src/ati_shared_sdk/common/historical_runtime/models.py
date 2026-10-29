@@ -42,8 +42,16 @@ class ResearchObservedBarPolicy(BaseModel):
         return self
 
 
+class DailyExecutionClockConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schemaVersion: Literal["daily-execution-clock.v1"]
+    ownerRef: str = Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
+    sourceVersionId: str = Field(min_length=1, max_length=256)
+
+
 class StudioBacktestExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
+    dailyExecutionClock: DailyExecutionClockConfig | None = None
     researchObservedBarPolicy: ResearchObservedBarPolicy | None = None
     strategyEntryPriceBounds: StrategyEntryPriceBounds | None = None
     strategySessionClose: StrategySessionClose | None = None
@@ -54,7 +62,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
+        for key in ("dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -93,6 +101,8 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.dailyExecutionClock is not None and self.fill_model.type != "next_bar_open":
+            raise ValueError("daily execution clock requires next_bar_open")
         if self.entryCapacitySpec is not None:
             if self.default_quantity != 1:
                 raise ValueError("entry capacity requires defaultQuantity=1")
@@ -126,3 +136,4 @@ class StudioBacktestExecutionConfig(BaseModel):
 HistoricalSlippageModel = StudioBacktestSlippageModel
 HistoricalFillModel = StudioBacktestFillModel
 HistoricalExecutionConfig = StudioBacktestExecutionConfig
+

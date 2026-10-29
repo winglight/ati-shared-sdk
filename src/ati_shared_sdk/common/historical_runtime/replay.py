@@ -31,6 +31,7 @@ from ati_shared_sdk.common.prop_evaluation import (
     historical_position_equity_observation,
 )
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+from .daily_clock import daily_clock_for_request, opening_view, bind_daily_signal, require_daily_execution_capabilities
 from .feature_observation import persist_feature_observation
 from .state import _OpenPosition, _ReplaySession
 from .ee_context_copy import clone_ee_context
@@ -456,7 +457,7 @@ def _advance_lot_exits(
                                     "ownerRouteKey": position.owner_route_key,
                                     "entryRouteEpisodeId": position.entry_route_episode_id,
                                 },
-                                {
+                                bind_daily_signal({
                                     **dict(signal or {}),
                                     "symbol": position.symbol,
                                     "action": "SELL" if position.side == "LONG" else "BUY",
@@ -466,7 +467,7 @@ def _advance_lot_exits(
                                     "eeRuleId": decision.source.rule_id,
                                     **({"strategyIntentId": f"lot-exit:{position.entry_order['nativeLotId']}:{session.processed_bars + index}:{decision.source.rule_id}"}
                                        if position.entry_order.get("nativeLotId") else {}),
-                                },
+                                }, bar, require_expected=True),
                                 order_spec={"defaults": {"orderType": "MKT"}},
                                 bar_index=session.processed_bars + index,
                                 timestamp=bar_close_time,
@@ -510,6 +511,11 @@ async def _advance_entry(
 ):
     """Canonical entry admission/order/fill phase used by every holding policy."""
     account_risk_bar = None
+    if "_dailyClock" in bar:
+        current_time = bar["end"]
+        signal = bind_daily_signal(signal, bar, require_expected=self._is_entry_signal(signal))
+        if signal is not None and str(signal.get("orderType") or "MKT").upper() not in {"MKT", "MARKET"}:
+            raise ValueError("daily_clock_only_market_next_open_supported")
     if (signal is not None and self._is_entry_signal(signal)
             and getattr(request.execution, "strategyNextOpenSchedule", None) is not None):
         signal = request.execution.strategyNextOpenSchedule.bind(signal,
@@ -544,7 +550,7 @@ async def _advance_entry(
             request.execution,
             current_time,
             request.timeframe,
-            at_close=True,
+            at_close="_dailyClock" not in bar,
             symbol=str(signal.get("symbol") or request.symbols[0]),
         )
         is not None
@@ -578,7 +584,7 @@ async def _advance_entry(
         elif not source_count_allows_entry:
             reason = "strategy_filled_entry_count_limit"
         elif session_policy.entry_time(request.execution, current_time, request.timeframe,
-                at_close=True, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
+                at_close="_dailyClock" not in bar, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
             reason = "session_entry_blocked"
         elif self._market_close_entry_blocked(market_close_rule, signal.get("timestamp") or current_time,
                 symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper()):
@@ -728,8 +734,10 @@ async def replay_history_batch(
     next_open_schedule = getattr(request.execution, "strategyNextOpenSchedule", None)
     if next_open_schedule is not None:
         next_open_schedule.require_window(request.symbols, request.start_time, request.end_time)
+    daily_clock = daily_clock_for_request(request, market_data.primary_bars)
     bars = market_data.primary_bars
     risk_spec = self._effective_risk_spec(workflow, request)
+    require_daily_execution_capabilities(request, risk_spec, ee_spec)
     source_entry_limit = getattr(request.execution, "strategyEntryCountLimit", None)
     risk_entry_limit = daily_entry_limit(risk_spec)
     active_entry_limits = [value for value in (risk_entry_limit,
@@ -807,6 +815,8 @@ async def replay_history_batch(
         cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
         position, pending_order = session.position, session.pending_order
         pending_exit_order = session.pending_exit_order
+    if daily_clock is not None and session.processed_bars and session.daily_clock_previous is None:
+        raise ValueError("daily_clock_continuation_evidence_missing")
     bind_execution_feedback(
         session, workflow, request, run_id,
         runtime_mode=getattr(self, "_historical_execution_mode", "backtest"),
@@ -1031,6 +1041,9 @@ async def replay_history_batch(
         # economic state, signal outputs or progress-write cadence. Cancellation
         # is delivered before the next bar applies any simulated fills.
         last_cooperative_yield = await _cooperate_replay(last_cooperative_yield)
+        source_bar = bar
+        if daily_clock is not None:
+            bar, session.daily_clock_previous = daily_clock.view(source_bar, session.daily_clock_previous)
         exposed_before = position is not None
         trade_count_before = len(state.trades)
         current_time = bar["timestamp"]
@@ -1045,11 +1058,13 @@ async def replay_history_batch(
         position, cash, pending_order, pending_exit_order = _advance_lot_open(
             self, state=state, request=request, session=session, position=position,
             pending_order=pending_order, pending_exit_order=pending_exit_order,
-            bar=bar, index=index, current_time=current_time, cash=cash,
+            bar=opening_view(bar), index=index, current_time=current_time, cash=cash,
             point_value=point_value, ee_spec=ee_spec, ee_atr_values=ee_atr_values,
             session_policy=session_policy, market_close_rule=market_close_rule,
             observer=observer, entry_day_timezone=entry_day_timezone, risk_spec=risk_spec,
         )
+        if daily_clock is not None:
+            current_time = bar["end"]
         if stateful_bar_evaluation:
             raw_signal = await self._run_stateful_workflow_bar(
                 workflow,
@@ -1088,8 +1103,9 @@ async def replay_history_batch(
                 "Workflow did not produce vectorized signal rows for the requested backtest."
             )
         if getattr(self, "_step_signal_provider", None) is not None:
-            raw_signal = self._step_signal_provider(dict(bar),
+            raw_signal = self._step_signal_provider(dict(source_bar),
                 self._step_snapshot(bar, position, cash, point_value, session, pending_order))
+        raw_signal = bind_daily_signal(raw_signal, bar)
         if isinstance(raw_signal, Mapping):
             state.emitted_signal_count += 1
             signal_time = self._signal_timestamp_value(raw_signal)
@@ -1412,6 +1428,7 @@ async def replay_history_batch(
             # Failed graph/economic/progress evaluation leaves the snapshot
             # unacknowledged. Native process retries replay the frozen origin.
             session.execution_feedback.commit_bar(session.processed_bars + index)
+    terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
     if position is not None and final_chunk:
         session_policy.assert_complete(
             request.execution,
@@ -1424,15 +1441,15 @@ async def replay_history_batch(
         position, cash = self._close_position(
             state=state,
             position=position,
-            bar=bars[-1],
-            price=float(bars[-1]["close"]),
+            bar=terminal_bar,
+            price=float(terminal_bar["close"]),
             cash=cash,
             point_value=point_value,
             reason="flatten_at_end",
             ee_rule_id=None,
-            exit_time=self._bar_close_timestamp(bars[-1], request.timeframe),
+            exit_time=self._bar_close_timestamp(terminal_bar, request.timeframe),
         )
-        equity_peak = self._record_terminal_equity(state, bars[-1], cash, equity_peak)
+        equity_peak = self._record_terminal_equity(state, terminal_bar, cash, equity_peak)
         await self._persist_pending_trades(run_id)
     session.cash = cash
     session.point_value = point_value
@@ -1445,6 +1462,7 @@ async def replay_history_batch(
     session.processed_bars += len(bars)
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
+
 
 
 

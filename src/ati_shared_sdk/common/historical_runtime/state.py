@@ -41,6 +41,7 @@ class _ReplaySession:
     pending_exit_order: PendingExitOrder | None = None
     # Completed previous chunk bar; next-bar-open fills must not lose its ATR.
     previous_bar_ee_atr: float | None = None
+    daily_clock_previous: dict[str, Any] | None = None
     processed_bars: int = 0
     account_rule_state: AccountRuleState | None = None
     stateful_workflow: Any | None = None
@@ -66,6 +67,9 @@ class _ReplaySession:
     def __setstate__(self, checkpoint):
         from dataclasses import fields
 
+        # Preserve legacy checkpoints: the opt-in daily owner state was absent.
+        if isinstance(checkpoint.get("state"), dict) and "daily_clock_previous" not in checkpoint["state"]:
+            checkpoint = {**checkpoint, "state": {**checkpoint["state"], "daily_clock_previous": None}}
         if (
             checkpoint.get("schemaVersion") != "historical-replay-session.v1"
             or set(checkpoint) != {"schemaVersion", "state", "filledEntryBudget"}
@@ -77,3 +81,4 @@ class _ReplaySession:
         self.filled_entry_budget = FilledEntryBudget.restore(checkpoint["filledEntryBudget"])
         if self.entry_capacity is not None:
             self.entry_capacity.assert_invariants()
+

@@ -268,6 +268,9 @@ def reference_content_fingerprint(locator: str | None) -> str:
         "datasetStartTimes": manifest.get("datasetStartTimes"),
         "adjustmentView": manifest.get("adjustmentView"),
     }
+    if manifest.get("dailyClockOwnerReceipt") is not None:
+        stable["dailyClockOwnerReceipt"] = manifest["dailyClockOwnerReceipt"]
+        stable["dailyClockProjectionVersion"] = manifest.get("dailyClockProjectionVersion")
     if manifest.get("warmupSourcePrefixes"):
         # Independent context source identities must not collide with a main-only
         # signal cache. Ephemeral locator/Redis keys remain outside this identity.
@@ -301,6 +304,7 @@ class StudioMarketDataReferenceReader:
         historical_bar_model: Any = None, resolved_evidence: Any = None,
         strict_event_evidence: bool = False,
         microstructure_adapter: Any = None,
+        daily_clock_owner_ref: str | None = None,
     ) -> AsyncIterator[list[dict[str, Any]]]:
         """Pinned, complete, end-exclusive OHLCV reads; exhaust before certifying.
 
@@ -311,6 +315,7 @@ class StudioMarketDataReferenceReader:
         async for batch in self._iter_coverage_batches(
             locator, symbol=symbol, timeframe=timeframe, start=start, end=end,
             source_version=source_version, source_manifest=source_manifest,
+            daily_clock_owner_ref=daily_clock_owner_ref,
             batch_size=batch_size, include_bars=True, microstructure_adapter=microstructure_adapter, historical_bar_model=historical_bar_model, resolved_evidence=resolved_evidence,
         ):
             for row in batch:
@@ -396,6 +401,7 @@ class StudioMarketDataReferenceReader:
         batch_size: int, include_timing: bool = False, include_bars: bool = False,
         require_context_source: bool = True, historical_bar_model: Any = None, resolved_evidence: Any = None,
         microstructure_adapter: Any = None,
+        daily_clock_owner_ref: str | None = None,
     ) -> AsyncIterator[list[Any]]:
         import pyarrow as pa
 
@@ -404,6 +410,8 @@ class StudioMarketDataReferenceReader:
         batch_size = min(batch_size, _TIMESTAMP_BATCH_SIZE)
         try:
             manifest = _decode_locator(locator)
+            from ati_shared_sdk.common.market_data.daily_clock_transport import manifest_owner, validate_clock_rows, DAILY_CLOCK_FIELDS
+            daily_owner = manifest_owner(manifest, symbol=symbol, timeframe=timeframe, start=start, end=end, owner_ref=daily_clock_owner_ref)
             model_attestations = _validate_historical_manifest(manifest, historical_bar_model, resolved_evidence=resolved_evidence)
             if include_timing or include_bars:
                 from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION
@@ -475,7 +483,11 @@ class StudioMarketDataReferenceReader:
                         selected_indices = [index for index, name in enumerate(schema.names)
                                             if name == "timestamp" or name in (*BAR_TIMING_FIELDS, *BAR_CONTEXT_SOURCE_FIELDS,
                                                 *HISTORICAL_MODEL_FIELDS, *HISTORICAL_OBSERVED_FIELDS)]
-                    options = pa.ipc.IpcReadOptions(included_fields=None if include_bars else selected_indices)
+                    if daily_owner is not None:
+                        fields = json.loads((schema.metadata or {}).get(b"ati.requested_fields", b"null"))
+                        if not isinstance(fields,list) or not set(DAILY_CLOCK_FIELDS).issubset(fields) or not set(DAILY_CLOCK_FIELDS).issubset(schema.names):
+                            raise ValueError("daily_clock_checksum_covered_projection_missing")
+                    options = pa.ipc.IpcReadOptions(included_fields=None if include_bars or daily_owner is not None else selected_indices)
                     count = 0
                     previous = None
                     minimum = maximum = None
@@ -496,8 +508,10 @@ class StudioMarketDataReferenceReader:
                                     lower, upper = min(values), max(values)
                                     minimum = lower if minimum is None else min(minimum, lower)
                                     maximum = upper if maximum is None else max(maximum, upper)
-                                if include_timing or include_bars or model_attestations:
+                                if include_timing or include_bars or model_attestations or daily_owner is not None:
                                     rows = record_batch.slice(first, batch_size).to_pylist()
+                                    if daily_owner is not None:
+                                        rows = validate_clock_rows(rows,daily_owner)
                                     if dataset_key in model_attestations:
                                         for row in rows:
                                             validate_historical_bar_row(row, timeframe=timeframe,
@@ -542,6 +556,8 @@ class StudioMarketDataReferenceReader:
         import pyarrow as pa
 
         manifest = _decode_locator(locator)
+        from ati_shared_sdk.common.market_data.daily_clock_transport import manifest_owner, validate_clock_rows, DAILY_CLOCK_FIELDS
+        daily_owner = manifest_owner(manifest,symbol=symbol,timeframe=timeframe,start=start,end=end)
         model_attestations = _validate_historical_manifest(manifest, historical_bar_model, resolved_evidence=resolved_evidence)
         if required_read_semantics_version is not None:
             _validate_manifest_read_semantics(manifest, required_version=required_read_semantics_version)
@@ -624,6 +640,11 @@ class StudioMarketDataReferenceReader:
                     _validate_historical_arrow(reader.schema, model_attestations.get(dataset_key))
                     if required_read_semantics_version is not None:
                         _validate_arrow_read_semantics(reader.schema, required_version=required_read_semantics_version)
+                    if daily_owner is not None:
+                        _validate_arrow_read_semantics(reader.schema, required_version="market-bars-read.v2")
+                        fields=json.loads((reader.schema.metadata or {}).get(b"ati.requested_fields",b"null"))
+                        if not isinstance(fields,list) or not set(DAILY_CLOCK_FIELDS).issubset(fields) or not set(DAILY_CLOCK_FIELDS).issubset(reader.schema.names):
+                            raise MarketDataReferenceError("daily_clock_checksum_covered_projection_missing")
                     if include_regime_metadata:
                         _validate_regime_projection(reader.schema)
                     # Existing BT/SIM bounded windows use the same Arrow record slices;
@@ -631,6 +652,8 @@ class StudioMarketDataReferenceReader:
                     for record in reader:
                         for first in range(0, record.num_rows, _TIMESTAMP_BATCH_SIZE):
                             rows = record.slice(first, _TIMESTAMP_BATCH_SIZE).to_pylist()
+                            if daily_owner is not None:
+                                rows = validate_clock_rows(rows,daily_owner)
                             if dataset_key in model_attestations:
                                 for row in rows:
                                     try:
