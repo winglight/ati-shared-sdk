@@ -94,7 +94,7 @@ export type OptionSelectionSpec = {
 } | null;
 };
   readonly "quote_policy": {
-  readonly "allowed_feed_classes": ReadonlyArray<"OPRA" | "INDICATIVE">;
+  readonly "allowed_feed_classes": ReadonlyArray<"OPRA" | "INDICATIVE" | "PROVIDER_NATIVE">;
   readonly "max_age_ms": number;
   readonly "max_cross_leg_skew_ms": number;
   readonly "min_leg_open_interest": number;
