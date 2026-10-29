@@ -134,13 +134,11 @@ def bind_pretrade_risk_rule(rule: Mapping[str, Any], *, scope: str,
         "atrMultiple", "atr_multiple", "stopDistancePoints", "stop_distance_points", "stopPoints",
     )):
         return rule
+    fixed = _number(_risk_params(exit_engine_spec, "hard_stop.fixed_points").get("value"))
+    if fixed is not None and fixed > 0:
+        return {**rule, "params": {**params, "stopDistancePoints": fixed}}
     reference = _risk_params(exit_engine_spec, "hard_stop.reference_price")
     if reference:
-        # Preserve the existing live adapter's fixed-before-reference planned
-        # distance even when a compiled EE enables more than one hard stop.
-        fixed = _number(_risk_params(exit_engine_spec, "hard_stop.fixed_points").get("value"))
-        if fixed is not None and fixed > 0:
-            return {**rule, "params": {**params, "stopDistancePoints": fixed}}
         return {**rule, "params": {**params, "eeReferenceStop": dict(reference)}}
     multiple = _number(_risk_params(exit_engine_spec, "hard_stop.atr_multiple").get("value"))
     if multiple is None:
