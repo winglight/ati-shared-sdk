@@ -507,6 +507,40 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     )
     current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
 
+    # REQ175 adds an opt-in native portfolio exposure input. Normalize only
+    # its exact reviewed additions; legacy defaults and all other AST nodes
+    # remain identical. Real max1/2/5 lots and risk limits are tested separately.
+    if name in {"_entry_risk_allows", "_apply_signal"}:
+        addition = "        portfolio_positions: Any = None,\n"
+        assert current.count(addition) == 1
+        current = current.replace(addition, "", 1)
+    if name == "_entry_risk_allows":
+        reviewed = 'positions_by_symbol={symbol: sum(p.quantity * (1 if p.side == "LONG" else -1) for p in portfolio_positions)} if portfolio_positions is not None else {symbol: 0.0},'
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, 'positions_by_symbol={symbol: 0.0},', 1)
+    if name == "_apply_signal":
+        reviewed = '\n'.join([
+            '        held = portfolio_positions if portfolio_positions is not None else ([position] if position is not None else [])',
+            '        existing_notional = sum(abs(p.quantity * fill_price * point_value) for p in held)',
+            '        entry_equity = cash',
+            '        for held_position in held:',
+            '            entry_equity += (fill_price - held_position.entry_price) * held_position.quantity * point_value * (1 if held_position.side == "LONG" else -1)',
+        ]) + '\n'
+        original = '\n'.join([
+            '        existing_notional = abs(position.quantity * fill_price * point_value) if position else 0.0',
+            '        entry_equity = cash',
+            '        if position is not None:',
+            '            entry_equity += (fill_price - position.entry_price) * position.quantity * point_value * (1 if position.side == "LONG" else -1)',
+        ]) + '\n'
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, original, 1)
+        for reviewed in (
+            '        if getattr(state.request.execution, "entryCapacitySpec", None) is not None and quantity != 1:\n            raise ValueError("entry_capacity_requires_one_contract_signal")\n',
+            '        if getattr(state.request.execution, "entryCapacitySpec", None) is not None and new_position.quantity != 1:\n            raise ValueError("entry_capacity_requires_one_contract_sizing")\n',
+        ):
+            assert current.count(reviewed) == 1
+            current = current.replace(reviewed, "", 1)
+
     # BUG381 is a reviewed economic correction, not an adapter-only rename:
     # futures fills must be whole contracts. Whitelist the exact boundaries;
     # equities still compare against the immutable legacy economic fixtures,

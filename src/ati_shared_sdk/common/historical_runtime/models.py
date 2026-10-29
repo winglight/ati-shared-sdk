@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.strategy_execution import StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenSchedule
+from .entry_capacity import HistoricalEntryCapacitySpec
 
 class StudioBacktestSlippageModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
@@ -48,11 +49,12 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategySessionClose: StrategySessionClose | None = None
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
     strategyNextOpenSchedule: StrategyNextOpenSchedule | None = None
+    entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule"):
+        for key in ("researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -91,6 +93,14 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.entryCapacitySpec is not None:
+            if self.default_quantity != 1:
+                raise ValueError("entry capacity requires defaultQuantity=1")
+            if self.allow_pyramiding:
+                raise ValueError("entry capacity cannot use the legacy allowPyramiding flag")
+            quantity = getattr(self, "researchQuantity", None)
+            if quantity is not None and quantity != {"mode": "FIXED", "fixed": 1}:
+                raise ValueError("entry capacity cannot use scaled research sizing")
         if self.strategyEntryPriceBounds is not None and self.fill_model.type != "next_bar_open":
             raise ValueError("strategy entry price bounds require next_bar_open")
         if self.strategyNextOpenSchedule is not None and self.fill_model.type != "next_bar_open":
