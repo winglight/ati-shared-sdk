@@ -90,9 +90,46 @@ async def test_worker_blocks_between_relevant_events_and_resyncs_without_retryin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fail_at', ['open', 'wait'])
-async def test_source_business_rejection_never_reconnects_or_replays(fail_at):
+async def test_subscription_rejection_recovers_without_terminating_the_local_worker(fail_at):
     signals, process = Signals(), AsyncMock()
-    setattr(signals, fail_at, AsyncMock(side_effect=ValueError('invalid stream configuration')))
-    await asyncio.wait_for(run_change_worker(signals, process, topics={'command'}, logger=Mock()), 1)
-    getattr(signals, fail_at).assert_awaited_once()
-    assert process.await_count == (1 if fail_at == 'wait' else 0)
+    if fail_at == 'open':
+        signals.open = AsyncMock(side_effect=[ValueError('source temporarily rejects subscription'), signals])
+    else:
+        original_wait = signals.wait
+        rejected = False
+        async def wait():
+            nonlocal rejected
+            if not rejected:
+                rejected = True
+                raise ValueError('source temporarily rejects subscription')
+            return await original_wait()
+        signals.wait = wait
+    worker = asyncio.create_task(run_change_worker(signals, process, topics={'command'}, logger=Mock()))
+    expected_replays = 1 if fail_at == 'open' else 2
+    try:
+        await until(lambda: process.await_count == expected_replays)
+        assert not worker.done()
+        signals.queue.put_nowait([('command', 'restored-account')])
+        await until(lambda: process.await_count == expected_replays + 1)
+        process.assert_awaited_with({'restored-account'})
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert process.await_count == expected_replays + 1
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_persistent_subscription_rejection_waits_and_can_be_cancelled():
+    signals, process = Signals(), AsyncMock()
+    signals.open = AsyncMock(side_effect=ValueError('source unavailable'))
+    worker = asyncio.create_task(run_change_worker(signals, process, topics={'command'}, logger=Mock()))
+    await until(lambda: signals.open.await_count == 1)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert signals.open.await_count == 1 and not worker.done()
+    process.assert_not_awaited()
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    assert worker.cancelled()
