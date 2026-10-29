@@ -177,3 +177,22 @@ def test_each_lot_uses_its_own_stop_price_and_closing_fee():
     assert held["exitReason"] == "flatten_at_end"
     assert early["commission"] == held["commission"] == 1.2
     assert snapshots[2]["positions"][0]["entryPrice"] == 101.0
+
+
+@pytest.mark.parametrize("loss,expected", [
+    (7., {102.: (100., "hard_stop"), 101.: (99.5, "account")}),
+    (3., {102.: (100.75, "account"), 101.: (100.75, "account")}),
+])
+def test_nearer_independent_stop_precedes_only_a_more_distant_account_limit(loss, expected):
+    _, result, _ = run_portfolio(2, actions=["BUY", "BUY"], stop_points=2,
+        bar_updates={2: {"low": 98.}}, execution={"commissionPerContract": 0.,
+            "hardLimits": {"maxDailyLossFraction": loss/100000}})
+    assert len(result["tradeEvents"]) == 2
+    for trade in result["tradeEvents"]:
+        price, owner = expected[trade["entryPrice"]]
+        assert trade["exitPrice"] == price
+        if owner == "account":
+            assert trade["eeRuleId"] == "optional.daily_loss_limit"
+        else:
+            assert trade["exitReason"] == "stop_loss"
+    assert sum(t["pnl"] for t in result["tradeEvents"]) == -loss
