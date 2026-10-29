@@ -8,6 +8,7 @@ semantics; a synthetic flat-position history must never seed those machines.
 from __future__ import annotations
 
 import copy
+from .feature_observation import observe_prefix
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -33,12 +34,16 @@ class StateMachineFeatureWarmup:
     no_history_nodes: list[str] = field(default_factory=list)
     computation_replay_states: dict[str, Any] = field(default_factory=dict)
 
+    prefix_nodes: dict[str, Any] = field(default_factory=dict)
+
     def diagnostics(self) -> dict[str, Any]:
         return {
             "policy": STATE_MACHINE_WARMUP_POLICY,
             "primedNodes": sorted(self.checkpoints),
             "unprimedDependencyNodes": self.unprimed_nodes,
             "noHistoryNodes": self.no_history_nodes,
+            "prefixNodes": copy.deepcopy(list(self.prefix_nodes.values())),
+            "prefixNodesTruncated": len(self.checkpoints) > len(self.prefix_nodes),
         }
 
 
@@ -320,6 +325,7 @@ async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key
             key = str(node_run.node_id)
             if key in machines and str(node_run.status) == "completed":
                 output_page = node_run.output
+                observe_prefix(result.prefix_nodes, key, output_page)
                 result.checkpoints[key] = copy.deepcopy(output_page["artifacts"]["stateMachineCheckpoints"])
                 result.previous_rows[key] = dict(output_page["data"]["latest"])
                 advanced.add(key)
@@ -421,8 +427,10 @@ async def prime_state_machine_features(
         if str(node_run.node_id) not in active or str(node_run.status) != "completed":
             continue
         output = node_run.output
+        observe_prefix(result.prefix_nodes, str(node_run.node_id), output)
         result.checkpoints[str(node_run.node_id)] = copy.deepcopy(output["artifacts"]["stateMachineCheckpoints"])
         result.previous_rows[str(node_run.node_id)] = dict(output["data"]["latest"])
     if set(result.checkpoints) != active:
         raise ValueError("State-machine feature warmup omitted a required checkpoint")
     return result
+

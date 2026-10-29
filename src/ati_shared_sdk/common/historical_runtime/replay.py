@@ -31,6 +31,7 @@ from ati_shared_sdk.common.prop_evaluation import (
     historical_position_equity_observation,
 )
 from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+from .feature_observation import persist_feature_observation
 from .state import _OpenPosition, _ReplaySession
 from .ee_context_copy import clone_ee_context
 from .contracts import HistoricalReplayPolicies
@@ -1013,7 +1014,7 @@ async def replay_history_batch(
         )
     if capacity is not None:
         from .portfolio import replay_portfolio_batch
-        return await replay_portfolio_batch(self, run_id=run_id, workflow=workflow,
+        result = await replay_portfolio_batch(self, run_id=run_id, workflow=workflow,
             market_data=market_data, ee_spec=ee_spec, session=session, policies=policies,
             total_bars=total_bars, final_chunk=final_chunk, signals=signals,
             stateful_bar_evaluation=stateful_bar_evaluation, risk_spec=risk_spec,
@@ -1021,6 +1022,8 @@ async def replay_history_batch(
             market_close_rule=market_close_rule, observer=observer,
             entry_day_timezone=entry_day_timezone, source_entry_limit=source_entry_limit,
             entry_count_limit=entry_count_limit, curve_interval=curve_interval, notify_interval=notify_interval)
+        await persist_feature_observation(self, run_id, result, final_chunk=final_chunk)
+        return result
     last_cooperative_yield = time.monotonic()
     for index, bar in enumerate(bars):
         # A thousand synchronous incremental bars can starve meter renewal even
@@ -1440,6 +1443,8 @@ async def replay_history_batch(
     if bars:
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
+    await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
+
 
 
