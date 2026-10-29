@@ -1025,13 +1025,15 @@ def build_strategy_risk_overlay_v3_json_schema() -> dict[str, Any]:
     for rule_type, metadata in registry.items():
         required_param = str(metadata["requiredParam"])
         if rule_type == "no_overnight_positions":
+            from .fixed_session import fixed_session_schema
             param_schemas[rule_type] = {
                 "type": "object", "additionalProperties": False,
                 "required": list(NO_OVERNIGHT_DEFAULT_PARAMS),
-                "description": "Use explicit exchange session windows from the runtime calendar; noEntry must be >= forceClose. Holidays, DST, early closes and RTH/ETH selection come from that calendar.",
+                "description": "Use explicit exchange windows or an explicitly configured fixedSession clock. Fixed mode needs no exchange calendar; DST follows its IANA timezone and early closes are not applied. noEntry must be >= forceClose.",
                 "properties": {
-                    name: {"type": "number", "minimum": 0, "default": default}
-                    for name, default in NO_OVERNIGHT_DEFAULT_PARAMS.items()
+                    **{name: {"type": "number", "minimum": 0, "default": default}
+                       for name, default in NO_OVERNIGHT_DEFAULT_PARAMS.items()},
+                    "fixedSession": fixed_session_schema(),
                 },
             }
         elif rule_type == "time_window_gate":

@@ -208,7 +208,12 @@ def no_overnight_positions_state(
         metrics.update(values)
         moment = session_utc(timestamp)
         metrics["timestamp"] = moment.isoformat()
-        calendar = session_calendar(session_windows, symbol=symbol)
+        if values.get('fixedSession') is not None:
+            from .fixed_session import FixedSessionClock
+            calendar = FixedSessionClock(values['fixedSession'])
+            metrics['calendarSource'] = 'user_fixed_session_clock'
+        else:
+            calendar = session_calendar(session_windows, symbol=symbol)
         if position_entry is not None and session_utc(position_entry) > moment:
             raise SessionPolicyError("POSITION_TIMESTAMP_INVALID", "position entry is later than the current risk observation")
         current = calendar.at(moment, timeframe)

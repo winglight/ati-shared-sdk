@@ -59,16 +59,22 @@ def session_cutoff(closed: datetime, minutes: float) -> datetime:
         raise SessionPolicyError("SESSION_PARAMS_INVALID", "session cutoff offset is outside the supported timestamp range") from exc
 
 
-def normalize_no_overnight_params(params: Mapping[str, Any] | None) -> dict[str, float]:
+def normalize_no_overnight_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     if params is not None and not isinstance(params, Mapping):
         raise SessionPolicyError("SESSION_PARAMS_INVALID", "no_overnight_positions params must be an object")
     values = dict(params or {})
-    unknown = set(values) - set(NO_OVERNIGHT_DEFAULT_PARAMS)
+    unknown = set(values) - set(NO_OVERNIGHT_DEFAULT_PARAMS) - {'fixedSession'}
     if unknown:
         raise SessionPolicyError("SESSION_PARAMS_INVALID", f"unsupported no_overnight_positions params: {', '.join(sorted(unknown))}")
     normalized = {name: _minutes(values.get(name, default), name) for name, default in NO_OVERNIGHT_DEFAULT_PARAMS.items()}
     if normalized["noEntryBeforeCloseMinutes"] < normalized["forceCloseBeforeCloseMinutes"]:
         raise SessionPolicyError("SESSION_PARAMS_INVALID", "noEntryBeforeCloseMinutes must be >= forceCloseBeforeCloseMinutes")
+    if 'fixedSession' in values:
+        from .fixed_session import normalize_fixed_session
+        try:
+            normalized['fixedSession'] = normalize_fixed_session(values['fixedSession'])
+        except ValueError as exc:
+            raise SessionPolicyError('SESSION_PARAMS_INVALID', str(exc)) from exc
     return normalized
 
 
@@ -129,6 +135,9 @@ class SessionCalendar:
 
 
 def session_calendar(rows: Any, *, symbol: str | None = None) -> SessionCalendar:
+    from .fixed_session import FixedSessionClock
+    if isinstance(rows, FixedSessionClock):
+        return rows
     return rows if isinstance(rows, SessionCalendar) else SessionCalendar(rows, symbol=symbol)
 
 
@@ -252,5 +261,10 @@ def no_overnight_rule_params(risk_spec: Any) -> dict[str, float] | None:
         if (row.get("type") or row.get("ruleType")) != "no_overnight_positions":
             continue
         values = normalize_no_overnight_params(row.get("params"))
-        effective = values if effective is None else {name: max(effective[name], values[name]) for name in values}
+        if effective is None:
+            effective = values
+        else:
+            if effective.get('fixedSession') != values.get('fixedSession'):
+                raise SessionPolicyError('SESSION_PARAMS_CONFLICT', 'No-overnight rules use different session modes or clocks')
+            effective = {**effective, **{name: max(effective[name], values[name]) for name in NO_OVERNIGHT_DEFAULT_PARAMS}}
     return effective

@@ -198,7 +198,7 @@ def request_requires_session_calendar(request: Any) -> bool:
         return False
     limits = getattr(getattr(request, 'execution', None), 'hardLimits', None)
     study = (getattr(request, 'worker_context', None) or {}).get('__cloudStudyOperationId__')
-    return request_uses_no_overnight_risk(request) or bool(
+    return any(params.get('fixedSession') is None for params in _request_no_overnight_params(request)) or bool(
         study and isinstance(limits, Mapping) and limits.get('overnightAllowed') is True)
 
 

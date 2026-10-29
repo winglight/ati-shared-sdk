@@ -57,7 +57,12 @@ def _policies(execution: Any, *, symbol: str | None = None, liquidation_only: bo
         yield _calendar(execution, strategy=True, symbol=symbol), source_close.model_dump(), "strategy.session_close"
     params = getattr(execution, "_no_overnight_params", None)
     if params is not None:
-        yield _calendar(execution, strategy=True, symbol=symbol), params, "no_overnight_positions"
+        if params.get('fixedSession') is not None:
+            from ati_shared_sdk.common.fixed_session import FixedSessionClock
+            clock = FixedSessionClock(params['fixedSession'])
+        else:
+            clock = _calendar(execution, strategy=True, symbol=symbol)
+        yield clock, params, "no_overnight_positions"
 
 
 def entry_time(execution: Any, timestamp: Any, timeframe: str, *, at_close: bool = False,
