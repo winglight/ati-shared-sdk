@@ -40,8 +40,9 @@ async def run_change_worker(signals, process, *, topics, logger, registry_servic
 
     ``process(None)`` replays a complete durable scope once; a set of subjects
     restricts a normal notification. A failed business operation waits for the
-    next notification. Only subscription transport failures reconnect on a
-    backoff, and an idle successful subscription stays blocked indefinitely.
+    next notification. Subscription failures reconnect on a bounded backoff;
+    a peer's rejection cannot terminate this service's durable worker. An
+    idle successful subscription stays blocked indefinitely.
     """
     if signals is None:
         raise RuntimeError('Durable workers require committed change notifications')
@@ -73,8 +74,8 @@ async def run_change_worker(signals, process, *, topics, logger, registry_servic
             raise
         except Exception as exc:
             if not transport_failure(exc):
-                logger.exception('Change subscription rejected; awaiting explicit restart')
-                return
-            logger.exception('Change subscription disconnected; durable replay follows transport recovery')
+                logger.exception('Change subscription rejected; retaining worker until subscription recovery')
+            else:
+                logger.exception('Change subscription disconnected; durable replay follows transport recovery')
             await asyncio.sleep(min(30, 0.5 * 2 ** min(failures, 6)))
             failures += 1
