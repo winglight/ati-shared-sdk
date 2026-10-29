@@ -671,6 +671,8 @@ async def replay_history_batch(
                     quantity=position.quantity,
                     point_value=point_value,
                     bar=account_risk_bar,
+                    protective_stop=position.stop_loss,
+                    symbol=position.symbol,
                 )
             intrabar_transition = session.account_rule_state.advance(
                 timestamp=current_time,

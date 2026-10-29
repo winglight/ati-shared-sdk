@@ -61,3 +61,15 @@ def test_conflicting_modes_and_invalid_clocks_fail_closed():
         no_overnight_rule_params({'rules': [
             {'type': 'no_overnight_positions', 'params': PARAMS},
             {'type': 'no_overnight_positions', 'params': {'noEntryBeforeCloseMinutes':30, 'forceCloseBeforeCloseMinutes':15}}]})
+
+
+@pytest.mark.parametrize('label,ready', [
+    ('2026-10-28T00:00:00Z', '2026-10-29T13:30:00+00:00'),
+    ('2026-10-30T00:00:00Z', '2026-11-02T14:30:00+00:00'),
+    ('2026-03-06T00:00:00Z', '2026-03-09T13:30:00+00:00')])
+def test_daily_context_is_adopted_at_next_fixed_open_across_weekends_and_dst(label, ready):
+    from ati_shared_sdk.common.fixed_session import FixedSessionClock
+    clock = FixedSessionClock(PARAMS['fixedSession'])
+    assert clock.daily_context_ready_at(label).isoformat() == ready
+    with pytest.raises(ValueError, match='date label'):
+        clock.daily_context_ready_at('2026-10-29T13:30:00Z')
