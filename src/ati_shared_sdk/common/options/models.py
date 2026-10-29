@@ -461,7 +461,7 @@ class CreateSnapshot(OptionModel):
     underlying: Literal['SPY', 'QQQ']
     expiry_from: str
     expiry_to: str
-    feed: Literal['OPRA', 'INDICATIVE']
+    feed: Literal['OPRA', 'INDICATIVE', 'PROVIDER_NATIVE']
     purpose: Literal['RESEARCH', 'FORWARD_CAPTURE']
 
 

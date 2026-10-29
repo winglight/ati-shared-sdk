@@ -475,7 +475,7 @@ export type CreateSnapshot = {
   readonly "underlying": "SPY" | "QQQ";
   readonly "expiry_from": string;
   readonly "expiry_to": string;
-  readonly "feed": "OPRA" | "INDICATIVE";
+  readonly "feed": "OPRA" | "INDICATIVE" | "PROVIDER_NATIVE";
   readonly "purpose": "RESEARCH" | "FORWARD_CAPTURE";
 };
 
