@@ -957,6 +957,11 @@ class HistoricalEconomicsMixin:
             if state.request.unified_runtime_shadow is not None
             else {}
         )
+        if getattr(state.request.execution, "entryCapacitySpec", None) is not None:
+            # Opt-in portfolios need the real lot/order binding on every native
+            # consumer's trade row, including ordinary Backtest reports. Keep
+            # the default single-entry serialization unchanged.
+            shadow_trade_evidence.setdefault("entryOrder", dict(entry_order))
         trade = self._historical_trade_record_type(
             tradeId=f"trade_{len(state.trades) + 1:04d}",
             symbol=position.symbol,
