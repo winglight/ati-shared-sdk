@@ -73,7 +73,10 @@ async def test_mixed_whole_paged_and_checkpoint_continuation_match(monkeypatch):
     assert whole.previous_rows["lower"]["ticks"] == len(data)
     assert set(whole.checkpoints) == {"upper", "lower"}
     assert set(whole.computation_replay_states) == {"lines"}
-    assert whole.diagnostics() == {"policy": "market_feature_prefix.v1", "primedNodes": ["lower", "upper"], "unprimedDependencyNodes": [], "noHistoryNodes": []}
+    diagnostics = whole.diagnostics()
+    assert {key: diagnostics[key] for key in ("policy", "primedNodes", "unprimedDependencyNodes", "noHistoryNodes")} == {"policy": "market_feature_prefix.v1", "primedNodes": ["lower", "upper"], "unprimedDependencyNodes": [], "noHistoryNodes": []}
+    assert {item["nodeId"]: item["rowCount"] for item in diagnostics["prefixNodes"]} == {"upper": len(data), "lower": len(data)}
+    assert not diagnostics["prefixNodesTruncated"]
 
 
 @pytest.mark.asyncio
@@ -213,3 +216,4 @@ async def test_unsupported_market_transform_tail_fails_closed():
     w.nodes[-1].config['computations'][1]['implementation']['version'] = '99.0.0'
     with pytest.raises(ValueError, match='native computation replay for mixed dependencies'):
         await prime(w, data, data[-1]['timestamp'])
+
