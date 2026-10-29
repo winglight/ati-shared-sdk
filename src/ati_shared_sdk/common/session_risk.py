@@ -230,7 +230,7 @@ def historical_session_liquidation(
     }
 
 
-def no_overnight_rule_params(risk_spec: Any) -> dict[str, float] | None:
+def no_overnight_rule_params(risk_spec: Any) -> dict[str, Any] | None:
     """Aggregate enabled Strategy Risk rows without weakening another rule.
 
     Accepts V2/runtime grouped rules, V3 overlay rows or their Pydantic model.
@@ -254,7 +254,7 @@ def no_overnight_rule_params(risk_spec: Any) -> dict[str, float] | None:
         rows = rules
     else:
         return None
-    effective: dict[str, float] | None = None
+    effective: dict[str, Any] | None = None
     for row in rows:
         if not isinstance(row, Mapping) or row.get("enabled") is False:
             continue
