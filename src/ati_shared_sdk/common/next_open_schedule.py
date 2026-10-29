@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 import hashlib
 import json
 from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from .next_open_diagnostics import NextOpenExecutionError
 
 
 def _epoch(value: str) -> float:
@@ -108,7 +109,13 @@ class StrategyNextOpenSchedule(BaseModel):
             start, end, reference = intervals[offset]
             if start <= expected < end:
                 if expected != start:
-                    raise ValueError("next-open clock is inside scheduled closure")
+                    raise NextOpenExecutionError("next-open clock is inside scheduled closure",
+                        symbol=symbol, signalCreatedAt=created_at.isoformat() if isinstance(created_at, datetime) else created_at,
+                        expectedOpenEpoch=expected, originalExpectedEpoch=expected,
+                        scheduleId=self.scheduleId, scheduleHash=self.digest,
+                        closureStart=datetime.fromtimestamp(start, tz=UTC).isoformat(),
+                        closureEnd=datetime.fromtimestamp(end, tz=UTC).isoformat(),
+                        evidenceRef=reference)
                 resolved, evidence = end, reference
         result = deepcopy(dict(signal))
         result["metadata"]["expectedNextBarOpenEpoch"] = resolved
@@ -118,3 +125,4 @@ class StrategyNextOpenSchedule(BaseModel):
             "evidenceRef": evidence,
         }
         return result
+
