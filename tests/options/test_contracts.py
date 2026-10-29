@@ -63,7 +63,7 @@ def test_fixed_open_limit_dispatch_does_not_expire_with_its_price_reference(gold
 @pytest.mark.parametrize("key,name", [
     ("strategy", "OptionStrategyVersion"), ("selection", "OptionSelection"),
     ("manifest", "OptionDataSetManifest"), ("experiment", "OptionExperimentSpec"),
-    ("plan", "PlanVersion"), ("sample", "OptionExecutionSample"),
+    ("plan", "LegacyPlanVersion"), ("sample", "OptionExecutionSample"),
     ("account_snapshot", "OptionAccountSnapshot"), ("account_limits", "AccountOptionLimits"),
     ("entry_grant", "EntryGrant"), ("reservation_at_prepare", "Reservation"),
     ("protection_at_prepare", "ProtectionSession"), ("protection_at_close", "ProtectionSession"),
@@ -168,9 +168,9 @@ def test_content_hash_boundaries_and_decimal_normalization(golden):
     plan = golden["plan"]
     plan["spec"]["order_policy"]["entry_signed_limit"] = "1.300"
     plan["spec"]["confirmation"]["confirmed_at"] = "2026-10-05T14:00:00.000000Z"
-    assert content_hash("PlanVersion", plan) == plan["content_hash"]
+    assert content_hash("LegacyPlanVersion", plan) == plan["content_hash"]
     plan["spec"]["confirmation"]["confirmed_by"] = "another-user"
-    assert content_hash("PlanVersion", plan) != plan["content_hash"]
+    assert content_hash("LegacyPlanVersion", plan) != plan["content_hash"]
 
 
 def test_selection_hash_is_leg_order_independent(golden):
@@ -211,7 +211,7 @@ def test_option_hash_cannot_authorize_unknown_fields(golden):
     plan = golden["plan"]
     plan["spec"]["start_grant"] = "from-cloud"
     with pytest.raises(OptionDomainError):
-        content_hash("PlanVersion", plan)
+        content_hash("LegacyPlanVersion", plan)
 
 
 def test_naked_short_cannot_be_installed_by_claiming_allow_naked_false(golden):
@@ -242,12 +242,12 @@ def test_selection_with_view_target_uses_shared_date_import(golden):
 
 def test_provider_id_is_opaque_and_legacy_account_and_plan_hashes_stay_unchanged(golden):
     from copy import deepcopy
-    from ati_shared_sdk.common.options.models import ExecutionTarget, ContractBinding, PlanVersion
-    original=PlanVersion.model_validate(golden['plan'])
+    from ati_shared_sdk.common.options.models import ExecutionTarget, ContractBinding, LegacyPlanVersion
+    original=LegacyPlanVersion.model_validate(golden['plan'])
     target={**golden['plan']['spec']['execution_target'],'broker':'custom-provider.v2'}
     assert ExecutionTarget.model_validate(target).broker=='custom-provider.v2'
     binding={**golden['plan']['spec']['bindings'][0],'broker':'custom-provider.v2'}
     assert ContractBinding.model_validate(binding).broker=='custom-provider.v2'
-    assert PlanVersion.model_validate(golden['plan']).model_dump(mode='json')==original.model_dump(mode='json')
+    assert LegacyPlanVersion.model_validate(golden['plan']).model_dump(mode='json')==original.model_dump(mode='json')
     for invalid in ['', 'bad provider', 'x'*129]:
         with pytest.raises(ValueError):ExecutionTarget.model_validate({**target,'broker':invalid})

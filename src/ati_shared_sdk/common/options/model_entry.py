@@ -51,8 +51,9 @@ class OptionModelEntryPolicy(EvidenceModel):
         return self
 
     def check_spec(self, spec):
+        definition = 'OptionPlanSpec' if spec.protocol == 'option-plan/1.0' else 'OptionExecutionSpec'
         require(spec.algorithm_versions.entry==MODEL_ENTRY_VERSION and
-            self.spec_hash==content_hash('OptionExecutionSpec',spec.model_dump(mode='json')) and
+            self.spec_hash==content_hash(definition,spec.model_dump(mode='json')) and
             self.template_pin in spec.template_pins and D(spec.order_policy.max_adverse_slippage)==0,
             'MODEL_POLICY_CHANGED','Model terms must bind the exact plan and cannot add a second adverse buffer.')
 
