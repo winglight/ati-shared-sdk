@@ -90,7 +90,9 @@ def bind_entry_capacity(session, workflow, request, run_id):
     return session.entry_capacity
 
 
-def portfolio_equity(book, cash, point_value, bar, *, timeframe, close_timestamp):
+def portfolio_equity(
+    book, cash, point_value, bar, *, timeframe, close_timestamp, protective_stops=False
+):
     equity, adverse = cash, cash
     for position in book.open_positions:
         observed = bar
@@ -104,6 +106,11 @@ def portfolio_equity(book, cash, point_value, bar, *, timeframe, close_timestamp
             quantity=position.quantity,
             point_value=point_value,
             bar=observed,
+            **(
+                {"protective_stop": position.stop_loss, "symbol": position.symbol}
+                if protective_stops
+                else {}
+            ),
         )
         equity += marked
         adverse += worst
@@ -206,11 +213,11 @@ def _account_observation(
         bar,
         timeframe=request.timeframe,
         close_timestamp=owner._bar_close_timestamp,
+        protective_stops=intrabar,
     )
     rules = session.account_rule_state
     if rules is None:
         return cash, equity, adverse
-    transition = rules.advance(timestamp=bar["timestamp"], equity=adverse, balance=cash)
     # This projection is for account observation/liquidation-price math only.
     # No aggregate position is ever passed to the workflow, EE or trade ledger.
     from types import SimpleNamespace
@@ -228,6 +235,110 @@ def _account_observation(
         if quantity
         else None
     )
+    if intrabar and positions:
+        from .prices import protective_bar_fill
+
+        stop_fills = []
+        for lot in book.lots.values():
+            p = lot.position
+            if p is None or p.stop_loss is None:
+                continue
+            stop = protective_bar_fill(
+                symbol=p.symbol,
+                side=p.side,
+                stop_loss=p.stop_loss,
+                take_profit=None,
+                open_price=float(bar["open"]),
+                high=float(bar["high"]),
+                low=float(bar["low"]),
+            )
+            if stop is not None:
+                stop_fills.append((lot, stop))
+        if stop_fills:
+            from copy import deepcopy
+
+            # Preview the existing account rule solely to order a protective
+            # fill before a more distant account threshold. Only the real owner
+            # commits observations, settlements and account transitions below.
+            preview = deepcopy(rules)
+            proposed = preview.advance(timestamp=bar["timestamp"], equity=adverse, balance=cash)
+            if proposed.action != "allow":
+                threshold = (
+                    proposed.equity_floor
+                    if proposed.hard_breach
+                    else preview.session_start_balance - abs(preview.daily_loss_amount or 0.0)
+                )
+                limit = historical_account_limit_fill(
+                    cash=cash,
+                    entry_price=aggregate.entry_price,
+                    side=aggregate.side,
+                    quantity=quantity,
+                    point_value=point_value,
+                    trigger_equity=threshold,
+                    bar=bar,
+                    symbol=aggregate.symbol,
+                )
+                lot, stop = (
+                    max(stop_fills, key=lambda pair: pair[1].price)
+                    if aggregate.side == "LONG"
+                    else min(stop_fills, key=lambda pair: pair[1].price)
+                )
+                before_limit = (
+                    stop.price > limit.price
+                    if aggregate.side == "LONG"
+                    else stop.price < limit.price
+                )
+                if before_limit:
+                    at_stop = {
+                        **bar,
+                        "open": stop.price,
+                        "high": stop.price,
+                        "low": stop.price,
+                        "close": stop.price,
+                    }
+                    cash, _, _ = _account_observation(
+                        owner,
+                        book=book,
+                        session=session,
+                        state=state,
+                        request=request,
+                        risk_spec=risk_spec,
+                        bar=at_stop,
+                        cash=cash,
+                        point_value=point_value,
+                        observer=observer,
+                        intrabar=False,
+                    )
+                    if lot.order_id in book.lots:
+                        position, cash = owner._close_if_stop_or_target_hit(
+                            state=state,
+                            position=lot.position,
+                            bar=bar,
+                            cash=cash,
+                            point_value=point_value,
+                        )
+                        _sync_lot(
+                            book,
+                            lot,
+                            position,
+                            None,
+                            lot.pending_exit_order,
+                            receipt=f"protective-before-account:{lot.order_id}:{bar['timestamp']}",
+                        )
+                    return _account_observation(
+                        owner,
+                        book=book,
+                        session=session,
+                        state=state,
+                        request=request,
+                        risk_spec=risk_spec,
+                        bar=bar,
+                        cash=cash,
+                        point_value=point_value,
+                        observer=observer,
+                        intrabar=True,
+                    )
+    transition = rules.advance(timestamp=bar["timestamp"], equity=adverse, balance=cash)
     if observer is not None and getattr(observer, "account_recorder", None) is not None:
         observer.account_recorder.observation_portfolio(
             rules, transition, bar=bar, positions=book.open_positions, timeframe=request.timeframe
