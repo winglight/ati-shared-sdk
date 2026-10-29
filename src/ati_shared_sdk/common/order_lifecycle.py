@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .workflow_timeframes import workflow_timeframe_seconds
 from .strategy_execution import StrategyEntryPriceBounds
 from .next_open_schedule import StrategyNextOpenSchedule
+from .next_open_diagnostics import NextOpenExecutionError
 
 
 OrderLifecycleState = Literal[
@@ -292,7 +293,16 @@ def advance_pending_exit_order(
         if observed_open > expected_open:
             # A reduce-only exit cannot be abandoned or retrospectively filled.
             # Missing its contracted quote makes this run technically invalid.
-            raise ValueError('exact_next_bar_open_exit_unavailable')
+            metadata = pending.signal.get('metadata', {})
+            binding = metadata.get('nextOpenScheduleBinding', {})
+            raise NextOpenExecutionError('exact_next_bar_open_exit_unavailable',
+                symbol=pending.symbol, barTime=timestamp,
+                expectedOpenEpoch=expected_open, observedOpenEpoch=observed_open,
+                signalCreatedAt=pending.created_at, orderId=pending.order_id,
+                **{key: binding.get(key) for key in (
+                    'scheduleId', 'scheduleHash', 'originalExpectedEpoch',
+                    'resolvedExpectedEpoch', 'evidenceRef', 'closureStart', 'closureEnd')}
+                if isinstance(binding, Mapping) else {})
         if observed_open < expected_open:
             return pending, None
     reject = next(
@@ -459,3 +469,4 @@ def _stable_order_id(kind: str, signal: Mapping[str, Any], bar_index: int, times
         )
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
     return f"pending-{kind}-{digest}"
+
