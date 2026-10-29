@@ -2777,7 +2777,8 @@
           "type": "string",
           "enum": [
             "OPRA",
-            "INDICATIVE"
+            "INDICATIVE",
+            "PROVIDER_NATIVE"
           ]
         },
         "purpose": {
@@ -5963,3 +5964,4 @@
     }
   }
 }
+
