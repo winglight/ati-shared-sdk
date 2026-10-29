@@ -97,6 +97,8 @@ def historical_position_equity_observation(
     quantity: float,
     point_value: float,
     bar: Mapping[str, Any],
+    protective_stop: float | None = None,
+    symbol: str | None = None,
 ) -> tuple[float, float]:
     """Return close equity and adverse intrabar equity for an open position.
 
@@ -111,7 +113,22 @@ def historical_position_equity_observation(
     scale = float(quantity) * float(point_value) * direction
     close_equity = float(cash) + (close_price - float(entry_price)) * scale
     adverse_equity = float(cash) + (adverse_price - float(entry_price)) * scale
-    return close_equity, min(close_equity, adverse_equity)
+    exposed_equity = min(close_equity, adverse_equity)
+    if protective_stop is not None:
+        from .historical_runtime.prices import protective_bar_fill
+
+        if not symbol:
+            raise ValueError('Protected account observation requires instrument identity')
+        stop_fill = protective_bar_fill(symbol=symbol, side=str(side).upper(),
+            stop_loss=protective_stop, take_profit=None, open_price=float(bar['open']),
+            high=float(bar['high']), low=float(bar['low']))
+        if stop_fill is not None:
+            # Exposure ends at the existing native stop. A later bar extreme
+            # cannot make a more distant account threshold execute first.
+            # The shared stop fill keeps the actual adverse open on a gap.
+            exposed_equity = max(exposed_equity,
+                float(cash) + (stop_fill.price - float(entry_price)) * scale)
+    return close_equity, exposed_equity
 
 
 def historical_account_limit_fill(

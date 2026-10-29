@@ -1,5 +1,5 @@
 """User-configured local trading clock; no exchange calendar or broker lookup."""
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timezone, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -35,6 +35,24 @@ class FixedSessionClock:
         opened, closed = [datetime.combine(day, time.fromisoformat(self.policy[key]), self.zone).astimezone(timezone.utc)
                           for key in ('open', 'close')]
         return ExchangeSession(opened, closed, opened) if opened <= moment < closed else None
+
+    def daily_context_ready_at(self, label):
+        """Adopt an undated-end daily context at the next configured open.
+
+        The UTC-midnight value is a date label. This is a conservative strategy
+        observation policy, not a claim about vendor publication or settlement.
+        The same labelled day's final OHLC never reaches its intraday entries.
+        """
+        from .session_risk import session_utc
+        stamp = session_utc(label)
+        if any((stamp.hour, stamp.minute, stamp.second, stamp.microsecond)):
+            raise ValueError('Fixed-clock daily context requires a UTC-midnight date label')
+        day = stamp.date() + timedelta(days=1)
+        for _ in range(7):
+            if day.weekday() in self.policy['weekdays']:
+                return datetime.combine(day, time.fromisoformat(self.policy['open']), self.zone).astimezone(timezone.utc)
+            day += timedelta(days=1)
+        raise ValueError('Fixed-clock daily context has no configured opening day')
 
 
 def fixed_session_schema():
