@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serial
 from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.strategy_execution import StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
+from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenSchedule
 
 class StudioBacktestSlippageModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
@@ -46,11 +47,12 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategyEntryPriceBounds: StrategyEntryPriceBounds | None = None
     strategySessionClose: StrategySessionClose | None = None
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
+    strategyNextOpenSchedule: StrategyNextOpenSchedule | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit"):
+        for key in ("researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -91,6 +93,8 @@ class StudioBacktestExecutionConfig(BaseModel):
     def validate_strategy_entry_fill(self):
         if self.strategyEntryPriceBounds is not None and self.fill_model.type != "next_bar_open":
             raise ValueError("strategy entry price bounds require next_bar_open")
+        if self.strategyNextOpenSchedule is not None and self.fill_model.type != "next_bar_open":
+            raise ValueError("strategy next-open schedule requires next_bar_open")
         return self
 
     def migrate_holding_limit(self, timeframe: str) -> None:
