@@ -510,6 +510,16 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     # REQ175 adds an opt-in native portfolio exposure input. Normalize only
     # its exact reviewed additions; legacy defaults and all other AST nodes
     # remain identical. Real max1/2/5 lots and risk limits are tested separately.
+    if name == "_close_position":
+        reviewed = (
+            '        if getattr(state.request.execution, "entryCapacitySpec", None) is not None:\n'
+            '            # Opt-in portfolios need the real lot/order binding on every native\n'
+            "            # consumer's trade row, including ordinary Backtest reports. Keep\n"
+            '            # the default single-entry serialization unchanged.\n'
+            '            shadow_trade_evidence.setdefault("entryOrder", dict(entry_order))\n'
+        )
+        assert current.count(reviewed) == 1
+        current = current.replace(reviewed, "", 1)
     if name in {"_entry_risk_allows", "_apply_signal"}:
         addition = "        portfolio_positions: Any = None,\n"
         assert current.count(addition) == 1
