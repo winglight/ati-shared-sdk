@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 from collections import defaultdict, deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 import hashlib
@@ -845,6 +845,17 @@ class WorkflowExecutionContext:
     workflow_resolver: Callable[[str], Awaitable[StrategyStudioWorkflowDefinition]] | None = None
     run_recorder: Callable[[StrategyStudioWorkflowRunState], Awaitable[None]] | None = None
     event_emitter: Callable[[dict[str, Any]], None] | None = None
+    # Private to ONE synchronous native run; never accepted from variables or
+    # retained across bars. All position snapshots are still validated per node.
+    _position_hash_reuse: bool = field(default=False, init=False, repr=False)
+    _position_workflow_hash: str | None = field(default=None, init=False, repr=False)
+
+    def position_workflow_hash(self) -> str:
+        if not self._position_hash_reuse:
+            return execution_feedback_workflow_hash(self.workflow)
+        if self._position_workflow_hash is None:
+            self._position_workflow_hash = execution_feedback_workflow_hash(self.workflow)
+        return self._position_workflow_hash
 
 
 WorkflowExecutor = Callable[[StrategyStudioWorkflowNode, dict[str, Any], WorkflowExecutionContext], Awaitable[Any]]
@@ -3302,6 +3313,41 @@ class StrategyStudioWorkflowEngine:
                 durationMs=(finished_at - started_at).total_seconds() * 1000.0,
             )
 
+    def _can_reuse_position_hash(
+        self, workflow: StrategyStudioWorkflowDefinition,
+        precomputed: Mapping[str, Any],
+    ) -> bool:
+        # Cloud's schema/data adapter subclasses the engine. Permit adapters
+        # only when every helper reached by the synchronous pure path is the
+        # captured SDK implementation; a method-name match is not sufficient.
+        from ..historical_runtime import event_trace
+        if (event_trace.emit_trace is not _POSITION_HASH_TRACE_EMIT
+                or event_trace.record_node_performance is not _POSITION_HASH_TRACE_RECORD):
+            return False
+        trace = event_trace._active.get()
+        if trace is not None:
+            if type(trace) is not _POSITION_HASH_TRACE_TYPE:
+                return False
+            for name, expected in _POSITION_HASH_TRACE_METHODS.items():
+                actual = getattr(trace, name, None)
+                if (getattr(actual, "__self__", None) is not trace
+                        or getattr(actual, "__func__", None) is not expected):
+                    return False
+        for name, expected in _POSITION_HASH_PURE_HELPERS.items():
+            actual = getattr(self, name, None)
+            if getattr(actual, "__func__", actual) is not expected:
+                return False
+        for node in workflow.nodes:
+            if not node.enabled or node.node_id in precomputed:
+                continue
+            expected = _POSITION_HASH_PURE_EXECUTORS.get(node.type)
+            executor = self._executors.get(node.type)
+            if (expected is None or getattr(executor, "__self__", None) is not self
+                    or getattr(executor, "__func__", None) is not expected
+                    or self._is_cache_enabled(node)):
+                return False
+        return True
+
     async def run(
         self,
         workflow: StrategyStudioWorkflowDefinition,
@@ -3374,6 +3420,14 @@ class StrategyStudioWorkflowEngine:
             event_emitter=self._event_emitter if emit_events else None,
         )
         runtime_precomputed_outputs = dict(precomputed_node_outputs or {})
+        # Only exact audited, non-suspending built-ins may share this run-local
+        # identity. Custom/subclass executors and callbacks can mutate workflow
+        # while a run is active and must retain fresh checks at each consumer.
+        context._position_hash_reuse = (
+            trusted_internal_replay and not emit_events
+            and StrategyStudioWorkflowEngine._can_reuse_position_hash(
+                self, workflow, runtime_precomputed_outputs)
+        )
         outputs: dict[str, Any] = {}
         node_runs: list[StrategyStudioWorkflowNodeRun] = []
         edges_by_target: dict[str, list[Any]] = defaultdict(list)
@@ -5129,7 +5183,7 @@ class StrategyStudioWorkflowEngine:
                 require_execution_position_snapshot = require_entry_capacity_snapshot
                 execution_position_feature_row = entry_capacity_feature_row
             snapshot = require_execution_position_snapshot(context.inputs.get(EXECUTION_POSITION_INPUT_KEY),
-                workflow_hash=execution_feedback_workflow_hash(context.workflow),
+                workflow_hash=context.position_workflow_hash(),
                 symbol=context.variables.get('symbol') or context.workflow.execution_profile.symbol,
                 timeframe=context.variables.get('timeframe') or context.workflow.execution_profile.timeframe,
                 timestamp=bar.get('timestamp'), runtime_mode=context.variables.get('runtimeMode'))
@@ -7656,3 +7710,31 @@ class StrategyStudioWorkflowEngine:
         return mapped
 
 
+
+
+# Capture exact audited implementations, not a caller-supplied name or a
+# replaceable instance attribute. These coroutines have no await/yield and do
+# not mutate workflow/config. Adding a node here requires the same proof.
+_POSITION_HASH_PURE_EXECUTORS = {
+    "feature.state_machine": StrategyStudioWorkflowEngine._execute_feature_state_machine,
+    "decision.signal_rule_engine": StrategyStudioWorkflowEngine._execute_signal_rule_engine,
+    "execution.trade_signal_batch": StrategyStudioWorkflowEngine._execute_trade_signal_batch,
+}
+
+_POSITION_HASH_PURE_HELPERS = {
+    name: getattr(StrategyStudioWorkflowEngine, name) for name in (
+        "_build_cache_key", "_emit_event", "_is_cache_enabled",
+        "_extract_bars_rows", "_extract_feature_latest", "_extract_feature_rows",
+    )
+}
+
+# Native passive diagnostics run even with emit_events=False. An extension can
+# mutate workflow from these hooks, so it is never eligible for identity reuse.
+from ..historical_runtime import event_trace as _position_hash_event_trace
+_POSITION_HASH_TRACE_TYPE = _position_hash_event_trace.NativeExecutionTrace
+_POSITION_HASH_TRACE_METHODS = {
+    name: getattr(_POSITION_HASH_TRACE_TYPE, name)
+    for name in ("emit", "record_node_performance")
+}
+_POSITION_HASH_TRACE_EMIT = _position_hash_event_trace.emit_trace
+_POSITION_HASH_TRACE_RECORD = _position_hash_event_trace.record_node_performance
