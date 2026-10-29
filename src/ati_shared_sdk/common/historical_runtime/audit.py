@@ -104,7 +104,7 @@ class HistoricalReplayAudit:
         self.current_risk_decisions = []
         self.run_identity = {}
 
-    def source_batch(self, raw, bar, index, *, position=None, pending=None):
+    def source_batch(self, raw, bar, index, *, position=None, pending=None, capacity=None):
         if self.sealed:
             raise ValueError("historical_replay_audit_already_sealed")
         clock = _time(bar["timestamp"])
@@ -154,7 +154,10 @@ class HistoricalReplayAudit:
                     "disposition": "SHORT_CIRCUITED",
                 }
                 if self.account_recorder is not None:
-                    self.account_recorder.source(key, self.entries[key], position=position, pending=pending)
+                    if capacity is not None:
+                        self.account_recorder.source_portfolio(key, self.entries[key], capacity=capacity)
+                    else:
+                        self.account_recorder.source(key, self.entries[key], position=position, pending=pending)
                 self.sides[side] += 1
                 if self.previous_side is not None:
                     self.flips += side != self.previous_side
