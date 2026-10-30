@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_FILES = 32
+MAX_QUERY_FILES = 256
 MAX_SCAN_BYTES = 32 * 1024 * 1024
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_DIRECTORY_ENTRIES = 4096
@@ -31,7 +32,7 @@ class RetainedLogError(ValueError):
 class RetainedLogBudget:
     """A request-local cap shared across explicitly selected modules."""
 
-    files: int = MAX_FILES
+    files: int = MAX_QUERY_FILES
     bytes: int = MAX_SCAN_BYTES
     directory_entries: int = MAX_DIRECTORY_ENTRIES
 
