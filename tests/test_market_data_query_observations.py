@@ -35,6 +35,13 @@ def test_old_or_unknown_owner_observations_remain_unknown(bad):
     assert preparation_cache_outcome(stats) == "UNKNOWN"
 
 
+@pytest.mark.parametrize('bad',[None,[],{},['HIT']])
+def test_recognized_schema_with_malformed_outcome_is_unknown(bad):
+    stats = accumulate_page_observation(None,{
+        'schemaVersion':'market-data-page-observation.v1','cacheOutcome':bad})
+    assert stats['unknownPages'] == 1 and stats['scannedRows'] is None
+
+
 @pytest.mark.parametrize("bad", [-1,True,float("nan"),float("inf"),10**400])
 def test_malformed_measurements_do_not_raise_or_claim_zero(bad):
     observation = owner_page_observation({"datasetKey":"SPY|1m","metadata":{
@@ -63,7 +70,8 @@ def test_counter_and_duration_overflow_become_unknown():
 
 
 @pytest.mark.asyncio
-async def test_query_client_telemetry_is_passive_and_never_enters_reference_identity():
+@pytest.mark.parametrize('malformed_outcome',[None,[],{}])
+async def test_query_client_telemetry_is_passive_and_never_enters_reference_identity(malformed_outcome):
     client = StudioMarketDataQueryClient(service_secret="fixture")
     start = datetime(2026,1,1,tzinfo=UTC)
     cache_hit = False
@@ -77,6 +85,8 @@ async def test_query_client_telemetry_is_passive_and_never_enters_reference_iden
             result["queryPerformance"] = owner_page_observation({
                 "datasetKey":"SPY|1m","cacheHit":cache_hit,
                 "metadata":{"sourceIdentityPinned":True,"scannedRows":1,"decodedRows":1}},.1)
+            if malformed_outcome is not None:
+                result['queryPerformance']['cacheOutcome'] = malformed_outcome
             return result
         return {}
     client._request = request
@@ -90,9 +100,13 @@ async def test_query_client_telemetry_is_passive_and_never_enters_reference_iden
     hot,hot_observation = await prepare()
     assert cold == hot
     assert "queryPerformance" not in cold and "sourcePageObservations" not in cold
-    assert cold_observation["sourcePageObservations"]["scannedRows"] == 1
-    assert hot_observation["sourcePageObservations"]["scannedRows"] == 0
-    assert preparation_cache_outcome(hot_observation["sourcePageObservations"]) == "ALL_PAGES_HIT"
+    if malformed_outcome is None:
+        assert cold_observation["sourcePageObservations"]["scannedRows"] == 1
+        assert hot_observation["sourcePageObservations"]["scannedRows"] == 0
+        assert preparation_cache_outcome(hot_observation["sourcePageObservations"]) == "ALL_PAGES_HIT"
+    else:
+        assert cold_observation['sourcePageObservations']['unknownPages'] == 1
+        assert hot_observation['sourcePageObservations']['scannedRows'] is None
     assert cold_observation["preparationOutcome"] == hot_observation["preparationOutcome"] == "SUCCEEDED"
     assert cold_observation["preparationElapsedSeconds"] >= 0
 

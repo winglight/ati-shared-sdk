@@ -52,6 +52,7 @@ def accumulate_page_observation(previous, observation):
     result["pages"] += 1
     valid = (isinstance(observation, Mapping)
         and observation.get("schemaVersion") == PAGE_OBSERVATION_VERSION
+        and isinstance(observation.get("cacheOutcome"), str)
         and observation.get("cacheOutcome") in {"HIT","MISS","NO_SOURCE_READ"})
     if not valid:
         result["unknownPages"] += 1
