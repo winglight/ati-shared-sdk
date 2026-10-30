@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json as json_module
 
-from ati_shared_sdk.common.market_data.preparation_progress import preparation_step
+from ati_shared_sdk.common.market_data.preparation_progress import preparation_step, preparation_source_page
 
 import base64
 import asyncio
@@ -1042,6 +1042,7 @@ class StudioMarketDataQueryClient:
             )
             if pinned:
                 _validate_pinned_chunk(chunk, query_session, dataset_keys)
+            preparation_source_page(chunk.get('queryPerformance'))
             preparation_step("reference_page_received", reference_rows=int(chunk.get("rowCount") or 0), querySessionId=session_id)
             if chunk.get("rowCount"):
                 references.append({
