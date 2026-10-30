@@ -57,9 +57,11 @@ class _CoverageFlight:
 class StudioMarketDataQueryError(RuntimeError):
     """Raised when a Cloud market-data query cannot be completed precisely."""
 
-    def __init__(self, message: str, *, diagnostic_code: str | None = None) -> None:
+    def __init__(self, message: str, *, diagnostic_code: str | None = None,
+                 http_status: int | None = None) -> None:
         super().__init__(message)
         self.diagnostic_code = diagnostic_code
+        self.http_status = http_status
 
 
 class StudioMarketDataQueryClient:
@@ -1186,6 +1188,7 @@ class StudioMarketDataQueryClient:
             raise StudioMarketDataQueryError(
                 f"studio-market-data rejected the query ({response.status_code}): {detail}",
                 diagnostic_code="HTTP_REJECTED",
+                http_status=response.status_code,
             )
         return response.json()
 
