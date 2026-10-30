@@ -5,6 +5,7 @@ from __future__ import annotations
 import json as json_module
 
 from ati_shared_sdk.common.market_data.preparation_progress import preparation_step, preparation_source_page
+from ati_shared_sdk.common.market_data.references import _MGET_BATCH_SIZE, _TIMESTAMP_BATCH_SIZE
 
 import base64
 import asyncio
@@ -31,6 +32,7 @@ from ati_shared_sdk.redis_client.manager import RedisClientManager
 
 
 _TRANSPORT_RETRY_DELAYS = (0.2, 0.5)
+_DEFAULT_REFERENCE_PAGE_ROWS = _TIMESTAMP_BATCH_SIZE // _MGET_BATCH_SIZE
 _REPLAYABLE_TRANSPORT_ERRORS = (
     httpx.ConnectError, httpx.ReadError, httpx.WriteError,
     httpx.TimeoutException, httpx.RemoteProtocolError,
@@ -73,7 +75,10 @@ class StudioMarketDataQueryClient:
         timeout: float = 30.0,
         redis_manager: RedisClientManager | None = None,
         base_url_resolver: Callable[[], str | Awaitable[str | None] | None] | None = None,
-        max_rows: int = 10_000,
+        # Four reference payloads fit one existing 8192-row reader batch. This
+        # reduces unrelated Arrow rows fetched by overlapping replay windows;
+        # pagination still freezes the complete requested source history.
+        max_rows: int = _DEFAULT_REFERENCE_PAGE_ROWS,
         max_bytes: int = 8 * 1024 * 1024,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
