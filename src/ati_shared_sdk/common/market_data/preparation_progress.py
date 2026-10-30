@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable
@@ -33,10 +34,28 @@ class PreparationProgress:
 
     async def run(self, operation):
         token = _current.set(self)
+        started = time.perf_counter()
+        outcome = "FAILED"
         try:
-            return await operation
+            result = await operation
+            outcome = "SUCCEEDED"
+            return result
+        except asyncio.CancelledError:
+            outcome = "CANCELLED"
+            raise
         finally:
+            self.snapshot.update(preparationElapsedSeconds=max(0.0, time.perf_counter()-started),
+                preparationOutcome=outcome)
             _current.reset(token)
+
+
+def preparation_source_page(observation):
+    progress = _current.get()
+    if progress is None:
+        return
+    from .query_observations import accumulate_page_observation
+    progress.snapshot['sourcePageObservations'] = accumulate_page_observation(
+        progress.snapshot.get('sourcePageObservations'), observation)
 
 
 def preparation_step(phase: str, *, reference_rows: int | None = None,
@@ -65,7 +84,10 @@ async def notify_preparation(snapshot: dict[str, Any]) -> None:
         try:
             # Bound only the optional status/log sink, never the shared
             # preparation task. Slow storage must not block dispatch/cancel.
-            await asyncio.wait_for(observer(snapshot), timeout=_OBSERVER_TIMEOUT_SECONDS)
+            observed = dict(snapshot)
+            if isinstance(snapshot.get('sourcePageObservations'), dict):
+                observed['sourcePageObservations'] = dict(snapshot['sourcePageObservations'])
+            await asyncio.wait_for(observer(observed), timeout=_OBSERVER_TIMEOUT_SECONDS)
         except Exception as exc:
             # Never log exception bodies: storage errors may include payloads.
             logger.warning("historical_preparation observer failed preparationId=%s errorClass=%s",
