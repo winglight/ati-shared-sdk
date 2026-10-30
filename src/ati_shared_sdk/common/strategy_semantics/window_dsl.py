@@ -21,6 +21,8 @@ WINDOW_FUNCTIONS = frozenset(
 _PREFIX_VALUE_ERRORS = {error.__name__: error for error in (
     TypeError, ValueError, IndexError, KeyError, OverflowError, ZeroDivisionError,
 )}
+_LITERALS = {"True": True, "False": False, "None": None,
+             "true": True, "false": False, "null": None}
 
 
 class WindowDslError(ValueError):
@@ -326,6 +328,18 @@ def coerce_expression_number(value: Any) -> Any:
         return value
     if isinstance(value, (int, float)):
         return value
+    if type(value) is str:
+        text = value.strip()
+        # Canonical ISO date/time strings cannot be finite float literals:
+        # two internal minus signs are outside Python's float grammar. Avoid
+        # repeatedly raising ValueError for every calendar comparison.
+        if not text or len(text) >= 10 and text[4] == '-' and text[7] == '-':
+            return value
+        try:
+            parsed = float(text)
+        except ValueError:
+            return value
+        return parsed if math.isfinite(parsed) else value
     if not isinstance(value, str) or not value.strip():
         return value
     try:
@@ -336,6 +350,8 @@ def coerce_expression_number(value: Any) -> Any:
 
 
 def _numeric_operands(left: Any, right: Any) -> tuple[Any, Any]:
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left, right
     normalized_left = coerce_expression_number(left)
     normalized_right = coerce_expression_number(right)
     left_is_number = isinstance(normalized_left, (int, float)) and not isinstance(normalized_left, bool)
@@ -346,21 +362,11 @@ def _numeric_operands(left: Any, right: Any) -> tuple[Any, Any]:
 
 
 def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: Mapping[str, Any]) -> Any:
-    row = rows[index] if 0 <= index < len(rows) else {}
     if isinstance(node, ast.Constant): return node.value
     if isinstance(node, ast.Name):
-        literals = {
-            "True": True,
-            "False": False,
-            "None": None,
-            # State-machine configs are JSON documents and agent-generated
-            # expressions commonly use JSON-style literal spelling.
-            "true": True,
-            "false": False,
-            "null": None,
-        }
-        if node.id in literals:
-            return literals[node.id]
+        if node.id in _LITERALS:
+            return _LITERALS[node.id]
+        row = rows[index] if 0 <= index < len(rows) else {}
         return extra.get(node.id, row.get(node.id))
     if isinstance(node, ast.Attribute):
         base = _eval(node.value, rows, index, extra)
