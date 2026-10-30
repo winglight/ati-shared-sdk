@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ati_shared_sdk.common.log_files import LogFileTool
+from ati_shared_sdk.common.retained_logs import RetainedLogBudget
 
 __all__ = [
     "LogEntry",
@@ -77,6 +78,8 @@ class LogEntry:
     context: dict[str, Any]
     raw: str
     sequence: int
+    retained: bool = False
+    source_module: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -139,7 +142,9 @@ class LogStream:
 class LogReader:
     """Read and filter log entries from a log file."""
 
-    def __init__(self, log_path: Path) -> None:
+    def __init__(self, log_path: Path, *, retained_root: Path | None = None, retained_budget: RetainedLogBudget | None = None) -> None:
+        self._retained_root = retained_root
+        self._retained_budget = retained_budget
         self._path = log_path
         self._tool = LogFileTool(log_path)
 
@@ -148,6 +153,22 @@ class LogReader:
         return self._path
 
     def iter_entries(self) -> Iterable[LogEntry]:
+        if self._retained_root is not None:
+            from ati_shared_sdk.common.retained_logs import iter_retained_lines
+            archives = []
+            for retained, index, line in iter_retained_lines(self._path, self._retained_root, budget=self._retained_budget):
+                entry = self._parse_line(line, index)
+                if entry is not None and not self._should_skip(entry):
+                    if retained:
+                        archives.append(entry)
+                    else:
+                        yield entry
+            # Negative identities keep the active-file SSE cursor unchanged.
+            # Repeated real records remain distinct; do not deduplicate text.
+            archives.sort(key=lambda entry: (entry.timestamp.timestamp() if entry.timestamp else float("-inf"), entry.sequence))
+            for index, entry in enumerate(archives):
+                yield replace(entry, sequence=index - len(archives), retained=True)
+            return
         for index, line in enumerate(self._tool.iter_lines()):
             entry = self._parse_line(line, index)
             if entry is not None and not self._should_skip(entry):
@@ -406,7 +427,7 @@ class AggregateLogReader:
         paths: list[Path] = []
         updated_at_values: list[datetime] = []
 
-        for index, (_, reader) in enumerate(self._sources):
+        for index, (module, reader) in enumerate(self._sources):
             entries = list(reader._load_entries())
             for entry in entries:
                 if entry.level:
@@ -414,7 +435,7 @@ class AggregateLogReader:
             filtered = reader._apply_filters(entries, query)
             offset = index * _SEQUENCE_OFFSET
             for entry in filtered:
-                aggregated.append(replace(entry, sequence=offset + entry.sequence))
+                aggregated.append(replace(entry, sequence=offset + entry.sequence, source_module=module))
             paths.append(reader.path)
             if reader.path.exists():
                 updated_at = datetime.fromtimestamp(
