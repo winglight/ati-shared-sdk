@@ -1381,7 +1381,12 @@ async def replay_history_batch(
             .date()
             .isoformat()
         ] = equity
-        if index == 0 or index == len(bars) - 1 or index % curve_interval == 0:
+        # Reporting samples follow the complete replay's clock. Restarting the
+        # modulus or forcing endpoints at every private batch changes the saved
+        # curve despite identical economics. Only the true final batch owns
+        # the final endpoint; boundary liquidation still records its own point.
+        replay_index = session.processed_bars + index
+        if replay_index == 0 or (final_chunk and index == len(bars) - 1) or replay_index % curve_interval == 0:
             state.equity_curve.append({"time": current_time.isoformat(), "value": equity})
             state.drawdown_curve.append({"time": current_time.isoformat(), "value": drawdown})
         # A frozen economic window ends at its actual last exchange close,
