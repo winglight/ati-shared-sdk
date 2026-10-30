@@ -204,3 +204,21 @@ def test_oauth_protocol_query_is_not_audited(path):
         )
     assert events and events[0]["params"]["query"] == {}
     assert "fixture-sensitive-code" not in str(events)
+
+
+@pytest.mark.parametrize('name', ['algorithm_providers', 'gex_price_result'])
+def test_price_provider_reads_require_only_existing_read_scope(name):
+    assert required_scopes(dict(jsonrpc='2.0', id=1, method='tools/call',
+                                params={'name': 'local_options_' + name})) == {
+        'local-options:connect', 'local-options:read'}
+
+
+def test_gex_price_advice_requires_existing_prepare_not_trade():
+    assert required_scopes(dict(jsonrpc='2.0', id=1, method='tools/call',
+                                params={'name': 'local_options_gex_price_advice'})) == {
+        'local-options:connect', 'local-options:prepare'}
+
+
+def test_unknown_provider_tool_is_not_inferred_as_read():
+    assert required_scopes(dict(jsonrpc='2.0', id=1, method='tools/call',
+                                params={'name': 'local_options_unknown_algorithm_providers'})) is None

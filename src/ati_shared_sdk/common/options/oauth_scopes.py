@@ -8,12 +8,12 @@ PREFIX = "local-options:"
 SCOPES = tuple(PREFIX + name for name in ("connect", "read", "prepare", "trade", "account-admin"))
 DEFAULT_SCOPES = SCOPES[:2]
 
-_READ = """funnel execution_issues context capabilities account_snapshot limits account_readiness
+_READ = """algorithm_providers gex_price_result funnel execution_issues context capabilities account_snapshot limits account_readiness
 cloud_selections imports import import_reference import_history baskets basket preflight workspace
 market_history templates algorithm_options installed_templates template plan_defaults proposal grant
 rounds round execution order_identity reconciliation lifecycle review_lifecycle delivery_lots writer
 pending_fees control_context control health performance""".split()
-_PREPARE = """record_issue_retest save_funnel_scope submit_funnel_analysis import_selection receive_import
+_PREPARE = """gex_price_advice record_issue_retest save_funnel_scope submit_funnel_analysis import_selection receive_import
 review_import accept_import recommend_algorithm summarize_funnel estimate propose model_propose
 broker_preview prepare_plan apply_template save_preferences save_draft""".split()
 _TRADE = """archive_expired archive_basket revise_prices save_plan
@@ -65,3 +65,4 @@ def required_scopes(payload: object) -> frozenset[str] | None:
         return None  # mutation notifications never dispatch
     scopes = TOOL_SCOPES.get(params["name"])
     return scopes | {PREFIX + "connect"} if scopes is not None else None
+
