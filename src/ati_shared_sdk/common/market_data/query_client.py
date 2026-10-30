@@ -1036,15 +1036,19 @@ class StudioMarketDataQueryClient:
         pinned = query_session.get("sourceIdentityPinned") is True
         complete = False
         seen_cursors: set[str] = set()
+        acknowledge_on_next = query_session.get("acknowledgeOnNext") is True
+        pending_ack: str | None = None
         while cursor:
             preparation_step("reading_reference_page", querySessionId=session_id)
             if cursor in seen_cursors:
                 raise StudioMarketDataQueryError("Market-data reference preparation repeated a cursor")
             seen_cursors.add(cursor)
             chunk = await self._request(
-                "POST", f"/internal/query/sessions/{session_id}/chunks/next", json={"cursor": cursor},
+                "POST", f"/internal/query/sessions/{session_id}/chunks/next",
+                json={"cursor": cursor, **({"ackChunkId": pending_ack} if pending_ack else {})},
                 replay_safe=pinned and adjustment_view == "raw",
             )
+            pending_ack = None
             if pinned:
                 _validate_pinned_chunk(chunk, query_session, dataset_keys)
             preparation_source_page(chunk.get('queryPerformance'))
@@ -1056,7 +1060,10 @@ class StudioMarketDataQueryClient:
                     "metadata": chunk.get("metadata") or {},
                 })
                 preparation_step("acknowledging_reference_page", querySessionId=session_id)
-                await self._request("POST", f"/internal/query/sessions/{session_id}/chunks/{chunk['chunkId']}/ack", replay_safe=True)
+                if acknowledge_on_next and not chunk.get("done"):
+                    pending_ack = chunk['chunkId']
+                else:
+                    await self._request("POST", f"/internal/query/sessions/{session_id}/chunks/{chunk['chunkId']}/ack", replay_safe=True)
             cursor = str(chunk.get("nextCursor") or "")
             if chunk.get("done"):
                 complete = True
@@ -1217,8 +1224,10 @@ def _replayable_query_request(method: str, path: str, payload: Mapping[str, Any]
     """Allow only the audited positional-read and lease-cleanup contracts."""
     root = r"/internal/query/sessions/mdq-[a-f0-9]{32}"
     if method == "POST" and re.fullmatch(root + r"/chunks/next", path):
-        return (isinstance(payload, Mapping) and set(payload) == {"cursor"}
-                and isinstance(payload["cursor"], str) and bool(payload["cursor"]))
+        return (isinstance(payload, Mapping) and set(payload) in ({"cursor"}, {"cursor", "ackChunkId"})
+                and isinstance(payload["cursor"], str) and bool(payload["cursor"])
+                and ("ackChunkId" not in payload or isinstance(payload["ackChunkId"], str)
+                     and re.fullmatch(r"chunk-[a-f0-9]{32}", payload["ackChunkId"]) is not None))
     if payload is not None:
         return False
     return bool(
