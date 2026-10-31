@@ -9,7 +9,16 @@ from .models import ExecutionTarget, FeeRevision
 
 
 class PendingFeeQuery(EvidenceModel):
-    context: ExecutionTarget
+    # Compatibility input only: legacy connection metadata never selects a ledger.
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_context(cls, value):
+        if isinstance(value, dict):
+            value = dict(value)
+            value.pop("context", None)
+        return value
+
+    fill_id: Identifier | None = None
     basket_id: Identifier
     after_cursor: int = Field(ge=0, le=2**53 - 1)
     limit: int = Field(ge=1, le=100)
@@ -45,8 +54,7 @@ class PendingFeePage(EvidenceModel):
         return self
 
 
-class FeeAllocationRequest(EvidenceModel):
-    context: ExecutionTarget
+class _FeeAllocationFields(EvidenceModel):
     basket_id: Identifier
     command_id: Identifier
     fee_key: Hash
@@ -62,8 +70,24 @@ class FeeAllocationRequest(EvidenceModel):
         return self
 
 
+class FeeAllocationRequest(_FeeAllocationFields):
+    """Economic review command; retained execution evidence determines attribution."""
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_context(cls, value):
+        if isinstance(value, dict):
+            value = dict(value)
+            value.pop("context", None)
+        return value
+
+
+class LegacyFeeAllocationRequest(_FeeAllocationFields):
+    """Read-only retained receipt format. Never use its context to route a request."""
+    context: ExecutionTarget
+
+
 class FeeAllocationReceipt(EvidenceModel):
-    request: FeeAllocationRequest
+    request: LegacyFeeAllocationRequest | FeeAllocationRequest
     fee: AccountFeeEvidence
     revision: FeeRevision
     allocation_hash: Hash
