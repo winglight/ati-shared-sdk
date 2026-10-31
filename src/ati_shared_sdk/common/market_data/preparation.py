@@ -600,6 +600,13 @@ class HistoricalMarketDataPipeline:
         no_overnight_session = no_overnight_market_session(request) if no_overnight else None
         source_bindings = validate_request_source_bindings(request)
         pinned_read = getattr(request, "market_data_pinned_read", False) is True
+        # Original Audit legacy catalog pins require stable source files, NOT
+        # a different inclusive/exclusive read clock or a registered route.
+        legacy_catalog_pin = getattr(getattr(request, "execution", None), "legacyCatalogSourcePin", None)
+        if legacy_catalog_pin is not None and (
+                not isinstance(legacy_catalog_pin, Mapping)
+                or legacy_catalog_pin.get("schemaVersion") != "original-audit-legacy-catalog-source-pin.v1"):
+            raise ValueError("legacy_catalog_source_pin_unsupported_pin")
         adjustment_view = _explicit_adjustment_view(request)
         validate_request_market_data_adjustment(request)
         research_data_window = validate_request_research_data_window(request)
@@ -712,6 +719,7 @@ class HistoricalMarketDataPipeline:
         if daily_clock_owner_ref is not None and warmup_bindings:
             raise ValueError("daily_clock_cross_source_warmup_unsupported")
         key = (
+            *((("legacyCatalogSourcePin", json.dumps(legacy_catalog_pin, sort_keys=True)),) if legacy_catalog_pin is not None else ()),
             *((json.dumps(daily_contract, sort_keys=True),) if daily_contract is not None else ()),
             json.dumps(warmup_bindings, sort_keys=True),
             tuple((dataset, proof.read_end_exclusive) for dataset, proof in sorted(tail_plan.items())),
@@ -756,6 +764,7 @@ class HistoricalMarketDataPipeline:
                         adjustment_view=adjustment_view,
                         research_data_window=research_data_window,
                         source_bindings=source_bindings, pinned_read=pinned_read,
+                        source_identity_only_pin=legacy_catalog_pin is not None,
                         historical_bar_model=historical_model, resolved_evidence=resolved_evidence,
                         historical_evidence_authority=historical_evidence_authority,
                         context_rows=context_rows, context_requirements=context_requirements,
@@ -908,6 +917,7 @@ class HistoricalMarketDataPipeline:
         research_data_window: tuple[datetime, datetime] | None = None,
         source_bindings: Mapping[str, Mapping[str, str]] | None = None,
         pinned_read: bool = False,
+        source_identity_only_pin: bool = False,
         context_rows: list[Mapping[str, Any]] | None = None,
         context_requirements: Mapping[str, int] | None = None,
         context_evaluation: str | None = None,
@@ -966,7 +976,7 @@ class HistoricalMarketDataPipeline:
                 **_historical_read_options(historical_bar_model, resolved_evidence),
                 **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                 **({"source_bindings":source_bindings} if source_bindings else {}),
-                **({"pin_source_identity": True} if pinned_read or context_rows or source_bindings or input_session_contract else {}),
+                **({"pin_source_identity": True} if pinned_read or source_identity_only_pin or context_rows or source_bindings or input_session_contract else {}),
                 **({"dataset_end_exclusive": {dataset: True for dataset in datasets}}
                    if pinned_read or input_session_contract else ({"dataset_end_exclusive": {tuple(key.split("|")): True for key in context_read_windows}}
                    if context_read_windows is not None else {})),
