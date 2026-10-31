@@ -114,6 +114,103 @@ def _has_rows(output: Mapping[str, Any]) -> bool:
 _WARMUP_PAGE_ROWS = 1024
 
 
+def _market_only_feedback_projection(workflow):
+    """Project unused feedback columns out of a warmup-only machine input.
+
+    Scored replay always keeps the original graph. This narrowly proves direct
+    names from an unrenamed market-primary merge; dynamic field access, stores,
+    windows, position context and any consumed feedback remain unprimed.
+    """
+    import ast
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
+    from ati_shared_sdk.common.workflow_runtime.row_merge import compile_row_merge_config
+    nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
+    replacements = {}
+    clocks = {"marketLocalDate", "marketLocalWeekday", "marketBarStartTime", "marketTimestampEpoch",
+              "marketBarEndEpoch", "marketLocalTime", "marketBarEndTime"}
+    for key, node in nodes.items():
+        if node.type != "feature.state_machine" or node.config.get("executionPositionContext") is not None:
+            continue
+        incoming = [e for e in workflow.edges if str(e.to_node_id) == key]
+        if len(incoming) != 1 or incoming[0].from_path != "$" or incoming[0].to_input_key != "features" or incoming[0].when is not None:
+            continue
+        merge = nodes.get(str(incoming[0].from_node_id))
+        if merge is None or merge.type != "feature.row_merge":
+            continue
+        cfg = merge.config
+        try:
+            compile_row_merge_config(cfg)
+        except (ValueError, TypeError, KeyError):
+            continue
+        if (cfg.get("collisionPolicy") != "error" or cfg.get("missingRowPolicy") != "error"
+                or cfg.get("joinKeys") != ["symbol", "timestamp"]):
+            continue
+        inputs = cfg.get("inputs", [])
+        edges = [e for e in workflow.edges if str(e.to_node_id) == str(merge.node_id)]
+        if len(inputs) != 2 or len(edges) != 2:
+            continue
+        by_alias = {e.to_input_alias: e for e in edges}
+        primary = cfg.get("primaryInputAlias")
+        market_edge = by_alias.get(primary)
+        if market_edge is None or any(e.when is not None or e.from_path != "$" for e in edges):
+            continue
+        market = nodes.get(str(market_edge.from_node_id))
+        if market is None or market.type not in MARKET_FEATURE_PREFIX_NODE_TYPES:
+            continue
+        fields, feedback = set(), set()
+        valid = True
+        for item in inputs:
+            alias = item.get("inputAlias")
+            edge = by_alias.get(alias)
+            selections = item.get("select")
+            if edge is None or not isinstance(selections, list) or not selections or any(set(s) != {"field"} or not isinstance(s["field"], str) for s in selections):
+                valid = False; break
+            selected = {s["field"] for s in selections}
+            if alias == primary:
+                fields.update(selected)
+            elif nodes.get(str(edge.from_node_id)) is not None and nodes[str(edge.from_node_id)].type == "source.execution_feedback":
+                feedback.update(selected)
+            else:
+                valid = False; break
+        if not valid or not feedback or fields & feedback:
+            continue
+        try:
+            program = compile_runtime_state_machine_program(node.config)
+            expressions = list(program.exports.values())
+            variables = set()
+            for machine in program.machines:
+                variables.update(machine.variables)
+                for transition in machine.transitions:
+                    if transition.store_ops:
+                        raise ValueError("store dependency")
+                    expressions.extend([transition.when, *transition.assignments.values()])
+            allowed = fields | {"symbol", "timestamp", "machine", "parameters", "min", "max", "abs", "round"} | clocks | variables
+            if node.config.get("windows") or not set(program.partition_by) <= fields | {"symbol", "timestamp"}:
+                continue
+            if any(not expr.names <= allowed or expr.names & feedback for expr in expressions):
+                continue
+            # Only preregistered parameter lookup / own machine state may use
+            # namespace access. No row/features alias can conceal a fill read.
+            for expr in expressions:
+                for part in ast.walk(expr.tree):
+                    if isinstance(part, (ast.Attribute, ast.Subscript)):
+                        root = part.value
+                        while isinstance(root, (ast.Attribute, ast.Subscript)):
+                            root = root.value
+                        if not isinstance(root, ast.Name) or root.id not in {"parameters", "machine"}:
+                            raise ValueError("dynamic feature dependency")
+            replacements[key] = str(market.node_id)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    if not replacements:
+        return workflow
+    projected = workflow.model_copy(deep=True) if hasattr(workflow, "model_copy") else copy.deepcopy(workflow)
+    for edge in projected.edges:
+        if str(edge.to_node_id) in replacements:
+            edge.from_node_id = replacements[str(edge.to_node_id)]
+    return projected
+
+
 def _warmup_plan(workflow, boundary_node_ids):
     """Find the market-only boundary and state-machine closure without execution."""
     nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
@@ -243,6 +340,7 @@ def supports_paged_state_machine_warmup(workflow: Any, *, boundary_node_id: str,
     Callers must prove that separately and remove carried computation rows.
     """
     try:
+        workflow = _market_only_feedback_projection(workflow)
         nodes, _, incoming, _, eligible, required = _warmup_plan(workflow, {boundary_node_id})
         return bool(eligible) and required == {boundary_node_id} and _can_page_boundary(
             nodes, incoming, eligible, {"featureRows": rows})
@@ -363,6 +461,7 @@ async def prime_state_machine_features(
     result = StateMachineFeatureWarmup()
     if initial_state is not None and not isinstance(initial_state, StateMachineFeatureWarmup):
         raise ValueError("State-machine warmup initial_state must be StateMachineFeatureWarmup")
+    workflow = _market_only_feedback_projection(workflow)
     nodes, machines, incoming, boundary, eligible, required_boundaries = _warmup_plan(
         workflow, {key for key, value in precomputed_node_outputs.items() if isinstance(value, Mapping)})
     if not machines:
@@ -433,4 +532,5 @@ async def prime_state_machine_features(
     if set(result.checkpoints) != active:
         raise ValueError("State-machine feature warmup omitted a required checkpoint")
     return result
+
 
