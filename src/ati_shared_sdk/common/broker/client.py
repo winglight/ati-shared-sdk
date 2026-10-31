@@ -343,14 +343,14 @@ class BrokerRunnerClient(OptionsReadClientMixin):
             await self._post_order("/broker/orders/stock", dataclass_to_payload(request), timeout=request.adapter_parameters.get("executionRequestTimeoutSeconds")),
         )
 
-    async def place_order_v2(self, payload: Mapping[str, Any], *, execution_context: Mapping[str, str] | None = None,
+    async def prepare_perpetual_order(self, payload: Mapping[str, Any]):
+        return await self._post('/broker/execution/perpetual/prepare', dict(payload))
+
+    async def place_order_v2(self, payload: Mapping[str, Any], *, execution_purpose: str | None = None,
                              timeout: float | None = None) -> Mapping[str, Any]:
         """Submit a broker-neutral V2 order through the active Runner."""
 
-        headers = None if execution_context is None else {
-            "X-Expected-Profile-Id": execution_context["profileId"],
-            "X-Expected-Account-Id": execution_context["accountId"],
-        }
+        headers = {'X-Execution-Purpose': execution_purpose} if execution_purpose is not None else None
         result = await self._post_order("/broker/v2/orders", payload, headers=headers, timeout=timeout)
         if not isinstance(result, Mapping):
             raise BrokerContractError("Broker Runner returned an invalid V2 order update")
@@ -457,6 +457,18 @@ class BrokerRunnerClient(OptionsReadClientMixin):
     async def qualify_contract(self, contract: Mapping[str, Any] | Any) -> dict[str, Any] | Any:
         payload = await self._post("/broker/contracts/qualify", _contract_payload(contract))
         return _contract_result(payload, like=contract)
+
+    async def check_trading_gate(self) -> dict[str, Any]:
+        return await self._get('/broker/execution/trading-gate')
+
+    async def prepare_execution(self, *, contract: Mapping[str, Any], instrument_id: str,
+                                side: str, position_effect: str,
+                                preferences: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return await self._post('/broker/execution/prepare', {
+            'contract': dict(contract), 'instrument_id': instrument_id,
+            'side': side, 'position_effect': position_effect,
+            'preferences': dict(preferences) if preferences is not None else None,
+        })
 
     async def request_contract_details(self, contract: Mapping[str, Any] | Any) -> list[dict[str, Any]]:
         return await self._post("/broker/contracts/details", _contract_payload(contract))
@@ -923,11 +935,19 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         except Exception:
             payload = {"message": response.text}
         detail = payload.get("detail", payload) if isinstance(payload, Mapping) else payload
+        # Runner's domain guards use the shared error envelope. Keep its code
+        # and message instead of turning a precise rejection into an outage.
+        if isinstance(detail, Mapping) and isinstance(detail.get("error"), Mapping):
+            detail = detail["error"]
         message = detail.get("message") if isinstance(detail, Mapping) else str(detail)
         code = detail.get("code") if isinstance(detail, Mapping) else None
         native_details = detail.get('details') if isinstance(detail, Mapping) else None
         details = {**(dict(native_details) if isinstance(native_details, Mapping) else {}),
                    "status_code": response.status_code, "payload": payload}
+        if isinstance(detail, Mapping):
+            for key in ("retryable", "correlation_id", "next_action", "field_errors"):
+                if key in detail:
+                    details[key] = detail[key]
         text = str(message or "Broker runner request failed")
         if code in {
             "dom_not_supported",

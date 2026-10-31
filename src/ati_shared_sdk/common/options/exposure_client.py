@@ -5,6 +5,7 @@ from urllib.parse import quote
 from pydantic import ValidationError
 
 from .canonical import decimal_value, digest, utc_datetime
+from .account_evidence import account_key
 from .errors import OptionDomainError, require
 from .exposure import ExposureCommit, ExposureRelease, ExposureReserve, ExposureReflect
 from .models import ExecutionTarget, Reservation
@@ -34,7 +35,7 @@ class ExposureClient(OptionServiceHttpClient):
     @staticmethod
     def _checked(payload, target, reservation_id=None):
         result = Reservation.model_validate(payload)
-        require(result.execution_target == target and (reservation_id is None or result.reservation_id == reservation_id),
+        require(account_key(result.execution_target) == account_key(target) and (reservation_id is None or result.reservation_id == reservation_id),
                 "EXECUTION_TARGET_CHANGED", "Risk returned another reservation context.")
         require(decimal_value(result.held_bp_cash) >= decimal_value(result.remaining_bp_cash) >= 0 and decimal_value(result.held_risk_cash) >= 0,
                 "EXPOSURE_RECEIPT_CONFLICT", "Reservation has inconsistent financial amounts.")

@@ -67,6 +67,15 @@ class OptionsReadClientMixin:
         except (ValidationError, OptionDomainError, ValueError) as exc:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned invalid admission enforcement evidence.", status=502) from exc
 
+    async def bind_option_plan(self, plan):
+        from ..options.models import OptionPlanSpec, OptionExecutionSpec
+        neutral=OptionPlanSpec.model_validate(plan.model_dump(mode='json') if hasattr(plan,'model_dump') else plan)
+        body=await self._options_http('/plans/bind',neutral.model_dump(mode='json'))
+        return OptionExecutionSpec.model_validate(body)
+
+    async def bind_option_contracts(self, legs):
+        return await self._options_http('/contracts/bind-economic', {'legs':[leg.model_dump(mode='json') for leg in legs]})
+
     async def current_option_context(self):
         """Read the explicitly established context; never select an account."""
         from ..options.models import ExecutionTarget
