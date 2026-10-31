@@ -114,7 +114,7 @@ def _has_rows(output: Mapping[str, Any]) -> bool:
 _WARMUP_PAGE_ROWS = 1024
 
 
-def _market_only_feedback_projection(workflow):
+def _market_only_feedback_projection(workflow, projections=None):
     """Project unused feedback columns out of a warmup-only machine input.
 
     Scored replay always keeps the original graph. This narrowly proves direct
@@ -122,6 +122,7 @@ def _market_only_feedback_projection(workflow):
     windows, position context and any consumed feedback remain unprimed.
     """
     import ast
+    from ati_shared_sdk.common.execution_feedback import EXECUTION_FEEDBACK_FIELDS
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
     from ati_shared_sdk.common.workflow_runtime.row_merge import compile_row_merge_config
     nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
@@ -157,6 +158,8 @@ def _market_only_feedback_projection(workflow):
         market = nodes.get(str(market_edge.from_node_id))
         if market is None or market.type not in MARKET_FEATURE_PREFIX_NODE_TYPES:
             continue
+        if str(market.node_id) not in _warmup_plan(workflow, {str(market.node_id)})[3]:
+            continue  # A synthetic boundary must not conceal impure ancestry.
         fields, feedback = set(), set()
         valid = True
         for item in inputs:
@@ -172,7 +175,7 @@ def _market_only_feedback_projection(workflow):
                 feedback.update(selected)
             else:
                 valid = False; break
-        if not valid or not feedback or fields & feedback:
+        if not valid or not feedback or fields & feedback or not feedback <= EXECUTION_FEEDBACK_FIELDS:
             continue
         try:
             program = compile_runtime_state_machine_program(node.config)
@@ -199,16 +202,50 @@ def _market_only_feedback_projection(workflow):
                             root = root.value
                         if not isinstance(root, ast.Name) or root.id not in {"parameters", "machine"}:
                             raise ValueError("dynamic feature dependency")
-            replacements[key] = str(market.node_id)
+            boundary_id = f"__market_warmup_{key}"
+            if boundary_id in nodes:
+                continue
+            replacements[key] = (boundary_id, market, fields)
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
     if not replacements:
         return workflow
     projected = workflow.model_copy(deep=True) if hasattr(workflow, "model_copy") else copy.deepcopy(workflow)
+    for key, (boundary_id, market, fields) in replacements.items():
+        clone = market.model_copy(deep=True)
+        clone.node_id = boundary_id
+        projected.nodes.append(clone)
+        if projections is not None:
+            projections[boundary_id] = (str(market.node_id), fields)
     for edge in projected.edges:
         if str(edge.to_node_id) in replacements:
-            edge.from_node_id = replacements[str(edge.to_node_id)]
+            edge.from_node_id = replacements[str(edge.to_node_id)][0]
     return projected
+
+
+def market_feedback_warmup_requirements(workflow):
+    """Read-only capability/proof for native owners; never require fill machines."""
+    projections = {}
+    projected = _market_only_feedback_projection(workflow, projections)
+    return {str(edge.to_node_id) for edge in projected.edges if str(edge.from_node_id) in projections}
+
+
+def _project_market_boundary(output, fields):
+    # Exact row_merge market projection, including only its canonical causal
+    # metadata. Unselected source columns must not shadow machine variables.
+    keep = fields | {"symbol", "timestamp", "timeframe", "interval", "start", "end",
+                     "eventTime", "availableAt", "revisionAvailableAt", "is_closed",
+                     "isClosed", "decisionTime"}
+    data = output.get("data") if isinstance(output.get("data"), Mapping) else output
+    rows = data.get("featureRows", data.get("bars", []))
+    if not isinstance(rows, list):
+        raise ValueError("Projected warmup requires materialized feature rows")
+    selected = []
+    for row in rows:
+        if not isinstance(row, Mapping) or not fields <= row.keys():
+            raise ValueError("Projected warmup market field is missing")
+        selected.append({key: value for key, value in row.items() if key in keep})
+    return _row_page(output, selected)
 
 
 def _warmup_plan(workflow, boundary_node_ids):
@@ -340,9 +377,11 @@ def supports_paged_state_machine_warmup(workflow: Any, *, boundary_node_id: str,
     Callers must prove that separately and remove carried computation rows.
     """
     try:
-        workflow = _market_only_feedback_projection(workflow)
-        nodes, _, incoming, _, eligible, required = _warmup_plan(workflow, {boundary_node_id})
-        return bool(eligible) and required == {boundary_node_id} and _can_page_boundary(
+        projections = {}
+        workflow = _market_only_feedback_projection(workflow, projections)
+        boundaries = {boundary_node_id} | {key for key, (source, _) in projections.items() if source == boundary_node_id}
+        nodes, _, incoming, _, eligible, required = _warmup_plan(workflow, boundaries)
+        return bool(eligible) and len(required) == 1 and required <= boundaries and _can_page_boundary(
             nodes, incoming, eligible, {"featureRows": rows})
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
@@ -461,7 +500,13 @@ async def prime_state_machine_features(
     result = StateMachineFeatureWarmup()
     if initial_state is not None and not isinstance(initial_state, StateMachineFeatureWarmup):
         raise ValueError("State-machine warmup initial_state must be StateMachineFeatureWarmup")
-    workflow = _market_only_feedback_projection(workflow)
+    projections = {}
+    workflow = _market_only_feedback_projection(workflow, projections)
+    precomputed_node_outputs = dict(precomputed_node_outputs)
+    for key, (source, fields) in projections.items():
+        output = precomputed_node_outputs.get(source)
+        if isinstance(output, Mapping):
+            precomputed_node_outputs[key] = _project_market_boundary(output, fields)
     nodes, machines, incoming, boundary, eligible, required_boundaries = _warmup_plan(
         workflow, {key for key, value in precomputed_node_outputs.items() if isinstance(value, Mapping)})
     if not machines:
