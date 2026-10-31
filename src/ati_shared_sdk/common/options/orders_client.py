@@ -73,7 +73,7 @@ class OptionOrdersClient(OptionServiceHttpClient):
         from .fee_allocation import PendingFeeQuery, PendingFeePage
         query = PendingFeeQuery.model_validate(query.model_dump(mode="json"))
         result = PendingFeePage.model_validate(await self._response("/internal/options/v1/fees/query",
-            query.context, query.model_dump(mode="json")))
+            None, query.model_dump(mode="json")))
         require(result.query == query, "FEE_ALLOCATION_RESPONSE_INVALID", "Orders returned another pending fee query.")
         return result
 
@@ -81,8 +81,8 @@ class OptionOrdersClient(OptionServiceHttpClient):
         from .fee_allocation import FeeAllocationRequest, FeeAllocationReceipt
         request = FeeAllocationRequest.model_validate(request.model_dump(mode="json"))
         result = FeeAllocationReceipt.model_validate(await self._response("/internal/options/v1/fees/allocate",
-            request.context, request.model_dump(mode="json")))
-        require(result.request == request, "FEE_ALLOCATION_RESPONSE_INVALID", "Orders returned another fee attribution.")
+            None, request.model_dump(mode="json")))
+        require(FeeAllocationRequest.model_validate(result.request.model_dump(mode="json")) == request, "FEE_ALLOCATION_RESPONSE_INVALID", "Orders returned another fee attribution.")
         return result
 
     async def lifecycle_allocations(self, query: LifecycleAllocationQuery) -> LifecycleAllocationPage:
