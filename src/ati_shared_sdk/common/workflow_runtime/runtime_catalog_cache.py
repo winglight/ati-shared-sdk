@@ -31,6 +31,10 @@ _HOOKS = tuple((cls, name, getattr(cls, name)) for cls, names in (
 ) for name in names)
 _NATIVE_KERNELS = tuple(kernels_module.INDICATOR_REGISTRY._items.values())
 _NATIVE_DEFINITIONS = tuple(kernel.definition for kernel in _NATIVE_KERNELS)
+# Keep the tuples above alive: IDs cannot be reused while their native objects
+# remain strongly referenced. Membership stays identity-only, never extension equality.
+_NATIVE_KERNEL_IDS = frozenset(map(id, _NATIVE_KERNELS))
+_NATIVE_DEFINITION_IDS = frozenset(map(id, _NATIVE_DEFINITIONS))
 _NATIVE_CALLBACKS = {id(kernel): (kernel._compute, kernel._validate, kernel._required_history)
                      for kernel in _NATIVE_KERNELS if type(kernel) is CallableIndicatorKernel}
 _MAX_CHARS = 128 * 1024
@@ -95,7 +99,7 @@ def runtime_catalog_token() -> tuple | None:
             return None
         for key, kernel in sorted(items):
             kind = type(kernel)
-            if not any(kernel is original for original in _NATIVE_KERNELS):
+            if id(kernel) not in _NATIVE_KERNEL_IDS:
                 return None
             if kind is CallableIndicatorKernel:
                 if set(vars(kernel)) != {"definition", "_compute", "_validate", "_required_history"}:
@@ -114,7 +118,7 @@ def runtime_catalog_token() -> tuple | None:
                 return None
             definition = kernel.definition
             if (type(definition) is not IndicatorDefinition
-                    or not any(definition is original for original in _NATIVE_DEFINITIONS)):
+                    or id(definition) not in _NATIVE_DEFINITION_IDS):
                 return None
             # Native frozen definitions/port records are immutable; their Any
             # parameter defaults/enums can legally mutate and must be inspected.

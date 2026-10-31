@@ -115,3 +115,23 @@ def test_cyclic_or_non_json_mutable_default_falls_back():
 def test_plain_oversized_internal_metadata_is_not_retained():
     with pytest.raises(subject._Unsupported):
         subject._Snapshot().snapshot({"internal": "x" * (subject._MAX_CHARS + 1)})
+
+
+
+def test_native_membership_does_not_rescan_identity_tuples(monkeypatch):
+    """Per-bar token cost must remain linear in catalogue size, not quadratic."""
+    class CountedTuple(tuple):
+        iterations = 0
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    before = subject.runtime_catalog_token()
+    kernels = CountedTuple(subject._NATIVE_KERNELS)
+    definitions = CountedTuple(subject._NATIVE_DEFINITIONS)
+    monkeypatch.setattr(subject, '_NATIVE_KERNELS', kernels)
+    monkeypatch.setattr(subject, '_NATIVE_DEFINITIONS', definitions)
+    assert subject.runtime_catalog_token() == before
+    assert kernels.iterations == definitions.iterations == 0
+    assert subject._NATIVE_KERNEL_IDS == frozenset(map(id, kernels))
+    assert subject._NATIVE_DEFINITION_IDS == frozenset(map(id, definitions))
