@@ -107,3 +107,15 @@ def test_status_identity_transport_errors_and_no_write_retries(case):
             expected = "EXPOSURE_TRANSPORT_UNAVAILABLE" if case == "timeout" else "IDEMPOTENCY_CONFLICT" if case == "conflict" else "EXPOSURE_RESPONSE_INVALID"
             assert caught.value.code == expected and len(calls) == 1
     asyncio.run(scenario())
+
+
+def test_reconnect_does_not_hide_or_relabel_a_retained_financial_reservation():
+    req=request()
+    original=receipt(req)
+    current=req.claim.execution_target.model_copy(update={'profile_id':'reconnected','expected_generation':91})
+    result=ExposureClient._checked(original,current,'reservation')
+    assert result.execution_target==req.claim.execution_target
+    assert result.claim_hash==original['claim_hash']
+    for changes in ({'account_id':'foreign'},{'environment':'LIVE'},{'broker':'foreign-provider'}):
+        with pytest.raises(OptionDomainError):
+            ExposureClient._checked(original,current.model_copy(update=changes),'reservation')

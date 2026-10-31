@@ -8,7 +8,7 @@ from ati_shared_sdk.common.broker.errors import BrokerOrderError
 
 
 @pytest.mark.asyncio
-async def test_prepared_account_context_is_sent_as_transport_headers(monkeypatch):
+async def test_business_purpose_is_sent_without_account_selection(monkeypatch):
     client = BrokerRunnerClient(object())
     calls = []
 
@@ -17,9 +17,9 @@ async def test_prepared_account_context_is_sent_as_transport_headers(monkeypatch
         return {'schemaVersion': 'broker-order-update.v2'}
 
     monkeypatch.setattr(client, '_post', fake_post)
-    await client.place_order_v2({'commandId': 'one'}, execution_context={'profileId': 'profile-A', 'accountId': 'account-A'})
+    await client.place_order_v2({'commandId': 'one'}, execution_purpose='ML_VALIDATION')
     assert calls == [('/broker/v2/orders', {'commandId': 'one'}, {
-        'X-Expected-Profile-Id': 'profile-A', 'X-Expected-Account-Id': 'account-A',
+        'X-Execution-Purpose': 'ML_VALIDATION',
     })]
 
 

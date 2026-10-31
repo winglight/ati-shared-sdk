@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from pydantic import Field, ValidationError, ValidationInfo, model_validator
 
-from .account_evidence import AccountReconciliationEvidence, OptionAccountCapabilities, account_readiness_reasons, reconcile_account
+from .account_evidence import account_key, AccountReconciliationEvidence, OptionAccountCapabilities, account_readiness_reasons, reconcile_account
 from .account_fees import AccountFeePage
 from .canonical import digest, utc_datetime
 from .errors import OptionDomainError, require
@@ -95,7 +95,7 @@ class OptionAccountClient(OptionServiceHttpClient):
             query_params={"after_cursor": after_cursor, "limit": limit})
         try:
             result = AccountFeePage.model_validate(payload)
-            require(result.execution_target == checked, "EXECUTION_TARGET_CHANGED", "Account returned another fee context.")
+            require(account_key(result.execution_target) == account_key(checked), "EXECUTION_TARGET_CHANGED", "Account returned another fee context.")
             require(len(result.fees) <= limit and all(row.cursor > after_cursor for row in result.fees) and
                     (bool(result.fees) or result.next_cursor == after_cursor),
                     "FEE_EVIDENCE_INVALID", "Account returned fees outside the requested page.")
@@ -108,7 +108,7 @@ class OptionAccountClient(OptionServiceHttpClient):
         payload = await self._response(self._base(checked) + "/capabilities", checked)
         try:
             result = OptionAccountCapabilities.model_validate(payload)
-            require(result.execution_target == checked, "EXECUTION_TARGET_CHANGED", "Account returned another permission context.")
+            require(account_key(result.execution_target) == account_key(checked), "EXECUTION_TARGET_CHANGED", "Account returned another permission context.")
         except (ValidationError, OptionDomainError) as exc:
             raise OptionDomainError("ACCOUNT_EVIDENCE_RESPONSE_INVALID", "Account permissions are malformed or mismatched.", status=502) from exc
         return result
@@ -120,7 +120,7 @@ class OptionAccountClient(OptionServiceHttpClient):
             refresh=refresh, max_age_ms=5000, include_positions=True, include_open_orders=True))
         try:
             result = AccountEvidenceSnapshot.model_validate(payload)
-            require(result.observation.execution_target == checked, "EXECUTION_TARGET_CHANGED", "Account returned another snapshot context.")
+            require(account_key(result.observation.execution_target) == account_key(checked), "EXECUTION_TARGET_CHANGED", "Account returned another snapshot context.")
         except (ValidationError, OptionDomainError) as exc:
             raise OptionDomainError("ACCOUNT_EVIDENCE_RESPONSE_INVALID", "Account snapshot is malformed or mismatched.", status=502) from exc
         return result
