@@ -54,6 +54,13 @@ class _Identity:
         return type(other) is _Identity and self.value is other.value
 
 
+# The native objects already have process-lifetime strong references above.
+# Reuse their identity-only wrappers, not any mutable catalog observations.
+_NATIVE_IDENTITIES = {id(value): _Identity(value)
+    for value in (*_NATIVE_KERNELS, *_NATIVE_DEFINITIONS,
+                  *(value for callbacks in _NATIVE_CALLBACKS.values() for value in callbacks))}
+
+
 class _Unsupported(ValueError):
     pass
 
@@ -132,8 +139,8 @@ def runtime_catalog_token() -> tuple | None:
                 history.as_dict(config_dependent=True),
                 kernel.catalog_metadata(),
             ))
-            entries.append((key, _Identity(kernel),
-                            tuple(_Identity(fn) for fn in functions), _Identity(definition)))
+            entries.append((key, _NATIVE_IDENTITIES[id(kernel)],
+                            tuple(_NATIVE_IDENTITIES[id(fn)] for fn in functions), _NATIVE_IDENTITIES[id(definition)]))
         return (_Identity(registry), snapshot.snapshot((
             catalog_module.FORMULA_COMPUTATION_LANGUAGE_VERSION, dynamic,
         )), tuple(entries))
