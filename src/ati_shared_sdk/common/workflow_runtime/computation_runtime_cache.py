@@ -187,7 +187,7 @@ class _PlanCache:
         self.bytes = 0
         self.ast_nodes = 0
         # Single bounded catalogue observation, never a process-global cache.
-        self.catalog_observation: tuple[Any, str] | None = None
+        self.catalog_observation: tuple[Any, str, object] | None = None
 
     def catalog_fingerprint(self, getter: Any) -> tuple[str, Any]:
         token = runtime_catalog_token()
@@ -197,16 +197,23 @@ class _PlanCache:
         with self.lock:
             observed = self.catalog_observation
             if not self.closed and observed is not None and observed[0] == token:
-                return observed[1], token
+                return observed[1], observed[2]
         fingerprint = getter()["fingerprint"]
         # Do not publish a catalogue assembled across a mutation, or late work
         # from a cancelled attempt. Compilation is independently checked below.
         if runtime_catalog_token() == token:
-            size, _ = _entry_size((token,), fingerprint)
+            revision = object()
+            size, _ = _entry_size((token, revision), fingerprint)
             if size <= min(_MAX_KEY_BYTES, _MAX_CACHE_BYTES):
                 with self.lock:
                     if not self.closed:
-                        self.catalog_observation = (token, fingerprint)
+                        # Concurrent equal observations share one revision; no
+                        # large token is rehashed in every plan key.
+                        observed = self.catalog_observation
+                        if observed is not None and observed[:2] == (token, fingerprint):
+                            return fingerprint, observed[2]
+                        self.catalog_observation = (token, fingerprint, revision)
+                        return fingerprint, revision
         return fingerprint, token
 
     def get(self, key: tuple[Any, ...]) -> Any:
