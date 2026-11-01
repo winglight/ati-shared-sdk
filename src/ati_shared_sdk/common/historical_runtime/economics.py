@@ -1002,6 +1002,8 @@ class HistoricalEconomicsMixin:
             orderRunnerPlan=resolved_order_runner_plan,
             **shadow_trade_evidence,
         )
+        from .causal_entry_observation import observe_native_trade
+        observe_native_trade(position, trade)
         state.trades.append(trade)
         from .event_trace import emit_trace
         emit_trace('EE' if ee_rule_id else 'EXIT', timestamp=exit_time,
