@@ -248,6 +248,34 @@ def _project_market_boundary(output, fields):
     return _row_page(output, selected)
 
 
+def _reads_execution_feedback(node):
+    """Feedback can pass through a market machine to a downstream consumer."""
+    if node.type != "feature.state_machine":
+        return False
+    from ati_shared_sdk.common.execution_feedback import EXECUTION_FEEDBACK_FIELDS
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
+    try:
+        program = compile_runtime_state_machine_program(node.config)
+        expressions = list(program.exports.values())
+        for machine in program.machines:
+            for transition in machine.transitions:
+                expressions.extend([transition.when, *transition.assignments.values()])
+        import ast
+        for expr in expressions:
+            if expr.names & EXECUTION_FEEDBACK_FIELDS:
+                return True
+            for part in ast.walk(expr.tree):
+                if isinstance(part, (ast.Attribute, ast.Subscript)):
+                    root = part.value
+                    while isinstance(root, (ast.Attribute, ast.Subscript)):
+                        root = root.value
+                    if not isinstance(root, ast.Name) or root.id not in {"parameters", "machine"}:
+                        return True  # Dynamic row namespaces cannot prove market-only reads.
+        return False
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return True
+
+
 def _warmup_plan(workflow, boundary_node_ids):
     """Find the market-only boundary and state-machine closure without execution."""
     nodes = {str(n.node_id): n for n in workflow.nodes if getattr(n, "enabled", True)}
@@ -285,6 +313,7 @@ def _warmup_plan(workflow, boundary_node_ids):
             # This implicit dependency has no graph edge. Native owner context
             # exists only during scored per-bar replay, never market-only warmup.
             if nodes[key].config.get("executionPositionContext") is None
+            and not _reads_execution_feedback(nodes[key])
             and incoming[key] and all(
                 str(e.from_node_id) in boundary | eligible and getattr(e, "when", None) is None
                 for e in incoming[key]
@@ -302,6 +331,7 @@ def _warmup_plan(workflow, boundary_node_ids):
     while True:
         added = {key for key in structural_candidates - structural - boundary
                  if nodes[key].config.get("executionPositionContext") is None
+                 and not _reads_execution_feedback(nodes[key])
                  and any(str(e.to_node_id) == key for e in workflow.edges)
                  and all(str(e.from_node_id) in boundary | structural and getattr(e, "when", None) is None
                          for e in workflow.edges if str(e.to_node_id) == key)}

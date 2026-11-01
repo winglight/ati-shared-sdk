@@ -107,3 +107,63 @@ def test_feedback_clock_projection_is_not_market_only():
     merge.config['inputs'][0]['select'] = [s for s in merge.config['inputs'][0]['select'] if s['field'] != 'timeframe']
     merge.config['inputs'][1]['select'].append({'field':'timeframe'})
     assert _market_only_feedback_projection(w) is w
+
+
+@pytest.mark.asyncio
+async def test_feedback_read_downstream_of_projected_market_machine_is_not_primed():
+    w = workflow()
+    machine = next(n for n in w.nodes if n.node_id == 'overnight')
+    downstream = machine.model_copy(deep=True)
+    downstream.node_id = 'fill_consumer'
+    downstream.config['exports']['actualFillSequence'] = 'entryFillSequence'
+    w.nodes.append(downstream)
+    edge = next(e for e in w.edges if e.to_node_id == 'overnight')
+    w.edges.append(edge.model_copy(update={'from_node_id':'overnight','to_node_id':'fill_consumer'}))
+    row = dict(symbol='MNQ',timestamp='2025-09-30T09:30:00-04:00',timeframe='5m',open=100,high=102,low=99,close=101,volume=1,is_closed=True)
+    result = await prime_state_machine_features(StrategyStudioWorkflowEngine(),w,
+        precomputed_node_outputs={'frame':{'type':'feature_set','data':{'featureRows':[row]}}},before='2025-10-01T00:00:00-04:00')
+    assert set(result.checkpoints) == {'overnight'}
+    assert result.unprimed_nodes == ['fill_consumer']
+    # Scored execution receives the original graph and the real ledger provider,
+    # not a fabricated flat-feedback warmup. The first admitted entry becomes
+    # visible only on the following scored bar.
+    from ati_shared_sdk.common.execution_feedback import (
+        EXECUTION_FEEDBACK_INPUT_KEY, ExecutionFeedbackLedger, ExecutionFeedbackScope,
+        execution_feedback_workflow_hash,
+    )
+    scored_workflow=w.model_copy(deep=True)
+    scored_workflow.nodes=[n for n in scored_workflow.nodes if n.node_id not in {'decision','output'}]
+    scored_workflow.edges=[e for e in scored_workflow.edges if e.to_node_id not in {'decision','output'}]
+    scored_workflow.output_node_id='fill_consumer'
+    ledger=ExecutionFeedbackLedger(ExecutionFeedbackScope('backtest','fixture',execution_feedback_workflow_hash(scored_workflow),'MNQ','5m','fixture-source'))
+    engine=StrategyStudioWorkflowEngine()
+    checkpoints=dict(result.checkpoints); previous=dict(result.previous_rows)
+    for index, stamp in enumerate(['2025-10-01T09:30:00-04:00','2025-10-01T09:35:00-04:00']):
+        scored=dict(row,timestamp=stamp)
+        snapshot=ledger.begin_bar(index,stamp)
+        run=await engine.run(scored_workflow,inputs={'bar':scored,EXECUTION_FEEDBACK_INPUT_KEY:snapshot},
+            variables={'__statefulIncrementalReplay__':True,'stateMachineCheckpoints':checkpoints,'stateMachinePreviousRows':previous},
+            precomputed_node_outputs={'bars':{'type':'market_bars','data':{'bars':[scored]}},'frame':{'type':'feature_set','data':{'featureRows':[scored]}}},
+            validate_workflow=False,emit_events=False,trusted_internal_replay=True)
+        assert run.status=='completed',run.error
+        node=next(n for n in run.node_runs if n.node_id=='fill_consumer')
+        assert node.output['data']['latest']['actualFillSequence']==index
+        for node in run.node_runs:
+            if node.node_type=='feature.state_machine':
+                checkpoints[node.node_id]=node.output['artifacts']['stateMachineCheckpoints']
+                previous[node.node_id]=node.output['data']['latest']
+        if index==0:
+            assert ledger.record_applied_entry('fixture-order','fixture-entry',1,stamp)
+        ledger.commit_bar(index)
+
+
+@pytest.mark.parametrize('expression',["features['entryFillSequence']", "row.entryFillSequence"])
+def test_dynamic_feedback_read_downstream_stays_unprimed(expression):
+    w=workflow(); machine=next(n for n in w.nodes if n.node_id=='overnight')
+    downstream=machine.model_copy(deep=True); downstream.node_id='fill_consumer'
+    downstream.config['exports']['actualFillSequence']=expression
+    w.nodes.append(downstream)
+    edge=next(e for e in w.edges if e.to_node_id=='overnight')
+    w.edges.append(edge.model_copy(update={'from_node_id':'overnight','to_node_id':'fill_consumer'}))
+    projections={}; projected=_market_only_feedback_projection(w,projections)
+    assert _warmup_plan(projected,{'frame'}|set(projections))[4]=={'overnight'}
