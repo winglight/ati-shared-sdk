@@ -5101,6 +5101,8 @@ class StrategyStudioWorkflowEngine:
                     'pendingEntry': snapshot.pending_entry_order_id is not None,
                     'pendingExit': snapshot.pending_exit_order_id is not None,
                     'blockedEntries': len(evaluation.signals) - len(signals)}})
+        from ..historical_runtime.causal_entry_observation import observe_executed_decision
+        observe_executed_decision(node, evaluation.signals, feature_rows, feature_sets)
         if "__nativeComputationReplayStates__" in context.variables:
             # The DSL evaluates a bounded frame locally. Keep the immutable
             # source index in emitted receipts when that frame is continued.
@@ -5522,6 +5524,8 @@ class StrategyStudioWorkflowEngine:
             node.config,
             checkpoint=checkpoint_for_node,
         )
+        from ..historical_runtime.causal_entry_observation import observe_executed_regime
+        observe_executed_regime(node, primary_rows, context_rows, result.feature_rows)
         latest = dict(result.feature_rows[-1]) if result.feature_rows else {}
         bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
         return {
@@ -6427,6 +6431,11 @@ class StrategyStudioWorkflowEngine:
         gate_result = evaluate_volatility_range_gate(bars, config, signal_timestamp=data.get("timestamp"))
         reasons = list(gate_result["reasons"])
         diagnostics = dict(gate_result["diagnostics"])
+        from ..historical_runtime.causal_entry_observation import observe_executed_volatility
+        observed_index = diagnostics.get('barIndex')
+        if type(observed_index) is int and 0 <= observed_index < len(bars):
+            observe_executed_volatility(node, data, diagnostics, bars[observed_index])
+
 
         data["volatilityRangeGate"] = {
             "decision": "block" if reasons else "allow",
