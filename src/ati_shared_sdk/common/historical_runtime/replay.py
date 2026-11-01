@@ -229,6 +229,8 @@ def _advance_lot_open(
                 if applied_entry:
                     position.entry_order['nativeOrderId'] = pending_order.order_id
                     position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
+                    from .causal_entry_observation import observe_native_entry
+                    observe_native_entry(position, pending_order.signal, pending_order.order_id)
                     if on_fill is not None:
                         on_fill(pending_order, position)
                     emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
@@ -664,6 +666,8 @@ async def _advance_entry(
                 if position is not None and position is not previous_position and position.quantity > 0:
                     position.entry_order['nativeOrderId'] = pending_order.order_id
                     position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
+                    from .causal_entry_observation import observe_native_entry
+                    observe_native_entry(position, pending_order.signal, pending_order.order_id)
                     if on_fill is not None:
                         on_fill(pending_order, position)
                     emit_trace('FILL', timestamp=position.entry_time, source_key=trace_source_key(pending_order.signal),
@@ -833,6 +837,8 @@ async def replay_history_batch(
     market_close_rule = self._market_close_protection_rule(risk_spec)
     notify_interval = self._replay_notify_interval(len(bars), total_bars)
     curve_interval = self._report_series_interval(total_bars or len(bars))
+    from .causal_entry_observation import begin_native_causal_batch
+    begin_native_causal_batch(session, len(bars))
     workflow_config = getattr(workflow, "workflow_config", None)
     stateful_bar_evaluation = getattr(workflow_config, "evaluation_mode", None) == "stateful_bar"
     if stateful_bar_evaluation:
@@ -862,6 +868,7 @@ async def replay_history_batch(
                 },
             )
     signal_key = self._signal_cache_key(workflow, request, bars=bars)
+    causal_signal_computed = False
     shadow_capture_enabled = request.unified_runtime_shadow is not None
     signals: list[Mapping[str, Any] | None] | None = None
     if stateful_bar_evaluation:
@@ -1005,6 +1012,7 @@ async def replay_history_batch(
                         with contextlib.suppress(asyncio.CancelledError):
                             await signal_heartbeat
                     if signals is not None:
+                        causal_signal_computed = True
                         if self._repository is not None:
                             await self._repository.save_cached_signals(signal_key, signals)
                 finally:
@@ -1015,6 +1023,9 @@ async def replay_history_batch(
                     finally:
                         if signal_claimed and callable(release_claim):
                             await release_claim(signal_key, run_id)
+    if signals is not None and getattr(state, "computation_replay_states", None) is None:
+        from .causal_entry_observation import observe_native_signal_cache
+        await observe_native_signal_cache(signal_key, signals, computed=causal_signal_computed)
     if signals is not None:
         await self._append_log(
             run_id,
