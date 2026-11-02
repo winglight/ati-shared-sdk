@@ -55,7 +55,13 @@ python -m pytest
 
 SDK 与 Runtime／Worker 项目通过独立相邻仓库及声明的包或构建上下文集成。消费者不得维护另一份执行算法。共享语义改变时，需要验证 SDK 和受影响的直接消费者。
 
-普通用户安装见[安装器](https://github.com/winglight/algo-trader-ib)与[产品安装页](https://ati.broyustudio.com/local-runtime)。单独安装 SDK 不会得到完整交易应用、行情订阅或 Studio 服务。
+普通用户通过 [winglight/algo-trader-ib](https://github.com/winglight/algo-trader-ib) 一键安装完整 ATI 交易系统：
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/winglight/algo-trader-ib/main/scripts/install.sh)"
+```
+
+macOS、Linux 用户在系统终端执行；Windows 用户在 WSL 的 Linux 终端执行。单独安装 SDK 不会得到完整交易应用、行情订阅或 Studio 服务。
 
 ## 体验 ATI Studio
 

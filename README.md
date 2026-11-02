@@ -55,7 +55,13 @@ python -m pytest
 
 Use a sibling checkout with the runtime / worker projects and their declared package or build-context integration. Do not maintain hard copies of execution algorithms in consumers. A change to shared semantics requires tests in the SDK and the affected direct consumers.
 
-End-user setup belongs to the [installer](https://github.com/winglight/algo-trader-ib) and [installation page](https://ati.broyustudio.com/local-runtime). This package alone is not a complete trading application, market-data subscription or Studio deployment.
+End users can install the complete ATI trading system through [winglight/algo-trader-ib](https://github.com/winglight/algo-trader-ib):
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/winglight/algo-trader-ib/main/scripts/install.sh)"
+```
+
+Run it in a macOS or Linux terminal, or a WSL Linux terminal on Windows. This package alone is not a complete trading application, market-data subscription or Studio deployment.
 
 ## Explore ATI Studio
 
