@@ -24,6 +24,7 @@ from ati_shared_sdk.common.market_data.query_client import StudioMarketDataQuery
 from ati_shared_sdk.common.market_data.preparation_progress import PreparationProgress, observe_preparation, preparation_step, notify_preparation
 from ati_shared_sdk.common.market_data.history_execution import HISTORY_EXECUTION_VERSION, execution_start, first_ready_history_index
 from ati_shared_sdk.common.market_data.session_calendar import calendar_session_window
+from ati_shared_sdk.common.market_data.source_identity_policy import request_source_identity_policy, record_source_observation
 
 
 _WORKFLOW_HISTORY_PREPARE_MAX_ATTEMPTS = 5
@@ -598,6 +599,7 @@ class HistoricalMarketDataPipeline:
         historical_evidence_authority = request_historical_evidence_authority(request)
         no_overnight = request_requires_session_calendar(request)
         no_overnight_session = no_overnight_market_session(request) if no_overnight else None
+        source_policy = request_source_identity_policy(request)
         source_bindings = validate_request_source_bindings(request)
         pinned_read = getattr(request, "market_data_pinned_read", False) is True
         # Original Audit legacy catalog pins require stable source files, NOT
@@ -720,6 +722,7 @@ class HistoricalMarketDataPipeline:
             raise ValueError("daily_clock_cross_source_warmup_unsupported")
         key = (
             *((("legacyCatalogSourcePin", json.dumps(legacy_catalog_pin, sort_keys=True)),) if legacy_catalog_pin is not None else ()),
+            *((("sourceIdentityPolicy", json.dumps(source_policy, sort_keys=True)),) if source_policy is not None else ()),
             *((json.dumps(daily_contract, sort_keys=True),) if daily_contract is not None else ()),
             json.dumps(warmup_bindings, sort_keys=True),
             tuple((dataset, proof.read_end_exclusive) for dataset, proof in sorted(tail_plan.items())),
@@ -860,9 +863,15 @@ class HistoricalMarketDataPipeline:
                 for row in provenance["coverage"]:
                     if frozen is not None:
                         original = frozen_coverage.get(dataset_key)
-                        if not isinstance(original, Mapping) or any(original.get(field) != row.get(field)
-                                for field in ("datasetVersion", "manifestHash", *_CALENDAR_SOURCE_IDENTITY_FIELDS)):
-                            raise ValueError(f"no_overnight_frozen_source_identity_mismatch: {dataset_key}")
+                        identity_changed = not isinstance(original, Mapping) or any(original.get(field) != row.get(field)
+                                for field in ("datasetVersion", "manifestHash", *_CALENDAR_SOURCE_IDENTITY_FIELDS))
+                        if identity_changed:
+                            if source_policy is None:
+                                raise ValueError(f"no_overnight_frozen_source_identity_mismatch: {dataset_key}")
+                            # Changed source metadata is not changed causal session
+                            # timing. The actual windows below still must match.
+                            record_source_observation(request, manifest,
+                                warning='FROZEN_CALENDAR_SOURCE_METADATA_CHANGED')
                         original_windows = {item.get("date"): item for item in (frozen_rows or [])
                                             if isinstance(item, Mapping) and item.get("symbol") == symbol}
                         for current in rows:
@@ -897,6 +906,7 @@ class HistoricalMarketDataPipeline:
         if tail_plan:
             manifest = {**manifest, "registeredEmptyTailProofs": {
                 "|".join(dataset): proof.evidence() for dataset, proof in tail_plan.items()}}
+        record_source_observation(request, manifest)
         locator = encode_reference_locator(manifest)
         request.market_data_snapshot_locator = locator
         return locator
