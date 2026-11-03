@@ -42,7 +42,7 @@ SDK 负责共享语义；调用方负责调度、凭据、数据访问和权限�
 | 优化 | 研究消费者复用的特征、回放与评估基础能力 | Studio 负责研究组织及科学验证，SDK 不是独立的托管优化产品 |
 | MCP / Agent | 消费者复用的契约与授权相关基础能力 | MCP 服务端位于 Runtime／Studio，本包本身不是无权限限制的交易入口 |
 
-源码公开目标包括可复用执行核心和对外集成契约。**平台专属提示词、计费实现仍需拆分后才能公开发布。** 不能把当前仓库内容描述为已全部通过公开审查。
+源码公开目标包括可复用执行核心和对外集成契约。**P2 已将平台专属模型路由、内置提示词和 credits 定价移至私有平台。** 公共 wheel／源码包仅暂存本地包与公开 README，阻止私有平台导入、内部文档及凭据。Git 历史、正式许可和公开发布仍需单独验收。
 
 ## 开发与验证
 
@@ -91,3 +91,17 @@ ATI 自有代码已确认的政策是：个人使用本人资金和账户免费�
 - [ ] 补充中英文开发示例及安装、升级视频。
 
 以上为规划方向，不代表已交付或固定日期承诺。历史测试和模型输出不保证交易收益。
+
+
+## Public package build / 公共组件构建（P2）
+
+```sh
+python scripts/build_public_package.py --check-only
+python scripts/build_public_package.py --output /tmp/ati-sdk-public-build
+# Same builder for the generic connector / 同一工具构建通用连接器：
+python scripts/build_public_package.py --project ../ati-worker-orchestrator --output /tmp/ati-worker-public-build
+```
+
+Python 3.11+, setuptools >=68 and wheel must already be installed. These offline commands build a wheel, an sdist and a SHA-256 source/artifact manifest at the declared project version. The output directory must be empty. They never upload, increment a version or publish a Release. Dirty worktrees are explicitly marked as development artifacts. They do not replace an audit of repository history or a complete Runtime image installation.
+
+需预先安装上述本地构建依赖；命令不联网安装依赖、不推送、不发布、不修改版本号。清单记录全部源码／产物哈希以及工作区是否有未提交改动，不能将开发产物冒充已发布版本。

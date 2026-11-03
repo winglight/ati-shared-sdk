@@ -42,7 +42,7 @@ The SDK implements common semantics. Its callers own their task scheduling, cred
 | Optimization | Common features, replay and evaluation primitives used by research consumers | Studio owns research organization and scientific validation; the SDK is not a standalone hosted optimizer |
 | MCP / Agents | Shared contracts and authorization-related primitives for supported consumers | Actual MCP servers live in Runtime / Studio; this package is not an unrestricted trading endpoint |
 
-The public-source target includes the reusable execution core and external integration contracts. **Platform-specific prompt and billing implementations still require separation before public release.** This repository's current contents must not be described as fully publication-cleared.
+The public-source target includes the reusable execution core and external integration contracts. **P2 moves platform-specific LLM routing, prompt catalogs and credits pricing into the private platform.** Public wheel/source builds stage only the local package and public READMEs and reject private platform imports, documentation and credentials. Repository history, definitive licensing and publication still require their separate release review.
 
 ## Develop and validate
 
@@ -91,3 +91,17 @@ This is a **source-available** policy with commercial-use restrictions, not unre
 - [ ] Publish bilingual developer examples and installation / upgrade recordings.
 
 These are planned directions rather than completed features or delivery-date promises. Historical tests and model outputs do not guarantee trading returns.
+
+
+## Public package build / 公共组件构建（P2）
+
+```sh
+python scripts/build_public_package.py --check-only
+python scripts/build_public_package.py --output /tmp/ati-sdk-public-build
+# Same builder for the generic connector / 同一工具构建通用连接器：
+python scripts/build_public_package.py --project ../ati-worker-orchestrator --output /tmp/ati-worker-public-build
+```
+
+Python 3.11+, setuptools >=68 and wheel must already be installed. These offline commands build a wheel, an sdist and a SHA-256 source/artifact manifest at the declared project version. The output directory must be empty. They never upload, increment a version or publish a Release. Dirty worktrees are explicitly marked as development artifacts. They do not replace an audit of repository history or a complete Runtime image installation.
+
+需预先安装上述本地构建依赖；命令不联网安装依赖、不推送、不发布、不修改版本号。清单记录全部源码／产物哈希以及工作区是否有未提交改动，不能将开发产物冒充已发布版本。

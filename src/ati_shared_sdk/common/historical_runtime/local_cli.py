@@ -114,7 +114,7 @@ def validate(workflow, execution, instrument, symbol, timeframe):
     return model
 
 
-def source_snapshot(root, symbol, timeframe, start=None, end=None):
+def source_snapshot(root, symbol, timeframe, start=None, end=None, *, max_bytes=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
     base=root/('bar_'+timeframe)
@@ -122,6 +122,7 @@ def source_snapshot(root, symbol, timeframe, start=None, end=None):
     if root.is_symlink() or base.is_symlink() or any(directory.is_symlink() for directory in candidates):
         raise ValueError('source_symlink_not_supported')
     files=[]
+    total_bytes=0
     for directory in candidates:
         if not directory.exists():continue
         if not directory.is_dir():raise ValueError('invalid_source_directory')
@@ -142,6 +143,10 @@ def source_snapshot(root, symbol, timeframe, start=None, end=None):
                     field=schema.field('timestamp')
                     if not pa.types.is_timestamp(field.type) or field.type.tz is None:
                         raise ValueError('source_timestamp_timezone_required')
+                size=path.stat().st_size
+                total_bytes+=size
+                if max_bytes is not None and total_bytes>max_bytes:
+                    raise ValueError("source_byte_budget_exceeded")
                 sha=hashlib.sha256()
                 with path.open('rb') as stream:
                     for block in iter(lambda:stream.read(1024*1024),b''):sha.update(block)
@@ -152,16 +157,18 @@ def source_snapshot(root, symbol, timeframe, start=None, end=None):
 
 
 @with_frozen_instrument
-def run_local(*, workflow, execution, instrument, symbol, timeframe, start, end, context_start, data_root, batch_size=2048, mode="backtest"):
+def run_local(*, workflow, execution, instrument, symbol, timeframe, start, end, context_start, data_root, batch_size=2048, mode="backtest", max_source_bytes=None):
     if mode not in {"backtest", "simulation"}:
         raise ValueError("unsupported_local_task_mode")
+    if max_source_bytes is not None and (isinstance(max_source_bytes,bool) or not isinstance(max_source_bytes,int) or max_source_bytes<=0):
+        raise ValueError("positive_source_byte_budget_required")
     symbol=symbol_token(symbol);timeframe=timeframe_token(timeframe)
     start,end,context_start=utc(start),utc(end),utc(context_start)
     if not context_start<=start<end or not 1<=batch_size<=8192:
         raise ValueError('invalid_context_or_scoring_window')
     model=validate(workflow,execution,instrument,symbol,timeframe)
     root=Path(data_root).absolute()
-    before=source_snapshot(root,symbol,timeframe,context_start,end)
+    before=source_snapshot(root,symbol,timeframe,context_start,end,max_bytes=max_source_bytes)
     provider=HistoricalDataProvider(root,indexer=LocalDataIndexer(root))
     rows=asyncio.run(provider.fetch_bars(symbol,timeframe,start=context_start,end=end))
     step=timedelta(seconds=HistoricalReplayRunner._timeframe_seconds(timeframe))
@@ -183,7 +190,7 @@ def run_local(*, workflow, execution, instrument, symbol, timeframe, start, end,
     coverage={key:HistoryCoveragePlanner().first_evaluation(normalized,requirement,start).as_dict()
               for key,requirement in history_requirements(model).items()}
     if any(not report['ready'] for report in coverage.values()):raise ValueError('insufficient_causal_warmup')
-    if source_snapshot(root,symbol,timeframe,context_start,end)!=before:raise ValueError('local_source_changed_during_read')
+    if source_snapshot(root,symbol,timeframe,context_start,end,max_bytes=max_source_bytes)!=before:raise ValueError('local_source_changed_during_read')
     identity=digest({'workflow':workflow,'execution':execution,'instrument':instrument,'files':before,
                      'start':start,'end':end,'contextStart':context_start})
     if mode == 'simulation':
@@ -210,12 +217,13 @@ def main():
     for name in ('workflow','execution','instrument','symbol','timeframe','start','end','context-start','data-root','output'):
         parser.add_argument('--'+name,required=True)
     parser.add_argument('--batch-size',type=int,default=2048)
+    parser.add_argument('--max-source-bytes',type=int,default=None,help='Optional positive budget over candidate source files; exceeding it fails without truncating data.')
     parser.add_argument('--mode',choices=('backtest','simulation'),default='backtest',
         help='Historical bar replay only; simulation does not contact a broker or place orders.')
     args=parser.parse_args()
     result=run_local(workflow=json.loads(Path(args.workflow).read_text()),execution=json.loads(Path(args.execution).read_text()),
         instrument=json.loads(Path(args.instrument).read_text()),symbol=args.symbol,timeframe=args.timeframe,
-        start=args.start,end=args.end,context_start=args.context_start,data_root=args.data_root,batch_size=args.batch_size,mode=args.mode)
+        start=args.start,end=args.end,context_start=args.context_start,data_root=args.data_root,batch_size=args.batch_size,mode=args.mode,max_source_bytes=args.max_source_bytes)
     target=Path(args.output)
     # Publish complete JSON without overwriting prior evidence or leaving a partial receipt.
     payload=json.dumps(result,ensure_ascii=False,indent=2)

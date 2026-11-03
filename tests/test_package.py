@@ -1,14 +1,14 @@
 from ati_shared_sdk import __version__
-from ati_shared_sdk.llm import resolve_llm_log_path
 
 
-def test_package_version() -> None:
-    assert __version__ == "0.2.0rc1"
+def test_package_version():
+    assert __version__ == "0.2.0rc10"
 
 
-def test_relative_llm_log_path_uses_runtime_working_directory(tmp_path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
+def test_cloud_llm_is_not_distributed():
+    from pathlib import Path
+    import ati_shared_sdk
 
-    assert resolve_llm_log_path("logs/agents_service/llm_requests.log") == (
-        tmp_path / "logs/agents_service/llm_requests.log"
-    )
+    root = Path(ati_shared_sdk.__file__).parent
+    assert not (root / "llm").exists()
+    assert not (root / "common/cloud_credit_pricing.py").exists()

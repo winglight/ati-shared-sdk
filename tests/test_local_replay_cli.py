@@ -187,3 +187,15 @@ def test_historical_simulation_has_separate_identity_and_native_economic_parity(
     assert simulation['source'] == backtest['source']
     with pytest.raises(ValueError, match='unsupported_local_task_mode'):
         run_local(**args, mode='live')
+
+
+def test_source_byte_budget_rejects_without_truncating_native_input(tmp_path):
+    _,args=inputs(tmp_path)
+    with pytest.raises(ValueError,match='source_byte_budget_exceeded'):
+        run_local(**args,max_source_bytes=1)
+    with pytest.raises(ValueError,match='positive_source_byte_budget_required'):
+        run_local(**args,max_source_bytes=-1)
+    ordinary=run_local(**args)
+    bounded=run_local(**args,max_source_bytes=128*1024*1024)
+    assert ordinary['source']==bounded['source']
+    assert ordinary['nativeResult']['tradeEvents']==bounded['nativeResult']['tradeEvents']
