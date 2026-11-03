@@ -399,10 +399,10 @@ def _cloud_runtime_lease_to_local(
 
 def _default_state(*, install_secret: str) -> dict[str, Any]:
     now = _utc_now()
-    allowed_services = _expand_allowed_services(list(PRO_ALLOWED_SERVICES))
+    allowed_services = list(BASE_ALLOWED_SERVICES)
     return {
         "install_secret": install_secret,
-        "license_state": "trialing",
+        "license_state": "unbound",
         "environment_id": None,
         "install_id": f"inst_{uuid4().hex[:12]}",
         "installed_at": None,
@@ -413,10 +413,10 @@ def _default_state(*, install_secret: str) -> dict[str, Any]:
         "last_online_at": None,
         "updated_at": now.isoformat(),
         "subscription": {
-            "status": "trialing",
-            "plan_code": "pro",
+            "status": "inactive",
+            "plan_code": None,
             "billing_interval": "monthly",
-            "trial_days": DEFAULT_TRIAL_DAYS,
+            "trial_days": 0,
             "trial_ends_at": None,
             "current_period_end": None,
             "auto_convert_to_billing_interval": "monthly",
@@ -425,7 +425,7 @@ def _default_state(*, install_secret: str) -> dict[str, Any]:
         "allowed_services": allowed_services,
         "service_policies": _service_policies(allowed_services),
         "plan_overrides": {},
-        "available_plans": build_plan_catalog(),
+        "available_plans": [],
         "activation_sessions": {},
         "eula": {
             "current_version": DEFAULT_EULA_VERSION,
@@ -497,7 +497,7 @@ def _license_onboarding_reason(state: Mapping[str, Any]) -> str | None:
     return ONBOARDING_REASON_CLOUD_MEMBERSHIP_UNBOUND
 
 
-def _refresh_expiration_state_with_anchor(
+def _refresh_cloud_expiration_state_with_anchor(
     state: dict[str, Any],
     *,
     install_anchor: Mapping[str, Any] | None = None,
@@ -574,6 +574,20 @@ def _refresh_expiration_state_with_anchor(
         return state
     if current in {"active", "trialing"}:
         state["activation_required"] = False
+    return state
+
+
+def _refresh_expiration_state_with_anchor(state, *, install_anchor=None, require_remote_install_anchor=False):
+    # Preserve the real Cloud lease/membership status without granting it local
+    # execution authority. Never manufacture a paid plan or signed Cloud grant.
+    state = _refresh_cloud_expiration_state_with_anchor(
+        state, install_anchor=install_anchor,
+        require_remote_install_anchor=require_remote_install_anchor,
+    )
+    state["activation_required"] = False
+    state["allowed_services"] = list(BASE_ALLOWED_SERVICES)
+    state["service_policies"] = _service_policies(state["allowed_services"])
+    state["local_access"] = {"mode": "standalone", "binding_required": False}
     return state
 
 
@@ -1274,7 +1288,7 @@ class LocalLicenseManager:
         return state
 
     def cloud_authorization_context(self) -> dict[str, Any]:
-        return self._cloud_context_from_state(self.load_state())
+        return self._cloud_context_from_state(self.load_state(), allow_default_session=False)
 
     def delegated_authorization_context(self) -> dict[str, Any]:
         """Capture identity and forwarding credentials from ONE state revision.
@@ -1295,6 +1309,9 @@ class LocalLicenseManager:
             cloud_authorization.get("session_token") or (default_cloud_session_token() if allow_default_session else '')
         ).strip()
         runtime_access_token = _usable_runtime_access_token(cloud_authorization)
+        if not cloud_authorization.get("enabled"):
+            session_token = ""
+            runtime_access_token = None
         headers: dict[str, str] = {}
         if runtime_access_token:
             headers["Authorization"] = f"Bearer {runtime_access_token}"
@@ -1311,32 +1328,18 @@ class LocalLicenseManager:
             "runtime_lease_id": cloud_authorization.get("runtime_lease_id"),
         }
 
+    @staticmethod
     def is_service_allowed(
-        self,
         service_name: str,
         *,
         purpose: Literal["runtime", "registration"] = "runtime",
     ) -> bool:
-        state = self.load_state()
-        license_state = str(state.get("license_state") or "unbound")
-        normalized_service = normalize_service_name(service_name)
-        bootstrap_allowed = {
-            normalize_service_name(str(item)) for item in BOOTSTRAP_ALLOWED_SERVICES
-        }
-        if license_state in {"expired_hard", "revoked"}:
-            return purpose == "runtime" and normalized_service in bootstrap_allowed
-        if purpose == "registration":
-            return True
-        if state.get("activation_required") and not isinstance(state.get("runtime_lease"), Mapping):
-            return normalized_service in bootstrap_allowed
-        allowed = {
-            normalize_service_name(str(item)) for item in state.get("allowed_services") or []
-        }
-        return normalized_service in allowed
+        # Local availability is not a Cloud membership decision. No network or
+        # license-state read is needed to start/register a local service.
+        return normalize_service_name(service_name) in {normalize_service_name(item) for item in BASE_ALLOWED_SERVICES}
 
     def should_force_shutdown(self) -> bool:
-        state = self.load_state()
-        return str(state.get("license_state") or "") in {"expired_hard", "revoked"}
+        return False
 
     def is_eula_accepted(self, username: str | None) -> bool:
         if not username:

@@ -172,3 +172,18 @@ def test_nonoverlapping_month_not_part_of_source_identity(tmp_path):
     write_native_bars(tmp_path,'QQQ','5m',[{'timestamp':a['start']-timedelta(days=400),'open':100,'high':101,'low':99,'close':100,'volume':1}],{'provider':'SYNTHETIC_TEST_ONLY'})
     second=run_local(**a)
     assert first['source']==second['source'] and first['identity']==second['identity']
+
+
+def test_historical_simulation_has_separate_identity_and_native_economic_parity(tmp_path):
+    _, args = inputs(tmp_path)
+    backtest = run_local(**args)
+    simulation = run_local(**args, mode='simulation', batch_size=17)
+    assert simulation['taskType'] == 'simulation'
+    assert simulation['status'] == 'completed'
+    assert simulation['identity'] != backtest['identity']
+    assert simulation['platformCertified'] is False and simulation['cloudAuditReceipt'] is None
+    assert simulation['nativeResult']['tradeEvents'] == backtest['nativeResult']['tradeEvents']
+    assert simulation['nativeResult']['tradeMetrics'] == backtest['nativeResult']['tradeMetrics']
+    assert simulation['source'] == backtest['source']
+    with pytest.raises(ValueError, match='unsupported_local_task_mode'):
+        run_local(**args, mode='live')
