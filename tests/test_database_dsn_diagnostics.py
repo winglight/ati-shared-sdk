@@ -72,16 +72,13 @@ def test_none_dsn_preserves_type_error_without_echoing_input():
 @pytest.mark.parametrize("port", [TOKEN, f"{TOKEN}\n{PASSWORD}"])
 def test_malformed_supported_url_preserves_error_type_without_chaining(monkeypatch, scheme, port):
     dsn = f"{scheme}://{USERINFO}@example.invalid:{port}/db"
-    driver = Mock(side_effect=AssertionError("must fail before driver creation"))
-    monkeypatch.setattr(engine, "sqlalchemy_create_async_engine", driver)
     with pytest.raises(ValueError) as caught:
         engine.create_async_engine(DatabaseSettings(dsn))
     assert type(caught.value) is ValueError
-    assert "Invalid MariaDB/MySQL DSN" in str(caught.value)
+    assert "Invalid MariaDB/MySQL connection configuration" in str(caught.value)
     assert caught.value.__context__ is None
     assert caught.value.__cause__ is None
     assert_safe_diagnostics(caught.value, dsn)
-    driver.assert_not_called()
 
 
 @pytest.mark.parametrize("prefix", ["sqlite://", "sqlite+aiosqlite://"])
@@ -93,7 +90,8 @@ def test_sqlite_rejection_remains_safe(prefix):
 
 
 @pytest.mark.parametrize("scheme", ["mysql", "mariadb"])
-def test_supported_dsn_still_reaches_driver_unchanged_except_scheme(monkeypatch, scheme):
+@pytest.mark.parametrize("query", ["", "&connect_timeout=3&local_infile=0&ssl_check_hostname=true"])
+def test_supported_dsn_still_reaches_driver_unchanged_except_scheme(monkeypatch, scheme, query):
     driver_engine = object()
     driver = Mock(return_value=driver_engine)
     termination = Mock()
@@ -102,11 +100,11 @@ def test_supported_dsn_still_reaches_driver_unchanged_except_scheme(monkeypatch,
     monkeypatch.setattr(engine, "sqlalchemy_create_async_engine", driver)
     monkeypatch.setattr(engine, "_install_safe_aiomysql_termination", termination)
     monkeypatch.setattr(engine, "_set_mysql_session_timezone", timezone)
-    dsn = MYSQL.replace("mysql://", f"{scheme}://", 1)
+    dsn = MYSQL.replace("mysql://", f"{scheme}://", 1) + query
     settings = DatabaseSettings(dsn, pool_size=7)
     result = engine.create_async_engine(settings)
     assert result._engine is driver_engine
-    driver.assert_called_once_with(MYSQL.replace("mysql://", "mysql+aiomysql://", 1),
+    driver.assert_called_once_with(MYSQL.replace("mysql://", "mysql+aiomysql://", 1) + query,
                                    **settings.engine_options())
     termination.assert_called_once_with(driver_engine)
     timezone.assert_called_once_with(driver_engine)
@@ -119,9 +117,50 @@ def test_missing_sqlalchemy_keeps_installation_diagnostic(monkeypatch):
     assert_safe_diagnostics(caught.value, MYSQL)
 
 
-def test_non_parsing_engine_errors_are_not_relabelled(monkeypatch):
-    original = ValueError("Invalid pool configuration")
+def test_non_configuration_engine_errors_are_not_relabelled(monkeypatch):
+    original = RuntimeError("Driver unavailable")
     monkeypatch.setattr(engine, "sqlalchemy_create_async_engine", Mock(side_effect=original))
+    with pytest.raises(RuntimeError) as caught:
+        engine.create_async_engine(DatabaseSettings(MYSQL))
+    assert caught.value is original
+
+
+def test_settings_option_errors_are_not_relabelled(monkeypatch):
+    original = ValueError("Invalid pool configuration")
+    monkeypatch.setattr(DatabaseSettings, "engine_options", Mock(side_effect=original))
     with pytest.raises(ValueError) as caught:
         engine.create_async_engine(DatabaseSettings(MYSQL))
     assert caught.value is original
+
+
+@pytest.mark.parametrize("scheme", ["mysql", "mariadb"])
+@pytest.mark.parametrize("option", [
+    "compress", "connect_timeout", "read_timeout", "write_timeout", "client_flag",
+    "local_infile", "use_unicode", "ssl_check_hostname", "async_fallback", "plugin",
+])
+def test_malformed_query_option_is_safe(monkeypatch, scheme, option):
+    from sqlalchemy.exc import NoSuchModuleError
+    dsn = MYSQL.replace("mysql://", f"{scheme}://", 1) + f"&{option}={TOKEN}"
+    expected_type = NoSuchModuleError if option == "plugin" else ValueError
+    with pytest.raises(expected_type) as caught:
+        engine.create_async_engine(DatabaseSettings(dsn))
+    assert type(caught.value) is expected_type
+    assert "query options" in str(caught.value)
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+    assert_safe_diagnostics(caught.value, dsn)
+
+
+def test_repeated_integer_query_option_preserves_type_error():
+    dsn = MYSQL + f"&connect_timeout={TOKEN}&connect_timeout=1"
+    with pytest.raises(TypeError) as caught:
+        engine.create_async_engine(DatabaseSettings(dsn))
+    assert caught.value.__context__ is None
+    assert_safe_diagnostics(caught.value, dsn)
+
+
+def test_engine_option_configuration_failure_still_rejects_with_safe_diagnostic():
+    with pytest.raises(TypeError, match="engine options") as caught:
+        engine.create_async_engine(DatabaseSettings(MYSQL, pool_size="synthetic_pool_secret"))
+    assert "synthetic_pool_secret" not in str(caught.value)
+    assert_safe_diagnostics(caught.value, MYSQL)

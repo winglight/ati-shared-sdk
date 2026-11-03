@@ -16,7 +16,6 @@ try:
     from sqlalchemy.ext.asyncio import AsyncSession as SQLAlchemyAsyncSession
     from sqlalchemy.ext.asyncio import create_async_engine as sqlalchemy_create_async_engine
     from sqlalchemy import event, text
-    from sqlalchemy.engine import make_url
     from sqlalchemy.exc import ArgumentError
     SQLALCHEMY_AVAILABLE = True
 except ImportError:  # pragma: no cover - defensive
@@ -264,20 +263,23 @@ def create_async_engine(settings: DatabaseSettings) -> AsyncEngine:
 		else:
 			sqlalchemy_dsn = dsn.replace("mysql://", "mysql+aiomysql://", 1)
 
-		# URL parsing can echo malformed input (for example a nonnumeric port).
+		# SQLAlchemy can echo URL parts, query values, or plugin names on failure.
+		# Evaluate our options separately and sanitize only construction errors.
 		# Raise outside the handler so the unsafe exception is not chained.
-		parse_error_type = None
+		engine_options = settings.engine_options()
+		configuration_error_type = None
 		try:
-			make_url(sqlalchemy_dsn)
-		except (ArgumentError, ValueError) as exc:
-			parse_error_type = type(exc)
-		if parse_error_type is not None:
-			raise parse_error_type("Invalid MariaDB/MySQL DSN; check URL syntax and port.")
-
-		sqlalchemy_engine = sqlalchemy_create_async_engine(
+			sqlalchemy_engine = sqlalchemy_create_async_engine(
 				sqlalchemy_dsn,
-				**settings.engine_options(),
-		)
+				**engine_options,
+			)
+		except (ArgumentError, ValueError, TypeError) as exc:
+			configuration_error_type = type(exc)
+		if configuration_error_type is not None:
+			raise configuration_error_type(
+				"Invalid MariaDB/MySQL connection configuration; "
+				"check URL syntax, port, query options, and engine options."
+			)
 		_install_safe_aiomysql_termination(sqlalchemy_engine)
 		_set_mysql_session_timezone(sqlalchemy_engine)
 
