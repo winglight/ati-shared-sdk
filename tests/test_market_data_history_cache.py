@@ -84,9 +84,22 @@ def test_summary_reads_only_history_endpoints() -> None:
 
     summary = asyncio.run(reader.read_summary(symbol="mnq", timeframe="5m"))
 
-    assert summary == {
+    assert {key: summary[key] for key in ('count', 'firstBarAt', 'lastBarAt')} == {
         "count": 3,
         "firstBarAt": "2026-01-01T00:01:00+00:00",
         "lastBarAt": "2026-01-01T00:03:00+00:00",
     }
+    assert summary['lastBar']['timestamp'] == '2026-01-01T00:02:00+00:00'
+    assert summary['lastBar']['end'] == '2026-01-01T00:03:00+00:00'
+    assert redis.ranges == [(0, 0), (-1, -1)]
+
+
+def test_summary_preserves_raw_open_timestamp_without_inventing_an_end() -> None:
+    redis = _SummaryRedis()
+    key = history_cache_bar_key('MNQ', '5m')
+    redis.values[key] = [serialize_message({'timestamp': '2026-11-02T13:00:00Z',
+        'open': 1, 'high': 2, 'low': 1, 'close': 2})]
+    summary = asyncio.run(RedisHistoryBarCache(_Manager(redis)).read_summary(symbol='MNQ', timeframe='5m'))
+    assert summary['lastBar']['timestamp'] == '2026-11-02T13:00:00+00:00'
+    assert 'end' not in summary['lastBar']
     assert redis.ranges == [(0, 0), (-1, -1)]

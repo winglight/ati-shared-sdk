@@ -190,7 +190,7 @@ class RedisHistoryBarCache:
             return empty
         first, last = await client.lrange(key, 0, 0), await client.lrange(key, -1, -1)
 
-        def timestamp(payloads: Any) -> str | None:
+        def record(payloads: Any) -> dict[str, Any] | None:
             if not payloads:
                 return None
             try:
@@ -199,14 +199,21 @@ class RedisHistoryBarCache:
                 return None
             if not isinstance(decoded, Mapping):
                 return None
-            bar = _normalise_bar(decoded, symbol=normalized_symbol)
+            return _normalise_bar(decoded, symbol=normalized_symbol)
+
+        def timestamp(bar: Mapping[str, Any] | None) -> str | None:
             if bar is None:
                 return None
-            effective_time = _parse_timestamp(decoded.get("end") or bar["timestamp"])
+            effective_time = _parse_timestamp(bar.get("end") or bar["timestamp"])
             return effective_time.isoformat() if effective_time is not None else None
 
+        first_bar, last_bar = record(first), record(last)
         return {
             "count": count,
-            "firstBarAt": timestamp(first),
-            "lastBarAt": timestamp(last),
+            "firstBarAt": timestamp(first_bar),
+            "lastBarAt": timestamp(last_bar),
+            # Preserve boundary provenance. A raw timestamp is a bar-open
+            # label; an explicit end is a close. Consumers must not guess
+            # which kind the legacy lastBarAt field happened to contain.
+            "lastBar": last_bar,
         }

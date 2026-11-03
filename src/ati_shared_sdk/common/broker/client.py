@@ -56,6 +56,21 @@ from .options_client import OptionsReadClientMixin
 LOGGER = logging.getLogger(__name__)
 
 
+async def _renew_stream_owner(client: "BrokerRunnerClient", stream_id: str, owner_id: str) -> None:
+    try:
+        await client._post(
+            f"/broker/streams/{stream_id}/heartbeat", {"owner_id": owner_id}
+        )
+    except BrokerError as exc:
+        # Runner restarts invalidate its in-memory stream owners. This exact
+        # lease rejection requires a new stream, not a permission/source change.
+        if exc.code != "broker_stream_owner_not_found":
+            raise
+        raise BrokerError(
+            str(exc), code=exc.code, details={**exc.details, "recovery": "RECONNECT_STREAM"}
+        ) from exc
+
+
 class _RemoteStream:
     def __init__(
         self,
@@ -93,7 +108,7 @@ class _RemoteStream:
 
     async def __anext__(self) -> Any:
         while True:
-            message = await self._listener.__anext__()
+            message = await self._next_message()
             if isinstance(message, Mapping):
                 self._accept_envelope(message)
             payload = message.get("payload") if isinstance(message, Mapping) else message
@@ -114,6 +129,32 @@ class _RemoteStream:
                     return screener_snapshot_from_payload(payload)
                 return dataclass_from_payload(self._item_cls, payload)
             return payload
+
+    async def _next_message(self) -> Any:
+        if self._closed:
+            raise StopAsyncIteration
+        heartbeat = self._heartbeat_task
+        if heartbeat is None:
+            return await self._listener.__anext__()
+        # A dead owner can never publish another Redis message. Surface the
+        # heartbeat failure to the blocked consumer so its normal reconnect
+        # path can acquire a new owner without waiting for a manual restart.
+        message = asyncio.create_task(self._listener.__anext__())
+        try:
+            done, _ = await asyncio.wait(
+                (message, heartbeat), return_when=asyncio.FIRST_COMPLETED
+            )
+            if heartbeat in done:
+                if self._closed:
+                    raise StopAsyncIteration
+                heartbeat.result()
+                raise StopAsyncIteration
+            return message.result()
+        finally:
+            if not message.done():
+                message.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await message
 
     def _accept_envelope(self, envelope: Mapping[str, Any]) -> None:
         raw_sequence = envelope.get("sequence")
@@ -153,10 +194,7 @@ class _RemoteStream:
                 await asyncio.sleep(self._heartbeat_interval)
                 if self._closed:
                     return
-                await self._client._post(
-                    f"/broker/streams/{self._stream_id}/heartbeat",
-                    {"owner_id": self._owner_id},
-                )
+                await _renew_stream_owner(self._client, self._stream_id, self._owner_id)
         except asyncio.CancelledError:
             raise
 
@@ -168,7 +206,7 @@ class _RemoteStream:
         self._heartbeat_task = None
         if heartbeat_task is not None:
             heartbeat_task.cancel()
-            with suppress(asyncio.CancelledError):
+            with suppress(asyncio.CancelledError, Exception):
                 await heartbeat_task
         with suppress(Exception):
             await self._listener.aclose()
@@ -732,10 +770,7 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         owner_id = str(handle.get("owner_id") or "").strip() or None
         if owner_id is not None and bool(handle.get("activation_required")):
             try:
-                await self._post(
-                    f"/broker/streams/{handle['stream_id']}/heartbeat",
-                    {"owner_id": owner_id},
-                )
+                await _renew_stream_owner(self, str(handle["stream_id"]), owner_id)
             except Exception:
                 with suppress(Exception):
                     await listener.aclose()
