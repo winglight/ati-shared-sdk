@@ -16,6 +16,7 @@ try:
     from sqlalchemy.ext.asyncio import AsyncSession as SQLAlchemyAsyncSession
     from sqlalchemy.ext.asyncio import create_async_engine as sqlalchemy_create_async_engine
     from sqlalchemy import event, text
+    from sqlalchemy.exc import ArgumentError
     SQLALCHEMY_AVAILABLE = True
 except ImportError:  # pragma: no cover - defensive
     SQLALCHEMY_AVAILABLE = False
@@ -262,16 +263,31 @@ def create_async_engine(settings: DatabaseSettings) -> AsyncEngine:
 		else:
 			sqlalchemy_dsn = dsn.replace("mysql://", "mysql+aiomysql://", 1)
 
-		sqlalchemy_engine = sqlalchemy_create_async_engine(
+		# SQLAlchemy can echo URL parts, query values, or plugin names on failure.
+		# Evaluate our options separately and sanitize only construction errors.
+		# Raise outside the handler so the unsafe exception is not chained.
+		engine_options = settings.engine_options()
+		configuration_error_type = None
+		try:
+			sqlalchemy_engine = sqlalchemy_create_async_engine(
 				sqlalchemy_dsn,
-				**settings.engine_options(),
-		)
+				**engine_options,
+			)
+		except (ArgumentError, ValueError, TypeError) as exc:
+			configuration_error_type = type(exc)
+		if configuration_error_type is not None:
+			raise configuration_error_type(
+				"Invalid MariaDB/MySQL connection configuration; "
+				"check URL syntax, port, query options, and engine options."
+			)
 		_install_safe_aiomysql_termination(sqlalchemy_engine)
 		_set_mysql_session_timezone(sqlalchemy_engine)
 
 		return AsyncEngine(sqlalchemy_engine)
 
-	raise ValueError(f"Unsupported DSN: {dsn}")
+	# Even a parsed scheme can contain credentials when the input is malformed.
+	# Keep this safe at the source for startup tracebacks and all log formatters.
+	raise ValueError("Unsupported DSN; use a MariaDB/MySQL URL with mariadb:// or mysql://.")
 
 
 def _install_safe_aiomysql_termination(sqlalchemy_engine: SQLAlchemyAsyncEngine) -> None:
