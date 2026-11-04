@@ -1,4 +1,6 @@
-# ATI Shared SDK
+# ATI Algotrading System · Shared SDK
+
+Product names: **ATI Algotrading System** (English) / **ATI交易系统** (Chinese). Studio, Cloud, Local Runtime and SDK identify features or components of this system.
 
 **One set of strategy semantics for research, replay and local execution.**
 
