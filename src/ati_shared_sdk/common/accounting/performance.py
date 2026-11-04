@@ -108,6 +108,82 @@ class Round:
 
 
 class PerformanceLedger:
+    def active_strategy_positions(self, *, account: str, instrument: str, quantity: Any) -> list[dict[str, Any]]:
+        """Replay the current broker episode, preserving historical accounting untouched.
+
+        Walk real executions backwards from the observed net quantity to its
+        latest flat boundary. Historical unresolved links cannot create inventory
+        in a later episode. The caller must supply the broker's quantity, never a
+        strategy target or an authored pre-trade position hint.
+        """
+        remaining = decimal(quantity)
+        if remaining is None:
+            raise ValueError("strategy_position_broker_quantity_unavailable")
+        if remaining == 0:
+            return []
+        rows = [(row, self._normalize(dict(row))) for row in self._source_rows]
+        rows = [(row, fill) for row, fill in rows
+                if fill["account"] == account and (fill["instrument"] == instrument
+                    or (instrument.startswith("conid:") and str(fill["contractId"]) == instrument[6:]))]
+        selected = []
+        # Keep conflicting deliveries in the selected replay so the canonical
+        # engine reports their evidence conflict instead of picking one silently.
+        groups: dict[tuple[str, str], list[tuple[Mapping[str, Any], dict[str, Any]]]] = defaultdict(list)
+        for row, fill in rows:
+            groups[(fill["adapter"], fill["id"])].append((row, fill))
+        ordered = sorted(groups.values(), key=lambda group: (
+            group[0][1]["at"] or datetime.min.replace(tzinfo=timezone.utc), group[0][1]["id"]), reverse=True)
+        for group in ordered:
+            row, fill = group[0]
+            if (not fill["id"] or fill["at"] is None or fill["qty"] is None or fill["qty"] <= 0
+                    or fill["side"] not in {"BUY", "BOT", "SELL", "SLD"}):
+                raise ValueError("strategy_position_execution_boundary_unavailable")
+            selected.extend(item[0] for item in group)
+            remaining -= fill["qty"] * (1 if fill["side"] in {"BUY", "BOT"} else -1)
+            if remaining == 0:
+                return PerformanceLedger(selected).open_strategy_positions()
+        raise ValueError("strategy_position_flat_boundary_unavailable")
+
+    def open_strategy_positions(self) -> list[dict[str, Any]]:
+        """Project surviving native lots; never reconstruct inventory from order status."""
+        groups: dict[str, list[Lot]] = defaultdict(list)
+        opening_specs: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        for lots in self.lots.values():
+            for lot in lots:
+                opening_specs[lot.round_id].add((lot.fill["workflowId"], lot.fill["specHash"]))
+                if lot.remaining > 0:
+                    groups[lot.round_id].append(lot)
+        result = []
+        for identity, lots in sorted(groups.items()):
+            first = lots[0].fill
+            quantity = sum((lot.remaining for lot in lots), ZERO)
+            links: dict[str, Decimal] = defaultdict(lambda: ZERO)
+            for lot in lots:
+                links[lot.fill["rootOrderId"]] += lot.remaining
+            cycle = self.rounds[identity]
+            hard_issues = {"CONFLICTING_EXECUTION_ID", "ACCOUNT_EVIDENCE_CONFLICT", "INCOMPLETE_EXECUTION_FACT",
+                           "POSITION_EFFECT_EVIDENCE_CONFLICT", "OPEN_WITH_ENTRY_LINKS", "INVALID_ENTRY_LINK",
+                           "UNRESOLVED_ENTRY_LINK", "MISSING_OPENING_LOT"}
+            result.append({
+                "positionId": hashlib.sha256(identity.encode()).hexdigest(), "ownerId": first["owner"],
+                "deploymentId": first["deploymentId"], "strategyName": first["name"],
+                "workflowId": first["workflowId"], "specHash": first["specHash"],
+                "account": first["account"], "instrumentId": first["instrument"],
+                "symbol": first["symbol"], "localSymbol": first["localSymbol"],
+                "contractId": first["contractId"],
+                "side": "LONG" if first["side"] in {"BUY", "BOT"} else "SHORT",
+                "quantity": str(quantity),
+                "avgCost": str(sum((lot.remaining * lot.fill["price"] for lot in lots), ZERO) / quantity),
+                "openedAt": cycle.opened_at.isoformat(),
+                "entryLinks": [{"order_id": key, "quantity": str(value)} for key, value in sorted(links.items())],
+                "issues": sorted(({"OPENING_SPEC_IDENTITY_CONFLICT"}
+                    if len(opening_specs[identity]) > 1 else set()) | {issue["code"] for issue in self.issues
+                    if issue["code"] in hard_issues and issue["instrument"] == first["instrument"]
+                    and issue["owner"] == first["owner"] and issue["at"] is not None
+                    and issue["at"] >= cycle.opened_at}),
+            })
+        return result
+
     def to_read_model(self) -> dict[str, Any]:
         """Export a frozen replay for consumers to filter without database access."""
 
@@ -191,6 +267,7 @@ class PerformanceLedger:
         return ledger
 
     def __init__(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        self._source_rows = [dict(row) for row in rows]
         self.reporting_policy: str | None = None
         self.events: list[dict[str, Any]] = []
         self.rounds: dict[str, Round] = {}
@@ -199,7 +276,7 @@ class PerformanceLedger:
         self._link_used: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
         self._active_rounds: dict[tuple[str, ...], str] = {}
         self._hint_consumed: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
-        normalized = [self._normalize(dict(row)) for row in rows]
+        normalized = [self._normalize(dict(row)) for row in self._source_rows]
         self._openers = {
             (f["adapter"], f["account"], f["instrument"], f["currency"], f["orderId"]): f
             for f in normalized
@@ -363,6 +440,10 @@ class PerformanceLedger:
             "packageId": ownership.get("packageId", row.get("package_id")),
             "versionId": ownership.get("versionId", row.get("package_version_id")),
             "deploymentId": deployment,
+            "workflowId": str(ownership.get("workflowId") or row.get("workflow_id") or payload.get("workflow_id") or ""),
+            "specHash": str(ownership.get("specHash") or row.get("spec_hash") or payload.get("spec_hash") or ""),
+            "localSymbol": str(row.get("local_symbol") or evidence.get("localSymbol") or ""),
+            "contractId": contract_id,
             "group": str(ownership.get("positionGroupId", row.get("position_group_id")) or ""),
             "openOnly": open_only,
             "openOpposingPosition": position_hint

@@ -245,6 +245,12 @@ class AsyncOrdersClient:
             raise OrdersClientResponseError(502, "Unverified spec exit order scope")
         return {**response["order"], "scopeVerified": response["scopeVerified"]}
 
+    async def strategy_positions(self, symbol: str) -> Mapping[str, Any]:
+        response = await self._request("GET", "/orders/strategy-positions", params={"symbol": symbol})
+        if not isinstance(response, Mapping) or response.get("schemaVersion") != "strategy-positions.v1":
+            raise OrdersClientResponseError(502, "Invalid native strategy position projection")
+        return response
+
     async def list_orders(self, params: Mapping[str, Any]) -> Mapping[str, Any]:
         """Fetch orders from the downstream orders service."""
 

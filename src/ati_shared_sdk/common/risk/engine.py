@@ -7,7 +7,7 @@ import math
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from ati_shared_sdk.common.orders import OrderSide
 from .config import RiskEngineSettings
@@ -84,6 +84,13 @@ class PositionRiskContext:
     local_symbol: str | None = None
     contract_id: int | None = None
     position_opened_at: datetime | None = None
+    # Orders' native surviving-lot projection, assigned by the live adapter.
+    position_owner_id: str | None = None
+    position_owner_name: str | None = None
+    position_workflow_id: str | None = None
+    position_spec_hash: str | None = None
+    position_lifecycle_id: str | None = None
+    position_entry_links: tuple[Mapping[str, Any], ...] = ()
     market_timeframe: str | None = None
     is_bar_close: bool = False
     confirmed_timeframes: tuple[str, ...] = ()
