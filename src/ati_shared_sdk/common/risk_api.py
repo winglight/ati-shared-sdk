@@ -290,6 +290,7 @@ class OrderEvaluationRequest(BaseModel):
     workflow_id: str | None = Field(default=None, alias="workflowId")
     strategy_id: str | None = Field(default=None, alias="strategyId")
     spec_hash: str | None = Field(default=None, alias="specHash")
+    deployment_id: int | None = Field(default=None, alias="deploymentId", gt=0)
     decision_trace_id: str | None = Field(default=None, alias="decisionTraceId")
     risk_management_spec: Mapping[str, Any] | None = Field(default=None, alias="riskManagementSpec")
     exit_engine_spec: Mapping[str, Any] | None = Field(default=None, alias="exitEngineSpec")
