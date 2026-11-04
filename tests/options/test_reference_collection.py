@@ -87,3 +87,24 @@ async def test_partial_or_cyclic_provider_responses_do_not_become_empty_dividend
     service,_=collector(actions={'corporate_actions':{'cash_dividends':[]},'next_page_token':'cycle'})
     with pytest.raises(OptionDomainError,match='REFERENCE_PAGINATION_INVALID'):
         await service.collect('connection','account','SPY','2026-10-18')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol',['AAPL','XLF','BRK.B'])
+async def test_native_stock_and_etf_references_have_no_symbol_whitelist_or_inferred_late_close(symbol):
+    service,calls=collector()
+    result=await service.collect('connection','account',symbol,'2026-10-18')
+    assert len(calls)==3
+    assert all(d['underlying']==symbol for d in result['documents'])
+    sessions=next(d for d in result['documents'] if d['dataset_kind']=='TRADING_CALENDAR')['sessions']
+    assert sessions[0]['option_last_trade_at']=='2026-10-14T20:00:00Z'
+    assert result['provenance']['collector_version']=='research-reference/v2'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol,through',[('AAPL','2026-10-13'),('XLF','2027-10-15'),('../SPY','2026-10-18')])
+async def test_reference_scope_still_rejects_invalid_symbols_or_unbounded_dates(symbol,through):
+    service,calls=collector()
+    with pytest.raises(OptionDomainError,match='REFERENCE_RANGE_INVALID'):
+        await service.collect('connection','account',symbol,through)
+    assert calls==[]

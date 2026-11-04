@@ -2,6 +2,7 @@
 import asyncio
 import json
 import math
+import re
 from datetime import date,datetime,time,timedelta,timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -15,7 +16,7 @@ SOURCES = dict(RATES='https://markets.newyorkfed.org/api/rates/secured/sofr/last
     DIVIDENDS='https://data.alpaca.markets/v1/corporate-actions',
     TRADING_CALENDAR='https://www.cboe.com/about/hours/us-options/')
 ASSUMPTIONS = ['SOFR_FLAT_RESEARCH_ACT365F', 'CURRENTLY_ANNOUNCED_CASH_DIVIDENDS',
-    'SPY_QQQ_CBOE_SESSION_FROM_PROVIDER_CALENDAR']
+    'STANDARD_US_OPTION_SESSION_FROM_PROVIDER_CALENDAR']
 
 
 
@@ -78,7 +79,8 @@ class ResearchReferenceCollector:
     async def collect(self, connection_id, scope, underlying, through):
         now = self.clock(); start_day = now.astimezone(NY).date()
         through = date.fromisoformat(str(through))
-        require(underlying in {'SPY', 'QQQ'} and start_day <= through <= start_day + timedelta(days=365),
+        require(isinstance(underlying,str) and re.fullmatch(r'[A-Z][A-Z0-9.]{0,9}',underlying) is not None
+            and start_day <= through <= start_day + timedelta(days=365),
             'REFERENCE_RANGE_INVALID', 'Research references need a current window of at most 366 dates.')
         start = datetime.combine(start_day, time.min, NY)
         end = datetime.combine(through + timedelta(days=1), time.min, NY) - timedelta(microseconds=1)
@@ -114,7 +116,9 @@ class ResearchReferenceCollector:
                     closed = datetime.combine(day, time.fromisoformat(native['close']), NY)
                     # Normal SPY/QQQ ETF options trade until 16:15. A provider
                     # early close is retained conservatively, never extended.
-                    if closed.time() == time(16): closed += timedelta(minutes=15)
+                    # Other standard stock/ETF options use the provider stock close;
+                    # no late-session entitlement is inferred for a new symbol.
+                    if underlying in {'SPY','QQQ'} and closed.time() == time(16): closed += timedelta(minutes=15)
                     session.update(open_at=utc_string(opened), option_last_trade_at=utc_string(closed))
                 sessions.append(session)
             events = []
@@ -138,7 +142,7 @@ class ResearchReferenceCollector:
             for kind, receipt in receipts.items():
                 body = dict(schema='option.reference-input/v1', provider_connection_id=connection_id, entitlement_scope=scope,
                     dataset_kind=kind, underlying=underlying, source_url=SOURCES[kind],
-                    source_revision='RESEARCH-v1-' + digest([kind, receipt['hash'], receipt['received_at'], bounds])[:48],
+                    source_revision='RESEARCH-v2-' + digest([kind, receipt['hash'], receipt['received_at'], bounds])[:48],
                     checked_at=receipt['received_at'], valid_from=utc_string(start), valid_to=utc_string(end), coverage_complete=True)
                 body['research_assumptions'] = [ASSUMPTIONS[list(SOURCES).index(kind)]]
                 if kind == 'RATES': body.update(rate_as_of=utc_string(effective), compounding='CONTINUOUS', day_count='ACT_365F',
@@ -146,7 +150,7 @@ class ResearchReferenceCollector:
                 elif kind == 'DIVIDENDS': body.update(dividends=events)
                 else: body.update(sessions=sessions)
                 documents.append(OptionReferenceInput.model_validate(body).model_dump(mode='json', by_alias=True))
-            return dict(documents=documents, provenance=dict(collector_version='research-reference/v1',
+            return dict(documents=documents, provenance=dict(collector_version='research-reference/v2',
                 assumptions=ASSUMPTIONS, calibrated_zero_curve=False, dividend_basis='AS_RECEIVED_ANNOUNCEMENTS',
                 raw_receipts={k:dict(content_hash=v['raw_content_hash'], normalized_hash=v['hash'], received_at=v['received_at']) for k,v in receipts.items()},
                 environment=self.namespace.split(':')[0], research_only=True, execution_authority=False))
