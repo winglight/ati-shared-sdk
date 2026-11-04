@@ -242,3 +242,39 @@ def test_orphan_eligibility_index_keeps_account_and_instrument_identity():
     assert result['metrics']['netRealizedPnl'] is None
     assert 'INVALID_ENTRY_LINK' in {i['code'] for i in result['quality']['issues']}
     assert 'PENDING_FEES' in {i['code'] for i in result['quality']['issues']}
+
+
+def test_fractional_partial_exit_counts_once_without_rounding_or_split_double_count():
+    opening = fill(1, 'BUY', 'OPEN', qty='1.5')
+    close_a = fill(2, 'SELL', 'CLOSE', qty='0.25', links=[link(1, '0.25')])
+    close_b = fill(3, 'SELL', 'CLOSE', qty='0.25', links=[link(1, '0.25')])
+    actual = report([opening, close_a, close_b])
+    assert actual['metrics']['realizedTradeCount'] == 1
+    assert actual['metrics']['completedTradeCount'] == 0
+    assert Decimal(actual['metrics']['netRealizedPnl']) != 0
+    assert actual['byDay'][0]['realizedTradeCount'] == 1
+    assert actual['contributions'][0]['realizedTradeCount'] == 1
+    # Finishing the remaining quantity completes the same cycle, not a second
+    # realized trade; another newly opened/partially closed cycle counts again.
+    final_close = fill(4, 'SELL', 'CLOSE', qty='1', links=[link(1, '1')])
+    completed = report([opening, close_a, close_b, final_close])
+    assert completed['metrics']['realizedTradeCount'] == 1
+    assert completed['metrics']['completedTradeCount'] == 1
+    second_open = fill(5, 'BUY', 'OPEN', qty='2')
+    second_close = fill(6, 'SELL', 'CLOSE', qty='0.1', links=[link(5, '0.1')])
+    twice = report([opening, close_a, close_b, final_close, second_open, second_close])
+    assert twice['metrics']['realizedTradeCount'] == 2
+    assert twice['metrics']['completedTradeCount'] == 1
+
+
+def test_partial_exit_is_counted_in_each_selected_period_but_once_in_combined_scope():
+    from datetime import datetime, timezone
+    rows = [fill(1, 'BUY', 'OPEN', qty=3),
+            fill(2, 'SELL', 'CLOSE', links=[link(1)]),
+            fill(3, 'SELL', 'CLOSE', links=[link(1)])]
+    rows[2]['fill_time'] = '2026-10-17T15:00:00Z'
+    ledger = PerformanceLedger(rows)
+    cutoff = datetime(2026,10,17,tzinfo=timezone.utc)
+    assert ledger.snapshot(reporting_policy='paper_matched_only',end=cutoff)['metrics']['realizedTradeCount'] == 1
+    assert ledger.snapshot(reporting_policy='paper_matched_only',start=cutoff)['metrics']['realizedTradeCount'] == 1
+    assert ledger.snapshot(reporting_policy='paper_matched_only')['metrics']['realizedTradeCount'] == 1

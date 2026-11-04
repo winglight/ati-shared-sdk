@@ -794,6 +794,18 @@ class PerformanceLedger:
         }
 
 
+def count_realized_trades(events: Iterable[Mapping[str, Any]]) -> int:
+    """Count each proven cycle with a realized allocation once in this scope.
+
+    A fractional/partial exit is a trade, even while inventory remains open.
+    Split fills/entry-lot allocations share the canonical round ID. Pure entries
+    and unproven closes never manufacture a realized cycle identity.
+    """
+    return len({event['roundId'] for event in events
+                if event.get('entryId') and event.get('roundId')
+                and event.get('gross') is not None})
+
+
 def aggregate(events: list[dict[str, Any]], rounds: list[dict[str, Any]]) -> dict[str, Any]:
     currencies = {e["currency"] for e in events}
     complete = len(currencies) <= 1 and all(e["net"] is not None for e in events)
@@ -807,7 +819,11 @@ def aggregate(events: list[dict[str, Any]], rounds: list[dict[str, Any]]) -> dic
         "netRealizedPnl": str(sum((e["net"] for e in events), ZERO)) if complete else None,
         "netPnl": str(sum((e["net"] for e in events), ZERO)) if complete else None,
         "unrealizedPnl": None,
+        # Keep the legacy closed-cycle field for existing qualification and
+        # win-rate consumers; reports use the explicit realized count instead.
         "tradeCount": len(rounds),
+        "realizedTradeCount": count_realized_trades(events),
+        "completedTradeCount": len(rounds),
         "fillCount": len({e["id"] for e in events}),
         "filledOrderCount": len({e["orderId"] for e in events}),
         "winCount": sum(v > 0 for v in values),
