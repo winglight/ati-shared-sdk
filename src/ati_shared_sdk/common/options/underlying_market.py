@@ -1,6 +1,7 @@
 """Private scoped stock chart reads; separate from option execution evidence."""
 from datetime import timedelta
 from decimal import Decimal
+from .symbols import UnderlyingSymbol
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator, model_serializer
@@ -13,7 +14,7 @@ from .models import ExecutionTarget
 
 class UnderlyingScope(EvidenceModel):
     context: ExecutionTarget
-    underlying: Literal['SPY', 'QQQ']
+    underlying: UnderlyingSymbol
 
 
 class UnderlyingHistoryQuery(UnderlyingScope):

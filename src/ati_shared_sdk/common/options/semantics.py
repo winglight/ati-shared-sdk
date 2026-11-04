@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from functools import reduce
 from math import gcd
+import re
 from zoneinfo import ZoneInfo
 
 from .canonical import decimal_value as D, digest, exact_sum, utc_datetime
@@ -138,7 +139,7 @@ def validate_command_for_spec(command: dict, spec: dict) -> None:
 def validate_semantics(name: str, p: dict) -> None:
     if name == "CanonicalContract":
         require(D(p["strike"]) > 0, "CONTRACT_METADATA_INCOMPLETE", "Strike must be positive.", "/strike")
-        require(p["underlying"] in ("SPY", "QQQ"), "UNSUPPORTED_UNDERLYING", "Only SPY/QQQ are supported.", "/underlying")
+        require(bool(re.fullmatch(r"[A-Z][A-Z0-9.]{0,9}", p["underlying"])), "UNSUPPORTED_UNDERLYING", "A normalized underlying symbol is required.", "/underlying")
         require((p["currency"], p["multiplier"], p["exercise_style"], p["settlement"], p["deliverable_id"]) ==
                 ("USD", 100, "AMERICAN", "PHYSICAL", "STANDARD_100_SHARES"),
                 "UNSUPPORTED_DELIVERABLE", "Only standard USD 100-share American physical contracts are supported.")

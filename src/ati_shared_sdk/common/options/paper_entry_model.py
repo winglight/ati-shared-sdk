@@ -41,7 +41,7 @@ def validate_paper_model_scope(spec, *, now):
     family = structure_family([leg.model_dump(mode="json") for leg in spec.legs])
     day = entry_day(spec, now, review=True)
     require(family in SUPPORTED_LONG_STRUCTURES and all(leg.ratio == 1 for leg in spec.legs)
-            and all(leg.contract.underlying in {"SPY", "QQQ"} and leg.contract.currency == "USD"
+            and all(leg.contract.currency == "USD"
                     and leg.contract.multiplier == 100 and leg.contract.deliverable_id == "STANDARD_100_SHARES"
                     and leg.contract.exercise_style == "AMERICAN" and leg.contract.settlement == "PHYSICAL"
                     and leg.contract.expiry > day for leg in spec.legs),

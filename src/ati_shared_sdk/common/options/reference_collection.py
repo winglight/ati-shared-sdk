@@ -1,5 +1,6 @@
 """Provider-neutral model reference query and independently scoped evidence."""
 from datetime import date
+from .symbols import UnderlyingSymbol
 from pydantic import Field,model_validator
 from .account_evidence import EvidenceModel,account_key
 from .canonical import digest,utc_datetime
@@ -12,7 +13,7 @@ DATASETS=frozenset({'RATES','DIVIDENDS','TRADING_CALENDAR'})
 
 class LocalReferenceQuery(EvidenceModel):
     context: ExecutionTarget
-    underlying: str = Field(pattern='^(SPY|QQQ)$')
+    underlying: UnderlyingSymbol
     through: str = Field(pattern=r'^\d{4}-\d{2}-\d{2}$')
 
     @model_validator(mode='after')

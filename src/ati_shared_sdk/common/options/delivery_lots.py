@@ -1,4 +1,5 @@
 """Attributed delivery effects with independently proven stock-exit balances."""
+from .symbols import UnderlyingSymbol
 from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
@@ -34,7 +35,7 @@ class OwnedDeliveryLot(EvidenceModel):
     round_id: Identifier
     leg_id: Identifier
     contract_id: Identifier
-    underlying: Literal['SPY','QQQ']
+    underlying: UnderlyingSymbol
     currency: Literal['USD']
     source: Identifier
     signed_delivered_shares: Quantity

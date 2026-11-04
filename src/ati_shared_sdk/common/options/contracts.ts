@@ -76,7 +76,7 @@ export type TemplatePin = {
 
 export type OptionSelectionSpec = {
   readonly "schema": "option.selection-spec/v1";
-  readonly "underlying_scope": ReadonlyArray<"SPY" | "QQQ">;
+  readonly "underlying_scope": ReadonlyArray<string>;
   readonly "structure_generators": ReadonlyArray<{
   readonly "family": "LONG_CALL" | "LONG_PUT" | "CALL_DEBIT_VERTICAL" | "PUT_DEBIT_VERTICAL" | "CALL_CREDIT_VERTICAL" | "PUT_CREDIT_VERTICAL" | "IRON_CONDOR" | "IRON_BUTTERFLY" | "CALL_BUTTERFLY" | "LONG_STRADDLE" | "LONG_STRANGLE" | "CASH_SECURED_PUT";
   readonly "width_strike_steps": ReadonlyArray<number>;
@@ -156,7 +156,7 @@ export type OptionSelection = {
   readonly "candidate_id": string;
   readonly "snapshot_id": string;
   readonly "snapshot_hash": string;
-  readonly "underlying": "SPY" | "QQQ";
+  readonly "underlying": string;
   readonly "legs": ReadonlyArray<EconomicLeg>;
   readonly "structure": "LONG_CALL" | "LONG_PUT" | "CALL_DEBIT_VERTICAL" | "PUT_DEBIT_VERTICAL" | "CALL_CREDIT_VERTICAL" | "PUT_CREDIT_VERTICAL" | "IRON_CONDOR" | "IRON_BUTTERFLY" | "CALL_BUTTERFLY" | "LONG_STRADDLE" | "LONG_STRANGLE" | "CASH_SECURED_PUT";
   readonly "created_at": string;
@@ -472,7 +472,7 @@ export type VersionAction = {
 };
 
 export type CreateSnapshot = {
-  readonly "underlying": "SPY" | "QQQ";
+  readonly "underlying": string;
   readonly "expiry_from": string;
   readonly "expiry_to": string;
   readonly "feed": "OPRA" | "INDICATIVE" | "PROVIDER_NATIVE";
@@ -699,7 +699,7 @@ export type PublishVersion = {
 export type OptionExperimentProtocol = {
   readonly "comparison_axis": "SELECTION_QUALITY" | "EXECUTION_PROPOSAL";
   readonly "input_scope": {
-  readonly "underlyings": ReadonlyArray<"SPY" | "QQQ">;
+  readonly "underlyings": ReadonlyArray<string>;
   readonly "snapshot_ids": ReadonlyArray<string>;
   readonly "decision_times": ReadonlyArray<string>;
   readonly "fixed_selection_ids": ReadonlyArray<string>;

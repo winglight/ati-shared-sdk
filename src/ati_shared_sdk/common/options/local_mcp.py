@@ -1,6 +1,6 @@
 """Local MCP routes. Both Gateway admission and Options dispatch use this map.
 
-Research remains in Studio. These tools only use the established Local REST
+Local owns research and execution. These tools only use the established Local REST
 commands; no broker, Risk or Orders private endpoint is exposed to the agent.
 """
 from dataclasses import dataclass
@@ -19,6 +19,23 @@ def tool(name, method, path, description):
 
 
 TOOLS = (
+    tool('chain', 'GET', '/research/chain', 'Read the complete mirrored native option chain for a neutral US stock or ETF symbol and expiry range. Source clocks and missing facts remain explicit. No account readiness, import, basket or order prerequisite.'),
+    tool('strategy_templates', 'GET', '/research/templates', 'Read all original 21 strategy templates for the selected underlying; no trade authority.'),
+    tool('strategy_scan', 'POST', '/research/scan', 'Generate ephemeral ranked candidates using the original strategy compiler and filters. Preserve denominator, exclusions, missing data and source clocks; never save a combination or submit an order.'),
+    tool('strategy_advice', 'POST', '/research/advice', 'Generate configured AI or native GEX strategy suggestions. Explicit user adoption is separate; no order or risk changes.'),
+    tool('valuation', 'POST', '/research/valuation', 'Evaluate native American-model prices and Greeks, including explicit underlying/IV scenarios. Premarket preparation is allowed with sourced ETH inputs; modeled values are not executable quotes.'),
+    tool('selection_prices', 'POST', '/research/prices', 'Read independent per-leg A/B and optional AI/GEX price candidates for fixed economic legs. No basket, plan save, account readiness or order. Advice is not adoption.'),
+    tool('selection_history', 'POST', '/research/history', 'Read native per-leg or underlying candles for fixed economic contracts. Preserve native source and coverage; no synthetic fills.'),
+    tool('terminal_preferences', 'GET', '/research/preferences', 'Read owned global risk settings and saved watchlist records; independent of current broker health.'),
+    tool('save_terminal_preferences', 'POST', '/research/preferences', 'Save explicitly authorized global risk settings or watchlist records with owner-scoped CAS and idempotency. Watch records do not create a saved trading-combination entity or any order.'),
+    tool('direct_preview', 'POST', '/direct/preview', 'Prepare a short-lived signed order review from fixed legs, independently specified prices and saved global risk. Does not persist a combination or send an order; explicit trading approval is still required.'),
+    tool('submit_direct_order', 'POST', '/direct/orders', 'Financial action: submit the exact signed review only with explicit trading authorization. Preserve the original ticket, signature and idempotency key across uncertainty. Durable acceptance is not dispatch or a fill. Native current-account Risk, atomic multi-leg Orders and broker checks apply.'),
+    tool('direct_orders', 'GET', '/direct/orders', 'Read owned durable direct orders without a current broker binding.'),
+    tool('direct_order', 'GET', '/direct/orders/{identity}', 'Read retained order state and optional native protection, orders and positions. A peer outage must not hide the retained order.'),
+    tool('direct_history', 'GET', '/direct/orders/{identity}/history', 'Read native retained fills, lifecycle cashflows and fee revisions, including unknown fees, without requiring a current broker binding or healthy Risk.'),
+    tool('direct_control', 'POST', '/direct/orders/{identity}/controls', 'Financial action: enqueue an explicitly authorized per-leg repricing or protection revision with observed CAS. Opening replacements cancel and reconcile the original group before sending only proportional remaining quantities. Preserve the exact unknown command and do not widen global price/risk bounds.'),
+    tool('direct_controls', 'GET', '/direct/orders/{identity}/controls', 'Read durable control phases and original native receipts before retrying an unknown chart command.'),
+    tool('direct_cancel', 'POST', '/direct/orders/{identity}/cancel', 'Financial action: persist an authorized cancel/close intent with CAS, including before native binding. Native protection closes owned exposure; a cancellation request is not proof of flat positions.'),
     tool('algorithm_providers', 'GET', '/algorithm-providers', 'Read the versioned deterministic price providers and actual capabilities. No model call or execution authority.'),
     tool('gex_price_advice', 'POST', '/baskets/{basket_id}/algorithm-price-advice', 'Generate retained chain-only GEX shape and native American-model fixed-leg price groups with explicit quote source/horizon. Research preparation only; no readiness prerequisite, plan saving, adoption, AI or orders. Preserve source clocks, missing inputs, full result/hash and original key on uncertainty.'),
     tool('gex_price_result', 'GET', '/baskets/{basket_id}/algorithm-price-advice/{result_id}', 'Read exact owned frozen GEX price advice without recomputing or extending TTL. Any adoption must explicitly select complete groups and retain source evidence; actual runtime edits still use protected native controls.'),

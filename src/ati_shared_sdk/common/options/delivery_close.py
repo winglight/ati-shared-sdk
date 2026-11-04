@@ -1,6 +1,7 @@
 """Manual stock exits retain their physical-delivery ownership and quantity proof."""
 
 from datetime import timedelta
+from .symbols import UnderlyingSymbol
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -40,7 +41,7 @@ class DeliveryCloseAllocation(EvidenceModel):
     order_id: int = Field(ge=1)
     order_payload_hash: Hash
     instrument_id: Identifier
-    symbol: Literal['SPY', 'QQQ']
+    symbol: UnderlyingSymbol
     owner_domain: Literal['MANUAL'] = 'MANUAL'
     owner_id: Identifier
 

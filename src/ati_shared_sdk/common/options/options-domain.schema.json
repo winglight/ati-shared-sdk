@@ -503,10 +503,7 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": [
-              "SPY",
-              "QQQ"
-            ]
+            "pattern": "^[A-Z][A-Z0-9.]{0,9}$"
           },
           "minItems": 1,
           "maxItems": 2
@@ -999,10 +996,7 @@
         },
         "underlying": {
           "type": "string",
-          "enum": [
-            "SPY",
-            "QQQ"
-          ]
+          "pattern": "^[A-Z][A-Z0-9.]{0,9}$"
         },
         "legs": {
           "type": "array",
@@ -2761,10 +2755,7 @@
       "properties": {
         "underlying": {
           "type": "string",
-          "enum": [
-            "SPY",
-            "QQQ"
-          ]
+          "pattern": "^[A-Z][A-Z0-9.]{0,9}$"
         },
         "expiry_from": {
           "type": "string",
@@ -3956,10 +3947,7 @@
               "type": "array",
               "items": {
                 "type": "string",
-                "enum": [
-                  "SPY",
-                  "QQQ"
-                ]
+                "pattern": "^[A-Z][A-Z0-9.]{0,9}$"
               },
               "minItems": 1,
               "maxItems": 2

@@ -2,6 +2,7 @@
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext, getcontext
 from functools import lru_cache
 import json
+from .symbols import UnderlyingSymbol
 from typing import Literal
 
 from pydantic import Field, model_validator, model_serializer
@@ -18,7 +19,7 @@ REPORT_UNIT = Decimal("0.000000000001")
 
 
 class ResearchUnderlyingQuote(ValuationModel):
-    underlying: Literal["SPY", "QQQ"]
+    underlying: UnderlyingSymbol
     bid: str
     ask: str
     as_of: str

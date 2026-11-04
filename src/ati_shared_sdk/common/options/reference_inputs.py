@@ -1,6 +1,7 @@
 """Shared, versioned reference documents; qualification is separate from model certification."""
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from .symbols import UnderlyingSymbol
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator, model_serializer
 from .canonical import decimal_string
@@ -88,7 +89,7 @@ class OptionReferenceInput(OptionQueryModel):
     provider_connection_id: str = Field(min_length=1, max_length=191)
     entitlement_scope: str = Field(min_length=1, max_length=128)
     dataset_kind: Literal["DIVIDENDS", "RATES", "TRADING_CALENDAR"]
-    underlying: Literal["SPY", "QQQ"]
+    underlying: UnderlyingSymbol
     source_url: HttpUrl
     source_revision: str = Field(min_length=1, max_length=128)
     checked_at: datetime

@@ -91,7 +91,7 @@ class TemplatePin(OptionModel):
 class OptionSelectionSpec(OptionModel):
     _definition: ClassVar[str | None] = 'OptionSelectionSpec'
     schema_: Literal['option.selection-spec/v1'] = Field(alias='schema')
-    underlying_scope: list[Literal['SPY', 'QQQ']]
+    underlying_scope: list[str]
     structure_generators: list[OptionSelectionSpecStructureGeneratorsItem]
     contract_filters: OptionSelectionSpecContractFilters
     quote_policy: OptionSelectionSpecQuotePolicy
@@ -133,7 +133,7 @@ class OptionSelection(OptionModel):
     candidate_id: str
     snapshot_id: str
     snapshot_hash: str
-    underlying: Literal['SPY', 'QQQ']
+    underlying: str
     legs: list[EconomicLeg]
     structure: Literal['LONG_CALL', 'LONG_PUT', 'CALL_DEBIT_VERTICAL', 'PUT_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL', 'PUT_CREDIT_VERTICAL', 'IRON_CONDOR', 'IRON_BUTTERFLY', 'CALL_BUTTERFLY', 'LONG_STRADDLE', 'LONG_STRANGLE', 'CASH_SECURED_PUT']
     created_at: str
@@ -458,7 +458,7 @@ class VersionAction(OptionModel):
 
 class CreateSnapshot(OptionModel):
     _definition: ClassVar[str | None] = 'CreateSnapshot'
-    underlying: Literal['SPY', 'QQQ']
+    underlying: str
     expiry_from: str
     expiry_to: str
     feed: Literal['OPRA', 'INDICATIVE', 'PROVIDER_NATIVE']
@@ -1054,7 +1054,7 @@ class SelectionParametersDteCalendar(OptionModel):
 
 class OptionExperimentProtocolInputScope(OptionModel):
     _definition: ClassVar[str | None] = None
-    underlyings: list[Literal['SPY', 'QQQ']]
+    underlyings: list[str]
     snapshot_ids: list[str]
     decision_times: list[str]
     fixed_selection_ids: list[str]

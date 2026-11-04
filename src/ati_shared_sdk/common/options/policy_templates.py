@@ -1,4 +1,5 @@
 """Restricted declarative policy templates shared by Studio and Local."""
+from .symbols import UnderlyingSymbol
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .canonical import decimal_string, decimal_value
@@ -31,7 +32,7 @@ EDITABLE["PRICING"] |= set().union(*MODEL_PRICING_EDITABLE.values())
 class PolicyTemplateMetadata(OptionsModel):
     economic_hypothesis: str = Field(min_length=1, max_length=4000)
     falsification_conditions: list[str] = Field(min_length=1, max_length=100)
-    underlying_scope: list[Literal["SPY", "QQQ"]] = Field(min_length=1, max_length=2)
+    underlying_scope: list[UnderlyingSymbol] = Field(min_length=1, max_length=2)
     required_data: list[Literal["CONTRACT_MASTER", "CHAIN_SNAPSHOT", "QUOTE", "GREEKS", "DIVIDENDS", "RATES", "CALENDAR"]] = Field(min_length=1)
     editable_parameters: list[str] = Field(default_factory=list, max_length=30)
 
