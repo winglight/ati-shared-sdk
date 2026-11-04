@@ -228,6 +228,13 @@ class AsyncOrdersClient:
             raise OrdersClientResponseError(502, "Invalid spec exit admission capability")
         return capability
 
+    async def get_order(self, order_id: int) -> Mapping[str, Any]:
+        """Read an existing order through the ordinary redacted detail API."""
+        response = await self._request("GET", f"/orders/{int(order_id)}")
+        if not isinstance(response, Mapping) or not isinstance(response.get("order"), Mapping):
+            raise OrdersClientResponseError(502, "Invalid order detail response")
+        return response["order"]
+
     async def get_order_for_spec_exit(self, order_id: int, expected_scope: Mapping[str, Any]) -> Mapping[str, Any]:
         """Verify expected position scope without placing account data in URLs."""
         response = await self._request("GET", f"/orders/{int(order_id)}", headers={

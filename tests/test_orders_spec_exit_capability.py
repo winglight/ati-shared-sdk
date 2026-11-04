@@ -5,6 +5,25 @@ from ati_shared_sdk.common.strategy_orders_api import AsyncOrdersClient, OrdersC
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['Submitted', 'Rejected', 'Filled', 'Cancelled'])
+async def test_order_detail_reads_retained_state_without_execution_context(status):
+    calls = []
+    def handler(request):
+        if request.url.path == '/healthz':
+            return httpx.Response(200, json={'status': 'ok'})
+        calls.append(request)
+        return httpx.Response(200, json={'order': {'id': 653, 'status': status}})
+    client = AsyncOrdersClient('http://orders', transport=httpx.MockTransport(handler))
+    try:
+        assert await client.get_order(653) == {'id': 653, 'status': status}
+        assert len(calls) == 1 and calls[0].method == 'GET'
+        assert calls[0].url.path == '/orders/653'
+        assert 'X-Spec-Exit-Scope' not in calls[0].headers
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('supported', [True, False])
 async def test_spec_exit_capability_is_read_only_and_preserves_supported_false(supported):
     calls = []
