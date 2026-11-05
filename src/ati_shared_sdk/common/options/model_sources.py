@@ -50,7 +50,10 @@ def request_for(context, contract, as_of, policy, budget, quantity, *, research_
     require(len(sessions) == 1 and not sessions[0]["closed"] and sessions[0]["option_last_trade_at"] is not None,
         "MODEL_CALENDAR_MISSING", "Frozen calendar must include the contract expiry session")
     last_trade = sessions[0]["option_last_trade_at"]
-    require(origin < utc_datetime(last_trade) <= utc_datetime(calendar["valid_to"]), "MODEL_CALENDAR_MISSING", "Expiry session is outside calendar coverage")
+    require(utc_datetime(calendar['valid_from']) <= utc_datetime(last_trade) <= utc_datetime(calendar['valid_to']),
+        "MODEL_CALENDAR_MISSING", "Expiry session is outside calendar coverage")
+    require(origin < utc_datetime(last_trade), 'CONTRACT_EXPIRED',
+        'The contract expiry session has ended; select a later expiry for current valuation.')
     require(rates["compounding"] == "CONTINUOUS" and rates["day_count"] == "ACT_365F" and
         utc_datetime(rates["rate_as_of"]) <= origin, "RATE_INPUT_UNQUALIFIED", "Qualified continuous ACT/365 rates are required")
     require(bool(rates["rate_points"]) and rates["rate_points"][-1]["tenor_seconds"] >= (utc_datetime(last_trade)-origin).total_seconds(),
