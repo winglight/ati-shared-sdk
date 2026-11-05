@@ -17,7 +17,10 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    values = macd_series(numeric_series(inputs["source"]), int(parameters["fastLength"]), int(parameters["slowLength"]), int(parameters["signalLength"]))
+    values = macd_series(
+        numeric_series(inputs["source"]), int(parameters["fastLength"]), int(parameters["slowLength"]),
+        int(parameters["signalLength"]), state=context.replay_state,
+    )
     return dict(zip(("line", "signal", "histogram"), values, strict=True))
 
 

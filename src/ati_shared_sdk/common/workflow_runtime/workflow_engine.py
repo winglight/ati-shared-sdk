@@ -5327,11 +5327,51 @@ class StrategyStudioWorkflowEngine:
             },
         }
 
+    @staticmethod
+    def _cascaded_asof_primary_fields(node, workflow):
+        """Keep explicitly wired primary fields through a projected intermediate join.
+
+        In the state -> ASOF -> computation -> ASOF shape, outputFeatures still
+        selects context features. A downstream source ref or the root join's
+        output contract can also require existing columns from the primary leg.
+        The context never acquires permission to overwrite these columns.
+        """
+        if not node.config.get("outputFeatures"):
+            return frozenset()
+        nodes = {item.node_id: item for item in workflow.nodes if item.enabled}
+        def links(node_id, *, outgoing):
+            return [edge for edge in workflow.edges if edge.from_node_id in nodes and edge.to_node_id in nodes
+                    and (edge.from_node_id if outgoing else edge.to_node_id) == node_id]
+        primary = [edge for edge in links(node.node_id, outgoing=False) if edge.to_input_key == "primary"]
+        consumers = links(node.node_id, outgoing=True)
+        if (len(primary) != 1 or primary[0].when is not None
+                or nodes[primary[0].from_node_id].type != "feature.state_machine" or len(consumers) != 1):
+            return frozenset()
+        edge = consumers[0]
+        transform = nodes[edge.to_node_id]
+        if (transform.type != "feature.computation_transform" or edge.to_input_key != "features"
+                or edge.from_path != "$" or edge.when is not None or len(links(transform.node_id, outgoing=False)) != 1):
+            return frozenset()
+        targets = links(transform.node_id, outgoing=True)
+        if len(targets) != 1:
+            return frozenset()
+        edge = targets[0]
+        final = nodes[edge.to_node_id]
+        if (final.type != "feature.asof_join" or edge.to_input_key != "contextFeatures"
+                or edge.from_path != "$" or edge.when is not None or final.config.get("prefixByTimeframe", True)):
+            return frozenset()
+        refs = {source["ref"].removeprefix("source.")
+                for computation in transform.config.get("computations", [])
+                for source in (computation.get("inputs") or {}).values()
+                if isinstance(source, Mapping) and isinstance(source.get("ref"), str)
+                and source["ref"].startswith("source.")}
+        return frozenset(refs | set(final.config.get("outputFeatures") or []))
+
     async def _execute_feature_asof_join(
         self,
         node: StrategyStudioWorkflowNode,
         inputs: dict[str, Any],
-        _: WorkflowExecutionContext,
+        ctx: WorkflowExecutionContext,
     ) -> dict[str, Any]:
         primary = inputs.get("primary")
         primary_rows = self._extract_feature_rows(primary)
@@ -5342,7 +5382,9 @@ class StrategyStudioWorkflowEngine:
         context_rows = [self._extract_feature_rows(item) for item in raw_contexts]
         if not primary_rows or not context_rows:
             raise RuntimeError("feature.asof_join requires primary and context feature frames.")
-        joined = causal_asof_join(primary_rows, context_rows, config=node.config)
+        required = self._cascaded_asof_primary_fields(node, ctx.workflow)
+        joined = causal_asof_join(primary_rows, context_rows, config=node.config,
+                                  required_primary_fields=required)
         latest = dict(joined[-1]) if joined else {}
         bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
         return {

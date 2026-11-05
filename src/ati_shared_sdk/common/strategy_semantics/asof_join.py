@@ -81,6 +81,7 @@ def causal_asof_join(
     context_frames: Sequence[Sequence[Mapping[str, Any]]],
     *,
     config: Mapping[str, Any],
+    required_primary_fields: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     if config.get("version") != ASOF_JOIN_VERSION:
         raise FeatureFrameError("Unsupported ASOF version.", code="asof_version_unsupported", path="config.version")
@@ -145,7 +146,7 @@ def causal_asof_join(
             {
                 field: value
                 for field, value in left.items()
-                if field in _ROW_CONTRACT_FIELDS or field in output_features
+                if field in _ROW_CONTRACT_FIELDS or field in output_features or field in required_primary_fields
             }
             if output_features is not None
             else dict(left)

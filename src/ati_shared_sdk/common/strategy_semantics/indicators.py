@@ -155,15 +155,16 @@ def linear_regression_series(
 
 
 def macd_series(
-    values: Sequence[float | None], fast_length: int, slow_length: int, signal_length: int
+    values: Sequence[float | None], fast_length: int, slow_length: int, signal_length: int,
+    *, state: dict[str, Any] | None = None,
 ) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    fast = ema_series(values, fast_length)
-    slow = ema_series(values, slow_length)
+    fast = ema_series(values, fast_length, state=state.setdefault("fast", {}) if state is not None else None)
+    slow = ema_series(values, slow_length, state=state.setdefault("slow", {}) if state is not None else None)
     macd = [
         None if fast_value is None or slow_value is None else fast_value - slow_value
         for fast_value, slow_value in zip(fast, slow, strict=False)
     ]
-    signal = ema_series(macd, signal_length)
+    signal = ema_series(macd, signal_length, state=state.setdefault("signal", {}) if state is not None else None)
     histogram = [
         None if macd_value is None or signal_value is None else macd_value - signal_value
         for macd_value, signal_value in zip(macd, signal, strict=False)
