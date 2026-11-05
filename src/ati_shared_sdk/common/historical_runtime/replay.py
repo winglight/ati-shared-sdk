@@ -815,6 +815,7 @@ async def replay_history_batch(
             equity_peak=equity_peak,
             account_rule_state=account_rule_state,
         )
+        session.stateful_workflow = getattr(state, "stateful_history_prefix", None)
     else:
         cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
         position, pending_order = session.position, session.pending_order
