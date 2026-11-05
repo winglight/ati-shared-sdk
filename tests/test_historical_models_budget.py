@@ -20,7 +20,11 @@ def test_execution_schema_names_aliases_defaults_and_validation_are_unchanged():
     assert models.HistoricalFillModel is models.StudioBacktestFillModel
     assert models.HistoricalSlippageModel is models.StudioBacktestSlippageModel
     schema = models.HistoricalExecutionConfig.model_json_schema()
-    # The sole schema addition is a strict optional owned-research policy;
+    # Explicit opt-in geometry adds a strict type; legacy defaults stay unchanged.
+    geometry = schema["properties"].pop("strategyEntryGeometry")
+    assert geometry["default"] is None
+    assert schema["$defs"].pop("StrategyEntryGeometry")["additionalProperties"] is False
+    # The original schema addition is a strict optional owned-research policy;
     # absent policy must retain every legacy field/default and serialized byte.
     added = schema["properties"].pop("researchObservedBarPolicy")
     assert added["default"] is None

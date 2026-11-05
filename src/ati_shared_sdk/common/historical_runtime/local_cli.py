@@ -60,7 +60,7 @@ def validate(workflow, execution, instrument, symbol, timeframe):
     if not required <= set(execution):
         raise ValueError('explicit_execution_cost_quantity_and_fill_required')
     allowed = required | {'currency','commissionPerContract','researchQuantity','allowPyramiding','maxHoldingBars',
-                          'hardLimits','intradayFlatPolicy','strategyEntryPriceBounds','strategyEntryCountLimit','strategySessionClose',
+                          'hardLimits','intradayFlatPolicy','strategyEntryPriceBounds','strategyEntryGeometry','strategyEntryCountLimit','strategySessionClose',
                           'strategyNextOpenSchedule'}
     if set(execution) - allowed:
         raise ValueError('unsupported_execution_field')
@@ -108,7 +108,10 @@ def validate(workflow, execution, instrument, symbol, timeframe):
         for rule in rules:
             if rule.get('enabled') is not False and (rule.get('action','block') != 'block' or scope not in SUPPORTED_RUNTIME_RISK_RULE_SCOPES.get(rule.get('type'),frozenset()) or not RUNTIME_RISK_CONTEXT_REQUIREMENTS.get(rule.get('type'),frozenset({'unknown'})).issubset(_PREPARED_RISK_CONTEXT)):
                 raise ValueError('unsupported_local_risk_context')
-    resolve_historical_exit(model)
+    effective_ee = resolve_historical_exit(model)
+    if validated_execution.strategyEntryGeometry is not None:
+        from ati_shared_sdk.common.strategy_execution import validate_strategy_entry_geometry_ee
+        validate_strategy_entry_geometry_ee(effective_ee)
     if any(issue.severity=='error' for issue in StrategyStudioWorkflowEngine().validate(model)):
         raise ValueError('invalid_workflow')
     return model

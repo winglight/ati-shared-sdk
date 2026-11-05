@@ -8,6 +8,7 @@ through consecutive batches. No task-detail persistence belongs here.
 from __future__ import annotations
 import asyncio
 import contextlib
+from copy import deepcopy
 import time
 from datetime import UTC, datetime
 from typing import Any, Mapping
@@ -36,6 +37,7 @@ from .feature_observation import persist_feature_observation
 from .state import _OpenPosition, _ReplaySession
 from .ee_context_copy import clone_ee_context
 from .contracts import HistoricalReplayPolicies
+from .entry_geometry import entry_geometry_rejection
 from .execution_feedback import bind_execution_feedback
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
 from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
@@ -196,6 +198,9 @@ def _advance_lot_open(
                 bar,
                 bar_index=session.processed_bars + index,
                 risk_decisions=pending_risk,
+                pre_fill_check=(lambda pending, observed: entry_geometry_rejection(
+                    self, request.execution, pending, observed, ee_spec, symbol=request.symbols[0]
+                )) if getattr(request.execution, "strategyEntryGeometry", None) is not None else None,
                 entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
             )
             if (
@@ -261,10 +266,20 @@ def _advance_lot_open(
                         cash=cash, point_value=point_value,
                     )
             if pending_order.state != "PENDING_ORDER":
+                if (lifecycle_event is not None
+                        and lifecycle_event.reason.startswith("strategy_entry_geometry_")):
+                    projection = getattr(self, "orders_by_source", {}).get(pending_order.signal.get("sourceSignalKey"))
+                    if projection is not None:
+                        projection["historicalExecution"] = {
+                            "state": "REJECTED", "reason": lifecycle_event.reason,
+                            "entryGeometry": lifecycle_event.trace,
+                        }
                 emit_trace('ORDER_TERMINAL', timestamp=current_time,
                     source_key=trace_source_key(pending_order.signal), orderId=pending_order.order_id,
                     lifecycleState=pending_order.state, appliedEntry=applied_entry,
-                    reason=(lifecycle_event.reason if lifecycle_event is not None else None))
+                    reason=(lifecycle_event.reason if lifecycle_event is not None else None),
+                    **({"entryGeometry": lifecycle_event.trace} if lifecycle_event is not None
+                       and lifecycle_event.reason.startswith("strategy_entry_geometry_") else {}))
                 session.filled_entry_budget.release(pending_order.order_id)
                 if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
                     observer.pending_terminal(pending_order, current_time)
@@ -605,7 +620,7 @@ async def _advance_entry(
             # Freeze a valid ref before the entry intent is created.
             execution_feedback_ref_from_signal(signal)
         pending_order, _ = create_pending_entry_order(
-            signal,
+            deepcopy(signal) if getattr(request.execution, "strategyEntryGeometry", None) is not None else signal,
             order_spec=entry_order_spec,
             bar_index=session.processed_bars + index,
             timestamp=current_time,

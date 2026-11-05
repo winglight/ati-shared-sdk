@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -135,6 +135,7 @@ def advance_pending_entry_order(
     *,
     bar_index: int,
     risk_decisions: Sequence[Mapping[str, Any]] = (),
+    pre_fill_check: Callable[[PendingEntryOrder, Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
     entry_price_bounds: StrategyEntryPriceBounds | None = None,
 ) -> tuple[PendingEntryOrder, OrderLifecycleEvent | None]:
     timestamp = _timestamp(bar.get("timestamp") or bar.get("end"))
@@ -179,6 +180,12 @@ def advance_pending_entry_order(
     if (pending.max_age_bars is not None and age_bars >= pending.max_age_bars) or (pending.max_age_seconds is not None and age_seconds >= pending.max_age_seconds):
         pending.state = "EXPIRED"
         return pending, _event(pending, timestamp, "order.pending.expired", "EXPIRED", "pending_order_ttl_expired", trace={"ageBars": age_bars, "ageSeconds": age_seconds})
+    if pre_fill_check is not None:
+        rejection = pre_fill_check(pending, bar)
+        if rejection is not None:
+            pending.state = "REJECTED"
+            return pending, _event(pending, timestamp, "order.entry.rejected", "REJECTED",
+                str(rejection["reason"]), trace=dict(rejection.get("trace") or {}))
     if entry_price_bounds is not None:
         # Source signal references are frozen with the pending order. Raw open
         # is tested once; adverse slippage/structural SL remain owned by replay.
@@ -195,7 +202,7 @@ def advance_pending_entry_order(
                 "minimumPrice": lower, "maximumPrice": upper, "priceBasis": "raw_next_open"})
     fill_price: float | None = None
     if pending.order_type == "MKT":
-        fill_price = float(bar["open"]) if entry_price_bounds is not None else _number(bar.get("open") or bar.get("close"))
+        fill_price = float(bar["open"]) if entry_price_bounds is not None or pre_fill_check is not None else _number(bar.get("open") or bar.get("close"))
     elif pending.limit_price is not None:
         low, high = _number(bar.get("low")), _number(bar.get("high"))
         if pending.side == "BUY" and low is not None and low <= pending.limit_price:
