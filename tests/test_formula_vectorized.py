@@ -44,6 +44,23 @@ def _assert_parity(expression: str, series: dict[str, Any], count: int | None = 
     return actual
 
 
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("close != null and close > 0", [False, False, True]),
+    ("null == close", [True, False, False]),
+    ("close == None", [True, False, False]),
+    ("close != open", [False, False, True]),
+    ("null < close", [False, False, False]),
+    ("close != null != open", [False, False, False]),
+])
+def test_explicit_null_tests_preserve_missing_comparison_policy(expression, expected):
+    series = {"close": [None, 0, 3], "open": [None, None, 2]}
+    assert _assert_parity(expression, series) == expected
+
+
+def test_bound_null_feature_remains_an_ordinary_operand():
+    assert _assert_parity("close != null", {"close": [3, 3], "null": [None, 2]}) == [False, True]
+
+
 @pytest.fixture
 def numeric_series() -> dict[str, list[Any]]:
     rng = random.Random(20261014)

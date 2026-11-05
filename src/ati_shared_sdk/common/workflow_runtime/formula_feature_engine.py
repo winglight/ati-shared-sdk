@@ -444,6 +444,11 @@ def _history_offset(node: ast.AST) -> int | None:
     return None
 
 
+def _is_null_literal(node: ast.AST, *, null_bound: bool) -> bool:
+    return (isinstance(node, ast.Constant) and node.value is None
+            or isinstance(node, ast.Name) and node.id == "null" and not null_bound)
+
+
 def _source_name(node: ast.AST) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
@@ -1049,19 +1054,27 @@ def evaluate_formula_expression(
             return all(bool(item) for item in operands) if isinstance(node.op, ast.And) else any(bool(item) for item in operands)
         if isinstance(node, ast.Compare):
             left = evaluate(node.left, at_index)
+            null_bound = "null" in values or (series is not None and "null" in series)
             for operator, comparator in zip(node.ops, node.comparators, strict=False):
                 right = evaluate(comparator, at_index)
                 if left is None or right is None:
-                    return False
-                comparisons = {
-                    ast.Lt: lambda: left < right,
-                    ast.LtE: lambda: left <= right,
-                    ast.Gt: lambda: left > right,
-                    ast.GtE: lambda: left >= right,
-                    ast.Eq: lambda: left == right,
-                    ast.NotEq: lambda: left != right,
-                }
-                matched = comparisons[type(operator)]()
+                    # An explicit null literal is a presence test. Missing
+                    # operands in ordinary comparisons still reject the row.
+                    if (len(node.ops) != 1 or not isinstance(operator, (ast.Eq, ast.NotEq))
+                        or not (_is_null_literal(node.left, null_bound=null_bound)
+                                or _is_null_literal(comparator, null_bound=null_bound))):
+                        return False
+                    matched = (left is right) == isinstance(operator, ast.Eq)
+                else:
+                    comparisons = {
+                        ast.Lt: lambda: left < right,
+                        ast.LtE: lambda: left <= right,
+                        ast.Gt: lambda: left > right,
+                        ast.GtE: lambda: left >= right,
+                        ast.Eq: lambda: left == right,
+                        ast.NotEq: lambda: left != right,
+                    }
+                    matched = comparisons[type(operator)]()
                 if not matched:
                     return False
                 left = right

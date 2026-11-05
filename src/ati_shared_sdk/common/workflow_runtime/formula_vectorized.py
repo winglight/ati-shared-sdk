@@ -72,6 +72,7 @@ def _comparison_ufunc(operation: Callable[[Any, Any], Any]) -> Any:
 
 _BINARY_UFUNCS = {kind: _binary_ufunc(op) for kind, op in _BINARY_OPERATORS.items()}
 _COMPARISON_UFUNCS = {kind: _comparison_ufunc(op) for kind, op in _COMPARISON_OPERATORS.items()}
+_IS_NULL_UFUNC = np.frompyfunc(lambda value: value is None, 1, 1)
 _NOT_UFUNC = np.frompyfunc(lambda value: not bool(value), 1, 1)
 _NEGATIVE_UFUNC = np.frompyfunc(lambda value: None if value is None else -value, 1, 1)
 
@@ -223,7 +224,7 @@ def try_evaluate_formula_vectorized(
     scalar caller then retains its established exception and row ordering.
     """
     # Import lazily: formula_feature_engine can import this fast path safely.
-    from .formula_feature_engine import _RAW_BAR_FIELDS, _history_offset, _source_name
+    from .formula_feature_engine import _RAW_BAR_FIELDS, _history_offset, _is_null_literal, _source_name
 
     if not isinstance(tree, ast.Expression) or type(row_count) is not int or row_count < 0:
         return None
@@ -354,11 +355,18 @@ def try_evaluate_formula_vectorized(
             result = np.ones(len(positions), dtype=bool)
             active = np.arange(len(positions))
             left = evaluate(node.left, positions, offset)
+            null_bound = "null" in series
             for op, comparator in zip(node.ops, node.comparators, strict=True):
                 if not len(active):
                     break
                 right = evaluate(comparator, positions[active], offset)
-                matched = _COMPARISON_UFUNCS[type(op)](left, right).astype(bool)
+                presence_test = len(node.ops) == 1 and isinstance(op, (ast.Eq, ast.NotEq))
+                if presence_test and _is_null_literal(comparator, null_bound=null_bound):
+                    matched = _IS_NULL_UFUNC(left).astype(bool) == isinstance(op, ast.Eq)
+                elif presence_test and _is_null_literal(node.left, null_bound=null_bound):
+                    matched = _IS_NULL_UFUNC(right).astype(bool) == isinstance(op, ast.Eq)
+                else:
+                    matched = _COMPARISON_UFUNCS[type(op)](left, right).astype(bool)
                 result[active] = matched
                 active = active[matched]
                 left = right[matched]
