@@ -10,7 +10,7 @@ import math
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 from zoneinfo import ZoneInfo
-from ati_shared_sdk.common.strategy_execution import StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
+from ati_shared_sdk.common.strategy_execution import StrategyEntryGeometry, StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenSchedule
 from .entry_capacity import HistoricalEntryCapacitySpec
@@ -53,6 +53,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     dailyExecutionClock: DailyExecutionClockConfig | None = None
     researchObservedBarPolicy: ResearchObservedBarPolicy | None = None
+    strategyEntryGeometry: StrategyEntryGeometry | None = None
     strategyEntryPriceBounds: StrategyEntryPriceBounds | None = None
     strategySessionClose: StrategySessionClose | None = None
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
@@ -62,7 +63,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
+        for key in ("strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -101,6 +102,8 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.strategyEntryGeometry is not None and self.fill_model.type != "next_bar_open":
+            raise ValueError("strategy entry geometry requires next_bar_open")
         if self.dailyExecutionClock is not None and self.fill_model.type != "next_bar_open":
             raise ValueError("daily execution clock requires next_bar_open")
         if self.entryCapacitySpec is not None:

@@ -14,6 +14,68 @@ from datetime import datetime, UTC
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
 
+class StrategyEntryGeometry(BaseModel):
+    """Opt-in source geometry; never an account Risk or live execution rule."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schemaVersion: Literal["strategy-entry-geometry.v1"]
+    invalidGeometryPolicy: Literal["skip_before_fill"]
+
+
+def validate_strategy_entry_geometry_ee(spec):
+    """Validate effective ExitEngineSpec or canonical source EE (model/dict).
+
+    Return the unique supported stop/target rules. No alternative active
+    protection/state rule may change this geometry. Validate at save/freeze and
+    again before fill; source validation never substitutes for native projection.
+    """
+    from .risk_ee_spec import resolve_ee_rule_semantic
+
+    def get(obj, name, default=None):
+        return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
+
+    if get(spec, "enabled", True) is not True:
+        raise ValueError("strategy_entry_geometry_disabled_ee")
+    strategy = get(spec, "strategy_ee_spec", get(spec, "strategyEESpec"))
+    if strategy is not None:
+        layers = get(strategy, "layers")
+        all_rules = [(layer, rule) for layer in ("risk", "profit", "state")
+                     for rule in get(layers, layer, [])]
+    else:
+        all_rules = [(get(rule, "layer"), rule) for rule in get(spec, "rules", [])]
+    rules = [(layer, rule) for layer, rule in all_rules if get(rule, "enabled", True)]
+
+    def params(rule):
+        return get(rule, "params", get(rule, "trigger_params", get(rule, "triggerParams", {})))
+
+    def semantic(rule):
+        return get(rule, "semantic") or resolve_ee_rule_semantic(get(rule, "type"), params(rule))
+
+    stop = [rule for layer, rule in rules if layer == "risk" and semantic(rule) == "hard_stop.reference_price"]
+    target = [rule for layer, rule in rules if layer == "profit" and semantic(rule) == "take_profit.reference_price"]
+    if len(stop) != 1 or len(target) != 1:
+        raise ValueError("strategy_entry_geometry_requires_unique_reference_rules")
+    if len(rules) != 2:
+        raise ValueError("strategy_entry_geometry_competing_rules")
+    first_stop = next(rule for layer, rule in all_rules
+                      if layer == "risk" and semantic(rule) == "hard_stop.reference_price")
+    if first_stop is not stop[0]:
+        raise ValueError("strategy_entry_geometry_conflicting_stop_reference")
+    for rule, default in ((stop[0], "structureExtreme"), (target[0], None)):
+        values = params(rule)
+        name = get(values, "reference", default)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("strategy_entry_geometry_invalid_reference_name")
+    values = params(stop[0])
+    offset, tick = get(values, "offsetTicks", 0), get(values, "tickSize", 0)
+    try:
+        valid = all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in (offset, tick))
+    except OverflowError:
+        valid = False
+    if not valid or (offset > 0 and tick <= 0):
+        raise ValueError("strategy_entry_geometry_invalid_stop_offset")
+    return stop[0], target[0]
+
+
 class StrategyEntryPriceBounds(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     schemaVersion: Literal["strategy-entry-price-bounds.v1"]
