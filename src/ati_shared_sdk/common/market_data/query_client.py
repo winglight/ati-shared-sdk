@@ -26,6 +26,7 @@ import httpx
 from ati_shared_sdk.common.market_data.historical_bar_model import HISTORICAL_MODEL_FIELDS, HISTORICAL_OBSERVED_FIELDS, is_historical_bar_model, normalize_historical_bar_model
 from ati_shared_sdk.common.market_data.http_client import shared_async_client
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_REGIME_SOURCE_FIELDS, BAR_TIMING_FIELDS
+from ati_shared_sdk.common.market_data.read_semantics import BAR_REVISION_FIELDS, DATABENTO_INTRADAY_CLOCK_FIELD, DATABENTO_INTRADAY_CLOCK_TIMEFRAMES
 from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY, canonical_bar_coverage_policy, slice_bar_coverage, validate_source_bar_coverage
 from ati_shared_sdk.common.market_data.source_identity import canonical_source_identity, source_identity_from_coverage
 from ati_shared_sdk.redis_client.manager import RedisClientManager
@@ -945,6 +946,9 @@ class StudioMarketDataQueryClient:
             "maxRows": self._max_rows, "maxBytes": self._max_bytes,
             "requireCompleteCoverage": require_complete_coverage,
         }
+        if (not is_historical_bar_model(model)
+                and any(timeframe in DATABENTO_INTRADAY_CLOCK_TIMEFRAMES for _, timeframe in datasets)):
+            payload["fields"].extend((DATABENTO_INTRADAY_CLOCK_FIELD, *BAR_REVISION_FIELDS))
         if daily_clock_owner_ref is not None:
             from ati_shared_sdk.common.market_data.daily_clock_transport import DAILY_CLOCK_FIELDS
             if (len(datasets) != 1 or datasets[0][1] != "1d" or adjustment_view != "raw"

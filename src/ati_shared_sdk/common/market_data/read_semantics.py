@@ -33,6 +33,13 @@ BAR_CONTEXT_SOURCE_FIELDS = ("sourceContextSemantics",)
 MNQ_HOURLY_SOURCE_SEMANTICS = "databento_glbx_ohlcv_1h.utc_hour.v1"
 MNQ_DAILY_SOURCE_SEMANTICS = "databento_glbx_ohlcv_1m.chicago_group.v1"
 
+# Optional archived intraday projection. The requested field gives new pages a
+# distinct identity while existing v2 references keep their original meaning.
+DATABENTO_INTRADAY_CLOCK_FIELD = "databentoIntradayClock"
+DATABENTO_INTRADAY_CLOCK_VERSION = "databento_glbx_ohlcv_1m.utc_floor.v1"
+DATABENTO_INTRADAY_CLOCK_TIMEFRAMES = frozenset({"5m", "15m"})
+BAR_REVISION_FIELDS = ("revisionAvailableAt", "revision_available_at")
+
 
 # Explicit opt-in. This marker is a physical producer field, never derived from
 # request configuration. Its presence in fields separates prepared query caches.
