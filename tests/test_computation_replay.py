@@ -129,3 +129,30 @@ def test_fixed_rolling_windows_and_lags_match_full_prefix(version):
         actual.extend(result.feature_rows[-(end-start):])
         assert len(state['previous_rows']) <= 20
     assert tuple(actual) == expected
+
+
+def test_macd_and_lagged_crossovers_preserve_full_prefix_results():
+    macd = deepcopy(INDICATOR_REGISTRY.resolve("macd", "1.0.0").definition.default_instance())
+    cross = {
+        "id": "cross", "kind": "formula",
+        "implementation": {"name": "feature_formula", "version": "2.0.0"},
+        "inputs": {"line": {"type": "series", "ref": "feature.macd"},
+                   "signal": {"type": "series", "ref": "feature.macdSignal"}},
+        "parameters": {"language": "feature_formula.v2",
+                       "expression": "input.line > input.signal and input.line[-1] <= input.signal[-1]"},
+        "condition": {"type": "always"}, "outputs": {"value": "crossed"},
+    }
+    cfg = {"version": "indicator_pack.v3", "computations": [macd, cross]}
+    plan = ComputationCompiler().compile(cfg)
+    assert supports_computation_replay(plan)
+    data = rows()
+    executor = ComputationExecutor()
+    variables = {"symbol": "TEST", "timeframe": "1m"}
+    expected = executor.execute(plan, data, variables=variables, node_config=cfg).feature_rows
+    state, actual = {}, []
+    for left, right in ((0, 1), (1, 30), (30, 155), (155, 156), (156, 220), (220, len(data))):
+        output = executor.execute(plan, data[left:right], variables=variables, node_config=cfg, replay_state=state)
+        actual.extend(output.feature_rows[-(right-left):])
+    assert tuple(actual) == expected
+    assert any(row["crossed"] is True for row in actual)
+    assert len(state["previous_rows"]) == 1
