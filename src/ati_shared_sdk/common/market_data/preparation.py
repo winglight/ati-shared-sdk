@@ -23,7 +23,9 @@ from ati_shared_sdk.common.market_data.historical_bar_model import historical_mo
 from ati_shared_sdk.common.market_data.query_client import StudioMarketDataQueryClient
 from ati_shared_sdk.common.market_data.preparation_progress import PreparationProgress, observe_preparation, preparation_step, notify_preparation
 from ati_shared_sdk.common.market_data.history_execution import HISTORY_EXECUTION_VERSION, execution_start, first_ready_history_index
-from ati_shared_sdk.common.market_data.session_calendar import calendar_session_window
+from ati_shared_sdk.common.market_data.session_calendar import (
+    CALENDAR_CATALOG_FIELDS, FROZEN_CALENDAR_CATALOG_IDENTITIES, calendar_session_window,
+)
 from ati_shared_sdk.common.market_data.source_identity_policy import request_source_identity_policy, record_source_observation
 
 
@@ -827,7 +829,7 @@ class HistoricalMarketDataPipeline:
             windows, evidence = [], []
             frozen = getattr(request.execution, "noOvernightSessionProfile", None)
             frozen_rows = getattr(request.execution, "noOvernightSessionWindows", None)
-            frozen_coverage = {}
+            frozen_coverage, original_catalog = {}, {}
             allow_missing_bars = _request_allows_missing_bars(request)
             if frozen is not None:
                 if not isinstance(frozen, Mapping) or frozen.get("session") != no_overnight_session:
@@ -865,21 +867,27 @@ class HistoricalMarketDataPipeline:
                         original = frozen_coverage.get(dataset_key)
                         identity_changed = not isinstance(original, Mapping) or any(original.get(field) != row.get(field)
                                 for field in ("datasetVersion", "manifestHash", *_CALENDAR_SOURCE_IDENTITY_FIELDS))
-                        if identity_changed:
-                            if source_policy is None:
-                                raise ValueError(f"no_overnight_frozen_source_identity_mismatch: {dataset_key}")
-                            # Changed source metadata is not changed causal session
-                            # timing. The actual windows below still must match.
+                        if identity_changed and source_policy is not None:
                             record_source_observation(request, manifest,
                                 warning='FROZEN_CALENDAR_SOURCE_METADATA_CHANGED')
+                        if isinstance(original, Mapping) and any(
+                            original.get(field) != row.get(field) for field, _ in CALENDAR_CATALOG_FIELDS
+                        ):
+                            # Preserve the original command identity separately.
+                            # The replay profile below always records actual data.
+                            recorded = {field: original[field] for field, _ in CALENDAR_CATALOG_FIELDS}
+                            original_end = _research_window_timestamp(original["window"]["endTime"])
+                            prepared_end = _research_window_timestamp(row["window"]["endTime"])
+                            if original_end == request.end_time and prepared_end == original_end + timedelta(microseconds=1):
+                                recorded["coverageEndTime"] = original["window"]["endTime"]
+                            original_catalog[dataset_key] = recorded
                         original_windows = {item.get("date"): item for item in (frozen_rows or [])
                                             if isinstance(item, Mapping) and item.get("symbol") == symbol}
                         for current in rows:
                             previous = original_windows.get(current["date"], {})
                             if not previous or calendar_session_window(previous) != calendar_session_window(current):
                                 raise ValueError(f"no_overnight_frozen_calendar_mismatch: {dataset_key}")
-                    for field, source_field in (("datasetVersion", "sourceDatasetVersions"),
-                                                ("manifestHash", "sourceManifestHashes")):
+                    for field, source_field in CALENDAR_CATALOG_FIELDS:
                         if (manifest.get(source_field) or {}).get(dataset_key) != row[field]:
                             raise ValueError(f"no_overnight_calendar_source_identity_mismatch: {dataset_key}:{field}")
                 windows.extend(rows)
@@ -896,6 +904,8 @@ class HistoricalMarketDataPipeline:
             _set_study_simulation_sessions(request)
             # Proof belongs to this request, not the shared preparation task.
             manifest = dict(manifest)
+            if original_catalog:
+                manifest[FROZEN_CALENDAR_CATALOG_IDENTITIES] = original_catalog
             manifest["noOvernightSessionCalendarHash"] = _no_overnight_calendar_hash(request.execution)
         from ati_shared_sdk.common.market_data.observed_bar_sessions import bind_prepared as bind_observed_days
         manifest = await bind_observed_days(request, manifest, self._cache_reader,

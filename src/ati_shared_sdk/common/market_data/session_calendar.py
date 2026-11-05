@@ -7,6 +7,51 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, StrictBool
 from ati_shared_sdk.common.market_data.research_coverage import slice_bar_coverage, timeframe_step
 
+FROZEN_CALENDAR_CATALOG_IDENTITIES = "frozenCalendarCatalogIdentities"
+CALENDAR_CATALOG_FIELDS = (
+    ("datasetVersion", "sourceDatasetVersions"),
+    ("manifestHash", "sourceManifestHashes"),
+)
+
+
+def original_calendar_catalog_identity(profile: Mapping[str, Any], manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Restore only the admission identity. Execution consumes current evidence."""
+    original = manifest.get(FROZEN_CALENDAR_CATALOG_IDENTITIES)
+    if original is None:
+        return profile
+    if not isinstance(original, Mapping) or not original:
+        raise ValueError("no_overnight_calendar_original_catalog_invalid")
+    coverage, seen = [], set()
+    for row in profile["coverage"]:
+        key = row["datasetKey"]
+        if key not in original:
+            coverage.append(row)
+            continue
+        frozen = original[key]
+        source_fields = {field for field, _ in CALENDAR_CATALOG_FIELDS}
+        if (key in seen or not isinstance(frozen, Mapping)
+                or set(frozen) - {"coverageEndTime"} != source_fields
+                or any(not isinstance(frozen[field], str) or not frozen[field]
+                       or row[field] != (manifest.get(source) or {}).get(key)
+                       for field, source in CALENDAR_CATALOG_FIELDS)
+                or all(row[field] == frozen[field] for field, _ in CALENDAR_CATALOG_FIELDS)):
+            raise ValueError("no_overnight_calendar_original_catalog_invalid")
+        seen.add(key)
+        original_row = {**row, **{field: frozen[field] for field in source_fields}}
+        if "coverageEndTime" in frozen:
+            end = _stamp(frozen["coverageEndTime"])
+            if (end != _stamp(profile["window"]["endTime"])
+                    or datetime.fromisoformat(_stamp(row["window"]["endTime"]))
+                    != datetime.fromisoformat(end) + timedelta(microseconds=1)
+                    or (manifest.get("datasetEndExclusive") or {}).get(key)
+                    or key in (manifest.get("registeredEmptyTailProofs") or {})):
+                raise ValueError("no_overnight_calendar_original_catalog_invalid")
+            original_row["window"] = {**row["window"], "endTime": end}
+        coverage.append(original_row)
+    if seen != set(original):
+        raise ValueError("no_overnight_calendar_original_catalog_invalid")
+    return {**profile, "coverage": coverage}
+
 
 def is_fully_missing_session(coverage: Mapping[str, Any], session: Mapping[str, Any]) -> bool:
     """Recognize an entire empty intraday session, never a clipped/partial gap.
