@@ -1679,9 +1679,10 @@ def _validate_research_data_manifest(
 async def resolve_native_bar_coverage(request: Any, query_client: Any, *, datasets: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
     """Certify ordinary runs from actual bars; never infer a session or denominator."""
     from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY
-    session = getattr(getattr(request, "execution", None), "marketSession", None)
-    if session not in {"RTH", "ETH"}:
-        raise ValueError("native_bar_coverage_unknown: execution.marketSession is missing")
+    try:
+        session = no_overnight_market_session(request)
+    except ValueError as exc:
+        raise ValueError("native_bar_coverage_unknown: execution.marketSession or an unambiguous original session profile is missing") from exc
     loader = getattr(query_client, "market_session_coverage", None)
     if not callable(loader):
         raise ValueError("native_bar_coverage_unknown: exact coverage resolver is unavailable")
