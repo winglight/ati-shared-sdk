@@ -783,6 +783,11 @@ def _coverage_references(
                     lower = max(lower, boundary)
                 else:
                     upper = min(upper, boundary)
+    # Timestamp batches are half-open; inclusive replay includes its final label.
+    exclusive = bool((manifest.get("datasetEndExclusive") or {}).get(dataset_key, manifest.get("endExclusive", False)))
+    if not exclusive:
+        from datetime import timedelta
+        upper += timedelta(microseconds=1)
     if not lower <= start < end <= upper:
         raise ValueError("requested timestamp window is outside the prepared source window")
     references = manifest.get("references")
