@@ -604,6 +604,15 @@ class HistoricalMarketDataPipeline:
         original_source_coverage = deepcopy(getattr(request.execution, "researchSourceBarCoverage", None))
         source_coverage = await refresh_request_research_bar_coverage(
             request, self._query_client, datasets=unique)
+        native_coverage = None
+        if no_overnight:
+            # Its actual calendar coverage is certified below; catalog range
+            # completeness is not a stricter substitute for the 0.5% threshold.
+            require_complete_coverage = False
+        native_requested = source_coverage is None
+        if native_requested:
+            native_coverage_session(request)
+            require_complete_coverage = False
         if source_coverage is not None:
             # Exact, window-scoped source evidence supersedes the legacy
             # catalog-boundary boolean only after every required dataset passes.
@@ -788,6 +797,11 @@ class HistoricalMarketDataPipeline:
                 if context_source_windows is not None:
                     manifest["contextSourceWindows"] = {key: dict(value) for key, value in context_source_windows.items()}
                     manifest["contextReadWindows"] = {key: dict(value) for key, value in context_read_windows.items()}
+        if native_requested:
+            native_coverage = await resolve_native_bar_coverage(
+                request, self._cache_reader, datasets=unique, manifest=manifest)
+            _validate_source_coverage_identity(native_coverage, manifest)
+            manifest = {**manifest, "nativeActualBarCoverage": deepcopy(native_coverage)}
         if no_overnight:
             from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile
 
@@ -1663,6 +1677,61 @@ def _validate_research_data_manifest(
         # or unindexed chunks before that read, even if the query label fits.
         bounds(metadata.get("chunkStartTime"), metadata.get("chunkEndTime"),
                f"chunk {key}", dataset_windows.get(key, query_window))
+
+
+def native_coverage_session(request: Any) -> str:
+    try:
+        return no_overnight_market_session(request)
+    except ValueError as exc:
+        raise ValueError("native_bar_coverage_unknown: execution.marketSession or an unambiguous original session profile is missing") from exc
+
+
+async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datasets: Sequence[tuple[str, str]],
+                                     manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Certify every consumed dataset from its actual prepared payload labels."""
+    from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY
+    from ati_shared_sdk.common.market_data.session_coverage import SessionCoverageAccumulator
+    from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile
+    session = native_coverage_session(request)
+    reader = getattr(cache_reader, "iter_timestamp_batches", None)
+    if not callable(reader):
+        raise ValueError("native_bar_coverage_unknown: prepared timestamp reader is unavailable")
+    evidence = []
+    for dataset in datasets:
+        symbol, timeframe = _dataset_key(*dataset)
+        key = "|".join((symbol, timeframe))
+        profile = (manifest.get("datasetProfiles") or {}).get(key)
+        if not isinstance(profile, Mapping):
+            raise ValueError("native_bar_coverage_unknown: actual source calendar profile is missing")
+        try:
+            exact = exact_session_profile(profile.get("calendar"), session, profile.get("instrumentId"), timeframe)
+        except ValueError as exc:
+            raise ValueError("native_bar_coverage_unknown: source calendar has no exact requested session") from exc
+        exclusive = bool((manifest.get("datasetEndExclusive") or {}).get(key, manifest.get("endExclusive", False)))
+        end = request.end_time if exclusive else request.end_time + timedelta(microseconds=1)
+        version = (manifest.get("sourceDatasetVersions") or {}).get(key)
+        source_hash = (manifest.get("sourceManifestHashes") or {}).get(key)
+        accumulator = SessionCoverageAccumulator(symbol=symbol, timeframe=timeframe,
+            instrument_id=profile["instrumentId"], calendar_code=profile["calendar"],
+            session=session, timezone_name=exact.timezone, start=request.start_time, end=end,
+            source_version=version, source_manifest=source_hash)
+        # Expected slots use the entire logical replay window. Read only the
+        # actual prepared bounds: absent portions remain missing, while a
+        # proven closed-market tail contributes no expected slots at all.
+        read_start = max(request.start_time, _research_window_timestamp(manifest.get("startTime")),
+            _research_window_timestamp((manifest.get("datasetStartTimes") or {}).get(key, manifest.get("startTime"))))
+        prepared_end = min(_research_window_timestamp(manifest.get("endTime")),
+            _research_window_timestamp((manifest.get("datasetEndTimes") or {}).get(key, manifest.get("endTime"))))
+        read_end = min(end, prepared_end if exclusive else prepared_end + timedelta(microseconds=1))
+        if read_start < read_end:
+            async for timestamps in reader(encode_reference_locator(manifest), symbol=symbol, timeframe=timeframe,
+                    start=read_start, end=read_end, source_version=version, source_manifest=source_hash,
+                    **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request))):
+                accumulator.add_timestamps(timestamps)
+        checked = validate_source_bar_coverage([accumulator.finalize()], policy=BAR_COVERAGE_POLICY,
+            start=request.start_time, end=end)
+        evidence.extend(checked)
+    return deepcopy(evidence)
 
 
 async def refresh_request_research_bar_coverage(

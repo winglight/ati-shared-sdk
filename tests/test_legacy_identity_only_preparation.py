@@ -105,6 +105,10 @@ async def test_public_prepare_bridges_identity_only_flag_and_segregates_inflight
         await release.wait()
         raise MaterializationObserved('stop at the materialization boundary')
     monkeypatch.setattr(pipeline,'_prepare_with_history',materialize)
+    # This test isolates single-flight identity, not the separately tested actual coverage reader.
+    async def coverage(*args, **kwargs): return []
+    monkeypatch.setattr(module, 'resolve_native_bar_coverage', coverage)
+    monkeypatch.setattr(module, 'native_coverage_session', lambda request: 'RTH')
     pin=full_legacy_pin()
     requests=[bridge_request(pin),bridge_request(deepcopy(pin)),
         bridge_request(full_legacy_pin('c')),bridge_request(None)]
@@ -121,7 +125,7 @@ async def test_public_prepare_bridges_identity_only_flag_and_segregates_inflight
             assert kwargs['source_bindings']=={}
             assert kwargs['default_start']==requests[0].start_time
             assert kwargs['end']==requests[0].end_time
-            assert kwargs['require_complete_coverage'] is True
+            assert kwargs['require_complete_coverage'] is False
             assert kwargs['end_times']=={}
     finally:
         release.set()
