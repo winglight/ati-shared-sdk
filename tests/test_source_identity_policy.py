@@ -49,6 +49,7 @@ async def test_new_policy_namespace_does_not_share_old_or_other_preparation(monk
     # This test isolates single-flight identity, not the separately tested actual coverage reader.
     async def coverage(*args, **kwargs): return []
     monkeypatch.setattr(module, 'resolve_native_bar_coverage', coverage)
+    monkeypatch.setattr(module, 'native_coverage_session', lambda request: 'RTH')
     requests=[bridge_request(full_legacy_pin()) for _ in range(4)]
     requests[1].execution.sourceIdentityPolicy=deepcopy(POLICY)
     requests[2].execution.sourceIdentityPolicy=deepcopy(POLICY)
