@@ -867,7 +867,7 @@ class HistoricalMarketDataPipeline:
                         original = frozen_coverage.get(dataset_key)
                         identity_changed = not isinstance(original, Mapping) or any(original.get(field) != row.get(field)
                                 for field in ("datasetVersion", "manifestHash", *_CALENDAR_SOURCE_IDENTITY_FIELDS))
-                        if identity_changed and source_policy is not None:
+                        if identity_changed:
                             record_source_observation(request, manifest,
                                 warning='FROZEN_CALENDAR_SOURCE_METADATA_CHANGED')
                         if isinstance(original, Mapping) and any(
