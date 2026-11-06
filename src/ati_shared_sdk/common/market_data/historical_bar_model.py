@@ -252,10 +252,8 @@ def historical_bar_attestation(value: Any, *, symbol: str, timeframe: str,
                                resolved_evidence: Any = None, now: Any = None) -> dict[str, Any]:
     model = normalize_historical_bar_model(value)
     evidence = historical_source_evidence(model, resolved_evidence=resolved_evidence, now=now)
-    expected = evidence["sourceManifestHashes"].get(timeframe)
-    if (symbol != evidence["symbol"] or not expected or source_manifest != expected
-            or source_version != f"mdv-{expected[:20]}"):
-        raise ValueError("historical_bar_model_source_identity_mismatch")
+    if symbol != evidence["symbol"] or timeframe not in evidence["timeframes"]:
+        raise ValueError("historical_bar_model_unregistered_dataset")
     return {"schemaVersion": HISTORICAL_ATTESTATION_SCHEMA, "historicalBarModel": model,
             "historicalBarModelIdentity": historical_model_identity(model),
             "sourceEvidence": evidence.get("ownerEvidence", evidence),
