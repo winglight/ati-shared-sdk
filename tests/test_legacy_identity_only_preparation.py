@@ -108,6 +108,7 @@ async def test_public_prepare_bridges_identity_only_flag_and_segregates_inflight
     # This test isolates single-flight identity, not the separately tested actual coverage reader.
     async def coverage(*args, **kwargs): return []
     monkeypatch.setattr(module, 'resolve_native_bar_coverage', coverage)
+    monkeypatch.setattr(module, 'native_coverage_session', lambda request: 'RTH')
     pin=full_legacy_pin()
     requests=[bridge_request(pin),bridge_request(deepcopy(pin)),
         bridge_request(full_legacy_pin('c')),bridge_request(None)]
