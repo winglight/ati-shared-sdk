@@ -746,8 +746,7 @@ class StudioMarketDataQueryClient:
                     )
                     accumulators[key] = (ContextCoverageAccumulator(**arguments)
                         if roles is not None and roles[key] == "HIGHER_CONTEXT"
-                        else SessionCoverageAccumulator(**arguments, session=session, timezone_name=(
-                            timezone_name if timezone_name is not None else _source_session_timezone(profile, session))))
+                        else SessionCoverageAccumulator(**arguments, session=session, timezone_name=timezone_name))
                 expected = {key: accumulator.finalize() for key, accumulator in accumulators.items()}
                 if roles is not None:
                     for key, item in expected.items():
@@ -1237,12 +1236,6 @@ def _canonical_dataset_roles(
             or "PRIMARY" not in roles.values()):
         raise StudioMarketDataQueryError("Research dataset roles must exactly match the validated source datasets")
     return {key: roles[key] for key in sorted(keys)}
-
-
-def _source_session_timezone(profile: Mapping[str, Any], session: str) -> str:
-    """Resolve the selected session against the actual source calendar, not a default."""
-    from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile
-    return exact_session_profile(profile["calendar"], session, profile["instrumentId"], profile["timeframe"]).timezone
 
 
 def _coverage_context(
