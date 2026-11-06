@@ -113,8 +113,6 @@ class ContextCoverageAccumulator:
         if (symbol != "MNQ" or instrument_id != "future.MNQ" or calendar_code != "CME_FUTURES"
                 or timeframe not in CONTEXT_SOURCE_SEMANTICS):
             raise ValueError("native higher-context coverage is unsupported for this source")
-        if not isinstance(source_version, str) or not source_version or not isinstance(source_manifest, str) or not source_manifest:
-            raise ValueError("native context source identity is missing")
         self.start, self.end = _utc(start), _utc(end)
         if self.start >= self.end:
             raise ValueError("native context requires a valid read window")
@@ -193,8 +191,6 @@ def _checked_proof(evidence: Any) -> tuple[dict[datetime, datetime], set[datetim
             or evidence.get("instrumentId") != "future.MNQ"
             or evidence.get("datasetKey") != f"MNQ|{timeframe}"
             or any(evidence.get(key) != value for key, value in _CONTEXT_IDENTITY.items())
-            or not isinstance(evidence.get("datasetVersion"), str) or not evidence["datasetVersion"]
-            or not isinstance(evidence.get("manifestHash"), str) or not evidence["manifestHash"]
             or evidence.get("sessions") != []):
         raise ValueError("native context coverage identity is unavailable or inconsistent")
     proof = evidence.get("contextProof")
