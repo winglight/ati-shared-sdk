@@ -1715,10 +1715,19 @@ async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datase
             instrument_id=profile["instrumentId"], calendar_code=profile["calendar"],
             session=session, timezone_name=exact.timezone, start=request.start_time, end=end,
             source_version=version, source_manifest=source_hash)
-        async for timestamps in reader(encode_reference_locator(manifest), symbol=symbol, timeframe=timeframe,
-                start=request.start_time, end=end, source_version=version, source_manifest=source_hash,
-                **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request))):
-            accumulator.add_timestamps(timestamps)
+        # Expected slots use the entire logical replay window. Read only the
+        # actual prepared bounds: absent portions remain missing, while a
+        # proven closed-market tail contributes no expected slots at all.
+        read_start = max(request.start_time, _research_window_timestamp(manifest.get("startTime")),
+            _research_window_timestamp((manifest.get("datasetStartTimes") or {}).get(key, manifest.get("startTime"))))
+        prepared_end = min(_research_window_timestamp(manifest.get("endTime")),
+            _research_window_timestamp((manifest.get("datasetEndTimes") or {}).get(key, manifest.get("endTime"))))
+        read_end = min(end, prepared_end if exclusive else prepared_end + timedelta(microseconds=1))
+        if read_start < read_end:
+            async for timestamps in reader(encode_reference_locator(manifest), symbol=symbol, timeframe=timeframe,
+                    start=read_start, end=read_end, source_version=version, source_manifest=source_hash,
+                    **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request))):
+                accumulator.add_timestamps(timestamps)
         checked = validate_source_bar_coverage([accumulator.finalize()], policy=BAR_COVERAGE_POLICY,
             start=request.start_time, end=end)
         evidence.extend(checked)
