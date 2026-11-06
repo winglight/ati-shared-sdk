@@ -53,3 +53,16 @@ async def test_original_declared_session_is_used_but_conflict_is_unknown(explici
     else:
         with pytest.raises(ValueError,match='native_bar_coverage_unknown'):
             await resolve_native_bar_coverage(request,Client(),datasets=[('MNQ','1m')])
+
+@pytest.mark.asyncio
+async def test_public_pipeline_does_not_fall_back_to_catalog_ranges():
+    from ati_shared_sdk.common.market_data.preparation import HistoricalMarketDataPipeline
+    import importlib.util
+    from pathlib import Path
+    spec=importlib.util.spec_from_file_location('native_unknown_fixtures',Path(__file__).with_name('test_legacy_identity_only_preparation.py'))
+    fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    request=fixture.bridge_request(None)
+    pipeline=HistoricalMarketDataPipeline(query_client=object(),cache_reader=object())
+    with pytest.raises(ValueError,match='native_bar_coverage_unknown'):
+        await pipeline.prepare(request,[('MNQ','5m')],require_complete_coverage=True)
+    assert not pipeline._active_preparations
