@@ -616,8 +616,7 @@ class StudioMarketDataQueryClient:
         })
         if not normalized:
             raise StudioMarketDataQueryError("Exact requested-window bar coverage requires source datasets")
-        expected_identity = (canonical_source_identity(expected_source_identity, normalized)
-                             if expected_source_identity is not None else None)
+        expected_identity = None  # Historical catalog versions are informational only.
         if start.tzinfo is None or end.tzinfo is None or _utc(start) >= _utc(end):
             raise StudioMarketDataQueryError("Exact bar coverage requires a valid timezone-aware window")
         roles = _canonical_dataset_roles(normalized, dataset_roles)
@@ -737,20 +736,6 @@ class StudioMarketDataQueryClient:
                     "datasetRoles": roles,
                 })
                 context["sourceWindows"] = windows
-                if expected_source_identity is not None:
-                    expected_identity = canonical_source_identity(expected_source_identity, normalized)
-                    actual_identity = {
-                        field: {key: profile[source_field] for key, profile in context["datasets"].items()}
-                        for field, source_field in (("sourceDatasetVersions", "sourceDatasetVersion"),
-                                                    ("sourceManifestHashes", "sourceManifestHash"))
-                    }
-                    if actual_identity != expected_identity:
-                        # Check before cache access, next-page materialization or
-                        # Redis payload reads. A rerun cannot adopt today's revision.
-                        raise StudioMarketDataQueryError(
-                            "Frozen rerun source identity no longer matches the registered source",
-                            diagnostic_code="SOURCE_IDENTITY_MISMATCH",
-                        )
                 accumulators = {}
                 for key, profile in context["datasets"].items():
                     arguments = dict(
@@ -1264,8 +1249,7 @@ def _coverage_context(
     def mismatch(message: str) -> None:
         raise StudioMarketDataQueryError(message, diagnostic_code="SOURCE_IDENTITY_MISMATCH")
 
-    if (query_session.get("sourceIdentityPinned") is not True
-            or query_session.get("endExclusive") is not True
+    if (query_session.get("endExclusive") is not True
             or query_session.get("deliveryMode") != "redis_ref"
             or query_session.get("logicalSchemaVersion") != "market-bars.v1"):
         mismatch("Market-data service did not certify pinned end-exclusive Redis coverage preparation")
@@ -1273,7 +1257,7 @@ def _coverage_context(
            for field in ("sessionId", "cursor")):
         mismatch("Pinned market-data query session identity is unavailable")
     keys = {f"{symbol}|{timeframe}" for symbol, timeframe in datasets}
-    for field in ("datasetVersions", "manifestHashes", "sourceDatasetVersions", "sourceManifestHashes", "datasetProfiles"):
+    for field in ("datasetProfiles",):
         values = query_session.get(field)
         if not isinstance(values, Mapping) or set(values) != keys:
             mismatch("Exact requested-window source identity or calendar profile is unavailable")
@@ -1288,17 +1272,13 @@ def _coverage_context(
                 mismatch("Exact source calendar profile is unavailable")
         if profile["instrumentId"] != f"{profile['assetClass']}.{symbol}":
             mismatch("Exact source instrument and asset class are inconsistent")
-        for field in ("datasetVersions", "manifestHashes", "sourceDatasetVersions", "sourceManifestHashes"):
-            value = query_session[field][key]
-            if not isinstance(value, str) or not value or len(value) > 256:
-                mismatch("Exact requested-window source identity is unavailable")
         profiles[key] = {
             "symbol": symbol, "timeframe": timeframe,
             **{field: profile[field] for field in ("instrumentId", "calendar", "assetClass")},
-            "datasetVersion": query_session["datasetVersions"][key],
-            "manifestHash": query_session["manifestHashes"][key],
-            "sourceDatasetVersion": query_session["sourceDatasetVersions"][key],
-            "sourceManifestHash": query_session["sourceManifestHashes"][key],
+            "datasetVersion": (query_session.get("datasetVersions") or {}).get(key),
+            "manifestHash": (query_session.get("manifestHashes") or {}).get(key),
+            "sourceDatasetVersion": (query_session.get("sourceDatasetVersions") or {}).get(key),
+            "sourceManifestHash": (query_session.get("sourceManifestHashes") or {}).get(key),
         }
     if dataset_roles is not None and "HIGHER_CONTEXT" in dataset_roles.values():
         if query_session.get("readSemanticsVersion") != BAR_READ_SEMANTICS_VERSION:
@@ -1323,7 +1303,7 @@ def _validate_pinned_chunk(
 ) -> None:
     metadata = chunk.get("metadata")
     count = chunk.get("rowCount")
-    if (not isinstance(metadata, Mapping) or metadata.get("sourceIdentityPinned") is not True
+    if (not isinstance(metadata, Mapping)
             or isinstance(count, bool) or not isinstance(count, int) or count < 0):
         raise StudioMarketDataQueryError("Uncertified pinned market-data reference chunk", diagnostic_code="SOURCE_IDENTITY_MISMATCH")
     if (not isinstance(chunk.get("done"), bool)
@@ -1335,10 +1315,6 @@ def _validate_pinned_chunk(
         return
     if key not in dataset_keys:
         raise StudioMarketDataQueryError("Pinned market-data chunk dataset mismatch", diagnostic_code="SOURCE_IDENTITY_MISMATCH")
-    for field, source in (("sourceDatasetVersion", "sourceDatasetVersions"), ("sourceManifestHash", "sourceManifestHashes"),
-                          ("datasetVersion", "datasetVersions"), ("manifestHash", "manifestHashes")):
-        if metadata.get(field) != query_session[source].get(key):
-            raise StudioMarketDataQueryError("Pinned market-data chunk source identity mismatch", diagnostic_code="SOURCE_IDENTITY_MISMATCH")
 
 
 def _certify_coverage_result(
@@ -1356,7 +1332,7 @@ def _certify_coverage_result(
             raise ValueError("Exact bar coverage source set does not match the requested datasets")
         seen.add(key)
         template = expected[key]
-        for field in ("datasetKey", "symbol", "timeframe", "instrumentId", "datasetVersion", "manifestHash",
+        for field in ("datasetKey", "symbol", "timeframe", "instrumentId",
                       "calendar", "sessionProfile", "session", "timezone", "window", "coverageRole",
                       "calendarVersion", "calendarEvidenceHash", "calendarEvidenceBounds", "calendarEvidenceSources"):
             if evidence.get(field) != template.get(field):

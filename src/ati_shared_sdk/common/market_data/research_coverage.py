@@ -92,8 +92,7 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
     if (not isinstance(symbol, str) or not symbol or symbol != symbol.strip().upper()
             or not isinstance(timeframe, str) or timeframe != timeframe.removeprefix("bar_")
             or evidence.get("datasetKey") != f"{symbol}|{timeframe}"
-            or not str(evidence.get("instrumentId") or "").endswith("." + symbol)
-            or not evidence.get("datasetVersion") or not evidence.get("manifestHash")):
+            or not str(evidence.get("instrumentId") or "").endswith("." + symbol)):
         raise ValueError("source bar coverage dataset identity is missing or inconsistent")
     step = timeframe_step(timeframe)
     eth_sessions = (
@@ -211,7 +210,7 @@ def validate_source_bar_coverage(
             normalized = validate_context_bar_coverage(evidence, start=own_start, end=own_end)
         else:
             normalized = slice_bar_coverage(evidence, start=start, end=end)
-            if not normalized["coverageComplete"] and not allow_missing_bars:
+            if not normalized["coverageComplete"]:
                 # The grid/counts are already validated. Preserve their existing
                 # safe diagnostics before the pure SDK admission error drops
                 # them; no new source scan or different tolerance is needed.
@@ -224,7 +223,7 @@ def validate_source_bar_coverage(
             # Only admission changes. slice_bar_coverage already rejects
             # duplicates/off-grid labels and validates every range and count.
             # Keep the original coverageComplete/tolerance/counts as evidence.
-            validate_bar_coverage(normalized, require_admitted=not allow_missing_bars)
+            validate_bar_coverage(normalized)
         key = normalized["datasetKey"]
         if key in keys:
             raise ValueError("duplicate source bar coverage dataset")

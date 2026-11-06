@@ -92,9 +92,6 @@ def prepared_context_prefix_counts(
         return {}
     from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION
 
-    if (prepared.get("sourceIdentityPinned") is not True
-            or prepared.get("referencePreparationComplete") is not True):
-        raise ValueError("prepared context requires complete pinned source identity")
     if prepared.get("readSemanticsVersion") != BAR_READ_SEMANTICS_VERSION:
         raise ValueError("prepared context requires current bar read semantics")
     references = prepared.get("references")
@@ -107,10 +104,8 @@ def prepared_context_prefix_counts(
         if source is None:
             continue
         metadata = reference.get("metadata")
-        if (not isinstance(metadata, Mapping) or metadata.get("sourceIdentityPinned") is not True
-                or metadata.get("readSemanticsVersion") != BAR_READ_SEMANTICS_VERSION
-                or metadata.get("sourceDatasetVersion") != source["datasetVersion"]
-                or metadata.get("sourceManifestHash") != source["manifestHash"]):
+        if (not isinstance(metadata, Mapping)
+                or metadata.get("readSemanticsVersion") != BAR_READ_SEMANTICS_VERSION):
             raise ValueError("prepared context reference differs from the pinned source identity")
     starts, ends = prepared.get("datasetStartTimes"), prepared.get("datasetEndTimes")
     if not isinstance(starts, Mapping) or not isinstance(ends, Mapping):
@@ -181,11 +176,6 @@ def validate_snapshot_bar_coverage(snapshot: Mapping[str, Any]) -> list[dict[str
             or len(snapshot.get("datasets", [])) != len(expected)
             or len(snapshot.get("references", [])) != len(expected)):
         raise ValueError('source bar coverage must match every frozen dataset and reference')
-    if "sourceIdentity" in snapshot:
-        datasets = [(row["symbol"], row["timeframe"]) for row in snapshot["datasets"]]
-        frozen = canonical_source_identity(snapshot["sourceIdentity"], datasets)
-        if source_identity_from_coverage(rows, datasets) != frozen:
-            raise ValueError('source bar coverage identity differs from frozen research plan')
     roles = validate_coverage_roles(rows, snapshot.get("datasetRoles"), primary_timeframe=snapshot.get("timeframe"))
     validate_context_history(rows, requirements=snapshot.get("contextHistoryRequirements"),
                              evaluation_start=snapshot.get("contextEvaluationStartTime"))
@@ -196,9 +186,6 @@ def validate_snapshot_bar_coverage(snapshot: Mapping[str, Any]) -> list[dict[str
         if row.get("coverageRole") == "HIGHER_CONTEXT" and snapshot.get("contextSourceWindows") is not None:
             if reference.get("requestedWindow") != snapshot["contextSourceWindows"][row["datasetKey"]]:
                 raise ValueError("context reference window differs from the frozen source window")
-        if (row.get('datasetVersion') != reference.get('datasetVersion')
-                or row.get('manifestHash') != reference.get('checksum')):
-            raise ValueError('source bar coverage identity differs from frozen catalog reference')
     return rows
 
 

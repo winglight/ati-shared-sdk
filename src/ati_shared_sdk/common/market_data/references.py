@@ -47,6 +47,13 @@ def _validate_regime_projection(schema: Any) -> None:
         raise MarketDataReferenceError("prepared market-data regime source projection is incomplete")
 
 
+def _attestation_scope(value):
+    if not isinstance(value, Mapping):
+        return value
+    return {key: item for key, item in value.items()
+            if key not in {"sourceDatasetVersion", "sourceManifestHash"}}
+
+
 def _validate_historical_manifest(manifest: Mapping[str, Any], historical_bar_model: Any, *, resolved_evidence: Any = None) -> dict[str, Any]:
     try:
         model = normalize_historical_bar_model(historical_bar_model)
@@ -61,8 +68,7 @@ def _validate_historical_manifest(manifest: Mapping[str, Any], historical_bar_mo
             return {}
         if recorded != model or not isinstance(attestations, Mapping) or not attestations:
             raise ValueError("historical_bar_model_manifest_attestation_missing_or_mixed")
-        if (manifest.get("adjustmentView") != "raw" or manifest.get("sourceIdentityPinned") is not True
-                or manifest.get("endExclusive") is not True or manifest.get("referencePreparationComplete") is not True):
+        if (manifest.get("adjustmentView") != "raw" or manifest.get("endExclusive") is not True):
             raise ValueError("historical_bar_model_requires_complete_pinned_raw_reference")
         from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION
         _validate_manifest_read_semantics(manifest, required_version=BAR_READ_SEMANTICS_VERSION)
@@ -75,22 +81,19 @@ def _validate_historical_manifest(manifest: Mapping[str, Any], historical_bar_mo
             expected[key] = historical_bar_attestation(model, symbol=symbol, timeframe=timeframe,
                 source_version=(manifest.get("sourceDatasetVersions") or {}).get(key),
                 source_manifest=(manifest.get("sourceManifestHashes") or {}).get(key), resolved_evidence=resolved_evidence)
-            if attestations[key] != expected[key]:
+            if _attestation_scope(attestations[key]) != _attestation_scope(expected[key]):
                 raise ValueError("historical_bar_model_manifest_attestation_mismatch")
             lower = (manifest.get("datasetStartTimes") or {}).get(key, manifest.get("startTime"))
             upper = (manifest.get("datasetEndTimes") or {}).get(key, manifest.get("endTime"))
             validate_historical_model_window(model, symbol=symbol, timeframe=timeframe, start=lower, end=upper, resolved_evidence=resolved_evidence)
         for reference in references:
             if (not isinstance(reference, Mapping) or reference.get("datasetKey") not in expected
-                    or (reference.get("metadata") or {}).get("historicalBarAttestation") != expected.get(reference.get("datasetKey"))):
+                    or _attestation_scope((reference.get("metadata") or {}).get("historicalBarAttestation")) != _attestation_scope(expected.get(reference.get("datasetKey")))):
                 raise ValueError("historical_bar_model_reference_attestation_mismatch")
             metadata = reference["metadata"]
             attestation = expected[reference["datasetKey"]]
             checksum = reference.get("checksum")
-            if (metadata.get("sourceIdentityPinned") is not True
-                    or metadata.get("sourceDatasetVersion") != attestation["sourceDatasetVersion"]
-                    or metadata.get("sourceManifestHash") != attestation["sourceManifestHash"]
-                    or type(reference.get("rowCount")) is not int or reference["rowCount"] <= 0
+            if (type(reference.get("rowCount")) is not int or reference["rowCount"] <= 0
                     or not isinstance(checksum, str) or re.fullmatch(r"[0-9a-f]{64}", checksum) is None
                     or reference.get("redisKey") != _PAYLOAD_KEY_PREFIX + checksum):
                 raise ValueError("historical_bar_model_reference_source_or_payload_mismatch")
@@ -416,9 +419,7 @@ class StudioMarketDataReferenceReader:
             if include_timing or include_bars:
                 from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION
                 _validate_manifest_read_semantics(manifest, required_version=BAR_READ_SEMANTICS_VERSION)
-                if (manifest.get("sourceIdentityPinned") is not True
-                        or manifest.get("referencePreparationComplete") is not True
-                        or manifest.get("endExclusive") is not True):
+                if (manifest.get("endExclusive") is not True):
                     raise ValueError("native context timing references require a complete pinned end-exclusive read")
             start_utc, end_utc = _coverage_timestamp(start), _coverage_timestamp(end)
             dataset_key = f"{symbol.strip().upper()}|{timeframe.strip().lower().removeprefix('bar_')}"
@@ -429,9 +430,7 @@ class StudioMarketDataReferenceReader:
             if include_timing or include_bars:
                 for reference in references:
                     metadata = reference["metadata"]
-                    if (metadata.get("sourceIdentityPinned") is not True
-                            or metadata.get("sourceDatasetVersion") != source_version
-                            or metadata.get("sourceManifestHash") != source_manifest):
+                    if not isinstance(metadata, Mapping):
                         raise ValueError("native context timing reference source identity mismatch")
         except (ValueError, TypeError, AttributeError) as exc:
             raise MarketDataReferenceError(f"invalid prepared timestamp reference: {exc}") from exc
@@ -772,11 +771,6 @@ def _coverage_references(
     manifest: Mapping[str, Any], *, dataset_key: str, start: datetime, end: datetime,
     source_version: str, source_manifest: str,
 ) -> list[dict[str, Any]]:
-    for field, expected in (("sourceDatasetVersions", source_version), ("sourceManifestHashes", source_manifest)):
-        identities = manifest.get(field)
-        if (not isinstance(expected, str) or not expected or not isinstance(identities, Mapping)
-                or identities.get(dataset_key) != expected):
-            raise ValueError(f"timestamp reference source identity mismatch: {field}:{dataset_key}")
     lower, upper = _coverage_timestamp(manifest.get("startTime")), _coverage_timestamp(manifest.get("endTime"))
     for field, is_start in (("datasetStartTimes", True), ("datasetEndTimes", False)):
         bounds = manifest.get(field)
@@ -797,10 +791,7 @@ def _coverage_references(
     selected = []
     for reference in references:
         reference_dataset = reference.get("datasetKey")
-        if (not isinstance(reference_dataset, str)
-                or any(not isinstance(manifest.get(field), Mapping)
-                       or not manifest[field].get(reference_dataset)
-                       for field in ("sourceDatasetVersions", "sourceManifestHashes"))):
+        if not isinstance(reference_dataset, str) or "|" not in reference_dataset:
             raise ValueError("timestamp reference dataset is not declared by its source")
         checksum = reference.get("checksum")
         if (not isinstance(checksum, str) or re.fullmatch(r"[0-9a-f]{64}", checksum) is None
@@ -812,11 +803,6 @@ def _coverage_references(
         metadata = reference.get("metadata")
         if not isinstance(metadata, Mapping):
             raise ValueError("timestamp reference metadata is missing")
-        for field, identity_field in (("datasetVersions", "datasetVersion"), ("manifestHashes", "manifestHash")):
-            identities = manifest.get(field)
-            if (not isinstance(identities, Mapping) or not identities.get(reference_dataset)
-                    or metadata.get(identity_field) != identities[reference_dataset]):
-                raise ValueError(f"timestamp reference dataset identity mismatch: {reference_dataset}")
         chunk_start = metadata.get("chunkStartTime")
         chunk_end = metadata.get("chunkEndTime")
         if chunk_start is not None or chunk_end is not None:
