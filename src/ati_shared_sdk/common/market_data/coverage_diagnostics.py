@@ -27,7 +27,10 @@ def coverage_diagnostics(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, An
             })
         result.append({
             **{key: source[key] for key in ("datasetKey", "symbol", "timeframe", "instrumentId",
-                "datasetVersion", "manifestHash", "calendar", "sessionProfile", "session", "timezone")},
+                "calendar", "sessionProfile", "session", "timezone")},
+            # Catalog labels are optional observations, never diagnostic admission gates.
+            **{key: source[key] for key in ("datasetVersion", "manifestHash")
+               if isinstance(source.get(key), str)},
             "window": {key: source["window"][key] for key in ("startTime", "endTime")},
             **counts,
             "receivedBars": counts["observedBars"] + counts["duplicateBars"] + counts["offGridBars"],
