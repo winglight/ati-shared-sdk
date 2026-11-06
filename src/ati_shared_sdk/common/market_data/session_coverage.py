@@ -62,9 +62,6 @@ class SessionCoverageAccumulator:
             raise ValueError("unsupported timeframe for exact session coverage")
         if not self.symbol or not instrument_id.endswith("." + self.symbol):
             raise ValueError("session coverage dataset identity is inconsistent")
-        if (not isinstance(source_version, str) or not source_version
-                or not isinstance(source_manifest, str) or not source_manifest):
-            raise ValueError("session coverage source identity is missing")
         if start.tzinfo is None or end.tzinfo is None:
             raise ValueError("session coverage window must be timezone-aware")
         self.start, self.end = _utc(start), _utc(end)
