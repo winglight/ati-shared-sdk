@@ -604,6 +604,10 @@ class HistoricalMarketDataPipeline:
         original_source_coverage = deepcopy(getattr(request.execution, "researchSourceBarCoverage", None))
         source_coverage = await refresh_request_research_bar_coverage(
             request, self._query_client, datasets=unique)
+        native_coverage = None
+        if source_coverage is None and not no_overnight:
+            native_coverage = await resolve_native_bar_coverage(request, self._query_client, datasets=unique)
+            require_complete_coverage = False
         if source_coverage is not None:
             # Exact, window-scoped source evidence supersedes the legacy
             # catalog-boundary boolean only after every required dataset passes.
@@ -788,6 +792,9 @@ class HistoricalMarketDataPipeline:
                 if context_source_windows is not None:
                     manifest["contextSourceWindows"] = {key: dict(value) for key, value in context_source_windows.items()}
                     manifest["contextReadWindows"] = {key: dict(value) for key, value in context_read_windows.items()}
+        if native_coverage is not None:
+            _validate_source_coverage_identity(native_coverage, manifest)
+            manifest = {**manifest, "nativeActualBarCoverage": deepcopy(native_coverage)}
         if no_overnight:
             from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile
 
@@ -1663,6 +1670,28 @@ def _validate_research_data_manifest(
         # or unindexed chunks before that read, even if the query label fits.
         bounds(metadata.get("chunkStartTime"), metadata.get("chunkEndTime"),
                f"chunk {key}", dataset_windows.get(key, query_window))
+
+
+async def resolve_native_bar_coverage(request: Any, query_client: Any, *, datasets: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Certify ordinary runs from actual bars; never infer a session or denominator."""
+    from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY
+    session = getattr(getattr(request, "execution", None), "marketSession", None)
+    if session not in {"RTH", "ETH"}:
+        raise ValueError("native_bar_coverage_unknown: execution.marketSession is missing")
+    loader = getattr(query_client, "market_session_coverage", None)
+    if not callable(loader):
+        raise ValueError("native_bar_coverage_unknown: exact coverage resolver is unavailable")
+    result = await loader(datasets, start=request.start_time, end=request.end_time,
+        session=session, timezone_name=None, coverage_policy=BAR_COVERAGE_POLICY,
+        source_bindings=getattr(request, "market_data_source_bindings", None) or None)
+    actual = result.get("coverage") if isinstance(result, Mapping) else None
+    evidence = validate_source_bar_coverage(actual, policy=BAR_COVERAGE_POLICY,
+        start=request.start_time, end=request.end_time)
+    required = {"|".join(_dataset_key(*dataset)) for dataset in datasets}
+    if ({row.get("datasetKey") for row in evidence} != required or len(evidence) != len(required)
+            or any(row.get("session") != session for row in evidence)):
+        raise ValueError("native_bar_coverage_unknown: actual evidence does not cover requested datasets and session")
+    return deepcopy(evidence)
 
 
 async def refresh_request_research_bar_coverage(
