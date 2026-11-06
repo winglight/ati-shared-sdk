@@ -39,3 +39,17 @@ def test_timezone_comes_from_authoritative_actual_profile():
     profile={'calendar':'CME_FUTURES','instrumentId':'future.MNQ','timeframe':'1m'}
     assert _source_session_timezone(profile,'ETH')=='America/New_York'
     with pytest.raises(ValueError):_source_session_timezone({**profile,'instrumentId':'future.UNKNOWN'},'ETH')
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('explicit',[None,'ETH'])
+async def test_original_declared_session_is_used_but_conflict_is_unknown(explicit):
+    request=SimpleNamespace(execution=SimpleNamespace(marketSession=explicit,noOvernightSessionProfile={'session':'RTH'}),start_time=START,end_time=END)
+    class Client:
+        async def market_session_coverage(self,*args,**kw):
+            assert kw['session']=='RTH'
+            return {'coverage':[coverage(1)]}
+    if explicit is None:
+        assert (await resolve_native_bar_coverage(request,Client(),datasets=[('MNQ','1m')]))[0]['missingRatio']==0.005
+    else:
+        with pytest.raises(ValueError,match='native_bar_coverage_unknown'):
+            await resolve_native_bar_coverage(request,Client(),datasets=[('MNQ','1m')])
