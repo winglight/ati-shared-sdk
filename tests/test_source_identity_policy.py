@@ -14,7 +14,7 @@ def test_unknown_malformed_never_enables_policy(bad):
     with pytest.raises(ValueError,match='source_policy_invalid'):validate_source_identity_policy(bad)
 
 
-def test_default_strict_and_copying_typed_contract():
+def test_optional_policy_and_copying_typed_contract():
     assert validate_source_identity_policy(None) is None
     result=validate_source_identity_policy(POLICY);result['revision']=2
     assert POLICY['revision']==1
@@ -58,3 +58,18 @@ async def test_new_policy_namespace_does_not_share_old_or_other_preparation(monk
         release.set();results=await asyncio.gather(*tasks,return_exceptions=True)
     assert all(isinstance(result,Observed) for result in results)
     assert pipeline._active_preparations=={}
+
+
+@pytest.mark.parametrize('mode', ['backtest', 'simulation'])
+def test_actual_source_is_recorded_without_optional_migration(mode):
+    req = SimpleNamespace(mode=mode, execution=SimpleNamespace())
+    manifest = {'sourceDatasetVersions': {'MNQ|1m': 'current'},
+                'sourceManifestHashes': {'MNQ|1m': 'current-hash'}}
+    record_source_observation(req, manifest, warning='FROZEN_CALENDAR_SOURCE_METADATA_CHANGED')
+    observation = req.execution.sourceIdentityObservation
+    assert observation['policy'] is None
+    assert observation['sourceDatasetVersions'] == manifest['sourceDatasetVersions']
+    assert observation['sourceManifestHashes'] == manifest['sourceManifestHashes']
+    assert observation['warnings'] == ['FROZEN_CALENDAR_SOURCE_METADATA_CHANGED']
+    manifest['sourceDatasetVersions']['MNQ|1m'] = 'later'
+    assert observation['sourceDatasetVersions']['MNQ|1m'] == 'current'
