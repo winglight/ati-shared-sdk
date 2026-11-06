@@ -7,6 +7,7 @@ import hashlib
 import json
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -638,6 +639,7 @@ class HistoricalMarketDataPipeline:
                 raise ValueError("daily_clock_execution_source_binding_mismatch")
             daily_clock_owner_ref = daily_contract["ownerRef"]
             pinned_read = True
+        original_source_coverage = deepcopy(getattr(request.execution, "researchSourceBarCoverage", None))
         source_coverage = await refresh_request_research_bar_coverage(
             request, self._query_client, datasets=unique)
         if source_coverage is not None:
@@ -917,6 +919,11 @@ class HistoricalMarketDataPipeline:
         if tail_plan:
             manifest = {**manifest, "registeredEmptyTailProofs": {
                 "|".join(dataset): proof.evidence() for dataset, proof in tail_plan.items()}}
+        if source_coverage is not None:
+            # Original command evidence is separate from actual prepared data.
+            # Only the owner may validate/use it to match an existing child;
+            # it never supplies data identity or authority for this execution.
+            manifest = {**manifest, "frozenResearchSourceCoverage": deepcopy(original_source_coverage)}
         record_source_observation(request, manifest)
         locator = encode_reference_locator(manifest)
         request.market_data_snapshot_locator = locator
