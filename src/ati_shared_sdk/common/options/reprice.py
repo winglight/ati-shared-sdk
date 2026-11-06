@@ -1,5 +1,7 @@
 """A user's price instruction, separate from authority to send a successor."""
 
+from typing import Literal
+
 from pydantic import Field, field_validator
 
 from .account_evidence import EvidenceModel, Hash, Identifier
@@ -18,6 +20,14 @@ class OptionReplaceRequest(EvidenceModel):
     @classmethod
     def exact_limit(cls, value):
         return decimal_string(decimal_value(value))
+
+
+class ConfirmedOpenRepriceResult(EvidenceModel):
+    command_id: Identifier
+    previous_group_id: Identifier
+    status: Literal["WAITING", "ACCEPTED", "SUPERSEDED"]
+    successor_group_id: Identifier | None = None
+    reason: str | None = None
 
 
 class OptionEntryReplacementRequest(EvidenceModel):

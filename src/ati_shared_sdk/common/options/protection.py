@@ -35,6 +35,7 @@ class ProtectionCommand(EvidenceModel):
 
 class ProtectionTighten(ProtectionCommand):
     price_revision: bool = False
+    rule_revision: bool = False
     exit_policy: OptionExitPolicy | None = None
 
     @model_serializer(mode="wrap")
@@ -42,6 +43,7 @@ class ProtectionTighten(ProtectionCommand):
         wire = handler(self)
         if self.exit_policy is None: wire.pop("exit_policy", None)
         if not self.price_revision: wire.pop("price_revision", None)
+        if not self.rule_revision: wire.pop("rule_revision", None)
         return wire
 
     new_stop_value: str
@@ -377,7 +379,7 @@ from .unaccepted_close import UnacceptedCloseProof
 class ProtectionDetails(EvidenceModel):
     session: ProtectionSession
     spec: OptionExecutionSpec
-    reservation_id: Identifier
+    reservation_id: Identifier | None
     health_reasons: list[str]
     active_close_intent_id: Identifier | None
     close_reason: str | None
@@ -391,6 +393,7 @@ class ProtectionDetails(EvidenceModel):
     profit_stage_intent_id: Identifier | None = None
     completed_partial_close_groups: list[Identifier] = Field(default_factory=list,max_length=100)
     leg_stops: dict[str, str] = Field(default_factory=dict)
+    leg_targets: dict[str, str] = Field(default_factory=dict)
     underlying_stop: str | None = None
     underlying_evidence: UnderlyingSnapshot | None = None
     exit_policy_override: OptionExitPolicy | None = None
@@ -408,6 +411,8 @@ class ProtectionDetails(EvidenceModel):
 
     @model_validator(mode='after')
     def verify_never_sent_cancellation(self):
+        require(self.reservation_id is not None or self.entry_authorization is None,
+                'ORDER_AUTHORITY_INVALID', 'A directly confirmed opening cannot acquire Risk entry authority.')
         proof=self.never_sent_cancellation
         if proof is not None:
             group=proof.original.order_group
@@ -429,7 +434,7 @@ class ProtectionDetails(EvidenceModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
-        for key in ('leg_stops', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at', 'overnight_review', 'overnight_approval'):
+        for key in ('leg_stops', 'leg_targets', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at', 'overnight_review', 'overnight_approval'):
             if not wire.get(key): wire.pop(key, None)
         if self.entry_authorization is None:
             wire.pop("entry_authorization", None)
@@ -544,7 +549,8 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     exit_state = ExitState(decimal_value(state.effective_stop_value),
         decimal_value(state.highwater_value) if state.highwater_value is not None else None, details.trailing_active,
         {key: decimal_value(value) for key, value in details.leg_stops.items()},
-        decimal_value(details.underlying_stop) if details.underlying_stop is not None else None)
+        decimal_value(details.underlying_stop) if details.underlying_stop is not None else None,
+        {key: decimal_value(value) for key, value in details.leg_targets.items()})
     # Missing actual entry premium only suspends trailing advancement, not a
     # confirmed static stop, take-profit, deadline or manual/emergency close.
     policy = details.exit_policy_override or spec.exit_policy
@@ -694,6 +700,16 @@ def completed_partial_reduction(details,receipt,released,*,now):
 
 
 class OptionProtectionClient(OptionServiceHttpClient):
+    async def track_confirmed_open(self, request) -> ProtectionDetails:
+        from .confirmed_open import ConfirmedOptionOpen
+        request = ConfirmedOptionOpen.model_validate(request.model_dump(mode="json"))
+        scope = request.scope()
+        result = ProtectionDetails.model_validate(await self._response(
+            "/internal/options/v1/protection-sessions/confirmed-open", scope.context, request.model_dump(mode="json")))
+        require(result.session.protection_session_id == scope.protection_session_id and result.spec == request.spec
+                and result.reservation_id is None, "PROTECTION_SCOPE_CONFLICT", "Risk is tracking another opening.")
+        return result
+
     error_prefix = "PROTECTION"
 
     async def entry_reservation(self, command):

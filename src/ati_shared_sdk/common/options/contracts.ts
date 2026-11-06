@@ -959,6 +959,7 @@ export type OptionExitRule = {
   readonly "underlying_direction": "UP" | "DOWN" | null;
   readonly "underlying_stop": DecimalString | null;
   readonly "keep_take_profit": boolean;
+  readonly "trailing_profit_distance"?: DecimalString;
 };
 
 export type OptionDailySchedule = {

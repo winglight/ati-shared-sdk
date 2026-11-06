@@ -23,6 +23,7 @@ class ExitState:
     trailing_active: bool = False
     leg_stops: dict[str, Decimal] = field(default_factory=dict)
     underlying_stop: Decimal | None = None
+    leg_targets: dict[str, Decimal] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class ExitDecision:
 def tighten_stop(state: ExitState, new_stop_value: str) -> ExitState:
     new_stop = D(new_stop_value)
     require(new_stop >= state.effective_stop, "STOP_LOOSENING_FORBIDDEN", "Effective stop may only increase.")
-    return ExitState(new_stop, state.highwater, state.trailing_active, state.leg_stops, state.underlying_stop)
+    return ExitState(new_stop, state.highwater, state.trailing_active, state.leg_stops, state.underlying_stop, state.leg_targets)
 
 
 def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
@@ -91,7 +92,7 @@ def evaluate_rule(policy, state, value, quotes, underlying_price):
     """
     rule, value = policy.rule, D(value)
     stop, high = state.effective_stop, value if state.highwater is None else max(state.highwater, value)
-    leg_stops, spot_stop = dict(state.leg_stops), state.underlying_stop
+    leg_stops, spot_stop, leg_targets = dict(state.leg_stops), state.underlying_stop, dict(state.leg_targets)
     active = state.trailing_active
     trailing = rule.mode.startswith('trail')
     distance = D(policy.trailing_distance) if trailing else None
@@ -114,9 +115,22 @@ def evaluate_rule(policy, state, value, quotes, underlying_price):
                     active = True
                 leg_stops[leg.leg_id] = previous
                 hit_stop |= price <= previous if long else price >= previous
-                hit_profit |= price >= D(leg.take_profit) if long else price <= D(leg.take_profit)
+                activation = D(leg.take_profit)
+                reached = price >= activation if long else price <= activation
+                if rule.trailing_profit_distance is None:
+                    hit_profit |= reached and rule.mode == 'any'
+                else:
+                    # Activate at the user level. A later pullback through
+                    # the ratcheted line requests an exit at the live price.
+                    target = leg_targets.get(leg.leg_id)
+                    hit_profit |= target is not None and (price <= target if long else price >= target)
+                    if reached or target is not None:
+                        distance = D(rule.trailing_profit_distance)
+                        candidate = price - distance if long else price + distance
+                        leg_targets[leg.leg_id] = candidate if target is None else (
+                            max(target, candidate) if long else min(target, candidate))
             if hit_stop: reason = 'STOP'
-            elif hit_profit and rule.mode == 'any': reason = 'TAKE_PROFIT'
+            elif hit_profit: reason = 'TAKE_PROFIT'
     elif rule.mode == 'trailSpot':
         initial = D(rule.underlying_stop)
         up = rule.underlying_direction == 'UP'
@@ -129,7 +143,7 @@ def evaluate_rule(policy, state, value, quotes, underlying_price):
             spot_stop = max(spot_stop, spot-distance) if up else min(spot_stop, spot+distance)
             active = True
             if (spot <= spot_stop if up else spot >= spot_stop): reason = 'STOP'
-    updated = ExitState(stop, high, active, leg_stops, spot_stop)
+    updated = ExitState(stop, high, active, leg_stops, spot_stop, leg_targets)
     if rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
         return ExitDecision('CLOSE', 'STOP', updated)
     if reason in {'STOP', 'TAKE_PROFIT'}:
@@ -172,7 +186,7 @@ def amend_exit_policy(old, new, state):
     return new
 
 
-def revise_exit_prices(confirmed, old, new, state):
+def revise_exit_prices(confirmed, old, new, state, *, user_revision=False, rule_revision=False):
     """Explicit price revision within the original confirmed risk envelope.
 
     This does not expand account risk, change algorithms, reset a trail, or
@@ -181,13 +195,19 @@ def revise_exit_prices(confirmed, old, new, state):
     before, after = old.model_dump(mode="json"), new.model_dump(mode="json")
     for key in ("initial_stop_value", "take_profit_value", "rule"):
         before.pop(key, None); after.pop(key, None)
+    if rule_revision:
+        require(user_revision and old.rule and new.rule and old.rule.mode in {'any','trailLeg'}
+                and new.rule.mode in {'any','trailLeg'} and old.profit_gate is None,
+                'EXIT_OBJECT_CHANGED', 'Only an explicit user revision may change direct fixed or trailing rules.')
+        for key in ('trailing_enabled','trailing_activation_profit','trailing_distance'):
+            before.pop(key, None); after.pop(key, None)
     require(before == after, "EXIT_OBJECT_CHANGED", "Price revision cannot change the execution policy.")
-    require(D(new.initial_stop_value) >= D(confirmed.initial_stop_value),
+    require(user_revision or D(new.initial_stop_value) >= D(confirmed.initial_stop_value),
             "CONFIRMED_RISK_FLOOR", "The stop cannot exceed the original confirmed risk envelope.")
-    if old.trailing_enabled:
+    if old.trailing_enabled and not user_revision:
         require(D(new.initial_stop_value) >= state.effective_stop,
                 "TRAIL_CHECKPOINT_PROTECTED", "An active trailing checkpoint cannot be reset.")
-    require((old.take_profit_value is None) == (new.take_profit_value is None),
+    require(rule_revision or (old.take_profit_value is None) == (new.take_profit_value is None),
             "EXIT_OBJECT_CHANGED", "Price revision cannot enable or remove take-profit.")
     require(bool(old.rule) == bool(new.rule), "EXIT_OBJECT_CHANGED", "Protection object cannot change.")
     if old.rule and new.rule:
@@ -195,6 +215,9 @@ def revise_exit_prices(confirmed, old, new, state):
         old_legs = {leg.leg_id: leg for leg in old.rule.leg_prices}
         approved = {leg.leg_id: leg for leg in confirmed.rule.leg_prices} if confirmed.rule else {}
         old_rule.pop("leg_prices", None); new_rule.pop("leg_prices", None)
+        if rule_revision:
+            for key in ('mode','keep_take_profit','trailing_profit_distance'):
+                old_rule.pop(key,None);new_rule.pop(key,None)
         require(old_rule == new_rule and set(old_legs) == {leg.leg_id for leg in new.rule.leg_prices},
                 "EXIT_OBJECT_CHANGED", "Price revision must retain the rule and fixed legs.")
         for leg in new.rule.leg_prices:
@@ -203,9 +226,9 @@ def revise_exit_prices(confirmed, old, new, state):
             long = D(prior.take_profit) > D(prior.entry)
             require((D(leg.take_profit) > D(leg.entry)) == long,
                     "EXIT_OBJECT_CHANGED", "Take-profit must retain the fixed leg direction.")
-            require(D(leg.stop) >= D(floor.stop) if long else D(leg.stop) <= D(floor.stop),
+            require(user_revision or (D(leg.stop) >= D(floor.stop) if long else D(leg.stop) <= D(floor.stop)),
                     "CONFIRMED_RISK_FLOOR", "Leg stop cannot exceed its original confirmed risk envelope.")
-            if old.rule.mode == "trailLeg":
+            if old.rule.mode == "trailLeg" and not user_revision:
                 checkpoint = state.leg_stops.get(leg.leg_id, D(prior.stop))
                 require(D(leg.stop) >= checkpoint if long else D(leg.stop) <= checkpoint,
                         "TRAIL_CHECKPOINT_PROTECTED", "A trailing leg checkpoint cannot be reset.")

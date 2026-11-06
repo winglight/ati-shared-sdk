@@ -248,6 +248,11 @@ def validate_semantics(name: str, p: dict) -> None:
                 "LEG_PRICE_INVALID", "Every leg reference price must be positive.")
         require(p["mode"] != "trailSpot" or (p["underlying_direction"] is not None and p["underlying_stop"] is not None
                 and D(p["underlying_stop"]) > 0), "UNDERLYING_DIRECTION_REQUIRED", "Underlying trailing needs an explicit direction and initial stop.")
+        if p.get("trailing_profit_distance") is not None:
+            distance = D(p["trailing_profit_distance"])
+            require(p["mode"] in {"any", "trailLeg"} and not p["keep_take_profit"] and distance > 0
+                    and all(distance < abs(D(leg["take_profit"]) - D(leg["entry"])) for leg in p["leg_prices"]),
+                    "EXIT_RULE_INVALID", "Trailing profit needs a positive per-leg pullback smaller than the activation gain.")
     elif name == "OptionEntryPolicy":
         if p.get('closed_bar_trigger'):
             require(D(p['closed_bar_trigger']['level'])>0,'BREAKOUT_LEVEL_INVALID','The breakout level must be positive.')
@@ -353,9 +358,9 @@ def validate_semantics(name: str, p: dict) -> None:
         opening = p["action"] == "OPEN"
         require(all(leg["position_intent"].endswith("_OPEN" if opening else "_CLOSE") for leg in p["legs"]),
                 "ORDER_DIRECTION_INVALID", "Action and position intents disagree.")
-        require((p["reservation_id"] is not None and p["close_permit_id"] is None) if opening else
+        require(p["close_permit_id"] is None if opening else
                 (p["reservation_id"] is None and p["close_permit_id"] is not None),
-                "ORDER_AUTHORITY_INVALID", "OPEN needs reservation; CLOSE needs a separate close permit.")
+                "ORDER_AUTHORITY_INVALID", "Only a reduction can consume a close permit.")
     elif name == "OptionOrderGroupCommand":
         group = p["order_group"]
         require(group["status"] == "PENDING", "SPEC_INVALID", "Commands cannot supply an execution state.")

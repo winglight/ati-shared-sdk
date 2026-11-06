@@ -211,6 +211,17 @@ class OptionOrdersClient(OptionServiceHttpClient):
         from .cancel import OptionCancelClient
         return await OptionCancelClient.request_cancel(self, group_id, request)
 
+    async def finish_confirmed_reprice(self, group_id, request, *, abandon=False):
+        from .reprice import ConfirmedOpenRepriceResult, OptionReplaceRequest
+        request = OptionReplaceRequest.model_validate(request.model_dump(mode="json"))
+        operation = "abandon" if abandon else "finish"
+        result = ConfirmedOpenRepriceResult.model_validate(await self._response(
+            "/internal/options/v1/order-groups/" + quote(group_id, safe="") + "/confirmed-reprice/" + operation,
+            request.context, request.model_dump(mode="json")))
+        require((result.command_id, result.previous_group_id) == (request.command_id, group_id),
+            "REPLACEMENT_SCOPE_CONFLICT", "Orders resolved another price instruction.")
+        return result
+
     async def reconcile_allocations(self, request):
         from .allocation_reconciliation import ProtectionAllocationReceipt
         request = ProtectionTerminalRequest.model_validate(request.model_dump(mode="json"))
@@ -241,6 +252,15 @@ class OptionOrdersClient(OptionServiceHttpClient):
             command.order_group.execution_target, command.model_dump(mode="json"), expected_status=202))
         require((result.command_id, result.resource_id) == (command.order_group.command_id, command.order_group.order_group_id),
                 "ORDERS_CONTROL_RESPONSE_INVALID", "Orders accepted another command.")
+        return result
+
+    async def submit_confirmed_open(self, request) -> CommandAccepted:
+        from .confirmed_open import ConfirmedOptionOpen
+        request = ConfirmedOptionOpen.model_validate(request.model_dump(mode="json"))
+        result = CommandAccepted.model_validate(await self._response("/internal/options/v1/order-groups/confirmed-open",
+            request.spec.execution_target, request.model_dump(mode="json"), expected_status=202))
+        require((result.command_id, result.resource_id) == (request.order_id, request.order_id+"_open"),
+                "ORDERS_CONTROL_RESPONSE_INVALID", "Orders accepted another confirmed limit.")
         return result
 
     async def retire_expired_unsent(self, command):

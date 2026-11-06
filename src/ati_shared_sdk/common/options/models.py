@@ -885,6 +885,7 @@ class OptionExitRule(OptionModel):
     underlying_direction: Literal['UP', 'DOWN'] | None
     underlying_stop: str | None
     keep_take_profit: bool
+    trailing_profit_distance: str | None = None
 
 
 class OptionDailySchedule(OptionModel):

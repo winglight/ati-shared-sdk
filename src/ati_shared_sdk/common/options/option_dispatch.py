@@ -20,20 +20,26 @@ class OptionDispatchApproval(EvidenceModel):
     command_hash: Hash
     guardian_instance_id: Identifier
     spec: OptionExecutionSpec
-    market: OptionMarketEvidence
+    market: OptionMarketEvidence | None
     checked_at: str
     valid_until: str
 
     def check(self, command, now):
         require(self.command_hash == command.payload_hash, "DISPATCH_AUTHORIZATION_INVALID", "Orders authorized another command.")
         validate_command_for_spec(command.model_dump(mode="json"), self.spec.model_dump(mode="json"))
-        if command.order_group.action == "OPEN":
+        opening = command.order_group.action == "OPEN"
+        if opening:
             require(within_entry_window(self.spec, now),
                     "ENTRY_WINDOW_CLOSED", "The confirmed entry window closed before native dispatch.")
-        require(self.market.snapshot_hash == command.quote_snapshot_hash and self.market.query.context == command.order_group.execution_target,
-                "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
+        if opening and command.order_group.reservation_id is None:
+            require(self.market is None and command.quote_snapshot_hash == self.spec.confirmation.review_snapshot_hash,
+                "DISPATCH_AUTHORIZATION_INVALID", "Direct limit dispatch must retain the user's confirmed price review.")
+        else:
+            require(self.market is not None and self.market.snapshot_hash == command.quote_snapshot_hash
+                    and self.market.query.context == command.order_group.execution_target,
+                    "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
         checked, expiry = utc_datetime(self.checked_at), utc_datetime(self.valid_until)
-        quote_bound = utc_datetime(command.expires_at) if command.order_group.action == "OPEN" else utc_datetime(self.market.expires_at)
+        quote_bound = utc_datetime(command.expires_at) if opening else utc_datetime(self.market.expires_at)
         require(checked <= now < expiry <= min(utc_datetime(command.expires_at), quote_bound),
                 "DISPATCH_AUTHORIZATION_EXPIRED", "Orders dispatch authorization is no longer current.")
 
