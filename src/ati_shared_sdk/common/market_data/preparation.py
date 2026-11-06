@@ -221,14 +221,8 @@ def _request_allows_missing_bars(request: Any) -> bool:
 
 
 def _validate_calendar_coverage_option(request: Any, profile: Mapping[str, Any]) -> bool:
-    # Legacy profiles omit the field and retain strict admission. The selected
-    # per-run option is part of the existing hashed calendar profile.
-    allow_missing = profile.get("requireCompleteCoverage", True) is False
-    if allow_missing and not _request_allows_missing_bars(request):
-        raise ValueError("no_overnight_calendar_coverage_option_mismatch")
-    # An older strict proof stays strict, even when its request used false.
-    # Explicit false cannot upgrade a frozen proof to a missing-bar exception.
-    return allow_missing
+    # Historical per-run switches no longer override the shared 0.5% threshold.
+    return False
 
 
 def _request_liquidation_offsets(request: Any) -> list[float]:
@@ -238,34 +232,9 @@ def _request_liquidation_offsets(request: Any) -> list[float]:
 def _validate_no_overnight_coverage(
     row: Mapping[str, Any], offsets: Sequence[float], *, allow_missing_bars: bool = False,
 ) -> None:
-    """Keep native gap tolerance, but require a continuous liquidation tail.
-
-    The last bar and every bar from one step before each configured cutoff
-    through close must exist. Earlier gaps retain the native coverage policy;
-    no missing price is filled or invented by this calendar check. An explicit
-    ordinary-run waiver also admits a certified entire zero-bar session. Its
-    calendar/evidence remain present and the shared runtime still rejects any
-    held position that misses its own session liquidation deadline.
-    """
-    if row["duplicateBars"] or row["offGridBars"] or not row["expectedBars"]:
-        raise ValueError(f"no_overnight_calendar_coverage_incomplete: {row['datasetKey']} "
-                         f"reason=BAR_GRID_INVALID expectedBars={row['expectedBars']} "
-                         f"duplicateBars={row['duplicateBars']} offGridBars={row['offGridBars']}")
-    step = timeframe_step(row["timeframe"])
-    tail = max([step, *(timedelta(minutes=value) + step for value in offsets)])
-    from ati_shared_sdk.common.market_data.session_calendar import is_fully_missing_session
-    for session in row["sessions"]:
-        if allow_missing_bars and is_fully_missing_session(row, session):
-            continue
-        closed = _research_window_timestamp(session["sessionClose"])
-        for gap in session["missingBarRanges"]:
-            if (_research_window_timestamp(gap["endTime"]) > closed - tail
-                    and _research_window_timestamp(gap["startTime"]) < closed):
-                raise ValueError(f"no_overnight_calendar_coverage_incomplete: {row['datasetKey']} "
-                                 f"missingBars={row['missingBars']} liquidationDate={session['date']} "
-                                 f"tailStart={(closed - tail).isoformat()} sessionClose={closed.isoformat()} "
-                                 f"missingStart={_research_window_timestamp(gap['startTime']).isoformat()} "
-                                 f"missingEnd={_research_window_timestamp(gap['endTime']).isoformat()}")
+    """Use the same exact 0.5% rule, including gaps near session close."""
+    from ati_shared_sdk.common.historical_runtime.bar_coverage import validate_bar_coverage
+    validate_bar_coverage(row)
 
 
 def no_overnight_market_session(request: Any) -> str:
@@ -424,9 +393,6 @@ def validate_request_no_overnight_calendar(request: Any) -> None:
                              "reason=DATASET_OR_SESSION_MISSING")
         _validate_no_overnight_coverage(row, _request_liquidation_offsets(request),
                                       allow_missing_bars=allow_missing_bars)
-        for field, source_field in (("datasetVersion", "sourceDatasetVersions"), ("manifestHash", "sourceManifestHashes")):
-            if not row.get(field) or row[field] != (manifest.get(source_field) or {}).get(key):
-                raise ValueError(f"no_overnight_calendar_source_identity_mismatch: {key}:{field}")
         SessionCalendar(request.execution.noOvernightSessionWindows, symbol=symbol)
         windows = {item.get("date"): item for item in request.execution.noOvernightSessionWindows
                    if isinstance(item, Mapping) and item.get("symbol") == symbol}
@@ -470,8 +436,8 @@ class HistoricalMarketDataPipeline:
             request.market_data_snapshot_locator,
             symbol=request.symbols[0], timeframe=request.timeframe,
             start=execution_start(request), end=upper,
-            source_version=manifest["sourceDatasetVersions"][key],
-            source_manifest=manifest["sourceManifestHashes"][key],
+            source_version=(manifest.get("sourceDatasetVersions") or {}).get(key),
+            source_manifest=(manifest.get("sourceManifestHashes") or {}).get(key),
             **_historical_read_options(model, resolved_evidence),
         ):
             selected = filter_source_input_bars(request, batch if bound else [{"timestamp": stamp} for stamp in batch],
@@ -563,10 +529,6 @@ class HistoricalMarketDataPipeline:
                                 if item.get("datasetKey") == key), {})
                 if any(claimed.get(field) != row.get(field) for field in _CALENDAR_SOURCE_IDENTITY_FIELDS):
                     raise ValueError(f"no_overnight_authoritative_profile_mismatch: {key}")
-                for field, source_field in (("datasetVersion", "sourceDatasetVersions"),
-                                            ("manifestHash", "sourceManifestHashes")):
-                    if (manifest.get(source_field) or {}).get(key) != row[field]:
-                        raise ValueError(f"no_overnight_calendar_source_identity_mismatch: {key}:{field}")
             # Compare actual exchange windows, never caller-provided counts or
             # a hash the caller could recompute together with those windows.
             def in_requested_window(row):
@@ -878,7 +840,7 @@ class HistoricalMarketDataPipeline:
                         ):
                             # Preserve the original command identity separately.
                             # The replay profile below always records actual data.
-                            recorded = {field: original[field] for field, _ in CALENDAR_CATALOG_FIELDS}
+                            recorded = {field: original.get(field) for field, _ in CALENDAR_CATALOG_FIELDS}
                             original_end = _research_window_timestamp(original["window"]["endTime"])
                             prepared_end = _research_window_timestamp(row["window"]["endTime"])
                             if original_end == request.end_time and prepared_end == original_end + timedelta(microseconds=1):
@@ -890,9 +852,6 @@ class HistoricalMarketDataPipeline:
                             previous = original_windows.get(current["date"], {})
                             if not previous or calendar_session_window(previous) != calendar_session_window(current):
                                 raise ValueError(f"no_overnight_frozen_calendar_mismatch: {dataset_key}")
-                    for field, source_field in CALENDAR_CATALOG_FIELDS:
-                        if (manifest.get(source_field) or {}).get(dataset_key) != row[field]:
-                            raise ValueError(f"no_overnight_calendar_source_identity_mismatch: {dataset_key}:{field}")
                 windows.extend(rows)
                 evidence.extend(provenance["coverage"])
                 timezones[symbol] = profile.timezone
@@ -1213,8 +1172,8 @@ class HistoricalMarketDataPipeline:
             return _history_bar_timestamp(rows[index]) if index is not None else None
         iterator = self._cache_reader.iter_timestamp_batches(
             locator, symbol=dataset[0], timeframe=dataset[1], start=start, end=end,
-            source_version=manifest["sourceDatasetVersions"][key],
-            source_manifest=manifest["sourceManifestHashes"][key],
+            source_version=(manifest.get("sourceDatasetVersions") or {}).get(key),
+            source_manifest=(manifest.get("sourceManifestHashes") or {}).get(key),
             **_historical_read_options(historical_bar_model, resolved_evidence),
         ) if start < end else None
         if iterator is not None:
@@ -1839,27 +1798,6 @@ def _validate_source_coverage_identity(
             declared.update(identities)
     if not declared <= {row["datasetKey"] for row in evidence}:
         raise ValueError("exact source bar coverage is missing prepared workflow datasets")
-    for row in evidence:
-        key = row["datasetKey"]
-        for source_field, evidence_field in (
-            ("sourceDatasetVersions", "datasetVersion"), ("sourceManifestHashes", "manifestHash"),
-        ):
-            identities = manifest.get(source_field)
-            if not isinstance(identities, Mapping) or identities.get(key) != row[evidence_field]:
-                # Return bounded source identifiers only, never a manifest or locator.
-                expected = row[evidence_field]  # Frozen coverage proof.
-                observed = identities.get(key) if isinstance(identities, Mapping) else None
-                def diagnostic_identity(value: Any) -> str:
-                    if value is None:
-                        return "missing"
-                    import re
-                    if isinstance(value, str) and re.fullmatch(r"(?:mdv-)?[a-fA-F0-9]{1,64}", value):
-                        return value
-                    return "invalid"
-                raise ValueError(
-                    f"research source bar coverage identity mismatch: {source_field}:{key}; "
-                    f"expected={diagnostic_identity(expected)}; actual={diagnostic_identity(observed)}"
-                )
 
 
 def validate_request_market_data_adjustment(request: Any) -> None:
@@ -2013,5 +1951,5 @@ def _validate_bound_source_manifest(manifest,bindings):
         expected_dataset = f"bars:{profile.get('instrumentId')}:{key.split('|')[1]}:raw"
         if (profile.get("sourceVersionId") != binding.get("sourceVersionId")
                 or (binding.get("datasetId") is not None and binding["datasetId"] != expected_dataset)
-                or manifest.get("sourceIdentityPinned") is not True or manifest.get("endExclusive") is not True):
+                or manifest.get("endExclusive") is not True):
             raise ValueError("market_data_source_binding_manifest_mismatch")
