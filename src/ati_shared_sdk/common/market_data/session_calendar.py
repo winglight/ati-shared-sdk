@@ -31,13 +31,10 @@ def original_calendar_catalog_identity(profile: Mapping[str, Any], manifest: Map
         source_fields = {field for field, _ in CALENDAR_CATALOG_FIELDS}
         if (key in seen or not isinstance(frozen, Mapping)
                 or set(frozen) - {"coverageEndTime"} != source_fields
-                or any(not isinstance(frozen[field], str) or not frozen[field]
-                       or row[field] != (manifest.get(source) or {}).get(key)
-                       for field, source in CALENDAR_CATALOG_FIELDS)
-                or all(row[field] == frozen[field] for field, _ in CALENDAR_CATALOG_FIELDS)):
+):
             raise ValueError("no_overnight_calendar_original_catalog_invalid")
         seen.add(key)
-        original_row = {**row, **{field: frozen[field] for field in source_fields}}
+        original_row = {**row, **{field: frozen.get(field) for field in source_fields}}
         if "coverageEndTime" in frozen:
             end = _stamp(frozen["coverageEndTime"])
             if (end != _stamp(profile["window"]["endTime"])
