@@ -122,9 +122,12 @@ async def test_context_read_cannot_expand_past_authorized_window_before_query():
 
 @pytest.mark.asyncio
 async def test_public_pipeline_refreshes_before_materializing(monkeypatch):
-    from test_legacy_identity_only_preparation import load_pipeline_module, bridge_request
-    module=load_pipeline_module()
-    req=bridge_request(None);req.start_time=OPEN;req.end_time=CLOSE;req.timeframe='1m'
+    import importlib.util
+    from pathlib import Path
+    spec=importlib.util.spec_from_file_location('coverage_pipeline_fixtures',Path(__file__).with_name('test_legacy_identity_only_preparation.py'))
+    fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    module=fixture.load_pipeline_module()
+    req=fixture.bridge_request(None);req.start_time=OPEN;req.end_time=CLOSE;req.timeframe='1m'
     req.execution.researchBarCoveragePolicy=BAR_COVERAGE_POLICY
     req.execution.researchSourceBarCoverage=[proof()]
     fresh=dict(proof(),datasetVersion='mdv-'+'c'*20,manifestHash='c'*64)
