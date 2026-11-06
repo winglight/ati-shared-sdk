@@ -1,7 +1,7 @@
 """Versioned original-Audit source policy; typing is not authorization.
 
-The Cloud owner admits this only from its immutable, authorized plan migration.
-SDK workers consume the admitted request, never choose or migrate a policy.
+Optional policy metadata is retained for historical compatibility. Current readable
+source identity is recorded for every request, including requests without a migration.
 """
 from collections.abc import Mapping
 from copy import deepcopy
@@ -13,7 +13,7 @@ CURRENT = 'CURRENT_READABLE_SOURCE_V1'
 
 def validate_source_identity_policy(value):
     if value is None:
-        return None  # Existing requests retain strict frozen-source behavior.
+        return None  # No migration metadata; use and record the readable source.
     if (not isinstance(value, Mapping) or set(value) != {
             'schemaVersion', 'mode', 'revision', 'migrationId', 'evidenceNamespace'}
             or value.get('schemaVersion') != SCHEMA or value.get('mode') != CURRENT
@@ -31,8 +31,6 @@ def request_source_identity_policy(request):
 
 def record_source_observation(request, manifest, *, warning=None):
     policy = request_source_identity_policy(request)
-    if policy is None:
-        return
     # Fresh actual source identity, never relabel it as the old frozen identity.
     previous = getattr(request.execution, 'sourceIdentityObservation', None)
     warnings = [w for w in previous.get('warnings', []) if w in (
