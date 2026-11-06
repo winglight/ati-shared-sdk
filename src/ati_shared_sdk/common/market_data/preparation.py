@@ -1792,10 +1792,6 @@ def _validate_source_coverage_identity(
                    for field in ("datasetKey", "redisKey", "checksum")) for row in references)):
         raise ValueError("research source bar coverage requires valid prepared references")
     declared = {row["datasetKey"] for row in references}
-    for field in ("sourceDatasetVersions", "sourceManifestHashes"):
-        identities = manifest.get(field)
-        if isinstance(identities, Mapping):
-            declared.update(identities)
     if not declared <= {row["datasetKey"] for row in evidence}:
         raise ValueError("exact source bar coverage is missing prepared workflow datasets")
 
