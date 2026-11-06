@@ -638,7 +638,8 @@ class HistoricalMarketDataPipeline:
                 raise ValueError("daily_clock_execution_source_binding_mismatch")
             daily_clock_owner_ref = daily_contract["ownerRef"]
             pinned_read = True
-        source_coverage = validate_request_research_bar_coverage(request, datasets=unique)
+        source_coverage = await refresh_request_research_bar_coverage(
+            request, self._query_client, datasets=unique)
         if source_coverage is not None:
             # Exact, window-scoped source evidence supersedes the legacy
             # catalog-boundary boolean only after every required dataset passes.
@@ -1696,6 +1697,75 @@ def _validate_research_data_manifest(
         # or unindexed chunks before that read, even if the query label fits.
         bounds(metadata.get("chunkStartTime"), metadata.get("chunkEndTime"),
                f"chunk {key}", dataset_windows.get(key, query_window))
+
+
+async def refresh_request_research_bar_coverage(
+    request: Any, query_client: Any, *, datasets: Sequence[tuple[str, str]],
+) -> list[dict[str, Any]] | None:
+    """Rebuild this request's proof from readable data, never relabel old proof.
+
+    The old request supplies only authorized scope/session choices. Actual coverage,
+    gaps and higher-context prefix evidence come from the current query. Later
+    preparation checks compare this fresh proof with this run's actual references.
+    Persisted historical requests/results are not modified by this function.
+    """
+    from copy import copy, deepcopy
+    execution = getattr(request, "execution", None)
+    policy = getattr(execution, "researchBarCoveragePolicy", None)
+    if policy is None:
+        return None
+    previous = getattr(execution, "researchSourceBarCoverage", None)
+    if not isinstance(previous, list) or not previous or any(not isinstance(row, Mapping) for row in previous):
+        raise ValueError("research source coverage scope is missing")
+    scoring = [row for row in previous if row.get("coverageRole") != "HIGHER_CONTEXT"]
+    sessions, zones = ({row.get(field) for row in scoring} for field in ("session", "timezone"))
+    if len(sessions) != 1 or len(zones) != 1 or None in sessions or None in zones:
+        raise ValueError("research source coverage session or timezone is ambiguous")
+    session, zone = next(iter(sessions)), next(iter(zones))
+    if getattr(execution, "marketSession", None) not in (None, session):
+        raise ValueError("research source coverage session differs from requested session")
+    keys = [row.get("datasetKey") for row in previous]
+    required = {"|".join(_dataset_key(*dataset)) for dataset in datasets}
+    if len(keys) != len(set(keys)) or not required <= set(keys):
+        raise ValueError("research source coverage datasets differ from requested datasets")
+    coverage_datasets = [_dataset_key(row.get("symbol", ""), row.get("timeframe", "")) for row in previous]
+    if ["|".join(dataset) for dataset in coverage_datasets] != keys:
+        raise ValueError("research source coverage dataset labels are invalid")
+    allowed = validate_request_research_data_window(request)
+    source_windows = getattr(execution, "researchContextSourceWindows", None)
+    if source_windows is not None:
+        if not isinstance(source_windows, Mapping):
+            raise ValueError("research context source windows are invalid")
+        for bounds in source_windows.values():
+            if not isinstance(bounds, Mapping) or set(bounds) != {"startTime", "endTime"}:
+                raise ValueError("research context source window is invalid")
+            lower, upper = (_research_window_timestamp(bounds[field]) for field in ("startTime", "endTime"))
+            if not lower < upper or (allowed is not None and not allowed[0] <= lower < upper <= allowed[1]):
+                raise ValueError("research_data_window_violation: context coverage read leaves authorized data window")
+    loader = getattr(query_client, "market_session_coverage", None)
+    if not callable(loader):
+        raise ValueError("current research source coverage resolver is unavailable")
+    result = await loader(
+        coverage_datasets, start=request.start_time, end=request.end_time,
+        session=session, timezone_name=zone, coverage_policy=policy,
+        dataset_roles=getattr(execution, "researchDatasetRoles", None),
+        source_windows=getattr(execution, "researchContextSourceWindows", None),
+        source_bindings=getattr(request, "market_data_source_bindings", None) or None,
+    )
+    # Validate a detached candidate. Old locators are not the new preparation;
+    # all scope/clock/history checks still apply to the actual returned proof.
+    candidate = copy(request)
+    candidate.execution = deepcopy(execution)
+    candidate.market_data_snapshot_locator = None
+    actual = result.get("coverage") if isinstance(result, Mapping) else None
+    if (not isinstance(actual, list) or len(actual) != len(keys)
+            or any(not isinstance(row, Mapping) for row in actual)
+            or {row.get("datasetKey") for row in actual} != set(keys)):
+        raise ValueError("current research coverage datasets differ from requested datasets")
+    candidate.execution.researchSourceBarCoverage = deepcopy(actual)
+    fresh = validate_request_research_bar_coverage(candidate, datasets=datasets)
+    request.execution.researchSourceBarCoverage = deepcopy(fresh)
+    return fresh
 
 
 def validate_request_research_bar_coverage(
