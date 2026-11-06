@@ -141,3 +141,31 @@ async def test_public_pipeline_refreshes_before_materializing(monkeypatch):
     with pytest.raises(Observed):
         await pipeline.prepare(req,[('MNQ','1m')],require_complete_coverage=True)
     query.market_session_coverage.assert_awaited_once()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode',['backtest','simulation'])
+async def test_original_command_proof_is_separate_from_actual_prepared_data(mode, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from ati_shared_sdk.common.market_data.references import decode_reference_locator
+    spec=importlib.util.spec_from_file_location('identity_pipeline_fixtures',Path(__file__).with_name('test_legacy_identity_only_preparation.py'))
+    fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+    module=fixture.load_pipeline_module()
+    req=fixture.bridge_request(None);req.mode=mode;req.start_time=OPEN;req.end_time=CLOSE;req.timeframe='1m'
+    req.execution.researchBarCoveragePolicy=BAR_COVERAGE_POLICY
+    original=[proof()];req.execution.researchSourceBarCoverage=deepcopy(original)
+    fresh=dict(proof(),datasetVersion='mdv-'+'c'*20,manifestHash='c'*64)
+    query=SimpleNamespace(market_session_coverage=AsyncMock(return_value={'coverage':[fresh]}))
+    pipeline=module.HistoricalMarketDataPipeline(query_client=query,cache_reader=object())
+    raw={'startTime':text(OPEN),'endTime':text(CLOSE),'adjustmentView':'qfq_split',
+         'sourceDatasetVersions':{'MNQ|1m':fresh['datasetVersion']},'sourceManifestHashes':{'MNQ|1m':fresh['manifestHash']},
+         'references':[{'datasetKey':'MNQ|1m','redisKey':'actual','checksum':'chunk'}]}
+    monkeypatch.setattr(pipeline,'_prepare_with_history',AsyncMock(return_value=raw))
+    locator=await pipeline.prepare(req,[('MNQ','1m')],require_complete_coverage=True)
+    manifest=decode_reference_locator(locator)
+    assert manifest['frozenResearchSourceCoverage']==original
+    assert req.execution.researchSourceBarCoverage==[fresh]
+    assert manifest['sourceDatasetVersions']['MNQ|1m']==fresh['datasetVersion']
+    assert 'frozenResearchSourceCoverage' not in raw
+    req.execution.researchSourceBarCoverage[0]['datasetVersion']='later'
+    assert decode_reference_locator(locator)['frozenResearchSourceCoverage']==original
