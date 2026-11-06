@@ -1,7 +1,7 @@
 from datetime import datetime,timedelta,UTC
 from types import SimpleNamespace
 import pytest
-from ati_shared_sdk.common.market_data.preparation import resolve_native_bar_coverage,HistoricalMarketDataPipeline
+from ati_shared_sdk.common.market_data.preparation import resolve_native_bar_coverage
 START=datetime(2025,3,10,13,30,tzinfo=UTC)
 END=START+timedelta(minutes=200)
 def manifest(exclusive=True,secondary=False):
@@ -62,15 +62,25 @@ async def test_unknown_profile_not_assumed():
     with pytest.raises(ValueError,match='native_bar_coverage_unknown'):
         await resolve_native_bar_coverage(request(),Reader(200),datasets=[('MNQ','1m')],manifest=m)
 @pytest.mark.asyncio
-async def test_public_pipeline_does_not_fall_back_to_catalog_ranges():
-    import importlib.util
-    from pathlib import Path
-    spec=importlib.util.spec_from_file_location('native_unknown_fixtures',Path(__file__).with_name('test_legacy_identity_only_preparation.py'))
-    fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
-    pipeline=HistoricalMarketDataPipeline(query_client=object(),cache_reader=object())
-    with pytest.raises(ValueError,match='native_bar_coverage_unknown'):
-        await pipeline.prepare(fixture.bridge_request(None),[('MNQ','5m')],require_complete_coverage=True)
-    assert not pipeline._active_preparations
+@pytest.mark.parametrize('session', [None, 'ETH'])
+async def test_unavailable_cme_calendar_uses_prepared_timestamps(session):
+    dataset = [('MNQ', '1m')]
+    with pytest.raises(ValueError, match='exact CME equity calendar evidence bounds'):
+        await resolve_native_bar_coverage(request('ETH'), Reader(200), datasets=dataset, manifest=manifest())
+    rows = await resolve_native_bar_coverage(request(session), Reader(200), datasets=dataset,
+                                             manifest=manifest(), allow_observed=True)
+    assert rows == [{'datasetKey': 'MNQ|1m', 'coverageBasis': 'OBSERVED_TIMESTAMPS', 'observedBars': 200,
+                     'firstBarTime': START.isoformat(), 'lastBarTime': (END-timedelta(minutes=1)).isoformat()}]
+    with pytest.raises(ValueError, match=r'market_data_missing: MNQ\|1m'):
+        await resolve_native_bar_coverage(request(session), Reader(0), datasets=dataset,
+                                          manifest=manifest(), allow_observed=True)
+
+
+@pytest.mark.asyncio
+async def test_observed_fallback_does_not_override_known_missing_bars():
+    with pytest.raises(ValueError, match='requested-window missing bars'):
+        await resolve_native_bar_coverage(request('RTH'), Reader(198), datasets=[('MNQ', '1m')],
+                                          manifest=manifest(), allow_observed=True)
 
 @pytest.mark.asyncio
 async def test_clipped_prepared_tail_keeps_full_expected_denominator():

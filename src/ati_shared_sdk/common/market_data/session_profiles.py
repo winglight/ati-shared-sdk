@@ -5,6 +5,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 
+class SessionCalendarUnavailable(ValueError):
+    """An exact exchange schedule cannot be resolved for this scope."""
+
+
 @dataclass(frozen=True)
 class ExactSessionProfile:
     name: str
@@ -52,7 +56,7 @@ def exact_session_profile(
         # timestamps alone cannot prove it is clipped to cash RTH. Futures
         # daily bars likewise represent Globex trade dates, not cash sessions.
         return ExactSessionProfile("CME_US_CASH_RTH", "XNYS", "America/New_York", False)
-    raise ValueError(
+    raise SessionCalendarUnavailable(
         f"no exact session profile for calendar={calendar_code}, session={session}, "
         f"instrument={instrument_id}, timeframe={timeframe}"
     )
@@ -98,9 +102,12 @@ def exact_session_schedule(
     if profile.name == "CME_EQUITY_GLOBEX_ETH":
         from ati_shared_sdk.common.market_data.cme_calendar import cme_equity_matching_sessions
 
-        result = cme_equity_matching_sessions(instrument_id, start, end)
+        try:
+            result = cme_equity_matching_sessions(instrument_id, start, end)
+        except ValueError as exc:
+            raise SessionCalendarUnavailable(str(exc)) from exc
         if any(len(row["matchingIntervals"]) != 1 for row in result["sessions"]):
-            raise ValueError(
+            raise SessionCalendarUnavailable(
                 "exact CME ETH research requires continuous sessions; historical market pauses "
                 "need interval-aware execution support (trade dates before 2021-06-28)"
             )

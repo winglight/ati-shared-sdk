@@ -237,7 +237,7 @@ def _validate_no_overnight_coverage(
     validate_bar_coverage(row)
 
 
-def no_overnight_market_session(request: Any) -> str:
+def no_overnight_market_session(request: Any, *, default: str | None = None) -> str:
     """Resolve an explicit selection; a research RTH calendar never implies ETH."""
     execution = request.execution
     explicit = getattr(execution, "marketSession", None)
@@ -255,6 +255,8 @@ def no_overnight_market_session(request: Any) -> str:
         metadata = getattr(target, "metadata", None)
         if isinstance(metadata, Mapping) and metadata.get("session"):
             selected.add(str(metadata["session"]).strip().upper())
+    if not selected and default is not None:
+        selected.add(default)
     if len(selected) != 1:
         raise ValueError("no_overnight_session_selection_missing_or_conflicting: select an explicit RTH or ETH market session")
     session = selected.pop()
@@ -611,7 +613,6 @@ class HistoricalMarketDataPipeline:
             require_complete_coverage = False
         native_requested = source_coverage is None
         if native_requested:
-            native_coverage_session(request)
             require_complete_coverage = False
         if source_coverage is not None:
             # Exact, window-scoped source evidence supersedes the legacy
@@ -799,9 +800,16 @@ class HistoricalMarketDataPipeline:
                     manifest["contextReadWindows"] = {key: dict(value) for key, value in context_read_windows.items()}
         if native_requested:
             native_coverage = await resolve_native_bar_coverage(
-                request, self._cache_reader, datasets=unique, manifest=manifest)
+                request, self._cache_reader, datasets=unique, manifest=manifest,
+                allow_observed=not no_overnight)
             _validate_source_coverage_identity(native_coverage, manifest)
-            manifest = {**manifest, "nativeActualBarCoverage": deepcopy(native_coverage)}
+            exact = [row for row in native_coverage if "expectedBars" in row]
+            observed = [row for row in native_coverage if "expectedBars" not in row]
+            manifest = dict(manifest)
+            if exact:
+                manifest["nativeActualBarCoverage"] = exact
+            if observed:
+                manifest["nativeObservedBarCoverage"] = observed
         if no_overnight:
             from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile
 
@@ -1679,20 +1687,20 @@ def _validate_research_data_manifest(
                f"chunk {key}", dataset_windows.get(key, query_window))
 
 
-def native_coverage_session(request: Any) -> str:
+def native_coverage_session(request: Any, *, default: str | None = None) -> str:
     try:
-        return no_overnight_market_session(request)
+        return no_overnight_market_session(request, default=default)
     except ValueError as exc:
         raise ValueError("native_bar_coverage_unknown: execution.marketSession or an unambiguous original session profile is missing") from exc
 
 
 async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datasets: Sequence[tuple[str, str]],
-                                     manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+                                     manifest: Mapping[str, Any], allow_observed: bool = False) -> list[dict[str, Any]]:
     """Certify every consumed dataset from its actual prepared payload labels."""
     from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY
     from ati_shared_sdk.common.market_data.session_coverage import SessionCoverageAccumulator
-    from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile
-    session = native_coverage_session(request)
+    from ati_shared_sdk.common.market_data.session_profiles import SessionCalendarUnavailable, exact_session_profile
+    session = native_coverage_session(request, default="ETH" if allow_observed else None)
     reader = getattr(cache_reader, "iter_timestamp_batches", None)
     if not callable(reader):
         raise ValueError("native_bar_coverage_unknown: prepared timestamp reader is unavailable")
@@ -1701,20 +1709,22 @@ async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datase
         symbol, timeframe = _dataset_key(*dataset)
         key = "|".join((symbol, timeframe))
         profile = (manifest.get("datasetProfiles") or {}).get(key)
-        if not isinstance(profile, Mapping):
-            raise ValueError("native_bar_coverage_unknown: actual source calendar profile is missing")
-        try:
-            exact = exact_session_profile(profile.get("calendar"), session, profile.get("instrumentId"), timeframe)
-        except ValueError as exc:
-            raise ValueError("native_bar_coverage_unknown: source calendar has no exact requested session") from exc
         exclusive = bool((manifest.get("datasetEndExclusive") or {}).get(key, manifest.get("endExclusive", False)))
         end = request.end_time if exclusive else request.end_time + timedelta(microseconds=1)
         version = (manifest.get("sourceDatasetVersions") or {}).get(key)
         source_hash = (manifest.get("sourceManifestHashes") or {}).get(key)
-        accumulator = SessionCoverageAccumulator(symbol=symbol, timeframe=timeframe,
-            instrument_id=profile["instrumentId"], calendar_code=profile["calendar"],
-            session=session, timezone_name=exact.timezone, start=request.start_time, end=end,
-            source_version=version, source_manifest=source_hash)
+        try:
+            if not isinstance(profile, Mapping) or not profile.get("calendar") or not profile.get("instrumentId"):
+                raise SessionCalendarUnavailable("actual source calendar profile is missing")
+            exact = exact_session_profile(profile["calendar"], session, profile["instrumentId"], timeframe)
+            accumulator = SessionCoverageAccumulator(symbol=symbol, timeframe=timeframe,
+                instrument_id=profile["instrumentId"], calendar_code=profile["calendar"],
+                session=session, timezone_name=exact.timezone, start=request.start_time, end=end,
+                source_version=version, source_manifest=source_hash)
+        except SessionCalendarUnavailable as exc:
+            if not allow_observed:
+                raise ValueError(f"native_bar_coverage_unknown: {exc}") from exc
+            accumulator = None
         # Expected slots use the entire logical replay window. Read only the
         # actual prepared bounds: absent portions remain missing, while a
         # proven closed-market tail contributes no expected slots at all.
@@ -1723,11 +1733,24 @@ async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datase
         prepared_end = min(_research_window_timestamp(manifest.get("endTime")),
             _research_window_timestamp((manifest.get("datasetEndTimes") or {}).get(key, manifest.get("endTime"))))
         read_end = min(end, prepared_end if exclusive else prepared_end + timedelta(microseconds=1))
+        observed = 0
+        first = last = None
         if read_start < read_end:
             async for timestamps in reader(encode_reference_locator(manifest), symbol=symbol, timeframe=timeframe,
                     start=read_start, end=read_end, source_version=version, source_manifest=source_hash,
                     **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request))):
-                accumulator.add_timestamps(timestamps)
+                if accumulator is not None:
+                    accumulator.add_timestamps(timestamps)
+                elif timestamps:
+                    observed += len(timestamps)
+                    first = first if first is not None else timestamps[0]
+                    last = timestamps[-1]
+        if accumulator is None:
+            if not observed:
+                raise ValueError(f"market_data_missing: {key} has no prepared bars in the requested window")
+            evidence.append({"datasetKey": key, "observedBars": observed, "coverageBasis": "OBSERVED_TIMESTAMPS",
+                "firstBarTime": first.isoformat(), "lastBarTime": last.isoformat()})
+            continue
         checked = validate_source_bar_coverage([accumulator.finalize()], policy=BAR_COVERAGE_POLICY,
             start=request.start_time, end=end)
         evidence.extend(checked)
