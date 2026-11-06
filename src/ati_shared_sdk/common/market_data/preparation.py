@@ -605,6 +605,10 @@ class HistoricalMarketDataPipeline:
         source_coverage = await refresh_request_research_bar_coverage(
             request, self._query_client, datasets=unique)
         native_coverage = None
+        if no_overnight:
+            # Its actual calendar coverage is certified below; catalog range
+            # completeness is not a stricter substitute for the 0.5% threshold.
+            require_complete_coverage = False
         if source_coverage is None and not no_overnight:
             native_coverage = await resolve_native_bar_coverage(request, self._query_client, datasets=unique)
             require_complete_coverage = False
