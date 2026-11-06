@@ -71,3 +71,11 @@ async def test_public_pipeline_does_not_fall_back_to_catalog_ranges():
     with pytest.raises(ValueError,match='native_bar_coverage_unknown'):
         await pipeline.prepare(fixture.bridge_request(None),[('MNQ','5m')],require_complete_coverage=True)
     assert not pipeline._active_preparations
+
+@pytest.mark.asyncio
+async def test_clipped_prepared_tail_keeps_full_expected_denominator():
+    m=manifest();m['datasetEndTimes']={'MNQ|1m':(END-timedelta(minutes=2)).isoformat()}
+    reader=Reader(198)
+    with pytest.raises(ValueError):
+        await resolve_native_bar_coverage(request(),reader,datasets=[('MNQ','1m')],manifest=m)
+    assert reader.calls[0]['end']==END-timedelta(minutes=2)
