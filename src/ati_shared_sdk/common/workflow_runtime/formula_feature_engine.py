@@ -323,7 +323,7 @@ def formula_feature_market_time(value: Any) -> str | None:
             parsed = parsed.replace(tzinfo=UTC)
     else:
         return None
-    return parsed.astimezone(_MARKET_TZ).strftime("%H:%M:%S")
+    return parsed.astimezone(_MARKET_TZ).time().isoformat(timespec="seconds")
 
 
 def list_formula_feature_fields(query: str | None = None) -> list[dict[str, Any]]:

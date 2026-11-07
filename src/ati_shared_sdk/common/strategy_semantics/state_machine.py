@@ -26,6 +26,7 @@ from .window_dsl import (
     WINDOW_FUNCTIONS,
     WINDOW_DSL_VERSION,
     _PREFIX_VALUE_ERRORS,
+    _prepare_scalar_expression,
 )
 
 
@@ -566,6 +567,20 @@ def scan_state_machine(
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
             raise StateMachineError("Invalid checkpoint machine values; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.machines") from exc
         machine_state = _initial_machine_state(compiled.machines, restored_machines)
+        evaluators = {}
+        if len(partition_rows) >= 32:
+            expressions = [*compiled.exports.values()]
+            for machine in compiled.machines:
+                for transition in machine.transitions:
+                    expressions.extend([transition.when, *transition.assignments.values()])
+            evaluators = {id(expression): _prepare_scalar_expression(expression.tree.body)
+                          for expression in expressions}
+
+        def evaluate(expression, index, extra):
+            evaluator = evaluators.get(id(expression))
+            return (evaluator(window_rows, index, extra) if evaluator is not None
+                    else evaluate_expression(expression, window_rows, index, extra=extra))
+
         for index in range(input_offset, len(window_rows)):
             row = window_rows[index]
             global_index = global_offset + index - input_offset
@@ -575,7 +590,7 @@ def scan_state_machine(
                 _expire_stores(current, machine, global_index)
                 snapshot = dict(current["variables"])
                 extra = {**snapshot, "barIndex": global_index, "parameters": dict(compiled.config.get("parameters") or {}), "machine": machine_env_before}
-                selected = next((transition for transition in machine.transitions if ("*" in transition.from_states or current["state"] in transition.from_states) and bool(evaluate_expression(transition.when, window_rows, index, extra=extra))), None)
+                selected = next((transition for transition in machine.transitions if ("*" in transition.from_states or current["state"] in transition.from_states) and bool(evaluate(transition.when, index, extra))), None)
                 previous_state = current["state"]
                 current["transitioned"] = selected is not None
                 current["enteredState"] = None
@@ -585,7 +600,7 @@ def scan_state_machine(
                     assignments = {
                         name: _normalize_machine_variable(
                             machine.variables[name],
-                            evaluate_expression(expression, window_rows, index, extra=extra),
+                            evaluate(expression, index, extra),
                         )
                         for name, expression in selected.assignments.items()
                     }
@@ -603,7 +618,7 @@ def scan_state_machine(
             env = {"machine": _machine_environment(machine_state), "barIndex": global_index, "parameters": dict(compiled.config.get("parameters") or {})}
             output = dict(row)
             for name, expression in compiled.exports.items():
-                output[name] = evaluate_expression(expression, window_rows, index, extra=env)
+                output[name] = evaluate(expression, index, env)
             all_rows.append(output)
         output_checkpoints[partition_key] = {
             "schemaVersion": "state_checkpoint.v2", "configHash": compiled.config_hash,

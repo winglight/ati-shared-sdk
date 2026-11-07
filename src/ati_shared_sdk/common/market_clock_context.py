@@ -49,8 +49,8 @@ def project_market_clock_rows(rows: Sequence[Mapping], config):
         local = start.astimezone(zone)
         projected = {
             'marketLocalDate': local.date().isoformat(),
-            'marketBarStartTime': local.strftime('%H:%M:%S'),
-            'marketBarCloseTime': end.astimezone(zone).strftime('%H:%M:%S'),
+            'marketBarStartTime': local.time().isoformat(timespec='seconds'),
+            'marketBarCloseTime': end.astimezone(zone).time().isoformat(timespec='seconds'),
             'marketTimestampEpoch': start.timestamp(),
             'marketBarEndEpoch': end.timestamp(),
             'marketLocalWeekday': local.isoweekday(),

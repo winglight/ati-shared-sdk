@@ -263,6 +263,10 @@ def evaluate_window_program(
     if not 0 <= start_index <= len(rows):
         raise ValueError("Window start_index is outside the supplied rows.")
     result = [dict(row) for row in rows]
+    if program.outputs:
+        from .window_numeric_batch import evaluate_numeric_windows
+        if evaluate_numeric_windows(result, program, start_index):
+            return result
     # A standalone batch gets the same reducers as the checkpoint path. A
     # caller supplying cached rows without accumulator state keeps the legacy
     # scan rather than silently starting the accumulator at a truncated tail.
@@ -270,6 +274,12 @@ def evaluate_window_program(
         prefix_states is not None or start_index == 0)
     states = prefix_states if prefix_states is not None else {}
     extra = {"parameters": dict(parameters or {})}
+    # Resolve AST dispatch once for a batch, rather than for every expression
+    # on every bar. Plans are call-local: public ASTs remain mutable, and no
+    # executable closures or row values enter serialized checkpoints.
+    evaluators = ({name: _prepare_scalar_expression(expression.tree.body)
+                   for name, expression in program.outputs.items()}
+                  if len(result) - start_index >= 32 else {})
     for index in range(start_index, len(result)):
         for name, expression in program.outputs.items():
             if use_prefix and name in program.prefix_outputs:
@@ -302,7 +312,9 @@ def evaluate_window_program(
                     value = matched["value"]
                 result[index][name] = value
             else:
-                result[index][name] = evaluate_expression(expression, result, index, extra=extra)
+                evaluator = evaluators.get(name)
+                result[index][name] = (evaluator(result, index, extra) if evaluator is not None
+                                      else evaluate_expression(expression, result, index, extra=extra))
     return result
 
 
@@ -361,6 +373,125 @@ def _numeric_operands(left: Any, right: Any) -> tuple[Any, Any]:
     return left, right
 
 
+def _binary_value(operator: ast.AST, left: Any, right: Any) -> Any:
+    if left is None or right is None:
+        return None
+    left, right = _numeric_operands(left, right)
+    try:
+        if isinstance(operator, ast.Add): return left + right
+        if isinstance(operator, ast.Sub): return left - right
+        if isinstance(operator, ast.Mult): return left * right
+        if isinstance(operator, ast.Div): return left / right
+        if isinstance(operator, ast.FloorDiv): return left // right
+        if isinstance(operator, ast.Mod): return left % right
+        if isinstance(operator, ast.Pow): return left ** right
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    raise KeyError(type(operator))
+
+
+def _comparison_value(operator: ast.AST, left: Any, right: Any) -> bool:
+    comparison_left, comparison_right = _numeric_operands(left, right)
+    if isinstance(operator, ast.Eq): return comparison_left == comparison_right
+    if isinstance(operator, ast.NotEq): return comparison_left != comparison_right
+    if left is None or right is None: return False
+    if isinstance(operator, ast.Lt): return comparison_left < comparison_right
+    if isinstance(operator, ast.LtE): return comparison_left <= comparison_right
+    if isinstance(operator, ast.Gt): return comparison_left > comparison_right
+    if isinstance(operator, ast.GtE): return comparison_left >= comparison_right
+    if isinstance(operator, ast.In): return left in right
+    return left not in right
+
+
+def _prepare_scalar_expression(node: ast.AST):
+    """Bind validated scalar syntax without Python eval/code generation.
+
+    Window/search reducers and uncommon syntax keep the canonical interpreter.
+    In particular BoolOp remains eager, while IfExp and chained comparisons
+    preserve their original evaluation/error order.
+    """
+    if isinstance(node, ast.Constant):
+        value = node.value
+        return lambda rows, index, extra: value
+    if isinstance(node, ast.Name):
+        name = node.id
+        if name in _LITERALS:
+            value = _LITERALS[name]
+            return lambda rows, index, extra: value
+        def lookup(rows, index, extra):
+            row = rows[index] if 0 <= index < len(rows) else {}
+            return extra.get(name, row.get(name))
+        return lookup
+    if isinstance(node, ast.Attribute):
+        value, name = _prepare_scalar_expression(node.value), node.attr
+        def attribute(rows, index, extra):
+            base = value(rows, index, extra)
+            return base.get(name) if isinstance(base, Mapping) else None
+        return attribute
+    if isinstance(node, ast.Subscript):
+        offset = _subscript_offset(node.slice)
+        if offset is not None:
+            value = _prepare_scalar_expression(node.value)
+            return lambda rows, index, extra: (None if index + offset < 0
+                                               else value(rows, index + offset, extra))
+    if (isinstance(node, ast.Call) and node.func.id == "shift" and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, int)):
+        value, amount = _prepare_scalar_expression(node.args[0]), int(node.args[1].value)
+        if isinstance(node.args[0], ast.Name) and node.args[0].id not in _LITERALS:
+            name = node.args[0].id
+            def shifted_name(rows, index, extra):
+                target = index - amount
+                if target < 0:
+                    return None
+                row = rows[target] if target < len(rows) else {}
+                return extra.get(name, row.get(name))
+            return shifted_name
+        return lambda rows, index, extra: (None if index - amount < 0
+                                           else value(rows, index - amount, extra))
+    if isinstance(node, ast.BinOp):
+        left, right = _prepare_scalar_expression(node.left), _prepare_scalar_expression(node.right)
+        operator = node.op
+        return lambda rows, index, extra: _binary_value(
+            operator, left(rows, index, extra), right(rows, index, extra))
+    if isinstance(node, ast.Compare):
+        first = _prepare_scalar_expression(node.left)
+        if (len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+                and ((isinstance(node.comparators[0], ast.Name)
+                      and node.comparators[0].id in {"null", "None"})
+                     or (isinstance(node.comparators[0], ast.Constant)
+                         and node.comparators[0].value is None))):
+            operator = node.ops[0]
+            is_equal = isinstance(operator, ast.Eq)
+            def compare_null(rows, index, extra):
+                value = first(rows, index, extra)
+                if type(value) in (type(None), bool, int, float, str):
+                    return (value is None) if is_equal else (value is not None)
+                return bool(_comparison_value(operator, value, None))
+            return compare_null
+        comparisons = tuple((op, _prepare_scalar_expression(value))
+                            for op, value in zip(node.ops, node.comparators, strict=True))
+        def compare(rows, index, extra):
+            left = first(rows, index, extra)
+            for operator, value in comparisons:
+                right = value(rows, index, extra)
+                if not _comparison_value(operator, left, right):
+                    return False
+                left = right
+            return True
+        return compare
+    if isinstance(node, ast.BoolOp):
+        values = tuple(_prepare_scalar_expression(value) for value in node.values)
+        combine = all if isinstance(node.op, ast.And) else any
+        def boolean(rows, index, extra):
+            evaluated = [value(rows, index, extra) for value in values]
+            return combine(bool(value) for value in evaluated)
+        return boolean
+    if isinstance(node, ast.IfExp):
+        test, yes, no = (_prepare_scalar_expression(value) for value in (node.test, node.body, node.orelse))
+        return lambda rows, index, extra: (yes if test(rows, index, extra) else no)(rows, index, extra)
+    return lambda rows, index, extra: _eval(node, rows, index, extra)
+
+
 def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: Mapping[str, Any]) -> Any:
     if isinstance(node, ast.Constant): return node.value
     if isinstance(node, ast.Name):
@@ -391,28 +522,12 @@ def _eval(node: ast.AST, rows: Sequence[Mapping[str, Any]], index: int, extra: M
         return all(bool(v) for v in values) if isinstance(node.op, ast.And) else any(bool(v) for v in values)
     if isinstance(node, ast.BinOp):
         left, right = _eval(node.left, rows, index, extra), _eval(node.right, rows, index, extra)
-        if left is None or right is None: return None
-        left, right = _numeric_operands(left, right)
-        operators = {ast.Add: lambda: left + right, ast.Sub: lambda: left - right, ast.Mult: lambda: left * right,
-                     ast.Div: lambda: left / right, ast.FloorDiv: lambda: left // right, ast.Mod: lambda: left % right,
-                     ast.Pow: lambda: left ** right}
-        try: return operators[type(node.op)]()
-        except (TypeError, ValueError, ZeroDivisionError, OverflowError): return None
+        return _binary_value(node.op, left, right)
     if isinstance(node, ast.Compare):
         left = _eval(node.left, rows, index, extra)
         for operator, comparator in zip(node.ops, node.comparators, strict=True):
             right = _eval(comparator, rows, index, extra)
-            comparison_left, comparison_right = _numeric_operands(left, right)
-            if isinstance(operator, ast.Eq): passed = comparison_left == comparison_right
-            elif isinstance(operator, ast.NotEq): passed = comparison_left != comparison_right
-            elif left is None or right is None: passed = False
-            elif isinstance(operator, ast.Lt): passed = comparison_left < comparison_right
-            elif isinstance(operator, ast.LtE): passed = comparison_left <= comparison_right
-            elif isinstance(operator, ast.Gt): passed = comparison_left > comparison_right
-            elif isinstance(operator, ast.GtE): passed = comparison_left >= comparison_right
-            elif isinstance(operator, ast.In): passed = left in right
-            else: passed = left not in right
-            if not passed: return False
+            if not _comparison_value(operator, left, right): return False
             left = right
         return True
     if isinstance(node, ast.IfExp):

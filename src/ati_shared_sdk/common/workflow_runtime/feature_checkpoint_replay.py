@@ -274,15 +274,20 @@ class FeatureCheckpointReplay:
                     # Only the last row is needed when a later primary page
                     # has no new row for this feature. Never persist a whole
                     # initial warmup page inside a supposedly bounded state.
-                    self.last_outputs[key] = copy.deepcopy(output)
-                    cached = self.last_outputs[key]
-                    cached["data"]["featureRows"] = cached["data"]["featureRows"][-1:]
-                    cached["data"]["rows"] = len(cached["data"]["featureRows"])
-                    cached["artifacts"]["bars"] = cached["artifacts"]["bars"][-1:]
+                    # Select the bounded continuation before copying it. Wide
+                    # market-only machines can emit thousands of rows and a
+                    # transition on every bar; copying that entire page just to
+                    # discard it repeats most of the preparation's memory work.
+                    cached = {name: value for name, value in output.items()
+                              if name not in {"trace", "stats"}}
+                    cached["data"] = {**output["data"],
+                        "featureRows": output["data"]["featureRows"][-1:],
+                        "rows": len(output["data"]["featureRows"][-1:])}
+                    cached["artifacts"] = {**output["artifacts"],
+                        "bars": output["artifacts"]["bars"][-1:]}
                     # Per-call diagnostics are not continuation state. Retaining
                     # the initial transition trace would grow with the prefix.
-                    cached.pop("trace", None)
-                    cached.pop("stats", None)
+                    self.last_outputs[key] = copy.deepcopy(cached)
                 else:
                     if key not in self.last_outputs:
                         raise ValueError("simulation_feature_checkpoint_initial_feature_rows_missing")

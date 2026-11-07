@@ -104,6 +104,22 @@ def test_aliases_containers_and_candidates_are_independent():
     assert b.model_dump() == original.model_dump()
 
 
+@pytest.mark.parametrize('field', ['position', 'risk', 'state_metrics'])
+def test_scalar_core_models_preserve_aliases_and_fall_back_for_future_mutable_fields(field):
+    original = context()
+    model = getattr(original, field)
+    original.orders['modelAlias'] = model
+    original.orders['dictionaryAlias'] = model.__dict__
+    copied = clone_ee_context(original)
+    assert copied.orders['modelAlias'] is getattr(copied, field)
+    assert copied.orders['dictionaryAlias'] is getattr(copied, field).__dict__
+    assert getattr(copied, field).__dict__ is not model.__dict__
+    model.__dict__['future'] = {'items': [1]}
+    copied = clone_ee_context(original)
+    getattr(copied, field).__dict__['future']['items'].append(2)
+    assert model.__dict__['future'] == {'items': [1]}
+
+
 def test_future_mutable_fields_and_subclasses_use_deepcopy():
     class ExtendedBar(ProtectionBar):
         annotations: list[int] = []

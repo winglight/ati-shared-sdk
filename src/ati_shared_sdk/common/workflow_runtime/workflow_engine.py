@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -15,7 +16,7 @@ import os
 import traceback
 from time import perf_counter
 from types import CodeType
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -3365,7 +3366,12 @@ class StrategyStudioWorkflowEngine:
     ) -> StrategyStudioWorkflowRunState:
         if compact_internal_replay and not trusted_internal_replay:
             raise ValueError("compact_internal_replay requires trusted_internal_replay")
-        run_id = run_id or f"workflow-run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}-{uuid4().hex[:6]}"
+        # ISO formatting avoids platform strftime/locale work on every replay
+        # bar while preserving the existing timestamp-based run ID format.
+        if not run_id:
+            run_stamp = datetime.now(UTC).isoformat(timespec="microseconds")[:26]
+            run_stamp = run_stamp.replace("-", "").replace(":", "").replace("T", "")
+            run_id = f"workflow-run-{run_stamp}-{uuid4().hex[:6]}"
         started_at = datetime.now(UTC).isoformat()
         feedback_nodes = execution_feedback_dependent_node_ids(workflow)
         issues = self.validate(workflow) if validate_workflow else self._execution_feedback_validation_issues(workflow)

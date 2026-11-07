@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any
 
 
 DSL_VERSION = "signal_rule_engine.dsl.v1"
@@ -851,6 +852,12 @@ def evaluate_signal_rule_engine_feature_sets_vectorized(
     for group in configured_groups:
         group_aliases = _feature_set_aliases(group)
         group_key = "+".join(group_aliases)
+        if len(group_aliases) == 1:
+            # rows_by_alias already owns independent row dictionaries. A single
+            # input has no cross-alias collisions and needs no second flattening
+            # copy; multi-input groups retain the full collision checks below.
+            flattened_rows_by_group.append((group_key, rows_by_alias[group_aliases[0]]))
+            continue
         group_rows: list[dict[str, Any]] = []
         for row_index in range(len(anchor_rows)):
             merged: dict[str, Any] = {}
