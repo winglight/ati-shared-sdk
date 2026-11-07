@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable
@@ -19,6 +20,20 @@ _OBSERVER_TIMEOUT_SECONDS = 1.0
 Observer = Callable[[dict[str, Any]], Awaitable[None]]
 preparation_observer: ContextVar[Observer | None] = ContextVar("preparation_observer", default=None)
 _current: ContextVar[PreparationProgress | None] = ContextVar("historical_preparation", default=None)
+
+
+def prepared_manifest_total_rows(manifest: Mapping[str, Any]) -> int | None:
+    """Count the complete reference dataset, never cumulative I/O or attempts."""
+    if manifest.get("referencePreparationComplete") is not True:
+        return None
+    from .references import _declared_dataset_keys
+    keys = _declared_dataset_keys(manifest)
+    counts = manifest.get("datasetRowCounts")
+    if not keys or not isinstance(counts, Mapping) or set(counts) != keys:
+        return None
+    if any(type(counts[key]) is not int or counts[key] < 0 for key in keys):
+        return None
+    return sum(counts[key] for key in keys)
 
 
 class PreparationProgress:

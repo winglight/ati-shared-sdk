@@ -22,7 +22,7 @@ from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_
 from ati_shared_sdk.common.market_data.historical_bar_model import historical_model_identity, is_historical_bar_model, normalize_historical_bar_model
 
 from ati_shared_sdk.common.market_data.query_client import StudioMarketDataQueryClient
-from ati_shared_sdk.common.market_data.preparation_progress import PreparationProgress, observe_preparation, preparation_step, notify_preparation
+from ati_shared_sdk.common.market_data.preparation_progress import PreparationProgress, observe_preparation, preparation_step, notify_preparation, prepared_manifest_total_rows
 from ati_shared_sdk.common.market_data.history_execution import HISTORY_EXECUTION_VERSION, execution_start, first_ready_history_index
 from ati_shared_sdk.common.market_data.session_calendar import (
     CALENDAR_CATALOG_FIELDS, FROZEN_CALENDAR_CATALOG_IDENTITIES, calendar_session_window,
@@ -770,6 +770,7 @@ class HistoricalMarketDataPipeline:
                 async with self._preparation_lock:
                     if self._active_preparations.get(key) is task:
                         self._active_preparations.pop(key, None)
+        task.preparation_progress.snapshot["totalRows"] = prepared_manifest_total_rows(manifest)
         await notify_preparation({**task.preparation_progress.snapshot,
             "nativeRunId": owner_id, "sharedPreparation": False, "waitReason": "request_validation",
             "phase": "validating_prepared_request", "lastProgressAt": datetime.now(UTC).isoformat()})
@@ -967,7 +968,7 @@ class HistoricalMarketDataPipeline:
         attempts = 0
         for attempt in range(_WORKFLOW_HISTORY_PREPARE_MAX_ATTEMPTS):
             attempts = attempt + 1
-            preparation_step("preparing_references", attempt=attempts)
+            preparation_step("preparing_references", attempt=attempts, totalRows=None)
             manifest = await self._prepare_references(
                 datasets,
                 start_times=starts,
@@ -990,7 +991,8 @@ class HistoricalMarketDataPipeline:
                    if pinned_read or input_session_contract else ({"dataset_end_exclusive": {tuple(key.split("|")): True for key in context_read_windows}}
                    if context_read_windows is not None else {})),
             )
-            preparation_step("validating_history", attempt=attempts)
+            preparation_step("validating_history", attempt=attempts,
+                             totalRows=prepared_manifest_total_rows(manifest))
             # Freeze bounds even for a single dataset; worker recovery must not
             # recompute the original, narrower wall-clock estimate.
             manifest = dict(manifest)
