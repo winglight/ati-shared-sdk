@@ -11,6 +11,23 @@ from test_prepared_state_machine import actual_fixture
 from test_prepared_historical_replay import run
 
 
+def test_runtime_frame_copy_matches_deepcopy_alias_cycles_and_custom_protocols():
+    from decimal import Decimal
+    from collections import UserDict
+    value = {'cells': [1, '2', None, True, 1.25, Decimal('1.5')], 'nested': {'values': [3]}}
+    value['alias'] = value['nested']
+    value['cycle'] = value
+    value['custom'] = UserDict({'same': value['nested']})
+    actual = feature_checkpoint_replay._copy_runtime_containers(value)
+    expected = copy.deepcopy(value)
+    assert actual['cells'] == expected['cells']
+    assert actual['cycle'] is actual
+    assert actual['nested'] is actual['alias'] is actual['custom']['same']
+    actual['nested']['values'].append(4)
+    assert value['nested']['values'] == [3]
+    assert expected['nested']['values'] == [3]
+
+
 def following_day(args):
     next_args = copy.deepcopy(args)
     next_args['warmup_bars'] = copy.deepcopy(args['warmup_bars'] + args['bars'])

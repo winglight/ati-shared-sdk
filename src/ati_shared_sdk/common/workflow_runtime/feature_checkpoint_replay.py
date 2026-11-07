@@ -29,6 +29,35 @@ _PREFIX_TYPES = frozenset({
 })
 
 
+def _copy_runtime_containers(value, memo=None):
+    """Deepcopy ordinary frames without dispatching for every scalar cell.
+
+    Preserve cycles/aliases and delegate custom containers and values to their
+    original deepcopy protocol. No mutable frame/checkpoint data is shared.
+    """
+    scalar_types = (str, int, float, bool, type(None))
+    if type(value) in scalar_types:
+        return value
+    memo = {} if memo is None else memo
+    if id(value) in memo:
+        return memo[id(value)]
+    if type(value) is dict and all(type(key) in scalar_types for key in value):
+        result = value.copy()
+        memo[id(value)] = result
+        for key, item in value.items():
+            if type(item) not in scalar_types:
+                result[key] = _copy_runtime_containers(item, memo)
+        return result
+    if type(value) is list:
+        result = value.copy()
+        memo[id(value)] = result
+        for index, item in enumerate(value):
+            if type(item) not in scalar_types:
+                result[index] = _copy_runtime_containers(item, memo)
+        return result
+    return copy.deepcopy(value, memo)
+
+
 def supports_bounded_checkpoint_sources(workflow: Any) -> bool:
     """Prove every stateless prefix is pointwise before trimming frozen history.
 
@@ -128,10 +157,10 @@ class FeatureCheckpointReplay:
         # kernel or machine. Stage only bounded continuation state, not bars.
         staged = copy.copy(self)
         for name in ("checkpoints", "previous_rows", "last_outputs"):
-            setattr(staged, name, copy.deepcopy(getattr(self, name)))
+            setattr(staged, name, _copy_runtime_containers(getattr(self, name)))
         computations = run_options.get("computation_replay_states")
         if computations is not None:
-            run_options["computation_replay_states"] = copy.deepcopy(computations)
+            run_options["computation_replay_states"] = _copy_runtime_containers(computations)
         result = await staged._run_uncommitted(engine, workflow, inputs=inputs,
             variables=variables, primary_bars=primary_bars,
             source_identity=source_identity, **run_options)
@@ -267,7 +296,7 @@ class FeatureCheckpointReplay:
                     record_node_performance(key, "feature.state_machine", time.perf_counter() - started)
                     if result.status != "completed":
                         raise RuntimeError(f"simulation_feature_checkpoint_scan_failed:{result.error}")
-                    output = copy.deepcopy(result.output)
+                    output = _copy_runtime_containers(result.output)
                     self.checkpoints[key] = {**saved, **output["artifacts"]["stateMachineCheckpoints"]}
                     output["artifacts"]["stateMachineCheckpoints"] = self.checkpoints[key]
                     emitted = output["data"]["featureRows"]
@@ -287,7 +316,7 @@ class FeatureCheckpointReplay:
                         "bars": output["artifacts"]["bars"][-1:]}
                     # Per-call diagnostics are not continuation state. Retaining
                     # the initial transition trace would grow with the prefix.
-                    self.last_outputs[key] = copy.deepcopy(cached)
+                    self.last_outputs[key] = _copy_runtime_containers(cached)
                 else:
                     if key not in self.last_outputs:
                         raise ValueError("simulation_feature_checkpoint_initial_feature_rows_missing")
