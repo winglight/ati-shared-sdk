@@ -162,10 +162,22 @@ def size_frozen_position(execution: Any, position: Any, *, equity: float, point_
         position.entry_order["quantity"] = quantity
     return None
 
+def _frozen_hard_limits(execution: Any) -> Any:
+    from .models import StudioBacktestExecutionConfig
+    # Native execution may contain years of frozen session windows. Project
+    # only the policy read here, preserving Pydantic's Python serialization
+    # (including nested extra models). Re-read each call; do not cache mutable
+    # limits or change the dump protocol of custom execution adapters.
+    if (type(execution) is StudioBacktestExecutionConfig
+            and getattr(execution.model_dump, "__func__", None) is BaseModel.model_dump):
+        return execution.model_dump(mode="python", by_alias=True, include={"hardLimits"}).get("hardLimits")
+    return execution.model_dump(mode="python", by_alias=True).get("hardLimits")
+
+
 def frozen_entry_limit_reason(execution: Any, *, side: str, quantity: float, price: float,
                               point_value: float, equity: float | None = None,
                               gross_notional: float = 0.0, symbol_notional: float = 0.0) -> str | None:
-    limits = execution.model_dump(mode="python", by_alias=True).get("hardLimits")
+    limits = _frozen_hard_limits(execution)
     if not isinstance(limits, Mapping):
         return None
     if frozen_short_entry_blocked(execution, {"side": side}):
@@ -194,7 +206,7 @@ def frozen_entry_limit_reason(execution: Any, *, side: str, quantity: float, pri
 
 def frozen_short_entry_blocked(execution: Any, signal: Mapping[str, Any]) -> bool:
     """The execution-level short restriction never blocks a reducing exit."""
-    limits = execution.model_dump(mode="python", by_alias=True).get("hardLimits")
+    limits = _frozen_hard_limits(execution)
     if not isinstance(limits, Mapping) or limits.get("allowShort") is not False:
         return False
     intent = str(signal.get("intent") or "").upper()

@@ -449,6 +449,12 @@ def test_missing_explicit_session_policy_fails_closed():
 )
 def test_frozen_guard_code_is_mechanically_identical(name):
     current = inspect.getsource(getattr(shared, name))
+    if name in {"frozen_entry_limit_reason", "frozen_short_entry_blocked"}:
+        # Only the native field projection differs; the guard calculations,
+        # order and rejection reasons remain mechanically legacy-identical.
+        assert current.count("_frozen_hard_limits(execution)") == 1
+        current = current.replace("_frozen_hard_limits(execution)",
+            'execution.model_dump(mode="python", by_alias=True).get("hardLimits")')
     if name == "size_frozen_position":
         # BUG381 intentionally rejects fractional futures after frozen sizing.
         # Every surrounding risk/limit operation remains legacy-identical.
