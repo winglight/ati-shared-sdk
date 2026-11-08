@@ -19,6 +19,7 @@ from typing import Any
 from ati_shared_sdk.common.strategy_semantics.feature_frame import (
     normalize_feature_frame, parse_utc_timestamp, partition_feature_frame,
 )
+from .runtime_container_copy import _copy_runtime_containers
 
 
 _PREFIX_TYPES = frozenset({
@@ -28,34 +29,6 @@ _PREFIX_TYPES = frozenset({
     "feature.synthetic_spread", "feature.state_machine",
 })
 
-
-def _copy_runtime_containers(value, memo=None):
-    """Deepcopy ordinary frames without dispatching for every scalar cell.
-
-    Preserve cycles/aliases and delegate custom containers and values to their
-    original deepcopy protocol. No mutable frame/checkpoint data is shared.
-    """
-    scalar_types = (str, int, float, bool, type(None))
-    if type(value) in scalar_types:
-        return value
-    memo = {} if memo is None else memo
-    if id(value) in memo:
-        return memo[id(value)]
-    if type(value) is dict and all(type(key) in scalar_types for key in value):
-        result = value.copy()
-        memo[id(value)] = result
-        for key, item in value.items():
-            if type(item) not in scalar_types:
-                result[key] = _copy_runtime_containers(item, memo)
-        return result
-    if type(value) is list:
-        result = value.copy()
-        memo[id(value)] = result
-        for index, item in enumerate(value):
-            if type(item) not in scalar_types:
-                result[index] = _copy_runtime_containers(item, memo)
-        return result
-    return copy.deepcopy(value, memo)
 
 
 def supports_bounded_checkpoint_sources(workflow: Any) -> bool:
@@ -550,11 +523,28 @@ def supports_stateful_prefix_computation_replay(workflow: Any) -> bool:
         return False
     # These are the other vector-prefix node types recognized by the stateful
     # runner. They need their own exact continuation before history can shrink.
-    unsupported_prefix = {"feature.row_merge", "feature.computation_transform",
+    unsupported_prefix = {"feature.row_merge",
         "feature.rolling_statistics", "feature.volume_profile", "feature.asof_join",
         "feature.market_regime_classifier"}
     if any(node.type in unsupported_prefix for node in nodes):
         return False
+    # A transform after a machine is dynamic: the native per-bar owner already
+    # carries its independent kernel checkpoint. It does not invalidate the
+    # source/indicator prefix's continuation or require rereading that prefix.
+    by_id = {node.node_id: node for node in nodes}
+    for node in nodes:
+        if node.type != 'feature.computation_transform':
+            continue
+        incoming = [edge for edge in workflow.edges if edge.to_node_id == node.node_id]
+        if (len(incoming) != 1 or incoming[0].to_input_key != 'features'
+                or incoming[0].from_path != '$'
+                or by_id[incoming[0].from_node_id].type != 'feature.state_machine'):
+            return False
+        try:
+            if not supports_computation_replay(compile_runtime_computation_plan(node.config)):
+                return False
+        except ValueError:
+            return False
     pack_ids = {node.node_id for node in packs}
     if not any(edge.from_node_id in pack_ids and edge.to_node_id not in pack_ids
                for edge in workflow.edges):

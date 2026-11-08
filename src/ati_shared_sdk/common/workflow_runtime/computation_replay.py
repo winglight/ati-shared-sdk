@@ -39,7 +39,7 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
             if (item.implementation_name not in _NATIVE_KERNELS
                     or item.implementation_version != "1.0.0"
                     or any(not (ref.startswith("source." if feature_input else "bar.")
-                                 or (feature_input and ref.startswith("feature.")
+                                 or (ref.startswith("feature.")
                                      and ref.split(".", 1)[1] in available_features))
                            for port in item.inputs.values() for ref in port.refs)):
                 return False

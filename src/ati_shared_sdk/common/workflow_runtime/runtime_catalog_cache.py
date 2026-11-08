@@ -100,6 +100,7 @@ def runtime_catalog_token() -> tuple | None:
         snapshot = _Snapshot()
         entries = []
         dynamic = []
+        metadata = {}
         items = tuple(registry._items.items())
         if any(type(key) is not tuple or len(key) != 2
                or any(type(part) is not str for part in key) for key, _ in items):
@@ -133,16 +134,23 @@ def runtime_catalog_token() -> tuple | None:
             history = kernel.required_history(defaults)
             if type(history) is not HistoryRequirement:
                 return None
+            # Audited native implementations depend on class/module metadata,
+            # not the instance definition. Observe that shared projection once
+            # per token, while still inspecting every mutable default/history.
+            # The hook and exact-type checks above reject custom implementations.
+            metadata_key = kind.__name__
+            if metadata_key not in metadata:
+                metadata[metadata_key] = kernel.catalog_metadata()
             dynamic.append((
                 tuple((p.has_default, p.default if p.has_default else None, p.enum)
                       for p in definition.parameters),
                 history.as_dict(config_dependent=True),
-                kernel.catalog_metadata(),
+                metadata_key,
             ))
             entries.append((key, _NATIVE_IDENTITIES[id(kernel)],
                             tuple(_NATIVE_IDENTITIES[id(fn)] for fn in functions), _NATIVE_IDENTITIES[id(definition)]))
         return (_Identity(registry), snapshot.snapshot((
-            catalog_module.FORMULA_COMPUTATION_LANGUAGE_VERSION, dynamic,
+            catalog_module.FORMULA_COMPUTATION_LANGUAGE_VERSION, dynamic, metadata,
         )), tuple(entries))
     except (ValueError, TypeError, AttributeError, RuntimeError, OverflowError, RecursionError):
         # The ordinary compiler remains responsible for precise validation/error

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-from copy import deepcopy
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -19,6 +18,7 @@ from .computation_contracts import (
 )
 from .formula_feature_engine import evaluate_formula_expression, evaluate_formula_expression_with_quality, formula_feature_market_time
 from .formula_vectorized import try_evaluate_formula_vectorized
+from .runtime_container_copy import _copy_runtime_containers
 
 
 class ComputationExecutor:
@@ -31,7 +31,7 @@ class ComputationExecutor:
     def execute(self, plan, rows, *, variables, node_config, replay_state=None,
                 allow_context_only=False):
         # A failed downstream kernel must not partially advance a checkpoint.
-        staged = deepcopy(replay_state) if replay_state is not None else None
+        staged = _copy_runtime_containers(replay_state) if replay_state is not None else None
         result = self._execute(plan, rows, variables=variables, node_config=node_config,
                                replay_state=staged, allow_context_only=allow_context_only)
         if replay_state is not None:
@@ -69,10 +69,10 @@ class ComputationExecutor:
             if not rows:
                 if allow_context_only and replay_state.get("previous_rows"):
                     return ComputationExecutionResult(
-                        feature_rows=tuple(deepcopy(replay_state["previous_rows"])),
+                        feature_rows=tuple(_copy_runtime_containers(replay_state["previous_rows"])),
                         feature_names=plan.output_aliases,
                         required_history=plan.required_history,
-                        source_rows=tuple(deepcopy(replay_state["previous_source_rows"])),
+                        source_rows=tuple(_copy_runtime_containers(replay_state["previous_source_rows"])),
                     )
                 raise ValueError("computation_replay_page_not_advanced")
             if any(item.implementation_name == "atr" for item in plan.computations):
@@ -105,7 +105,7 @@ class ComputationExecutor:
                 if closure:
                     target["is_closed"] = all(value is True for value in closure)
         if replay_state is not None:
-            feature_rows[:replay_offset] = [deepcopy(row) for row in prior_rows]
+            feature_rows[:replay_offset] = [_copy_runtime_containers(row) for row in prior_rows]
             for index in range(replay_offset, len(feature_rows)):
                 feature_rows[index]["barIndex"] = replay_state.get("count", 0) + index - replay_offset
         if plan.source_version == COMPUTATION_TRANSFORM_V1:
@@ -235,7 +235,7 @@ class ComputationExecutor:
             # Retained rows are context, not freshly evaluated observations.
             # In particular do not rewrite their causal evidence as cold-start
             # warmup while evaluating a formula on the bounded suffix.
-            feature_rows[:replay_offset] = [deepcopy(row) for row in prior_rows]
+            feature_rows[:replay_offset] = [_copy_runtime_containers(row) for row in prior_rows]
         if replay_state is not None and len(feature_rows) > replay_offset:
             from .computation_replay import replay_timestamp, formula_replay_history
             replay_state["last_time"] = replay_timestamp(rows[-1])

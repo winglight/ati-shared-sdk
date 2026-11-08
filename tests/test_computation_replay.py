@@ -72,6 +72,27 @@ def test_native_recursive_indicators_keep_seed_and_gap_semantics():
     assert len(atr_state['seed']) <= 14
 
 
+def test_failed_kernel_does_not_mutate_committed_nested_checkpoint(monkeypatch):
+    cfg = config()
+    plan = ComputationCompiler().compile(cfg)
+    executor = ComputationExecutor()
+    data = rows(20)
+    variables = {'symbol': 'TEST', 'timeframe': '1m', '__replayIntervalSeconds__': 60}
+    state = {}
+    executor.execute(plan, data[:15], variables=variables, node_config=cfg, replay_state=state)
+    original = executor._kind_executors['indicator']
+    before = deepcopy(state)
+
+    def fail_after_advancing(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError('kernel failed after advancing')
+
+    monkeypatch.setitem(executor._kind_executors, 'indicator', fail_after_advancing)
+    with pytest.raises(RuntimeError, match='kernel failed after advancing'):
+        executor.execute(plan, data[15:], variables=variables, node_config=cfg, replay_state=state)
+    assert state == before
+
+
 def test_replay_rejects_changed_plan_disorder_and_repeated_page():
     cfg=config();plan=ComputationCompiler().compile(cfg);executor=ComputationExecutor();data=rows(20)
     state={};variables={"symbol":"TEST","timeframe":"1m","__replayIntervalSeconds__":60}
