@@ -145,6 +145,75 @@ class FeatureCheckpointReplay:
                 computations.update(run_options["computation_replay_states"])
         return result
 
+    async def run_signal_pages(self, engine: Any, workflow: Any, *, inputs: dict[str, Any],
+                               variables: dict[str, Any], primary_bars: Any,
+                               source_identity: Any = None, page_size: int = 4096,
+                               **run_options: Any) -> Any:
+        """Prime long ordinary warmup without materializing its feature graph.
+
+        Only compact historical signal preparation uses this adapter. The native
+        source and every feature still consume every admitted source row, while
+        only requested execution signals survive a page. All pages commit as
+        one transaction; no execution/account checkpoint is implied.
+        """
+        if (not supports_bounded_feature_graph_replay(workflow)
+                or not run_options.get("compact_internal_replay")):
+            return await self.run(engine, workflow, inputs=inputs, variables=variables,
+                primary_bars=primary_bars, source_identity=source_identity, **run_options)
+        if type(page_size) is not int or page_size < 1 or page_size > 8192:
+            raise ValueError("feature_signal_page_size_invalid")
+        source = next(n for n in workflow.nodes if n.type in {"source.market_bars", "input.market_bars"})
+        payload = inputs.get(source.node_id) or inputs.get("bars")
+        source_rows = payload.get("bars") if isinstance(payload, Mapping) else payload
+        if not isinstance(source_rows, list) or not source_rows:
+            raise ValueError("feature_signal_page_source_missing")
+        clocks = [parse_utc_timestamp(row["timestamp"], path="source") for row in source_rows]
+        if clocks != sorted(set(clocks)):
+            raise ValueError("feature_signal_page_source_order_invalid")
+        requested = {parse_utc_timestamp(row["timestamp"], path="primary") for row in primary_bars}
+        if not requested or not requested.issubset(set(clocks)):
+            raise ValueError("feature_signal_page_primary_source_mismatch")
+        if self.last_primary_time is not None and min(requested) <= self.last_primary_time:
+            raise ValueError("simulation_feature_checkpoint_page_order_invalid")
+        staged = copy.copy(self)
+        for name in ("checkpoints", "previous_rows", "last_outputs"):
+            setattr(staged, name, _copy_runtime_containers(getattr(self, name)))
+        computations = run_options.get("computation_replay_states")
+        if computations is None:
+            raise ValueError("bounded_feature_graph_requires_computation_checkpoints")
+        run_options = {**run_options, "computation_replay_states": _copy_runtime_containers(computations)}
+        # Previously consumed raw history can remain in the ordinary acquisition
+        # window. The owning kernel/machine checkpoints already contain it.
+        last_requested = max(requested)
+        fresh = [row for row, clock in zip(source_rows, clocks)
+                 if clock <= last_requested and (self.last_primary_time is None or clock > self.last_primary_time)]
+        if not fresh:
+            raise ValueError("feature_signal_page_source_not_advanced")
+        signals = []
+        for start in range(0, len(fresh), page_size):
+            page = fresh[start:start + page_size]
+            page_inputs = {**inputs, "bars": page, "bar": page[-1], source.node_id:
+                {**(payload if isinstance(payload, Mapping) else {}), "bars": page}}
+            result = await staged.run(engine, workflow, inputs=page_inputs, variables=variables,
+                primary_bars=page, source_identity=source_identity, **run_options)
+            if result.status != "completed":
+                return result
+            from .workflow_engine import _extract_signal_rows
+            signals.extend(row for row in _extract_signal_rows(result.output)
+                if parse_utc_timestamp(row["timestamp"], path="signal") in requested)
+        # Preserve the original native signal rows, without retaining warmup
+        # events or presenting a last-warmup event as an execution signal.
+        result.output = {**result.output, "signals": signals, "runtimeSignals": [], "latestSignal": None,
+            "data": {**result.output.get("data", {}), "signals": signals, "runtimeSignals": [], "latestSignal": None},
+            "meta": {**result.output.get("meta", {}), "count": len(signals)},
+            "stats": {**result.output.get("stats", {}), "signals": len(signals)},
+            "summary": {**result.output.get("summary", {}), "signals": len(signals)}}
+        for name in ("checkpoints", "previous_rows", "last_outputs", "owner", "last_primary_time"):
+            setattr(self, name, getattr(staged, name))
+        computations.clear()
+        computations.update(run_options["computation_replay_states"])
+        return result
+
     async def _run_uncommitted(self, engine: Any, workflow: Any, *, inputs: dict[str, Any],
                   variables: dict[str, Any], primary_bars: Any = None,
                   source_identity: Any = None, **run_options: Any) -> Any:
@@ -163,6 +232,13 @@ class FeatureCheckpointReplay:
                 or (self.last_primary_time is not None and primary_times[0] <= self.last_primary_time)):
             raise ValueError("simulation_feature_checkpoint_page_order_invalid")
         self.owner = owner
+        fresh_graph = supports_bounded_feature_graph_replay(workflow)
+        if fresh_graph:
+            if run_options.get("computation_replay_states") is None:
+                raise ValueError("bounded_feature_graph_requires_computation_checkpoints")
+            # Each node owns its bounded history. Joins see only the exact
+            # current page, never differently sized predecessor suffixes.
+            variables = {**variables, "__nativeReplayFreshRows__": True}
         nodes = {node.node_id: node for node in workflow.nodes if node.enabled}
         edges = [edge for edge in workflow.edges
                  if edge.from_node_id in nodes and edge.to_node_id in nodes]
@@ -296,11 +372,13 @@ class FeatureCheckpointReplay:
                     output = copy.deepcopy(self.last_outputs[key])
                     emitted = []
                     output["data"]["featureRows"] = emitted
-                previous = self.previous_rows.get(key, {})
+                previous = {} if fresh_graph else self.previous_rows.get(key, {})
                 current = partition_feature_frame(emitted, partition_by)
                 self.previous_rows[key] = {**previous, **{partition:
                     [dict(row) for row in [*previous.get(partition, []), *values][-keep:]]
                     for partition, values in current.items()}}
+                if fresh_graph:
+                    self.previous_rows[key] = {}
                 context = [row for values in previous.values() for row in values]
                 if context:
                     emitted[:0] = context
@@ -320,7 +398,7 @@ class FeatureCheckpointReplay:
 
 def supports_native_computation_replay(workflow: Any) -> bool:
     """Conservative proof for independent, row-aligned recursive feature graphs."""
-    if supports_noise_feature_graph_replay(workflow):
+    if supports_noise_feature_graph_replay(workflow) or supports_bounded_feature_graph_replay(workflow):
         return True
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
     from ati_shared_sdk.common.workflow_runtime.computation_replay import supports_computation_replay
@@ -438,6 +516,80 @@ def supports_noise_feature_graph_replay(workflow: Any) -> bool:
                     if any("[" in str((rule.get(side) or {}).get("ref", "")) for side in ("left", "right")):
                         return False
     return noise and merged and any(n.type == "feature.state_machine" for n in nodes)
+
+
+def supports_bounded_feature_graph_replay(workflow: Any) -> bool:
+    """Bounded single-clock fan-out/merge with independently continued nodes.
+
+    This proves a narrow row-preserving graph, not arbitrary joins or stateful
+    position-dependent execution. Node implementations remain owned by engine.
+    """
+    from .computation_runtime_cache import compile_runtime_computation_plan
+    from .computation_replay import supports_computation_replay
+    if not getattr(workflow, "workflow_config", None) or not getattr(workflow, "execution_profile", None):
+        return False
+    if (workflow.workflow_config.evaluation_mode not in {None, "vectorized"}
+            or workflow.execution_profile.timeframe not in {"1m", "5m", "15m", "30m", "1h", "4h"}):
+        return False
+    nodes = list(workflow.nodes)
+    allowed = {"source.market_bars", "input.market_bars", "feature.indicator_pack",
+               "feature.state_machine", "feature.row_merge", "feature.computation_transform",
+               "decision.signal_rule_engine", "execution.trade_signal_batch"}
+    if any(not node.enabled or node.type not in allowed or node.config.get("useCache")
+           or node.config.get("cachePolicy", {}).get("enabled") for node in nodes):
+        return False
+    sources = [n for n in nodes if n.type in {"source.market_bars", "input.market_bars"}]
+    if (len(sources) != 1 or any(edge.when is not None for edge in workflow.edges)
+            or sources[0].config.get("symbol") != workflow.execution_profile.symbol
+            or sources[0].config.get("timeframe") != workflow.execution_profile.timeframe):
+        return False
+    merged = False
+    for node in nodes:
+        incoming = [edge for edge in workflow.edges if edge.to_node_id == node.node_id]
+        if node.type in {"feature.indicator_pack", "feature.computation_transform"}:
+            if len(incoming) != 1:
+                return False
+            if node.type == "feature.indicator_pack" and (incoming[0].from_node_id != sources[0].node_id
+                                                         or incoming[0].to_input_key != "bars"):
+                return False
+            if node.type == "feature.computation_transform" and incoming[0].to_input_key != "features":
+                return False
+            try:
+                plan = compile_runtime_computation_plan(node.config)
+                if not supports_computation_replay(plan):
+                    return False
+                if any(item.required_history.has_calendar_windows for item in plan.computations):
+                    return False
+            except ValueError:
+                return False
+        elif node.type == "feature.row_merge":
+            merged = True
+            if (set(node.config.get("joinKeys", [])) != {"symbol", "timestamp"}
+                    or node.config.get("missingRowPolicy") != "error"
+                    or node.config.get("collisionPolicy") != "error"):
+                return False
+        elif node.type == "feature.state_machine":
+            if (len(incoming) != 1 or incoming[0].to_input_key != "features"
+                    or node.config.get("partitionBy", ["symbol"]) != ["symbol"]
+                    or set(node.config.get("exports", {})) & {"symbol", "timestamp", "time", "timeframe", "barIndex"}):
+                return False
+            from ..strategy_semantics.state_machine import compile_state_machine_config
+            try:
+                machine = compile_state_machine_config(node.config)
+                if machine.requires_unbounded_history or machine.required_lookback > 5000 or node.config.get("executionPositionContext"):
+                    return False
+            except ValueError:
+                return False
+        elif node.type == "decision.signal_rule_engine":
+            if node.config.get("alignment", {}).get("mode", "exact") != "exact":
+                return False
+            for group in node.config.get("featureSets") or [node.config]:
+                for rule in [*group.get("entryRules", []), *group.get("exitRules", [])]:
+                    if rule.get("operator") not in {"gt", "gte", "lt", "lte", "eq", "neq", "is_true", "is_false"}:
+                        return False
+                    if any("[" in str((rule.get(side) or {}).get("ref", "")) for side in ("left", "right")):
+                        return False
+    return merged and any(n.type == "feature.state_machine" for n in nodes)
 
 
 def _encode_value(value: Any) -> Any:

@@ -34,7 +34,10 @@ class HistoricalWorkflowSignalsMixin:
         preparation_started = time.perf_counter()
         inputs = self._build_vector_workflow_inputs(bars, request, market_data, workflow=workflow)
         engine = self._historical_workflow_engine
-        run_workflow = (partial(feature_checkpoint_replay.run, engine)
+        prepare = (feature_checkpoint_replay.run_signal_pages
+                   if feature_checkpoint_replay is not None and feature_trace_sink is None
+                   else feature_checkpoint_replay.run if feature_checkpoint_replay is not None else None)
+        run_workflow = (partial(prepare, engine)
                         if feature_checkpoint_replay is not None else engine.run)
         try:
             run = asyncio.run(

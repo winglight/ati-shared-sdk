@@ -1,0 +1,926 @@
+{
+  "category": "research",
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "historyLookback": "180d",
+        "metadata": {
+          "source": "market_source"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MES|bar_5m",
+        "symbol": "MES",
+        "timeframe": "5m"
+      }
+    ]
+  },
+  "description": "Synthetic finite-window merged feature graph for continuation regression.",
+  "edges": [
+    {
+      "fromNodeId": "market_source",
+      "fromPath": "$.data.bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "bars",
+      "toNodeId": "bars_frame",
+      "when": null
+    },
+    {
+      "fromNodeId": "market_source",
+      "fromPath": "$.data.bars",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "bars",
+      "toNodeId": "vwap_indicator",
+      "when": null
+    },
+    {
+      "fromNodeId": "bars_frame",
+      "fromPath": "$",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "lifecycle_state_machine",
+      "when": null
+    },
+    {
+      "fromNodeId": "lifecycle_state_machine",
+      "fromPath": "$",
+      "toInputAlias": "lifecycle",
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "merged_features",
+      "when": null
+    },
+    {
+      "fromNodeId": "vwap_indicator",
+      "fromPath": "$",
+      "toInputAlias": "vwap",
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "merged_features",
+      "when": null
+    },
+    {
+      "fromNodeId": "merged_features",
+      "fromPath": "$",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "strategy_features",
+      "when": null
+    },
+    {
+      "fromNodeId": "signal_state",
+      "fromPath": "$",
+      "toInputAlias": "main",
+      "toInputHandle": null,
+      "toInputKey": "features",
+      "toNodeId": "entry_decision",
+      "when": null
+    },
+    {
+      "fromNodeId": "entry_decision",
+      "fromPath": "$",
+      "toInputAlias": null,
+      "toInputHandle": null,
+      "toInputKey": "decision",
+      "toNodeId": "signal_batch",
+      "when": null
+    },
+    {
+      "fromNodeId": "strategy_features",
+      "fromPath": "$",
+      "toNodeId": "signal_state",
+      "toInputKey": "features"
+    }
+  ],
+  "entryWorkflow": true,
+  "executionProfile": {
+    "duration": "180d",
+    "maxConcurrency": 1,
+    "mode": "research",
+    "subscriptionTargets": [
+      {
+        "historyLookback": "180d",
+        "metadata": {
+          "source": "market_source"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MES|bar_5m",
+        "symbol": "MES",
+        "timeframe": "5m"
+      }
+    ],
+    "symbol": "MES",
+    "timeframe": "5m",
+    "timezone": "America/New_York"
+  },
+  "layout": {},
+  "metadata": {},
+  "metricsSpec": {},
+  "name": "Synthetic bounded merged feature regression",
+  "nodes": [
+    {
+      "config": {
+        "symbol": "MES",
+        "timeframe": "5m"
+      },
+      "enabled": true,
+      "nodeId": "market_source",
+      "title": "market_source",
+      "type": "source.market_bars"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "id": "typical",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "(high + low + close) / 3"
+            },
+            "outputs": {
+              "value": "typical"
+            }
+          },
+          {
+            "id": "movement",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "max(high-low, abs(high-close[-1]), abs(low-close[-1]))"
+            },
+            "outputs": {
+              "value": "movement"
+            }
+          },
+          {
+            "id": "positive",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "typical * volume * count_true(typical > typical[-1])"
+            },
+            "outputs": {
+              "value": "positive"
+            }
+          },
+          {
+            "id": "negative",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "typical * volume * count_true(typical < typical[-1])"
+            },
+            "outputs": {
+              "value": "negative"
+            }
+          },
+          {
+            "id": "range_mean",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "rolling_mean(movement, 14)"
+            },
+            "outputs": {
+              "value": "rangeMean"
+            }
+          },
+          {
+            "id": "positive_sum",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "rolling_sum(positive, 14)"
+            },
+            "outputs": {
+              "value": "positiveSum"
+            }
+          },
+          {
+            "id": "negative_sum",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "rolling_sum(negative, 14)"
+            },
+            "outputs": {
+              "value": "negativeSum"
+            }
+          },
+          {
+            "id": "balance",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {},
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "positiveSum / max(positiveSum + negativeSum, 1)"
+            },
+            "outputs": {
+              "value": "balance"
+            }
+          }
+        ],
+        "version": "indicator_pack.v3"
+      },
+      "enabled": true,
+      "nodeId": "bars_frame",
+      "title": "bars_frame",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "version": "feature_state_machine.v1",
+        "partitionBy": [
+          "symbol"
+        ],
+        "orderBy": [
+          "timestamp"
+        ],
+        "evaluation": {
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false",
+          "transitionPolicy": "first_match",
+          "trigger": "bar_close"
+        },
+        "parameters": {},
+        "machines": [
+          {
+            "id": "counter",
+            "initialState": "active",
+            "variables": {
+              "value": 0
+            },
+            "transitions": [
+              {
+                "id": "update",
+                "from": "active",
+                "to": "active",
+                "when": "true",
+                "set": {
+                  "value": "value + 1"
+                }
+              }
+            ]
+          }
+        ],
+        "exports": {
+          "cumulative": "machine.counter.variables.value"
+        }
+      },
+      "enabled": true,
+      "nodeId": "lifecycle_state_machine",
+      "title": "lifecycle_state_machine",
+      "type": "feature.state_machine"
+    },
+    {
+      "config": {
+        "version": "indicator_pack.v3",
+        "computations": [
+          {
+            "id": "adx",
+            "kind": "indicator",
+            "implementation": {
+              "name": "adx",
+              "version": "1.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {
+              "high": {
+                "type": "series",
+                "ref": "bar.high"
+              },
+              "low": {
+                "type": "series",
+                "ref": "bar.low"
+              },
+              "close": {
+                "type": "series",
+                "ref": "bar.close"
+              }
+            },
+            "parameters": {
+              "length": 14
+            },
+            "outputs": {
+              "value": "strength"
+            }
+          }
+        ]
+      },
+      "enabled": true,
+      "nodeId": "vwap_indicator",
+      "title": "vwap_indicator",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "collisionPolicy": "error",
+        "inputs": [
+          {
+            "inputAlias": "lifecycle",
+            "select": [
+              {
+                "field": "open"
+              },
+              {
+                "field": "high"
+              },
+              {
+                "field": "low"
+              },
+              {
+                "field": "close"
+              },
+              {
+                "field": "volume"
+              },
+              {
+                "field": "cumulative"
+              },
+              {
+                "field": "timeframe"
+              }
+            ]
+          },
+          {
+            "inputAlias": "vwap",
+            "select": [
+              {
+                "field": "strength"
+              }
+            ]
+          }
+        ],
+        "joinKeys": [
+          "symbol",
+          "timestamp"
+        ],
+        "missingRowPolicy": "error",
+        "primaryInputAlias": "lifecycle",
+        "version": "row_merge.v1"
+      },
+      "enabled": true,
+      "nodeId": "merged_features",
+      "title": "merged_features",
+      "type": "feature.row_merge"
+    },
+    {
+      "config": {
+        "version": "computation_transform.v1",
+        "computations": [
+          {
+            "id": "upper_break_value",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {
+              "close": {
+                "type": "series",
+                "ref": "source.close"
+              },
+              "prior": {
+                "type": "series",
+                "ref": "source.open"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.close > input.prior and input.close[-1] <= input.prior[-1]"
+            },
+            "outputs": {
+              "value": "upperBreakValue"
+            }
+          },
+          {
+            "id": "lower_break_value",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {
+              "close": {
+                "type": "series",
+                "ref": "source.close"
+              },
+              "prior": {
+                "type": "series",
+                "ref": "source.open"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.close < input.prior and input.close[-1] >= input.prior[-1]"
+            },
+            "outputs": {
+              "value": "lowerBreakValue"
+            }
+          },
+          {
+            "id": "vwap_long_filter_value",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {
+              "strength": {
+                "type": "series",
+                "ref": "source.strength"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.strength >= 0"
+            },
+            "outputs": {
+              "value": "vwapLongFilterValue"
+            }
+          },
+          {
+            "id": "vwap_short_filter_value",
+            "kind": "formula",
+            "implementation": {
+              "name": "feature_formula",
+              "version": "2.0.0"
+            },
+            "condition": {
+              "type": "always"
+            },
+            "inputs": {
+              "strength": {
+                "type": "series",
+                "ref": "source.strength"
+              }
+            },
+            "parameters": {
+              "language": "feature_formula.v2",
+              "expression": "input.strength >= 0"
+            },
+            "outputs": {
+              "value": "vwapShortFilterValue"
+            }
+          }
+        ]
+      },
+      "enabled": true,
+      "nodeId": "strategy_features",
+      "title": "strategy_features",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "anchorInput": "main",
+        "direction": "long_short",
+        "featureSets": [
+          {
+            "entryCombine": "all",
+            "entryRules": [
+              {
+                "id": "long_upper_break",
+                "left": {
+                  "ref": "upperBreakValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "long"
+              },
+              {
+                "id": "long_vwap_filter",
+                "left": {
+                  "ref": "vwapLongFilterValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "long"
+              },
+              {
+                "id": "short_lower_break",
+                "left": {
+                  "ref": "lowerBreakValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "short"
+              },
+              {
+                "id": "short_vwap_filter",
+                "left": {
+                  "ref": "vwapShortFilterValue",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "required": true,
+                "side": "short"
+              }
+            ],
+            "exitCombine": "all",
+            "exitRules": [],
+            "inputAlias": "main"
+          }
+        ],
+        "version": "signal_rule_engine.dsl.v3"
+      },
+      "enabled": true,
+      "nodeId": "entry_decision",
+      "title": "entry_decision",
+      "type": "decision.signal_rule_engine"
+    },
+    {
+      "config": {},
+      "enabled": true,
+      "nodeId": "signal_batch",
+      "title": "signal_batch",
+      "type": "execution.trade_signal_batch"
+    },
+    {
+      "config": {
+        "version": "feature_state_machine.v1",
+        "partitionBy": [
+          "symbol"
+        ],
+        "orderBy": [
+          "timestamp"
+        ],
+        "evaluation": {
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false",
+          "transitionPolicy": "first_match",
+          "trigger": "bar_close"
+        },
+        "parameters": {},
+        "machines": [
+          {
+            "id": "counter",
+            "initialState": "active",
+            "variables": {
+              "value": 0
+            },
+            "transitions": [
+              {
+                "id": "update",
+                "from": "active",
+                "to": "active",
+                "when": "true",
+                "set": {
+                  "value": "value + 1"
+                }
+              }
+            ]
+          }
+        ],
+        "exports": {
+          "signalCount": "machine.counter.variables.value"
+        }
+      },
+      "enabled": true,
+      "nodeId": "signal_state",
+      "title": "signal_state",
+      "type": "feature.state_machine"
+    }
+  ],
+  "origin": {
+    "agentId": null,
+    "sourceType": "agent_generated"
+  },
+  "outputContract": {
+    "publishable": true,
+    "type": "trade_signal_batch"
+  },
+  "outputNodeId": "signal_batch",
+  "packageBinding": {
+    "packageKey": null,
+    "versionLabel": null
+  },
+  "rate": null,
+  "runtimeBindings": {},
+  "runtimeSemanticsSpec": {
+    "exitOwner": "exit_engine_spec",
+    "featureOwner": "stage_graph",
+    "riskOwner": "risk_management_spec",
+    "schemaVersion": "runtime_semantics.v1",
+    "signalOwner": "stage_graph",
+    "statefulFeatureRuntime": {
+      "checkpointScope": "deployment_node_partition",
+      "gapPolicy": "require_replay",
+      "outOfOrderPolicy": "fail",
+      "versionMismatchPolicy": "require_replay"
+    }
+  },
+  "runtimeSpecs": {
+    "eeSpec": {
+      "rules": [
+        {
+          "enabled": true,
+          "layer": "risk",
+          "ruleId": "hard_stop.atr_multiple",
+          "semantic": "hard_stop.atr_multiple",
+          "triggerParams": {
+            "atrPeriod": 14,
+            "mode": "atr_multiple",
+            "unit": "atr",
+            "value": 2.5
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "take_profit.rr",
+          "semantic": "take_profit.rr",
+          "triggerParams": {
+            "mode": "risk_reward",
+            "rr": 5.0
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "partial_take_profit.rr_ladder",
+          "semantic": "partial_take_profit.rr_ladder",
+          "triggerParams": {
+            "levels": [
+              {
+                "atRR": 1.25,
+                "closePercent": 0.33
+              }
+            ]
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "break_even.after_rr",
+          "semantic": "break_even.after_rr",
+          "triggerParams": {
+            "activateAtRR": 1.0,
+            "offset": 0
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "trailing_stop.atr",
+          "semantic": "trailing_stop.atr",
+          "triggerParams": {
+            "activateAtRR": 1.5,
+            "atrMultiple": 2.2,
+            "atrPeriod": 14,
+            "monotonic": true
+          }
+        }
+      ],
+      "schemaVersion": "strategy-exit-lifecycle.v3"
+    },
+    "riskSpec": {
+      "rules": [
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "sessions": [
+              "RTH",
+              "ETH"
+            ],
+            "timezone": "America/New_York",
+            "windows": [
+              {
+                "endUtcDaylight": "20:00",
+                "endUtcStandard": "21:00",
+                "label": "RTH",
+                "startUtcDaylight": "13:30",
+                "startUtcStandard": "14:30",
+                "windowId": "RTH"
+              },
+              {
+                "endUtcDaylight": "13:30",
+                "endUtcStandard": "14:30",
+                "label": "ETH overnight",
+                "startUtcDaylight": "22:00",
+                "startUtcStandard": "23:00",
+                "windowId": "ETH.1"
+              },
+              {
+                "endUtcDaylight": "21:00",
+                "endUtcStandard": "22:00",
+                "label": "ETH afternoon",
+                "startUtcDaylight": "20:00",
+                "startUtcStandard": "21:00",
+                "windowId": "ETH.2"
+              }
+            ]
+          },
+          "phase": "pre_trade",
+          "ruleId": "time_window_gate",
+          "ruleType": "time_window_gate",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "cooldownSeconds": 900
+          },
+          "phase": "pre_trade",
+          "ruleId": "cooldown_after_realized_loss",
+          "ruleType": "cooldown_after_realized_loss",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxTradesPerDay": 6
+          },
+          "phase": "pre_trade",
+          "ruleId": "daily_trade_limit",
+          "ruleType": "daily_trade_limit",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxQuantity": 1
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_order_quantity",
+          "ruleType": "max_order_quantity",
+          "subjectScope": "order_intent"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxRiskPerTrade": 500
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_risk_per_trade",
+          "ruleType": "max_risk_per_trade",
+          "subjectScope": "order_intent"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxOpenPositions": 1
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_open_positions",
+          "ruleType": "max_open_positions",
+          "subjectScope": "position_group"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxSymbolPosition": 2
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_symbol_position",
+          "ruleType": "max_symbol_position",
+          "subjectScope": "position_group"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxAgeSeconds": 14400
+          },
+          "phase": "continuous",
+          "ruleId": "max_position_age",
+          "ruleType": "max_position_age",
+          "subjectScope": "position_group"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxUnrealizedLoss": 500
+          },
+          "phase": "continuous",
+          "ruleId": "max_unrealized_loss",
+          "ruleType": "max_unrealized_loss",
+          "subjectScope": "position_group"
+        }
+      ],
+      "schemaVersion": "strategy-risk-overlay.v3"
+    }
+  },
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "settings": {},
+  "specLayeringMode": "strategy_v3",
+  "status": "draft",
+  "tags": [
+    "agent-generated",
+    "strategy-intent"
+  ],
+  "tradePlan": {},
+  "uiLayout": {},
+  "universeSpec": {
+    "currency": "USD",
+    "exchange": null,
+    "instrumentType": null,
+    "primaryTimeframe": "5m",
+    "symbols": [
+      "MES"
+    ]
+  },
+  "workflowConfig": {
+    "assetFamily": "NON_OPTION",
+    "conditionalRoutingEnabled": null,
+    "evaluationMode": null,
+    "liveTradingEnabled": false,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "runtimeMode": "research",
+    "simulationSupported": true,
+    "stateful": true,
+    "timezone": "America/New_York"
+  },
+  "workflowId": "bounded-merged-feature-regression"
+}

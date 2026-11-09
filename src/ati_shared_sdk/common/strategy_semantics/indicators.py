@@ -560,6 +560,67 @@ def adx_series(
     return plus_di, minus_di, adx
 
 
+def adx_replay_series(
+    highs: Sequence[float | None], lows: Sequence[float | None], closes: Sequence[float | None],
+    di_len: int, adx_smoothing: int, *, state: dict[str, Any],
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    """Exact ADX continuation where its original seed is causally provable.
+
+    The legacy batch implementation backfills the nominal seed index if DX
+    values are missing. That case cannot be continued causally: reject it
+    explicitly rather than silently changing the strategy's numeric semantics.
+    """
+    if di_len <= 0 or adx_smoothing <= 0:
+        raise ValueError("adx_replay_length_invalid")
+    previous = state.get("previous")
+    count = state.get("count", 0)
+    seeds = state.get("seeds", [[], [], []])
+    smooth = state.get("smooth")
+    dx_seed = state.get("dx_seed", [])
+    running = state.get("running")
+    outputs = ([], [], [])
+    for high, low, close in zip(highs, lows, closes):
+        tr = plus = minus = 0.0
+        if previous is not None and None not in (*previous, high, low):
+            ph, pl, pc = previous
+            up, down = float(high) - ph, pl - float(low)
+            plus = up if up > down and up > 0 else 0.0
+            minus = down if down > up and down > 0 else 0.0
+            tr = max(float(high)-float(low), abs(float(high)-pc), abs(float(low)-pc))
+        values = [None, None, None]
+        if count:
+            if smooth is None:
+                for seed, value in zip(seeds, (tr, plus, minus)):
+                    seed.append(value)
+                if count == di_len:
+                    smooth = [sum(seed) for seed in seeds]
+                    seeds = [[], [], []]
+            else:
+                smooth = [old - old / float(di_len) + value for old, value in zip(smooth, (tr, plus, minus))]
+            if smooth is not None:
+                if smooth[0] > 0:
+                    values[:2] = [100.0 * (smooth[1] / smooth[0]), 100.0 * (smooth[2] / smooth[0])]
+                total = sum(values[:2]) if values[0] is not None else 0
+                dx = 100.0 * (abs(values[0]-values[1]) / total) if total > 0 else None
+                if running is None:
+                    if dx is None:
+                        raise ValueError("adx_replay_seed_unproven")
+                    dx_seed.append(dx)
+                    if len(dx_seed) == adx_smoothing:
+                        running = sum(dx_seed) / float(adx_smoothing)
+                        dx_seed = []
+                        values[2] = running
+                elif dx is not None:
+                    running = ((running * (adx_smoothing-1)) + dx) / float(adx_smoothing)
+                    values[2] = running
+        for output, value in zip(outputs, values):
+            output.append(value)
+        previous = tuple(float(x) if x is not None else None for x in (high, low, close))
+        count += 1
+    state.update(previous=previous, count=count, seeds=seeds, smooth=smooth, dx_seed=dx_seed, running=running)
+    return outputs
+
+
 def percentile_linear(values: Sequence[float], percentile: float) -> float | None:
     if not values:
         return None

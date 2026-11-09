@@ -4434,6 +4434,9 @@ class StrategyStudioWorkflowEngine:
                 # disorder themselves; sorting silently changes the event stream
                 # and breaks alignment with externally supplied signal masks.
                 rows = self._extract_bars_rows(bars_payload, preserve_event_order=True)
+            states = context.variables.get("__nativeComputationReplayStates__")
+            replay_state = states.setdefault(node.node_id, {}) if states is not None else None
+            replay_context_rows = len(replay_state.get("previous_rows", [])) if replay_state is not None else 0
             result = ComputationExecutor().execute(
                 plan,
                 rows,
@@ -4444,8 +4447,7 @@ class StrategyStudioWorkflowEngine:
                     "timeframe": context.variables.get("timeframe") or context.workflow.execution_profile.timeframe,
                 },
                 node_config=node.config,
-                replay_state=(context.variables["__nativeComputationReplayStates__"].setdefault(node.node_id, {})
-                              if "__nativeComputationReplayStates__" in context.variables else None),
+                replay_state=replay_state,
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
@@ -4453,6 +4455,11 @@ class StrategyStudioWorkflowEngine:
         if result.source_rows is not None:
             rows = list(result.source_rows)
         feature_rows = [dict(row) for row in result.feature_rows]
+        if context.variables.get("__nativeReplayFreshRows__"):
+            if replay_state is None:
+                raise ValueError("bounded_feature_graph_requires_computation_checkpoints")
+            feature_rows = feature_rows[replay_context_rows:]
+            rows = rows[replay_context_rows:]
         latest = dict(feature_rows[-1]) if feature_rows else {}
         return {
             "type": "feature_set",
@@ -4622,6 +4629,11 @@ class StrategyStudioWorkflowEngine:
             location = f" at `{exc.path}`" if exc.path else ""
             raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
         feature_rows = [dict(row) for row in result.feature_rows]
+        if context.variables.get("__nativeReplayFreshRows__"):
+            if replay_state is None:
+                raise ValueError("bounded_feature_graph_requires_computation_checkpoints")
+            feature_rows = feature_rows[output_context_rows:]
+            output_context_rows = 0
         latest = dict(feature_rows[-1]) if feature_rows else {}
         return {
             "type": "feature_set",

@@ -119,7 +119,7 @@ def test_replay_rejects_atr_clock_that_changes_full_prefix_gap_semantics():
                                       node_config=cfg, replay_state={})
 
 
-@pytest.mark.parametrize('expression',['rolling_mean(ema50, 5)', 'highest(high, 64)[-2]', 'rolling_mean(close, 100)', 'close[1]','close[-100]','close[-length]'])
+@pytest.mark.parametrize('expression',['highest(high, 64)[-2]', 'rolling_mean(close, 100)', 'close[1]','close[-100]','close[-length]'])
 def test_nonlocal_formulas_do_not_opt_in(expression):
     cfg=config();cfg['derivedFeatures']={'value':expression}
     try:
@@ -177,3 +177,15 @@ def test_macd_and_lagged_crossovers_preserve_full_prefix_results():
     assert tuple(actual) == expected
     assert any(row["crossed"] is True for row in actual)
     assert len(state["previous_rows"]) == 1
+
+
+def test_derived_recursive_series_window_keeps_native_warmup():
+    cfg=config();cfg['derivedFeatures']={'value':'rolling_mean(ema50, 5)'}
+    plan=ComputationCompiler().compile(cfg)
+    executor=ComputationExecutor();data=rows();variables={'symbol':'TEST','timeframe':'1m','__replayIntervalSeconds__':60}
+    expected=executor.execute(plan,data,variables=variables,node_config=cfg).feature_rows
+    actual=[];state={}
+    for a,b in [(0,1),(1,50),(50,53),(53,120),(120,len(data))]:
+        result=executor.execute(plan,data[a:b],variables=variables,node_config=cfg,replay_state=state)
+        actual.extend(result.feature_rows[-(b-a):])
+    assert tuple(actual)==expected

@@ -12,7 +12,7 @@ from typing import Any
 
 from .computation_contracts import CompiledComputationPlan
 
-_NATIVE_KERNELS = {"ema", "macd", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
+_NATIVE_KERNELS = {"adx", "ema", "macd", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
@@ -20,7 +20,7 @@ def formula_replay_history(tree: ast.AST) -> int:
     """Include both the window and a lag on its result (mean(20)[-1])."""
     history = max((formula_replay_history(child) for child in ast.iter_child_nodes(tree)), default=0)
     if (isinstance(tree, ast.Call) and isinstance(tree.func, ast.Name)
-            and tree.func.id in {"highest", "lowest", "rolling_mean"}
+            and tree.func.id in {"highest", "lowest", "rolling_mean", "rolling_sum"}
             and len(tree.args) == 2 and isinstance(tree.args[1], ast.Constant)):
         history += max(int(tree.args[1].value) - 1, 0)
     if (isinstance(tree, ast.Subscript) and isinstance(tree.slice, ast.UnaryOp)
@@ -50,37 +50,19 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
                 return False
             if item.required_history.has_calendar_windows or item.required_history.bar_warmup > 64:
                 return False
-            if feature_input:
-                # Only current-row expressions over compiler-resolved inputs
-                # and earlier computations are proven for feature transforms.
-                syntax = (ast.Expression, ast.Constant, ast.Attribute, ast.Name, ast.Load,
-                    ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Add, ast.Sub,
-                    ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.USub, ast.UAdd,
-                    ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
-                if any(not isinstance(part, syntax) for part in ast.walk(item.formula_tree)):
-                    return False
-                available_features.update(item.outputs.values())
-                continue
-            # Fixed raw-bar windows use the executor's compiled history suffix.
-            # Session aggregates, nested windows and dynamic history remain on
-            # the ordinary batch path. Evaluation stays in the native AST engine.
+            # The compiler resolves all series dependencies. Previous computed
+            # aliases are restored before each later formula, so fixed windows
+            # over derived features retain their exact original warmup values.
             for part in ast.walk(item.formula_tree):
                 if isinstance(part, ast.Call):
-                    if isinstance(part.func, ast.Name) and part.func.id in {"min", "max", "abs", "round"}:
+                    if isinstance(part.func, ast.Name) and part.func.id in {"min", "max", "abs", "round", "count_true"}:
                         continue
                     if (not isinstance(part.func, ast.Name)
-                            or part.func.id not in {"highest", "lowest", "rolling_mean"}
+                            or part.func.id not in {"highest", "lowest", "rolling_mean", "rolling_sum"}
                             or len(part.args) != 2 or part.keywords
                             or not isinstance(part.args[1], ast.Constant)
                             or type(part.args[1].value) is not int
                             or not 1 <= part.args[1].value <= 64):
-                        return False
-                    source = part.args[0]
-                    if not ((isinstance(source, ast.Name)
-                             and source.id in {"open", "high", "low", "close", "volume"})
-                            or (isinstance(source, ast.Attribute)
-                                and isinstance(source.value, ast.Name) and source.value.id == "bar"
-                                and source.attr in {"open", "high", "low", "close", "volume"})):
                         return False
                 if isinstance(part, ast.Name) and part.id in {"barIndex", "index"}:
                     return False
