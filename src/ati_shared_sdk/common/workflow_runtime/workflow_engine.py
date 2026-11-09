@@ -5350,6 +5350,34 @@ class StrategyStudioWorkflowEngine:
                     and (edge.from_node_id if outgoing else edge.to_node_id) == node_id]
         primary = [edge for edge in links(node.node_id, outgoing=False) if edge.to_input_key == "primary"]
         consumers = links(node.node_id, outgoing=True)
+        # A State Machine preserves upstream fields. An explicit ASOF context
+        # projection must also retain primary features actually consumed by a
+        # directly wired Signal Rule Engine (e.g. greenSignal before Chandelier).
+        if (len(primary) == 1 and primary[0].when is None
+                and nodes[primary[0].from_node_id].type == 'feature.state_machine'):
+            required = set()
+            def feature_refs(value):
+                if isinstance(value, Mapping):
+                    if value.get('type') == 'feature' and isinstance(value.get('ref'), str):
+                        required.add(value['ref'])
+                    for child in value.values(): feature_refs(child)
+                elif isinstance(value, list):
+                    for child in value: feature_refs(child)
+            for consumer_edge in consumers:
+                consumer = nodes[consumer_edge.to_node_id]
+                if (consumer.type != 'decision.signal_rule_engine' or consumer_edge.to_input_key != 'features'
+                        or consumer_edge.when is not None or consumer_edge.from_path != '$'):
+                    continue
+                config = consumer.config
+                if config.get('version') == 'signal_rule_engine.dsl.v3':
+                    alias = consumer_edge.to_input_alias
+                    for group in config.get('featureSets', []):
+                        aliases = group.get('inputAliases') or [group.get('inputAlias')]
+                        if alias in aliases: feature_refs(group)
+                elif consumer_edge.to_input_alias is None:
+                    feature_refs(config)
+            if required:
+                return frozenset(required)
         if (len(primary) != 1 or primary[0].when is not None
                 or nodes[primary[0].from_node_id].type != "feature.state_machine" or len(consumers) != 1):
             return frozenset()
