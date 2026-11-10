@@ -1,0 +1,65 @@
+{
+  "computations": [
+    {
+      "condition": {
+        "type": "always"
+      },
+      "id": "boji_level",
+      "implementation": {
+        "name": "feature_formula",
+        "version": "2.0.0"
+      },
+      "inputs": {
+        "selected": {
+          "ref": "source.bojiSelectedValue",
+          "type": "series"
+        }
+      },
+      "kind": "formula",
+      "outputs": {
+        "value": "bojiLevelValue"
+      },
+      "parameters": {
+        "expression": "input.selected",
+        "language": "feature_formula.v2"
+      }
+    },
+    {
+      "condition": {
+        "type": "always"
+      },
+      "id": "ema_cross_exclusion",
+      "implementation": {
+        "name": "feature_formula",
+        "version": "2.0.0"
+      },
+      "inputs": {
+        "close": {
+          "ref": "source.close",
+          "type": "series"
+        },
+        "ema": {
+          "ref": "source.ema200Value",
+          "type": "series"
+        },
+        "high": {
+          "ref": "source.high",
+          "type": "series"
+        },
+        "low": {
+          "ref": "source.low",
+          "type": "series"
+        }
+      },
+      "kind": "formula",
+      "outputs": {
+        "value": "emaCrossExclusionValue"
+      },
+      "parameters": {
+        "expression": "(input.close > input.ema and input.close[-1] <= input.ema[-1]) or (input.ema > input.close and input.ema[-1] <= input.close[-1]) or (input.close[-1] > input.ema and input.close[-2] <= input.ema[-1]) or (input.ema > input.close[-1] and input.ema[-1] <= input.close[-2]) or (input.low <= input.ema and input.high >= input.ema)",
+        "language": "feature_formula.v2"
+      }
+    }
+  ],
+  "version": "computation_transform.v1"
+}

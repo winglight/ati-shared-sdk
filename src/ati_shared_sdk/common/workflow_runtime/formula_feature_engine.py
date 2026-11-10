@@ -757,7 +757,14 @@ def compile_formula_features(
     for name in ordered:
         exact_histories[name] = _required_bar_history(trees[name], exact_histories)
         inferred = _infer_type(trees[name], symbol_types, name)
-        if inferred != analyses[name].output_type:
+        # A transform can pass through a custom source field whose nullable
+        # type is not in the raw-bar registry. Unknown is missing static
+        # information, not a proven conflict with the syntax pass's numeric
+        # default. Keep it unknown (not an invented numeric/boolean promise)
+        # while retaining the existing checks for known incompatible types.
+        if inferred == "unknown":
+            analyses[name] = replace(analyses[name], output_type=inferred)
+        elif inferred != analyses[name].output_type:
             raise FormulaFeatureCompilationError(name, "Formula output type is inconsistent with its expression.", code="derived_feature_type_invalid")
         symbol_types[name] = inferred
         # Only the new extension opts into cumulative/transitive history accounting.
