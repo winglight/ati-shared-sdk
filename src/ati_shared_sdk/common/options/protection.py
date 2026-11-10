@@ -62,6 +62,15 @@ class ProtectionCarryApproval(ProtectionCommand):
 class ProtectionCloseRequest(ProtectionCommand):
     reason: Literal["USER", "GLOBAL_HALT", "TIME", "STOP", "ASSIGNMENT"]
     requested_groups: Epoch | None = None
+    selected_leg_ids: list[Identifier] | None = Field(default=None,min_length=1,max_length=1)
+    retry_selected_close: bool = False
+
+    @model_serializer(mode='wrap')
+    def preserve_previous(self, handler):
+        wire=handler(self)
+        if self.selected_leg_ids is None:wire.pop('selected_leg_ids',None)
+        if not self.retry_selected_close:wire.pop('retry_selected_close',None)
+        return wire
 
 
 class ProtectionOrdersQuery(EvidenceModel):
@@ -345,7 +354,7 @@ class ProtectionReplacementReceipt(EvidenceModel):
         opening = self.request.purpose == "OPEN_REPLACE"
         require(not opening or (self.reprice_request is not None and previous.action == "OPEN"),
                 "REPLACEMENT_NOT_READY", "Opening replacement needs a retained price instruction.")
-        require((flatten or previous.action == ("OPEN" if opening else "CLOSE"))
+        require((flatten or not opening and previous.action=="REDUCE_RESIDUAL" or previous.action == ("OPEN" if opening else "CLOSE"))
                 and previous.status in ({'FILLED'} if partial else {"FILLED", "CANCELED", "REJECTED", "EXPIRED"} if flatten else {"CANCELED", "REJECTED", "EXPIRED"})
                 and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} in
                     ([set(),{previous.order_group_id}] if partial else [set() if previous.action == "OPEN" else {previous.order_group_id}]),
@@ -361,13 +370,13 @@ class ProtectionReplacementReceipt(EvidenceModel):
         require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
                 "REPLACEMENT_EVIDENCE_INVALID", "Replacement receipt contents changed.")
         if partial:
-            require(previous.action=='CLOSE' and self.remaining_groups==0
+            require(previous.action in {'CLOSE','REDUCE_RESIDUAL'} and self.remaining_groups==0
                 and all(item.consumed_contracts==item.contracts for item in self.allocations),
                 'PARTIAL_CLOSE_NOT_COMPLETE','Every requested close allocation must be filled before releasing its slot.')
             held={leg.leg_id:sum(lot.signed_remaining_contracts for lot in self.orders.lots if lot.leg_id==leg.leg_id)
                 for leg in previous.legs}
             counts={abs(held[leg.leg_id])//leg.ratio_qty for leg in previous.legs}
-            require(len(counts)==1 and min(counts)>0 and all(
+            require(previous.action=="REDUCE_RESIDUAL" or len(counts)==1 and min(counts)>0 and all(
                 held[leg.leg_id]*(1 if leg.side=='SELL' else -1)>0 and abs(held[leg.leg_id])%leg.ratio_qty==0 for leg in previous.legs),
                 'PARTIAL_CLOSE_RESIDUAL','Only complete remaining proportional groups can resume protection.')
         return self
@@ -384,6 +393,9 @@ class ProtectionDetails(EvidenceModel):
     active_close_intent_id: Identifier | None
     close_reason: str | None
     requested_groups: Epoch | None
+    selected_leg_ids: list[Identifier] | None = None
+    managed_leg_exits: bool = False
+    selected_close_retry: bool = False
     orders_evidence: ProtectionOrdersEvidence | None = None
     account_evidence: AccountEvidenceSnapshot | None = None
     market_evidence: OptionMarketEvidence | None = None
@@ -434,6 +446,9 @@ class ProtectionDetails(EvidenceModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
+        if self.selected_leg_ids is None:wire.pop('selected_leg_ids',None)
+        if not self.managed_leg_exits:wire.pop('managed_leg_exits',None)
+        if not self.selected_close_retry:wire.pop('selected_close_retry',None)
         for key in ('leg_stops', 'leg_targets', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at', 'overnight_review', 'overnight_approval'):
             if not wire.get(key): wire.pop(key, None)
         if self.entry_authorization is None:
@@ -507,16 +522,22 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     spec, state = details.spec, details.session
     value, reasons = None, []
     if market is not None:
-        require(market.query.context == state.execution_target and market.query.legs == spec.legs and
-                market.query.bindings == spec.bindings and market.query.purpose == "PROTECTION",
+        managed=getattr(details,'managed_leg_exits',False)
+        actual={leg.leg_id:leg.signed_contracts for leg in state.actual_legs}
+        live_legs=[l.model_copy(update={'ratio':1 if l.ratio>0 else -1}) for l in spec.legs if actual.get(l.leg_id)] if managed else spec.legs
+        live_bindings=[b for b in spec.bindings if b.leg_id in {l.leg_id for l in live_legs}]
+        scoped=(market.query.legs==spec.legs and market.query.bindings==spec.bindings or managed and
+                market.query.legs==live_legs and market.query.bindings==live_bindings)
+        require(market.query.context == state.execution_target and scoped and market.query.purpose == "PROTECTION",
                 "PROTECTION_SCOPE_CONFLICT", "Market evidence differs from the frozen protection plan.")
         reasons.extend(market.quality_reasons)
         if not market.executable or now >= utc_datetime(market.expires_at):
             reasons.append("MARKET_DATA_UNAVAILABLE")
         else:
-            priced = quote_value(spec.legs, market.quotes, now=now, purpose="LIQUIDATION",
+            priced = quote_value(market.query.legs, market.quotes, now=now, purpose="LIQUIDATION",
                 max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
-                allowed_sources=frozenset({(state.execution_target.broker, market.feed)}), execution_target=state.execution_target)
+                allowed_sources=frozenset({(state.execution_target.broker, market.feed)}), execution_target=state.execution_target,
+                **({'actual':{l.leg_id:actual[l.leg_id] for l in market.query.legs}} if managed else {}))
             reasons.extend(priced.reasons)
             if priced.value is not None:
                 value = decimal_string(priced.value)
@@ -541,7 +562,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
             value = None
             reasons.append(exc.code)
     premium = opening_premium(spec, details.orders_evidence)
-    residual = bool(split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs}).residual)
+    residual = bool(split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs}).residual) and not getattr(details,'managed_leg_exits',False)
     residual |= "DELIVERY_REVIEW" in details.health_reasons
     if not any(leg.signed_contracts for leg in state.actual_legs):
         value = None
@@ -574,6 +595,25 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         if stop is not None:
             from .exit_evaluator import tighten_stop
             exit_state=tighten_stop(exit_state,decimal_string(max(stop,exit_state.effective_stop)))
+    # Intentional leg reductions retain live per-leg guards; original net cash
+    # thresholds cannot be applied to a different remaining structure.
+    if getattr(details,'managed_leg_exits',False):
+        from .exit_evaluator import ExitDecision, evaluate_rule
+        live={leg.leg_id for leg in state.actual_legs if leg.signed_contracts}
+        if global_halt or now>=utc_datetime(policy.due_at) or details.close_reason=='USER' and not getattr(details,'selected_leg_ids',None):
+            return ExitDecision('CLOSE','GLOBAL_HALT' if global_halt else 'DUE_AT' if now>=utc_datetime(policy.due_at) else 'MANUAL_CLOSE',exit_state),value,premium,sorted(set(reasons))
+        if value is None:return ExitDecision('RECONCILE','MARKET_DATA_UNAVAILABLE',exit_state),value,premium,sorted(set(reasons))
+        require(policy.rule is not None and policy.rule.mode in {'any','trailLeg'},
+            'SELECTED_CLOSE_RULE_UNSUPPORTED','Selected exits require independent per-leg protection.')
+        raw=policy.model_dump(mode='json')
+        raw['rule']['leg_prices']=[p for p in raw['rule']['leg_prices'] if p['leg_id'] in live]
+        if not raw['rule']['leg_prices']:return ExitDecision('HOLD',None,exit_state),value,premium,sorted(set(reasons))
+        live_policy=OptionExitPolicy.model_validate(raw)
+        quotes={leg.leg_id:{'bid':q.bid,'ask':q.ask} for leg in spec.legs if leg.leg_id in live
+            for q in market.quotes if q.contract_id==leg.contract.contract_id}
+        decision=evaluate_rule(live_policy,exit_state,value,quotes,None,per_leg_only=True)
+        if details.close_reason=='USER' and decision.action!='CLOSE':decision=ExitDecision('CLOSE','MANUAL_CLOSE',decision.state)
+        return decision,value,premium,sorted(set(reasons))
     decision = evaluate_exit(policy, exit_state, now=now, liquidation_value=value,
         actual_entry_signed_premium=premium, residual_exposure=residual,
         emergency_reason="GLOBAL_HALT" if global_halt else None,
@@ -641,7 +681,9 @@ def reconcile_protection(details, orders, account, *, now):
     active = [item.order_group.order_group_id for item in orders.groups if item.active_close]
     require(len(active) <= 1, "CLOSE_OWNERSHIP_CONFLICT", "Multiple Orders close slots exist for this session.")
     nonzero = any(actual.values())
-    if inventory.residual or lifecycle:
+    deliberate = getattr(details,'managed_leg_exits',False) and all(actual.get(l.leg_id,0)*l.ratio>=0
+        and abs(actual.get(l.leg_id,0))<=abs(l.ratio)*spec.groups for l in spec.legs)
+    if inventory.residual and not deliberate or lifecycle:
         status = "RESIDUAL_EXPOSURE"
         reasons.add("RESIDUAL_RECONCILIATION_REQUIRED")
     elif unresolved:
@@ -696,6 +738,7 @@ def completed_partial_reduction(details,receipt,released,*,now):
         health_reasons=reasons,active_close_intent_id=None if clear else details.active_close_intent_id,
         close_reason=None if clear else details.close_reason,requested_groups=None if clear else remaining,
         close_authorization=None,replacement_receipt=None,profit_stage_completed=stage,profit_stage_intent_id=None,
+        selected_leg_ids=None if clear else getattr(details,'selected_leg_ids',None),
         completed_partial_close_groups=[*details.completed_partial_close_groups,previous.order_group_id])
 
 

@@ -83,7 +83,7 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
         return ExitDecision("HOLD", None, next_state)
 
 
-def evaluate_rule(policy, state, value, quotes, underlying_price):
+def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_only=False):
     """V9 fixed distance rules: executable Bid for longs, Ask for shorts.
 
     The caller supplies only scoped, synchronized and fresh observations. Missing
@@ -144,11 +144,11 @@ def evaluate_rule(policy, state, value, quotes, underlying_price):
             active = True
             if (spot <= spot_stop if up else spot >= spot_stop): reason = 'STOP'
     updated = ExitState(stop, high, active, leg_stops, spot_stop, leg_targets)
-    if rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
+    if not per_leg_only and rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
         return ExitDecision('CLOSE', 'STOP', updated)
     if reason in {'STOP', 'TAKE_PROFIT'}:
         return ExitDecision('CLOSE', reason, updated)
-    if (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
+    if not per_leg_only and (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
         return ExitDecision('CLOSE', 'TAKE_PROFIT', updated)
     return ExitDecision('RECONCILE' if reason else 'HOLD', reason, updated)
 
