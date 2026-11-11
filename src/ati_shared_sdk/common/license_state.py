@@ -384,6 +384,8 @@ def _cloud_runtime_lease_to_local(
         "license_status": str(lease.get("status") or "active"),
         "allowed_services": allowed_services,
         "entitlements": dict(lease.get("entitlements") or {}),
+        "product_grant": lease.get("productGrant"),
+        "binding_generation": lease.get("bindingGeneration"),
         "machine_fingerprint_hash": state.get("machine_fingerprint_hash"),
         "issued_at": str(lease.get("createdAt") or now.isoformat()),
         "expires_at": str(lease.get("expiresAt") or now.isoformat()),
