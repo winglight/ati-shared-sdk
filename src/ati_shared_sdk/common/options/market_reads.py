@@ -77,6 +77,17 @@ class OptionMarketReadsClient:
         from ..broker.option_stream_client import open_quotes
         return await open_quotes(_MarketQuoteTransport(self, context, pubsub), request)
 
+    async def bar_stream_capability(self, context):
+        from algo_trader_broker_sdk.options_bars import OptionBarStreamCapability
+        result = await self._market_read('/bars/capability', context, market_scope(context),
+            OptionScope, OptionBarStreamCapability)
+        require(result.scope == market_scope(context), 'MARKET_RESPONSE_INVALID', 'Native bar capability changed scope.')
+        return result
+
+    async def stream_bars(self, context, request, *, pubsub):
+        from ..broker.option_bar_stream_client import open_bars
+        return await open_bars(_MarketBarTransport(self, context, pubsub), request)
+
     async def underlying_snapshot(self, query):
         from .underlying_client import snapshot, MarketTransport
         return await snapshot(MarketTransport(self, query.context), query)
@@ -101,3 +112,12 @@ class _MarketQuoteTransport:
         body.parse(QuoteSubscription if path == "/quotes/subscriptions" else OptionQuoteLeaseControl)
         return await self.client._response("/internal/options/v1" + path, self.context,
             body.model_dump(mode="json"), expected_status=expected_status)
+
+
+class _MarketBarTransport(_MarketQuoteTransport):
+    async def _options_http(self, path, payload, *, expected_status=200):
+        from algo_trader_broker_sdk.options_bars import OptionBarSubscription, OptionBarLeaseControl
+        body = OptionMarketRead(context=self.context, payload=payload)
+        body.parse(OptionBarSubscription if path == '/bars/subscriptions' else OptionBarLeaseControl)
+        return await self.client._response('/internal/options/v1' + path, self.context,
+            body.model_dump(mode='json'), expected_status=expected_status)
