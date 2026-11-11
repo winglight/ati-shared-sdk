@@ -156,7 +156,24 @@ class OptionsReadClientMixin:
             response = await client.post("/broker/options/v1" + path, content=canonical_bytes(payload),
                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, timeout=self._timeout)
         except httpx.TransportError as exc:
-            raise OptionDomainError("BROKER_OPTIONS_TRANSPORT_UNAVAILABLE", "Options read transport is unavailable.", status=503) from exc
+            # Only fixed read endpoints receive transport-stage diagnostics. Do not
+            # expose exception text/URLs, infer DNS failures, or retry requests.
+            read_paths = {"/history", "/underlying/history", "/snapshots"}
+            message = "Options read transport is unavailable."
+            if path in read_paths:
+                kind = next((label for error_type, label in (
+                    (httpx.ConnectTimeout, "CONNECT_TIMEOUT"),
+                    (httpx.ReadTimeout, "READ_TIMEOUT"),
+                    (httpx.WriteTimeout, "WRITE_TIMEOUT"),
+                    (httpx.PoolTimeout, "POOL_TIMEOUT"),
+                    (httpx.ConnectError, "CONNECT_ERROR"),
+                    (httpx.ReadError, "READ_ERROR"),
+                    (httpx.WriteError, "WRITE_ERROR"),
+                    (httpx.RemoteProtocolError, "REMOTE_PROTOCOL_ERROR"),
+                ) if isinstance(exc, error_type)), "TRANSPORT_ERROR")
+                message = f"Options read transport is unavailable ({kind})."
+            raise OptionDomainError("BROKER_OPTIONS_TRANSPORT_UNAVAILABLE", message, status=503,
+                next_action="Check Runner connectivity and matching service diagnostics. No request was retried; verify any state-changing outcome before retrying.") from exc
         try:
             body = strict_json_loads(response.content)
         except OptionDomainError as exc:
@@ -285,3 +302,4 @@ class OptionsReadClientMixin:
             return result
         except (ValidationError, OptionDomainError, ValueError) as exc:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned invalid interpretation progress.", status=502) from exc
+
