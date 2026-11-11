@@ -47,6 +47,14 @@ VIX_FUTURE_ROOTS: frozenset[str] = frozenset({"VX", "VIX"})
 # 特殊月度期货根符号（目前覆盖 MET），用于到期推断；交易所仍使用 CME
 CRYPTO_FUTURE_ROOTS: frozenset[str] = frozenset({"MET"})
 
+# Recognize currency pairs before the USD crypto heuristic. Keep the vocabulary
+# bounded so arbitrary six-letter equity symbols do not become FX contracts.
+FIAT_CURRENCY_CODES: frozenset[str] = frozenset({
+    "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNH", "CNY",
+    "HKD", "SGD", "SEK", "NOK", "DKK", "MXN", "ZAR", "PLN", "HUF", "CZK",
+    "ILS", "TRY", "KRW", "INR", "BRL",
+})
+
 FUTURE_EXCHANGE_FALLBACKS: dict[str, tuple[str, ...]] = {
     "GLOBEX": ("GLOBEX", "CME", "CFE"),
     "CME": ("CME", "GLOBEX", "CFE"),
@@ -252,6 +260,10 @@ def _infer_security_type(symbol: str, sec_type: str | None, metadata: Mapping[st
     root = _resolve_future_root(symbol, metadata)
     if root and root in VIX_FUTURE_ROOTS:
         return "FUT"
+
+    if (len(symbol_key) == 6 and symbol_key[:3] in FIAT_CURRENCY_CODES
+            and symbol_key[3:] in FIAT_CURRENCY_CODES and symbol_key[:3] != symbol_key[3:]):
+        return "CASH"
 
     # Heuristics: common crypto USD pairs like BTCUSD/ETHUSDT should map to CRYPTO.
     symbol_key = _string_upper(symbol) or ""

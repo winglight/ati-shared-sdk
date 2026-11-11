@@ -1857,6 +1857,8 @@ class MarketDataSubscription:
         sec_type = (self.sec_type or "").strip().upper()
         if sec_type == "CRYPTO":
             return "AGGTRADES"
+        if sec_type in {"CASH", "FX"}:
+            return "MIDPOINT"
 
         # Fallback to global default
         return settings.default_bar_what_to_show

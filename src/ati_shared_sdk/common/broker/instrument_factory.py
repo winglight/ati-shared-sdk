@@ -49,4 +49,5 @@ class BrokerContractFactory:
             if item is not None:fields[wire]=item
         if fields['secType']=='CASH' and len(symbol)==6:
             fields.update(symbol=symbol[:3],currency=symbol[3:])
+            currency=fields['currency']
         return ContractBuildResult(BrokerContract(fields),exchange,currency,local,sec_type)
