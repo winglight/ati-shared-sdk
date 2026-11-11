@@ -89,7 +89,7 @@ def test_entry_recomputes_full_cash_even_when_broker_policy_quotes_small_margin(
         required_cash_bound='1000',required_buying_power_bound='1000',incremental_risk_cash_bound='1000',
         assignment_cash_requirement='0',opening_fee_cash='2',closing_fee_cash='3',as_of=clock,expires_at='2026-10-05T14:30:03Z')
     account=N(complete=True,require_fresh=lambda _:None,capabilities=N(permits_structure=lambda _:True),
-        observation=N(execution_target=target,as_of=clock,positions=[],option_buying_power='200000',cash_available='120005'),ownership=N(as_of=clock))
+        observation=N(recovery_context=None,execution_target=target,as_of=clock,positions=[],option_buying_power='200000',cash_available='120005'),ownership=N(as_of=clock))
     query=N(context=target,legs=spec.legs,bindings=spec.bindings,trade_date='2026-10-05',purpose='ENTRY')
     calendar=N(query=query,reason_codes=[],expires_at='2026-10-05T15:00:00Z',due_at='2026-10-05T20:00:00Z',
         entry_deadline='2026-10-05T19:30:00Z',calendar=dict(sessions=[dict(session_open_at='2026-10-05T13:30:00Z',broker_entry_cutoff_at='2026-10-05T19:30:00Z')]))
@@ -97,7 +97,7 @@ def test_entry_recomputes_full_cash_even_when_broker_policy_quotes_small_margin(
         provider=target.broker,feed='opra',quality='EXECUTABLE',delta='-0.25',gamma='0.01',theta_per_day='-0.03',
         vega_per_vol_point='0.1',iv_decimal='0.2',greeks_source='SYNTHETIC',greeks_as_of=clock,oi=None,oi_date=None)
     shape=OptionShapeCapability('CASH_SECURED_PUT','NATIVE',OptionCapability('IMPLEMENTED',(),()),1,1,'0.01',False,False,False,False)
-    market=N(query=query,executable=True,capability_status='IMPLEMENTED',expires_at='2026-10-05T14:30:03Z',quotes=[quote],feed='opra',execution_shape=dataclass_to_payload(shape))
+    market=N(recovery_context=None,query=query,executable=True,capability_status='IMPLEMENTED',expires_at='2026-10-05T14:30:03Z',quotes=[quote],feed='opra',execution_shape=dataclass_to_payload(shape))
     metrics=assess_entry(request,account,market,calendar,policy,now=now)
     assert metrics.required_cash=='120005' and metrics.assignment_cash_requirement=='120000'
     assert metrics.required_buying_power=='120000' and metrics.max_loss_cash=='119605'

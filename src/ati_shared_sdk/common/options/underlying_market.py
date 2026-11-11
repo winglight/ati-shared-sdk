@@ -20,12 +20,13 @@ class UnderlyingScope(EvidenceModel):
 class UnderlyingHistoryQuery(UnderlyingScope):
     time_from: str
     time_to: str
-    timeframe: Literal['1Min', '5Min', '15Min', '30Min'] = '1Min'
+    timeframe: Literal['1Min', '5Min', '15Min', '30Min', '1Hour', '1Day'] = '1Min'
 
     @model_validator(mode='after')
     def window(self):
-        require(timedelta(0) < utc_datetime(self.time_to) - utc_datetime(self.time_from) <= timedelta(hours=25),
-                'UNDERLYING_WINDOW_INVALID', 'Stock charts cover one New York trading date at most.')
+        maximum = timedelta(days=370 if self.timeframe=='1Day' else 31) if self.timeframe in {'1Hour','1Day'} else timedelta(hours=25)
+        require(timedelta(0) < utc_datetime(self.time_to) - utc_datetime(self.time_from) <= maximum,
+                'UNDERLYING_WINDOW_INVALID', 'Stock chart window exceeds the selected timeframe limit.')
         return self
 
 

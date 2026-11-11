@@ -42,7 +42,7 @@ def default_references(legs, entries):
     return refs
 
 
-def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_cash, model_inputs=None):
+def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_cash, model_inputs=None, allow_partial_quotes=False):
     quotes = {q.contract_id:q for q in quotes}
     ticks = {b.leg_id:b.min_tick for b in bindings}
     bases = {v.contract.contract_id:v for v in model_inputs.valuations} if model_inputs else {}
@@ -51,9 +51,10 @@ def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_ca
     layers=[]
     for leg in legs:
         q=quotes.get(leg.contract.contract_id); sign=1 if leg.ratio>0 else -1
-        require(q is not None and q.bid is not None and q.ask is not None and 0<=D(q.bid)<=D(q.ask),
+        quoted=q is not None and q.bid is not None and q.ask is not None and 0<=D(q.bid)<=D(q.ask)
+        require(quoted or allow_partial_quotes,
                 'QUOTE_MISSING', 'Every fixed leg requires an uncrossed bid/ask snapshot.')
-        a=D(q.ask if sign>0 else q.bid)+sign*D(buffer)
+        a=D(q.ask if sign>0 else q.bid)+sign*D(buffer) if quoted else None
         b=None; valuations={}; cached_values={}; scenario_values={}
         def value(spot, at, shift):
             key=(spot,at,shift)
@@ -72,7 +73,9 @@ def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_ca
         base=bases.get(leg.contract.contract_id)
         if base:
             # B always uses the observed underlying, snapshot IV and remaining time.
-            b=value(base.underlying_price,base.valuation_at,scenario.iv_shift_points if scenario.opinion_enabled else '0')+sign*((D(q.ask)-D(q.bid))/2+D(buffer))
+            # Research can retain a native IV without an executable option BBO.
+            # Do not invent a spread, or present the model as a quoted premium.
+            b=value(base.underlying_price,base.valuation_at,scenario.iv_shift_points if scenario.opinion_enabled else '0')+sign*((D(q.ask)-D(q.bid))/2+D(buffer) if quoted else D(buffer))
         if scenario.algorithm!='quote':
             require(base is not None,'MODEL_INPUT_MISSING','The selected pricing method needs server model inputs.')
             if scenario.algorithm=='current': a=value(base.underlying_price,base.valuation_at,'0')+sign*D(buffer)
@@ -88,10 +91,10 @@ def workspace_prices(legs, bindings, quotes, scenario, *, groups, buffer, fee_ca
                 entry=decimal_string(value(scenario.entry_spot,entry_at,scenario.iv_shift_points)),
                 target=decimal_string(value(scenario.target_spot,scenario.target_at,scenario.iv_shift_points)),
                 stress=decimal_string(value(scenario.stop_spot,scenario.target_at,scenario.iv_shift_points)))
-        layers.append(dict(leg_id=leg.leg_id,a=q.model_dump(mode='json'),a_price=rounded(a,ticks[leg.leg_id],sign>0),
+        layers.append(dict(leg_id=leg.leg_id,a=q.model_dump(mode='json') if q is not None else None,a_price=rounded(a,ticks[leg.leg_id],sign>0) if a is not None else None,
             b=dict(model_price=rounded(b,ticks[leg.leg_id],sign>0) if b is not None else None,research_only=True,
-                reason_codes=[] if b is not None else ['MODEL_INPUT_NOT_REQUESTED']),model_valuations=valuations,scenario_values=scenario_values))
-    defaults=default_references(legs,{layer['leg_id']:layer['a_price'] for layer in layers})
+                reason_codes=([] if quoted else ['OPTION_SPREAD_UNAVAILABLE']) if b is not None else ['MODEL_INPUT_NOT_REQUESTED']),model_valuations=valuations,scenario_values=scenario_values))
+    defaults=default_references(legs,{layer['leg_id']:layer['a_price'] for layer in layers}) if all(layer['a_price'] is not None for layer in layers) else [None]*len(layers)
     b_defaults=default_references(legs,{layer['leg_id']:layer['b']['model_price'] for layer in layers}) if all(layer['b']['model_price'] is not None for layer in layers) else [None]*len(layers)
     for layer,ref,b_ref in zip(layers,defaults,b_defaults):
         layer['reference']=ref

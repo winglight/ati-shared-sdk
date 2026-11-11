@@ -150,3 +150,40 @@ def test_opinion_requires_qualified_model_even_with_quote_algorithm():
     quotes=[N(contract_id=l.contract.contract_id,bid='3',ask='3.1',model_dump=lambda **kw:{}) for l in legs]
     with pytest.raises(OptionDomainError,match='User scenarios require qualified'):
         workspace_prices(legs,[N(leg_id=l.leg_id,min_tick='0.01') for l in legs],quotes,scenario,groups=1,buffer='0.03',fee_cash='4')
+
+
+@pytest.mark.parametrize('kind', ['missing', 'crossed', 'absent'])
+def test_model_only_reference_preserves_missing_quotes_and_strict_default(kind):
+    legs=original_legs(); model=inputs_for(legs); before=model.model_dump(mode='json')
+    quotes=[] if kind=='absent' else [N(contract_id=l.contract.contract_id,
+        bid=None if kind=='missing' else '4',ask=None if kind=='missing' else '3',
+        model_dump=lambda **kw:dict(bid=None,ask=None)) for l in legs]
+    bindings=[N(leg_id=l.leg_id,min_tick='0.01') for l in legs]
+    scenario=N(algorithm='quote',opinion_enabled=False,iv_shift_points='0')
+    with pytest.raises(OptionDomainError,match='QUOTE_MISSING'):
+        workspace_prices(legs,bindings,quotes,scenario,groups=1,buffer='0',fee_cash='0',model_inputs=model)
+    result=workspace_prices(legs,bindings,quotes,scenario,groups=1,buffer='0',fee_cash='0',model_inputs=model,allow_partial_quotes=True)
+    assert all(l['a_price'] is None and l['reference'] is None for l in result)
+    assert all(l['b_reference']['entry']==l['b']['model_price'] and D(l['b']['model_price'])>0 for l in result)
+    assert all(l['b']['reason_codes']==['OPTION_SPREAD_UNAVAILABLE'] for l in result)
+    assert all(v['convergence']=='CONVERGED' for l in result for v in l['model_valuations'].values())
+    assert all(l['a'] is None for l in result) if kind=='absent' else all(l['a']['bid'] is None for l in result)
+    assert model.model_dump(mode='json')==before
+
+
+def test_partial_research_does_not_make_up_a_model_or_quote():
+    legs=original_legs(); scenario=N(algorithm='quote',opinion_enabled=False,iv_shift_points='0')
+    layers=workspace_prices(legs,[N(leg_id=l.leg_id,min_tick='0.01') for l in legs],[],scenario,
+        groups=1,buffer='0',fee_cash='0',allow_partial_quotes=True)
+    assert all(l['reference'] is None and l['b_reference'] is None for l in layers)
+
+
+@pytest.mark.parametrize('timeframe,days,allowed', [('1Hour',30,True),('1Day',365,True),('1Min',2,False),('1Hour',32,False),('1Day',371,False)])
+def test_underlying_timeframe_bounds_are_explicit(golden,timeframe,days,allowed):
+    from datetime import timedelta
+    from ati_shared_sdk.common.options.underlying_market import UnderlyingHistoryQuery
+    wire=dict(context=golden['plan']['spec']['execution_target'],underlying='SPY',timeframe=timeframe,
+        time_from='2026-10-05T14:00:00Z',time_to=(NOW+timedelta(days=days)).isoformat().replace('+00:00','Z'))
+    if allowed: assert UnderlyingHistoryQuery(**wire).timeframe==timeframe
+    else:
+        with pytest.raises((OptionDomainError,ValueError),match='UNDERLYING_WINDOW_INVALID'):UnderlyingHistoryQuery(**wire)
