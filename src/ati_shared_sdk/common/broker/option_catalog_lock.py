@@ -29,7 +29,8 @@ async def option_catalog_lock(execution_target, profile_id, generation, *, wait_
                 'Native contract catalog coordination is unavailable.', status=503) from exc
         if not acquired:
             raise OptionDomainError('OPTION_CATALOG_BUSY',
-                'Another native account or quote read is still in progress. Retry after it completes.', status=503)
+                'Another native account or quote read is still in progress. Retry after it completes.', status=503,
+                next_action='Wait for the current native read to finish, then explicitly retry the rejected read. No protected operation started.')
         completed = False
         try:
             yield
@@ -45,3 +46,4 @@ async def option_catalog_lock(execution_target, profile_id, generation, *, wait_
                         'Native contract catalog protection was lost during the read.', status=503) from exc
     finally:
         await client.aclose()
+
