@@ -13,6 +13,33 @@ from .underlying_market import UnderlyingSnapshot
 from .valuation import MODEL_VERSION
 
 
+def research_bar_iv_matches(record, leg, item, context, observed_at):
+    """Historical trades supply research IV, never fabricated quote sides."""
+    if not isinstance(record,dict):return False
+    try:
+        from algo_trader_broker_sdk.options import OptionBar, option_from_payload
+        from .valuation import OptionValuationRequest
+        bar=option_from_payload(OptionBar,record['option_bar'])
+        calibration=OptionValuationRequest.model_validate(record['calibration_request'])
+        stock=record['underlying_calibration']['bar']
+        at=utc_datetime(record['option_observed_at'])
+        return (record['basis']=='NATIVE_COMPLETED_TRADE_BAR' and record['provider']==context.broker
+            and record['contract_id']==bar.canonical_id==leg.contract.contract_id and bar.volume>0
+            and at==utc_datetime(bar.time)+timedelta(minutes=1)==utc_datetime(item.iv_as_of)
+            and timedelta(0)<=utc_datetime(observed_at)-at<=timedelta(hours=36)
+            and item.sigma==record['sigma'] and item.iv_source==record['iv_source']=='BOUNDED_NATIVE_BAR_INVERSION:'+context.broker
+            and calibration.contract==leg.contract and utc_datetime(calibration.valuation_at)==at
+            and calibration.underlying_price==stock['close']
+            and record['underlying_calibration']['source']==context.broker+':native_stock_market'
+            and record['underlying_calibration']['option_quote_at']==record['option_observed_at']
+            and isinstance(record['option_history_source'],str) and bool(record['option_history_source'])
+            and len(record['option_history_hash'])==64
+            and timedelta(0)<=at-(utc_datetime(stock['time'])+timedelta(minutes=1))<=timedelta(seconds=90)
+            and record['calibration_hash']==digest({k:v for k,v in record.items() if k!='calibration_hash'}))
+    except (KeyError,TypeError,ValueError):
+        return False
+
+
 class OptionModelInputQuery(OptionMarketQuery):
     groups: int = Field(ge=1, le=2**53-1)
     risk_budget_cash: str
@@ -68,7 +95,9 @@ class OptionModelInputEvidence(EvidenceModel):
             native_iv=(research and quote is not None and quote.greeks_source is not None
                 and item.sigma==quote.iv_decimal and item.iv_as_of==quote.greeks_as_of
                 and item.iv_source=='NATIVE_RESEARCH:'+quote.provider+':'+quote.feed+':'+quote.greeks_source)
-            require(quote is not None and item.contract==leg.contract and (native_iv or item.iv_as_of==quote.as_of and
+            historical_iv=research and research_bar_iv_matches(self.source.get('historical_iv_calibrations',{}).get(leg.contract.contract_id),
+                leg,item,q.context,self.observed_at)
+            require(quote is not None and item.contract==leg.contract and (native_iv or historical_iv or item.iv_as_of==quote.as_of and
                 item.iv_source=='BOUNDED_QUOTE_INVERSION:'+quote.provider+':'+quote.feed) and
                 item.tolerance.contract_quantity==abs(leg.ratio)*q.groups and item.tolerance.risk_budget_cash==q.risk_budget_cash,
                 'MODEL_INPUT_CHANGED', 'Model input identities, IV provenance, groups or tolerance changed.')
