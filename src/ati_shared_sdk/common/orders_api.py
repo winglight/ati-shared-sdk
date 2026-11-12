@@ -582,6 +582,16 @@ class OrderServiceClient:
             )
         return OrderRecordPayload.model_validate(record)
 
+    async def get_current_strategy_positions(self, symbol: str) -> Mapping[str, Any]:
+        """Read Orders-owned current lots, without syncing or changing broker state."""
+        payload = await self._request("GET", "/orders/strategy-positions", params={"symbol": symbol})
+        if (not isinstance(payload, Mapping)
+                or payload.get("schemaVersion") != "strategy-positions.v1"
+                or not isinstance(payload.get("ledgerRevision"), str)
+                or not isinstance(payload.get("positions"), list)):
+            raise OrderServiceResponseError(502, "Current strategy position projection unavailable")
+        return payload
+
     async def sync_orders(self, *, timeout: float | None = None) -> OrderSyncResponse:
         """Request synchronisation with the downstream broker service."""
 
