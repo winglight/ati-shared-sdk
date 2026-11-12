@@ -9,7 +9,7 @@ import hmac
 from .canonical import strict_json_loads
 from .errors import OptionDomainError
 
-SERVICE_NAMES = frozenset({"options", "orders", "risk", "account", "market", "broker-runner"})
+SERVICE_NAMES = frozenset({"options", "orders", "risk", "account", "market", "broker-runner", "copilot"})
 
 
 class OptionServiceAuth:
