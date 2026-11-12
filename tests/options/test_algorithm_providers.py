@@ -58,6 +58,25 @@ def test_missing_values_remain_missing_without_zero_or_view_fallback(field,value
     assert result['derived_features']['gross_gamma_proxy'] is None
 
 
+def test_undated_native_oi_retains_its_actual_observation_without_inventing_business_date():
+    context=chain()
+    for leg in context['legs']:
+        leg.update(oi_date=None,oi_observed_at=context['as_of'])
+    result=analyze_chain(context,catalog())
+    assert result['availability']=='AVAILABLE' and result['recommendations']
+    assert all(leg['oi_date'] is None and leg['oi_observed_at']==context['as_of']
+               for leg in result['normalized_context']['legs'])
+    assert any('业务日期未报告' in text for text in result['limitations'])
+    assert AlgorithmResultEvidence.model_validate(result).result_id==result['result_id']
+
+
+@pytest.mark.parametrize('at',['2026-10-20T14:00:00Z','2026-10-28T14:00:01Z'])
+def test_undated_oi_observation_still_rejects_stale_and_future_clocks(at):
+    context=chain();context['legs'][0].update(oi_date=None,oi_observed_at=at)
+    result=analyze_chain(context,catalog())
+    assert result['availability']=='UNAVAILABLE' and 'OI_DATE_UNSUPPORTED' in result['reason_codes']
+
+
 @pytest.mark.parametrize('field',['independent_view','user_regime','selected_template_id','dte','page'])
 def test_research_view_and_ui_state_cannot_enter_market_context(field):
     context=chain();context[field]='bullish'
