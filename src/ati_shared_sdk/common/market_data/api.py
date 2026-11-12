@@ -3245,6 +3245,7 @@ class MarketDataServiceClient:
                 "currency",
                 "local_symbol",
                 "symbol_state",
+                "symbol_metadata",
                 "stop_allowed",
             ):
                 if key not in data and key in merged:
@@ -3349,7 +3350,7 @@ class MarketDataServiceClient:
                     latest_payloads.append(payload_obj)
 
         symbol_state = self._normalize_symbol_state(
-            data.get("symbol_state"),
+            data.get("symbol_state") or data.get("symbol_metadata"),
             subscription_id=normalized_subscription_id,
             symbol_hint=symbol_hint,
             sec_type_hint=sec_type_hint,
