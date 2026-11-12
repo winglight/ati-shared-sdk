@@ -886,6 +886,7 @@ class StrategyStudioWorkflowEngine:
         self._agent_decision_executor = agent_decision_executor
         self._node_cache: dict[str, dict[str, Any]] = {}
         self._compiled_state_machine_cache: dict[str, Any] = {}
+        self._prepared_state_machine_cache: dict[str, Any] = {}
         self._compiled_signal_rule_cache: dict[str, Any] = {}
         self._definitions: dict[str, StrategyStudioNodeDefinition] = {
             "input.market_bars": StrategyStudioNodeDefinition(
@@ -5300,7 +5301,27 @@ class StrategyStudioWorkflowEngine:
         if compiled_program is None:
             compiled_program = compile_state_machine_config(node.config)
             self._compiled_state_machine_cache[compile_key] = compiled_program
-        result = scan_state_machine(feature_rows, compiled_program, checkpoints=checkpoint_for_node,
+        from ..strategy_semantics import state_machine as state_machine_module
+        from ..strategy_semantics.prepared_state_machine import (
+            _prepare_state_machine, _scan_prepared_state_machine,
+        )
+        # Programs here are private compiler results, keyed by the complete
+        # current config. Prepared plans own a separate AST and no bar/state
+        # values; public mutable compiled-program calls keep the legacy scan.
+        native_scan = (scan_state_machine is _NATIVE_STATE_MACHINE_SCAN
+                       and state_machine_module.scan_state_machine is _NATIVE_STATE_MACHINE_SCAN
+                       and compile_state_machine_config is _NATIVE_STATE_MACHINE_COMPILE
+                       and state_machine_module.compile_state_machine_config is _NATIVE_STATE_MACHINE_COMPILE)
+        prepared = self._prepared_state_machine_cache.get(compile_key) if native_scan else None
+        if native_scan and prepared is None:
+            prepared = _prepare_state_machine(compiled_program)
+            # Bound the additional executable plans on long-lived engines.
+            # Eviction changes only preparation cost, never machine state.
+            if len(self._prepared_state_machine_cache) >= 32:
+                self._prepared_state_machine_cache.pop(next(iter(self._prepared_state_machine_cache)))
+            self._prepared_state_machine_cache[compile_key] = prepared
+        scan = _scan_prepared_state_machine if native_scan else scan_state_machine
+        result = scan(feature_rows, prepared if native_scan else compiled_program, checkpoints=checkpoint_for_node,
             **({'execution_position_context': snapshot,
                 'execution_position_timezone': context.workflow.execution_profile.timezone,
                 'execution_position_runtime_mode': context.variables.get('runtimeMode')}
@@ -7835,3 +7856,8 @@ _POSITION_HASH_TRACE_METHODS = {
 }
 _POSITION_HASH_TRACE_EMIT = _position_hash_event_trace.emit_trace
 _POSITION_HASH_TRACE_RECORD = _position_hash_event_trace.record_node_performance
+
+
+# Capture the native implementation; custom scan adapters retain their call path.
+_NATIVE_STATE_MACHINE_SCAN = scan_state_machine
+_NATIVE_STATE_MACHINE_COMPILE = compile_state_machine_config

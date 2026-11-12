@@ -441,6 +441,7 @@ def scan_state_machine(
     execution_position_context: Any = None,
     execution_position_timezone: str | None = None,
     execution_position_runtime_mode: str | None = None,
+    _prepared_scalar: Any = None,
 ) -> StateMachineScanResult:
     compiled = program if isinstance(program, CompiledStateMachineProgram) else compile_state_machine_config(program)
     if compiled.config.get('executionPositionContext') is not None:
@@ -552,6 +553,8 @@ def scan_state_machine(
             combined_rows, compiled.windows, parameters=compiled.config.get("parameters") or {},
             start_index=input_offset, prefix_states=prefix_states, prior_count=global_offset,
             enable_prefix_replay=use_prefix,
+            **({"_prepared_evaluators": _prepared_scalar.window_evaluators}
+               if _prepared_scalar is not None else {}),
         )
         try:
             restored_machines = _transform_machine_values(checkpoint["machines"], _decode_history_value) if checkpoint else None
@@ -567,8 +570,8 @@ def scan_state_machine(
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
             raise StateMachineError("Invalid checkpoint machine values; replay is required.", code="state_machine_replay_required", path=f"checkpoints.{partition_key}.machines") from exc
         machine_state = _initial_machine_state(compiled.machines, restored_machines)
-        evaluators = {}
-        if len(partition_rows) >= 32:
+        evaluators = _prepared_scalar.machine_evaluators if _prepared_scalar is not None else {}
+        if _prepared_scalar is None and len(partition_rows) >= 32:
             expressions = [*compiled.exports.values()]
             for machine in compiled.machines:
                 for transition in machine.transitions:
@@ -841,3 +844,6 @@ def _expire_stores(current: dict[str, Any], machine: CompiledMachine, global_ind
         max_age = int(spec.get("maxAgeBars") or 0)
         if max_age > 0:
             current["stores"][name] = [item for item in current["stores"][name] if global_index - int(item.get("createdBarIndex", global_index)) <= max_age]
+
+
+_CANONICAL_SCAN_STATE_MACHINE = scan_state_machine
