@@ -10,7 +10,8 @@ class Store:
     async def register(self,role,event_type,subject_id,asset,payload,*,binding=None):
         key=digest([role,event_type,subject_id]);version=digest(payload)
         if key in self.rows and self.rows[key]['subject_version']!=version:raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
-        row=self.rows.setdefault(key,dict(event_id=key,source_role=role,event_type=event_type,subject_id=subject_id,subject_version=version,asset_class=asset,state='ACTIVE'))
+        from ati_shared_sdk.common.copilot_assessments import canonical
+        row=self.rows.setdefault(key,dict(event_id=key,source_role=role,event_type=event_type,subject_id=subject_id,subject_version=version,asset_class=asset,state='ACTIVE',payload_json=canonical(payload)))
         return row
     async def subject(self,key):return self.rows[key]
     async def provider_version(self):return 'fixture-encrypted-config-digest'

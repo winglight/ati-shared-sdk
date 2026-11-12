@@ -18,6 +18,10 @@ from ati_shared_sdk.database import BaseRepository
 
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
 def digest(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
+def subject_version(payload):
+    # The native intent is immutable. Owner evidence is frozen independently
+    # and compared by its native materialVersion when fresh admission is read.
+    return digest({key:value for key,value in payload.items() if key!='ownerEvidence'})
 
 
 class AssessmentError(ValueError):
@@ -97,7 +101,7 @@ class AssessmentRepository(BaseRepository):
             raise AssessmentError('COPILOT_ASSESSMENT_SOURCE_INVALID')
         if not isinstance(subject_id,str) or not 1<=len(subject_id)<=191 or len(canonical(payload).encode())>64000:
             raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_INVALID')
-        identity=digest([role,event_type,subject_id]);version=digest(payload);now=time.time()
+        identity=digest([role,event_type,subject_id]);version=subject_version(payload);now=time.time()
         await self.execute("INSERT IGNORE INTO native_copilot_subjects(event_id,source_role,event_type,subject_id,subject_version,asset_class,payload_json,state,source_binding_json,notice_code,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'ACTIVE',?,NULL,?,?)",
             (identity,role,event_type,subject_id,version,asset,canonical(payload),canonical(binding) if binding else None,now,now))
         row=await self.subject(identity)
@@ -136,6 +140,10 @@ class NativeAssessmentGate:
         self.binding_reader=binding_reader
         self.tasks=set()
 
+    async def covers(self,asset,*,required=False):
+        policy=await self.repository.policy()
+        return asset in policy.assets and (policy.mode=='REQUIRED' if required else policy.mode!='OFF')
+
     async def admit(self,asset,subject_id,payload,*,reducing=False,event_type='ORDER_INTENT'):
         if reducing:return None
         if asset not in {'STOCK','FUTURE','OPTIONS','CRYPTO'}:raise AssessmentError('COPILOT_ASSESSMENT_ASSET_INVALID')
@@ -150,6 +158,7 @@ class NativeAssessmentGate:
         except Exception:
             if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':return None
             raise AssessmentError('COPILOT_ASSESSMENT_STORAGE_UNAVAILABLE') from None
+        if policy.mode=='REQUIRED' and event_type=='ORDER_INTENT':self._material(subject,payload)
         if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':
             if len(self.tasks)>=16:
                 await self.repository.notice(subject['event_id'],'COPILOT_ASSESSMENT_BACKPRESSURE');return None
@@ -183,6 +192,22 @@ class NativeAssessmentGate:
         if (await self.repository.subject(subject['event_id']))['state']!='ACTIVE':raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_RETIRED')
         return row
 
+    async def retained(self,asset,subject_id,payload):
+        """Claim/send recovery reads the original opinion, never reruns inference."""
+        policy=await self.repository.policy()
+        if policy.mode!='REQUIRED' or asset not in policy.assets:return None
+        subject=await self.repository.subject(digest([self.role,'ORDER_INTENT',subject_id]))
+        if subject['asset_class']!=asset or subject['subject_version']!=subject_version(payload):raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
+        self._material(subject,payload)
+        return await self._checked(subject,policy)
+
+    @staticmethod
+    def _material(subject,payload):
+        prior=json.loads(subject['payload_json']).get('ownerEvidence')
+        current=payload.get('ownerEvidence')
+        if prior is not None and (not isinstance(current,dict) or not prior.get('materialVersion') or prior['materialVersion']!=current.get('materialVersion')):
+            raise AssessmentError('COPILOT_ASSESSMENT_EVIDENCE_CHANGED')
+
     async def validate(self,asset,subject_id,payload,receipt,*,reducing=False):
         if reducing:return
         if asset not in {'STOCK','FUTURE','OPTIONS','CRYPTO'}:raise AssessmentError('COPILOT_ASSESSMENT_ASSET_INVALID')
@@ -191,8 +216,9 @@ class NativeAssessmentGate:
         if receipt is None:raise AssessmentError('COPILOT_ASSESSMENT_NOT_READY')
         subject=await self.repository.subject(receipt['event_id'])
         if (subject['source_role']!=self.role or subject['event_type']!='ORDER_INTENT' or subject['subject_id']!=subject_id
-            or subject['asset_class']!=asset or subject['subject_version']!=digest(payload)):
+            or subject['asset_class']!=asset or subject['subject_version']!=subject_version(payload)):
             raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
+        self._material(subject,payload)
         if policy.revision!=receipt['policy_revision']:raise AssessmentError('COPILOT_ASSESSMENT_POLICY_CHANGED')
         current=await self._checked(subject,policy)
         try:
@@ -241,8 +267,10 @@ class NativeAssessmentClient:
 def native_binding_reader():
     """Read only the installed Cloud binding; no broker readiness or selector."""
     from ati_shared_sdk.common.license_state import LocalLicenseManager
-    manager=LocalLicenseManager.default()
+    manager=None
     async def read():
+        nonlocal manager
+        if manager is None:manager=await asyncio.to_thread(LocalLicenseManager.default)
         def current():
             manager.invalidate_state_cache();return manager.snapshot()
         state=await asyncio.to_thread(current);lease=state.get('runtime_lease') or {}
