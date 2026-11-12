@@ -8,7 +8,7 @@ import re
 
 BASE='/options-api/v1/'
 # Observations needed to inspect owned exposure and recover original receipts.
-RETAINED_GET=re.compile(r'^(?:events|notifications(?:/[^/]+)?|audit(?:/[^/]+)?|calendar(?:/[^/]+)?|performance(?:/.*)?|operations(?:/.*)?|direct/(?:orders|order-list|order-events)(?:/.*)?|workbench/(?:orders|trades|execution-intents)(?:/.*)?|rounds(?:/.*)?|controls/[^/]+|grants/[^/]+|baskets(?:/[^/]+(?:/(?:rounds|writer|control-commands/[^/]+|fees/pending|calendar|execution|lifecycle)(?:/.*)?)?)?)$')
+RETAINED_GET=re.compile(r'^(?:execution-context|accounts/current(?:/(?:snapshot|limits))?|events|notifications(?:/[^/]+)?|audit(?:/[^/]+)?|calendar(?:/[^/]+)?|performance(?:/.*)?|operations(?:/.*)?|direct/(?:orders|order-list|order-events)(?:/.*)?|workbench/(?:orders|trades|execution-intents)(?:/.*)?|rounds(?:/.*)?|controls/[^/]+|grants/[^/]+|baskets(?:/[^/]+(?:/(?:rounds|writer|control-commands/[^/]+|fees/pending|calendar|execution|lifecycle)(?:/.*)?)?)?)$')
 RECOVERY_POST=re.compile(r'^(?:baskets/[^/]+/stop|rounds/[^/]+/(?:cancel|close|emergency-close|tighten|recover-connection|retire-unsent|delivery-close|lifecycle-review/allocate)|baskets/[^/]+/fees/allocate|direct/orders/[^/]+/cancel|notifications/(?:read-all|[^/]+/read))$')
 
 

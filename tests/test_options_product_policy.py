@@ -2,6 +2,7 @@ import pytest
 from ati_shared_sdk.common.options.product_policy import requires_product
 
 @pytest.mark.parametrize('method,path,body,required',[
+ ('GET','execution-context',None,False),('GET','accounts/current/snapshot',None,False),
  ('GET','research/chain',None,True),('POST','research/scan',{},True),
  ('POST','direct/orders',{},True),('POST','direct/preview',{},True),
  ('GET','direct/orders/a/history',None,False),('GET','rounds/r/execution',None,False),
