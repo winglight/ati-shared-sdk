@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
+from functools import lru_cache
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -112,6 +114,19 @@ def _normalise_bar(record: Mapping[str, Any], *, symbol: str) -> dict[str, Any] 
         return None
 
 
+@lru_cache(maxsize=131_072)
+def _decode_cached_history_bar(payload: str | bytes, symbol: str, decoder):
+    """Reuse only byte-identical evidence; corrections always have a new key.
+
+    The bounded cache saves repeated JSON/date parsing of large session-time
+    windows. Redis is still read on every source-triggered request; no snapshot
+    freshness, source ordering or historical coverage check is skipped.
+    """
+    decoded = decoder(payload)
+    normalised = _normalise_bar(decoded, symbol=symbol) if isinstance(decoded, Mapping) else None
+    return normalised, _parse_timestamp(normalised['timestamp']) if normalised is not None else None
+
+
 class RedisHistoryBarCache:
     """Read historical bars written by the market-data history cache."""
 
@@ -153,15 +168,25 @@ class RedisHistoryBarCache:
         bars: list[dict[str, Any]] = []
         for payload in payloads or []:
             try:
-                decoded = deserialize_message(payload)
+                if isinstance(payload, (str, bytes)):
+                    normalised, timestamp = _decode_cached_history_bar(
+                        payload, normalized_symbol, deserialize_message,
+                    )
+                    # Callers own their flat OHLC/clock record. Never expose
+                    # the cached dictionary to runtime annotation/mutation.
+                    normalised = dict(normalised) if normalised is not None else None
+                    if normalised is not None:
+                        for field in ('start', 'end', 'timeframe', 'interval', 'is_closed'):
+                            if type(normalised.get(field)) in (dict, list):
+                                normalised[field] = deepcopy(normalised[field])
+                else:
+                    decoded = deserialize_message(payload)
+                    normalised = _normalise_bar(decoded, symbol=normalized_symbol) if isinstance(decoded, Mapping) else None
+                    timestamp = _parse_timestamp(normalised["timestamp"]) if normalised is not None else None
             except Exception:
                 continue
-            if not isinstance(decoded, Mapping):
-                continue
-            normalised = _normalise_bar(decoded, symbol=normalized_symbol)
             if normalised is None:
                 continue
-            timestamp = _parse_timestamp(normalised["timestamp"])
             if timestamp is None:
                 continue
             if start_utc is not None and timestamp < start_utc:

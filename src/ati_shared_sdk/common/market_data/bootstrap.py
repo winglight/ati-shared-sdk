@@ -1105,7 +1105,13 @@ class MarketDataSubscriptionBootstrapper:
     async def list_subscriptions(self) -> list[MarketDataSubscriptionConfig]:
         """Fetch the current subscription list from the market-data service."""
 
-        return await self._client.list_subscriptions()
+        return await self._client.list_subscriptions(include_historical=False)
+
+    async def list_subscription_history(self, subscription_id: str) -> list[MarketDataSubscriptionConfig]:
+        """Read cached bars and their qualified identity for one exact stream."""
+        return await self._client.list_subscriptions(
+            include_historical=True, subscription_ids=[subscription_id],
+        )
 
     async def fetch_latest_price(
         self,

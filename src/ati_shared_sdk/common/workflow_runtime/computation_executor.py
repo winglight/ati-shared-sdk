@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -214,7 +215,7 @@ class ComputationExecutor:
                 candidates.append(source_clock)
                 available = [value for value in candidates if value is not None]
                 if available:
-                    feature_rows[index]["availableAt"] = max(available, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")))
+                    feature_rows[index]["availableAt"] = max(available, key=_clock_order_key)
                 if effective_rows is None and any(key in rows[index] for key in ("is_closed", "closed", "isClosed")):
                     feature_rows[index]["is_closed"] = all(rows[index][key] is True for key in ("is_closed", "closed", "isClosed") if key in rows[index])
         causal_ends = context.cached(("causal_output_ends",))
@@ -340,7 +341,7 @@ class ComputationExecutor:
                     times.append(_timestamp_to_iso(source.get("end")))
                 times.extend(_timestamp_to_iso(value) for value in clocks.get(index, []))
                 times = [value for value in times if value is not None]
-                actual_availability.append(max(times, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))) if times else None)
+                actual_availability.append(max(times, key=_clock_order_key) if times else None)
             expression_series["availableAt"] = actual_availability
             expression_series["revisionAvailableAt"] = [source.get("revisionAvailableAt") for source in effective_rows]
             if uses_safe_log:
@@ -513,6 +514,18 @@ def _timestamp_to_iso(value: Any) -> str | None:
         return parsed.astimezone(UTC).isoformat()
     if not isinstance(value, str) or not value.strip():
         return None
+    return _timestamp_text_to_iso(value)
+
+
+@lru_cache(maxsize=65_536)
+def _clock_order_key(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@lru_cache(maxsize=65_536)
+def _timestamp_text_to_iso(value: str) -> str | None:
+    # Formula chains repeatedly inspect the same immutable source clocks.
+    # Cache conversion only; availability and revision decisions remain per row.
     normalized = value.strip().replace("Z", "+00:00") if value.strip().endswith("Z") else value.strip()
     try:
         parsed = datetime.fromisoformat(normalized)

@@ -1693,9 +1693,7 @@ class MarketDataServiceClient:
         fields: Sequence[str] | None = None,
         cache_ttl_seconds: float | None = None,
     ) -> list[MarketDataSubscriptionConfig]:
-        params: dict[str, Any] = {}
-        if not include_historical:
-            params["include_historical"] = "false"
+        params: dict[str, Any] = {"include_historical": "true" if include_historical else "false"}
         for key, values in (
             ("subscription_id", subscription_ids),
             ("symbol", symbols),
