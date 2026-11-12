@@ -44,7 +44,7 @@ SCHEMA=(
  event_id CHAR(64) PRIMARY KEY,source_role VARCHAR(16) NOT NULL,
  event_type VARCHAR(24) NOT NULL,subject_id VARCHAR(191) NOT NULL,
  subject_version CHAR(64) NOT NULL,asset_class VARCHAR(16) NOT NULL,
- payload_json LONGTEXT NOT NULL,state VARCHAR(24) NOT NULL,
+ payload_json LONGTEXT NOT NULL,state VARCHAR(24) NOT NULL,source_binding_json TEXT,
  notice_code VARCHAR(100),created_at DOUBLE NOT NULL,updated_at DOUBLE NOT NULL)''',
 '''CREATE TABLE IF NOT EXISTS copilot_assessments (
  id CHAR(32) PRIMARY KEY,event_id CHAR(64) NOT NULL,subject_version CHAR(64) NOT NULL,
@@ -61,6 +61,7 @@ class AssessmentRepository(BaseRepository):
 
     async def ensure_schema(self):
         for sql in SCHEMA:await self.execute(sql)
+        await self.execute('ALTER TABLE native_copilot_subjects ADD COLUMN IF NOT EXISTS source_binding_json TEXT')
 
     async def policy(self):
         row=await self.fetch_one('SELECT config_value FROM config WHERE config_key=?',(self.POLICY_KEY,))
@@ -91,16 +92,17 @@ class AssessmentRepository(BaseRepository):
                 return hashlib.sha256(raw).hexdigest()
         return None
 
-    async def register(self,role,event_type,subject_id,asset,payload):
+    async def register(self,role,event_type,subject_id,asset,payload,*,binding=None):
         if role not in {'orders','risk'} or event_type not in {'ORDER_INTENT','ORDER_EVENT','POSITION_EVENT'}:
             raise AssessmentError('COPILOT_ASSESSMENT_SOURCE_INVALID')
         if not isinstance(subject_id,str) or not 1<=len(subject_id)<=191 or len(canonical(payload).encode())>64000:
             raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_INVALID')
         identity=digest([role,event_type,subject_id]);version=digest(payload);now=time.time()
-        await self.execute("INSERT IGNORE INTO native_copilot_subjects VALUES (?,?,?,?,?,?,?,'ACTIVE',NULL,?,?)",
-            (identity,role,event_type,subject_id,version,asset,canonical(payload),now,now))
+        await self.execute("INSERT IGNORE INTO native_copilot_subjects(event_id,source_role,event_type,subject_id,subject_version,asset_class,payload_json,state,source_binding_json,notice_code,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'ACTIVE',?,NULL,?,?)",
+            (identity,role,event_type,subject_id,version,asset,canonical(payload),canonical(binding) if binding else None,now,now))
         row=await self.subject(identity)
         if row['subject_version']!=version:raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
+        if row.get('source_binding_json')!=(canonical(binding) if binding else None):raise AssessmentError('COPILOT_ASSESSMENT_BINDING_CHANGED')
         if row['state']!='ACTIVE':raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_RETIRED')
         return row
 
@@ -127,10 +129,11 @@ class AssessmentRepository(BaseRepository):
 
 class NativeAssessmentGate:
     """Injected by the native owner, never selected by an HTTP source field."""
-    def __init__(self,repository,role,request_evaluation,validate_evaluation):
+    def __init__(self,repository,role,request_evaluation,validate_evaluation,*,binding_reader=None):
         if role not in {'orders','risk'}:raise ValueError('Native owner role required')
         self.repository,self.role=repository,role
         self.request_evaluation,self.validate_evaluation=request_evaluation,validate_evaluation
+        self.binding_reader=binding_reader
         self.tasks=set()
 
     async def admit(self,asset,subject_id,payload,*,reducing=False,event_type='ORDER_INTENT'):
@@ -138,7 +141,9 @@ class NativeAssessmentGate:
         if asset not in {'STOCK','FUTURE','OPTIONS','CRYPTO'}:raise AssessmentError('COPILOT_ASSESSMENT_ASSET_INVALID')
         policy=await self.repository.policy()
         if policy.mode=='OFF' or asset not in policy.assets:return None
-        try:subject=await self.repository.register(self.role,event_type,subject_id,asset,payload)
+        try:
+            binding=await self.binding_reader() if self.binding_reader else None
+            subject=await self.repository.register(self.role,event_type,subject_id,asset,payload,binding=binding)
         except AssessmentError:
             if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':return None
             raise

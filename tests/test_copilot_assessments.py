@@ -7,7 +7,7 @@ from ati_shared_sdk.common.copilot_assessments import AssessmentPolicy,Assessmen
 class Store:
     def __init__(self,mode):self.value=AssessmentPolicy(mode=mode);self.rows={};self.results={};self.notices=[];self.reads=0
     async def policy(self):self.reads+=1;return self.value
-    async def register(self,role,event_type,subject_id,asset,payload):
+    async def register(self,role,event_type,subject_id,asset,payload,*,binding=None):
         key=digest([role,event_type,subject_id]);version=digest(payload)
         if key in self.rows and self.rows[key]['subject_version']!=version:raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
         row=self.rows.setdefault(key,dict(event_id=key,source_role=role,event_type=event_type,subject_id=subject_id,subject_version=version,asset_class=asset,state='ACTIVE'))
