@@ -257,6 +257,7 @@ def evaluate_window_program(
     prefix_states: dict[str, Any] | None = None,
     prior_count: int = 0,
     enable_prefix_replay: bool = True,
+    _prepared_evaluators: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     # A versioned state-machine checkpoint carries already evaluated window
     # history. Re-evaluating that prefix would reset causal recurrences.
@@ -277,7 +278,7 @@ def evaluate_window_program(
     # Resolve AST dispatch once for a batch, rather than for every expression
     # on every bar. Plans are call-local: public ASTs remain mutable, and no
     # executable closures or row values enter serialized checkpoints.
-    evaluators = ({name: _prepare_scalar_expression(expression.tree.body)
+    evaluators = _prepared_evaluators if _prepared_evaluators is not None else ({name: _prepare_scalar_expression(expression.tree.body)
                    for name, expression in program.outputs.items()}
                   if len(result) - start_index >= 32 else {})
     for index in range(start_index, len(result)):
@@ -434,6 +435,30 @@ def _prepare_scalar_expression(node: ast.AST):
             value = _prepare_scalar_expression(node.value)
             return lambda rows, index, extra: (None if index + offset < 0
                                                else value(rows, index + offset, extra))
+    if isinstance(node, ast.UnaryOp) and _eval is _CANONICAL_SCALAR_EVAL:
+        operand = _prepare_scalar_expression(node.operand)
+        is_not, is_negative = isinstance(node.op, ast.Not), isinstance(node.op, ast.USub)
+        def unary(rows, index, extra):
+            value = operand(rows, index, extra)
+            if is_not:
+                return not bool(value)
+            if value is None:
+                return None
+            value = coerce_expression_number(value)
+            return -value if is_negative else +value
+        return unary
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in {"min", "max", "abs", "round"}
+            and _eval is _CANONICAL_SCALAR_EVAL and _eval_call is _CANONICAL_SCALAR_CALL):
+        arguments = tuple(_prepare_scalar_expression(argument) for argument in node.args)
+        name = node.func.id
+        def scalar_call(rows, index, extra):
+            args = [argument(rows, index, extra) for argument in arguments]
+            if any(argument is None for argument in args):
+                return None
+            args = [coerce_expression_number(argument) for argument in args]
+            return {"min": min, "max": max, "abs": abs, "round": round}[name](*args)
+        return scalar_call
     if (isinstance(node, ast.Call) and node.func.id == "shift" and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, int)):
         value, amount = _prepare_scalar_expression(node.args[0]), int(node.args[1].value)
@@ -607,3 +632,13 @@ def _subscript_offset(node: ast.AST) -> int | None:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
         return -int(node.operand.value)
     return None
+
+
+# Identity guards for private runtime preparation; public interpreter calls stay dynamic.
+_CANONICAL_EVALUATE_EXPRESSION = evaluate_expression
+_CANONICAL_SCALAR_EVAL = _eval
+_CANONICAL_PREPARE_SCALAR = _prepare_scalar_expression
+
+_CANONICAL_EVALUATE_WINDOW_PROGRAM = evaluate_window_program
+
+_CANONICAL_SCALAR_CALL = _eval_call
