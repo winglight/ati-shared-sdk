@@ -7,11 +7,11 @@ from .errors import require
 
 
 def check_recovery_targets(original, current):
-    require(original.broker == current.broker == 'ALPACA'
+    require(original.broker == current.broker and original.broker in {'ALPACA','IBKR'}
         and original.environment == current.environment == 'PAPER'
         and (original.account_id, original.profile_id) == (current.account_id, current.profile_id)
         and original.expected_generation < current.expected_generation,
-        'RECOVERY_CONTEXT_INVALID', 'Recovery requires a newer connection of the same Alpaca PAPER account and profile.')
+        'RECOVERY_CONTEXT_INVALID', 'Recovery requires a newer connection of the same supported PAPER account and profile.')
 
 
 class OptionConnectionRecovery(EvidenceModel):
