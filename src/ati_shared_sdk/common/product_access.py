@@ -17,6 +17,7 @@ class ProductAccess:
         with self._lock:
             if self._manager is None:
                 self._manager=LocalLicenseManager.default()
+            self._manager.invalidate_state_cache()
             return self._manager.snapshot()
 
     def require(self,product):
