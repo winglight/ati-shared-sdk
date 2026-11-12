@@ -785,7 +785,11 @@ class LocalLicenseManager:
                     raise RuntimeError('connector_installation_identity_conflict')
                 if payload is None:
                     payload = _default_state(install_secret=secrets.token_hex(32))
-                if (payload.get('cloud_authorization') or {}).get('runtime_access_token') != grant['runtimeToken']:
+                current_lease=payload.get('runtime_lease') or {}
+                incoming_lease=grant['lease']
+                if ((payload.get('cloud_authorization') or {}).get('runtime_access_token') != grant['runtimeToken']
+                        or current_lease.get('product_grant') != incoming_lease.get('productGrant')
+                        or current_lease.get('binding_generation') != incoming_lease.get('bindingGeneration')):
                     payload.update(install_id=identity['installId'], machine_fingerprint_hash=identity['fingerprint'])
                     local_lease = _cloud_runtime_lease_to_local(state=payload, environment=grant['environment'], lease=grant['lease'])
                     payload.update(environment_id=local_lease['sub'], runtime_lease=local_lease,
