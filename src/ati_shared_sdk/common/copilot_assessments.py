@@ -205,3 +205,49 @@ class NativeAssessmentGate:
         for task in self.tasks:task.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True)
         self.tasks.clear()
+
+
+class NativeAssessmentClient:
+    """Private owner credential, exact endpoints, no retries or model tools."""
+    def __init__(self,resolve_url,token,*,transport=None):
+        self.resolve_url,self.token,self.transport=resolve_url,token,transport
+
+    async def _post(self,path,body):
+        import httpx
+        import re
+        if not self.token:raise AssessmentError('COPILOT_ASSESSMENT_SERVICE_AUTH_UNCONFIGURED')
+        base=await self.resolve_url()
+        if not base:raise AssessmentError('COPILOT_ASSESSMENT_UNAVAILABLE')
+        async with httpx.AsyncClient(base_url=base,transport=self.transport,timeout=50,trust_env=False) as client:
+            response=await client.post(path,headers={'Authorization':'Bearer '+self.token},json=body)
+            if len(response.content)>128000:raise AssessmentError('COPILOT_ASSESSMENT_RESPONSE_INVALID')
+            value=response.json()
+            if response.status_code!=200:
+                code=value.get('detail',{}).get('code') if isinstance(value,dict) and isinstance(value.get('detail'),dict) else None
+                raise AssessmentError(code if isinstance(code,str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,99}',code) else 'COPILOT_ASSESSMENT_UNAVAILABLE')
+            if not isinstance(value,dict):raise AssessmentError('COPILOT_ASSESSMENT_RESPONSE_INVALID')
+            return value
+
+    async def evaluate(self,subject,policy):
+        return await self._post('/internal/copilot/assessments',dict(eventId=subject['event_id'],subjectVersion=subject['subject_version'],policyRevision=policy.revision))
+
+    async def validate(self,receipt):
+        import re
+        if not isinstance(receipt.get('id'),str) or not re.fullmatch(r'[0-9a-f]{32}',receipt['id']):raise AssessmentError('COPILOT_ASSESSMENT_RESPONSE_INVALID')
+        value=await self._post('/internal/copilot/assessments/'+receipt['id']+'/validate',dict(eventId=receipt['event_id'],subjectVersion=receipt['subject_version']))
+        return value.get('valid') is True and value.get('executionAuthority') is False
+
+
+def native_binding_reader():
+    """Read only the installed Cloud binding; no broker readiness or selector."""
+    from ati_shared_sdk.common.license_state import LocalLicenseManager
+    manager=LocalLicenseManager.default()
+    async def read():
+        def current():
+            manager.invalidate_state_cache();return manager.snapshot()
+        state=await asyncio.to_thread(current);lease=state.get('runtime_lease') or {}
+        binding=dict(installationId=state.get('install_id'),environmentId=state.get('environment_id'),tenantId=lease.get('tenant_id'),
+            userId=lease.get('user_id'),leaseId=lease.get('cloud_lease_id'),bindingGeneration=lease.get('binding_generation'))
+        if any(not isinstance(value,str) or not value for value in binding.values()):raise AssessmentError('PRODUCT_CLOUD_BINDING_REQUIRED')
+        return binding
+    return read
