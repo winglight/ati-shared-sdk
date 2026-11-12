@@ -1,0 +1,202 @@
+"""Native-owned optional assessment admission. This never grants trade authority.
+
+Policy and immutable native event subjects live in the trading database. The
+browser cannot supply policy, source, an approval result, or a native event.
+Only covered new risk is gated. Reduction/protection returns before any optional
+storage, network, product or model dependency is touched.
+"""
+import asyncio
+from contextlib import suppress
+import hashlib
+import json
+import time
+from typing import Literal
+from uuid import uuid4
+from pydantic import BaseModel,ConfigDict,Field,field_validator
+from ati_shared_sdk.database import BaseRepository
+
+
+def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
+def digest(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+class AssessmentError(ValueError):
+    def __init__(self,code):self.code=code;super().__init__(code)
+
+
+class AssessmentPolicy(BaseModel):
+    model_config=ConfigDict(extra='forbid',populate_by_name=True)
+    mode:Literal['OFF','ADVISORY','REQUIRED']='OFF'
+    assets:list[Literal['STOCK','FUTURE','OPTIONS','CRYPTO']]=Field(default_factory=lambda:['STOCK','FUTURE','OPTIONS','CRYPTO'],min_length=1,max_length=4)
+    timeout_seconds:int=Field(default=20,ge=1,le=45,alias='timeoutSeconds')
+    ttl_seconds:int=Field(default=60,ge=5,le=120,alias='ttlSeconds')
+    revision:int=Field(default=0,ge=0)
+
+    @field_validator('assets')
+    @classmethod
+    def distinct(cls,value):
+        if len(set(value))!=len(value):raise ValueError('Duplicate asset class')
+        return sorted(value)
+
+
+SCHEMA=(
+'''CREATE TABLE IF NOT EXISTS native_copilot_subjects (
+ event_id CHAR(64) PRIMARY KEY,source_role VARCHAR(16) NOT NULL,
+ event_type VARCHAR(24) NOT NULL,subject_id VARCHAR(191) NOT NULL,
+ subject_version CHAR(64) NOT NULL,asset_class VARCHAR(16) NOT NULL,
+ payload_json LONGTEXT NOT NULL,state VARCHAR(24) NOT NULL,
+ notice_code VARCHAR(100),created_at DOUBLE NOT NULL,updated_at DOUBLE NOT NULL)''',
+'''CREATE TABLE IF NOT EXISTS copilot_assessments (
+ id CHAR(32) PRIMARY KEY,event_id CHAR(64) NOT NULL,subject_version CHAR(64) NOT NULL,
+ policy_revision BIGINT NOT NULL,owner CHAR(64) NOT NULL,binding_json TEXT NOT NULL,
+ state VARCHAR(24) NOT NULL,result VARCHAR(16),result_json LONGTEXT,
+ evidence_json LONGTEXT,provider_version CHAR(64),provider_revision BIGINT,
+ created_at DOUBLE NOT NULL,expires_at DOUBLE,
+ UNIQUE KEY assessment_native_event(event_id,subject_version,policy_revision),
+ FOREIGN KEY(event_id) REFERENCES native_copilot_subjects(event_id))''',)
+
+
+class AssessmentRepository(BaseRepository):
+    POLICY_KEY='copilot.assessment.policy.v1'
+
+    async def ensure_schema(self):
+        for sql in SCHEMA:await self.execute(sql)
+
+    async def policy(self):
+        row=await self.fetch_one('SELECT config_value FROM config WHERE config_key=?',(self.POLICY_KEY,))
+        try:return AssessmentPolicy.model_validate_json(row['config_value']) if row else AssessmentPolicy()
+        except ValueError:raise AssessmentError('COPILOT_ASSESSMENT_POLICY_INVALID') from None
+
+    async def save_policy(self,value,expected_revision):
+        row=await self.fetch_one('SELECT config_value FROM config WHERE config_key=?',(self.POLICY_KEY,))
+        prior=row['config_value'] if row else None
+        current=AssessmentPolicy.model_validate_json(prior) if prior else AssessmentPolicy()
+        if current.revision!=expected_revision:raise AssessmentError('COPILOT_ASSESSMENT_POLICY_CONFLICT')
+        saved=value.model_copy(update={'revision':current.revision+1})
+        if prior is None:
+            changed=await self.execute('INSERT IGNORE INTO config(config_key,config_value,description) VALUES (?,?,?)',
+                (self.POLICY_KEY,saved.model_dump_json(by_alias=True),'Native optional AI assessment policy; saving never executes a trade'))
+        else:
+            changed=await self.execute('UPDATE config SET config_value=? WHERE config_key=? AND config_value=?',
+                (saved.model_dump_json(by_alias=True),self.POLICY_KEY,prior))
+        if changed.rowcount!=1:raise AssessmentError('COPILOT_ASSESSMENT_POLICY_CONFLICT')
+        return saved
+
+    async def provider_version(self):
+        # Hash encrypted bytes, never decrypt or expose model credentials here.
+        for key in ('ai.provider.v2','strategy_spec.local_llm_provider.v1'):
+            row=await self.fetch_one('SELECT config_value FROM config WHERE config_key=?',(key,))
+            if row and row.get('config_value'):
+                raw=row['config_value'];raw=raw if isinstance(raw,bytes) else str(raw).encode()
+                return hashlib.sha256(raw).hexdigest()
+        return None
+
+    async def register(self,role,event_type,subject_id,asset,payload):
+        if role not in {'orders','risk'} or event_type not in {'ORDER_INTENT','ORDER_EVENT','POSITION_EVENT'}:
+            raise AssessmentError('COPILOT_ASSESSMENT_SOURCE_INVALID')
+        if not isinstance(subject_id,str) or not 1<=len(subject_id)<=191 or len(canonical(payload).encode())>64000:
+            raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_INVALID')
+        identity=digest([role,event_type,subject_id]);version=digest(payload);now=time.time()
+        await self.execute("INSERT IGNORE INTO native_copilot_subjects VALUES (?,?,?,?,?,?,?,'ACTIVE',NULL,?,?)",
+            (identity,role,event_type,subject_id,version,asset,canonical(payload),now,now))
+        row=await self.subject(identity)
+        if row['subject_version']!=version:raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
+        if row['state']!='ACTIVE':raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_RETIRED')
+        return row
+
+    async def subject(self,identity):
+        row=await self.fetch_one('SELECT * FROM native_copilot_subjects WHERE event_id=?',(identity,))
+        if row is None:raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_NOT_FOUND')
+        return row
+
+    async def retire(self,identity,code):
+        await self.execute("UPDATE native_copilot_subjects SET state='RETIRED',notice_code=?,updated_at=? WHERE event_id=?",(code,time.time(),identity))
+
+    async def notice(self,identity,code):
+        await self.execute('UPDATE native_copilot_subjects SET notice_code=?,updated_at=? WHERE event_id=?',(code,time.time(),identity))
+
+    async def assessment(self,event_id,version,revision):
+        return await self.fetch_one('SELECT * FROM copilot_assessments WHERE event_id=? AND subject_version=? AND policy_revision=?',(event_id,version,revision))
+
+    async def claim(self,subject,policy,owner,binding):
+        identity=uuid4().hex
+        changed=await self.execute("INSERT IGNORE INTO copilot_assessments(id,event_id,subject_version,policy_revision,owner,binding_json,state,created_at) VALUES (?,?,?,?,?,?,'RUNNING',?)",
+            (identity,subject['event_id'],subject['subject_version'],policy.revision,owner,canonical(binding),time.time()))
+        return await self.assessment(subject['event_id'],subject['subject_version'],policy.revision),changed.rowcount==1
+
+
+class NativeAssessmentGate:
+    """Injected by the native owner, never selected by an HTTP source field."""
+    def __init__(self,repository,role,request_evaluation,validate_evaluation):
+        if role not in {'orders','risk'}:raise ValueError('Native owner role required')
+        self.repository,self.role=repository,role
+        self.request_evaluation,self.validate_evaluation=request_evaluation,validate_evaluation
+        self.tasks=set()
+
+    async def admit(self,asset,subject_id,payload,*,reducing=False,event_type='ORDER_INTENT'):
+        if reducing:return None
+        if asset not in {'STOCK','FUTURE','OPTIONS','CRYPTO'}:raise AssessmentError('COPILOT_ASSESSMENT_ASSET_INVALID')
+        policy=await self.repository.policy()
+        if policy.mode=='OFF' or asset not in policy.assets:return None
+        try:subject=await self.repository.register(self.role,event_type,subject_id,asset,payload)
+        except AssessmentError:
+            if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':return None
+            raise
+        except Exception:
+            if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':return None
+            raise AssessmentError('COPILOT_ASSESSMENT_STORAGE_UNAVAILABLE') from None
+        if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':
+            if len(self.tasks)>=16:
+                await self.repository.notice(subject['event_id'],'COPILOT_ASSESSMENT_BACKPRESSURE');return None
+            task=asyncio.create_task(self._advisory(subject,policy));self.tasks.add(task);task.add_done_callback(self.tasks.discard)
+            return None
+        try:
+            async with asyncio.timeout(policy.timeout_seconds):
+                await self.request_evaluation(subject,policy)
+                receipt=await self._checked(subject,policy)
+                if not await self.validate_evaluation(receipt):raise AssessmentError('COPILOT_ASSESSMENT_EVIDENCE_CHANGED')
+                return receipt
+        except asyncio.TimeoutError:
+            await self.repository.retire(subject['event_id'],'COPILOT_ASSESSMENT_TIMEOUT')
+            raise AssessmentError('COPILOT_ASSESSMENT_TIMEOUT') from None
+        except AssessmentError:raise
+        except Exception:raise AssessmentError('COPILOT_ASSESSMENT_UNAVAILABLE') from None
+
+    async def _advisory(self,subject,policy):
+        try:
+            async with asyncio.timeout(policy.timeout_seconds):await self.request_evaluation(subject,policy)
+        except asyncio.CancelledError:raise
+        except Exception:
+            with suppress(Exception):await self.repository.notice(subject['event_id'],'COPILOT_ASSESSMENT_ADVISORY_UNAVAILABLE')
+
+    async def _checked(self,subject,policy):
+        row=await self.repository.assessment(subject['event_id'],subject['subject_version'],policy.revision)
+        if row is None or row['state']!='COMPLETED':raise AssessmentError('COPILOT_ASSESSMENT_NOT_READY')
+        if row['result']!='PASS':raise AssessmentError('COPILOT_ASSESSMENT_'+str(row['result'] or 'UNKNOWN'))
+        if not row.get('expires_at') or row['expires_at']<=time.time():raise AssessmentError('COPILOT_ASSESSMENT_EXPIRED')
+        if not row.get('provider_version') or row['provider_version']!=await self.repository.provider_version():raise AssessmentError('COPILOT_ASSESSMENT_PROVIDER_CHANGED')
+        if (await self.repository.subject(subject['event_id']))['state']!='ACTIVE':raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_RETIRED')
+        return row
+
+    async def validate(self,asset,subject_id,payload,receipt,*,reducing=False):
+        if reducing:return
+        if asset not in {'STOCK','FUTURE','OPTIONS','CRYPTO'}:raise AssessmentError('COPILOT_ASSESSMENT_ASSET_INVALID')
+        policy=await self.repository.policy()
+        if policy.mode!='REQUIRED' or asset not in policy.assets:return
+        if receipt is None:raise AssessmentError('COPILOT_ASSESSMENT_NOT_READY')
+        subject=await self.repository.subject(receipt['event_id'])
+        if (subject['source_role']!=self.role or subject['event_type']!='ORDER_INTENT' or subject['subject_id']!=subject_id
+            or subject['asset_class']!=asset or subject['subject_version']!=digest(payload)):
+            raise AssessmentError('COPILOT_ASSESSMENT_SUBJECT_CHANGED')
+        if policy.revision!=receipt['policy_revision']:raise AssessmentError('COPILOT_ASSESSMENT_POLICY_CHANGED')
+        current=await self._checked(subject,policy)
+        try:
+            async with asyncio.timeout(min(5,policy.timeout_seconds)):
+                if not await self.validate_evaluation(current):raise AssessmentError('COPILOT_ASSESSMENT_EVIDENCE_CHANGED')
+        except AssessmentError:raise
+        except Exception:raise AssessmentError('COPILOT_ASSESSMENT_UNAVAILABLE') from None
+
+    async def close(self):
+        for task in self.tasks:task.cancel()
+        await asyncio.gather(*self.tasks,return_exceptions=True)
+        self.tasks.clear()
