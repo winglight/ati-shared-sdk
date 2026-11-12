@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash
 from .canonical import decimal_string as S, decimal_value as D, digest, utc_datetime, utc_string
@@ -29,6 +29,13 @@ class ChainLeg(EvidenceModel):
     greeks_at: str | None
     open_interest: int | None = Field(default=None, ge=0)
     oi_date: str | None
+    oi_observed_at: str | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_legacy_observations(self, handler):
+        wire = handler(self)
+        if self.oi_observed_at is None:wire.pop('oi_observed_at', None)
+        return wire
 
     @model_validator(mode='after')
     def values(self):
@@ -38,7 +45,7 @@ class ChainLeg(EvidenceModel):
         for name in ('bid','ask','gamma','iv_decimal'):
             value=getattr(self,name)
             require(value is None or D(value)>=0, 'CHAIN_INPUT_INVALID', 'Chain prices and long-option gamma/IV must be nonnegative.')
-        for name in ('quote_at','greeks_at'):
+        for name in ('quote_at','greeks_at','oi_observed_at'):
             if getattr(self,name) is not None: utc_datetime(getattr(self,name))
         return self
 
@@ -65,7 +72,7 @@ class MarketChainContext(EvidenceModel):
         return self
 
 
-RULES = dict(version='2.3.0', near_spot_radius_usd='3', concentration_threshold='0.65',
+RULES = dict(version='2.4.0', near_spot_radius_usd='3', concentration_threshold='0.65',
     quote_max_age_seconds=900, oi_max_age_calendar_days=7,
     reference_max_age_calendar_days=7,
     convention='UNSIGNED_LONG_OPTION_GAMMA_OI', status='EXPERIMENTAL_RESEARCH_RULES')
@@ -105,11 +112,15 @@ def analyze_chain(context, catalog):
         clocks.append(utc_datetime(context.spot_at))
     for leg in context.legs:
         if leg.gamma is None or leg.iv_decimal is None or leg.greeks_at is None: missing.add('GREEKS_MISSING')
-        if leg.open_interest is None or leg.oi_date is None: missing.add('OI_MISSING')
+        if leg.open_interest is None or (leg.oi_date is None and leg.oi_observed_at is None): missing.add('OI_MISSING')
         if leg.bid is None or leg.ask is None or leg.quote_at is None: missing.add('QUOTE_MISSING')
         elif not 0<=D(leg.bid)<=D(leg.ask) or D(leg.ask)<=0: missing.add('QUOTE_INVALID')
         if leg.quote_at: clocks.append(utc_datetime(leg.quote_at))
         if leg.greeks_at: clocks.append(utc_datetime(leg.greeks_at))
+        if leg.oi_observed_at:
+            oi_clock=utc_datetime(leg.oi_observed_at)
+            if oi_clock>asof or (asof-oi_clock).total_seconds()>RULES['oi_max_age_calendar_days']*86400:
+                missing.add('OI_DATE_UNSUPPORTED')
         if leg.oi_date and (date.fromisoformat(leg.oi_date)>asof.date() or (asof.date()-date.fromisoformat(leg.oi_date)).days>RULES['oi_max_age_calendar_days']): missing.add('OI_DATE_UNSUPPORTED')
         if date.fromisoformat(leg.expiry)<asof.date(): missing.add('CONTRACT_EXPIRED')
     if any(clock>asof for clock in clocks): missing.add('MARKET_SOURCE_TIME_INVALID')
@@ -184,7 +195,9 @@ def analyze_chain(context, catalog):
         context_hash=digest(dict(market=wire,rules=RULE_HASH,catalog=catalog)),template_catalog_revision=digest(catalog),
         generated_at=context.as_of,expires_at=expires,availability='UNAVAILABLE' if missing else 'AVAILABLE',
         reason_codes=sorted(missing),derived_features=features,recommendations=recommendations,catalog_evaluation=evaluated,
-        limitations=LIMITATIONS+(['链包含最近观测的期权参考；原始报价及 Greeks 时点保留，不代表新的可执行期权行情。'] if context.reference_only else []),execution_authority=False)
+        limitations=LIMITATIONS+(['OI 使用供应商实际接收时刻；业务日期未报告，不宣称该值属于当日持仓。']
+            if any(leg.oi_date is None and leg.oi_observed_at is not None for leg in context.legs) else [])
+            +(['链包含最近观测的期权参考；原始报价及 Greeks 时点保留，不代表新的可执行期权行情。'] if context.reference_only else []),execution_authority=False)
     body['snapshot_hash']=digest(body)
     body['result_id']='gex-'+body['snapshot_hash'][:40]
     return body
