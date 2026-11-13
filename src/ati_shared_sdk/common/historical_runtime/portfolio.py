@@ -160,6 +160,8 @@ def _cancel_pending(book, session, observer, timestamp, *, owner, reason="end_of
                 reason=reason,
             )
             session.filled_entry_budget.release(order.order_id)
+            if session.source_session_entry_budget is not None:
+                session.source_session_entry_budget.release(order.order_id)
             if observer is not None and getattr(observer, "account_recorder", None) is not None:
                 observer.pending_terminal(order, timestamp)
             book.release_pending(order.order_id, terminal_state="CANCELED")
@@ -838,4 +840,5 @@ async def replay_portfolio_batch(
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
     return session
+
 
