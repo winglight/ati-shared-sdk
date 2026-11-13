@@ -182,6 +182,8 @@ def _advance_lot_open(
                 }
             )
             session.filled_entry_budget.release(pending_order.order_id)
+            if session.source_session_entry_budget is not None:
+                session.source_session_entry_budget.release(pending_order.order_id)
             if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
                 observer.pending_terminal(pending_order, current_time)
             pending_order = None
@@ -193,14 +195,24 @@ def _advance_lot_open(
                 bar_index=session.processed_bars + index,
             )
             applied_entry = False
+            def pre_fill_check(pending, observed):
+                ledger = session.source_session_entry_budget
+                if ledger is not None:
+                    if pending.order_type != "MKT":
+                        raise ValueError("source session limit v1 requires market next-open entries")
+                    if not ledger.has_capacity(observed["timestamp"], exclude_order_id=pending.order_id):
+                        return {"reason": "strategy_session_entry_limit"}
+                if getattr(request.execution, "strategyEntryGeometry", None) is not None:
+                    return entry_geometry_rejection(self, request.execution, pending, observed,
+                        ee_spec, symbol=request.symbols[0])
+                return None
             pending_order, lifecycle_event = advance_pending_entry_order(
                 pending_order,
                 bar,
                 bar_index=session.processed_bars + index,
                 risk_decisions=pending_risk,
-                pre_fill_check=(lambda pending, observed: entry_geometry_rejection(
-                    self, request.execution, pending, observed, ee_spec, symbol=request.symbols[0]
-                )) if getattr(request.execution, "strategyEntryGeometry", None) is not None else None,
+                pre_fill_check=pre_fill_check if (session.source_session_entry_budget is not None
+                    or getattr(request.execution, "strategyEntryGeometry", None) is not None) else None,
                 entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
             )
             if (
@@ -256,6 +268,9 @@ def _advance_lot_open(
                     budget.record_fill(
                         pending_order.order_id, position.entry_time, quantity=position.quantity
                     )
+                    if session.source_session_entry_budget is not None and position is not previous_position:
+                        session.source_session_entry_budget.record_fill(
+                            pending_order.order_id, position.entry_time, quantity=position.quantity)
                     session.risk_trade_count_by_day = budget.counts()
                 if position is not None and position.entry_order.get("entryProtectionExit"):
                     # Only the fixed-reference TP entry contract installs
@@ -281,6 +296,8 @@ def _advance_lot_open(
                     **({"entryGeometry": lifecycle_event.trace} if lifecycle_event is not None
                        and lifecycle_event.reason.startswith("strategy_entry_geometry_") else {}))
                 session.filled_entry_budget.release(pending_order.order_id)
+                if session.source_session_entry_budget is not None:
+                    session.source_session_entry_budget.release(pending_order.order_id)
                 if observer is not None and getattr(observer, "account_recorder", None) is not None and pending_order is not None:
                     observer.pending_terminal(pending_order, current_time)
                 pending_order = None
@@ -541,6 +558,7 @@ async def _advance_entry(
         if binding is not None:
             emit_trace("NEXT_OPEN_SCHEDULE", timestamp=self._bar_close_timestamp(bar, request.timeframe),
                 source_key=trace_source_key(signal), intent="ENTRY", **binding)
+    session_count_allows_entry = True
     source_count_allows_entry = True
     source_count_time = current_time
     if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal):
@@ -550,6 +568,14 @@ async def _advance_entry(
         session.filled_entry_budget.timezone_name = source_entry_limit.timezone
         source_count_allows_entry = session.filled_entry_budget.has_capacity(
             source_count_time, limit=source_entry_limit.maxFilledEntriesPerTradingDay)
+    if session.source_session_entry_budget is not None and signal is not None and self._is_entry_signal(signal):
+        policy = request.execution.strategySessionEntryLimit
+        if str(signal.get("orderType") or "MKT").upper() not in {"MKT", "MARKET"}:
+            raise ValueError("source session limit v1 requires market next-open entries")
+        session_count_time = (policy.next_open_time(signal, current_time)
+            if request.execution.fill_model.type == "next_bar_open"
+            else self._bar_close_timestamp(bar, request.timeframe))
+        session_count_allows_entry = session.source_session_entry_budget.has_capacity(session_count_time)
     if signal is not None and self._is_entry_signal(signal):
         emit_trace('OPPORTUNITY', timestamp=self._bar_close_timestamp(bar, request.timeframe),
             source_key=trace_source_key(signal), positionOpen=position is not None,
@@ -563,6 +589,7 @@ async def _advance_entry(
         and pending_exit_order is None
         and account_rules_allow_entry
         and source_count_allows_entry
+        and session_count_allows_entry
         and session_policy.entry_time(
             request.execution,
             current_time,
@@ -598,6 +625,8 @@ async def _advance_entry(
             reason = "pending_order"
         elif not account_rules_allow_entry:
             reason = "account_risk_locked"
+        elif not session_count_allows_entry:
+            reason = "strategy_session_entry_limit"
         elif not source_count_allows_entry:
             reason = "strategy_filled_entry_count_limit"
         elif session_policy.entry_time(request.execution, current_time, request.timeframe,
@@ -614,6 +643,9 @@ async def _advance_entry(
         emit_trace('STRATEGY_ENTRY_LIMIT', timestamp=current_time, source_key=trace_source_key(signal),
             reason="strategy_filled_entry_count_limit",
             maxFilledEntriesPerTradingDay=source_entry_limit.maxFilledEntriesPerTradingDay)
+    if not session_count_allows_entry and signal is not None and self._is_entry_signal(signal):
+        emit_trace('STRATEGY_SESSION_ENTRY_LIMIT', timestamp=current_time, source_key=trace_source_key(signal),
+            reason="strategy_session_entry_limit", maxFilledEntriesPerSession=policy.maxFilledEntriesPerSession)
     admit = getattr(self, "_admit_historical_entry", None)
     if can_enter and (admit is None or await admit(signal, bar, session)):
         if session.execution_feedback is not None:
@@ -632,9 +664,16 @@ async def _advance_entry(
         if pending_order is not None:
             budget = session.filled_entry_budget
             budget.timezone_name = entry_day_timezone(pending_order.symbol)
-            if budget.reserve(
-                pending_order.order_id, source_count_time, limit=entry_count_limit
-            ):
+            reserved = budget.reserve(pending_order.order_id, source_count_time, limit=entry_count_limit)
+            if reserved and session.source_session_entry_budget is not None:
+                try:
+                    reserved = session.source_session_entry_budget.reserve(pending_order.order_id, session_count_time)
+                except Exception:
+                    budget.release(pending_order.order_id)
+                    raise
+                if not reserved:
+                    budget.release(pending_order.order_id)
+            if reserved:
                 emit_trace('ORDER', timestamp=current_time, source_key=trace_source_key(signal),
                     orderId=pending_order.order_id, state='SUBMITTED', quantity=pending_order.quantity)
                 self._record_entry_risk_state(signal, request, session)
@@ -703,6 +742,9 @@ async def _advance_entry(
                     budget.record_fill(
                         pending_order.order_id, position.entry_time, quantity=position.quantity
                     )
+                    if session.source_session_entry_budget is not None and position is not previous_position:
+                        session.source_session_entry_budget.record_fill(
+                            pending_order.order_id, position.entry_time, quantity=position.quantity)
                     session.risk_trade_count_by_day = budget.counts()
                 if position is not None and position.entry_order.get("entryProtectionExit"):
                     # Only the fixed-reference TP entry contract installs
@@ -719,6 +761,8 @@ async def _advance_entry(
                 lifecycleState=pending_order.state,
                 appliedEntry=(position is not None and not blocked and position is not previous_position))
             session.filled_entry_budget.release(pending_order.order_id)
+            if session.source_session_entry_budget is not None:
+                session.source_session_entry_budget.release(pending_order.order_id)
             if observer is not None and getattr(observer, "account_recorder", None) is not None:
                 observer.pending_terminal(pending_order, self._bar_close_timestamp(bar, request.timeframe))
             pending_order = None
@@ -835,6 +879,22 @@ async def replay_history_batch(
         cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
         position, pending_order = session.position, session.pending_order
         pending_exit_order = session.pending_exit_order
+    source_session_policy = getattr(request.execution, "strategySessionEntryLimit", None)
+    if source_session_policy is not None:
+        if request.execution.fill_model.type != "next_bar_open" or request.execution.entryCapacitySpec is not None:
+            raise ValueError("source session limit v1 requires single-position next_bar_open")
+        from ati_shared_sdk.common.source_session_entry_budget import SourceSessionEntryBudget
+        source_session_policy.require_window(request.symbols, request.start_time, request.end_time)
+        ledger = session.source_session_entry_budget
+        if ledger is None:
+            if session.processed_bars:
+                raise ValueError("source_session_entry_checkpoint_missing")
+            session.source_session_entry_budget = SourceSessionEntryBudget(source_session_policy)
+        else:
+            snapshot = ledger if isinstance(ledger, dict) else ledger.snapshot()
+            session.source_session_entry_budget = SourceSessionEntryBudget.restore(snapshot, source_session_policy)
+    elif session.source_session_entry_budget is not None:
+        raise ValueError("source_session_entry_policy_removed")
     if daily_clock is not None and session.processed_bars and session.daily_clock_previous is None:
         raise ValueError("daily_clock_continuation_evidence_missing")
     bind_execution_feedback(
@@ -1494,6 +1554,7 @@ async def replay_history_batch(
     session.processed_bars += len(bars)
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
+
 
 
 

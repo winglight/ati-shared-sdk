@@ -14,6 +14,7 @@ from ati_shared_sdk.common.strategy_execution import StrategyEntryGeometry, Stra
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenSchedule
 from .entry_capacity import HistoricalEntryCapacitySpec
+from ati_shared_sdk.common.source_session_entry_budget import StrategySessionEntryLimit
 
 class StudioBacktestSlippageModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
@@ -57,13 +58,14 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategyEntryPriceBounds: StrategyEntryPriceBounds | None = None
     strategySessionClose: StrategySessionClose | None = None
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
+    strategySessionEntryLimit: StrategySessionEntryLimit | None = None
     strategyNextOpenSchedule: StrategyNextOpenSchedule | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
+        for key in ("strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -102,6 +104,9 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.strategySessionEntryLimit is not None:
+            if self.fill_model.type != "next_bar_open" or self.entryCapacitySpec is not None:
+                raise ValueError("source session limit v1 requires single-position next_bar_open")
         if self.strategyEntryGeometry is not None and self.fill_model.type != "next_bar_open":
             raise ValueError("strategy entry geometry requires next_bar_open")
         if self.dailyExecutionClock is not None and self.fill_model.type != "next_bar_open":
@@ -139,4 +144,5 @@ class StudioBacktestExecutionConfig(BaseModel):
 HistoricalSlippageModel = StudioBacktestSlippageModel
 HistoricalFillModel = StudioBacktestFillModel
 HistoricalExecutionConfig = StudioBacktestExecutionConfig
+
 
