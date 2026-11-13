@@ -1,0 +1,732 @@
+{
+  "category": "research",
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "historyLookback": "5000 bars",
+        "metadata": {
+          "source": "bars"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "SPY|bar_5m",
+        "symbol": "SPY",
+        "timeframe": "5m"
+      }
+    ]
+  },
+  "edges": [
+    {
+      "fromNodeId": "bars",
+      "fromPath": "$.data.bars",
+      "toInputKey": "bars",
+      "toNodeId": "frame"
+    },
+    {
+      "fromNodeId": "frame",
+      "fromPath": "$",
+      "toInputAlias": "market",
+      "toInputKey": "features",
+      "toNodeId": "merge"
+    },
+    {
+      "fromNodeId": "fills",
+      "fromPath": "$",
+      "toInputAlias": "fills",
+      "toInputKey": "features",
+      "toNodeId": "merge"
+    },
+    {
+      "fromNodeId": "merge",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "rth"
+    },
+    {
+      "fromNodeId": "rth",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "daily"
+    },
+    {
+      "fromNodeId": "daily",
+      "fromPath": "$",
+      "toInputAlias": "main",
+      "toInputKey": "features",
+      "toNodeId": "decision"
+    },
+    {
+      "fromNodeId": "decision",
+      "fromPath": "$",
+      "toInputKey": "decision",
+      "toNodeId": "output"
+    }
+  ],
+  "entryWorkflow": true,
+  "executionProfile": {
+    "duration": "5000 bars",
+    "maxConcurrency": 1,
+    "mode": "backtest",
+    "subscriptionTargets": [
+      {
+        "historyLookback": "5000 bars",
+        "metadata": {
+          "source": "bars"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "SPY|bar_5m",
+        "symbol": "SPY",
+        "timeframe": "5m"
+      }
+    ],
+    "symbol": "SPY",
+    "timeframe": "5m",
+    "timezone": "America/New_York"
+  },
+  "layout": {},
+  "metadata": {
+    "atiDerived": true,
+    "calendarScope": "2025 only; outside scope no eligibility, not an economic failure",
+    "calendarSources": [
+      "https://ir.theice.com/press/news-details/2024/NYSE-Group-Announces-2025-2026-and-2027-Holiday-and-Early-Closings-Calendar/default.aspx",
+      "https://ir.theice.com/press/news-details/2024/The-New-York-Stock-Exchange-Will-Close-Markets-on-January-9-to-Honor-the-Passing-of-Former-President-Jimmy-Carter-on-National-Day-of-Mourning/default.aspx"
+    ],
+    "coveragePreflight": {
+      "failClosedBeforeMetrics": true,
+      "graphLimit": "No row exists for an entirely absent scheduled date; graph missing-bar latch alone is not complete coverage evidence",
+      "mustCheck": [
+        "Every expected full-session 5m bar including entire absent scheduled dates",
+        "Legal exact next entry opening and 15:55 exit opening",
+        "At least six complete prior RTH sessions before first scored entry"
+      ],
+      "owner": "R03 frozen source/calendar admission"
+    },
+    "coverageRequirement": "Full expected RTH 5m bars, legal next-open; any missing is technical missing. Never evaluate economic metrics on invalid coverage.",
+    "quantity": 100,
+    "requiredCausalPrefix": {
+      "continuation": "Restore verified shared checkpoint or replay full required causal prefix; fail closed if neither is available",
+      "minimumCompletePriorRthSessions": 6,
+      "scoringWarmupExcluded": true,
+      "sourceLookbackBarsMeaning": "Maximum request bound, not an authorization to truncate canonical state origin or completed-session warmup"
+    },
+    "requiredExecutionBindings": {
+      "allowPyramiding": false,
+      "defaultQuantity": 100,
+      "fees": "Frozen actual IBKR equities cost profile; no zero-fee substitution",
+      "fillModel": {
+        "type": "next_bar_open"
+      },
+      "orderType": "MKT",
+      "researchQuantity": {
+        "fixed": 100,
+        "mode": "FIXED"
+      }
+    },
+    "technicalOnly": true
+  },
+  "metricsSpec": {},
+  "name": "BBE73 full-source C0 SPY100 5m 2025 calendar technical baseline",
+  "nodes": [
+    {
+      "config": {
+        "lookbackBars": 5000,
+        "requireCausalSourceClocks": true,
+        "symbol": "SPY",
+        "timeframe": "5m"
+      },
+      "enabled": true,
+      "nodeId": "bars",
+      "title": "bars",
+      "type": "source.market_bars"
+    },
+    {
+      "config": {
+        "computations": [],
+        "preserveSourceAvailability": true,
+        "version": "indicator_pack.v3"
+      },
+      "enabled": true,
+      "nodeId": "frame",
+      "title": "frame",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "version": "execution_feedback.v1"
+      },
+      "enabled": true,
+      "nodeId": "fills",
+      "title": "fills",
+      "type": "source.execution_feedback"
+    },
+    {
+      "config": {
+        "collisionPolicy": "error",
+        "inputs": [
+          {
+            "inputAlias": "market",
+            "select": [
+              {
+                "field": "timeframe"
+              },
+              {
+                "field": "open"
+              },
+              {
+                "field": "high"
+              },
+              {
+                "field": "low"
+              },
+              {
+                "field": "close"
+              },
+              {
+                "field": "volume"
+              },
+              {
+                "field": "is_closed"
+              }
+            ]
+          },
+          {
+            "inputAlias": "fills",
+            "select": [
+              {
+                "field": "entryFillRefs"
+              },
+              {
+                "field": "entryFillSequence"
+              }
+            ]
+          }
+        ],
+        "joinKeys": [
+          "symbol",
+          "timestamp"
+        ],
+        "missingRowPolicy": "error",
+        "primaryInputAlias": "market",
+        "version": "row_merge.v1"
+      },
+      "enabled": true,
+      "nodeId": "merge",
+      "title": "merge",
+      "type": "feature.row_merge"
+    },
+    {
+      "config": {
+        "evaluation": {
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false",
+          "transitionPolicy": "first_match",
+          "trigger": "bar_close"
+        },
+        "exports": {
+          "fullSessionKnown": "marketLocalDate >= '2025-01-01' and marketLocalDate <= '2025-12-31' and marketLocalWeekday <= 5 and marketLocalDate not in parameters.closedDates and marketLocalDate not in parameters.earlyDates",
+          "lowerBreakout": "machine.rth.variables.lower",
+          "previousForCross": "machine.rth.variables.crossPrevious",
+          "priorGapEligible": "machine.rth.variables.dayGapEligible",
+          "priorSessionCount": "machine.rth.variables.completeCount",
+          "sessionTracking": "machine.rth.variables.tracking",
+          "technicalCoverageMissing": "machine.rth.variables.coverageMissing",
+          "todayOpeningReference": "machine.rth.variables.dayOpen",
+          "upperBreakout": "machine.rth.variables.upper"
+        },
+        "machines": [
+          {
+            "id": "rth",
+            "initialState": "IDLE",
+            "transitions": [
+              {
+                "from": "*",
+                "id": "openFullSession",
+                "priority": 999,
+                "set": {
+                  "barCount": 1,
+                  "coverageMissing": "coverageMissing or tracking",
+                  "crossPrevious": "open",
+                  "day": "marketLocalDate",
+                  "dayGapEligible": "open / priorClose > max(gap1,gap2,gap3,gap4,gap5) if completeCount >= 6 and priorClose > 0 else False",
+                  "dayHigh": "high",
+                  "dayLow": "low",
+                  "dayOpen": "open",
+                  "gapToday": "open / priorClose if priorClose != None and priorClose > 0 else None",
+                  "lastClose": "close",
+                  "lastEpoch": "marketTimestampEpoch",
+                  "lower": "round(open - 0.33 * round((tr1 + tr2 + tr3 + tr4 + tr5) / 5, 4), 2) if completeCount >= 6 else None",
+                  "tracking": true,
+                  "upper": "round(open + 0.33 * round((tr1 + tr2 + tr3 + tr4 + tr5) / 5, 4), 2) if completeCount >= 6 else None"
+                },
+                "to": "TRACK",
+                "when": "(marketLocalDate >= '2025-01-01' and marketLocalDate <= '2025-12-31' and marketLocalWeekday <= 5 and marketLocalDate not in parameters.closedDates and marketLocalDate not in parameters.earlyDates) and marketBarStartTime == '09:30:00'"
+              },
+              {
+                "from": "*",
+                "id": "completeFullSession",
+                "priority": 950,
+                "set": {
+                  "barCount": "barCount + 1",
+                  "completeCount": "completeCount + 1",
+                  "crossPrevious": "lastClose",
+                  "dayHigh": "max(dayHigh,high)",
+                  "dayLow": "min(dayLow,low)",
+                  "gap1": "gapToday",
+                  "gap2": "gap1",
+                  "gap3": "gap2",
+                  "gap4": "gap3",
+                  "gap5": "gap4",
+                  "lastClose": "close",
+                  "lastEpoch": "marketTimestampEpoch",
+                  "priorClose": "close",
+                  "tr1": "max(max(dayHigh,high)-min(dayLow,low),abs(max(dayHigh,high)-priorClose),abs(min(dayLow,low)-priorClose)) if priorClose != None else None",
+                  "tr2": "tr1",
+                  "tr3": "tr2",
+                  "tr4": "tr3",
+                  "tr5": "tr4",
+                  "tracking": false
+                },
+                "to": "IDLE",
+                "when": "tracking and day == marketLocalDate and marketBarStartTime == '15:55:00' and barCount == 77 and marketTimestampEpoch - lastEpoch == 300"
+              },
+              {
+                "from": "*",
+                "id": "missingIntradayBar",
+                "priority": 800,
+                "set": {
+                  "coverageMissing": true,
+                  "tracking": false
+                },
+                "to": "INVALID",
+                "when": "tracking and day == marketLocalDate and marketBarStartTime > '09:30:00' and marketBarStartTime <= '15:55:00' and marketTimestampEpoch - lastEpoch != 300"
+              },
+              {
+                "from": "*",
+                "id": "trackFullSession",
+                "priority": 500,
+                "set": {
+                  "barCount": "barCount + 1",
+                  "crossPrevious": "lastClose",
+                  "dayHigh": "max(dayHigh,high)",
+                  "dayLow": "min(dayLow,low)",
+                  "lastClose": "close",
+                  "lastEpoch": "marketTimestampEpoch"
+                },
+                "to": "TRACK",
+                "when": "tracking and day == marketLocalDate and marketBarStartTime > '09:30:00' and marketBarStartTime < '15:55:00' and marketTimestampEpoch - lastEpoch == 300"
+              },
+              {
+                "from": "*",
+                "id": "incompleteAtClose",
+                "priority": 400,
+                "set": {
+                  "coverageMissing": true,
+                  "tracking": false
+                },
+                "to": "INVALID",
+                "when": "tracking and day == marketLocalDate and marketBarStartTime >= '15:55:00'"
+              },
+              {
+                "from": "*",
+                "id": "newDayReset",
+                "priority": 100,
+                "set": {
+                  "barCount": 0,
+                  "coverageMissing": "coverageMissing or tracking or ((marketLocalDate >= '2025-01-01' and marketLocalDate <= '2025-12-31' and marketLocalWeekday <= 5 and marketLocalDate not in parameters.closedDates and marketLocalDate not in parameters.earlyDates) and marketBarStartTime > '09:30:00' and marketBarStartTime <= '15:55:00')",
+                  "day": "marketLocalDate",
+                  "dayGapEligible": false,
+                  "tracking": false
+                },
+                "to": "IDLE",
+                "when": "day != marketLocalDate"
+              }
+            ],
+            "variables": {
+              "barCount": {
+                "initial": 0,
+                "type": "number"
+              },
+              "completeCount": {
+                "initial": 0,
+                "type": "number"
+              },
+              "coverageMissing": {
+                "initial": false,
+                "type": "boolean"
+              },
+              "crossPrevious": {
+                "initial": null,
+                "type": "number"
+              },
+              "day": {
+                "initial": "",
+                "type": "string"
+              },
+              "dayGapEligible": {
+                "initial": false,
+                "type": "boolean"
+              },
+              "dayHigh": {
+                "initial": null,
+                "type": "number"
+              },
+              "dayLow": {
+                "initial": null,
+                "type": "number"
+              },
+              "dayOpen": {
+                "initial": null,
+                "type": "number"
+              },
+              "gap1": {
+                "initial": null,
+                "type": "number"
+              },
+              "gap2": {
+                "initial": null,
+                "type": "number"
+              },
+              "gap3": {
+                "initial": null,
+                "type": "number"
+              },
+              "gap4": {
+                "initial": null,
+                "type": "number"
+              },
+              "gap5": {
+                "initial": null,
+                "type": "number"
+              },
+              "gapToday": {
+                "initial": null,
+                "type": "number"
+              },
+              "lastClose": {
+                "initial": null,
+                "type": "number"
+              },
+              "lastEpoch": {
+                "initial": null,
+                "type": "number"
+              },
+              "lower": {
+                "initial": null,
+                "type": "number"
+              },
+              "priorClose": {
+                "initial": null,
+                "type": "number"
+              },
+              "tr1": {
+                "initial": null,
+                "type": "number"
+              },
+              "tr2": {
+                "initial": null,
+                "type": "number"
+              },
+              "tr3": {
+                "initial": null,
+                "type": "number"
+              },
+              "tr4": {
+                "initial": null,
+                "type": "number"
+              },
+              "tr5": {
+                "initial": null,
+                "type": "number"
+              },
+              "tracking": {
+                "initial": false,
+                "type": "boolean"
+              },
+              "upper": {
+                "initial": null,
+                "type": "number"
+              }
+            }
+          }
+        ],
+        "marketClockContext": {
+          "timezone": "America/New_York",
+          "version": "bar_clock.v1"
+        },
+        "orderBy": "timestamp",
+        "parameters": {
+          "closedDates": [
+            "2025-01-01",
+            "2025-01-09",
+            "2025-01-20",
+            "2025-02-17",
+            "2025-04-18",
+            "2025-05-26",
+            "2025-06-19",
+            "2025-07-04",
+            "2025-09-01",
+            "2025-11-27",
+            "2025-12-25"
+          ],
+          "earlyDates": [
+            "2025-07-03",
+            "2025-11-28",
+            "2025-12-24"
+          ]
+        },
+        "partitionBy": [
+          "symbol"
+        ],
+        "version": "feature_state_machine.v1"
+      },
+      "enabled": true,
+      "nodeId": "rth",
+      "title": "rth",
+      "type": "feature.state_machine"
+    },
+    {
+      "config": {
+        "evaluation": {
+          "assignments": "simultaneous",
+          "nullConditionPolicy": "false",
+          "transitionPolicy": "first_match",
+          "trigger": "bar_close"
+        },
+        "exports": {
+          "actualEntryUnused": "not machine.daily.variables.used",
+          "longEntryEligible": "fullSessionKnown and sessionTracking and not technicalCoverageMissing and priorSessionCount >= 6 and priorGapEligible and not machine.daily.variables.used and marketBarStartTime >= '09:30:00' and marketBarStartTime <= '14:55:00' and previousForCross <= upperBreakout and close > upperBreakout",
+          "shortEntryEligible": "fullSessionKnown and sessionTracking and not technicalCoverageMissing and priorSessionCount >= 6 and priorGapEligible and not machine.daily.variables.used and marketBarStartTime >= '09:30:00' and marketBarStartTime <= '14:55:00' and previousForCross >= lowerBreakout and close < lowerBreakout",
+          "timedExit": "fullSessionKnown and marketBarStartTime == '15:50:00'"
+        },
+        "machines": [
+          {
+            "id": "daily",
+            "initialState": "UNUSED",
+            "transitions": [
+              {
+                "from": "*",
+                "id": "resetDay",
+                "priority": 999,
+                "set": {
+                  "day": "marketLocalDate",
+                  "seenFill": "entryFillSequence",
+                  "used": false
+                },
+                "to": "UNUSED",
+                "when": "day != marketLocalDate"
+              },
+              {
+                "from": "*",
+                "id": "consumeActualFill",
+                "priority": 900,
+                "set": {
+                  "seenFill": "entryFillSequence",
+                  "used": true
+                },
+                "to": "USED",
+                "when": "day == marketLocalDate and entryFillSequence > seenFill"
+              }
+            ],
+            "variables": {
+              "day": {
+                "initial": "",
+                "type": "string"
+              },
+              "seenFill": {
+                "initial": 0,
+                "type": "number"
+              },
+              "used": {
+                "initial": false,
+                "type": "boolean"
+              }
+            }
+          }
+        ],
+        "marketClockContext": {
+          "timezone": "America/New_York",
+          "version": "bar_clock.v1"
+        },
+        "orderBy": "timestamp",
+        "partitionBy": [
+          "symbol"
+        ],
+        "version": "feature_state_machine.v1"
+      },
+      "enabled": true,
+      "nodeId": "daily",
+      "title": "daily",
+      "type": "feature.state_machine"
+    },
+    {
+      "config": {
+        "anchorInput": "main",
+        "direction": "long_short",
+        "entryExecutionGate": "flat_no_pending.v1",
+        "exitSignalTemplate": {
+          "metadata": {
+            "expectedNextBarOpenEpoch": {
+              "ref": "marketBarEndEpoch",
+              "type": "feature"
+            },
+            "nextBarOpenContract": {
+              "type": "constant",
+              "value": "exact_next_open.v1"
+            }
+          }
+        },
+        "featureSetCombine": {
+          "entry": "any",
+          "exit": "any"
+        },
+        "featureSets": [
+          {
+            "entryCombine": "any",
+            "entryRules": [
+              {
+                "id": "long",
+                "left": {
+                  "ref": "longEntryEligible",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "side": "long"
+              },
+              {
+                "id": "short",
+                "left": {
+                  "ref": "shortEntryEligible",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "side": "short"
+              }
+            ],
+            "exitCombine": "any",
+            "exitRules": [
+              {
+                "id": "timeExit",
+                "left": {
+                  "ref": "timedExit",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "side": "both"
+              }
+            ],
+            "inputAlias": "main"
+          }
+        ],
+        "requireCausalAvailability": true,
+        "signalTemplate": {
+          "metadata": {
+            "executionFeedbackRef": {
+              "type": "constant",
+              "value": "bbe73-c0-fullbrief-20261031-v1"
+            },
+            "expectedNextBarOpenEpoch": {
+              "ref": "marketBarEndEpoch",
+              "type": "feature"
+            },
+            "nextBarOpenContract": {
+              "type": "constant",
+              "value": "exact_next_open.v1"
+            }
+          },
+          "referenceLevels": {
+            "openingReference": {
+              "ref": "todayOpeningReference",
+              "type": "feature"
+            }
+          }
+        },
+        "unknownPolicy": "no_signal",
+        "version": "signal_rule_engine.dsl.v3"
+      },
+      "enabled": true,
+      "nodeId": "decision",
+      "title": "decision",
+      "type": "decision.signal_rule_engine"
+    },
+    {
+      "config": {},
+      "enabled": true,
+      "nodeId": "output",
+      "title": "output",
+      "type": "execution.trade_signal_batch"
+    }
+  ],
+  "origin": {
+    "sourceType": "manual"
+  },
+  "outputContract": {
+    "publishable": true,
+    "type": "trade_signal_batch"
+  },
+  "outputNodeId": "output",
+  "packageBinding": {},
+  "runtimeBindings": {},
+  "runtimeSemanticsSpec": {
+    "exitOwner": "exit_engine_spec",
+    "featureOwner": "stage_graph",
+    "riskOwner": "risk_management_spec",
+    "schemaVersion": "runtime_semantics.v1",
+    "signalOwner": "stage_graph",
+    "statefulFeatureRuntime": {
+      "checkpointScope": "deployment_node_partition",
+      "gapPolicy": "require_replay",
+      "outOfOrderPolicy": "fail",
+      "versionMismatchPolicy": "require_replay"
+    }
+  },
+  "runtimeSpecs": {
+    "eeSpec": {
+      "rules": [
+        {
+          "enabled": true,
+          "layer": "risk",
+          "ruleId": "opening-reference-stop",
+          "semantic": "hard_stop.reference_price",
+          "triggerParams": {
+            "mode": "reference_price",
+            "offsetTicks": 0,
+            "reference": "openingReference",
+            "tickSize": 0.01
+          }
+        }
+      ],
+      "schemaVersion": "strategy-exit-lifecycle.v3"
+    },
+    "riskSpec": {
+      "rules": [],
+      "schemaVersion": "strategy-risk-overlay.v3"
+    }
+  },
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "settings": {},
+  "specLayeringMode": "strategy_v3",
+  "status": "draft",
+  "tags": [],
+  "tradePlan": {},
+  "uiLayout": {},
+  "universeSpec": {
+    "currency": "USD",
+    "primaryTimeframe": "5m",
+    "symbols": [
+      "SPY"
+    ]
+  },
+  "workflowConfig": {
+    "assetFamily": "NON_OPTION",
+    "evaluationMode": "stateful_bar",
+    "liveTradingEnabled": false,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "runtimeMode": "backtest",
+    "simulationSupported": true,
+    "stateful": true,
+    "timezone": "America/New_York"
+  },
+  "workflowId": "audit-branch_22dcb5d376894db8a93811a74b18e3e5"
+}
