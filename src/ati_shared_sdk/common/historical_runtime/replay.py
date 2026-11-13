@@ -20,6 +20,7 @@ from ati_shared_sdk.common.ee_engine import (
 )
 from ati_shared_sdk.common.order_lifecycle import (
     PendingEntryOrder,
+    _exact_next_open_epoch,
     PendingExitOrder,
     advance_pending_entry_order,
     advance_pending_exit_order,
@@ -581,6 +582,28 @@ async def _advance_entry(
             source_key=trace_source_key(signal), positionOpen=position is not None,
             pendingEntry=pending_order is not None, pendingExit=pending_exit_order is not None,
             accountAllowed=account_rules_allow_entry)
+    session_allows_entry = False
+    if (signal is not None and self._is_entry_signal(signal)
+            and position is None and pending_order is None and pending_exit_order is None
+            and account_rules_allow_entry and source_count_allows_entry and session_count_allows_entry):
+        symbol = str(signal.get("symbol") or request.symbols[0])
+        expected = (_exact_next_open_epoch(signal, current_time)
+            if request.execution.fill_model.type == "next_bar_open"
+            and str(signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"}
+            and "_dailyClock" not in bar else None)
+        if expected is not None:
+            # A declared next-open may follow a matching pause. Admit against
+            # that exact clock, not the prior bar's temporarily closed edge.
+            # This does not read a future bar/price or alter the fill contract;
+            # pending_entry_allowed preserves session identity and all cutoffs,
+            # and the lifecycle rechecks the actual observed timestamp.
+            session_allows_entry = session_policy.pending_entry_allowed(
+                request.execution, current_time, datetime.fromtimestamp(expected, UTC),
+                request.timeframe, symbol=symbol, order_type="MKT")
+        else:
+            session_allows_entry = session_policy.entry_time(
+                request.execution, current_time, request.timeframe,
+                at_close="_dailyClock" not in bar, symbol=symbol) is not None
     can_enter = (
         signal is not None
         and self._is_entry_signal(signal)
@@ -590,14 +613,7 @@ async def _advance_entry(
         and account_rules_allow_entry
         and source_count_allows_entry
         and session_count_allows_entry
-        and session_policy.entry_time(
-            request.execution,
-            current_time,
-            request.timeframe,
-            at_close="_dailyClock" not in bar,
-            symbol=str(signal.get("symbol") or request.symbols[0]),
-        )
-        is not None
+        and session_allows_entry
         and not self._market_close_entry_blocked(
             market_close_rule,
             signal.get("timestamp") or current_time,
@@ -629,8 +645,7 @@ async def _advance_entry(
             reason = "strategy_session_entry_limit"
         elif not source_count_allows_entry:
             reason = "strategy_filled_entry_count_limit"
-        elif session_policy.entry_time(request.execution, current_time, request.timeframe,
-                at_close="_dailyClock" not in bar, symbol=str(signal.get("symbol") or request.symbols[0])) is None:
+        elif not session_allows_entry:
             reason = "session_entry_blocked"
         elif self._market_close_entry_blocked(market_close_rule, signal.get("timestamp") or current_time,
                 symbol=str(signal.get("symbol") or request.symbols[0]).strip().upper()):
@@ -1554,6 +1569,7 @@ async def replay_history_batch(
     session.processed_bars += len(bars)
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
+
 
 
 

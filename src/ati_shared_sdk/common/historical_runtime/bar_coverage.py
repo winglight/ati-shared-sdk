@@ -18,6 +18,10 @@ from ati_shared_sdk.common.workflow_timeframes import (
 )
 
 
+from ati_shared_sdk.common.market_data.session_grid import canonical_matching_intervals, session_bar_starts
+
+_ABSENT_INTERVALS = object()
+
 BAR_COVERAGE_SCHEMA_VERSION = "research-bar-coverage.v1"
 
 
@@ -130,14 +134,20 @@ def missing_bar_ranges(expected: Iterable[datetime], observed: set[datetime], *,
 
 
 def validate_session_bar_coverage(evidence: Any, *, session_open: Any, session_close: Any,
-                                  timeframe: str, observed_bars: int) -> dict[str, Any]:
+                                  timeframe: str, observed_bars: int,
+                                  matching_intervals: Any = _ABSENT_INTERVALS) -> dict[str, Any]:
     """Validate exact full-session counts and compact missing grid intervals."""
     result = validate_bar_coverage(evidence, require_admitted=False)
     opened, closed = _utc(session_open), _utc(session_close)
     step = timeframe_step(timeframe)
     if opened >= closed:
         raise ValueError("invalid bar coverage session bounds")
-    expected = 1 if timeframe == "1d" else -(-(closed - opened) // step)
+    session = {"sessionOpen": opened, "sessionClose": closed}
+    if matching_intervals is not _ABSENT_INTERVALS:
+        session["matchingIntervals"] = matching_intervals
+    intervals = canonical_matching_intervals(session)
+    expected_grid = (opened,) if timeframe == "1d" else session_bar_starts(session, step)
+    expected = len(expected_grid)
     if result["expectedBars"] != expected or result["observedBars"] != _count(observed_bars, "observedBars"):
         raise ValueError("bar coverage counts do not match the session grid")
     ranges = evidence.get("missingBarRanges")
@@ -152,6 +162,8 @@ def validate_session_bar_coverage(evidence: Any, *, session_open: Any, session_c
                 or (end != closed and (end - opened) % step)
                 or (previous_end is not None and start <= previous_end)):
             raise ValueError("missing bar range is outside the session grid or overlaps")
+        if timeframe != "1d" and not any(left <= start < end <= right for left, right in intervals):
+            raise ValueError("missing bar range crosses a scheduled session matching pause")
         count = 1 if timeframe == "1d" else -(-(end - start) // step)
         if _count(row.get("missingBars"), "missingBars") != count:
             raise ValueError("missing bar range count does not match the session grid")
@@ -163,5 +175,6 @@ def validate_session_bar_coverage(evidence: Any, *, session_open: Any, session_c
 
 def _text(stamp: datetime) -> str:
     return stamp.isoformat().replace("+00:00", "Z")
+
 
 

@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from .workflow_timeframes import workflow_timeframe_seconds
+from .market_data.session_grid import canonical_matching_intervals
 
 
 NO_OVERNIGHT_DEFAULT_PARAMS = {
@@ -83,6 +84,14 @@ class ExchangeSession:
     opened: datetime
     closed: datetime
     label: datetime
+    matching_intervals: tuple[tuple[datetime, datetime], ...] = ()
+
+    def is_matching(self, moment: datetime) -> bool:
+        # Availability is not identity: a scheduled pause remains the same
+        # session for exposure, daily equity, and liquidation deadlines.
+        return any(left <= moment < right for left, right in (
+            self.matching_intervals or ((self.opened, self.closed),)
+        ))
 
 
 class SessionCalendar:
@@ -109,7 +118,12 @@ class SessionCalendar:
                 raise SessionPolicyError("SESSION_CALENDAR_INVALID", "invalid timezone-aware exchange session window") from exc
             if opened >= closed:
                 raise SessionPolicyError("SESSION_CALENDAR_INVALID", "exchange session open must precede close")
-            sessions.append(ExchangeSession(opened, closed, label))
+            try:
+                intervals = canonical_matching_intervals(row)
+            except ValueError as exc:
+                raise SessionPolicyError("SESSION_CALENDAR_INVALID", str(exc)) from exc
+            sessions.append(ExchangeSession(opened, closed, label,
+                intervals if len(intervals) > 1 else ()))
         sessions.sort(key=lambda row: row.opened)
         if not sessions:
             raise SessionPolicyError("SESSION_CALENDAR_MISSING", "exchange session calendar has no rows for the symbol")
@@ -158,14 +172,20 @@ def session_entry_time(
         return None
     if timeframe == "1d" and moment == session.label:
         moment = session.closed if at_close else session.opened
+    elif not session.is_matching(moment):
+        return None
     elif at_close:
         seconds = workflow_timeframe_seconds(timeframe)
         if seconds is None or seconds <= 0:
             raise SessionPolicyError("SESSION_TIMEFRAME_INVALID", "unsupported timeframe for frozen entry policy")
-        moment += timedelta(seconds=seconds)
+        end = moment + timedelta(seconds=seconds)
+        if session.matching_intervals and not any(
+                left <= moment < end <= right for left, right in session.matching_intervals):
+            return None
+        moment = end
     offset = max(_minutes(no_entry_before_close_minutes, "noEntryBeforeCloseMinutes"), _minutes(force_close_before_close_minutes, "forceCloseBeforeCloseMinutes"))
     cutoff = session_cutoff(session.closed, offset)
-    return moment if session.opened <= moment < cutoff else None
+    return moment if session.opened <= moment < cutoff and session.is_matching(moment) else None
 
 
 def historical_session_liquidation(
@@ -200,6 +220,10 @@ def historical_session_liquidation(
         start, end = session.opened, session.closed
     if end <= start:
         raise SessionPolicyError("SESSION_BAR_INVALID", "liquidation bar end must follow its start")
+    if timeframe != "1d" and session.matching_intervals and session.opened <= start < session.closed:
+        if not any(left <= start < min(end, session.closed) <= right
+                   for left, right in session.matching_intervals):
+            raise SessionPolicyError("SESSION_BAR_INVALID", "liquidation bar occupies or crosses a session matching pause")
     offset = _minutes(force_close_before_close_minutes, "forceCloseBeforeCloseMinutes")
     cutoff = session_cutoff(session.closed, offset)
     if cutoff < session.opened:
@@ -268,3 +292,4 @@ def no_overnight_rule_params(risk_spec: Any) -> dict[str, Any] | None:
                 raise SessionPolicyError('SESSION_PARAMS_CONFLICT', 'No-overnight rules use different session modes or clocks')
             effective = {**effective, **{name: max(effective[name], values[name]) for name in NO_OVERNIGHT_DEFAULT_PARAMS}}
     return effective
+

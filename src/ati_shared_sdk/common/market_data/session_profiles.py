@@ -103,14 +103,11 @@ def exact_session_schedule(
         from ati_shared_sdk.common.market_data.cme_calendar import cme_equity_matching_sessions
 
         try:
-            result = cme_equity_matching_sessions(instrument_id, start, end)
+            result = cme_equity_matching_sessions(
+                instrument_id, start, end, include_envelope_overlap=True,
+            )
         except ValueError as exc:
             raise SessionCalendarUnavailable(str(exc)) from exc
-        if any(len(row["matchingIntervals"]) != 1 for row in result["sessions"]):
-            raise SessionCalendarUnavailable(
-                "exact CME ETH research requires continuous sessions; historical market pauses "
-                "need interval-aware execution support (trade dates before 2021-06-28)"
-            )
         return {"sessions": result["sessions"], "identity": {
             "calendarVersion": result["calendarVersion"],
             "calendarEvidenceHash": result["evidenceHash"],
