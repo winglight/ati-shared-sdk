@@ -70,6 +70,43 @@ def test_status_event_order_does_not_revive_cancelled_order_and_full_late_fills_
     assert project_group_progress("SUBMISSION_UNKNOWN", targets, {}, set()).status == "SUBMISSION_UNKNOWN"
 
 
+def test_exact_complete_leg_fills_settle_cancel_fill_race_in_every_status_order():
+    targets = {"long": 2, "short": 2}
+    for ordered in permutations(["ACKNOWLEDGED", "CANCEL_PENDING", "CANCELED", "FILLED"]):
+        statuses, status = set(), "SENDING"
+        for value in ordered:
+            statuses.add(value)
+            state = project_group_progress(status, targets, targets, statuses)
+            status = state.status
+        assert state.status == "FILLED"
+        assert state.reasons == set()
+        assert statuses == {"ACKNOWLEDGED", "CANCEL_PENDING", "CANCELED", "FILLED"}
+
+
+@pytest.mark.parametrize("actual", [{}, {"long": 2}, {"long": 2, "short": 1}, {"long": 3, "short": 2}])
+def test_cancel_fill_race_still_blocks_missing_partial_busted_and_overfilled_allocations(actual):
+    state = project_group_progress("FILLED", {"long": 2, "short": 2}, actual, {"FILLED", "CANCELED"})
+    assert "BROKER_TERMINAL_CONFLICT" in state.reasons
+    assert ("ORDER_OVERFILLED" in state.reasons) == (actual.get("long", 0) > 2)
+
+
+@pytest.mark.parametrize("other", ["REJECTED", "EXPIRED"])
+def test_exact_fills_never_erase_other_conflicting_terminal_observations(other):
+    targets = {"long": 2, "short": 2}
+    for statuses in ({"FILLED", other}, {"FILLED", "CANCELED", other}, {"CANCELED", other}):
+        state = project_group_progress("FILLED", targets, targets, statuses)
+        assert "BROKER_TERMINAL_CONFLICT" in state.reasons
+
+
+def test_fill_bust_reinstates_cancel_fill_conflict_without_reviving_a_working_order():
+    targets = {"long": 1, "short": 1}
+    statuses = {"FILLED", "CANCELED"}
+    assert not project_group_progress("FILLED", targets, targets, statuses).reasons
+    busted = project_group_progress("FILLED", targets, {"long": 1}, statuses)
+    assert busted.status == "CANCELED"
+    assert busted.reasons == {"BROKER_TERMINAL_CONFLICT", "ALLOCATION_PENDING"}
+
+
 @pytest.mark.parametrize("facts", [[], [EXECUTION] * 17, [EXECUTION, EXECUTION],
     [dict(kind="BATCH", facts=[EXECUTION])],
     [dict(kind="STATUS", correlation=CORRELATION, status=status, effective_at=EXECUTION["effective_at"]) for status in ("FILLED", "CANCELED")]])

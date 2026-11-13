@@ -213,7 +213,8 @@ def project_group_progress(current_status: str, targets: Mapping[str, int], actu
                            broker_statuses: set[str]) -> GroupProgress:
     """Native status is nonfinancial evidence, irrespective of arrival order.
 
-    Terminal observations never release lots or the close slot. Contradictory
+    Terminal observations never release lots or the close slot. A completed
+    exact leg allocation can settle a cancel/fill race; other contradictory
     terminal facts require reconciliation. Corrections may reduce actual fills.
     """
     require(bool(targets) and set(actual) <= set(targets) and all(type(n) is int and n > 0 for n in targets.values()) and
@@ -224,7 +225,14 @@ def project_group_progress(current_status: str, targets: Mapping[str, int], actu
     complete = all(actual.get(leg, 0) >= qty for leg, qty in targets.items())
     partial = any(actual.values())
     terminals = broker_statuses & {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
-    if len(terminals) > 1:
+    # Cancellation can race execution. Both native observations are terminal,
+    # and the independent financial ledger proves the entire exact allocation.
+    # Preserve both original status facts without turning this expected race
+    # into permanently incomplete ownership that prevents reducing those lots.
+    # A bust, missing leg or overfill immediately removes this narrow exception.
+    settled_cancel_fill = (terminals == {"FILLED", "CANCELED"}
+        and all(actual.get(leg, 0) == qty for leg, qty in targets.items()))
+    if len(terminals) > 1 and not settled_cancel_fill:
         reasons.add("BROKER_TERMINAL_CONFLICT")
     if any(actual.get(leg, 0) > qty for leg, qty in targets.items()):
         reasons.add("ORDER_OVERFILLED")
