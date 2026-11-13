@@ -9,9 +9,65 @@ from historical_economics_reference import research_bar_coverage as original_cov
 from historical_economics_reference import research_session_equity as original_equity
 
 
+
+def _replace_exact(source, old, new):
+    # Audit the precise multi-interval extension; do not exempt entire methods,
+    # validators, signatures, constants, or numeric calibration from parity.
+    assert source.count(old) == 1, old
+    return source.replace(old, new)
+
+
+def _strip_interval_equity_extension(source):
+    changes = [
+        ("from ati_shared_sdk.common.market_data.session_grid import (\n"
+         "    canonical_matching_intervals, session_bar_starts, session_interval_manifest_fields,\n"
+         ")\nMATCHING_INTERVAL_GRID_SCHEMA_VERSION = \"session-matching-interval-grid.v1\"\n", ""),
+        ("def eligible_session_manifest(rows: Any, start: Any, end: Any) -> list[dict[str, Any]]:",
+         "def eligible_session_manifest(rows: Any, start: Any, end: Any) -> list[dict[str, str]]:"),
+        ("        interval_fields = session_interval_manifest_fields(row)\n", ""),
+        ('"sessionClose": _text(closed), **interval_fields})', '"sessionClose": _text(closed)})'),
+        ('        if eligible and not any(left <= stamp < end <= right for left, right in self.intervals[index]):\n'
+         '            raise ValueError("off-grid bar interval crosses or occupies a frozen session matching pause")\n', ""),
+    ]
+    for old, new in changes:
+        source = _replace_exact(source, old, new)
+    return source
+
+
+def _strip_interval_coverage_extension(source):
+    changes = [
+        ("from ati_shared_sdk.common.market_data.session_grid import canonical_matching_intervals, session_bar_starts\n\n"
+         "_ABSENT_INTERVALS = object()\n\n", ""),
+        ("timeframe: str, observed_bars: int,\n"
+         "                                  matching_intervals: Any = _ABSENT_INTERVALS) -> dict[str, Any]:",
+         "timeframe: str, observed_bars: int) -> dict[str, Any]:"),
+        ('    session = {"sessionOpen": opened, "sessionClose": closed}\n'
+         '    if matching_intervals is not _ABSENT_INTERVALS:\n'
+         '        session["matchingIntervals"] = matching_intervals\n'
+         '    intervals = canonical_matching_intervals(session)\n'
+         '    expected_grid = (opened,) if timeframe == "1d" else session_bar_starts(session, step)\n'
+         '    expected = len(expected_grid)',
+         '    expected = 1 if timeframe == "1d" else -(-(closed - opened) // step)'),
+        ('        if timeframe != "1d" and not any(left <= start < end <= right for left, right in intervals):\n'
+         '            raise ValueError("missing bar range crosses a scheduled session matching pause")\n', ""),
+    ]
+    for old, new in changes:
+        source = _replace_exact(source, old, new)
+    return source
+
 def _assert_session_equity_parity(source):
-    current = ast.parse(source)
+    current = ast.parse(_strip_interval_equity_extension(source))
     expected = ast.parse(inspect.getsource(original_equity))
+    # The main-branch strategy-session-close accounting guard predates interval
+    # support. Pin its exact three statements rather than exempting this helper.
+    source_close_guard = ast.parse(
+        'source_close = execution.get("strategySessionClose") if isinstance(execution, Mapping) else getattr(execution, "strategySessionClose", None)\n'
+        'if source_close is not None:\n    return False'
+    ).body
+    helper = next(node for node in current.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "overnight_equity_allowed")
+    assert [ast.dump(node) for node in helper.body[2:4]] == [ast.dump(node) for node in source_close_guard]
+    del helper.body[2:4]
     # Audit exactly the observed-days extension, not arbitrary imports/signatures.
     observed_import = ast.parse(
         "from ati_shared_sdk.common.market_data.observed_bar_sessions "
@@ -69,6 +125,9 @@ def test_session_equity_changes_only_allowlisted_cash_reconciliation_methods():
     ("overnight_allowed: bool = False", "overnight_allowed: bool = True"),
     ("abs_tol=1e-8", "abs_tol=1e-7"),
     ('"research-session-equity.v1"', '"research-session-equity.v99"'),
+    ('"session-matching-interval-grid.v1"', '"session-matching-interval-grid.v2"'),
+    ('left <= stamp < end <= right', 'left <= stamp <= end <= right'),
+    ('interval_fields = session_interval_manifest_fields(row)', 'interval_fields = {}'),
 ])
 def test_session_equity_parity_rejects_unapproved_mutations(old, new):
     source = inspect.getsource(session_equity)
@@ -77,8 +136,8 @@ def test_session_equity_parity_rejects_unapproved_mutations(old, new):
         _assert_session_equity_parity(source.replace(old, new))
 
 
-def test_every_core_coverage_function_and_constant_is_mechanically_identical():
-    current = ast.parse(inspect.getsource(bar_coverage))
+def _assert_coverage_parity(source):
+    current = ast.parse(_strip_interval_coverage_extension(source))
     original = ast.parse(inspect.getsource(original_coverage))
 
     def definitions(tree):
@@ -96,6 +155,24 @@ def test_every_core_coverage_function_and_constant_is_mechanically_identical():
     frozen = definitions(original)
     assert set(frozen) - set(wanted) == {"slice_bar_coverage", "validate_source_bar_coverage"}
     assert all(source == frozen[name] for name, source in wanted.items())
+
+
+def test_every_core_coverage_function_and_constant_is_mechanically_identical():
+    _assert_coverage_parity(inspect.getsource(bar_coverage))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("matching_intervals: Any = _ABSENT_INTERVALS", "matching_intervals: Any = None"),
+    ("left <= start < end <= right", "left <= start <= end <= right"),
+    ("expected = len(expected_grid)", "expected = len(expected_grid) - 1"),
+    ("missing * 200 <= expected", "missing * 100 <= expected"),
+    ("MAX_MISSING_BAR_RATIO = 0.005", "MAX_MISSING_BAR_RATIO = 0.01"),
+])
+def test_interval_coverage_allowlist_rejects_semantic_drift(old, new):
+    source = inspect.getsource(bar_coverage)
+    assert source.count(old) == 1
+    with pytest.raises(AssertionError):
+        _assert_coverage_parity(source.replace(old, new))
 
 
 @pytest.mark.parametrize(

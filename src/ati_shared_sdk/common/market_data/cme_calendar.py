@@ -215,9 +215,13 @@ def cme_equity_calendar_query_end(start: datetime, end: datetime) -> datetime:
 
 
 def cme_equity_matching_sessions(
-    instrument_id: str, start: datetime, end: datetime,
+    instrument_id: str, start: datetime, end: datetime, *,
+    include_envelope_overlap: bool = False,
 ) -> dict[str, Any]:
     """Return exact bounded matching intervals intersecting ``[start, end)``.
+
+    Coverage readers may retain a paused envelope to diagnose invalid labels;
+    this does not add matching time or alter the default matching-only query.
 
     All timestamps are aware UTC datetimes. The per-day label follows each
     Chicago 17:00 grouping boundary: on holidays CME can use one trade date
@@ -247,7 +251,10 @@ def cme_equity_matching_sessions(
         if day in _UNVERIFIED_EXCEPTIONS:
             raise ValueError(f"exact CME equity calendar evidence unavailable on {day}")
         intervals = _matching_intervals(day)
-        if intervals and any(opened < end and closed > start for opened, closed in intervals):
+        if intervals and (
+            (include_envelope_overlap and intervals[0][0] < end and intervals[-1][1] > start)
+            or any(opened < end and closed > start for opened, closed in intervals)
+        ):
             opened, closed = intervals[0][0], intervals[-1][1]
             sessions.append({
                 "date": day.isoformat(), "startTime": opened, "endTime": closed,
@@ -263,3 +270,4 @@ def cme_equity_matching_sessions(
         "evidenceSources": deepcopy(list(CME_EQUITY_EVIDENCE_SOURCES)),
         "sessions": sessions,
     }
+

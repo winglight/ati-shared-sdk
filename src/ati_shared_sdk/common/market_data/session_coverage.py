@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ati_shared_sdk.common.market_data.research_coverage import evaluate_bar_coverage, missing_bar_ranges, sum_bar_coverage, timeframe_step
+from ati_shared_sdk.common.market_data.session_grid import SessionBarGrid, session_bar_grid
 from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile, exact_session_schedule
 
 RESEARCH_SESSION_COVERAGE_VERSION = "research-session-coverage.redis.v1"
@@ -31,7 +32,7 @@ class _Session:
     opened: datetime
     closed: datetime
     query_start: datetime
-    first: datetime
+    grid: SessionBarGrid | None
     # One byte per expected slot, instead of retaining an unbounded stream
     # of datetimes or full OHLC records. Duplicates are counted, never erased.
     observed: bytearray
@@ -44,7 +45,7 @@ class SessionCoverageAccumulator:
     """Accumulate one dataset's exact exchange grid, preserving bad labels.
 
     Batch order and chunk boundaries do not matter. Session membership follows
-    ``calendar_worker``: exact cash RTH or bounded continuous CME equity ETH;
+    ``calendar_worker``: exact cash RTH or bounded interval-aware CME equity ETH;
     US equity daily bars use exchange-local midnight. End is always exclusive.
     No Redis, HTTP, filesystem, OHLC values or cached row counts are involved.
     """
@@ -91,21 +92,18 @@ class SessionCoverageAccumulator:
                 datetime.fromisoformat(day).replace(tzinfo=self.zone).astimezone(UTC)
                 if self.daily else opened
             )
-            if self.daily:
-                first, count = query_start, int(self.start <= query_start < self.end)
-            else:
-                # Both bounds are positions on the original session grid;
-                # clipping never rebases the grid to a partial-window start.
-                first_index = max(0, -(-(self.start - opened) // self.step))
-                last_index = min(-(-(closed - opened) // self.step),
-                                 -(-(self.end - opened) // self.step))
-                first = opened + first_index * self.step
-                count = max(0, last_index - first_index)
-            if count:
-                intervals = (tuple((_utc(item["startTime"]), _utc(item["endTime"]))
-                                   for item in row["matchingIntervals"])
-                             if "matchingIntervals" in row else None)
-                self.sessions.append(_Session(day, opened, closed, query_start, first, bytearray(count), intervals))
+            grid = None if self.daily else session_bar_grid(
+                row, self.step, start=self.start, end=self.end,
+            )
+            count = int(self.start <= query_start < self.end) if self.daily else grid.count
+            intervals = (tuple((_utc(item["startTime"]), _utc(item["endTime"]))
+                               for item in row["matchingIntervals"])
+                         if "matchingIntervals" in row else None)
+            # Retain a paused session's identity even when the query contains
+            # no matching labels, so pause observations remain off-grid evidence.
+            paused_overlap = bool(intervals and len(intervals) > 1 and opened < self.end and closed > self.start)
+            if count or paused_overlap:
+                self.sessions.append(_Session(day, opened, closed, query_start, grid, bytearray(count), intervals))
         self.opens = [row.opened for row in self.sessions]
         self.by_date = {row.label: row for row in self.sessions}
 
@@ -114,7 +112,7 @@ class SessionCoverageAccumulator:
         return [{"date": row.label, "startTime": _text(row.query_start), "endTime": _text(row.closed),
                  "sessionOpen": _text(row.opened), "sessionClose": _text(row.closed),
                  **_matching_interval_fields(row)}
-                for row in self.sessions if self.start <= row.query_start and row.closed <= self.end]
+                for row in self.sessions if row.observed and self.start <= row.query_start and row.closed <= self.end]
 
     def add_timestamps(self, batch: Iterable[datetime]) -> None:
         for value in batch:
@@ -132,9 +130,8 @@ class SessionCoverageAccumulator:
                 row = self.sessions[index]
                 if stamp >= row.closed:
                     continue
-            delta = stamp - row.first
-            position, remainder = divmod(delta, self.step)
-            if remainder or not 0 <= position < len(row.observed):
+            position = (0 if stamp == row.query_start else None) if self.daily else row.grid.index_of(stamp)
+            if position is None:
                 row.off_grid += 1
             elif row.observed[position]:
                 row.duplicate += 1
@@ -146,8 +143,9 @@ class SessionCoverageAccumulator:
         for row in self.sessions:
             # Only one session's datetime sets exist at a time. The retained
             # state scales with the calendar grid, never with incoming rows.
-            expected = {row.first + index * self.step for index in range(len(row.observed))}
-            observed = {row.first + index * self.step for index, seen in enumerate(row.observed) if seen}
+            labels = (row.query_start,) if self.daily else tuple(row.grid.iter_labels())
+            expected = set(labels)
+            observed = {labels[index] for index, seen in enumerate(row.observed) if seen}
             rows.append({
                 "date": row.label, "startTime": _text(row.query_start), "endTime": _text(row.closed),
                 "sessionOpen": _text(row.opened), "sessionClose": _text(row.closed),

@@ -240,13 +240,18 @@ def no_overnight_positions_state(
             raise SessionPolicyError("SESSION_CUTOFF_INVALID", "force-close cutoff precedes this exchange session")
         due = moment >= force_close_cutoff
         outside = current is None or current != session
-        blocked = outside or moment >= no_entry_cutoff
-        code = "SESSION_LIQUIDATION_DUE" if due else "SESSION_ENTRY_CUTOFF" if blocked else "SESSION_ALLOWED"
+        paused = (current is not None and bool(current.matching_intervals)
+                  and not (timeframe == "1d" and moment == current.label)
+                  and not current.is_matching(moment))
+        blocked = outside or paused or moment >= no_entry_cutoff
+        code = ("SESSION_LIQUIDATION_DUE" if due else
+                "SESSION_MATCHING_PAUSED" if paused else
+                "SESSION_ENTRY_CUTOFF" if blocked else "SESSION_ALLOWED")
         return {
             "evaluated": True,
             "entryBlocked": blocked,
             "forceCloseDue": due,
-            "reason": "position must be flattened by its exchange session cutoff" if due else "new entries are blocked by the exchange session cutoff" if blocked else "inside the selected exchange session",
+            "reason": "position must be flattened by its exchange session cutoff" if due else "new entries are blocked during the scheduled matching pause" if paused else "new entries are blocked by the exchange session cutoff" if blocked else "inside the selected exchange session",
             "reasonCode": code,
             "metrics": {**metrics, "reasonCode": code},
         }
@@ -2289,4 +2294,5 @@ def recent_order_state_hit(
         "windowSeconds": window_seconds,
         "lastTimestamp": timestamp_iso(last_timestamp),
     }
+
 

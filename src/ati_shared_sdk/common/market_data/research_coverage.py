@@ -6,6 +6,7 @@ session consumers never import or bypass those Cloud-specific branches.
 from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Mapping
+from ati_shared_sdk.common.market_data.session_grid import session_bar_starts
 from ati_shared_sdk.common.historical_runtime.bar_coverage import (
     BAR_COVERAGE_SCHEMA_VERSION as BAR_COVERAGE_SCHEMA_VERSION,
     MAX_MISSING_BAR_RATIO as MAX_MISSING_BAR_RATIO,
@@ -43,10 +44,9 @@ def _eth_source_sessions(
     result = {}
     for row in canonical["sessions"]:
         opened, closed = _utc(row["sessionOpen"]), _utc(row["sessionClose"])
-        # A positive matching-time intersection need not contain a bar label.
-        # Only sessions with a label in the frozen window belong in its proof.
-        first = opened + max(0, -(-(lower - opened) // step)) * step
-        if first < min(closed, upper):
+        # Paused envelopes remain visible even when a window has zero labels.
+        if (session_bar_starts(row, step, start=lower, end=upper)
+                or (len(row.get("matchingIntervals", [])) > 1 and opened < upper and closed > lower)):
             result[row["date"]] = row
     return result
 
@@ -122,9 +122,11 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
         dates.add(label)
         previous_close = closed
         full_grid = ({query_start} if timeframe == "1d" else
-                     {opened + index * step for index in range(-(-(closed - opened) // step))})
+                     set(session_bar_starts(row, step)))
         expected = {stamp for stamp in full_grid if lower <= stamp < upper}
-        if not expected or len(expected) != counts["expectedBars"]:
+        paused_overlap = bool(eth_sessions is not None and len(row.get("matchingIntervals", [])) > 1
+                              and opened < upper and closed > lower)
+        if (not expected and not paused_overlap) or len(expected) != counts["expectedBars"]:
             raise ValueError("source expected bars do not match the requested session grid")
         ranges = row.get("missingBarRanges")
         if not isinstance(ranges, list):
@@ -137,6 +139,7 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
             range_start, range_end = _utc(item.get("startTime")), _utc(item.get("endTime"))
             candidates = {stamp for stamp in expected if range_start <= stamp < range_end}
             if (not candidates or min(candidates) != range_start
+                    or max(candidates) - min(candidates) != (len(candidates) - 1) * step
                     or range_end != min(max(candidates) + step, closed)
                     or (previous_end is not None and range_start <= previous_end)
                     or _count(item.get("missingBars"), "missingBars") != len(candidates)):
@@ -147,7 +150,7 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
             raise ValueError("source missing ranges do not reconcile with exact counts")
         checked.append(counts)
         clipped = {stamp for stamp in expected if start <= stamp < end}
-        if clipped:
+        if clipped or (paused_overlap and opened < end and closed > start):
             observed = clipped - missing
             selected.append({
                 "date": label, "startTime": _text(query_start), "endTime": _text(query_end),

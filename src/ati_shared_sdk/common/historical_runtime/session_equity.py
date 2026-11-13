@@ -14,6 +14,10 @@ import math
 from typing import Any, Mapping, Sequence
 
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
+from ati_shared_sdk.common.market_data.session_grid import (
+    canonical_matching_intervals, session_bar_starts, session_interval_manifest_fields,
+)
+MATCHING_INTERVAL_GRID_SCHEMA_VERSION = "session-matching-interval-grid.v1"
 from .cash_ledger import replay_cash_from_trade_pnls
 from .bar_coverage import (
     canonical_bar_coverage_policy, evaluate_bar_coverage, missing_bar_ranges,
@@ -42,7 +46,7 @@ def _text(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def eligible_session_manifest(rows: Any, start: Any, end: Any) -> list[dict[str, str]]:
+def eligible_session_manifest(rows: Any, start: Any, end: Any) -> list[dict[str, Any]]:
     """Validate the entire frozen calendar and select only wholly covered sessions.
 
     Query start/end are retained in the canonical manifest: daily bar labels may
@@ -78,9 +82,10 @@ def eligible_session_manifest(rows: Any, start: Any, end: Any) -> list[dict[str,
         if previous_close is not None and (opened < previous_close or label <= previous_date):
             raise ValueError("overlapping or unordered frozen session equity calendar rows")
         previous_close, previous_date = closed, label
+        interval_fields = session_interval_manifest_fields(row)
         if start <= query_start and closed <= end:
             result.append({"date": label, "startTime": _text(query_start), "endTime": _text(query_end),
-                           "sessionOpen": _text(opened), "sessionClose": _text(closed)})
+                           "sessionOpen": _text(opened), "sessionClose": _text(closed), **interval_fields})
     return result
 
 
@@ -181,6 +186,13 @@ class ResearchSessionEquity:
         self.opens = [_utc(row["sessionOpen"]) for row in self.manifest]
         self.closes = [_utc(row["sessionClose"]) for row in self.manifest]
         self.labels = {_utc(row["startTime"]): index for index, row in enumerate(self.manifest)}
+        self.intervals = [canonical_matching_intervals(row) for row in self.manifest]
+        self.has_matching_pauses = any(len(intervals) > 1 for intervals in self.intervals)
+        if self.timeframe != "1d":
+            # Validate the frozen interval grid before replay, without retaining
+            # all labels or manufacturing price bars for a scheduled pause.
+            for row in self.manifest:
+                session_bar_starts(row, self.step)
         self.observations: dict[int, dict[str, Any]] = {}
         self.bar_counts: dict[int, int] = {}
         self.observed_starts: dict[int, set[datetime]] = {}
@@ -206,6 +218,8 @@ class ResearchSessionEquity:
             raise ValueError("invalid bar interval for frozen session equity")
         index = bisect_right(self.opens, stamp) - 1
         eligible = index >= 0 and self.opens[index] <= stamp < end <= self.closes[index]
+        if eligible and not any(left <= stamp < end <= right for left, right in self.intervals[index]):
+            raise ValueError("off-grid bar interval crosses or occupies a frozen session matching pause")
         if self.coverage_policy is not None and not eligible:
             # Context may be outside RTH, but a malformed interval overlapping
             # an eligible session cannot disappear into that diagnostic bucket.
@@ -301,18 +315,19 @@ class ResearchSessionEquity:
                 if self.overnight_allowed:
                     self.observations[index].update(cash=cash, unrealizedPnl=equity - cash)
                 if self.coverage_policy is not None:
-                    expected_count = (1 if self.timeframe == "1d" else
-                                      math.ceil((self.closes[index] - self.opens[index]) / self.step))
+                    expected_grid = ((self.opens[index],) if self.timeframe == "1d" else
+                                     session_bar_starts(row, self.step))
+                    expected_count = len(expected_grid)
                     observed = self.observed_starts.pop(index)
                     evidence = {
                         **evaluate_bar_coverage(expected_bars=expected_count, observed_bars=len(observed)),
                         "sessionId": row["date"],
                         "missingBarRanges": missing_bar_ranges(
-                            (self.opens[index] + offset * self.step for offset in range(expected_count)),
-                            observed, step=self.step, session_close=self.closes[index]),
+                            expected_grid, observed, step=self.step, session_close=self.closes[index]),
                     }
                     validate_session_bar_coverage(evidence, session_open=self.opens[index],
-                        session_close=self.closes[index], timeframe=self.timeframe, observed_bars=len(observed))
+                        session_close=self.closes[index], timeframe=self.timeframe, observed_bars=len(observed),
+                        **({"matching_intervals": row["matchingIntervals"]} if "matchingIntervals" in row else {}))
                     self.session_coverage[index] = evidence
         self.previous_equity = equity
         if self.overnight_allowed:
@@ -355,7 +370,7 @@ class ResearchSessionEquity:
             raise ValueError("missing actual frozen session closing observation: " + ", ".join(missing[:5]))
         incomplete = [row["date"] for index, row in enumerate(self.manifest)
                       if self.bar_counts.get(index, 0) != (1 if self.timeframe == "1d" else
-                          math.ceil((self.closes[index] - self.opens[index]) / self.step))]
+                          len(session_bar_starts(row, self.step)))]
         if incomplete and self.coverage_policy is None and not self.observed_bar_days:
             raise ValueError("incomplete frozen session replay bars: " + ", ".join(incomplete[:5]))
         replay_coverage = None
@@ -416,6 +431,10 @@ class ResearchSessionEquity:
             "outsideSessionFirstObservationTime": _text(self.outside_first) if self.outside_first else None,
             "outsideSessionLastObservationTime": _text(self.outside_last) if self.outside_last else None,
         }
+        if self.has_matching_pauses:
+            contract["sessionGridSchemaVersion"] = MATCHING_INTERVAL_GRID_SCHEMA_VERSION
+            if replay_coverage is not None:
+                replay_coverage["sessionGridSchemaVersion"] = MATCHING_INTERVAL_GRID_SCHEMA_VERSION
         if self.observed_bar_days:
             contract.update(observationBasis=OBSERVATION_BASIS, timezone=self.accounting_timezone)
         if self.overnight_allowed:
@@ -424,5 +443,6 @@ class ResearchSessionEquity:
         if replay_coverage is not None:
             contract.update(coveragePolicy=dict(self.coverage_policy), replayBarCoverage=replay_coverage)
         return output, contract
+
 
 
