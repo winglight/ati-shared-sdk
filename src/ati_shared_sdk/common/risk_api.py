@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping, MutableMapping, Sequence, Literal
@@ -12,10 +13,13 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ati_shared_sdk.common.market_data.pricing import PriceNormalizer
 from ati_shared_sdk.common.service_client_retry import await_service_readiness, request_with_retry
+
 try:
     from ati_shared_sdk.app_logging.context import ContextRequestIdManager
 except Exception:  # pragma: no cover
     from ati_shared_sdk.app_logging.context import ContextRequestIdManager
+
+LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "GlobalRiskHaltDiagnosticsResponse",
@@ -1282,9 +1286,23 @@ class RiskServiceClient:
                 transport=self._transport,
             ) as probe:
                 response = await probe.get("/healthz")
-        except Exception:
+        except Exception as exc:
+            # Do not log exception text/URLs: transport errors can contain
+            # credentials or account-scoped query parameters. Keep enough
+            # evidence to distinguish a timeout from connection/startup failure.
+            LOGGER.warning(
+                "Risk readiness probe failed",
+                extra={"event": "risk.readiness.probe_failed",
+                       "reason": "transport_error" if isinstance(exc, httpx.RequestError) else "probe_error",
+                       "error_type": type(exc).__name__},
+            )
             return False
         if response.status_code >= 500:
+            LOGGER.warning(
+                "Risk readiness probe rejected by upstream",
+                extra={"event": "risk.readiness.probe_failed", "reason": "http_error",
+                       "status_code": response.status_code},
+            )
             return False
         try:
             payload = response.json()
@@ -1298,6 +1316,11 @@ class RiskServiceClient:
         if status in {"ok", "ready", "healthy", "up", "degraded"}:
             return True
         if status in {"down", "error", "unavailable", "failed", "critical"}:
+            LOGGER.warning(
+                "Risk readiness probe reported unavailable",
+                extra={"event": "risk.readiness.probe_failed", "reason": "unavailable_status",
+                       "health_status": status},
+            )
             return False
         return response.status_code < 500
 
@@ -1443,4 +1466,5 @@ class RiskServiceClient:
                 normalised_rules[str(key)] = entry
             result["rules"] = normalised_rules
         return result
+
 
