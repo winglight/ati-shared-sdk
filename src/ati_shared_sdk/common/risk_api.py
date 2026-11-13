@@ -582,6 +582,7 @@ class GlobalRiskStatusResponse(BaseModel):
     """Runtime status payload for global risk controls."""
 
     model_config = ConfigDict(extra="ignore")
+    haltRelease: Mapping[str, Any] | None = None
 
     riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
@@ -600,6 +601,7 @@ class GlobalRiskHaltClearResponse(BaseModel):
     """Response payload for clearing the global halt flag."""
 
     model_config = ConfigDict(extra="ignore")
+    haltRelease: Mapping[str, Any] | None = None
 
     riskIdentity: AccountRiskIdentityDiagnostics | None = None
     broker_account_id: str | None = None
@@ -664,6 +666,7 @@ class GlobalRiskHaltDiagnosticsResponse(BaseModel):
     """Diagnostics payload for global halt evaluation."""
 
     model_config = ConfigDict(extra="ignore")
+    haltRelease: Mapping[str, Any] | None = None
 
     riskIdentity: AccountRiskIdentityDiagnostics | None = None
     haltStateHash: str | None = None

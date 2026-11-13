@@ -6343,6 +6343,23 @@ class StrategyStudioWorkflowEngine:
             data["reason"] = "trend_guardrails degraded entry"
         else:
             data["reason"] = data.get("reason") or "trend_guardrails allowed entry"
+        contract = _preserve_vector_signal_contract(decision)
+        # The scalar decision and actionable rows must carry the same gate.
+        # Keep historical research rows intact: this evaluation describes only
+        # the current decision, and entry protection must never suppress exits.
+        current = _extract_runtime_signal_rows(decision)
+        actionable = []
+        for row in current:
+            if str(row.get("action") or row.get("side") or "").upper() in {"BUY", "SELL", "LONG", "SHORT", "OPEN", "ENTRY"}:
+                if result.decision == "block":
+                    continue
+                row = {**row, **{key: data[key] for key in (
+                    "preEntryRisk", "quantityMultiplier", "effectiveQuantity",
+                    "executionTarget", "maxSlippageTicks", "ttlSeconds",
+                ) if key in data}}
+            actionable.append(row)
+        contract.update(runtimeSignals=actionable, latestSignal=actionable[-1] if actionable else None)
+        data.update(contract)
         return {
             "type": "decision_result",
             "data": data,
@@ -6353,7 +6370,7 @@ class StrategyStudioWorkflowEngine:
                 "inputRuleTrace": input_trace,
             },
             "artifacts": {},
-            **_preserve_vector_signal_contract(decision),
+            **contract,
             "stats": {
                 "score": result.score,
                 "allow": 1 if result.decision == "allow" else 0,
