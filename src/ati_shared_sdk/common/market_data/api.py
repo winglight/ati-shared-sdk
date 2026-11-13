@@ -1670,6 +1670,13 @@ class MarketDataServiceClient:
         )
         return response if isinstance(response, Mapping) else {"status": "accepted"}
 
+    async def repair_history_cache_range(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Schedule bounded original-provider repairs; never restart a stream."""
+        response = await self._request("POST", "/market/history-cache/repair", json=dict(payload))
+        if not isinstance(response, Mapping):
+            raise MarketDataServiceResponseError(500, "Invalid history repair receipt")
+        return response
+
     async def list_history_cache_status(self) -> list[Mapping[str, Any]]:
         response = await self._request(
             "GET",
