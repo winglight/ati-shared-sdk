@@ -126,7 +126,7 @@
     "technicalOnly": true
   },
   "metricsSpec": {},
-  "name": "BBE73 full-source C0 SPY100 5m 2025 calendar technical baseline",
+  "name": "BBE73 calendar semantics fixture",
   "nodes": [
     {
       "config": {
@@ -728,5 +728,5 @@
     "stateful": true,
     "timezone": "America/New_York"
   },
-  "workflowId": "audit-branch_22dcb5d376894db8a93811a74b18e3e5"
+  "workflowId": "fixture-bbe73-calendar"
 }
