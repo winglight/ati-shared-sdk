@@ -843,7 +843,12 @@ class StudioMarketDataQueryClient:
         require_complete_coverage: bool = False, pin_source_identity: bool = True,
         end_exclusive: bool = True,
     ) -> dict[str, Any]:
-        """Verify registered scope and identities; full coverage stays in queued preparation."""
+        """Verify registered scope and identities; full coverage stays in queued preparation.
+
+        Source coverage origins are transported only from the server's observed
+        catalog metadata. Missing metadata remains None, never the query start.
+        Consumers requiring seed-origin proof must reject missing origins.
+        """
         query_session = await self._open_reference_session(
             datasets, start=start, end=end, adjustment_view=adjustment_view,
             require_complete_coverage=require_complete_coverage,
@@ -853,7 +858,7 @@ class StudioMarketDataQueryClient:
         try:
             return {field: query_session.get(field) for field in (
                 "sourceIdentityPinned", "endExclusive", "datasetProfiles",
-                "sourceDatasetVersions", "sourceManifestHashes",
+                "sourceDatasetVersions", "sourceManifestHashes", "sourceCoverageStartTimes",
             )}
         finally:
             await self._close_reference_session(query_session)
@@ -1528,3 +1533,4 @@ def _validate_source_bindings(session, datasets, bindings):
         if expected and ((session.get("datasetProfiles") or {}).get(key,{}).get("sourceVersionId") != expected
                          or session.get("sourceIdentityPinned") is not True or session.get("endExclusive") is not True):
             raise StudioMarketDataQueryError("Bound query source was not confirmed")
+

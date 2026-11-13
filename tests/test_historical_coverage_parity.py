@@ -55,8 +55,79 @@ def _strip_interval_coverage_extension(source):
         source = _replace_exact(source, old, new)
     return source
 
+def _strip_source_equity_extension(tree):
+    """Pin each BUG-718 delta before the legacy cash-body allowlist runs.
+
+    Do not exempt source methods, arbitrary keyword arguments, guard order,
+    exception paths or new accountancy constants from the frozen AST gate.
+    """
+    def replace_at(owner, index, exact, replacement=""):
+        wanted = ast.parse(exact).body
+        actual = owner.body[index:index + len(wanted)]
+        assert [ast.dump(n) for n in actual] == [ast.dump(n) for n in wanted]
+        owner.body[index:index + len(wanted)] = ast.parse(replacement).body
+
+    helper = next(n for n in tree.body
+                  if isinstance(n, ast.FunctionDef) and n.name == 'overnight_equity_allowed')
+    # Must come after the strategy-close prohibition and frozen hardLimits read.
+    replace_at(helper, 5, '''source = execution.get("sourceExecutionContract") if isinstance(execution, Mapping) else getattr(execution, "sourceExecutionContract", None)
+if source is not None:
+    from ati_shared_sdk.common.source_execution_contract import SourceExecutionContract
+    SourceExecutionContract.model_validate(source)
+    return (not (isinstance(limits, Mapping) and limits.get("overnightAllowed") is False)
+            and no_overnight_rule_params(effective_risk_spec) is None)
+''')
+    recorder = next(n for n in tree.body
+                    if isinstance(n, ast.ClassDef) and n.name == 'ResearchSessionEquity')
+    observe = next(n for n in recorder.body
+                   if isinstance(n, ast.FunctionDef) and n.name == 'observe_bar')
+    arg = ast.parse('def signature(*, source_open_entry_commission: float | None = None): pass').body[0].args
+    assert ast.dump(observe.args.kwonlyargs[-1]) == ast.dump(arg.kwonlyargs[0])
+    assert ast.dump(observe.args.kw_defaults[-1]) == ast.dump(arg.kw_defaults[0])
+    observe.args.kwonlyargs.pop()
+    observe.args.kw_defaults.pop()
+    # Trade validation must precede prepaid-fee adjustment; reconciliation follows.
+    replace_at(observe, 6, '''if source_open_entry_commission is not None:
+    paid = _number(source_open_entry_commission, 'source open entry commission')
+    if not self.overnight_allowed or paid < 0 or (not exposed_after and paid != 0):
+        raise ValueError('invalid source prepaid entry commission')
+    previous_paid = getattr(self, 'source_open_entry_commission', 0.0)
+    self.source_open_entry_commission = paid
+    self.realized_cash += previous_paid - paid
+    if self.opens[0] <= opened < closed <= self.closes[-1]:
+        self.realized_cash_by_session[bisect_left(self.closes, closed)] = self.realized_cash
+elif hasattr(self, 'source_open_entry_commission'):
+    raise ValueError('source entry commission policy removed')
+''')
+    finalize = next(n for n in recorder.body
+                    if isinstance(n, ast.FunctionDef) and n.name == 'finalize')
+    # Remove the tail first, preserving the exact pre-removal statement indexes.
+    replace_at(finalize, 21, '''if source_accounting:
+    contract.update(accountingBasis='source_cash_mtm_prepaid_entry_commission.v1',
+                    terminalFlat=not self.last_exposure,
+                    openEntryCommission=self.source_open_entry_commission)
+''')
+    replace_at(finalize, 6, '''source_accounting = hasattr(self, 'source_open_entry_commission')
+if (self.last_exposure and not source_accounting) or (not self.overnight_allowed and any(not row["flat"] for row in self.observations.values())):
+    raise ValueError("unsettled exposure at frozen session close")
+''', '''if self.last_exposure or (not self.overnight_allowed and any(not row["flat"] for row in self.observations.values())):
+    raise ValueError("unsettled exposure at frozen session close")
+''')
+    # Extra duplicate source policy/accounting statements cannot disappear inside
+    # the older broad cash-reconciliation body allowlist below.
+    forbidden = {'source_open_entry_commission', 'source_accounting',
+                 'SourceExecutionContract', 'sourceExecutionContract',
+                 'source_cash_mtm_prepaid_entry_commission.v1'}
+    for node in ast.walk(tree):
+        value = (node.id if isinstance(node, ast.Name) else
+                 node.attr if isinstance(node, ast.Attribute) else
+                 node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None)
+        assert value not in forbidden
+
+
 def _assert_session_equity_parity(source):
     current = ast.parse(_strip_interval_equity_extension(source))
+    _strip_source_equity_extension(current)
     expected = ast.parse(inspect.getsource(original_equity))
     # The main-branch strategy-session-close accounting guard predates interval
     # support. Pin its exact three statements rather than exempting this helper.
@@ -283,3 +354,48 @@ def test_sparse_observations_require_observed_policy_and_preserve_economics(obse
     assert "coveragePolicy" not in contract and "overnightAllowed" not in contract
     with pytest.raises(ValueError, match="does not reconcile with final economic PnL"):
         tracker.finalize(ending_equity=100001, trade_count=0)
+
+
+@pytest.mark.parametrize('old,new', [
+    ('sourceExecutionContract', 'unverifiedSourceExecutionContract'),
+    ('        SourceExecutionContract.model_validate(source)\n', ''),
+    ('limits.get("overnightAllowed") is False', 'limits.get("overnightAllowed") is True'),
+    ('source_open_entry_commission: float | None = None', 'source_open_entry_commission: float | None = 0.0'),
+    ('source_open_entry_commission: float | None = None', 'source_open_entry_commission: Any = None'),
+    ("paid = _number(source_open_entry_commission, 'source open entry commission')", 'paid = source_open_entry_commission'),
+    ('not self.overnight_allowed or paid < 0 or (not exposed_after and paid != 0)', 'paid < 0'),
+    ('previous_paid - paid', 'paid - previous_paid'),
+    ('self.opens[0] <= opened < closed <= self.closes[-1]', 'self.opens[0] < opened < closed <= self.closes[-1]'),
+    ("elif hasattr(self, 'source_open_entry_commission'):\n            raise ValueError('source entry commission policy removed')", ''),
+    ('(self.last_exposure and not source_accounting)', 'False'),
+    ("accountingBasis='source_cash_mtm_prepaid_entry_commission.v1'", "accountingBasis='source_cash_mtm_prepaid_entry_commission.v2'"),
+    ('terminalFlat=not self.last_exposure', 'terminalFlat=True'),
+    ('openEntryCommission=self.source_open_entry_commission', 'openEntryCommission=0.0'),
+])
+def test_source_equity_ast_gate_rejects_unapproved_source_mutations(old, new):
+    source = inspect.getsource(session_equity)
+    # Some field names intentionally occur in both Mapping/attribute lookup.
+    assert old in source
+    with pytest.raises(AssertionError):
+        _assert_session_equity_parity(source.replace(old, new))
+
+
+def test_source_equity_ast_gate_rejects_moving_fee_adjustment_before_trade_validation():
+    source = inspect.getsource(session_equity)
+    begin = source.index('        if source_open_entry_commission is not None:')
+    end = source.index('        if self.overnight_allowed:', begin)
+    adjustment = source[begin:end]
+    moved = source[:begin] + source[end:]
+    target = moved.index('        self._validate_trades(trades, index, opened=opened, closed=closed,')
+    moved = moved[:target] + adjustment + moved[target:]
+    with pytest.raises(AssertionError):
+        _assert_session_equity_parity(moved)
+
+
+def test_source_equity_ast_gate_rejects_additional_source_logic_inside_legacy_allowlist():
+    source = inspect.getsource(session_equity)
+    # This insertion would be silently erased if finalize were blanket exempted.
+    extra = '        if source_accounting:\n            self.source_open_entry_commission = 0.0\n'
+    changed = _replace_exact(source, '        return output, contract\n', extra + '        return output, contract\n')
+    with pytest.raises(AssertionError):
+        _assert_session_equity_parity(changed)

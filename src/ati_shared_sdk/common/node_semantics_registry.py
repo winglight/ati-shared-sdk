@@ -423,6 +423,9 @@ RISK_RULE_SEMANTICS: dict[str, RuleSemanticCoverage] = {
 
 
 EE_RULE_SEMANTICS: dict[str, RuleSemanticCoverage] = {
+    "source_execution.pine_atr_bracket.v1": RuleSemanticCoverage(
+        "source_execution.pine_atr_bracket.v1", "exit_engine", "workflow_node",
+        "exit.ee_rule", "src/common/source_execution_contract.py"),
     "hard_stop.fixed_points": RuleSemanticCoverage("hard_stop.fixed_points", "exit_engine", "workflow_node", "exit.ee_rule", "src/common/ee_engine.py"),
     "hard_stop.percent": RuleSemanticCoverage("hard_stop.percent", "exit_engine", "workflow_node", "exit.ee_rule", "src/common/ee_engine.py"),
     "hard_stop.atr_multiple": RuleSemanticCoverage("hard_stop.atr_multiple", "exit_engine", "workflow_node", "exit.ee_rule", "src/common/ee_engine.py"),
@@ -496,3 +499,4 @@ WORKFLOW_NODE_REPLAY_REQUIREMENTS.update({
 WORKFLOW_NODE_REPLAY_REQUIREMENTS["source.execution_feedback"] = frozenset({
     "scoped_applied_entry_feedback_next_bar",
 })
+

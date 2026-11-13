@@ -50,8 +50,15 @@ class DailyExecutionClockConfig(BaseModel):
     sourceVersionId: str = Field(min_length=1, max_length=256)
 
 
+from ati_shared_sdk.common.source_execution_contract import SourceExecutionContract, SourceExecutionHistoryBinding
+from ati_shared_sdk.common.source_scoring import SourceScoringContract
+
+
 class StudioBacktestExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
+    sourceExecutionContract: SourceExecutionContract | None = None
+    sourceExecutionHistoryBinding: SourceExecutionHistoryBinding | None = None
+    sourceScoringContract: SourceScoringContract | None = None
     dailyExecutionClock: DailyExecutionClockConfig | None = None
     researchObservedBarPolicy: ResearchObservedBarPolicy | None = None
     strategyEntryGeometry: StrategyEntryGeometry | None = None
@@ -65,7 +72,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
+        for key in ("sourceExecutionContract", "sourceExecutionHistoryBinding", "sourceScoringContract", "strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -104,6 +111,11 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.sourceExecutionContract is not None:
+            from .source_execution import require_execution
+            require_execution(self)
+        elif self.sourceExecutionHistoryBinding is not None or self.sourceScoringContract is not None:
+            raise ValueError("source_execution_history_without_contract")
         if self.strategySessionEntryLimit is not None:
             if self.fill_model.type != "next_bar_open" or self.entryCapacitySpec is not None:
                 raise ValueError("source session limit v1 requires single-position next_bar_open")

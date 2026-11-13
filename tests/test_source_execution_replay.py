@@ -1,0 +1,219 @@
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+import pickle
+import pytest
+from ati_shared_sdk.common.source_execution_contract import SourceExecutionContract, SourceExecutionHistoryBinding
+from ati_shared_sdk.common.historical_runtime.source_execution import SourceExecutionState, position_id
+from ati_shared_sdk.common.historical_runtime.models import HistoricalExecutionConfig
+from ati_shared_sdk.common.historical_runtime.state import _OpenPosition, _ReplaySession
+
+ORIGIN=datetime(2026,1,5,15,30,tzinfo=UTC)
+def contract():
+    from ati_shared_sdk.common.source_execution_contract import SOURCE_HASH, SOURCE_CODE_HASH
+    return SourceExecutionContract(sourceHash=SOURCE_HASH,sourceCodeHash=SOURCE_CODE_HASH,instrumentId='future.MNQ')
+def binding(c):
+    return SourceExecutionHistoryBinding(historyOrigin=ORIGIN,historySourceVersionId='verified-synthetic-v1',sourceManifestHash='1'*64,contractHash=c.contract_hash)
+def source():
+    c=contract();return SourceExecutionState(c,binding(c))
+def bar(i=0, **overrides):
+    return dict(timestamp=ORIGIN+timedelta(minutes=5*i),open=100.,high=101.,low=99.,close=100.,**{}) | overrides
+def position(side='LONG', price=100.):
+    return _OpenPosition('MNQ',side,1,ORIGIN,price)
+def ready():
+    s=source()
+    for i in range(14):
+        s.atr.update(bar(i)['timestamp'],101.,99.,100.)
+        s.signals.update(bar(i)['timestamp'],100.)
+    return s
+
+def test_legacy_checkpoint_and_model_remain_absent():
+    assert 'sourceExecutionContract' not in HistoricalExecutionConfig().model_dump()
+    state=_ReplaySession(10000.,2.,10000.)
+    assert 'sourceExecution' not in state.__getstate__()
+    assert 'source_execution' not in state.__getstate__()['state']
+    assert pickle.loads(pickle.dumps(state)).source_execution is None
+
+@pytest.mark.parametrize('field,value',[('initialCash',100000),('flattenAtEnd',True),('defaultQuantity',2),('commissionPerContract',0),('fillModel',{'type':'next_bar_open'}),('maxHoldingBars',1)])
+def test_task_defaults_cannot_replace_source(field,value):
+    c=contract()
+    args=dict(sourceExecutionContract=c,initialCash=10000,flattenAtEnd=False,defaultQuantity=1,
+        commissionModel='cash_per_contract',commissionPerContract=.5,slippageModel={'type':'fixed_ticks','ticks':0},fillModel={'type':'bar_close'})
+    HistoricalExecutionConfig(**args)
+    with pytest.raises(ValueError):HistoricalExecutionConfig(**(args|{field:value}))
+
+def test_checkpoint_atr_binding_and_bracket_tamper():
+    s=ready();snap=s.snapshot();assert SourceExecutionState.restore(snap,s.contract,s.binding).snapshot()==snap
+    snap['bindingHash']='0'*64
+    with pytest.raises(ValueError,match='checkpoint'):SourceExecutionState.restore(snap,s.contract,s.binding)
+
+def test_effective_bracket_ohlc_path_and_gap():
+    from ati_shared_sdk.common.source_execution_contract import project_atr_bracket
+    s=ready();p=position();s.bracket=project_atr_bracket(s.contract,side='long',average_price=100.,atr=2.,position_id=position_id(p),evaluated_at=bar(14)['timestamp'])
+    assert s.old_protection_fill(p,bar(14,open=96.,high=104.,low=95.))[:2]==(96.,'source_stop')
+    assert s.old_protection_fill(p,bar(14,open=101.,high=104.,low=97.))[:2]==(103.2,'source_target')
+    with pytest.raises(ValueError,match='ambiguous'):s.old_protection_fill(p,bar(14,open=100.,high=104.,low=96.))
+
+def test_no_post_fill_protection_and_no_wrong_side_transfer():
+    from ati_shared_sdk.common.source_execution_contract import project_atr_bracket
+    s=ready();p=position()
+    s.after_close(p,None);assert s.bracket is None
+    old=project_atr_bracket(s.contract,side='long',average_price=100.,atr=2.,position_id=position_id(p),evaluated_at=bar(14)['timestamp'])
+    s.after_close(position('SHORT'),old);assert s.bracket is None
+
+@pytest.mark.parametrize('scored',[False,True])
+@pytest.mark.parametrize('early_start',[False,True])
+@pytest.mark.parametrize('frozen',[False,True])
+@pytest.mark.parametrize('split',[False,True])
+def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored):
+    # Cash prepared ingress is only a synthetic fixture. Futures binding is
+    # installed at the actual native replay call; no production receipt claim.
+    from test_prepared_historical_replay import fixture, run
+    from ati_shared_sdk.common.historical_runtime import prepared, replay
+    from ati_shared_sdk.common.source_execution_contract import build_source_execution_ee_rule
+    c=contract();b=binding(c);args=fixture();states=[];trades=[]
+    prices=[100+i*.1 for i in range(25)]+[100,104,104.1]
+    rows=[bar(i,open=p,high=p+10,low=p-10,close=p,volume=100.,is_closed=True,symbol='MNQ',timeframe='5m') for i,p in enumerate(prices)]
+    async def capture(owner,run_id,workflow,market,ee,**kwargs):
+        owner.request.symbols=['MNQ'];owner.request.start_time=ORIGIN-timedelta(hours=12) if early_start else ORIGIN;owner.request.end_time=rows[-1]['timestamp']+timedelta(minutes=5)
+        owner.request.execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
+            initialCash=10000,defaultQuantity=1,commissionModel='cash_per_contract',commissionPerContract=.5,
+            fillModel={'type':'bar_close'},slippageModel={'type':'fixed_ticks','ticks':0},flattenAtEnd=False)
+        if scored:
+            from ati_shared_sdk.common.source_scoring import SourceScoringContract
+            owner.request.execution.sourceScoringContract=SourceScoringContract(
+                historyBindingHash=b.binding_hash,frozenAuthorizationHash='b'*64,
+                authorizedReadStart=ORIGIN,authorizedReadEndExclusive=owner.request.end_time,
+                historyOrigin=ORIGIN,scoreStart=rows[26]['timestamp'],scoreEndExclusive=owner.request.end_time)
+        if frozen:
+            owner.request.execution.researchSessionWindows=[dict(date='2026-01-05',startTime=ORIGIN.isoformat(),
+                endTime=owner.request.end_time.isoformat(),sessionOpen=ORIGIN.isoformat(),sessionClose=owner.request.end_time.isoformat())]
+        owner._point_value=lambda symbol:2
+        owner._effective_risk_spec=lambda *a:{'rules':{}}
+        workflow.metadata={'sourceExecutionContract':c.model_dump(mode='json'),'sourceExecutionContractHash':c.contract_hash}
+        workflow.runtime_specs.ee_spec={'rules':[build_source_execution_ee_rule(c)]}
+        from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+        ee=ExitEngineSpec(strategyEESpec={'layers':{'state':[dict(ruleId='source-pine-atr-bracket',
+            layer='state',type='sourceExecution',enabled=True,params=build_source_execution_ee_rule(c)['triggerParams'])]}})
+
+        market.primary_bars=rows
+        market.source_execution_history_receipt=dict(schemaVersion='source-execution-history-receipt.v1',
+            historyOrigin=ORIGIN.isoformat(),historySourceVersionId=b.historySourceVersionId,sourceManifestHash=b.sourceManifestHash,symbol='MNQ',timeframe='5m')
+        # If generic graph/cached signals are consulted, the test fails.
+        owner._try_compute_fast_signals=lambda *a,**k: (_ for _ in ()).throw(AssertionError('generic graph used'))
+        if split:
+            left=SimpleNamespace(**vars(market));left.primary_bars=rows[:26]
+            state=await replay.replay_history_batch(owner,run_id,workflow,left,ee,**(kwargs|{'final_chunk':False}))
+            assert state.position.side=='SHORT' and state.source_execution.bracket is None
+            assert state.cash==9999.5
+            state=pickle.loads(pickle.dumps(state))
+            right=SimpleNamespace(**vars(market));right.primary_bars=rows[26:]
+            state=await replay.replay_history_batch(owner,run_id,workflow,right,ee,state,**kwargs)
+        else:
+            state=await replay.replay_history_batch(owner,run_id,workflow,market,ee,**kwargs)
+        assert state.source_execution.accounting['cash']==9990.5
+        states.append(state);trades.extend(owner._state(run_id).trades);return state
+    monkeypatch.setattr(prepared,'replay_history_batch',capture)
+    with pytest.raises(ValueError,match='source_execution_conflicting_policy' if frozen else 'daily_report_position_not_flat'):
+        run(args)
+    if frozen:
+        assert states==[] and trades==[]
+        return
+    assert states[0].position.side=='LONG' and states[0].position.quantity==1
+    assert states[0].cash==9990.5 # short loss 8 + closed roundtrip1 + new entry0.5
+    assert len(trades)==1 and trades[0].pnl==-9
+    assert states[0].source_execution.bracket is not None
+    assert states[0].source_execution.bracket.position_id==position_id(states[0].position)
+    if scored:
+        score=states[0].source_execution.scoring.report()
+        assert score['baseline']['equity']==9991.5
+        assert score['netPnl']==pytest.approx(-.8)
+        assert score['closedTradeAttributions'][0]['lifecyclePnl']==-9
+        assert score['closedTradeAttributions'][0]['windowPnl']==-.5
+        from ati_shared_sdk.common.historical_runtime.source_execution import SourceExecutionState
+        saved=states[0].source_execution.snapshot()
+        wrong=__import__('copy').deepcopy(saved)
+        wrong['scoring']['ending']['cash']+=1
+        with pytest.raises(ValueError,match='source_scoring_checkpoint_accounting_mismatch'):
+            SourceExecutionState.restore(wrong,c,b,states[0].source_execution.scoring.contract)
+
+
+@pytest.mark.parametrize('side',['LONG','SHORT'])
+def test_current_atr_replaces_both_sides_wider_and_narrower(side):
+    s=ready();p=position(side)
+    _,first=s.evaluate_close(p,None,bar(14),bar(15)['timestamp'])
+    _,wide=s.evaluate_close(p,None,bar(15,high=110.,low=90.),bar(16)['timestamp'])
+    _,tight=s.evaluate_close(p,None,bar(16,high=100.1,low=99.9),bar(17)['timestamp'])
+    assert abs(wide.stop_price-100)>abs(first.stop_price-100)
+    assert abs(wide.target_price-100)>abs(first.target_price-100)
+    assert abs(tight.stop_price-100)<abs(wide.stop_price-100)
+    assert abs(tight.target_price-100)<abs(wide.target_price-100)
+    s.after_close(p,tight)
+    assert s.bracket==tight
+
+
+def test_unproved_marketable_close_queue_is_not_guessed():
+    s=ready()
+    with pytest.raises(ValueError,match='marketable_close_queue'):
+        s.evaluate_close(position(),None,bar(14,open=100.,high=120.,close=120.),bar(15)['timestamp'])
+
+
+def test_history_prefix_is_not_replaced_by_score_window():
+    from ati_shared_sdk.common.historical_runtime.warmup import ExecutionBars
+    s=source()
+    with pytest.raises(ValueError,match='origin_missing'):s.seed([bar(3)],bar(3)['timestamp'])
+    s.seed(ExecutionBars([bar(14)],history_context=[bar(i) for i in range(15)]),bar(14)['timestamp'])
+    assert s.atr.last_timestamp==bar(13)['timestamp']==s.signals.last_timestamp
+    assert s.signals.count==14
+
+@pytest.mark.parametrize('field,value',[('sourceManifestHash','2'*64),('historySourceVersionId','other'),('historyOrigin','2025-01-01T00:00:00Z'),('symbol','NQ'),('timeframe','1m')])
+def test_actual_receipt_cannot_be_replaced_by_request_claim(field,value):
+    from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
+    c=contract();b=binding(c)
+    execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
+        initialCash=10000,flattenAtEnd=False,commissionModel='cash_per_contract',commissionPerContract=.5,fillModel={'type':'bar_close'})
+    receipt=dict(schemaVersion='source-execution-history-receipt.v1',historyOrigin=ORIGIN.isoformat(),historySourceVersionId=b.historySourceVersionId,sourceManifestHash=b.sourceManifestHash,symbol='MNQ',timeframe='5m')
+    request=SimpleNamespace(execution=execution,symbols=['MNQ'],timeframe='5m')
+    with pytest.raises(ValueError,match='actual_history_receipt'):
+        bind_source_execution(_ReplaySession(10000,2,10000),SimpleNamespace(),request,[bar()],{},None,receipt=receipt|{field:value})
+
+
+def test_indicator_only_prefix_cannot_create_flat_start_for_source():
+    from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
+    c=contract();b=binding(c)
+    execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
+        initialCash=10000,flattenAtEnd=False,commissionModel='cash_per_contract',commissionPerContract=.5,fillModel={'type':'bar_close'})
+    receipt=dict(schemaVersion='source-execution-history-receipt.v1',historyOrigin=ORIGIN.isoformat(),historySourceVersionId=b.historySourceVersionId,sourceManifestHash=b.sourceManifestHash,symbol='MNQ',timeframe='5m')
+    request=SimpleNamespace(execution=execution,symbols=['MNQ'],timeframe='5m',start_time=bar(14)['timestamp'])
+    with pytest.raises(ValueError,match='requires_origin_start'):
+        bind_source_execution(_ReplaySession(10000,2,10000),SimpleNamespace(),request,[bar(14)],{},None,receipt=receipt)
+
+
+def test_source_marker_without_contract_cannot_succeed_as_empty_graph():
+    from ati_shared_sdk.common.source_execution_contract import build_source_execution_ee_rule
+    from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
+    workflow=SimpleNamespace(runtime_specs=SimpleNamespace(ee_spec={'rules':[build_source_execution_ee_rule(contract())]}))
+    with pytest.raises(ValueError,match='owner_required'):
+        bind_source_execution(_ReplaySession(10000,2,10000),workflow,SimpleNamespace(execution=HistoricalExecutionConfig()),[],{},None)
+
+@pytest.mark.parametrize('override',['legacy','disabled','other_hash','additional'])
+def test_effective_ee_override_is_not_silently_discarded(override):
+    from ati_shared_sdk.common.source_execution_contract import build_source_execution_ee_rule
+    from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
+    from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
+    c=contract();b=binding(c);rule=build_source_execution_ee_rule(c)
+    execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
+        initialCash=10000,flattenAtEnd=False,commissionModel='cash_per_contract',commissionPerContract=.5,fillModel={'type':'bar_close'})
+    request=SimpleNamespace(execution=execution,symbols=['MNQ'],timeframe='5m',start_time=ORIGIN,end_time=bar(1)['timestamp'])
+    workflow=SimpleNamespace(metadata={'sourceExecutionContract':c.model_dump(mode='json'),'sourceExecutionContractHash':c.contract_hash},
+        runtime_specs=SimpleNamespace(ee_spec={'rules':[rule]}))
+    receipt=dict(schemaVersion='source-execution-history-receipt.v1',historyOrigin=ORIGIN.isoformat(),historySourceVersionId=b.historySourceVersionId,sourceManifestHash=b.sourceManifestHash,symbol='MNQ',timeframe='5m')
+    effective=dict(ruleId=rule['ruleId'],layer='state',type='sourceExecution',enabled=True,params=deepcopy(rule['triggerParams']))
+    rows=[effective]
+    if override=='legacy':effective.update(type='reverseSignal',params={'policy':'close_immediately'})
+    if override=='disabled':effective['enabled']=False
+    if override=='other_hash':effective['params']['contractHash']='0'*64
+    if override=='additional':rows.append(dict(ruleId='other',layer='state',type='reverseSignal',enabled=True,params={'policy':'close_immediately'}))
+    ee=ExitEngineSpec(strategyEESpec={'layers':{'state':rows}})
+    with pytest.raises(ValueError,match='compiled_ee_marker'):
+        bind_source_execution(_ReplaySession(10000,2,10000),workflow,request,[bar()],{},ee,receipt=receipt)

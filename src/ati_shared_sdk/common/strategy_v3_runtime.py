@@ -15,6 +15,7 @@ from .spec_layering import StrategyRiskOverlayV3, StrategyExitLifecycleV3
 
 
 _EE_TYPES_BY_SEMANTIC = {
+    "source_execution.pine_atr_bracket.v1": "sourceExecution",
     "hard_stop.fixed_points": "hardStop",
     "hard_stop.percent": "hardStop",
     "hard_stop.atr_multiple": "hardStop",
@@ -302,3 +303,4 @@ def strategy_v3_from_effective_runtime(risk, exits, *, timeframe):
     compile_strategy_v3_risk(result['riskSpec'])
     compile_strategy_v3_exit(result['eeSpec'],timeframe=timeframe)
     return result
+

@@ -894,6 +894,16 @@ async def replay_history_batch(
         cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
         position, pending_order = session.position, session.pending_order
         pending_exit_order = session.pending_exit_order
+    from .source_execution import bind_source_execution
+    source_execution = bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec,
+        receipt=getattr(market_data, 'source_execution_history_receipt', None))
+    if source_execution is not None:
+        if pending_order is not None or pending_exit_order is not None:
+            raise ValueError('source_execution_unexpected_pending')
+        # A dedicated source marker is consumed by this owner, not legacy EE.
+        ee_spec = None
+        if source_execution.accounting is not None:
+            state.source_execution_accounting = dict(source_execution.accounting)
     source_session_policy = getattr(request.execution, "strategySessionEntryLimit", None)
     if source_session_policy is not None:
         if request.execution.fill_model.type != "next_bar_open" or request.execution.entryCapacitySpec is not None:
@@ -912,10 +922,11 @@ async def replay_history_batch(
         raise ValueError("source_session_entry_policy_removed")
     if daily_clock is not None and session.processed_bars and session.daily_clock_previous is None:
         raise ValueError("daily_clock_continuation_evidence_missing")
-    bind_execution_feedback(
-        session, workflow, request, run_id,
-        runtime_mode=getattr(self, "_historical_execution_mode", "backtest"),
-    )
+    if source_execution is None:
+        bind_execution_feedback(
+            session, workflow, request, run_id,
+            runtime_mode=getattr(self, "_historical_execution_mode", "backtest"),
+        )
     from .portfolio import bind_entry_capacity
     capacity = bind_entry_capacity(session, workflow, request, run_id)
     ee_atr_values = self._estimate_atr_series(bars, ee_spec) if ee_spec is not None else None
@@ -931,7 +942,7 @@ async def replay_history_batch(
     from .causal_entry_observation import begin_native_causal_batch
     begin_native_causal_batch(session, len(bars))
     workflow_config = getattr(workflow, "workflow_config", None)
-    stateful_bar_evaluation = getattr(workflow_config, "evaluation_mode", None) == "stateful_bar"
+    stateful_bar_evaluation = source_execution is None and getattr(workflow_config, "evaluation_mode", None) == "stateful_bar"
     if stateful_bar_evaluation:
         session.stateful_workflow = await self._prepare_stateful_workflow_replay(
             workflow,
@@ -962,7 +973,9 @@ async def replay_history_batch(
     causal_signal_computed = False
     shadow_capture_enabled = request.unified_runtime_shadow is not None
     signals: list[Mapping[str, Any] | None] | None = None
-    if stateful_bar_evaluation:
+    if source_execution is not None:
+        signals = [None] * len(bars)
+    elif stateful_bar_evaluation:
         await self._append_log(
             run_id,
             "info",
@@ -1146,6 +1159,10 @@ async def replay_history_batch(
         source_bar = bar
         if daily_clock is not None:
             bar, session.daily_clock_previous = daily_clock.view(source_bar, session.daily_clock_previous)
+        if source_execution is not None and source_execution.scoring is not None:
+            source_execution.scoring.before_bar(
+                opened=bar['timestamp'], closed=self._bar_close_timestamp(bar, request.timeframe),
+                cash=cash, mark=float(bar['open']), position=position, point_value=point_value)
         exposed_before = position is not None
         trade_count_before = len(state.trades)
         current_time = bar["timestamp"]
@@ -1165,6 +1182,16 @@ async def replay_history_batch(
             session_policy=session_policy, market_close_rule=market_close_rule,
             observer=observer, entry_day_timezone=entry_day_timezone, risk_spec=risk_spec,
         )
+        if source_execution is not None:
+            fill = source_execution.old_protection_fill(position, bar)
+            if fill is not None:
+                price, reason, at = fill
+                position, cash = self._close_position(state=state, position=position, bar=bar,
+                    price=price, cash=cash, point_value=point_value, reason=reason, ee_rule_id="source-pine-atr-bracket",
+                    exit_time=at or self._bar_close_timestamp(bar, request.timeframe))
+                source_execution.bracket = None
+            if position is not None:
+                self._update_excursion(position, float(bar['close']))
         if daily_clock is not None:
             current_time = bar["end"]
         if stateful_bar_evaluation:
@@ -1204,9 +1231,15 @@ async def replay_history_batch(
             raise ValueError(
                 "Workflow did not produce vectorized signal rows for the requested backtest."
             )
-        if getattr(self, "_step_signal_provider", None) is not None:
+        if source_execution is None and getattr(self, "_step_signal_provider", None) is not None:
             raw_signal = self._step_signal_provider(dict(source_bar),
                 self._step_snapshot(bar, position, cash, point_value, session, pending_order))
+        source_projected = None
+        if source_execution is not None:
+            raw_signal, source_projected = source_execution.evaluate_close(
+                position, None, bar, self._bar_close_timestamp(bar, request.timeframe))
+        source_signal_identity = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
+                                  if source_execution is not None and raw_signal is not None else None)
         raw_signal = bind_daily_signal(raw_signal, bar)
         if isinstance(raw_signal, Mapping):
             state.emitted_signal_count += 1
@@ -1226,6 +1259,11 @@ async def replay_history_batch(
             raw_signal = observer.source_batch(raw_signal, bar, session.processed_bars + index,
                                                position=position, pending=pending_order)
         raw_signal = trace_signal_batch(raw_signal, bar, session.processed_bars + index)
+        if source_execution is not None:
+            actual = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
+                      if raw_signal is not None else None)
+            if actual != source_signal_identity:
+                raise ValueError('source_execution_signal_owner_mutated')
         signal = self._select_backtest_signal(raw_signal, position=position)
         # Capture admission against the position observed by this source batch.
         # A protective/account exit later in this bar cannot turn a previously
@@ -1238,6 +1276,9 @@ async def replay_history_batch(
             and str(signal.get("intent") or signal.get("action") or "").upper() == "REVERSE"
             else []
         )
+        if source_execution is not None:
+            signal = raw_signal
+            entry_candidates = [raw_signal] if raw_signal is not None else []
         # A newly filled bar-close reference target has no exposure to the
         # preceding bar range. Account risk sees only the observable close.
         account_risk_bar = bar
@@ -1335,15 +1376,22 @@ async def replay_history_batch(
                 pending_exit_order = None
                 if state.trades and intrabar_account_risk_trigger is not None:
                     state.trades[-1].risk_trigger = dict(intrabar_account_risk_trigger)
-        position, cash, pending_order, pending_exit_order, signal = _advance_lot_exits(
-            self, state=state, request=request, session=session, position=position,
-            pending_order=pending_order, pending_exit_order=pending_exit_order,
-            bar=bar, index=index, cash=cash, point_value=point_value,
-            signal=signal, raw_signal=raw_signal, ee_spec=ee_spec,
-            ee_atr_values=ee_atr_values, session_policy=session_policy,
-            market_close_rule=market_close_rule, risk_spec=risk_spec,
-            order_spec=order_spec, observer=observer, current_time=current_time,
-        )
+        if source_execution is None:
+            position, cash, pending_order, pending_exit_order, signal = _advance_lot_exits(
+                self, state=state, request=request, session=session, position=position,
+                pending_order=pending_order, pending_exit_order=pending_exit_order,
+                bar=bar, index=index, cash=cash, point_value=point_value,
+                signal=signal, raw_signal=raw_signal, ee_spec=ee_spec,
+                ee_atr_values=ee_atr_values, session_policy=session_policy,
+                market_close_rule=market_close_rule, risk_spec=risk_spec,
+                order_spec=order_spec, observer=observer, current_time=current_time,
+            )
+        elif signal is not None and position is not None:
+            # The source submits an opposite qty=1 entry: close the old lot,
+            # then open one unit at the same closing tick, without recalculation.
+            position, cash = self._close_position(state=state, position=position, bar=bar,
+                price=float(bar['close']), cash=cash, point_value=point_value,
+                reason='source_reverse', ee_rule_id='source-pine-entry-reversal', exit_time=self._bar_close_timestamp(bar, request.timeframe))
         account_rules_allow_entry = session.account_rule_state is None or (
             not session.account_rule_state.hard_breach
             and not session.account_rule_state.session_locked
@@ -1361,6 +1409,12 @@ async def replay_history_batch(
             )
             if filled_risk_bar is not None:
                 account_risk_bar = filled_risk_bar
+        if source_execution is not None:
+            if position is not None and not position.entry_order.get('sourceEntryCommissionPaid'):
+                fee = source_execution.contract.commissionPerContract * position.quantity
+                cash -= fee
+                position.entry_order['sourceEntryCommissionPaid'] = fee
+            source_execution.after_close(position, source_projected)
         equity = cash
         risk_equity = cash
         if position is not None:
@@ -1372,6 +1426,26 @@ async def replay_history_batch(
                 point_value=point_value,
                 bar=account_risk_bar,
             )
+        if source_execution is not None:
+            state.source_execution_accounting = {
+                'schemaVersion':'source-execution-accounting.v1',
+                'contractHash':source_execution.contract.contract_hash,
+                'bindingHash':source_execution.binding.binding_hash,
+                'lastTimestamp':self._bar_close_timestamp(bar, request.timeframe).isoformat(),
+                'cash':cash, 'equity':equity,
+                'openEntryCommission':position.entry_order['sourceEntryCommissionPaid'] if position else 0.0,
+                'positionQuantity':position.quantity if position else 0.0,
+                'positionSide':position.side if position else None,
+                'entryPrice':position.entry_price if position else None,
+                'pointValue':point_value, 'lastMark':float(bar['close']),
+            }
+            source_execution.accounting = dict(state.source_execution_accounting)
+            if source_execution.scoring is not None:
+                source_execution.scoring.after_bar(
+                    closed=self._bar_close_timestamp(bar, request.timeframe), cash=cash, equity=equity,mark=float(bar['close']),
+                    trades=state.trades[trade_count_before:],
+                    new_entry_commission=(position.entry_order['sourceEntryCommissionPaid']
+                        if position is not None and position.entry_time==self._bar_close_timestamp(bar,request.timeframe) else 0.0))
         state.account_equity_path.append(
             {"timestamp": current_time.isoformat(), "equity": risk_equity}
         )
@@ -1471,6 +1545,8 @@ async def replay_history_batch(
                 exposed_before=exposed_before,
                 exposed_after=position is not None,
                 trades=state.trades[trade_count_before:],
+                **({"source_open_entry_commission": position.entry_order["sourceEntryCommissionPaid"] if position else 0.0}
+                   if source_execution is not None else {}),
             )
         if getattr(state, "data_day_equity", None) is not None:
             state.data_day_equity.observe_bar(bar, equity=equity,
@@ -1567,6 +1643,8 @@ async def replay_history_batch(
     if bars:
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
     session.processed_bars += len(bars)
+    if source_execution is not None and source_execution.scoring is not None:
+        state.source_scoring_checkpoint=source_execution.scoring.snapshot()
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
 
