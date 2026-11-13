@@ -92,6 +92,7 @@ class SourceScoreLedger:
         self.equity_curve=[]
         self.drawdown_curve=[]
         self.window_commission=0.0
+        self.activity_counts={'signals':0,'entrySignals':0,'filledOrders':0}
 
     def before_bar(self,*,opened,closed,cash,mark,position,point_value):
         opened,closed=instant(opened),instant(closed)
@@ -129,7 +130,8 @@ class SourceScoreLedger:
         self.pending_close=closed
         return c.scoreStart <= opened and closed <= c.scoreEndExclusive
 
-    def after_bar(self,*,closed,cash,equity,trades,new_entry_commission=0.0,mark=None):
+    def after_bar(self,*,closed,cash,equity,trades,new_entry_commission=0.0,mark=None,
+                  emitted_signals=None,entry_signals=None,filled_orders=None):
         closed=instant(closed);cash=finite(cash);equity=finite(equity)
         if self.pending_open is None or closed!=self.pending_close:
             raise ValueError('source_scoring_missing_open_observation')
@@ -143,6 +145,12 @@ class SourceScoreLedger:
         if opened < self.contract.scoreStart:return
         if self.baseline is None or closed>self.contract.scoreEndExclusive:
             raise ValueError('source_scoring_invalid_close')
+        observed={'signals':emitted_signals,'entrySignals':entry_signals,'filledOrders':filled_orders}
+        for name,value in observed.items():
+            if value is not None and (type(value) is not int or value<0):
+                raise ValueError('source_scoring_activity_count_invalid')
+            prior=self.activity_counts[name]
+            self.activity_counts[name]=prior+value if prior is not None and value is not None else None
         self.window_commission+=finite(new_entry_commission)
         for trade in trades:
             pnl=finite(trade.pnl)
@@ -203,7 +211,7 @@ class SourceScoreLedger:
                 **({'sourceSessionEvidence':self.calendar.report()} if self.calendar is not None else {}),
                 'return':pnl/baseline['equity'] if baseline['equity']>0 else None,
                 'maxDrawdown':self.max_drawdown,'maxDrawdownPct':self.max_drawdown_pct,
-                'scoredBars':self.scored_bars,'closedTradeAttributions':[dict(t) for t in self.closed_attributions],
+                'activityCounts':dict(self.activity_counts),'scoredBars':self.scored_bars,'closedTradeAttributions':[dict(t) for t in self.closed_attributions],
                 'openCarry':dict(self.carry) if self.carry else None,
                 'lifecycleTradeRecordsUnchanged':True,'windowCommission':self.window_commission,
                 'dataDayEquity':[dict(v) for v in self.days.values()],
@@ -223,6 +231,7 @@ class SourceScoreLedger:
                  'scoredBars':self.scored_bars,'carry':self.carry,'closedAttributions':self.closed_attributions,
                  'days':self.days,'equityCurve':self.equity_curve,'drawdownCurve':self.drawdown_curve,
                  'windowCommission':self.window_commission,'lastAccounting':self.last_accounting,
+                 'activityCounts':dict(self.activity_counts),
                  'calendar':self.calendar.snapshot() if self.calendar is not None else None}
         # JSON round-trip returns a detached transport-safe object.
         return json.loads(json.dumps(payload,allow_nan=False))
@@ -230,6 +239,9 @@ class SourceScoreLedger:
     @classmethod
     def restore(cls,payload,contract,*,calendar=None,history_binding=None):
         result=cls(contract,calendar=calendar,history_binding=history_binding)
+        if isinstance(payload,dict) and 'activityCounts' not in payload:
+            payload={**payload,'activityCounts':{key:(0 if payload.get('scoredBars')==0 else None)
+                for key in ('signals','entrySignals','filledOrders')}}
         expected=set(result.snapshot())
         if (not isinstance(payload,dict) or set(payload)!=expected
                 or payload['schemaVersion']!='source-score-state.v1'
@@ -316,6 +328,22 @@ class SourceScoreLedger:
                 result.calendar.assert_closed_gap(observed,result.contract.scoreStart)
         elif p['calendar'] is not None or p['lastAccounting'] is not None:
             raise ValueError('source_scoring_unexpected_calendar_checkpoint')
+        counts=p['activityCounts']
+        if (not isinstance(counts,dict) or set(counts)!={'signals','entrySignals','filledOrders'}
+                or any(v is not None and (type(v) is not int or v<0) for v in counts.values())
+                or (counts['signals'] is not None and counts['entrySignals'] is not None
+                    and counts['entrySignals']>counts['signals'])):
+            raise ValueError('source_scoring_checkpoint_activity')
+        # Exact source v1 has a fixed .5 fee for each filled side, all
+        # emitted source intents are market entries, and no rejected/pending
+        # entry path. Verify observed counters, never synthesize missing ones.
+        fills=finite(p['windowCommission'])/.5
+        entries=fills-len(p['closedAttributions'])
+        expected_counts={'filledOrders':fills,'entrySignals':entries,'signals':entries}
+        if (fills!=int(fills) or entries<0 or any(value is not None and value!=expected_counts[key]
+                for key,value in counts.items())):
+            raise ValueError('source_scoring_checkpoint_activity_accounting')
+        result.activity_counts=dict(counts)
         result.days=p['days'];result.equity_curve=p['equityCurve'];result.drawdown_curve=p['drawdownCurve']
         result.window_commission=p['windowCommission']
         result.baseline=p['baseline'];result.ending=p['ending']
