@@ -49,6 +49,13 @@ def require_execution(execution):
     if getattr(execution, 'hardLimits', None) or getattr(execution, 'intradayFlatPolicy', None):
         raise ValueError('source_execution_conflicting_task_limits')
     scoring=getattr(execution, 'sourceScoringContract', None)
+    selection=getattr(execution,'sourceSelectionBinding',None)
+    if selection is not None:
+        from ati_shared_sdk.common.source_selection_binding import SourceSelectionBinding
+        SourceSelectionBinding.model_validate(selection)
+        if scoring is None:
+            raise ValueError('source_selection_requires_scoring_contract')
+
     if scoring is not None:
         from ati_shared_sdk.common.source_scoring import SourceScoringContract
         scoring=SourceScoringContract.model_validate(scoring)

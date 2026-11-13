@@ -1165,6 +1165,7 @@ async def replay_history_batch(
                 cash=cash, mark=float(bar['open']), position=position, point_value=point_value)
         exposed_before = position is not None
         trade_count_before = len(state.trades)
+        emitted_signal_count_before=state.emitted_signal_count
         current_time = bar["timestamp"]
         if session.execution_feedback is not None:
             # Freeze before pending fills: a fill on B is first visible on B+1.
@@ -1444,6 +1445,10 @@ async def replay_history_batch(
                 source_execution.scoring.after_bar(
                     closed=self._bar_close_timestamp(bar, request.timeframe), cash=cash, equity=equity,mark=float(bar['close']),
                     trades=state.trades[trade_count_before:],
+                    emitted_signals=state.emitted_signal_count-emitted_signal_count_before,
+                    entry_signals=int(source_signal_identity is not None),
+                    filled_orders=len(state.trades)-trade_count_before+int(position is not None and
+                        position.entry_time==self._bar_close_timestamp(bar,request.timeframe)),
                     new_entry_commission=(position.entry_order['sourceEntryCommissionPaid']
                         if position is not None and position.entry_time==self._bar_close_timestamp(bar,request.timeframe) else 0.0))
         state.account_equity_path.append(

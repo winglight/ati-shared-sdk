@@ -126,12 +126,20 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
     assert states[0].source_execution.bracket.position_id==position_id(states[0].position)
     if scored:
         score=states[0].source_execution.scoring.report()
+        # The short entry was in the prefix; only the scored long reversal's
+        # entry intent and its two actual fills belong to window activity.
+        assert score['activityCounts']=={'signals':1,'entrySignals':1,'filledOrders':2}
         assert score['baseline']['equity']==9991.5
         assert score['netPnl']==pytest.approx(-.8)
         assert score['closedTradeAttributions'][0]['lifecyclePnl']==-9
         assert score['closedTradeAttributions'][0]['windowPnl']==-.5
         from ati_shared_sdk.common.historical_runtime.source_execution import SourceExecutionState
         saved=states[0].source_execution.snapshot()
+        for key in ('signals','entrySignals','filledOrders'):
+            damaged=deepcopy(saved)
+            damaged['scoring']['activityCounts'][key]+=1
+            with pytest.raises(ValueError,match='activity'):
+                SourceExecutionState.restore(damaged,c,b,states[0].source_execution.scoring.contract)
         wrong=__import__('copy').deepcopy(saved)
         wrong['scoring']['ending']['cash']+=1
         with pytest.raises(ValueError,match='source_scoring_checkpoint_accounting_mismatch'):
