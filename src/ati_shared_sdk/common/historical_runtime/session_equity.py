@@ -123,6 +123,12 @@ def overnight_equity_allowed(execution: Any, effective_risk_spec: Any = None) ->
     if source_close is not None:
         return False
     limits = execution.get("hardLimits") if isinstance(execution, Mapping) else getattr(execution, "hardLimits", None)
+    source = execution.get("sourceExecutionContract") if isinstance(execution, Mapping) else getattr(execution, "sourceExecutionContract", None)
+    if source is not None:
+        from ati_shared_sdk.common.source_execution_contract import SourceExecutionContract
+        SourceExecutionContract.model_validate(source)
+        return (not (isinstance(limits, Mapping) and limits.get("overnightAllowed") is False)
+                and no_overnight_rule_params(effective_risk_spec) is None)
     return (isinstance(limits, Mapping) and limits.get("overnightAllowed") is True
             and no_overnight_rule_params(effective_risk_spec) is None)
 
@@ -266,7 +272,8 @@ class ResearchSessionEquity:
         self.trade_count += len(trades)
 
     def observe_bar(self, bar: Mapping[str, Any], *, equity: float, exposed_before: bool,
-                    exposed_after: bool, trades: Sequence[Any] = (), cash: float | None = None) -> None:
+                    exposed_after: bool, trades: Sequence[Any] = (), cash: float | None = None,
+                    source_open_entry_commission: float | None = None) -> None:
         opened, closed, index = self._bar_bounds(bar)
         equity = _number(equity, "observation")
         if self.last_start is not None and opened <= self.last_start:
@@ -278,6 +285,17 @@ class ResearchSessionEquity:
         self._validate_trades(trades, index, opened=opened, closed=closed,
             daily_label=(_utc(bar.get("timestamp") or bar.get("time"))
                          if self.timeframe == "1d" and index is not None else None))
+        if source_open_entry_commission is not None:
+            paid = _number(source_open_entry_commission, 'source open entry commission')
+            if not self.overnight_allowed or paid < 0 or (not exposed_after and paid != 0):
+                raise ValueError('invalid source prepaid entry commission')
+            previous_paid = getattr(self, 'source_open_entry_commission', 0.0)
+            self.source_open_entry_commission = paid
+            self.realized_cash += previous_paid - paid
+            if self.opens[0] <= opened < closed <= self.closes[-1]:
+                self.realized_cash_by_session[bisect_left(self.closes, closed)] = self.realized_cash
+        elif hasattr(self, 'source_open_entry_commission'):
+            raise ValueError('source entry commission policy removed')
         if self.overnight_allowed:
             cash = _number(cash, "cash observation")
             if not _same(cash, self.realized_cash):
@@ -383,7 +401,8 @@ class ResearchSessionEquity:
                 "sessions": sessions,
             }
             validate_bar_coverage(replay_coverage)
-        if self.last_exposure or (not self.overnight_allowed and any(not row["flat"] for row in self.observations.values())):
+        source_accounting = hasattr(self, 'source_open_entry_commission')
+        if (self.last_exposure and not source_accounting) or (not self.overnight_allowed and any(not row["flat"] for row in self.observations.values())):
             raise ValueError("unsettled exposure at frozen session close")
         ending_equity = _number(ending_equity, "ending equity")
         if self.trade_count != trade_count:
@@ -440,6 +459,10 @@ class ResearchSessionEquity:
         if self.overnight_allowed:
             contract.update(overnightAllowed=True, accountingBasis=OVERNIGHT_ACCOUNTING_BASIS,
                             terminalFlat=True, tradeRealizations=list(self.trade_realizations))
+        if source_accounting:
+            contract.update(accountingBasis='source_cash_mtm_prepaid_entry_commission.v1',
+                            terminalFlat=not self.last_exposure,
+                            openEntryCommission=self.source_open_entry_commission)
         if replay_coverage is not None:
             contract.update(coveragePolicy=dict(self.coverage_policy), replayBarCoverage=replay_coverage)
         return output, contract

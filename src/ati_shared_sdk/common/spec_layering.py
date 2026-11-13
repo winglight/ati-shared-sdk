@@ -353,6 +353,9 @@ class StrategyExitRuleV3(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_registered_params(self, info: ValidationInfo) -> "StrategyExitRuleV3":
+        if self.semantic == "source_execution.pine_atr_bracket.v1":
+            require_executable_ee_rule("sourceExecution", self.trigger_params,
+                rule_id=self.rule_id, layer=self.layer, expected_semantic=self.semantic)
         # Ownership previews must still represent historical, non-executable
         # parameter shapes. Native save/execution boundaries opt into the full
         # contract, just as they do for strict_risk_contract.
@@ -385,6 +388,9 @@ class StrategyExitLifecycleV3(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_rules(self) -> "StrategyExitLifecycleV3":
+        enabled = [item for item in self.rules if item.enabled]
+        if any(item.semantic == "source_execution.pine_atr_bracket.v1" for item in enabled) and len(enabled) != 1:
+            raise UnifiedRuntimeContractError("source_execution_ee_must_be_exclusive")
         rule_ids = [item.rule_id for item in self.rules]
         if len(rule_ids) != len(set(rule_ids)):
             raise UnifiedRuntimeContractError("strategy exit rules must have unique ruleId")
@@ -1324,3 +1330,4 @@ __all__ = [
     "compare_spec_layering_previews",
     "validate_strategy_v3_specs",
 ]
+

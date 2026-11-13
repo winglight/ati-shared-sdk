@@ -558,6 +558,7 @@ class HistoricalMarketDataPipeline:
         owner_id: str | None = None,
         dataset_start_times: Mapping[tuple[str, str], datetime] | None = None,
         dataset_end_times: Mapping[tuple[str, str], datetime] | None = None,
+        dataset_end_exclusive: Mapping[tuple[str, str], bool] | None = None,
         history_requirements: Mapping[tuple[str, str], HistoryRequirement] | None = None,
         allow_leading_warmup: bool = False,
     ) -> str:
@@ -718,6 +719,7 @@ class HistoricalMarketDataPipeline:
             *((json.dumps(microstructure_adapter, sort_keys=True),) if microstructure_adapter is not None else ()),
             research_data_window,
             json.dumps(source_bindings, sort_keys=True), pinned_read,
+            tuple(sorted((dataset_end_exclusive or {}).items())),
             historical_model_identity(historical_model),
             json.dumps({"authority": historical_evidence_authority, "evidence": resolved_evidence},
                        sort_keys=True, separators=(",", ":")) if resolved_evidence is not None else None,
@@ -737,6 +739,7 @@ class HistoricalMarketDataPipeline:
                         default_start=request.start_time,
                         end=request.end_time,
                         end_times=normalized_ends,
+                        dataset_end_exclusive=dataset_end_exclusive,
                         require_complete_coverage=require_complete_coverage,
                         required_coverage_start=request.start_time,
                         required_coverage_end=request.end_time,
@@ -923,6 +926,7 @@ class HistoricalMarketDataPipeline:
         required_coverage_end: datetime,
         history_requirements: Mapping[tuple[str, str], HistoryRequirement],
         end_times: Mapping[tuple[str, str], datetime] | None = None,
+        dataset_end_exclusive: Mapping[tuple[str, str], bool] | None = None,
         adjustment_view: str | None = None,
         research_data_window: tuple[datetime, datetime] | None = None,
         source_bindings: Mapping[str, Mapping[str, str]] | None = None,
@@ -987,9 +991,12 @@ class HistoricalMarketDataPipeline:
                 **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                 **({"source_bindings":source_bindings} if source_bindings else {}),
                 **({"pin_source_identity": True} if pinned_read or source_identity_only_pin or context_rows or source_bindings or input_session_contract else {}),
-                **({"dataset_end_exclusive": {dataset: True for dataset in datasets}}
-                   if pinned_read or input_session_contract else ({"dataset_end_exclusive": {tuple(key.split("|")): True for key in context_read_windows}}
-                   if context_read_windows is not None else {})),
+                **({"dataset_end_exclusive": {
+                    **dict(dataset_end_exclusive or {}),
+                    **({dataset: True for dataset in datasets} if pinned_read or input_session_contract else {}),
+                    **({tuple(key.split("|")): True for key in context_read_windows}
+                       if context_read_windows is not None else {}),
+                }} if dataset_end_exclusive or pinned_read or input_session_contract or context_read_windows is not None else {}),
             )
             preparation_step("validating_history", attempt=attempts,
                              totalRows=prepared_manifest_total_rows(manifest))

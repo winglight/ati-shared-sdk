@@ -52,12 +52,15 @@ class _ReplaySession:
     risk_last_order_by_key: dict[str, datetime] = field(default_factory=dict)
     filled_entry_budget: FilledEntryBudget = field(default_factory=FilledEntryBudget)
     source_session_entry_budget: Any | None = None
+    source_execution: Any | None = None
 
     def __getstate__(self):
         # Native daily-entry budgets already expose a versioned checkpoint;
         # serialize those facts instead of a process-local thread lock. The
         # report owner persists its own trades/curves alongside this session.
         state = dict(vars(self))
+        execution = state.pop("source_execution")
+        execution = execution if isinstance(execution, dict) else execution.snapshot() if execution is not None else None
         budget = state.pop("filled_entry_budget").snapshot()
         source = state.pop("source_session_entry_budget")
         from copy import deepcopy
@@ -66,6 +69,7 @@ class _ReplaySession:
             "schemaVersion": "historical-replay-session.v1",
             "state": state,
             "filledEntryBudget": budget,
+            **({"sourceExecution": execution} if execution is not None else {}),
             **({"sourceSessionEntryBudget": source} if source is not None else {}),
         }
 
@@ -76,17 +80,19 @@ class _ReplaySession:
         if isinstance(checkpoint.get("state"), dict) and "daily_clock_previous" not in checkpoint["state"]:
             checkpoint = {**checkpoint, "state": {**checkpoint["state"], "daily_clock_previous": None}}
         source = checkpoint.get("sourceSessionEntryBudget")
+        execution = checkpoint.get("sourceExecution")
         if (
             checkpoint.get("schemaVersion") != "historical-replay-session.v1"
-            or set(checkpoint) != {"schemaVersion", "state", "filledEntryBudget"} | ({"sourceSessionEntryBudget"} if source is not None else set())
+            or set(checkpoint) != {"schemaVersion", "state", "filledEntryBudget"} | ({"sourceSessionEntryBudget"} if source is not None else set()) | ({"sourceExecution"} if execution is not None else set())
             or set(checkpoint["state"])
-            != {item.name for item in fields(self)} - {"filled_entry_budget", "source_session_entry_budget"}
+            != {item.name for item in fields(self)} - {"filled_entry_budget", "source_session_entry_budget", "source_execution"}
         ):
             raise ValueError("historical_replay_checkpoint_version_mismatch")
         self.__dict__.update(checkpoint["state"])
         self.filled_entry_budget = FilledEntryBudget.restore(checkpoint["filledEntryBudget"])
         # Restore is bound to the frozen request by replay before any entry.
         self.source_session_entry_budget = source
+        self.source_execution = execution
         if self.entry_capacity is not None:
             self.entry_capacity.assert_invariants()
 

@@ -398,6 +398,9 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
     # Direct consumers may supply a V2 spec or mutate params after validation.
     # Reject invalid enabled rules before changing position state or taking an action.
     layers = spec.strategy_ee_spec.layers
+    if any(rule.enabled and str(rule.type).strip().replace("_", "").lower() == "sourceexecution"
+           for rule in (*layers.risk, *layers.profit, *layers.state)):
+        raise ValueError("source_execution_owner_required")
     if sum(rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.reference_price" for rule in layers.profit) > 1:
         raise ValueError("Only one enabled reference take-profit target may bind a position.")
     for rule in (*layers.risk, *layers.profit, *layers.state):
@@ -1675,3 +1678,4 @@ def _post_update_context(context: EEContext, decision: EEDecision) -> None:
         context.state = "PROTECTED"
     else:
         context.state = "ACTIVE"
+

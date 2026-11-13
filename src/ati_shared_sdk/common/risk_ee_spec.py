@@ -26,7 +26,10 @@ def _spec_identity(kind: str, workflow_id: str | None, strategy_id: str | None =
     return build_strategy_spec_identity(owner_id, kind) if owner_id else f"{kind}-spec-{uuid4()}"
 
 
+SOURCE_EXECUTION_EE_SEMANTIC = "source_execution.pine_atr_bracket.v1"
+
 _EE_RULES: dict[str, dict[str, Any]] = {
+    SOURCE_EXECUTION_EE_SEMANTIC: {"layer": "state", "type": "sourceExecution"},
     "hard_stop.fixed_points": {"layer": "risk", "type": "hardStop"},
     "hard_stop.percent": {"layer": "risk", "type": "hardStop"},
     "hard_stop.atr_multiple": {"layer": "risk", "type": "hardStop"},
@@ -394,6 +397,8 @@ def resolve_ee_rule_semantic(
     type_token = str(rule_type or "").strip().replace("_", "").lower()
     mode = str(values.get("mode") or "").strip().lower()
     unit = str(values.get("unit") or "").strip().lower()
+    if type_token == "sourceexecution":
+        return SOURCE_EXECUTION_EE_SEMANTIC if values.get("schemaVersion") == "pine-ema-reclaim.v1" else None
     if type_token == "hardstop":
         candidates = {
             candidate
@@ -494,6 +499,9 @@ def require_executable_ee_rule(
             f"EE rule {rule_id}: declared semantic {expected_semantic} "
             f"does not match executable semantic {semantic}."
         )
+    if semantic == SOURCE_EXECUTION_EE_SEMANTIC:
+        from .source_execution_contract import validate_source_execution_ee_params
+        validate_source_execution_ee_params(params)
     expected_layer = _EE_RULES[semantic]["layer"]
     if expected_layer != layer:
         raise ValueError(f"EE rule {rule_id}: {semantic} belongs to the {expected_layer} layer.")
@@ -580,6 +588,8 @@ def require_executable_exit_engine_spec(
                 rule.type, rule.params, rule_id=rule.rule_id, layer=rule.layer
             )
             executable.append(rule)
+    if any(resolve_ee_rule_semantic(rule.type, rule.params) == SOURCE_EXECUTION_EE_SEMANTIC for rule in executable) and len(executable) != 1:
+        raise ValueError("source_execution_ee_must_be_exclusive")
     if not executable:
         raise ValueError(
             f"{context} requires at least one enabled executable EE rule; "
@@ -793,6 +803,12 @@ def get_ee_requirement_materialization_contract() -> dict[str, Any]:
             "field or graph producer input is present."
         ),
         "staticRuleContracts": {
+            SOURCE_EXECUTION_EE_SEMANTIC: {
+                "requiredParams": ["schemaVersion", "sourceHash", "sourceCodeHash", "contractHash", "instrumentId"],
+                "supportedParams": ["schemaVersion", "sourceHash", "sourceCodeHash", "contractHash", "instrumentId"],
+                "owner": "source_execution_contract",
+                "executionPolicy": "source owner only; generic evaluate_ee rejects",
+            },
             "take_profit.fixed_points": {
                 "requiredParams": ["mode"],
                 "valueAlternatives": ["value", "valueBySide"],
@@ -868,6 +884,13 @@ def ee_requirement_materialization_issue(
             )
 
     values = params if isinstance(params, Mapping) else {}
+    if normalized_mode == SOURCE_EXECUTION_EE_SEMANTIC:
+        from .source_execution_contract import validate_source_execution_ee_params
+        try:
+            validate_source_execution_ee_params(values)
+        except ValueError as exc:
+            return f"Source execution EE binding is invalid: {exc}"
+        return None
     dynamic_fields_by_mode = {
         "partial_take_profit.rr_ladder": {
             "longLevels",
@@ -1154,6 +1177,7 @@ def build_strategy_exit_lifecycle_v3_json_schema() -> dict[str, Any]:
     fail only after the expensive generation step.
     """
 
+    from .source_execution_contract import SOURCE_HASH, SOURCE_CODE_HASH
     registry = get_ee_rule_registry()
     static_contracts = get_ee_requirement_materialization_contract()["staticRuleContracts"]
     strategy_registry = {
@@ -1218,6 +1242,17 @@ def build_strategy_exit_lifecycle_v3_json_schema() -> dict[str, Any]:
                                         **({"required": ["mode", "reference"]} if semantic == "take_profit.reference_price" else {}),
                                         "additionalProperties": False,
                                     }} if "supportedParams" in static_contracts.get(semantic, {}) else {}),
+                                    **({"triggerParams": {
+                                        "type": "object", "additionalProperties": False,
+                                        "required": static_contracts[semantic]["requiredParams"],
+                                        "properties": {
+                                            "schemaVersion": {"const": "pine-ema-reclaim.v1"},
+                                            "sourceHash": {"const": SOURCE_HASH},
+                                            "sourceCodeHash": {"const": SOURCE_CODE_HASH},
+                                            "contractHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                            "instrumentId": {"enum": ["future.MNQ", "future.NQ"]},
+                                        },
+                                    }} if semantic == SOURCE_EXECUTION_EE_SEMANTIC else {}),
                                 }
                             },
                         }
@@ -2099,6 +2134,11 @@ def _validate_exit_engine_spec(
             )
         )
     rules = _iter_ee_rules(ee)
+    if any(resolve_ee_rule_semantic(r.type, r.params) == SOURCE_EXECUTION_EE_SEMANTIC for r in rules):
+        try:
+            require_executable_exit_engine_spec(ee)
+        except ValueError as exc:
+            issues.append(SpecValidationIssue(severity="error", path="exitEngineSpec", message=str(exc)))
     _validate_supported_ee_rules(rules, issues)
     _validate_canonical_ee_rule_params(rules, issues)
     _validate_timeframes(spec, ee, rules, issues)
@@ -2147,24 +2187,7 @@ def _validate_supported_ee_rules(
             )
         if rule.enabled:
             seen_enabled_semantics.add(semantic)
-        expected_layer = (
-            "profit"
-            if semantic.startswith(
-                (
-                    "take_profit.",
-                    "partial_take_profit.",
-                    "break_even.",
-                    "trailing_stop.",
-                    "protection.",
-                    "profit_giveback.",
-                )
-            )
-            else "state"
-            if semantic.startswith(
-                ("reverse_signal.", "trend_invalidation.", "emergency_exit.", "session_close.")
-            )
-            else "risk"
-        )
+        expected_layer = _EE_RULES[semantic]["layer"]
         if expected_layer != rule.layer:
             issues.append(
                 SpecValidationIssue(
@@ -2441,3 +2464,4 @@ def _validate_trailing_atr_dependencies(
                 message="trailing ATR requires an enabled hard stop to define the pre-activation 1R distance",
             )
         )
+

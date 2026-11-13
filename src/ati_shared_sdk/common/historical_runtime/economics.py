@@ -860,6 +860,10 @@ class HistoricalEconomicsMixin:
             isinstance(entry_exit, Mapping) and entry_exit.get("reason") == reason
             and exit_time == position.entry_time
         )
+        if (getattr(state.request.execution, 'sourceExecutionContract', None) is not None
+                and reason in {'source_stop', 'source_target'}
+                and bar['timestamp'] >= position.entry_time and exit_time == position.entry_time):
+            immediate_protection = True
         if exit_time <= position.entry_time and not immediate_protection:
             exit_time = self._bar_close_timestamp(bar, state.request.timeframe)
         if exit_time <= position.entry_time and not immediate_protection:
@@ -1034,7 +1038,12 @@ class HistoricalEconomicsMixin:
                 "tradeId": trade.trade_id,
             }
         )
-        return None, cash + pnl
+        prepaid = 0.0
+        if getattr(state.request.execution, 'sourceExecutionContract', None) is not None:
+            prepaid = position.entry_order.get('sourceEntryCommissionPaid')
+            if prepaid != entry_commission:
+                raise ValueError('source_execution_entry_commission_checkpoint_mismatch')
+        return None, cash + pnl + prepaid
 
     @classmethod
     def _bar_close_timestamp(cls, bar: Mapping[str, Any], timeframe: str) -> datetime:
@@ -1488,4 +1497,5 @@ class HistoricalEconomicsMixin:
         adverse = -favorable
         position.mfe = max(position.mfe, favorable)
         position.mae = max(position.mae, adverse)
+
 
