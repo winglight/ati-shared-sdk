@@ -10,6 +10,7 @@ from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from ..screener_strategy import ScreenerStrategyContract
 
 
 def build_subscription_item_id(stream: str, symbol: str, timeframe: str | None = None) -> str:
@@ -407,6 +408,7 @@ class StrategySpecDocument(BaseModel):
     api_version: str = Field(default="winglight.trade/v0", alias="apiVersion")
     kind: Literal["StrategySpec"] = "StrategySpec"
     metadata: StrategySpecMetadata
+    screener_strategy_spec: "ScreenerStrategyContract | None" = Field(default=None, alias="screenerStrategySpec")
     primary_timeframe: str | None = Field(default=None, alias="primaryTimeframe")
     data_subscription_spec: DataSubscriptionSpec = Field(
         default_factory=DataSubscriptionSpec,
@@ -482,6 +484,20 @@ class StrategySpecDocument(BaseModel):
 
     @model_validator(mode="after")
     def _ensure_stable_spec_identities(self) -> "StrategySpecDocument":
+        if self.screener_strategy_spec is not None:
+            if self.metadata.usage != "SCREENER" or self.primary_timeframe != "5m":
+                raise ValueError("SCREENER_STRATEGY_DOMAIN_MISMATCH")
+            if self.data_subscription_spec.subscriptions or self.stage_graph_spec.nodes:
+                raise ValueError("SCREENER_STRATEGY_REQUIRES_DYNAMIC_CANDIDATE_INPUT")
+            if (self.stage_graph_spec.edges or self.stage_graph_spec.output_node_id
+                    or self.code_injection_spec.plugins or self.exit_engine_spec is not None
+                    or self.runtime_semantics_spec is not None or self.strategy_v3_projection is not None
+                    or self.spec_layering_mode is not None
+                    or self.risk_management_spec.model_dump(exclude={"risk_spec_id"}) != RiskManagementSpec().model_dump(exclude={"risk_spec_id"})
+                    or self.execution_wiring_spec != ExecutionWiringSpec()):
+                raise ValueError("SCREENER_STRATEGY_CONFLICTING_EXECUTION_OVERLAY")
+            if self.screener_strategy_spec.workflow_id != self.metadata.workflow_id:
+                raise ValueError("SCREENER_STRATEGY_WORKFLOW_ID_MISMATCH")
         workflow_id = self.metadata.workflow_id
         if not is_opaque_strategy_spec_identity(self.risk_management_spec.risk_spec_id, "risk"):
             self.risk_management_spec.risk_spec_id = build_strategy_spec_identity(workflow_id, "risk")
