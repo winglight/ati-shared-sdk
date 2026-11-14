@@ -39,6 +39,7 @@ def amount(result, name):
 def test_editable_draft_preserves_unknown_account_facts():
     draft = default_draft()
     assert draft['source_version'] == SOURCE_VERSION
+    assert draft['plan'] == 'UNKNOWN'
     assert draft['monthly_contracts'] is None and draft['customer_class'] == 'UNKNOWN'
     assert draft['tax_rate'] is None and draft['introducer_per_order'] is None
     assert draft['basis'] == 'ESTIMATE'
@@ -228,3 +229,63 @@ def test_nonstandard_and_index_contract_scope_is_enforced_not_only_documented(go
     legs[0]['contract']['contract_id']='opt_'+content_hash('CanonicalContract',legs[0]['contract'])
     with pytest.raises((OptionDomainError,ValueError),match='IBKR_FEE_CONTRACT_SCOPE_UNSUPPORTED'):
         query(golden,legs=legs,premiums=[dict(leg_id=legs[0]['leg_id'],premium='2')])
+
+
+@pytest.mark.parametrize('routing,venue',[('SMART',None),('DIRECT','BOX')])
+def test_unknown_plan_is_not_pro_even_with_complete_volume_and_route(golden,routing,venue):
+    c=config(plan='UNKNOWN',monthly_contracts=0,routing=routing,direct_venue=venue)
+    result=estimate(c,query(golden,venue='BOX' if routing=='SMART' else None))
+    assert not result.complete and result.estimated_total_cash is None
+    for name in ['COMMISSION','EXCHANGE']:
+        assert all(x.cash is None and 'PRICING_PLAN_UNKNOWN' in x.reason_codes for x in component(result,name))
+    assert amount(result,'OCC')==Decimal('0.025')
+    assert amount(result,'CAT')==Decimal('0.0003')
+    assert amount(result,'ORF')==Decimal('0.022')
+    assert result.config.plan=='UNKNOWN' and result.config.source_version==SOURCE_VERSION
+
+
+def test_default_schema_and_catalog_do_not_infer_an_actual_plan():
+    assert IBKROptionFeeConfig().plan=='UNKNOWN'
+    assert IBKROptionFeeConfig.model_json_schema()['properties']['plan']['default']=='UNKNOWN'
+    assert catalog()['options']['plan']==['UNKNOWN','PRO','LITE']
+    for value in ['PRO','LITE']:
+        old=config(plan=value)
+        assert IBKROptionFeeConfig.model_validate(old.model_dump(mode='json')).plan==value
+
+
+def test_real_published_pro_lite_json_replays_without_rehashing_it():
+    from pathlib import Path
+    import json
+    fixture=json.loads((Path(__file__).parent/'fixtures/ibkr-fee-estimates-e5f8075.json').read_text())
+    assert fixture['source_release']=='e5f8075ae093d025e87b71457bb0f0b081499f7b'
+    assert catalog()['pricing_hash']=='ae9bcf8d0b95c22ed14e3594353c5ada813f82c927a9a1360c356b2b9fc6e71e'
+    assert catalog()['content_hash']!=catalog()['pricing_hash']
+    assert {r['config']['plan'] for r in fixture['estimates']}=={'PRO','LITE'}
+    for original in fixture['estimates']:
+        result=replay(original)
+        assert result.model_dump(mode='json')==original
+        assert result.catalog_hash==catalog()['pricing_hash']
+
+
+def test_financial_rate_changes_change_pricing_hash(monkeypatch):
+    from ati_shared_sdk.common.options import ibkr_fees
+    before=catalog()
+    monkeypatch.setitem(ibkr_fees.ORF,'BOX','0.023')
+    changed=catalog()
+    assert before['pricing_hash']!=changed['pricing_hash']
+    assert before['content_hash']!=changed['content_hash']
+
+
+def test_financial_source_changes_change_pricing_hash(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace as N
+    import json
+    from ati_shared_sdk.common.options import ibkr_fees
+    before=catalog()
+    path=Path(ibkr_fees.__file__).with_name('ibkr_fee_sources.json')
+    source=json.loads(path.read_text())
+    source['primary_sources'][0]['retained_text_sha256']='a'*64
+    monkeypatch.setattr(ibkr_fees,'files',lambda package:N(joinpath=lambda name:N(read_text=lambda:json.dumps(source))))
+    changed=catalog()
+    assert before['pricing_hash']!=changed['pricing_hash']
+    assert before['content_hash']!=changed['content_hash']

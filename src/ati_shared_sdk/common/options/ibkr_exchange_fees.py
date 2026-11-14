@@ -20,6 +20,8 @@ def exchange_rate(config, query, symbol, quantity):
     source = domain + '/en/accounts/fees/' + VENUE_URLS[venue] if venue in VENUE_URLS else 'https://www.interactivebrokers.com/en/pricing/commissions-options.php'
     def unknown(code='EXCHANGE_EXECUTION_CONDITIONS_UNKNOWN'):
         return None, source, [code]
+    if config.plan == 'UNKNOWN':
+        return unknown('PRICING_PLAN_UNKNOWN')
     if config.plan == 'LITE':
         return unknown('LITE_SURCHARGE_SCHEDULE_NOT_RESOLVED')
     if not venue or config.customer_class == 'UNKNOWN' or query.order_kind == 'UNKNOWN' or query.auction != 'NONE':
