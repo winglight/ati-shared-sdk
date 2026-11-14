@@ -25,6 +25,7 @@ from .semantics import SUPPORTED_STRUCTURES, structure_family, execution_status_
 from .premium_income import cash_secured_put_collateral
 from .paper_entry_model import PaperEntryModelEvidence
 from .registered_fee_policy import NativeOpenRegisteredFeeEvidence
+from .profile_fee_evidence import NativeOpenProfileFeeEvidence
 
 
 class OptionEntryPolicyEvidence(EvidenceModel):
@@ -40,7 +41,7 @@ class OptionEntryPolicyEvidence(EvidenceModel):
     policy_id: Identifier
     revision: int = Field(ge=1)
     source_ref: Identifier
-    method: Literal["BROKER_WHAT_IF", "CERTIFIED_CONSERVATIVE", "PAPER_MODEL_ESTIMATE", "NATIVE_OPEN_REGISTERED_FEES"]
+    method: Literal["BROKER_WHAT_IF", "CERTIFIED_CONSERVATIVE", "PAPER_MODEL_ESTIMATE", "NATIVE_OPEN_REGISTERED_FEES", "NATIVE_OPEN_PROFILE_FEE_ESTIMATE"]
     certification: Literal["PAPER_CERTIFIED", "LIVE_CERTIFIED"] | None = None
     required_cash_bound: str
     required_buying_power_bound: str
@@ -52,6 +53,7 @@ class OptionEntryPolicyEvidence(EvidenceModel):
     expires_at: str
     paper_model: PaperEntryModelEvidence | None = None
     registered_fee_model: NativeOpenRegisteredFeeEvidence | None = None
+    profile_fee_model: NativeOpenProfileFeeEvidence | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy(self, handler):
@@ -60,6 +62,8 @@ class OptionEntryPolicyEvidence(EvidenceModel):
             wire.pop("paper_model", None)
         if self.registered_fee_model is None:
             wire.pop("registered_fee_model", None)
+        if self.profile_fee_model is None:
+            wire.pop("profile_fee_model", None)
         return wire
 
     @field_validator("required_cash_bound", "required_buying_power_bound", "incremental_risk_cash_bound",
@@ -86,6 +90,12 @@ class OptionEntryPolicyEvidence(EvidenceModel):
             expected = self.registered_fee_model.replay()
             require(all(getattr(self, name) == value for name, value in expected.items()),
                     "REGISTERED_FEE_EVIDENCE_INVALID", "Mixed source policy differs from its retained proof.")
+        require((self.method == 'NATIVE_OPEN_PROFILE_FEE_ESTIMATE') == (self.profile_fee_model is not None),
+                'PROFILE_FEE_EVIDENCE_INVALID', 'Profile fee funding requires its original typed independent sources.')
+        if self.profile_fee_model is not None:
+            expected = self.profile_fee_model.replay()
+            require(all(getattr(self, name) == value for name, value in expected.items()),
+                    'PROFILE_FEE_EVIDENCE_INVALID', 'Profile fee policy differs from its retained source replay.')
         return self
 
 
@@ -163,7 +173,7 @@ def entry_evidence_expiry(request, account, market, calendar, policy, model=None
         limits.append(closed_bar_deadline(request.spec,closed_bars,now=utc_datetime(market.observed_at))[1])
     if request.entry_expires_at:
         limits.append(utc_datetime(request.entry_expires_at))
-    if policy.method in {"BROKER_WHAT_IF", "NATIVE_OPEN_REGISTERED_FEES"}:
+    if policy.method in {"BROKER_WHAT_IF", "NATIVE_OPEN_REGISTERED_FEES", "NATIVE_OPEN_PROFILE_FEE_ESTIMATE"}:
         limits.append(utc_datetime(policy.as_of) + timedelta(seconds=5))
     if model is not None:
         limits.extend([utc_datetime(model.inputs.expires_at),
@@ -177,13 +187,16 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
     require(account.observation.recovery_context is None and market.recovery_context is None,
         'RECOVERY_REDUCE_ONLY', 'A recovered historical scope is limited to existing-position reductions.')
     spec, target = request.spec, request.context
+    require(policy.profile_fee_model is None or request.assessment_phase != 'ENTRY'
+            or policy.profile_fee_model.purpose == 'ENTRY', 'PROFILE_FEE_REVIEW_ONLY',
+            'A read-only profile fee review cannot authorize an entry.')
     if spec.valuation_scenario and spec.valuation_scenario.opinion_enabled:
         require(now < utc_datetime(spec.valuation_scenario.target_at), 'TARGET_EXPIRED', 'The fixed opinion target has expired; reconfirm a new plan.')
     plan_hash = content_hash("OptionExecutionSpec", spec.model_dump(mode="json"))
     require(policy.context == target and policy.plan_hash == plan_hash
             and utc_datetime(policy.as_of) <= now < utc_datetime(policy.expires_at),
             "EXPOSURE_POLICY_UNAVAILABLE", "No current funding/fee bounds cover this exact plan.")
-    require(policy.method not in {"BROKER_WHAT_IF", "NATIVE_OPEN_REGISTERED_FEES"} or now - utc_datetime(policy.as_of) <= timedelta(seconds=5),
+    require(policy.method not in {"BROKER_WHAT_IF", "NATIVE_OPEN_REGISTERED_FEES", "NATIVE_OPEN_PROFILE_FEE_ESTIMATE"} or now - utc_datetime(policy.as_of) <= timedelta(seconds=5),
             "EXPOSURE_ESTIMATE_EXPIRED", "Broker what-if results require a fresh funding estimate.")
     require(policy.opening_fee_cash is not None and policy.closing_fee_cash is not None,
             "FEE_ESTIMATE_UNAVAILABLE", "Opening and emergency closing fee bounds are required.")
@@ -286,9 +299,9 @@ def _financial_metrics(spec,policy,risk_price,terms,account):
     """The same cash arithmetic for current admission and immutable archives."""
     with localcontext() as context:
         context.prec = 160
-        attempts = spec.order_policy.max_attempts if policy.method in {"PAPER_MODEL_ESTIMATE", "NATIVE_OPEN_REGISTERED_FEES"} else (terms.opening_attempts if terms else 1)
+        attempts = spec.order_policy.max_attempts if policy.method in {"PAPER_MODEL_ESTIMATE", "NATIVE_OPEN_REGISTERED_FEES", "NATIVE_OPEN_PROFILE_FEE_ESTIMATE"} else (terms.opening_attempts if terms else 1)
         fees = decimal_value(policy.opening_fee_cash) * attempts + decimal_value(policy.closing_fee_cash)
-        if terms and policy.method not in {"PAPER_MODEL_ESTIMATE", "NATIVE_OPEN_REGISTERED_FEES"}:
+        if terms and policy.method not in {"PAPER_MODEL_ESTIMATE", "NATIVE_OPEN_REGISTERED_FEES", "NATIVE_OPEN_PROFILE_FEE_ESTIMATE"}:
             fees = max(fees, decimal_value(terms.prior_fee_bound_cash) + decimal_value(policy.opening_fee_cash))
         elif terms:
             require(decimal_value(terms.prior_fee_bound_cash) <= fees,

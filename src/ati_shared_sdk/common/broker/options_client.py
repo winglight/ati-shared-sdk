@@ -18,6 +18,30 @@ from ..options.errors import OptionDomainError
 
 
 class OptionsReadClientMixin:
+    async def current_option_fee_source(self):
+        """Current-bound fee profile read; unconfigured is a normal typed state."""
+        from ..options.ibkr_fees import IBKROptionFeeSourceResponse
+        body = await self._options_http('/fees/current', {})
+        try:
+            return IBKROptionFeeSourceResponse.model_validate(body)
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError('BROKER_OPTIONS_RESPONSE_INVALID',
+                'Invalid current IBKR option fee profile response.', status=502) from exc
+
+    async def estimate_option_fees(self, query):
+        """Independent server-owned profile estimate; no caller profile selector."""
+        from ..options.ibkr_fees import IBKROptionFeeQuery, IBKROptionFeeEstimateResponse
+        query = IBKROptionFeeQuery.model_validate(query)
+        body = await self._options_http('/fees/estimate', query.model_dump(mode='json'))
+        try:
+            result = IBKROptionFeeEstimateResponse.model_validate(body)
+            if result.estimate.query != query:
+                raise ValueError('Fee estimate changed the exact economic request')
+            return result
+        except (ValidationError, OptionDomainError, ValueError) as exc:
+            raise OptionDomainError('BROKER_OPTIONS_RESPONSE_INVALID',
+                'Invalid current-profile option fee estimate response.', status=502) from exc
+
     async def option_reference_inputs(self, request):
         from ..options.reference_collection import LocalReferenceQuery, LocalReferenceEvidence
         request = LocalReferenceQuery.model_validate(request.model_dump(mode='json'))
@@ -182,7 +206,8 @@ class OptionsReadClientMixin:
             error = body.get("error") if isinstance(body, dict) else None
             if not isinstance(error, dict) or not isinstance(error.get("code"), str) or not isinstance(error.get("message"), str):
                 raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Runner returned an invalid options error envelope.", status=502)
-            raise OptionDomainError(error["code"], error["message"], status=response.status_code)
+            raise OptionDomainError(error["code"], error["message"], status=response.status_code,
+                next_action=error.get("next_action") if isinstance(error.get("next_action"), str) else None)
         if response.status_code != expected_status:
             raise OptionDomainError("BROKER_OPTIONS_RESPONSE_INVALID", "Unexpected options read response status.", status=502)
         return body

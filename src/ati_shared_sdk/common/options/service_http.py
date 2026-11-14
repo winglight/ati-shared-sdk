@@ -63,7 +63,8 @@ class OptionServiceHttpClient:
             error = payload.get("error") if isinstance(payload, dict) else None
             if not isinstance(error, dict) or not isinstance(error.get("code"), str) or not isinstance(error.get("message"), str):
                 raise OptionDomainError(self.error_prefix + "_RESPONSE_INVALID", "Service returned an invalid error envelope.", status=502)
-            raise OptionDomainError(error["code"], error["message"], status=response.status_code)
+            raise OptionDomainError(error["code"], error["message"], status=response.status_code,
+                next_action=error.get("next_action") if isinstance(error.get("next_action"), str) else None)
         if response.status_code != expected_status:
             raise OptionDomainError(self.error_prefix + "_RESPONSE_INVALID", "Unexpected Service control response status.", status=502)
         return payload

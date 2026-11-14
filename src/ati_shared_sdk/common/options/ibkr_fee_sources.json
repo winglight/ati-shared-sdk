@@ -1,0 +1,202 @@
+{
+  "source_version": "ibkr-us-options/2026-11-14",
+  "venues": [
+    {
+      "venue": "AMEX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/AMEXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "c17449144e7a212a7df5f818fa04dacb2f6f78933dc5b79fea78879f3594c571",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "BATS",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/BATSoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "3dec934d3c5e4569f67be4d3b4207bad03537c09f61851a025ef2bb7d448e924",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "BOX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/BOXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "c92894604929f1ae8620476517ec2abdcd5c93c1c9fbe079502f0fb10a0092c8",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "C2",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/C2optfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "f9fde7adede642d70208f2cb5cf7ecf6645ba8fbf98df2df14a8f2b1e822cf09",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "CBOE",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/CBOEoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "082dea5f119fc0883318d5cd5b7056c260f55427d1b34633a04686cfcc2d0de8",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "EDGX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/EDGXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "395105a5fe0395e783b20e95cea3d9b87c6434f0a829573fed04a464e55dc0b1",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "GEMINI",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/GEMINIoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "69ffb2d02e277ffc580c8671be37147ac2af97de935757a11c49ab7ca7f34227",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "IEX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/IEXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "d3965330360bdc3bdfab61368dce57816a2633aeb3a1527103f898524e421eb4",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "ISE",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/ISEoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "1475cfe41af9042271f911e97025fc406934ce2482ac231a8fba45332e8db150",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "MERCURY",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/mercury-opt-fee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "93a053482e547e70b039665a7bf4236757ea741bc3258cad8cf21e541489e96b",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "MEMX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/MEMXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "3acbe080b390f4410ecfd7833abef42329dedf55f6a04edbacaa7cf87ab8dab7",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "MX2",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/MX2optfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "9b78fd96070b23a4590c7be9d6b1577e1df0448ef8f242b31cc93c2b722a1d71",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "MIAX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/MIAXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "b356c1c9453e4671c427181c46ef39882e70a5e7229fe9dd62acc142c3d7493a",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "PEARL",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/pearl-fee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "dd6a0197e02946615ed7a72338bf789498a6bdcb09fc8cc052f7f2fd2c1c6aa5",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "EMERALD",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/emerald-fee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "9af6a5edd281abf1fb2b2c2c84a3d3c0b68c4fb4b4822608d42d357eac253481",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "NASDAQOM",
+      "official_url": "https://investors.interactivebrokers.com/en/accounts/fees/NASDAQOMoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "3ce38789c0515f8244edd97664b0a2ace3a0c68fdd909661cdb71a6f87e468a3",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "BX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/NASDAQBXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "90dad9824eeb114e421419af6f88b90daa05f5e50f91f5cca2671039b2c82058",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "ARCA",
+      "official_url": "https://investors.interactivebrokers.com/en/accounts/fees/PCXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "a9f4bc4f9e93cfc7b17cc7bacd16a59c8b5843a9d251d62db106528e498a1580",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "PHLX",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/PHLXoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "06e1273f6a2267b6277eec1104401b11d7c1f02c414becb162f2ff512d0118e6",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    },
+    {
+      "venue": "SAPPHIRE",
+      "official_url": "https://www.interactivebrokers.com/en/accounts/fees/SAPPHIREoptfee.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "5425182ca57c4003942ffe326ec4876777a564e0d5b305f28ac401c6c848db1a",
+      "retrieval_status": "RETRIEVED",
+      "rate_basis": "IBKR_PUBLISHED_CONDITIONAL_SCHEDULE",
+      "compiled_scope": "Standard stock/ETF conditions only; index, auction and unobserved book/routing conditions remain explicit unknown."
+    }
+  ],
+  "retention_format": "TOOL_RENDERED_SOURCE_EXTRACT_NOT_RAW_HTML_OR_SIGNATURE",
+  "primary_sources": [
+    {
+      "kind": "MAIN_COMMISSION_AND_THIRD_PARTY",
+      "official_url": "https://www.interactivebrokers.com/en/pricing/commissions-options.php",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "adc4e12806cfa557dd9f9c34429f5c0a022f2b2c20866addb4ec942af8fa7d52",
+      "retention_format": "TOOL_RENDERED_SOURCE_EXTRACT_NOT_RAW_HTML_OR_SIGNATURE"
+    },
+    {
+      "kind": "ORF_ON_EXCHANGE_NOVEMBER_2026",
+      "official_url": "https://www.interactivebrokers.com/support/faq/content/1112364993",
+      "observed_date": "2026-11-14",
+      "retained_text_sha256": "b486cab99553355a286d81e31c51345ad2cca3e14e756a9d593f75588092ca61",
+      "retention_format": "TOOL_RENDERED_SOURCE_EXTRACT_NOT_RAW_HTML_OR_SIGNATURE"
+    }
+  ]
+}
