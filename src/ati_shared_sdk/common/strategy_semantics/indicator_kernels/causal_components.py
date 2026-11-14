@@ -16,7 +16,7 @@ from .base import (IndicatorDefinition,IndicatorKernel,InputPortDefinition,Outpu
 
 _PREFIX='ati_shared_sdk.common.strategy_semantics.'
 _BOOL=frozenset('structureBrokeUp structureBrokeDown structureBos structureChoch inducementBullTaken inducementBearTaken hasVolume volumeEligible volumeAboveThreshold tradeBuy tradeSell trendBuy trendSell reversalBuy reversalSell targetTouched stopTouched anySessionActive anySessOn anyIn in2or3or4 inducementBullEvent inducementBearEvent'.split())
-_OBJECT={'sessionValue':'sessionActivity.v1','sessionActive':'sessionActivity.v1','confirmation':'sweepConfirmation.v1',
+_OBJECT={'periodGrouping':'observedPeriodGrouping.v1','sessionValue':'sessionActivity.v1','sessionActive':'sessionActivity.v1','confirmation':'sweepConfirmation.v1',
          'signalEvidence':'arbitratedSignal.v1','hypotheticalTargetState':'hypotheticalTargetState.v1'}
 
 def _port(name):
@@ -44,8 +44,8 @@ class CausalComponentKernel(IndicatorKernel):
         self._events=events
         self._outputs=tuple(outputs)
         self.definition=IndicatorDefinition(name=name,version=version,title=name.replace('_',' ').title(),
-            title_zh=name,description='Versioned closed-bar algorithm with owner-managed ordered replay.',
-            description_zh='版本化闭合K线算法，增量状态由既有运行时管理。',category='causal_state',
+            title_zh=name,description=getattr(self._module,'DESCRIPTION','Versioned closed-bar algorithm with owner-managed ordered replay.'),
+            description_zh=getattr(self._module,'DESCRIPTION_ZH','版本化闭合K线算法，增量状态由既有运行时管理。'),category='causal_state',
             input_ports=(InputPortDefinition('frame',data_type='barFrame',default_ref='source.frame'),),
             parameters=tuple(parameters),output_ports=tuple(_port(n) for n in outputs))
 
@@ -70,7 +70,7 @@ class CausalComponentKernel(IndicatorKernel):
         return HistoryRequirement.bars(0)
 
     def catalog_metadata(self):
-        return {'statefulness':'partitioned_ordered_state','requiresFixedOrigin':True,
+        return {**({'groupingContract':deepcopy(self._module.GROUPING_CONTRACT)} if hasattr(self._module,'GROUPING_CONTRACT') else {}), 'statefulness':'partitioned_ordered_state','requiresFixedOrigin':True,
                 'checkpointSchema':'registered-causal-kernel-state.v1',
                 'supportedNodeTypes':['feature.computation_transform','feature.indicator_pack'],
                 'preferredNodeType':'feature.computation_transform',
@@ -138,6 +138,7 @@ def _component(name,module,*,version='1.0.0',prefix='',events=False,function=Non
 CAUSAL_COMPONENT_KERNELS=(
  _component('session_extrema','level_events',prefix='SESSION_',events=True,function='scan_session_extrema'),
  _component('period_extrema','level_events',prefix='PERIOD_',events=True,function='scan_period_extrema'),
+ _component('period_extrema','observed_period_extrema',version='2.0.0',events=True),
  _component('pivot_high_low','confirmed_pivots',version='2.0.0',events=True),
  _component('structure_break','market_structure'),
  _component('post_break_inducement','inducement_state'),
