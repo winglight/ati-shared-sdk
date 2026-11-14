@@ -6,6 +6,8 @@ the compiler and Workflow engine remain unaware of implementation names.
 
 from .adx import KERNEL as ADX
 from .atr import KERNEL as ATR
+from .pine_atr import KERNEL as PINE_ATR
+from .obv import KERNEL as OBV
 from .bollinger_bands import KERNEL as BOLLINGER_BANDS
 from .candle_volume_ratio import KERNEL as CANDLE_VOLUME_RATIO
 from .cci import KERNEL as CCI
@@ -45,6 +47,8 @@ from .causal_components import CAUSAL_COMPONENT_KERNELS
 
 BUILTIN_INDICATOR_KERNELS = (
     ATR,
+    PINE_ATR,
+    OBV,
     CANDLE_VOLUME_RATIO,
     EMA,
     SESSION_VWAP,
