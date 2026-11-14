@@ -9,14 +9,15 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 import json
 import math
 from threading import RLock
-from typing import Any, Literal
+from typing import Any, Literal, Annotated, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from zoneinfo import ZoneInfo
 
 from .session_risk import session_utc
 
@@ -144,6 +145,49 @@ class StrategySessionEntryLimit(BaseModel):
         return _hash(self.model_dump(mode='json', exclude_none=True))
 
 
+class ObservedStrategySessionEntryLimit(BaseModel):
+    """Explicit local reset grouping of actual fills, not a trading calendar.
+
+    No quote/session/holiday is manufactured. A real bar is the only fill
+    opportunity. Chicago 17:00 labels remain stable across midnight and DST;
+    breaks and missing observations do not create/reset extra sessions.
+    """
+    model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
+    schemaVersion: Literal['strategy-session-entry-limit.v2']
+    maxFilledEntriesPerSession: int = Field(gt=0)
+    timezone: Literal['America/Chicago']
+    sessionStartTime: Literal['17:00']
+    instrumentId: Literal['future.MNQ', 'future.NQ', 'future.MES', 'future.ES']
+
+    def require_window(self, symbols, start, end):
+        if list(symbols) != [self.instrumentId.split('.', 1)[1]]:
+            raise ValueError('source_session_single_instrument_required')
+        if session_utc(start) >= session_utc(end):
+            raise ValueError('source_session_bounds_invalid')
+
+    def session_key(self, timestamp):
+        local = session_utc(timestamp).astimezone(ZoneInfo(self.timezone))
+        return (local.date() if local.hour >= 17 else local.date() - timedelta(days=1)).isoformat()
+
+    def next_open_time(self, signal, created_at):
+        # An explicit exact clock remains exact. Observed-open admission is
+        # deferred by the shared replay owner until the actual opening quote.
+        from .order_lifecycle import _exact_next_open_epoch
+        epoch = _exact_next_open_epoch(signal, session_utc(created_at))
+        if epoch is None:
+            raise ValueError('source session entry count requires a next-open clock')
+        return datetime.fromtimestamp(epoch, tz=UTC)
+
+    @property
+    def policy_hash(self):
+        return _hash(self.model_dump(mode='json', exclude_none=True))
+
+
+StrategySessionEntryPolicy = Annotated[
+    Union[StrategySessionEntryLimit, ObservedStrategySessionEntryLimit],
+    Field(discriminator='schemaVersion')]
+
+
 class SourceSessionEntryBudget:
     """Order-idempotent source ledger; reservations are not confirmed fills.
 
@@ -152,28 +196,35 @@ class SourceSessionEntryBudget:
     are counted by their actual clock; never by a signal/submission date. As in
     FilledEntryBudget, record_fill records actual facts, not order permission.
     """
-    def __init__(self, policy: StrategySessionEntryLimit | Mapping[str, Any]):
+    def __init__(self, policy: StrategySessionEntryPolicy | Mapping[str, Any]):
         # Revalidate/deep-copy: Pydantic frozen models can contain mutable lists.
-        raw = policy.model_dump(mode='json') if isinstance(policy, StrategySessionEntryLimit) else policy
-        self.policy = StrategySessionEntryLimit.model_validate(raw)
-        from .market_data.cme_calendar import CME_EQUITY_EVIDENCE_START
-        # The first complete session may open before the owner's inclusive
-        # evidence start; retain its full boundaries without widening evidence.
-        start = max(session_utc(self.policy.sessions[0].sessionOpen), CME_EQUITY_EVIDENCE_START)
-        end = session_utc(self.policy.sessions[-1].sessionClose)
-        self.policy.require_window([self.policy.instrumentId.split('.', 1)[1]], start, end)
+        raw = policy.model_dump(mode='json') if isinstance(policy, (StrategySessionEntryLimit, ObservedStrategySessionEntryLimit)) else policy
+        self.policy = TypeAdapter(StrategySessionEntryPolicy).validate_python(raw)
         self._policy_hash = self.policy.policy_hash
-        self._sessions = tuple(self.policy.sessions)
-        self._opens = tuple(session_utc(s.sessionOpen) for s in self._sessions)
-        self._intervals = tuple(tuple((session_utc(i.startTime), session_utc(i.endTime))
-                                     for i in s.matchingIntervals) for s in self._sessions)
         self._limit = self.policy.maxFilledEntriesPerSession
-        self._dates = frozenset(s.date for s in self._sessions)
+        self._observed = isinstance(self.policy, ObservedStrategySessionEntryLimit)
+        if self._observed:
+            self._sessions = self._opens = self._intervals = ()
+            self._dates = None
+        else:
+            from .market_data.cme_calendar import CME_EQUITY_EVIDENCE_START
+            # The first complete session may open before the owner's inclusive
+            # evidence start; retain its full boundaries without widening evidence.
+            start = max(session_utc(self.policy.sessions[0].sessionOpen), CME_EQUITY_EVIDENCE_START)
+            end = session_utc(self.policy.sessions[-1].sessionClose)
+            self.policy.require_window([self.policy.instrumentId.split('.', 1)[1]], start, end)
+            self._sessions = tuple(self.policy.sessions)
+            self._opens = tuple(session_utc(s.sessionOpen) for s in self._sessions)
+            self._intervals = tuple(tuple((session_utc(i.startTime), session_utc(i.endTime))
+                                         for i in s.matchingIntervals) for s in self._sessions)
+            self._dates = frozenset(s.date for s in self._sessions)
         self._filled: dict[str, str] = {}
         self._reserved: dict[str, str] = {}
         self._lock = RLock()
 
     def _session(self, timestamp):
+        if self._observed:
+            return self.policy.session_key(timestamp)
         moment = session_utc(timestamp)
         index = bisect_right(self._opens, moment) - 1
         if index < 0 or moment > session_utc(self._sessions[-1].sessionClose):
@@ -185,6 +236,16 @@ class SourceSessionEntryBudget:
         # verified open/close/interval identity, not timestamp.date() and not
         # the exchange's possibly multi-session holiday settlement trade date.
         return session.date
+
+    def _valid_day(self, day):
+        if not isinstance(day, str):
+            return False
+        if not self._observed:
+            return day in self._dates
+        try:
+            return date.fromisoformat(day).isoformat() == day
+        except ValueError:
+            return False
 
     @staticmethod
     def _order(order_id):
@@ -249,7 +310,7 @@ class SourceSessionEntryBudget:
 
     def snapshot(self):
         with self._lock:
-            return {'schemaVersion': 'source-session-entry-budget.v1',
+            return {'schemaVersion': ('source-session-entry-budget.v2' if self._observed else 'source-session-entry-budget.v1'),
                     'policyHash': self._policy_hash,
                     'firstFilledOrders': dict(self._filled),
                     'pendingReservations': dict(self._reserved)}
@@ -259,12 +320,12 @@ class SourceSessionEntryBudget:
         result = cls(policy)
         if (not isinstance(snapshot, dict)
                 or set(snapshot) != {'schemaVersion', 'policyHash', 'firstFilledOrders', 'pendingReservations'}
-                or snapshot.get('schemaVersion') != 'source-session-entry-budget.v1'
+                or snapshot.get('schemaVersion') != ('source-session-entry-budget.v2' if result._observed else 'source-session-entry-budget.v1')
                 or snapshot.get('policyHash') != result._policy_hash):
             raise ValueError('source_session_entry_checkpoint_binding_changed')
         for field, target in [('firstFilledOrders', '_filled'), ('pendingReservations', '_reserved')]:
             values = snapshot[field]
-            if not isinstance(values, dict) or any(not isinstance(day, str) or day not in result._dates for day in values.values()):
+            if not isinstance(values, dict) or any(not result._valid_day(day) for day in values.values()):
                 raise ValueError('source_session_entry_checkpoint_invalid')
             for key in values:
                 result._order(key)
