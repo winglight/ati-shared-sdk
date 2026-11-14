@@ -158,6 +158,9 @@ def current_underlying_quote(quote):
 def protective_underlying_price(quote, spec, market, now):
     """Qualify a native snapshot for a protective trigger, never a bar/last price."""
     require(quote is not None, 'UNDERLYING_QUOTE_UNAVAILABLE', 'Native underlying bid/ask is required.')
+    from .underlying_reference import UnderlyingResearchReference
+    require(not isinstance(quote, UnderlyingResearchReference), 'UNDERLYING_REFERENCE_RESEARCH_ONLY',
+            'Retained research observations cannot authorize a protective trigger.')
     quote = UnderlyingSnapshot.model_validate(quote.model_dump(mode='json'))
     require(quote.context == spec.execution_target and quote.underlying == spec.legs[0].contract.underlying,
             'PROTECTION_SCOPE_CONFLICT', 'Underlying evidence must use the frozen account and symbol.')

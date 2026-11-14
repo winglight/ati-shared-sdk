@@ -79,7 +79,22 @@ class OptionModelInputEvidence(EvidenceModel):
     def verify(self):
         q, inputs, native = self.query, self.model_inputs, self.underlying
         now, end = utc_datetime(self.observed_at), utc_datetime(self.expires_at)
-        require(self.market.query==q.market_query() and native.context==q.context and
+        reference_raw = self.source.get('underlying_reference')
+        reference = None
+        if reference_raw is not None:
+            from .underlying_reference import UnderlyingResearchReference
+            reference = UnderlyingResearchReference.model_validate(reference_raw)
+            require(q.purpose == 'RESEARCH' and reference.query.context == q.context
+                and reference.query.underlying == q.legs[0].contract.underlying
+                and reference.observation == native
+                and utc_datetime(reference.read_at) <= now
+                and all(self.source.get('source_pin', {}).get(key) == value for key, value in {
+                    'underlying_observation_hash': reference.observation_hash,
+                    'underlying_reference_basis': reference.quote_basis,
+                    'underlying_reference_read_at': reference.read_at,
+                    'underlying_reference_age_ms': reference.observation_age_ms}.items()),
+                'MODEL_INPUT_SCOPE_MISMATCH', 'Only research may bind the original retained stock observation.')
+        require(self.market.query==q.market_query() and (native.context==q.context or reference is not None) and
             native.underlying==q.legs[0].contract.underlying and inputs.underlying_quote.underlying==native.underlying,
             'MODEL_INPUT_SCOPE_MISMATCH', 'Model response must retain the full requested context and basket.')
         require(inputs.underlying_quote.bid==native.bid and inputs.underlying_quote.ask==native.ask and
