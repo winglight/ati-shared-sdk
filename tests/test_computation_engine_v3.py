@@ -40,9 +40,9 @@ def test_computation_catalog_is_projected_from_all_executable_definitions() -> N
     catalog = get_computation_catalog()
 
     assert catalog["schemaVersion"] == "computation_catalog.v2"
-    assert len(catalog["items"]) == 48
+    assert len(catalog["items"]) == 50
     assert len(catalog["fingerprint"]) == 64
-    assert len(INDICATOR_REGISTRY.definitions()) == 48
+    assert len(INDICATOR_REGISTRY.definitions()) == 50
     assert {
         "rolling_mean", "rolling_stddev", "rolling_zscore", "rolling_median",
         "rolling_quantile", "rolling_percentile_rank", "session_time_quantile",
