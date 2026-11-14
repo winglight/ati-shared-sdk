@@ -21,6 +21,7 @@ from ati_shared_sdk.common.ee_engine import (
 from ati_shared_sdk.common.order_lifecycle import (
     PendingEntryOrder,
     _exact_next_open_epoch,
+    _next_open_clock,
     PendingExitOrder,
     advance_pending_entry_order,
     advance_pending_exit_order,
@@ -197,6 +198,17 @@ def _advance_lot_open(
             )
             applied_entry = False
             def pre_fill_check(pending, observed):
+                # An observed-next-open signal cannot know its future fill day.
+                # Recheck source capacity before any fill/fee at the real quote.
+                source_limit = getattr(request.execution, "strategyEntryCountLimit", None)
+                if (source_limit is not None and
+                        _next_open_clock(pending.signal, pending.created_at)[0] == "next_observed_open.v1"):
+                    budget = session.filled_entry_budget
+                    budget.timezone_name = source_limit.timezone
+                    if not budget.has_capacity(observed["timestamp"],
+                            limit=source_limit.maxFilledEntriesPerTradingDay,
+                            exclude_order_id=pending.order_id):
+                        return {"reason": "strategy_filled_entry_count_limit"}
                 ledger = session.source_session_entry_budget
                 if ledger is not None:
                     if pending.order_type != "MKT":
@@ -213,7 +225,8 @@ def _advance_lot_open(
                 bar_index=session.processed_bars + index,
                 risk_decisions=pending_risk,
                 pre_fill_check=pre_fill_check if (session.source_session_entry_budget is not None
-                    or getattr(request.execution, "strategyEntryGeometry", None) is not None) else None,
+                    or getattr(request.execution, "strategyEntryGeometry", None) is not None
+                    or getattr(request.execution, "strategyEntryCountLimit", None) is not None) else None,
                 entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
             )
             if (
@@ -541,7 +554,7 @@ async def _advance_entry(
     self, *, state, request, session, signal, position, pending_order, pending_exit_order,
     bar, index, current_time, cash, point_value, ee_spec, ee_atr_values,
     session_policy, market_close_rule, risk_spec, entry_order_spec, observer,
-    entry_day_timezone, source_entry_limit, entry_count_limit, account_rules_allow_entry,
+    entry_day_timezone, source_entry_limit, entry_count_limit, risk_entry_limit, account_rules_allow_entry,
     portfolio_positions=None, on_reserve=None, on_fill=None,
 ):
     """Canonical entry admission/order/fill phase used by every holding policy."""
@@ -559,17 +572,20 @@ async def _advance_entry(
         if binding is not None:
             emit_trace("NEXT_OPEN_SCHEDULE", timestamp=self._bar_close_timestamp(bar, request.timeframe),
                 source_key=trace_source_key(signal), intent="ENTRY", **binding)
+    observed_entry = (signal is not None and self._is_entry_signal(signal)
+        and request.execution.fill_model.type == "next_bar_open"
+        and _next_open_clock(signal, current_time)[0] == "next_observed_open.v1")
     session_count_allows_entry = True
     source_count_allows_entry = True
     source_count_time = current_time
-    if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal):
+    if source_entry_limit is not None and signal is not None and self._is_entry_signal(signal) and not observed_entry:
         source_count_time = (source_entry_limit.next_open_time(signal, current_time)
             if request.execution.fill_model.type == "next_bar_open"
             else self._bar_close_timestamp(bar, request.timeframe))
         session.filled_entry_budget.timezone_name = source_entry_limit.timezone
         source_count_allows_entry = session.filled_entry_budget.has_capacity(
             source_count_time, limit=source_entry_limit.maxFilledEntriesPerTradingDay)
-    if session.source_session_entry_budget is not None and signal is not None and self._is_entry_signal(signal):
+    if session.source_session_entry_budget is not None and signal is not None and self._is_entry_signal(signal) and not observed_entry:
         policy = request.execution.strategySessionEntryLimit
         if str(signal.get("orderType") or "MKT").upper() not in {"MKT", "MARKET"}:
             raise ValueError("source session limit v1 requires market next-open entries")
@@ -679,8 +695,11 @@ async def _advance_entry(
         if pending_order is not None:
             budget = session.filled_entry_budget
             budget.timezone_name = entry_day_timezone(pending_order.symbol)
-            reserved = budget.reserve(pending_order.order_id, source_count_time, limit=entry_count_limit)
-            if reserved and session.source_session_entry_budget is not None:
+            # The future day/session is unknown. Keep the order reservation,
+            # but defer the source daily/session capacity decision to real open.
+            reserved = budget.reserve(pending_order.order_id, source_count_time,
+                limit=risk_entry_limit if observed_entry and source_entry_limit is not None else entry_count_limit)
+            if reserved and session.source_session_entry_budget is not None and not observed_entry:
                 try:
                     reserved = session.source_session_entry_budget.reserve(pending_order.order_id, session_count_time)
                 except Exception:
@@ -1406,7 +1425,7 @@ async def replay_history_batch(
                 session_policy=session_policy, market_close_rule=market_close_rule,
                 risk_spec=risk_spec, entry_order_spec=entry_order_spec, observer=observer,
                 entry_day_timezone=entry_day_timezone, source_entry_limit=source_entry_limit,
-                entry_count_limit=entry_count_limit, account_rules_allow_entry=account_rules_allow_entry,
+                entry_count_limit=entry_count_limit, risk_entry_limit=risk_entry_limit, account_rules_allow_entry=account_rules_allow_entry,
             )
             if filled_risk_bar is not None:
                 account_risk_bar = filled_risk_bar

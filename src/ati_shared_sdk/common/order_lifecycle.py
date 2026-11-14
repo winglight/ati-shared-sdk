@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .workflow_timeframes import workflow_timeframe_seconds
 from .strategy_execution import StrategyEntryPriceBounds
-from .next_open_schedule import StrategyNextOpenSchedule
+from .next_open_schedule import StrategyNextOpenPolicy
 from .next_open_diagnostics import NextOpenExecutionError
 
 
@@ -80,17 +80,29 @@ class PendingExitOrder(BaseModel):
         return max(self.quantity - self.filled_quantity, 0.0)
 
 
-def _exact_next_open_epoch(signal: Mapping[str, Any], created_at: Any) -> float | None:
+def _next_open_clock(signal: Mapping[str, Any], created_at: Any) -> tuple[str | None, float | None]:
     metadata = signal.get('metadata')
     if not isinstance(metadata, Mapping) or metadata.get('nextBarOpenContract') is None:
-        return None
-    if metadata['nextBarOpenContract'] != 'exact_next_open.v1':
+        return None, None
+    if metadata['nextBarOpenContract'] not in {'exact_next_open.v1', 'next_observed_open.v1'}:
         raise ValueError('exact_next_bar_open_contract_invalid')
     expected = metadata.get('expectedNextBarOpenEpoch')
     if (type(expected) not in (int, float) or not math.isfinite(expected)
             or expected < datetime.fromisoformat(_timestamp(created_at).replace('Z','+00:00')).timestamp()):
         raise ValueError('exact_next_bar_open_clock_invalid')
-    return float(expected)
+    return metadata['nextBarOpenContract'], float(expected)
+
+
+def _exact_next_open_epoch(signal: Mapping[str, Any], created_at: Any) -> float | None:
+    mode, epoch = _next_open_clock(signal, created_at)
+    return epoch if mode == 'exact_next_open.v1' else None
+
+
+def _observed_open_price(bar):
+    value = bar.get('open')
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError('observed_next_open_requires_finite_open')
+    return float(value)
 
 
 def create_pending_entry_order(
@@ -100,7 +112,7 @@ def create_pending_entry_order(
     bar_index: int,
     timestamp: Any,
     entry_price_bounds: StrategyEntryPriceBounds | None = None,
-    next_open_schedule: StrategyNextOpenSchedule | None = None,
+    next_open_schedule: StrategyNextOpenPolicy | None = None,
 ) -> tuple[PendingEntryOrder, OrderLifecycleEvent]:
     if next_open_schedule is not None:
         signal = next_open_schedule.bind(signal, created_at=timestamp, symbol=str(signal.get("symbol") or ""))
@@ -117,7 +129,9 @@ def create_pending_entry_order(
         entry_price_bounds.resolve(signal)
         signal = copy.deepcopy(dict(signal))
     created_at = _timestamp(timestamp)
-    _exact_next_open_epoch(signal, created_at)
+    mode, _ = _next_open_clock(signal, created_at)
+    if mode == 'next_observed_open.v1' and order_type != 'MKT':
+        raise ValueError('observed_next_open_requires_market_order')
     pending = PendingEntryOrder(
         orderId=_stable_order_id("entry", signal, bar_index, created_at),
         symbol=str(signal.get("symbol") or "").strip().upper(), side=side, orderType=order_type,
@@ -144,10 +158,12 @@ def advance_pending_entry_order(
     if pending.last_evaluated_timestamp == timestamp:
         return pending, None
     pending.last_evaluated_timestamp = timestamp
-    expected_open = _exact_next_open_epoch(pending.signal, pending.created_at)
+    mode, expected_open = _next_open_clock(pending.signal, pending.created_at)
+    if mode == 'next_observed_open.v1' and bar_index <= pending.created_bar_index:
+        return pending, None
     if expected_open is not None:
         observed_open = datetime.fromisoformat(timestamp.replace('Z','+00:00')).timestamp()
-        if observed_open > expected_open:
+        if observed_open > expected_open and mode == 'exact_next_open.v1':
             pending.state = 'EXPIRED'
             return pending, _event(pending, timestamp, 'order.pending.expired', 'EXPIRED',
                 'exact_next_bar_open_unavailable', trace={'expectedOpenEpoch':expected_open})
@@ -202,7 +218,7 @@ def advance_pending_entry_order(
                 "minimumPrice": lower, "maximumPrice": upper, "priceBasis": "raw_next_open"})
     fill_price: float | None = None
     if pending.order_type == "MKT":
-        fill_price = float(bar["open"]) if entry_price_bounds is not None or pre_fill_check is not None else _number(bar.get("open") or bar.get("close"))
+        fill_price = _observed_open_price(bar) if mode == "next_observed_open.v1" else float(bar["open"]) if entry_price_bounds is not None or pre_fill_check is not None else _number(bar.get("open") or bar.get("close"))
     elif pending.limit_price is not None:
         low, high = _number(bar.get("low")), _number(bar.get("high"))
         if pending.side == "BUY" and low is not None and low <= pending.limit_price:
@@ -223,7 +239,7 @@ def create_pending_exit_order(
     bar_index: int,
     timestamp: Any,
     quantity: float | None = None,
-    next_open_schedule: StrategyNextOpenSchedule | None = None,
+    next_open_schedule: StrategyNextOpenPolicy | None = None,
 ) -> tuple[PendingExitOrder, OrderLifecycleEvent]:
     if next_open_schedule is not None:
         signal = next_open_schedule.bind(signal, created_at=timestamp,
@@ -254,7 +270,9 @@ def create_pending_exit_order(
     if order_type == "LMT" and limit is None:
         raise ValueError("Limit exit orders require signal.exitPrice or signal.limitPrice.")
     created_at = _timestamp(timestamp)
-    _exact_next_open_epoch(signal, created_at)
+    mode, _ = _next_open_clock(signal, created_at)
+    if mode == 'next_observed_open.v1' and order_type != 'MKT':
+        raise ValueError('observed_next_open_requires_market_order')
     pending = PendingExitOrder(
         orderId=_stable_order_id("exit", signal, bar_index, created_at),
         symbol=str(position.get("symbol") or signal.get("symbol") or "").strip().upper(),
@@ -294,10 +312,12 @@ def advance_pending_exit_order(
     if pending.last_evaluated_timestamp == timestamp:
         return pending, None
     pending.last_evaluated_timestamp = timestamp
-    expected_open = _exact_next_open_epoch(pending.signal, pending.created_at)
+    mode, expected_open = _next_open_clock(pending.signal, pending.created_at)
+    if mode == 'next_observed_open.v1' and bar_index <= pending.created_bar_index:
+        return pending, None
     if expected_open is not None:
         observed_open = datetime.fromisoformat(timestamp.replace('Z','+00:00')).timestamp()
-        if observed_open > expected_open:
+        if observed_open > expected_open and mode == 'exact_next_open.v1':
             # A reduce-only exit cannot be abandoned or retrospectively filled.
             # Missing its contracted quote makes this run technically invalid.
             metadata = pending.signal.get('metadata', {})
@@ -366,7 +386,7 @@ def advance_pending_exit_order(
         )
     fill_price: float | None = None
     if pending.order_type == "MKT":
-        fill_price = _number(bar.get("open") or bar.get("close"))
+        fill_price = _observed_open_price(bar) if mode == "next_observed_open.v1" else _number(bar.get("open") or bar.get("close"))
     elif pending.limit_price is not None:
         low, high = _number(bar.get("low")), _number(bar.get("high"))
         if pending.side == "SELL" and high is not None and high >= pending.limit_price:

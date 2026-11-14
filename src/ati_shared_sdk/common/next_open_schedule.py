@@ -91,8 +91,10 @@ class StrategyNextOpenSchedule(BaseModel):
             raise ValueError("replay window is outside frozen next-open schedule scope")
 
     def bind(self, signal: Mapping[str, Any], *, created_at: Any, symbol: str) -> dict:
-        from .order_lifecycle import _exact_next_open_epoch
-        expected = _exact_next_open_epoch(signal, created_at)
+        from .order_lifecycle import _next_open_clock
+        mode, expected = _next_open_clock(signal, created_at)
+        if mode == 'next_observed_open.v1':
+            raise ValueError('exact schedule cannot override an observed next-open revision')
         if expected is None:
             # A schedule does not invent an exact contract for legacy/EE
             # signals which never requested one.
@@ -126,3 +128,43 @@ class StrategyNextOpenSchedule(BaseModel):
         }
         return result
 
+
+
+class StrategyNextObservedOpen(BaseModel):
+    """Explicit immutable revision: wait for an observed open, never a calendar.
+
+    Missing intervals have no execution events. The first later supplied bar is
+    executed at its own timestamp/price, not at the former nominal deadline.
+    This is a data-driven execution convention, not proof of exchange closure.
+    """
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    schemaVersion: Literal["strategy-next-observed-open.v1"]
+
+    def require_window(self, symbols, start, end):
+        # Scope remains the enclosing native request; no holiday source needed.
+        if not symbols or _epoch(str(start)) >= _epoch(str(end)):
+            raise ValueError("observed next-open requires a valid native window")
+
+    def bind(self, signal: Mapping[str, Any], *, created_at: Any, symbol: str) -> dict:
+        from .order_lifecycle import _next_open_clock
+        result = deepcopy(dict(signal))
+        metadata = result.setdefault("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError("observed next-open metadata must be an object")
+        if "dailyExecutionClock" in metadata or "nextOpenScheduleBinding" in metadata:
+            raise ValueError("observed next-open cannot override a bound calendar/daily clock")
+        mode, expected = _next_open_clock(result, created_at)
+        if mode == 'next_observed_open.v1':
+            return result
+        if expected is None:
+            # Ordinary legacy orders already use the next supplied bar.
+            return result
+        metadata['nextBarOpenContract'] = 'next_observed_open.v1'
+        metadata['nextOpenRevision'] = {'from': mode, 'to': 'next_observed_open.v1'}
+        return result
+
+
+# Existing exact-calendar requests keep their original model and serialization.
+from typing import Annotated, Union
+StrategyNextOpenPolicy = Annotated[
+    Union[StrategyNextOpenSchedule, StrategyNextObservedOpen], Field(discriminator='schemaVersion')]

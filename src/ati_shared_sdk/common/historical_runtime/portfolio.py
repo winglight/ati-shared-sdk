@@ -682,6 +682,7 @@ async def replay_portfolio_batch(
                 entry_day_timezone=entry_day_timezone,
                 source_entry_limit=source_entry_limit,
                 entry_count_limit=entry_count_limit,
+                risk_entry_limit=policies.daily_entry_limit(risk_spec),
                 account_rules_allow_entry=session.account_rule_state is None
                 or (
                     not session.account_rule_state.hard_breach
