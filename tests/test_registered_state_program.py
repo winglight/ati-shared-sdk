@@ -56,6 +56,12 @@ async def test_rolling_live_owner_filters_consumed_and_retains_context():
     repeat=await engine.debug_node(node_type='feature.state_machine',config=CONFIG,resolved_inputs={'features':env(rows)},runtime_mode='live',variables=vars)
     assert repeat.status=='completed',repeat.error
     assert repeat.output['stats']['processedRows']==0 and vars==unchanged
+    past=await engine.debug_node(node_type='feature.state_machine',config=CONFIG,resolved_inputs={'features':env(rows[:-1])},runtime_mode='live',variables=vars)
+    assert past.status=='failed' and 'checkpoint cursor' in past.error
+    empty=await engine.debug_node(node_type='feature.state_machine',config=CONFIG,resolved_inputs={'features':{'type':'feature_set','data':{'featureRows':[]}}},runtime_mode='live',variables=vars)
+    assert empty.status=='failed'
+    mixed=await engine.debug_node(node_type='feature.state_machine',config=CONFIG,resolved_inputs={'features':env([*rows,{**rows[-1],'symbol':'OTHER'}])},runtime_mode='live',variables=vars)
+    assert mixed.status=='failed' and 'partition' in mixed.error
     vars['stateMachineCheckpoints']['debug-node']['TEST|5m']['programRef']['version']='bad'
     bad=await engine.debug_node(node_type='feature.state_machine',config=CONFIG,resolved_inputs={'features':env(rows)},runtime_mode='live',variables=vars)
     assert bad.status=='failed'

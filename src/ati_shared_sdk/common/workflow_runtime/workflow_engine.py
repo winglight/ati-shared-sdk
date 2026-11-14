@@ -5213,7 +5213,11 @@ class StrategyStudioWorkflowEngine:
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
         if incremental_replay and node.config.get('version') == 'feature_state_machine.registered.v1':
             from ..strategy_semantics.registered_state_programs import registered_incremental_input
+            registered_input_rows = feature_rows
             feature_rows, registered_program = registered_incremental_input(feature_rows, node.config, checkpoint_for_node)
+            input_partitions = {tuple(row.get(k) for k in registered_program.partition_by) for row in registered_input_rows}
+            if len(input_partitions) != 1:
+                raise ValueError('registered incremental owner requires one nonempty partition')
             if not feature_rows:
                 previous_rows = context.variables.get('stateMachinePreviousRows')
                 previous = previous_rows.get(node.node_id) if isinstance(previous_rows, Mapping) else None
@@ -5223,6 +5227,12 @@ class StrategyStudioWorkflowEngine:
                 saved = (checkpoint_for_node or {}).get(partition)
                 if not saved or previous.get('timestamp') != saved['lastInputTimestamp']:
                     raise ValueError('registered previous output does not match checkpoint cursor')
+                from ..strategy_semantics.feature_frame import parse_utc_timestamp
+                cursor_time = parse_utc_timestamp(saved['lastInputTimestamp'], path='checkpoint')
+                if not any('|'.join(str(row.get(k)) for k in registered_program.partition_by) == partition and
+                           parse_utc_timestamp(row['timestamp'], path='timestamp') == cursor_time
+                           for row in registered_input_rows):
+                    raise ValueError('registered context-only input must include its checkpoint cursor')
                 carried = dict(previous)
                 return {'type':'feature_set','data':{'latest':carried,'featureRows':[carried],'rows':1,'symbol':carried.get('symbol')},
                     'meta':{'featureNames':sorted(carried),'stateMachineVersion':node.config['version'],
