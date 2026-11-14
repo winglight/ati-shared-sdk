@@ -14,7 +14,7 @@ from ati_shared_sdk.common.strategy_execution import StrategyEntryGeometry, Stra
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenPolicy
 from .entry_capacity import HistoricalEntryCapacitySpec
-from ati_shared_sdk.common.source_session_entry_budget import StrategySessionEntryLimit
+from ati_shared_sdk.common.source_session_entry_budget import StrategySessionEntryPolicy
 
 class StudioBacktestSlippageModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
@@ -67,7 +67,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategyEntryPriceBounds: StrategyEntryPriceBounds | None = None
     strategySessionClose: StrategySessionClose | None = None
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
-    strategySessionEntryLimit: StrategySessionEntryLimit | None = None
+    strategySessionEntryLimit: StrategySessionEntryPolicy | None = None
     strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 

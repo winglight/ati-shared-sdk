@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serial
 from .workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from .historical_runtime.models import StudioBacktestSlippageModel
 from .next_open_schedule import StrategyNextOpenPolicy
+from .source_session_entry_budget import StrategySessionEntryPolicy
 from .strategy_execution import StrategyEntryGeometry
 from .historical_runtime.entry_capacity import HistoricalEntryCapacitySpec
 from .ml_signal import ConfidencePolicy, MlSignalReceipt, OutputContract, filter_signal, validate_signal_context
@@ -41,6 +42,7 @@ class StudioSimulationExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     strategyEntryGeometry: StrategyEntryGeometry | None = None
     strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
+    strategySessionEntryLimit: StrategySessionEntryPolicy | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")
@@ -50,6 +52,8 @@ class StudioSimulationExecutionConfig(BaseModel):
             result.pop("strategyEntryGeometry", None)
         if self.strategyNextOpenSchedule is None:
             result.pop("strategyNextOpenSchedule", None)
+        if self.strategySessionEntryLimit is None:
+            result.pop("strategySessionEntryLimit", None)
         if self.entryCapacitySpec is None:
             result.pop("entryCapacitySpec", None)
         return result
@@ -84,6 +88,8 @@ class StudioSimulationExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_slippage_stress_ticks(self) -> "StudioSimulationExecutionConfig":
+        if self.strategySessionEntryLimit is not None and (self.fill_model != "next_bar_open" or self.entryCapacitySpec is not None):
+            raise ValueError("source session limit requires single-position next_bar_open")
         if self.strategyEntryGeometry is not None and self.fill_model != "next_bar_open":
             raise ValueError("strategy entry geometry requires next_bar_open")
         if self.entryCapacitySpec is not None:
