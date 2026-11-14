@@ -82,7 +82,7 @@ def _bar(row,partitions):
     if not isinstance(events,list):raise ValueError('levelEvents must be list')
     for event in events:
         if not isinstance(event,Mapping) or set(event)!={'level','originBarIndex','side','sourceClass','kind'}:raise ValueError('invalid event shape')
-        if event['level'] is not None:_number(event['level'],'event.level')
+        if event['level'] is not None:event['level']=_number(event['level'],'event.level')
         _integer(event['originBarIndex'],'origin',0,index)
         if type(event['side']) is not int or event['side'] not in (-1,1):raise ValueError('invalid event side')
         _integer(event['sourceClass'],'source',0,1000000)

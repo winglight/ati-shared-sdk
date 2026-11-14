@@ -39,3 +39,26 @@ def test_catalog_keeps_exact_versions_and_existing_top_level():
  assert v=={'1.0.0','2.0.0'}
  for x in c:
   if x.get('requiresFixedOrigin'):assert x['preferredNodeType']=='feature.computation_transform'
+
+
+def test_legacy_catalog_cannot_select_pivot_v2_by_name():
+ from ati_shared_sdk.common.workflow_runtime.feature_config_registry import list_indicator_definitions
+ items=[x for x in list_indicator_definitions() if x['name']=='pivot_high_low']
+ assert len(items)==1 and items[0]['implementationVersion']=='1.0.0'
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('value',['3.25',__import__('decimal').Decimal('3.25')])
+async def test_real_engine_normalizes_inherited_decimal_event(value):
+ from ati_shared_sdk.common.workflow_runtime.workflow_engine import StrategyStudioWorkflowEngine
+ k=next(x for x in INDICATOR_REGISTRY.catalog() if x['name']=='period_extrema')
+ item=deepcopy(k['defaultInstance']);item['parameters']['eventsField']='upstream'
+ r=rows(2)
+ for row in r:row['upstream']=[dict(level=value,originBarIndex=0,side=1,sourceClass=0,kind='original')]
+ original=deepcopy(r)
+ env={'type':'feature_set','data':{'featureRows':r,'latest':r[-1],'rows':len(r)},'artifacts':{'bars':r}}
+ result=await StrategyStudioWorkflowEngine().debug_node(node_type='feature.computation_transform',config={'version':'computation_transform.v1','computations':[item]},resolved_inputs={'features':env},runtime_mode='backtest')
+ assert result.status=='completed',result.error
+ alias=item['outputs']['events']
+ event=result.output['data']['featureRows'][0][alias][0]
+ assert event['level']==3.25 and type(event['level'])is float
+ assert r==original

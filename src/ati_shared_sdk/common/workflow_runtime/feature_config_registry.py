@@ -598,7 +598,9 @@ def list_indicator_definitions() -> list[dict[str, Any]]:
 
     definitions: list[dict[str, Any]] = []
     for definition in INDICATOR_REGISTRY.definitions():
-        if definition.name not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
+        # Legacy configured features have no version selector and execute v1.
+        # New versioned kernels remain available in computation_catalog.v2 only.
+        if definition.version != "1.0.0" or definition.name not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
             continue
         params: dict[str, Any] = {}
         for parameter in definition.parameters:
