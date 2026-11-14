@@ -573,6 +573,22 @@ def _validate_kernel_port_values(
                 valid = isinstance(value, str) and Decimal(value).is_finite()
             except (InvalidOperation, ValueError):
                 valid = False
+        elif semantic_type == "boolean":
+            valid = isinstance(value, bool)
+        elif semantic_type == "liquidityLevelEvents.v1":
+            import math
+            valid = isinstance(value, list) and len(value) <= 1024
+            if valid:
+                for event in value:
+                    if (not isinstance(event, Mapping) or set(event) != {"level","originBarIndex","side","sourceClass","kind"}
+                            or type(event["originBarIndex"]) is not int or event["originBarIndex"] < 0
+                            or type(event["side"]) is not int or event["side"] not in (-1,1)
+                            or type(event["sourceClass"]) is not int or not 0 <= event["sourceClass"] <= 1000000
+                            or not isinstance(event["kind"], str) or len(event["kind"]) > 128
+                            or (event["level"] is not None and (isinstance(event["level"],bool)
+                                or not isinstance(event["level"],(int,float)) or not math.isfinite(event["level"])))):
+                        valid = False
+                        break
         elif semantic_type.endswith(".v1"):
             valid = isinstance(value, Mapping)
         if not valid:
