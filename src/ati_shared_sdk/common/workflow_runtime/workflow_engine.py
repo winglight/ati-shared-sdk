@@ -3415,7 +3415,8 @@ class StrategyStudioWorkflowEngine:
         if computation_replay_states is not None:
             if not trusted_internal_replay:
                 raise ValueError("computation_replay_states requires trusted_internal_replay")
-            runtime_variables["__nativeComputationReplayStates__"] = computation_replay_states
+            from .runtime_container_copy import _copy_runtime_containers
+            runtime_variables["__nativeComputationReplayStates__"] = _copy_runtime_containers(computation_replay_states)
         workflow_stack = runtime_variables.get("__workflow_stack__")
         normalized_stack = list(workflow_stack) if isinstance(workflow_stack, Sequence) and not isinstance(workflow_stack, (str, bytes)) else []
         runtime_variables["__workflow_stack__"] = [*normalized_stack, workflow.workflow_id]
@@ -3670,6 +3671,9 @@ class StrategyStudioWorkflowEngine:
                 "error": workflow_error,
             },
         )
+        if status == "completed" and computation_replay_states is not None:
+            computation_replay_states.clear()
+            computation_replay_states.update(runtime_variables["__nativeComputationReplayStates__"])
         return StrategyStudioWorkflowRunState(
             runId=run_id,
             workflowId=workflow.workflow_id,
@@ -4451,6 +4455,7 @@ class StrategyStudioWorkflowEngine:
                 },
                 node_config=node.config,
                 replay_state=replay_state,
+                allow_context_only=bool(context.variables.get("__statefulIncrementalReplay__")),
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
@@ -4473,6 +4478,7 @@ class StrategyStudioWorkflowEngine:
                 "featureRows": feature_rows,
             },
             "meta": {
+                "incrementalReplayContextRows": 0 if context.variables.get("__nativeReplayFreshRows__") else replay_context_rows,
                 "featureNames": sorted(latest),
                 "indicatorConfig": dict(node.config),
                 "computationPlan": {
@@ -5483,15 +5489,22 @@ class StrategyStudioWorkflowEngine:
         context_rows = [self._extract_feature_rows(item) for item in raw_contexts]
         if not primary_rows or not context_rows:
             raise RuntimeError("feature.asof_join requires primary and context feature frames.")
+        primary_meta = primary.get("meta", {}) if isinstance(primary, Mapping) else {}
+        context_count = primary_meta.get("incrementalReplayContextRows", 0)
+        if type(context_count) is not int or not 0 <= context_count <= len(primary_rows):
+            raise ValueError("asof_replay_context_metadata_invalid")
         required = self._cascaded_asof_primary_fields(node, ctx.workflow)
         joined = causal_asof_join(primary_rows, context_rows, config=node.config,
                                   required_primary_fields=required)
+        if context_count and (len(joined) != len(primary_rows) or any(
+                a.get("timestamp") != b.get("timestamp") for a, b in zip(joined, primary_rows))):
+            raise ValueError("asof_replay_primary_clock_changed")
         latest = dict(joined[-1]) if joined else {}
         bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
         return {
             "type": "feature_set",
             "data": {"latest": latest, "featureRows": joined, "rows": len(joined), "symbol": latest.get("symbol")},
-            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1"},
+            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1", "incrementalReplayContextRows": context_count},
             "trace": {}, "artifacts": {"bars": bars}, "stats": {"rows": len(joined), "contextFrames": len(context_rows)},
         }
 

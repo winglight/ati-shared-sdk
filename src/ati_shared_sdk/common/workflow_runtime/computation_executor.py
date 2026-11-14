@@ -50,6 +50,10 @@ class ComputationExecutor:
         replay_state: dict[str, Any] | None = None,
         allow_context_only: bool = False,
     ) -> ComputationExecutionResult:
+        if replay_state is not None:
+            # Replay belongs to this node's admitted source partition, not the
+            # workflow's decision clock (which can be a different timeframe).
+            variables = _source_replay_variables(rows, variables)
         replay_offset = 0
         prior_rows = []
         if replay_state is not None:
@@ -69,6 +73,10 @@ class ComputationExecutor:
             rows = [row for row, stamp in zip(rows, times) if last_time is None or stamp > last_time]
             if not rows:
                 if allow_context_only and replay_state.get("previous_rows"):
+                    # An unchanged HTF stream may carry its closed context, but
+                    # a stale/empty window must never synthesize a future row.
+                    if last_time is None or last_time not in times:
+                        raise ValueError("computation_replay_context_cursor_missing")
                     return ComputationExecutionResult(
                         feature_rows=tuple(_copy_runtime_containers(replay_state["previous_rows"])),
                         feature_names=plan.output_aliases,
@@ -599,3 +607,25 @@ def _validate_kernel_port_values(
 
 __all__ = ["ComputationExecutor"]
 
+
+
+def _source_replay_variables(rows, variables):
+    from ..market_data.timeframes import normalise_bar_timeframe
+    import re
+    result = dict(variables)
+    for field in ('symbol', 'timeframe'):
+        values = {row.get(field) for row in rows if row.get(field) is not None}
+        if len(values) > 1 or (values and any(row.get(field) is None for row in rows)):
+            raise ValueError('computation_replay_mixed_source_partition')
+        if values:
+            result[field] = next(iter(values))
+    timeframe = result.get('timeframe')
+    if timeframe is not None:
+        token = normalise_bar_timeframe(timeframe)
+        match = re.fullmatch(r'bar_(\d+)(s|m|h|d|w)', token)
+        # Calendar months/years cannot be approximated as a fixed interval.
+        if match:
+            result['__replayIntervalSeconds__'] = int(match[1]) * {'s':1,'m':60,'h':3600,'d':86400,'w':604800}[match[2]]
+        else:
+            result.pop('__replayIntervalSeconds__', None)
+    return result

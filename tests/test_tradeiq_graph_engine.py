@@ -60,7 +60,9 @@ async def test_missing_period_identity_fails_no_calendar_guess():
  from tradeiq_graph_fixture import full_graph
  rows=raw_inputs(80)
  for r in rows:r.pop('syntheticWeekIdentity')
- result=await execute(full_graph(),rows,computation={})
+ states={}
+ result=await execute(full_graph(),rows,computation=states)
+ assert states=={}, "failed graph must not commit successful upstream computation states"
  assert result.status=='failed'
  assert any('authoritative period identity required'in str(n.error)for n in result.node_runs)
 

@@ -45,7 +45,7 @@ def test_every_configurable_recommended_node_has_a_non_empty_default_config_temp
 
 
 def test_state_machine_node_schema_exposes_the_closed_machine_and_transition_contract() -> None:
-    schema = FeatureStateMachineNode.DEFINITION.config_schema
+    schema = FeatureStateMachineNode.DEFINITION.config_schema["oneOf"][0]
     machine = schema["properties"]["machines"]["items"]
     transition = machine["properties"]["transitions"]["items"]
 
