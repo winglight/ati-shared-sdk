@@ -399,3 +399,10 @@ NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamSteps'] += [
 NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamStepsZh'] += [
     '需要按现有数据进行日/周分组时，在当前特征帧上使用 period_extrema@2.0.0。auto 优先取当前 bar.start，其次 timestamp/end；按需显式配置时区、日界线和周起始日。periodGrouping 明确记录这些分组假设，不声称来源身份或交易所日历，夏令时重复日界取首次出现，缺失日界按时区间隙向前平移；不要求 provider/calendar authority 绑定。不得用上一已闭高周期时钟代替当前 bar，也不修改 OHLC。period_extrema@1.0.0 保留为可选的显式字段合同。',
 ]
+
+NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamSteps'] += [
+    'session_extrema uses explicit bar start/end when present. Standard native market bars use opening timestamp; absent start follows timestamp and absent end uses that row\'s concrete fixed timeframe. This local session-clock adaptation does not rewrite input clocks or OHLC, add provider/calendar identity prerequisites, or replace another source\'s timeframe with the decision timeframe.',
+]
+NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamStepsZh'] += [
+    'session_extrema 优先使用显式 bar start/end。标准原生行情 timestamp 表示开盘时刻；缺 start 时沿用 timestamp，缺 end 时按该行明确固定周期推导。仅适配 session 内部时钟，不重写输入时刻或 OHLC，不新增来源/日历身份门槛，也不拿决策周期替代其他源周期。',
+]
