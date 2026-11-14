@@ -101,8 +101,12 @@ def test_replay_rejects_changed_plan_disorder_and_repeated_page():
         executor.execute(plan,data[:15],variables=variables,node_config=cfg,replay_state=state)
     with pytest.raises(ValueError,match='source_order_invalid'):
         executor.execute(plan,list(reversed(data[15:])),variables=variables,node_config=cfg,replay_state=state)
-    with pytest.raises(ValueError,match='source_changed'):
-        executor.execute(plan,data[15:],variables={**variables,'symbol':'OTHER'},node_config=cfg,replay_state=state)
+    for field, value in [('symbol', 'OTHER'), ('timeframe', '5m')]:
+        changed_source = [{**row, field: value} for row in data[15:]]
+        before = deepcopy(state)
+        with pytest.raises(ValueError, match='source_changed'):
+            executor.execute(plan,changed_source,variables=variables,node_config=cfg,replay_state=state)
+        assert state == before
     changed=deepcopy(cfg);changed['features'][0]['params']['length']=20
     with pytest.raises(ValueError,match='plan_changed'):
         executor.execute(ComputationCompiler().compile(changed),data[15:],variables=variables,node_config=changed,replay_state=state)
@@ -189,3 +193,14 @@ def test_derived_recursive_series_window_keeps_native_warmup():
         result=executor.execute(plan,data[a:b],variables=variables,node_config=cfg,replay_state=state)
         actual.extend(result.feature_rows[-(b-a):])
     assert tuple(actual)==expected
+
+
+def test_replay_uses_node_source_not_workflow_decision_identity():
+    cfg=config();plan=ComputationCompiler().compile(cfg);executor=ComputationExecutor();data=rows(20)
+    state={};decision={'symbol':'DECISION','timeframe':'5m','__replayIntervalSeconds__':300}
+    a=executor.execute(plan,data[:15],variables=decision,node_config=cfg,replay_state=state)
+    assert state['owner'][:2]==('TEST','1m') and state['owner'][3]==60
+    b=executor.execute(plan,data[15:],variables={**decision,'symbol':'OTHER_DECISION','timeframe':'1d'},node_config=cfg,replay_state=state)
+    full=executor.execute(plan,data,variables={'symbol':'TEST','timeframe':'1m'},node_config=cfg)
+    assert list(a.feature_rows)+list(b.feature_rows[-5:])==list(full.feature_rows)
+    assert state['count']==20
