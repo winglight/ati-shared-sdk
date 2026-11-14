@@ -270,6 +270,10 @@ class OptionsReadClientMixin:
         from ..options.underlying_client import snapshot, RunnerTransport
         return await snapshot(RunnerTransport(self), request)
 
+    async def underlying_research_reference(self, request):
+        from ..options.underlying_client import research_reference, RunnerTransport
+        return await research_reference(RunnerTransport(self), request)
+
     async def underlying_history(self, request):
         from ..options.underlying_client import history, RunnerTransport
         return await history(RunnerTransport(self), request)

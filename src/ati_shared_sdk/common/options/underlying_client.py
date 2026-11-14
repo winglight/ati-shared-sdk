@@ -89,3 +89,12 @@ async def snapshot(client, query):
     require(result.context == query.context and result.underlying == query.underlying,
             'UNDERLYING_RESPONSE_INVALID', 'Underlying snapshot differs from the requested scope.')
     return result
+
+
+async def research_reference(client, query):
+    from .underlying_reference import UnderlyingResearchQuery, UnderlyingResearchReference
+    require(type(query) is UnderlyingResearchQuery, 'UNDERLYING_REQUEST_INVALID', 'Use an explicit research reference query.')
+    result = parsed(UnderlyingResearchReference,
+        await client.http('/underlying/research-reference', query.model_dump(mode='json')))
+    require(result.query == query, 'UNDERLYING_RESPONSE_INVALID', 'Underlying reference differs from its research query.')
+    return result
