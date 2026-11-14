@@ -78,7 +78,7 @@ def sources(golden, family='LONG_CALL', margin='100'):
     costs = NativeOptionCostObservation.from_native(scope=scope,request_hash=option_request_hash(native),observed_at=utc_string(NOW),
         api_version='178',native_fields=dict(commission='1.7976931348623157e308',minCommission='1.7976931348623157e308',maxCommission='1.7976931348623157e308',commissionCurrency='USD'))
     preview = OrderPreview('BROKER_WHAT_IF',margin,costs.estimate_cash,'USD',(),utc_string(NOW),costs)
-    config = IBKROptionFeeConfig(monthly_contracts=0,routing='DIRECT',direct_venue='BOX',customer_class='PUBLIC_CUSTOMER',
+    config = IBKROptionFeeConfig(plan='PRO',monthly_contracts=0,routing='DIRECT',direct_venue='BOX',customer_class='PUBLIC_CUSTOMER',
         tax_rate='0',introducer_per_contract='0',introducer_per_order='0')
     profile = IBKROptionFeeProfileSource(context=spec.execution_target,profile_id=spec.execution_target.profile_id,
         profile_revision=7,connection_revision=2,config=config,config_hash=config_hash(config))

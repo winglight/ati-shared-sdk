@@ -59,3 +59,16 @@ fresh genuine RESEARCH snapshot but cannot authorize ENTRY. Financial ENTRY stil
 requires its native executable ENTRY snapshot and all existing Account/Orders/Risk
 checks. Independent model pricing, research scans and draft fee configuration do
 not require this financial proof or a new option quote before the session opens.
+
+
+An unspecified pricing plan is saved as `UNKNOWN`, never silently as Pro. Its
+commission and exchange components remain null with `PRICING_PLAN_UNKNOWN`,
+while independently known official components remain available. Existing
+explicitly saved Pro/Lite configurations are not rewritten by the draft default.
+
+The catalog exposes two hashes: `pricing_hash` pins the unchanged versioned
+financial-rule directory, including every rate/source field; `content_hash` also
+covers the complete UI/options metadata. `FeeEstimate.catalog_hash` continues to
+pin `pricing_hash`. Adding an UNKNOWN UI choice cannot invalidate historical
+Pro/Lite evidence; any change to a catalog rate or retained source changes the
+financial hash and its estimate replay.

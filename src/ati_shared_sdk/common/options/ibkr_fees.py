@@ -30,7 +30,7 @@ ORF = dict(AMEX='0.005', BATS='0.00476', BOX='0.022', CBOE='0.01248', C2='0.0141
 class IBKROptionFeeConfig(EvidenceModel):
     schema_version: Literal['ibkr-us-options-profile.v1'] = 'ibkr-us-options-profile.v1'
     source_version: str = SOURCE_VERSION
-    plan: Literal['PRO', 'LITE'] = 'PRO'
+    plan: Literal['UNKNOWN', 'PRO', 'LITE'] = 'UNKNOWN'
     monthly_contracts: int | None = Field(default=None, ge=0, le=2**53-1)
     routing: Literal['SMART', 'DIRECT'] = 'SMART'
     direct_venue: str | None = None
@@ -208,11 +208,18 @@ def catalog():
         exchange_total=None, all_in_total=None,
         reason_codes=['SMART_EXECUTION_VENUE_UNKNOWN', 'LIQUIDITY_AND_COUNTERPARTY_MAY_BE_UNKNOWN',
             'TAX_AND_INTRODUCER_ARE_ACCOUNT_SPECIFIC', 'COMPONENT_RANGES_ARE_NOT_FUTURE_GUARANTEES'])
+    # Freeze the unchanged published financial rule directory before adding
+    # UI/default metadata. This equals the original e5f8075 catalog hash, so
+    # explicitly saved PRO/LITE estimates keep their exact historical replay.
+    value['pricing_hash'] = digest(value)
+    value['options']['plan'] = ['UNKNOWN', *value['options']['plan']]
     value['content_hash'] = digest(value)
     return value
 
 
 def _commission(config, premium, quantity, before):
+    require(config.plan in {'PRO', 'LITE'}, 'PRICING_PLAN_UNKNOWN',
+        'The actual IBKR pricing plan is unknown; do not infer Pro or Lite.')
     if config.routing == 'DIRECT':
         return max(Decimal('1'), Decimal(quantity))
     total, remaining, count = Decimal(0), quantity, before
@@ -279,9 +286,12 @@ def estimate(config, query):
             buy = leg.ratio > 0 if query.action == 'OPEN' else leg.ratio < 0
             side = 'BUY' if buy else 'SELL'
             commission = (_commission(config, premium, quantity, count or 0) * query.attempts
-                if config.routing == 'DIRECT' or count is not None else None)
+                if config.plan != 'UNKNOWN' and (config.routing == 'DIRECT' or count is not None) else None)
+            commission_reasons = (['PRICING_PLAN_UNKNOWN'] if config.plan == 'UNKNOWN' else [])
+            if commission is None and count is None:
+                commission_reasons.append('MONTHLY_CONTRACT_VOLUME_UNKNOWN')
             add('COMMISSION', commission, 'max(USD1 per leg, marginal commission for the initial attempt) * attempts; no future-volume discount credited',
-                [COMMISSION_SOURCE], leg.leg_id, ['MONTHLY_CONTRACT_VOLUME_UNKNOWN'] if commission is None else [])
+                [COMMISSION_SOURCE], leg.leg_id, commission_reasons)
             if count is not None:
                 count += quantity
             add('OCC', Decimal('0.025') * total_quantity, 'USD0.025 * contracts * attempts', [COMMISSION_SOURCE], leg.leg_id)
@@ -331,7 +341,7 @@ def estimate(config, query):
                 'ATTEMPTS_ASSUME_EACH_FULL_ORDER', 'ATTEMPTS_REPEAT_INITIAL_VOLUME_TIER_NO_FUTURE_DISCOUNT',
                 'DECLARED_PREMIUM_NOT_FUTURE_SELL_CEILING',
                 'PROFILE_TAX_BASE_ASSUMPTION', 'PUBLISHED_RATE_SNAPSHOT_SUBJECT_TO_CHANGE'],
-            source_refs=source_refs, catalog_hash=catalog()['content_hash'],
+            source_refs=source_refs, catalog_hash=catalog()['pricing_hash'],
             config_hash=config_hash(config), query_hash=digest(query.model_dump(mode='json')),
             execution_authority=False, guaranteed_upper_bound=False)
         return IBKROptionFeeEstimate(evidence_hash=digest(wire), **wire)
