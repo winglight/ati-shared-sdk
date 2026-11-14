@@ -59,3 +59,27 @@ async def test_rolling_live_owner_filters_consumed_and_retains_context():
     vars['stateMachineCheckpoints']['debug-node']['TEST|5m']['programRef']['version']='bad'
     bad=await engine.debug_node(node_type='feature.state_machine',config=CONFIG,resolved_inputs={'features':env(rows)},runtime_mode='live',variables=vars)
     assert bad.status=='failed'
+
+@pytest.mark.asyncio
+async def test_registered_native_warmup_then_scoring_matches_full_scan():
+    from ati_shared_sdk.common.historical_runtime.stateful_warmup import prime_state_machine_features
+    from ati_shared_sdk.common.workflow_runtime.workflow_engine import StrategyStudioWorkflowEngine
+    from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
+    # A native precomputed boundary fixture exercises the existing owner API;
+    # it is not a market source admission assertion.
+    w=StrategyStudioWorkflowDefinition.model_validate({'workflowId':'warm-registered','name':'Warm registered',
+      'nodes':[{'nodeId':'prefix','type':'feature.indicator_pack','title':'Prefix'},
+               {'nodeId':'pool','type':'feature.state_machine','title':'Pool','config':CONFIG}],
+      'edges':[{'fromNodeId':'prefix','toNodeId':'pool','toInputKey':'features','fromPath':'$'}],
+      'outputNodeId':'pool'})
+    data=bars(8);data[0]['levelEvents']=[dict(level=103.,originBarIndex=0,side=1,sourceClass=3,kind='prior')]
+    envelope={'data':{'featureRows':data,'latest':data[-1],'rows':len(data)},'artifacts':{'bars':data}}
+    warm=await prime_state_machine_features(StrategyStudioWorkflowEngine(),w,
+        precomputed_node_outputs={'prefix':envelope},before=data[4]['timestamp'],variables={'runtimeMode':'backtest'})
+    assert 'pool' in warm.checkpoints
+    import json
+    cp=json.loads(json.dumps(warm.checkpoints['pool']))
+    score=scan_state_machine(data[4:],CONFIG,checkpoints=cp)
+    full=scan_state_machine(data,CONFIG)
+    assert score.checkpoints==full.checkpoints
+    assert score.feature_rows==full.feature_rows[4:]

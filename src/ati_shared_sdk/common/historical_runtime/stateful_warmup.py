@@ -181,6 +181,10 @@ def _market_only_feedback_projection(workflow, projections=None):
             continue
         try:
             program = compile_runtime_state_machine_program(node.config)
+            if program.registered_program is not None:
+                # This optimization proves DSL expression reads only. Do not
+                # interpret an empty expression set as proof for a pure reducer.
+                continue
             expressions = list(program.exports.values())
             variables = set()
             for machine in program.machines:
@@ -258,6 +262,9 @@ def _reads_execution_feedback(node):
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
     try:
         program = compile_runtime_state_machine_program(node.config)
+        if program.registered_program is not None:
+            parameters = program.registered_program.parameters
+            return bool({parameters["eventsField"], parameters["atrField"]} & EXECUTION_FEEDBACK_FIELDS)
         expressions = list(program.exports.values())
         for machine in program.machines:
             for transition in machine.transitions:

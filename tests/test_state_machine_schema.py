@@ -54,7 +54,10 @@ def _valid_config() -> dict[str, object]:
 
 
 def test_state_machine_node_schema_matches_closed_evaluation_contract() -> None:
-    schema = FeatureStateMachineNode.DEFINITION.config_schema
+    union = FeatureStateMachineNode.DEFINITION.config_schema
+    assert len(union["oneOf"]) == 2
+    schema = union["oneOf"][0]  # Original DSL contract is unchanged.
+    assert union["oneOf"][1]["properties"]["version"]["const"] == "feature_state_machine.registered.v1"
     evaluation = schema["properties"]["evaluation"]
 
     assert schema["additionalProperties"] is False

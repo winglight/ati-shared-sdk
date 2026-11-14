@@ -65,6 +65,8 @@ def compile_liquidity_level_config(config):
         _integer(spec[key], key, 1, maximum)
     _integer(spec['maxAgeBars'], 'maxAgeBars', 0, 1000000)
     for key in ('equalityAtrMultiplier', 'minimumSweepDepthAtr'):
+        if isinstance(spec[key], bool) or not isinstance(spec[key], (int, float)):
+            raise ValueError(f'{key} must be numeric configuration')
         spec[key] = _number(spec[key], key)
         if spec[key] < 0:
             raise ValueError(f'{key} must be nonnegative')
@@ -149,11 +151,13 @@ def step_liquidity_state(state, row, spec, bar_index):
     high, low, close = (_number(row.get(key), key) for key in ('high', 'low', 'close'))
     if low > high or not low <= close <= high:
         raise ValueError('invalid bar price bounds')
-    raw_atr = row.get(spec['atrField'])
+    if spec['atrField'] not in row or spec['eventsField'] not in row:
+        raise ValueError('required liquidity input column missing')
+    raw_atr = row[spec['atrField']]
     atr = None if raw_atr is None else _number(raw_atr, 'atr')
     if atr is not None and atr < 0:
         raise ValueError('atr must be nonnegative')
-    events = row.get(spec['eventsField'], [])
+    events = row[spec['eventsField']]
     if not isinstance(events, list) or len(events) > spec['maxEventsPerBar']:
         raise ValueError('invalid liquidity events')
     # Validate every event before touching even the private copy.
