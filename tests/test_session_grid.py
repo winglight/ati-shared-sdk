@@ -119,3 +119,18 @@ def test_large_continuous_grid_stays_constant_space():
     assert grid.count>13_000_000 and len(grid.segments)==1
     assert grid.index_of('2000-01-01T00:00Z')==0
     assert grid.index_of('2024-12-31T23:59Z')==grid.count-1
+
+
+@pytest.mark.parametrize('minutes', [1, 5, 15])
+def test_compact_intersection_keeps_original_labels_and_reindexes_offsets(minutes):
+    from ati_shared_sdk.common.market_data.session_grid import session_bar_grid
+    grid = session_bar_grid(row(), timedelta(minutes=minutes))
+    lower, upper = stamp('2019-05-07T20:09:32Z'), stamp('2019-05-07T20:46Z')
+    expected = tuple(x for x in grid.iter_labels() if lower <= x < upper)
+    clipped = grid.clipped(start=lower, end=upper)
+    assert tuple(clipped.iter_labels()) == expected
+    assert clipped.count == len(expected)
+    assert [clipped.index_of(x) for x in expected] == list(range(len(expected)))
+    assert grid.clipped(start=lower, end=lower).count == 0
+    with pytest.raises(ValueError, match='reversed'):
+        grid.clipped(start=upper, end=lower)

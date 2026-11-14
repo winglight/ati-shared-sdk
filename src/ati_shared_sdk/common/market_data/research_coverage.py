@@ -6,7 +6,9 @@ session consumers never import or bypass those Cloud-specific branches.
 from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Mapping
-from ati_shared_sdk.common.market_data.session_grid import session_bar_starts
+from ati_shared_sdk.common.market_data.session_grid import (
+    SessionBarGrid, session_bar_grid, session_bar_starts as session_bar_starts,
+)
 from ati_shared_sdk.common.historical_runtime.bar_coverage import (
     BAR_COVERAGE_SCHEMA_VERSION as BAR_COVERAGE_SCHEMA_VERSION,
     MAX_MISSING_BAR_RATIO as MAX_MISSING_BAR_RATIO,
@@ -45,7 +47,7 @@ def _eth_source_sessions(
     for row in canonical["sessions"]:
         opened, closed = _utc(row["sessionOpen"]), _utc(row["sessionClose"])
         # Paused envelopes remain visible even when a window has zero labels.
-        if (session_bar_starts(row, step, start=lower, end=upper)
+        if (session_bar_grid(row, step, start=lower, end=upper).count
                 or (len(row.get("matchingIntervals", [])) > 1 and opened < upper and closed > lower)):
             result[row["date"]] = row
     return result
@@ -121,37 +123,50 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
             _validate_eth_session(row, eth_sessions.get(label))
         dates.add(label)
         previous_close = closed
-        full_grid = ({query_start} if timeframe == "1d" else
-                     set(session_bar_starts(row, step)))
-        expected = {stamp for stamp in full_grid if lower <= stamp < upper}
+        full_grid = (SessionBarGrid(step, ((query_start, 1, 0),), 1) if timeframe == "1d" else
+                     session_bar_grid(row, step))
+        expected = full_grid.clipped(start=lower, end=upper)
         paused_overlap = bool(eth_sessions is not None and len(row.get("matchingIntervals", [])) > 1
                               and opened < upper and closed > lower)
-        if (not expected and not paused_overlap) or len(expected) != counts["expectedBars"]:
+        if (not expected.count and not paused_overlap) or expected.count != counts["expectedBars"]:
             raise ValueError("source expected bars do not match the requested session grid")
         ranges = row.get("missingBarRanges")
         if not isinstance(ranges, list):
             raise ValueError("source missing bar ranges are unavailable")
-        missing: set[datetime] = set()
+        missing = 0
+        missing_grids = []
         previous_end = None
         for item in ranges:
             if not isinstance(item, Mapping):
                 raise ValueError("invalid source missing bar range")
             range_start, range_end = _utc(item.get("startTime")), _utc(item.get("endTime"))
-            candidates = {stamp for stamp in expected if range_start <= stamp < range_end}
-            if (not candidates or min(candidates) != range_start
-                    or max(candidates) - min(candidates) != (len(candidates) - 1) * step
-                    or range_end != min(max(candidates) + step, closed)
+            candidates = expected.clipped(start=range_start, end=range_end)
+            first = candidates.segments[0][0] if candidates.count else None
+            last = (candidates.segments[-1][0] + (candidates.segments[-1][1] - 1) * step
+                    if candidates.count else None)
+            if (not candidates.count or first != range_start
+                    or last - first != (candidates.count - 1) * step
+                    or range_end != min(last + step, closed)
                     or (previous_end is not None and range_start <= previous_end)
-                    or _count(item.get("missingBars"), "missingBars") != len(candidates)):
+                    or _count(item.get("missingBars"), "missingBars") != candidates.count):
                 raise ValueError("source missing range does not match the requested session grid")
-            missing.update(candidates)
+            missing += candidates.count
+            missing_grids.append(candidates)
             previous_end = range_end
-        if len(missing) != counts["missingBars"]:
+        if missing != counts["missingBars"]:
             raise ValueError("source missing ranges do not reconcile with exact counts")
         checked.append(counts)
-        clipped = {stamp for stamp in expected if start <= stamp < end}
-        if clipped or (paused_overlap and opened < end and closed > start):
-            observed = clipped - missing
+        clipped = expected.clipped(start=start, end=end)
+        if clipped.count or (paused_overlap and opened < end and closed > start):
+            lost_ranges = []
+            for grid in missing_grids:
+                lost = grid.clipped(start=start, end=end)
+                if lost.count:
+                    first = lost.segments[0][0]
+                    last = lost.segments[-1][0] + (lost.segments[-1][1] - 1) * step
+                    lost_ranges.append({"startTime": _text(first), "endTime": _text(min(last + step, closed)),
+                                        "missingBars": lost.count})
+            observed = clipped.count - sum(item["missingBars"] for item in lost_ranges)
             selected.append({
                 "date": label, "startTime": _text(query_start), "endTime": _text(query_end),
                 "sessionOpen": _text(opened), "sessionClose": _text(closed),
@@ -159,8 +174,8 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
                                             "endTime": _text(_utc(item["endTime"]))}
                                            for item in eth_sessions[label]["matchingIntervals"]]}
                    if eth_sessions is not None else {}),
-                **evaluate_bar_coverage(expected_bars=len(clipped), observed_bars=len(observed)),
-                "missingBarRanges": missing_bar_ranges(clipped, observed, step=step, session_close=closed),
+                **evaluate_bar_coverage(expected_bars=clipped.count, observed_bars=observed),
+                "missingBarRanges": lost_ranges,
             })
     if eth_sessions is not None and dates != set(eth_sessions):
         raise ValueError("source ETH bar coverage sessions do not cover the canonical calendar")

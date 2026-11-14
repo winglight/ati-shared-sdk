@@ -78,6 +78,22 @@ class SessionBarGrid:
             for index in range(count):
                 yield first + index * self.step
 
+    def clipped(self, *, start: Any, end: Any) -> SessionBarGrid:
+        """Intersect existing labels with [start,end) in O(segment count)."""
+        lower, upper = _instant(start), _instant(end)
+        if lower > upper:
+            raise ValueError("session grid clipping bounds are reversed")
+        segments = []
+        size = 0
+        for first, count, _ in self.segments:
+            left = max(0, -(-(lower - first) // self.step))
+            right = min(count, -(-(upper - first) // self.step))
+            retained = max(0, right - left)
+            if retained:
+                segments.append((first + left * self.step, retained, size))
+                size += retained
+        return SessionBarGrid(self.step, tuple(segments), size)
+
 
 def session_bar_grid(row: Mapping[str, Any], step: timedelta, *,
                      start: Any = None, end: Any = None) -> SessionBarGrid:
