@@ -693,3 +693,23 @@ _CAPABILITIES['feature.state_machine'].append({
     'exclusions': ['flat_position_spoof', 'position_inference', 'paper', 'live'],
     'environmentCoverage': ['research', 'backtest', 'simulation', 'replay'], 'priority': 100,
 })
+
+# Program identity is executable configuration, not a prose selection hint.
+from ..strategy_semantics.registered_state_programs import registered_program_contract, VERSION as REGISTERED_STATE_VERSION
+_registered_liquidity_contract = registered_program_contract()
+_CAPABILITIES['feature.state_machine'].append({
+    'capabilityId':'stateful.registered_liquidity_lifecycle.v1',
+    'requirementKinds':['stateful_lifecycle'],'behaviorModes':['registered_liquidity_lifecycle'],
+    'ownershipScopes':['strategy_graph'],
+    'inputs':{'features':{'valueTypes':['feature_set'],'clockRoles':['decision_clock'],'cardinality':'one'}},
+    'output':{'valueType':'feature_set','clock':'input_clock','cardinality':'input_rows'},
+    'statefulness':'partitioned_ordered_state',
+    'programRef':copy.deepcopy(_registered_liquidity_contract['programRef']),
+    'configDefaults':{'version':REGISTERED_STATE_VERSION,
+        'programRef':copy.deepcopy(_registered_liquidity_contract['programRef']),
+        'parameters':copy.deepcopy(_registered_liquidity_contract['parameters'])},
+    'declaredOutputs':list(_registered_liquidity_contract['outputs']),
+    'guarantees':['versioned_pure_program','state_machine_owned_checkpoint','ordered_events','cross_before_expiry'],
+    'exclusions':['order_execution','calendar_inference','implicit_rolling_reset'],
+    'environmentCoverage':['research','backtest','simulation','paper','live','replay'],'priority':100,
+})

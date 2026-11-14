@@ -68,6 +68,44 @@ def compile_registered_program(config, *, available_features=None):
         raise StateMachineError(str(exc),code='state_machine_registered_program_invalid',path='config') from exc
 
 
+def validate_registered_checkpoints(compiled, checkpoints):
+    from .feature_frame import parse_utc_timestamp, utc_iso
+    from .liquidity_pool_reducer import validate_liquidity_state
+    if checkpoints is None: return {}
+    if not isinstance(checkpoints, Mapping): raise ValueError('checkpoints must be a partition map')
+    for key, cp in checkpoints.items():
+        if (not isinstance(key,str) or not isinstance(cp,Mapping) or
+            set(cp)!={'schemaVersion','configHash','programRef','partition','lastInputTimestamp','lastInputBarIndex','componentState'} or
+            cp['schemaVersion']!=CHECKPOINT_VERSION or cp['configHash']!=compiled.config_hash or
+            cp['programRef']!=compiled.registered_program.reference or
+            not isinstance(cp['partition'],list) or len(cp['partition'])!=2 or
+            any(not isinstance(v,str) or not v or '|' in v for v in cp['partition']) or
+            '|'.join(cp['partition'])!=key or type(cp['lastInputBarIndex']) is not int or
+            not 0<=cp['lastInputBarIndex']<2**53-1):
+            raise ValueError('registered checkpoint identity mismatch')
+        stamp=parse_utc_timestamp(cp['lastInputTimestamp'],path='checkpoint.lastInputTimestamp')
+        if utc_iso(stamp)!=cp['lastInputTimestamp']:raise ValueError('checkpoint timestamp must be canonical')
+        validate_liquidity_state(cp['componentState'],compiled.registered_program.parameters,cp['lastInputBarIndex'])
+    return checkpoints
+
+
+def registered_incremental_input(rows, config, checkpoints):
+    """Retain source history for upstream computations; advance this owner once."""
+    from .feature_frame import normalize_feature_frame, parse_utc_timestamp
+    compiled=compile_registered_program(config)
+    validated=validate_registered_checkpoints(compiled,checkpoints)
+    if any(any(k in r and r[k] is not True for k in ('closed','confirmed','is_closed','isClosed')) for r in rows):
+        raise ValueError('registered state programs require closed rows')
+    normalized=normalize_feature_frame(rows,partition_by=compiled.partition_by)
+    fresh=[]
+    for row in normalized:
+        key='|'.join(str(row[k]) for k in compiled.partition_by)
+        cp=validated.get(key)
+        if cp is None or parse_utc_timestamp(row['timestamp'],path='timestamp')>parse_utc_timestamp(cp['lastInputTimestamp'],path='checkpoint'):
+            fresh.append(row)
+    return fresh, compiled
+
+
 def scan_registered_program(rows,compiled,*,checkpoints=None):
     from .feature_frame import normalize_feature_frame,parse_utc_timestamp,utc_iso
     from .state_machine import StateMachineError,StateMachineScanResult
@@ -79,7 +117,7 @@ def scan_registered_program(rows,compiled,*,checkpoints=None):
         normalized=normalize_feature_frame(rows,partition_by=compiled.partition_by)
         if checkpoints is not None and not isinstance(checkpoints,Mapping):
             raise ValueError('checkpoints must be a partition map')
-        staged=deepcopy(dict(checkpoints or {})); output=[]
+        staged=deepcopy(dict(validate_registered_checkpoints(compiled, checkpoints))); output=[]
         for row in normalized:
             partition=[row[k] for k in compiled.partition_by]
             if any(not isinstance(x,str) or not x or '|' in x for x in partition):

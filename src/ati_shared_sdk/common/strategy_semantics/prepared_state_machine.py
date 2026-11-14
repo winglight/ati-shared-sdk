@@ -36,7 +36,7 @@ class _PreparedStateMachine:
 def _prepare_state_machine(program: sm.CompiledStateMachineProgram) -> _PreparedStateMachine:
     # Do not borrow a public mutable AST: callers may continue editing it.
     owned = deepcopy(program)
-    if not _PreparedStateMachine(owned, {}, {}).compatible():
+    if owned.registered_program is not None or not _PreparedStateMachine(owned, {}, {}).compatible():
         return _PreparedStateMachine(owned, {}, {}, enabled=False)
     expressions = list(owned.exports.values())
     for machine in owned.machines:

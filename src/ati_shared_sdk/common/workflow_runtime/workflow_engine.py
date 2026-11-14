@@ -5211,6 +5211,28 @@ class StrategyStudioWorkflowEngine:
         incremental_replay = bool(context.variables.get("__statefulIncrementalReplay__"))
         checkpoints = context.variables.get("stateMachineCheckpoints")
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
+        if incremental_replay and node.config.get('version') == 'feature_state_machine.registered.v1':
+            from ..strategy_semantics.registered_state_programs import registered_incremental_input
+            feature_rows, registered_program = registered_incremental_input(feature_rows, node.config, checkpoint_for_node)
+            if not feature_rows:
+                previous_rows = context.variables.get('stateMachinePreviousRows')
+                previous = previous_rows.get(node.node_id) if isinstance(previous_rows, Mapping) else None
+                if not isinstance(previous, Mapping):
+                    raise ValueError('registered state context-only replay requires saved previous output')
+                partition = '|'.join(str(previous.get(k)) for k in registered_program.partition_by)
+                saved = (checkpoint_for_node or {}).get(partition)
+                if not saved or previous.get('timestamp') != saved['lastInputTimestamp']:
+                    raise ValueError('registered previous output does not match checkpoint cursor')
+                carried = dict(previous)
+                return {'type':'feature_set','data':{'latest':carried,'featureRows':[carried],'rows':1,'symbol':carried.get('symbol')},
+                    'meta':{'featureNames':sorted(carried),'stateMachineVersion':node.config['version'],
+                            'windowRequiresFixedOrigin':True,'incrementalReplayContextRows':1},
+                    'trace':{'transitions':[]},'artifacts':{'bars':[carried],'stateMachineCheckpoints':checkpoint_for_node},
+                    'stats':{'rows':1,'processedRows':0,'transitions':0}}
+            # Rows have already been filtered by the verified owner cursor. Do
+            # not subtract upstream replay-context metadata a second time.
+            features = {**features, 'meta':{**features.get('meta',{}),'incrementalReplayContextRows':0}} if isinstance(features,Mapping) else features
+
         if incremental_replay and isinstance(features, Mapping):
             feature_meta = features.get("meta")
             raw_context_rows = (
@@ -5267,7 +5289,7 @@ class StrategyStudioWorkflowEngine:
                             },
                             "meta": {
                                 "featureNames": sorted(carried.keys()),
-                                "stateMachineVersion": "feature_state_machine.v1",
+                                "stateMachineVersion": node.config.get("version", "feature_state_machine.v1"),
                                 "windowDslVersion": WINDOW_DSL_VERSION,
                                 "incrementalReplayContextRows": 1,
                             },
@@ -5351,7 +5373,7 @@ class StrategyStudioWorkflowEngine:
             },
             "meta": {
                 "featureNames": sorted(latest.keys()),
-                "stateMachineVersion": "feature_state_machine.v1",
+                "stateMachineVersion": node.config.get("version", "feature_state_machine.v1"),
                 "windowDslVersion": WINDOW_DSL_VERSION,
                 "windowRequiresFixedOrigin": compiled_program.windows.requires_full_history or compiled_program.requires_unbounded_history,
                 "requiredWarmup": result.required_warmup,
