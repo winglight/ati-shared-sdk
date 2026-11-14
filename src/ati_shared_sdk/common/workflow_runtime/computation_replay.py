@@ -30,14 +30,15 @@ def formula_replay_history(tree: ast.AST) -> int:
 
 
 def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
+    from ..strategy_semantics.indicator_kernels.causal_components import CAUSAL_REPLAY_VERSIONS
     feature_input = plan.source_version == "computation_transform.v1"
     available_features: set[str] = set()
     for item in plan.computations:
         if item.condition.condition_type != "always":
             return False
         if item.kind == "indicator":
-            if (item.implementation_name not in _NATIVE_KERNELS
-                    or item.implementation_version != "1.0.0"
+            if ((item.implementation_name, item.implementation_version) not in CAUSAL_REPLAY_VERSIONS
+                    and (item.implementation_name not in _NATIVE_KERNELS or item.implementation_version != "1.0.0")
                     or any(not (ref.startswith("source." if feature_input else "bar.")
                                  or (ref.startswith("feature.")
                                      and ref.split(".", 1)[1] in available_features))

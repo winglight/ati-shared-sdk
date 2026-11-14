@@ -379,3 +379,15 @@ def get_node_integration_guide(node_type: str) -> dict[str, Any] | None:
 
 
 __all__ = ["NODE_INTEGRATION_GUIDES", "get_node_integration_guide"]
+
+# Extend the authoritative guide; do not introduce a parallel documentation path.
+from ..strategy_semantics.registered_state_programs import registered_program_contract
+NODE_INTEGRATION_GUIDES['feature.state_machine']['registeredPrograms'] = [registered_program_contract()]
+NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamSteps'] += [
+    'For a catalog registered program, select its exact programRef and config version, bind typed parameters and optional declared output aliases; do not mix DSL machines, expressions, stores, or transitions into that branch.',
+    'The state-machine node owns partition clocks, incremental checkpoints and atomic restore; the registered pure reducer owns no persistence. Preserve the admitted startup history and resume checkpoints instead of resetting on each rolling input window.',
+]
+NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamStepsZh'] += [
+    '使用目录注册程序时，选择精确 programRef 和配置版本，仅绑定类型化参数及可选声明输出别名；禁止在该分支混入 DSL machines、表达式、stores 或 transitions。',
+    '状态机节点负责分区时钟、增量检查点和原子恢复；注册纯算法不负责持久化。保留已受理启动历史并续接检查点，不随每次滚动输入窗口重置。',
+]

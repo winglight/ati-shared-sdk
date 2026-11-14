@@ -314,7 +314,8 @@ class FeatureCheckpointReplay:
                 rows = data.get("featureRows")
                 if not isinstance(rows, list):
                     raise ValueError("simulation_feature_checkpoint_feature_rows_missing")
-                partition_by = node.config.get("partitionBy") or ["symbol"]
+                from ..strategy_semantics.state_machine import compile_state_machine_config
+                partition_by = compile_state_machine_config(node.config).partition_by
                 normalized = normalize_feature_frame(rows, partition_by=partition_by)
                 partitions = partition_feature_frame(normalized, partition_by)
                 saved = self.checkpoints.get(key, {})

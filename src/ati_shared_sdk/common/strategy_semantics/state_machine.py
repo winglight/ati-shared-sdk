@@ -141,6 +141,7 @@ class CompiledStateMachineProgram:
     required_lookback: int
     requires_unbounded_history: bool = False
     export_shorthand_names: frozenset[str] = frozenset()
+    registered_program: Any = None
 
 
 @dataclass
@@ -194,6 +195,9 @@ def compile_state_machine_config(
     *,
     available_features: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> CompiledStateMachineProgram:
+    if config.get("version") == "feature_state_machine.registered.v1":
+        from .registered_state_programs import compile_registered_program
+        return compile_registered_program(config, available_features=available_features)
     _reject_unknown_fields(config, _CONFIG_FIELDS, path="config")
     if config.get("version") != STATE_MACHINE_VERSION:
         raise StateMachineError("Unsupported state-machine version.", code="state_machine_version_unsupported", path="config.version")
@@ -444,6 +448,9 @@ def scan_state_machine(
     _prepared_scalar: Any = None,
 ) -> StateMachineScanResult:
     compiled = program if isinstance(program, CompiledStateMachineProgram) else compile_state_machine_config(program)
+    if compiled.registered_program is not None:
+        from .registered_state_programs import scan_registered_program
+        return scan_registered_program(rows, compiled, checkpoints=checkpoints)
     if compiled.config.get('executionPositionContext') is not None:
         from ..execution_position_context import (ExecutionPositionContextSnapshot,
             require_execution_position_snapshot, execution_position_feature_row)

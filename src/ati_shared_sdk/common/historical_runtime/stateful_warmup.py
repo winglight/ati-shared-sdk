@@ -7,6 +7,8 @@ semantics; a synthetic flat-position history must never seed those machines.
 """
 from __future__ import annotations
 
+from ..strategy_semantics.state_machine import compile_state_machine_config
+
 import copy
 from .feature_observation import observe_prefix
 from collections.abc import Mapping
@@ -179,6 +181,10 @@ def _market_only_feedback_projection(workflow, projections=None):
             continue
         try:
             program = compile_runtime_state_machine_program(node.config)
+            if program.registered_program is not None:
+                # This optimization proves DSL expression reads only. Do not
+                # interpret an empty expression set as proof for a pure reducer.
+                continue
             expressions = list(program.exports.values())
             variables = set()
             for machine in program.machines:
@@ -256,6 +262,9 @@ def _reads_execution_feedback(node):
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
     try:
         program = compile_runtime_state_machine_program(node.config)
+        if program.registered_program is not None:
+            parameters = program.registered_program.parameters
+            return bool({parameters["eventsField"], parameters["atrField"]} & EXECUTION_FEEDBACK_FIELDS)
         expressions = list(program.exports.values())
         for machine in program.machines:
             for transition in machine.transitions:
@@ -388,7 +397,7 @@ def _can_page_boundary(nodes, incoming, eligible, output):
         for key in eligible:
             if nodes[key].type != "feature.state_machine":
                 continue
-            fields = nodes[key].config.get("partitionBy") or ["symbol"]
+            fields = compile_state_machine_config(nodes[key].config).partition_by
             if any(field not in row for field in fields):
                 return False
             partition = tuple(row[field] for field in fields)
@@ -471,7 +480,7 @@ async def _prime_pages(engine, workflow, nodes, incoming, eligible, boundary_key
             if not isinstance(saved, Mapping) or len(saved) != 1:
                 raise ValueError("State-machine warmup initial state requires a single matching partition")
             if rows:
-                fields = nodes[key].config.get("partitionBy") or ["symbol"]
+                fields = compile_state_machine_config(nodes[key].config).partition_by
                 partition = "|".join(str(rows[0][field]) for field in fields)
                 if set(saved) != {partition}:
                     raise ValueError("State-machine warmup initial state requires a single matching partition")

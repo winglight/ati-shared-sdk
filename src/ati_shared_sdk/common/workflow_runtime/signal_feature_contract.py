@@ -157,6 +157,8 @@ def declared_feature_output_fields(
             from ..execution_position_context import EXECUTION_POSITION_FEATURES
             from ..historical_runtime.entry_capacity import ENTRY_CAPACITY_FEATURES
             fields.update(EXECUTION_POSITION_FEATURES | ENTRY_CAPACITY_FEATURES)
+        from ..strategy_semantics.registered_state_programs import registered_output_names
+        fields.update(registered_output_names(config))
         exports = config.get("exports")
         if isinstance(exports, Mapping):
             fields.update(str(name).strip() for name in exports if str(name).strip())
@@ -478,6 +480,8 @@ def available_signal_rule_features(workflow: Any, signal_node_id: str | None = N
         if not isinstance(config, Mapping):
             continue
         if getattr(node, "type", None) == "feature.state_machine":
+            from ..strategy_semantics.registered_state_programs import registered_output_names
+            features.update(registered_output_names(config))
             exports = config.get("exports")
             if isinstance(exports, Mapping):
                 features.update(str(key).strip() for key in exports if str(key).strip())
@@ -604,6 +608,8 @@ def available_state_machine_features(workflow: Any, state_machine_node_id: str) 
                     if isinstance(computation, Mapping):
                         add_output_names(computation.get("outputs"))
         elif node_type == "feature.state_machine":
+            from ..strategy_semantics.registered_state_programs import registered_output_names
+            features.update(registered_output_names(config))
             exports = config.get("exports")
             if isinstance(exports, Mapping):
                 features.update(str(key).strip() for key in exports if str(key).strip())

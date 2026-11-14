@@ -40,9 +40,9 @@ def test_computation_catalog_is_projected_from_all_executable_definitions() -> N
     catalog = get_computation_catalog()
 
     assert catalog["schemaVersion"] == "computation_catalog.v2"
-    assert len(catalog["items"]) == 36
+    assert len(catalog["items"]) == 47
     assert len(catalog["fingerprint"]) == 64
-    assert len(INDICATOR_REGISTRY.definitions()) == 36
+    assert len(INDICATOR_REGISTRY.definitions()) == 47
     assert {
         "rolling_mean", "rolling_stddev", "rolling_zscore", "rolling_median",
         "rolling_quantile", "rolling_percentile_rank", "session_time_quantile",
@@ -60,7 +60,7 @@ def test_computation_catalog_is_projected_from_all_executable_definitions() -> N
         assert all(port["description"] and port["descriptionZh"] for port in item["outputs"])
         assert item["defaultInstance"]["condition"] == {"type": "always"}
         ComputationCompiler().compile({
-            "version": "indicator_pack.v3",
+            "version": "computation_transform.v1" if item.get("preferredNodeType") == "feature.computation_transform" else "indicator_pack.v3",
             "computations": [item["defaultInstance"]],
         })
 
@@ -283,10 +283,27 @@ def test_v3_formula_rejects_string_time_passthrough_with_generation_error_path()
 def test_every_catalog_default_executes_through_the_same_generic_node_executor() -> None:
     engine = StrategyStudioWorkflowEngine()
     for item in get_computation_catalog()["items"]:
+        transform = item.get('preferredNodeType') == 'feature.computation_transform'
+        if transform:
+            # These kernels consume prior typed features, not raw OHLC alone.
+            # Build real producer output; do not invent absent signal/period data.
+            from test_source_oracle import inputs, pipeline
+            from datetime import datetime, timedelta
+            feature_rows, _ = pipeline(inputs(30))
+            for row in feature_rows:
+                for alias in item['defaultInstance']['outputs'].values():
+                    row.pop(alias, None)
+                start = datetime.fromisoformat(row['timestamp'])
+                row.update(start=start.isoformat(), end=(start+timedelta(minutes=5)).isoformat(),
+                           periodIdentity='SYNTHETIC_TEST_PERIOD', referenceValue=row['close'], levelEvents=[])
+            payload = {'type':'feature_set','data':{'featureRows':feature_rows,'latest':feature_rows[-1],'rows':30},'artifacts':{'bars':feature_rows}}
+            resolved = {'features':payload}
+        else:
+            resolved = {'bars':_bars(30)}
         run = asyncio.run(engine.debug_node(
-            node_type="feature.indicator_pack",
-            config={"version": "indicator_pack.v3", "computations": [item["defaultInstance"]]},
-            resolved_inputs={"bars": _bars(30)},
+            node_type='feature.computation_transform' if transform else 'feature.indicator_pack',
+            config={'version':'computation_transform.v1' if transform else 'indicator_pack.v3', 'computations':[item['defaultInstance']]},
+            resolved_inputs=resolved,
         ))
         assert run.status == "completed", f"{item['name']}: {run.error}"
         assert len(run.output["data"]["featureRows"]) == 30
@@ -347,7 +364,7 @@ def test_indicator_pack_v3_feature_rows_are_identical_across_runtime_modes() -> 
 
 
 def test_all_24_legacy_registry_items_have_v2_to_v3_output_parity() -> None:
-    catalog_by_name = {item["name"]: item for item in get_computation_catalog()["items"]}
+    catalog_by_name = {item["name"]: item for item in get_computation_catalog()["items"] if item["version"] == "1.0.0"}
     bars = _bars(30)
     engine = StrategyStudioWorkflowEngine()
     legacy_definitions = list_indicator_definitions()

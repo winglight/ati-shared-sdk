@@ -598,7 +598,9 @@ def list_indicator_definitions() -> list[dict[str, Any]]:
 
     definitions: list[dict[str, Any]] = []
     for definition in INDICATOR_REGISTRY.definitions():
-        if definition.name not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
+        # Legacy configured features have no version selector and execute v1.
+        # New versioned kernels remain available in computation_catalog.v2 only.
+        if definition.version != "1.0.0" or definition.name not in SUPPORTED_CONFIGURED_FEATURE_TYPES:
             continue
         params: dict[str, Any] = {}
         for parameter in definition.parameters:
@@ -1012,3 +1014,15 @@ __all__ = [
     "validate_feature_node_config_template",
     "validate_node_config_template",
 ]
+
+from ..strategy_semantics.registered_state_programs import registered_program_contract, VERSION as REGISTERED_STATE_VERSION
+_registered_program = registered_program_contract()
+_NODE_CONFIG_TEMPLATES['feature.state_machine'] += ({
+    'templateId':'state_machine.registered_liquidity_lifecycle',
+    'name':'Registered liquidity lifecycle','nameZh':'注册流动性生命周期',
+    'description':'Versioned pure reducer owned by the existing state-machine clock and checkpoints.',
+    'descriptionZh':'现有状态机管理时钟与检查点，版本化纯算法负责流动性更新。',
+    'recommended':False,
+    'config':{'version':REGISTERED_STATE_VERSION,'programRef':deepcopy(_registered_program['programRef']),
+              'parameters':deepcopy(_registered_program['parameters'])},
+},)

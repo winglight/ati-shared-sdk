@@ -707,6 +707,13 @@ class FeatureStateMachineNode(_RunnerBackedNode):
     )
 
 
+from ..strategy_semantics.registered_state_programs import registered_program_contract
+FeatureStateMachineNode.DEFINITION.config_schema = {
+    "oneOf": [FeatureStateMachineNode.DEFINITION.config_schema,
+              registered_program_contract()["configSchema"]]
+}
+
+
 class FeatureAsofJoinNode(_RunnerBackedNode):
     output_type = "feature_set"
     DEFINITION = StrategyStudioNodeDefinition(

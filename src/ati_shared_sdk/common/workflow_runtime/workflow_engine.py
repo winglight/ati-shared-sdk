@@ -1925,13 +1925,15 @@ class StrategyStudioWorkflowEngine:
                             workflow,
                             source_edges[0].from_node_id,
                         )
-                        required_source_fields = {
-                            ref.removeprefix("source.")
-                            for computation in plan.computations
-                            for reference in computation.inputs.values()
-                            for ref in reference.refs
-                            if ref.startswith("source.")
-                        }
+                        required_source_fields = set()
+                        for computation in plan.computations:
+                            ports = {port.name: port for port in computation.kernel.definition.input_ports} if computation.kernel is not None else {}
+                            for port_name, reference in computation.inputs.items():
+                                for ref in reference.refs:
+                                    if ref == "source.frame" and getattr(ports.get(port_name), "data_type", None) == "barFrame":
+                                        required_source_fields.update({"symbol","timeframe","timestamp","open","high","low","close","volume"})
+                                    elif ref.startswith("source."):
+                                        required_source_fields.add(ref.removeprefix("source."))
                         missing_source_fields = sorted(
                             required_source_fields - available_source_fields
                         )
@@ -3413,7 +3415,8 @@ class StrategyStudioWorkflowEngine:
         if computation_replay_states is not None:
             if not trusted_internal_replay:
                 raise ValueError("computation_replay_states requires trusted_internal_replay")
-            runtime_variables["__nativeComputationReplayStates__"] = computation_replay_states
+            from .runtime_container_copy import _copy_runtime_containers
+            runtime_variables["__nativeComputationReplayStates__"] = _copy_runtime_containers(computation_replay_states)
         workflow_stack = runtime_variables.get("__workflow_stack__")
         normalized_stack = list(workflow_stack) if isinstance(workflow_stack, Sequence) and not isinstance(workflow_stack, (str, bytes)) else []
         runtime_variables["__workflow_stack__"] = [*normalized_stack, workflow.workflow_id]
@@ -3668,6 +3671,9 @@ class StrategyStudioWorkflowEngine:
                 "error": workflow_error,
             },
         )
+        if status == "completed" and computation_replay_states is not None:
+            computation_replay_states.clear()
+            computation_replay_states.update(runtime_variables["__nativeComputationReplayStates__"])
         return StrategyStudioWorkflowRunState(
             runId=run_id,
             workflowId=workflow.workflow_id,
@@ -4449,6 +4455,7 @@ class StrategyStudioWorkflowEngine:
                 },
                 node_config=node.config,
                 replay_state=replay_state,
+                allow_context_only=bool(context.variables.get("__statefulIncrementalReplay__")),
             )
         except ComputationConfigError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
@@ -4471,6 +4478,7 @@ class StrategyStudioWorkflowEngine:
                 "featureRows": feature_rows,
             },
             "meta": {
+                "incrementalReplayContextRows": 0 if context.variables.get("__nativeReplayFreshRows__") else replay_context_rows,
                 "featureNames": sorted(latest),
                 "indicatorConfig": dict(node.config),
                 "computationPlan": {
@@ -5211,6 +5219,38 @@ class StrategyStudioWorkflowEngine:
         incremental_replay = bool(context.variables.get("__statefulIncrementalReplay__"))
         checkpoints = context.variables.get("stateMachineCheckpoints")
         checkpoint_for_node = checkpoints.get(node.node_id) if isinstance(checkpoints, Mapping) else None
+        if incremental_replay and node.config.get('version') == 'feature_state_machine.registered.v1':
+            from ..strategy_semantics.registered_state_programs import registered_incremental_input
+            registered_input_rows = feature_rows
+            feature_rows, registered_program = registered_incremental_input(feature_rows, node.config, checkpoint_for_node)
+            input_partitions = {tuple(row.get(k) for k in registered_program.partition_by) for row in registered_input_rows}
+            if len(input_partitions) != 1:
+                raise ValueError('registered incremental owner requires one nonempty partition')
+            if not feature_rows:
+                previous_rows = context.variables.get('stateMachinePreviousRows')
+                previous = previous_rows.get(node.node_id) if isinstance(previous_rows, Mapping) else None
+                if not isinstance(previous, Mapping):
+                    raise ValueError('registered state context-only replay requires saved previous output')
+                partition = '|'.join(str(previous.get(k)) for k in registered_program.partition_by)
+                saved = (checkpoint_for_node or {}).get(partition)
+                if not saved or previous.get('timestamp') != saved['lastInputTimestamp']:
+                    raise ValueError('registered previous output does not match checkpoint cursor')
+                from ..strategy_semantics.feature_frame import parse_utc_timestamp
+                cursor_time = parse_utc_timestamp(saved['lastInputTimestamp'], path='checkpoint')
+                if not any('|'.join(str(row.get(k)) for k in registered_program.partition_by) == partition and
+                           parse_utc_timestamp(row['timestamp'], path='timestamp') == cursor_time
+                           for row in registered_input_rows):
+                    raise ValueError('registered context-only input must include its checkpoint cursor')
+                carried = dict(previous)
+                return {'type':'feature_set','data':{'latest':carried,'featureRows':[carried],'rows':1,'symbol':carried.get('symbol')},
+                    'meta':{'featureNames':sorted(carried),'stateMachineVersion':node.config['version'],
+                            'windowRequiresFixedOrigin':True,'incrementalReplayContextRows':1},
+                    'trace':{'transitions':[]},'artifacts':{'bars':[carried],'stateMachineCheckpoints':checkpoint_for_node},
+                    'stats':{'rows':1,'processedRows':0,'transitions':0}}
+            # Rows have already been filtered by the verified owner cursor. Do
+            # not subtract upstream replay-context metadata a second time.
+            features = {**features, 'meta':{**features.get('meta',{}),'incrementalReplayContextRows':0}} if isinstance(features,Mapping) else features
+
         if incremental_replay and isinstance(features, Mapping):
             feature_meta = features.get("meta")
             raw_context_rows = (
@@ -5267,7 +5307,7 @@ class StrategyStudioWorkflowEngine:
                             },
                             "meta": {
                                 "featureNames": sorted(carried.keys()),
-                                "stateMachineVersion": "feature_state_machine.v1",
+                                "stateMachineVersion": node.config.get("version", "feature_state_machine.v1"),
                                 "windowDslVersion": WINDOW_DSL_VERSION,
                                 "incrementalReplayContextRows": 1,
                             },
@@ -5351,9 +5391,9 @@ class StrategyStudioWorkflowEngine:
             },
             "meta": {
                 "featureNames": sorted(latest.keys()),
-                "stateMachineVersion": "feature_state_machine.v1",
+                "stateMachineVersion": node.config.get("version", "feature_state_machine.v1"),
                 "windowDslVersion": WINDOW_DSL_VERSION,
-                "windowRequiresFixedOrigin": compiled_program.windows.requires_full_history or compiled_program.requires_unbounded_history,
+                "windowRequiresFixedOrigin": compiled_program.registered_program is not None or compiled_program.windows.requires_full_history or compiled_program.requires_unbounded_history,
                 "requiredWarmup": result.required_warmup,
                 "incrementalReplayContextRows": output_context_rows,
             },
@@ -5449,15 +5489,22 @@ class StrategyStudioWorkflowEngine:
         context_rows = [self._extract_feature_rows(item) for item in raw_contexts]
         if not primary_rows or not context_rows:
             raise RuntimeError("feature.asof_join requires primary and context feature frames.")
+        primary_meta = primary.get("meta", {}) if isinstance(primary, Mapping) else {}
+        context_count = primary_meta.get("incrementalReplayContextRows", 0)
+        if type(context_count) is not int or not 0 <= context_count <= len(primary_rows):
+            raise ValueError("asof_replay_context_metadata_invalid")
         required = self._cascaded_asof_primary_fields(node, ctx.workflow)
         joined = causal_asof_join(primary_rows, context_rows, config=node.config,
                                   required_primary_fields=required)
+        if context_count and (len(joined) != len(primary_rows) or any(
+                a.get("timestamp") != b.get("timestamp") for a, b in zip(joined, primary_rows))):
+            raise ValueError("asof_replay_primary_clock_changed")
         latest = dict(joined[-1]) if joined else {}
         bars = self._extract_bars_rows(primary) or [dict(row) for row in primary_rows]
         return {
             "type": "feature_set",
             "data": {"latest": latest, "featureRows": joined, "rows": len(joined), "symbol": latest.get("symbol")},
-            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1"},
+            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1", "incrementalReplayContextRows": context_count},
             "trace": {}, "artifacts": {"bars": bars}, "stats": {"rows": len(joined), "contextFrames": len(context_rows)},
         }
 

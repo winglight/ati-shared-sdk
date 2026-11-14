@@ -41,6 +41,8 @@ from .wma import KERNEL as WMA
 from .regime import KERNELS as REGIME_KERNELS
 
 
+from .causal_components import CAUSAL_COMPONENT_KERNELS
+
 BUILTIN_INDICATOR_KERNELS = (
     ATR,
     CANDLE_VOLUME_RATIO,
@@ -77,6 +79,7 @@ BUILTIN_INDICATOR_KERNELS = (
     HMA,
     INTRADAY_NOISE_AREA,
     *REGIME_KERNELS,
+    *CAUSAL_COMPONENT_KERNELS,
 )
 
 

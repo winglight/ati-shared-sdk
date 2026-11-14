@@ -50,6 +50,10 @@ class ComputationExecutor:
         replay_state: dict[str, Any] | None = None,
         allow_context_only: bool = False,
     ) -> ComputationExecutionResult:
+        if replay_state is not None:
+            # Replay belongs to this node's admitted source partition, not the
+            # workflow's decision clock (which can be a different timeframe).
+            variables = _source_replay_variables(rows, variables)
         replay_offset = 0
         prior_rows = []
         if replay_state is not None:
@@ -69,6 +73,10 @@ class ComputationExecutor:
             rows = [row for row, stamp in zip(rows, times) if last_time is None or stamp > last_time]
             if not rows:
                 if allow_context_only and replay_state.get("previous_rows"):
+                    # An unchanged HTF stream may carry its closed context, but
+                    # a stale/empty window must never synthesize a future row.
+                    if last_time is None or last_time not in times:
+                        raise ValueError("computation_replay_context_cursor_missing")
                     return ComputationExecutionResult(
                         feature_rows=tuple(_copy_runtime_containers(replay_state["previous_rows"])),
                         feature_names=plan.output_aliases,
@@ -573,6 +581,22 @@ def _validate_kernel_port_values(
                 valid = isinstance(value, str) and Decimal(value).is_finite()
             except (InvalidOperation, ValueError):
                 valid = False
+        elif semantic_type == "boolean":
+            valid = isinstance(value, bool)
+        elif semantic_type == "liquidityLevelEvents.v1":
+            import math
+            valid = isinstance(value, list) and len(value) <= 1024
+            if valid:
+                for event in value:
+                    if (not isinstance(event, Mapping) or set(event) != {"level","originBarIndex","side","sourceClass","kind"}
+                            or type(event["originBarIndex"]) is not int or event["originBarIndex"] < 0
+                            or type(event["side"]) is not int or event["side"] not in (-1,1)
+                            or type(event["sourceClass"]) is not int or not 0 <= event["sourceClass"] <= 1000000
+                            or not isinstance(event["kind"], str) or len(event["kind"]) > 128
+                            or (event["level"] is not None and (isinstance(event["level"],bool)
+                                or not isinstance(event["level"],(int,float)) or not math.isfinite(event["level"])))):
+                        valid = False
+                        break
         elif semantic_type.endswith(".v1"):
             valid = isinstance(value, Mapping)
         if not valid:
@@ -583,3 +607,25 @@ def _validate_kernel_port_values(
 
 __all__ = ["ComputationExecutor"]
 
+
+
+def _source_replay_variables(rows, variables):
+    from ..market_data.timeframes import normalise_bar_timeframe
+    import re
+    result = dict(variables)
+    for field in ('symbol', 'timeframe'):
+        values = {row.get(field) for row in rows if row.get(field) is not None}
+        if len(values) > 1 or (values and any(row.get(field) is None for row in rows)):
+            raise ValueError('computation_replay_mixed_source_partition')
+        if values:
+            result[field] = next(iter(values))
+    timeframe = result.get('timeframe')
+    if timeframe is not None:
+        token = normalise_bar_timeframe(timeframe)
+        match = re.fullmatch(r'bar_(\d+)(s|m|h|d|w)', token)
+        # Calendar months/years cannot be approximated as a fixed interval.
+        if match:
+            result['__replayIntervalSeconds__'] = int(match[1]) * {'s':1,'m':60,'h':3600,'d':86400,'w':604800}[match[2]]
+        else:
+            result.pop('__replayIntervalSeconds__', None)
+    return result
