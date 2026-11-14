@@ -1,7 +1,7 @@
 """Conditional plan preparation is never an entry evaluation or permit."""
 from typing import Literal
 from decimal import localcontext
-from pydantic import model_validator
+from pydantic import model_validator, model_serializer
 from algo_trader_broker_sdk.options import option_from_payload
 from algo_trader_broker_sdk.options_capabilities import OptionCapabilities
 from .account_evidence import EvidenceModel, Hash
@@ -9,7 +9,8 @@ from .account_client import AccountEvidenceSnapshot
 from .canonical import decimal_value as D, decimal_string, digest, utc_datetime
 from .contract import content_hash
 from .economics import expiry_risk
-from .entry_risk import OptionEntryRequest, OptionEntryPolicyEvidence
+from .entry_risk import OptionEntryRequest, OptionEntryPolicyEvidence, _native_financial_metrics
+from .native_open_evidence import NATIVE_OPEN_METHOD
 from .errors import require
 from .market_calendar import OptionMarketCalendarEvidence
 from .market_reads import market_scope
@@ -20,15 +21,28 @@ from .semantics import structure_family, execution_status_available
 
 class PlanPreparationMetrics(EvidenceModel):
     max_loss_cash: str
-    total_fee_bound_cash: str
+    total_fee_bound_cash: str | None
     required_cash: str
     required_buying_power: str
     incremental_max_loss_cash: str
     assignment_cash_requirement: str
+    gross_max_loss_cash: str | None = None
+    broker_reported_opening_fee_cash: str | None = None
+    fee_coverage: Literal['BROKER_OPEN_ESTIMATE_FUTURE_FEES_UNKNOWN'] | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_legacy_metrics(self, handler):
+        wire = handler(self)
+        if self.fee_coverage is None:
+            for name in ('gross_max_loss_cash', 'broker_reported_opening_fee_cash', 'fee_coverage'):
+                wire.pop(name, None)
+        return wire
 
 
 def assess_preparation(request, account, calendar, policy, capabilities, *, now):
     """Check fixed economics and independent capacity; leave live inputs unknown."""
+    require(policy.method not in {'NATIVE_OPEN_REGISTERED_FEES', 'NATIVE_OPEN_PROFILE_FEE_ESTIMATE'},
+        'LOCAL_FEE_MODEL_BACKTEST_ONLY', 'Local fee schedules cannot supply current trading-research fees.')
     with localcontext() as context:
         context.prec=160
         return _assess_preparation(request,account,calendar,policy,capabilities,now=now)
@@ -49,9 +63,9 @@ def _assess_preparation(request, account, calendar, policy, capabilities, *, now
     require(policy.context==target and policy.plan_hash==content_hash('OptionExecutionSpec',spec.model_dump(mode='json'))
         and utc_datetime(policy.as_of)<=now<utc_datetime(policy.expires_at),
         'EXPOSURE_POLICY_UNAVAILABLE','Current exact-plan funding and fee bounds are required.')
-    require(policy.opening_fee_cash is not None and policy.closing_fee_cash is not None,
+    require(policy.method == NATIVE_OPEN_METHOD or policy.opening_fee_cash is not None and policy.closing_fee_cash is not None,
         'FEE_ESTIMATE_UNAVAILABLE','Unknown fees cannot be treated as zero.')
-    require(policy.method!='BROKER_WHAT_IF' or (now-utc_datetime(policy.as_of)).total_seconds()<=5,
+    require(policy.method not in {'BROKER_WHAT_IF', NATIVE_OPEN_METHOD} or (now-utc_datetime(policy.as_of)).total_seconds()<=5,
         'EXPOSURE_ESTIMATE_EXPIRED','Native what-if evidence must remain current.')
     day=calendar.query.trade_date
     require(calendar.query.context==target and calendar.query.legs==spec.legs and calendar.query.bindings==spec.bindings
@@ -77,6 +91,10 @@ def _assess_preparation(request, account, calendar, policy, capabilities, *, now
         'NATIVE_OPERATION_UNAVAILABLE','An exact supported native route and limit tick are required.')
     # Slippage and all permitted opening attempts must fit the frozen loss cap.
     ceiling=price+D(spec.order_policy.max_adverse_slippage)
+    if policy.method == NATIVE_OPEN_METHOD:
+        result = _native_financial_metrics(spec, policy, ceiling, account)
+        result.pop('entry_cashflow')
+        return PlanPreparationMetrics(**result)
     fees=D(policy.opening_fee_cash)*spec.order_policy.max_attempts+D(policy.closing_fee_cash)
     payoff=expiry_risk(spec.legs,entry_signed_price=decimal_string(ceiling),groups=spec.groups,total_fee_bound_cash=decimal_string(fees))
     require(not payoff.unbounded and payoff.max_loss_cash is not None,'UNBOUNDED_RISK','Prepared economics must have bounded expiry loss.')
@@ -111,7 +129,11 @@ class PlanPreparationEvidence(EvidenceModel):
     def check(self):
         require(self.pending_checks==['EXECUTABLE_QUOTES','CURRENT_GREEKS','ENTRY_TRIGGERS','CURRENT_FUNDING','GUARDIAN_AND_WRITER'],
             'PLAN_PREPARATION_INVALID','Live entry checks must remain explicitly pending.')
-        expected=assess_preparation(self.request,self.account,self.calendar,self.policy,self.capabilities,now=utc_datetime(self.evaluated_at))
+        # Immutable legacy evidence may be replayed for reading, but the public
+        # assessment above does not issue new local-fee trading preparations.
+        with localcontext() as context:
+            context.prec = 160
+            expected=_assess_preparation(self.request,self.account,self.calendar,self.policy,self.capabilities,now=utc_datetime(self.evaluated_at))
         require(expected==self.metrics and self.evidence_hash==digest(self.model_dump(mode='json',exclude={'evidence_hash'})),
             'PLAN_PREPARATION_INVALID','Preparation evidence or fixed economics changed.')
         return self

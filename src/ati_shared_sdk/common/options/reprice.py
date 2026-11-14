@@ -44,11 +44,13 @@ class OptionEntryReplacementTerms(EvidenceModel):
     signed_limit: str
     conservative_price: str
     opening_attempts: int = Field(ge=1)
-    prior_fee_bound_cash: str = "0"
+    prior_fee_bound_cash: str | None = "0"
 
     @field_validator("signed_limit", "conservative_price", "prior_fee_bound_cash")
     @classmethod
     def price(cls, value):
+        if value is None:
+            return None
         return decimal_string(decimal_value(value))
 
 

@@ -1,5 +1,13 @@
 # IBKR profile option fee estimates
 
+New local fee calculations are `BACKTEST_ONLY`. Its configured
+fee tables, registered fee policies and historical profile proofs cannot
+authorize current PAPER or LIVE entries or supply trading-research fee values.
+Runtime trading and trading-research costs are taken only
+from broker responses; actual commissions come from the native fill/fee ledger.
+See [native OPEN funding](native-open-funding.md) for the active runtime contract.
+Legacy estimate/replay objects remain readable without rewriting their evidence.
+
 `ibkr_fees` holds the versioned US stock/ETF option fee configuration and deterministic
 component calculator. Configuration belongs to the existing IB profile. Reading or
 saving a draft does not require broker entry readiness and grants no send authority.
@@ -29,9 +37,9 @@ statement charges and allocation ledgers retain their original amounts separatel
 revision, connection revision and exact configuration hash. The Runner's authenticated
 `/fees/current` and `/fees/estimate` endpoints accept no caller-selected account or
 profile. A normal `configured=false` response preserves the legacy native source path.
-An installed configuration with incomplete components is not silently ignored.
+Configuration completeness describes backtest estimates only, not entry permission.
 
-`NativeOpenProfileFeeEvidence` is a separate IBKR PAPER model method,
+`NativeOpenProfileFeeEvidence` is a retained historical IBKR PAPER model method,
 `NATIVE_OPEN_PROFILE_FEE_ESTIMATE`. It requires the genuine exact OPEN what-if,
 its original request binding and native margin for every spread/short entry.
 It never manufactures a CLOSE what-if, certificate, fee registry or broker guarantee.
@@ -48,8 +56,9 @@ The proof replays both side-specific fee calculations against the frozen real pr
 OPEN premiums use actual ask for buys/bid for sells; CLOSE uses opposite actual BBO
 or the explicitly retained per-leg stop scenario. The latter is an estimate of a
 future close, never a guaranteed future premium or fee ceiling. Complete component
-coverage is necessary to construct this funding proof. Partial calculations remain
-available as independent research evidence without entry authority.
+coverage is necessary to replay this historical funding proof. Partial calculations
+remain readable as legacy evidence without entry authority. Neither
+complete nor partial profile estimates may authorize a new entry.
 
 The proof's as_of preserves the oldest native cost/quote/Greek observation. Its
 expiry is the minimum of each original native OPEN5-second validity, exact request,
