@@ -89,3 +89,6 @@ def validate_microstructure_raw(row, *, fields, symbol=None, timeframe=None):
 # Optional projection only; legacy market-bars-read.v2 identity is unchanged.
 DAILY_CLOCK_PROJECTION_VERSION = "daily-clock-projection.v1"
 DAILY_CLOCK_FIELDS = ("dailyClockProof", "dailyClockReceipt")
+
+# Opt-in minute-context producer contract; never infer from hourly OHLC.
+MNQ_MINUTE_CONTEXT_SOURCE_SEMANTICS = "databento_glbx_ohlcv_1m.utc_15m_complete.eth.v1"

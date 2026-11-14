@@ -1,0 +1,638 @@
+{
+  "1d": {
+    "calendar": {
+      "calendarVersion": "cme-mnq-native-context.2019-2025.v1",
+      "evidenceHash": "ef8103341b3d37a6e81293ee01e3728abd85b4090ae33e7ff282064c8ca98807",
+      "slots": [
+        {
+          "aggregationBoundary": "2023-07-03T22:00:00+00:00",
+          "availableAt": "2023-07-03T22:00:00+00:00",
+          "timestamp": "2023-07-03T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T22:00:00+00:00",
+          "availableAt": "2023-07-04T22:00:00+00:00",
+          "timestamp": "2023-07-04T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T22:00:00+00:00",
+          "availableAt": "2023-07-05T22:00:00+00:00",
+          "timestamp": "2023-07-05T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T22:00:00+00:00",
+          "availableAt": "2023-07-06T22:00:00+00:00",
+          "timestamp": "2023-07-06T00:00:00+00:00"
+        }
+      ]
+    },
+    "coverage": {
+      "calendar": "CME_FUTURES",
+      "contextProof": {
+        "availabilityOverrides": [],
+        "calendarEvidenceHash": "ef8103341b3d37a6e81293ee01e3728abd85b4090ae33e7ff282064c8ca98807",
+        "calendarVersion": "cme-mnq-native-context.2019-2025.v1",
+        "expectedSlotsHash": "1b5f672ee6b26e73dca1c5ab903180eae11007ec286851d25176d02c7d5cacae",
+        "missingBarTimestamps": [
+          "2023-07-03T00:00:00Z",
+          "2023-07-04T00:00:00Z",
+          "2023-07-05T00:00:00Z",
+          "2023-07-06T00:00:00Z"
+        ],
+        "readSemanticsVersion": "market-bars-read.v2",
+        "readWindow": {
+          "endTime": "2023-07-07T00:00:00Z",
+          "startTime": "2023-07-03T00:00:00Z"
+        },
+        "schemaVersion": "research-context-coverage.v1",
+        "sourceSemantics": "databento_glbx_ohlcv_1m.chicago_group.v1"
+      },
+      "coverageComplete": false,
+      "coverageRole": "HIGHER_CONTEXT",
+      "datasetKey": "MNQ|1d",
+      "datasetVersion": "immutable-v1",
+      "duplicateBars": 0,
+      "expectedBars": 4,
+      "instrumentId": "future.MNQ",
+      "manifestHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "missingBars": 4,
+      "missingRatio": 1.0,
+      "missingTolerance": 0.005,
+      "observedBars": 0,
+      "offGridBars": 0,
+      "schemaVersion": "research-bar-coverage.v1",
+      "scopeBasis": "SOURCE_LABELS",
+      "session": "NATIVE",
+      "sessionProfile": "CME_MNQ_NATIVE_CONTEXT",
+      "sessions": [],
+      "symbol": "MNQ",
+      "timeframe": "1d",
+      "timezone": "America/Chicago",
+      "window": {
+        "endTime": "2023-07-07T00:00:00Z",
+        "startTime": "2023-07-03T00:00:00Z"
+      }
+    }
+  },
+  "1h": {
+    "calendar": {
+      "calendarVersion": "cme-mnq-native-context.2019-2025.v1",
+      "evidenceHash": "ef8103341b3d37a6e81293ee01e3728abd85b4090ae33e7ff282064c8ca98807",
+      "slots": [
+        {
+          "aggregationBoundary": "2023-07-03T01:00:00+00:00",
+          "availableAt": "2023-07-03T01:00:00+00:00",
+          "timestamp": "2023-07-03T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T02:00:00+00:00",
+          "availableAt": "2023-07-03T02:00:00+00:00",
+          "timestamp": "2023-07-03T01:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T03:00:00+00:00",
+          "availableAt": "2023-07-03T03:00:00+00:00",
+          "timestamp": "2023-07-03T02:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T04:00:00+00:00",
+          "availableAt": "2023-07-03T04:00:00+00:00",
+          "timestamp": "2023-07-03T03:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T05:00:00+00:00",
+          "availableAt": "2023-07-03T05:00:00+00:00",
+          "timestamp": "2023-07-03T04:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T06:00:00+00:00",
+          "availableAt": "2023-07-03T06:00:00+00:00",
+          "timestamp": "2023-07-03T05:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T07:00:00+00:00",
+          "availableAt": "2023-07-03T07:00:00+00:00",
+          "timestamp": "2023-07-03T06:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T08:00:00+00:00",
+          "availableAt": "2023-07-03T08:00:00+00:00",
+          "timestamp": "2023-07-03T07:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T09:00:00+00:00",
+          "availableAt": "2023-07-03T09:00:00+00:00",
+          "timestamp": "2023-07-03T08:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T10:00:00+00:00",
+          "availableAt": "2023-07-03T10:00:00+00:00",
+          "timestamp": "2023-07-03T09:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T11:00:00+00:00",
+          "availableAt": "2023-07-03T11:00:00+00:00",
+          "timestamp": "2023-07-03T10:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T12:00:00+00:00",
+          "availableAt": "2023-07-03T12:00:00+00:00",
+          "timestamp": "2023-07-03T11:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T13:00:00+00:00",
+          "availableAt": "2023-07-03T13:00:00+00:00",
+          "timestamp": "2023-07-03T12:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T14:00:00+00:00",
+          "availableAt": "2023-07-03T14:00:00+00:00",
+          "timestamp": "2023-07-03T13:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T15:00:00+00:00",
+          "availableAt": "2023-07-03T15:00:00+00:00",
+          "timestamp": "2023-07-03T14:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T16:00:00+00:00",
+          "availableAt": "2023-07-03T16:00:00+00:00",
+          "timestamp": "2023-07-03T15:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T17:00:00+00:00",
+          "availableAt": "2023-07-03T17:00:00+00:00",
+          "timestamp": "2023-07-03T16:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T18:00:00+00:00",
+          "availableAt": "2023-07-03T18:00:00+00:00",
+          "timestamp": "2023-07-03T17:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-03T23:00:00+00:00",
+          "availableAt": "2023-07-03T23:00:00+00:00",
+          "timestamp": "2023-07-03T22:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T00:00:00+00:00",
+          "availableAt": "2023-07-04T00:00:00+00:00",
+          "timestamp": "2023-07-03T23:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T01:00:00+00:00",
+          "availableAt": "2023-07-04T01:00:00+00:00",
+          "timestamp": "2023-07-04T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T02:00:00+00:00",
+          "availableAt": "2023-07-04T02:00:00+00:00",
+          "timestamp": "2023-07-04T01:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T03:00:00+00:00",
+          "availableAt": "2023-07-04T03:00:00+00:00",
+          "timestamp": "2023-07-04T02:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T04:00:00+00:00",
+          "availableAt": "2023-07-04T04:00:00+00:00",
+          "timestamp": "2023-07-04T03:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T05:00:00+00:00",
+          "availableAt": "2023-07-04T05:00:00+00:00",
+          "timestamp": "2023-07-04T04:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T06:00:00+00:00",
+          "availableAt": "2023-07-04T06:00:00+00:00",
+          "timestamp": "2023-07-04T05:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T07:00:00+00:00",
+          "availableAt": "2023-07-04T07:00:00+00:00",
+          "timestamp": "2023-07-04T06:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T08:00:00+00:00",
+          "availableAt": "2023-07-04T08:00:00+00:00",
+          "timestamp": "2023-07-04T07:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T09:00:00+00:00",
+          "availableAt": "2023-07-04T09:00:00+00:00",
+          "timestamp": "2023-07-04T08:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T10:00:00+00:00",
+          "availableAt": "2023-07-04T10:00:00+00:00",
+          "timestamp": "2023-07-04T09:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T11:00:00+00:00",
+          "availableAt": "2023-07-04T11:00:00+00:00",
+          "timestamp": "2023-07-04T10:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T12:00:00+00:00",
+          "availableAt": "2023-07-04T12:00:00+00:00",
+          "timestamp": "2023-07-04T11:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T13:00:00+00:00",
+          "availableAt": "2023-07-04T13:00:00+00:00",
+          "timestamp": "2023-07-04T12:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T14:00:00+00:00",
+          "availableAt": "2023-07-04T14:00:00+00:00",
+          "timestamp": "2023-07-04T13:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T15:00:00+00:00",
+          "availableAt": "2023-07-04T15:00:00+00:00",
+          "timestamp": "2023-07-04T14:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T16:00:00+00:00",
+          "availableAt": "2023-07-04T16:00:00+00:00",
+          "timestamp": "2023-07-04T15:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T17:00:00+00:00",
+          "availableAt": "2023-07-04T17:00:00+00:00",
+          "timestamp": "2023-07-04T16:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-04T23:00:00+00:00",
+          "availableAt": "2023-07-04T23:00:00+00:00",
+          "timestamp": "2023-07-04T22:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T00:00:00+00:00",
+          "availableAt": "2023-07-05T00:00:00+00:00",
+          "timestamp": "2023-07-04T23:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T01:00:00+00:00",
+          "availableAt": "2023-07-05T01:00:00+00:00",
+          "timestamp": "2023-07-05T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T02:00:00+00:00",
+          "availableAt": "2023-07-05T02:00:00+00:00",
+          "timestamp": "2023-07-05T01:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T03:00:00+00:00",
+          "availableAt": "2023-07-05T03:00:00+00:00",
+          "timestamp": "2023-07-05T02:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T04:00:00+00:00",
+          "availableAt": "2023-07-05T04:00:00+00:00",
+          "timestamp": "2023-07-05T03:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T05:00:00+00:00",
+          "availableAt": "2023-07-05T05:00:00+00:00",
+          "timestamp": "2023-07-05T04:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T06:00:00+00:00",
+          "availableAt": "2023-07-05T06:00:00+00:00",
+          "timestamp": "2023-07-05T05:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T07:00:00+00:00",
+          "availableAt": "2023-07-05T07:00:00+00:00",
+          "timestamp": "2023-07-05T06:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T08:00:00+00:00",
+          "availableAt": "2023-07-05T08:00:00+00:00",
+          "timestamp": "2023-07-05T07:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T09:00:00+00:00",
+          "availableAt": "2023-07-05T09:00:00+00:00",
+          "timestamp": "2023-07-05T08:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T10:00:00+00:00",
+          "availableAt": "2023-07-05T10:00:00+00:00",
+          "timestamp": "2023-07-05T09:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T11:00:00+00:00",
+          "availableAt": "2023-07-05T11:00:00+00:00",
+          "timestamp": "2023-07-05T10:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T12:00:00+00:00",
+          "availableAt": "2023-07-05T12:00:00+00:00",
+          "timestamp": "2023-07-05T11:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T13:00:00+00:00",
+          "availableAt": "2023-07-05T13:00:00+00:00",
+          "timestamp": "2023-07-05T12:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T14:00:00+00:00",
+          "availableAt": "2023-07-05T14:00:00+00:00",
+          "timestamp": "2023-07-05T13:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T15:00:00+00:00",
+          "availableAt": "2023-07-05T15:00:00+00:00",
+          "timestamp": "2023-07-05T14:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T16:00:00+00:00",
+          "availableAt": "2023-07-05T16:00:00+00:00",
+          "timestamp": "2023-07-05T15:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T17:00:00+00:00",
+          "availableAt": "2023-07-05T17:00:00+00:00",
+          "timestamp": "2023-07-05T16:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T18:00:00+00:00",
+          "availableAt": "2023-07-05T18:00:00+00:00",
+          "timestamp": "2023-07-05T17:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T19:00:00+00:00",
+          "availableAt": "2023-07-05T19:00:00+00:00",
+          "timestamp": "2023-07-05T18:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T20:00:00+00:00",
+          "availableAt": "2023-07-05T20:00:00+00:00",
+          "timestamp": "2023-07-05T19:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T21:00:00+00:00",
+          "availableAt": "2023-07-05T21:00:00+00:00",
+          "timestamp": "2023-07-05T20:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-05T23:00:00+00:00",
+          "availableAt": "2023-07-05T23:00:00+00:00",
+          "timestamp": "2023-07-05T22:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T00:00:00+00:00",
+          "availableAt": "2023-07-06T00:00:00+00:00",
+          "timestamp": "2023-07-05T23:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T01:00:00+00:00",
+          "availableAt": "2023-07-06T01:00:00+00:00",
+          "timestamp": "2023-07-06T00:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T02:00:00+00:00",
+          "availableAt": "2023-07-06T02:00:00+00:00",
+          "timestamp": "2023-07-06T01:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T03:00:00+00:00",
+          "availableAt": "2023-07-06T03:00:00+00:00",
+          "timestamp": "2023-07-06T02:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T04:00:00+00:00",
+          "availableAt": "2023-07-06T04:00:00+00:00",
+          "timestamp": "2023-07-06T03:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T05:00:00+00:00",
+          "availableAt": "2023-07-06T05:00:00+00:00",
+          "timestamp": "2023-07-06T04:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T06:00:00+00:00",
+          "availableAt": "2023-07-06T06:00:00+00:00",
+          "timestamp": "2023-07-06T05:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T07:00:00+00:00",
+          "availableAt": "2023-07-06T07:00:00+00:00",
+          "timestamp": "2023-07-06T06:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T08:00:00+00:00",
+          "availableAt": "2023-07-06T08:00:00+00:00",
+          "timestamp": "2023-07-06T07:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T09:00:00+00:00",
+          "availableAt": "2023-07-06T09:00:00+00:00",
+          "timestamp": "2023-07-06T08:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T10:00:00+00:00",
+          "availableAt": "2023-07-06T10:00:00+00:00",
+          "timestamp": "2023-07-06T09:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T11:00:00+00:00",
+          "availableAt": "2023-07-06T11:00:00+00:00",
+          "timestamp": "2023-07-06T10:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T12:00:00+00:00",
+          "availableAt": "2023-07-06T12:00:00+00:00",
+          "timestamp": "2023-07-06T11:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T13:00:00+00:00",
+          "availableAt": "2023-07-06T13:00:00+00:00",
+          "timestamp": "2023-07-06T12:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T14:00:00+00:00",
+          "availableAt": "2023-07-06T14:00:00+00:00",
+          "timestamp": "2023-07-06T13:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T15:00:00+00:00",
+          "availableAt": "2023-07-06T15:00:00+00:00",
+          "timestamp": "2023-07-06T14:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T16:00:00+00:00",
+          "availableAt": "2023-07-06T16:00:00+00:00",
+          "timestamp": "2023-07-06T15:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T17:00:00+00:00",
+          "availableAt": "2023-07-06T17:00:00+00:00",
+          "timestamp": "2023-07-06T16:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T18:00:00+00:00",
+          "availableAt": "2023-07-06T18:00:00+00:00",
+          "timestamp": "2023-07-06T17:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T19:00:00+00:00",
+          "availableAt": "2023-07-06T19:00:00+00:00",
+          "timestamp": "2023-07-06T18:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T20:00:00+00:00",
+          "availableAt": "2023-07-06T20:00:00+00:00",
+          "timestamp": "2023-07-06T19:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T21:00:00+00:00",
+          "availableAt": "2023-07-06T21:00:00+00:00",
+          "timestamp": "2023-07-06T20:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-06T23:00:00+00:00",
+          "availableAt": "2023-07-06T23:00:00+00:00",
+          "timestamp": "2023-07-06T22:00:00+00:00"
+        },
+        {
+          "aggregationBoundary": "2023-07-07T00:00:00+00:00",
+          "availableAt": "2023-07-07T00:00:00+00:00",
+          "timestamp": "2023-07-06T23:00:00+00:00"
+        }
+      ]
+    },
+    "coverage": {
+      "calendar": "CME_FUTURES",
+      "contextProof": {
+        "availabilityOverrides": [],
+        "calendarEvidenceHash": "ef8103341b3d37a6e81293ee01e3728abd85b4090ae33e7ff282064c8ca98807",
+        "calendarVersion": "cme-mnq-native-context.2019-2025.v1",
+        "expectedSlotsHash": "64cb0c9beead73b024f5d02073283b725980928284a56d3038e42db879b6a25c",
+        "missingBarTimestamps": [
+          "2023-07-03T00:00:00Z",
+          "2023-07-03T01:00:00Z",
+          "2023-07-03T02:00:00Z",
+          "2023-07-03T03:00:00Z",
+          "2023-07-03T04:00:00Z",
+          "2023-07-03T05:00:00Z",
+          "2023-07-03T06:00:00Z",
+          "2023-07-03T07:00:00Z",
+          "2023-07-03T08:00:00Z",
+          "2023-07-03T09:00:00Z",
+          "2023-07-03T10:00:00Z",
+          "2023-07-03T11:00:00Z",
+          "2023-07-03T12:00:00Z",
+          "2023-07-03T13:00:00Z",
+          "2023-07-03T14:00:00Z",
+          "2023-07-03T15:00:00Z",
+          "2023-07-03T16:00:00Z",
+          "2023-07-03T17:00:00Z",
+          "2023-07-03T22:00:00Z",
+          "2023-07-03T23:00:00Z",
+          "2023-07-04T00:00:00Z",
+          "2023-07-04T01:00:00Z",
+          "2023-07-04T02:00:00Z",
+          "2023-07-04T03:00:00Z",
+          "2023-07-04T04:00:00Z",
+          "2023-07-04T05:00:00Z",
+          "2023-07-04T06:00:00Z",
+          "2023-07-04T07:00:00Z",
+          "2023-07-04T08:00:00Z",
+          "2023-07-04T09:00:00Z",
+          "2023-07-04T10:00:00Z",
+          "2023-07-04T11:00:00Z",
+          "2023-07-04T12:00:00Z",
+          "2023-07-04T13:00:00Z",
+          "2023-07-04T14:00:00Z",
+          "2023-07-04T15:00:00Z",
+          "2023-07-04T16:00:00Z",
+          "2023-07-04T22:00:00Z",
+          "2023-07-04T23:00:00Z",
+          "2023-07-05T00:00:00Z",
+          "2023-07-05T01:00:00Z",
+          "2023-07-05T02:00:00Z",
+          "2023-07-05T03:00:00Z",
+          "2023-07-05T04:00:00Z",
+          "2023-07-05T05:00:00Z",
+          "2023-07-05T06:00:00Z",
+          "2023-07-05T07:00:00Z",
+          "2023-07-05T08:00:00Z",
+          "2023-07-05T09:00:00Z",
+          "2023-07-05T10:00:00Z",
+          "2023-07-05T11:00:00Z",
+          "2023-07-05T12:00:00Z",
+          "2023-07-05T13:00:00Z",
+          "2023-07-05T14:00:00Z",
+          "2023-07-05T15:00:00Z",
+          "2023-07-05T16:00:00Z",
+          "2023-07-05T17:00:00Z",
+          "2023-07-05T18:00:00Z",
+          "2023-07-05T19:00:00Z",
+          "2023-07-05T20:00:00Z",
+          "2023-07-05T22:00:00Z",
+          "2023-07-05T23:00:00Z",
+          "2023-07-06T00:00:00Z",
+          "2023-07-06T01:00:00Z",
+          "2023-07-06T02:00:00Z",
+          "2023-07-06T03:00:00Z",
+          "2023-07-06T04:00:00Z",
+          "2023-07-06T05:00:00Z",
+          "2023-07-06T06:00:00Z",
+          "2023-07-06T07:00:00Z",
+          "2023-07-06T08:00:00Z",
+          "2023-07-06T09:00:00Z",
+          "2023-07-06T10:00:00Z",
+          "2023-07-06T11:00:00Z",
+          "2023-07-06T12:00:00Z",
+          "2023-07-06T13:00:00Z",
+          "2023-07-06T14:00:00Z",
+          "2023-07-06T15:00:00Z",
+          "2023-07-06T16:00:00Z",
+          "2023-07-06T17:00:00Z",
+          "2023-07-06T18:00:00Z",
+          "2023-07-06T19:00:00Z",
+          "2023-07-06T20:00:00Z",
+          "2023-07-06T22:00:00Z",
+          "2023-07-06T23:00:00Z"
+        ],
+        "readSemanticsVersion": "market-bars-read.v2",
+        "readWindow": {
+          "endTime": "2023-07-07T00:00:00Z",
+          "startTime": "2023-07-03T00:00:00Z"
+        },
+        "schemaVersion": "research-context-coverage.v1",
+        "sourceSemantics": "databento_glbx_ohlcv_1h.utc_hour.v1"
+      },
+      "coverageComplete": false,
+      "coverageRole": "HIGHER_CONTEXT",
+      "datasetKey": "MNQ|1h",
+      "datasetVersion": "immutable-v1",
+      "duplicateBars": 0,
+      "expectedBars": 85,
+      "instrumentId": "future.MNQ",
+      "manifestHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "missingBars": 85,
+      "missingRatio": 1.0,
+      "missingTolerance": 0.005,
+      "observedBars": 0,
+      "offGridBars": 0,
+      "schemaVersion": "research-bar-coverage.v1",
+      "scopeBasis": "SOURCE_LABELS",
+      "session": "NATIVE",
+      "sessionProfile": "CME_MNQ_NATIVE_CONTEXT",
+      "sessions": [],
+      "symbol": "MNQ",
+      "timeframe": "1h",
+      "timezone": "America/Chicago",
+      "window": {
+        "endTime": "2023-07-07T00:00:00Z",
+        "startTime": "2023-07-03T00:00:00Z"
+      }
+    }
+  }
+}
