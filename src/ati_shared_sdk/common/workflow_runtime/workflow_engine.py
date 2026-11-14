@@ -4479,6 +4479,7 @@ class StrategyStudioWorkflowEngine:
             },
             "meta": {
                 "incrementalReplayContextRows": 0 if context.variables.get("__nativeReplayFreshRows__") else replay_context_rows,
+                "incrementalReplayRetainedRows": len(replay_state.get("previous_rows", [])) if replay_state is not None else 0,
                 "featureNames": sorted(latest),
                 "indicatorConfig": dict(node.config),
                 "computationPlan": {
@@ -4655,6 +4656,7 @@ class StrategyStudioWorkflowEngine:
             "meta": {
                 "featureNames": sorted(latest),
                 "incrementalReplayContextRows": output_context_rows,
+                "incrementalReplayRetainedRows": len(replay_state.get("previous_rows", [])) if replay_state is not None else 0,
                 "preservedInputFields": sorted(set(rows[-1]) if rows else set()),
                 "computationPlan": {
                     "sourceVersion": plan.source_version,
@@ -5494,8 +5496,15 @@ class StrategyStudioWorkflowEngine:
         if type(context_count) is not int or not 0 <= context_count <= len(primary_rows):
             raise ValueError("asof_replay_context_metadata_invalid")
         required = self._cascaded_asof_primary_fields(node, ctx.workflow)
-        joined = causal_asof_join(primary_rows, context_rows, config=node.config,
-                                  required_primary_fields=required)
+        from .asof_replay_context import join_with_replay_context
+        states = ctx.variables.get("__nativeComputationReplayStates__")
+        retained_rows = primary_meta.get("incrementalReplayRetainedRows", max(1, context_count))
+        if states is not None and not retained_rows:
+            retained_rows = max(1, context_count)
+        joined = join_with_replay_context(primary_rows, context_rows, config=node.config,
+                    required_primary_fields=required, context_count=context_count,
+                    retained_rows=retained_rows, replay_states=states, node_id=node.node_id,
+                    join=causal_asof_join)
         if context_count and (len(joined) != len(primary_rows) or any(
                 a.get("timestamp") != b.get("timestamp") for a, b in zip(joined, primary_rows))):
             raise ValueError("asof_replay_primary_clock_changed")
@@ -5504,7 +5513,7 @@ class StrategyStudioWorkflowEngine:
         return {
             "type": "feature_set",
             "data": {"latest": latest, "featureRows": joined, "rows": len(joined), "symbol": latest.get("symbol")},
-            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1", "incrementalReplayContextRows": context_count},
+            "meta": {"featureNames": sorted(latest.keys()), "asofJoinVersion": "feature_asof_join.v1", "incrementalReplayContextRows": context_count, "incrementalReplayRetainedRows": retained_rows if states is not None else 0},
             "trace": {}, "artifacts": {"bars": bars}, "stats": {"rows": len(joined), "contextFrames": len(context_rows)},
         }
 

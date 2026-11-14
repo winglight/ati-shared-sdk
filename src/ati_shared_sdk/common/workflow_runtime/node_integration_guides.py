@@ -394,8 +394,8 @@ NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamStepsZh'] += [
 
 # Current-bar grouping uses the existing computation registry, not a source gate.
 NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamSteps'] += [
-    'For configured data-driven day/week pools, use period_extrema@2.0.0 on the current feature frame. Its auto clock prefers the input bar start, otherwise timestamp/end; explicitly configure timezone, day boundary and week start where relevant. periodGrouping records these assumptions and never claims provider identity or an exchange calendar. No provider/calendar-authority binding is required. Do not substitute the previous closed HTF bar clock or change OHLC values. Existing period_extrema@1.0.0 remains the optional explicit-column contract.',
+    'For configured data-driven day/week pools, use period_extrema@2.0.0 on the current feature frame. Its auto clock prefers the input bar start, otherwise timestamp/end; explicitly configure timezone, day boundary and week start where relevant. periodGrouping records these assumptions and never claims provider identity or an exchange calendar. Ambiguous DST boundaries use the first occurrence; nonexistent boundaries shift forward by the timezone gap. No provider/calendar-authority binding is required. Do not substitute the previous closed HTF bar clock or change OHLC values. Existing period_extrema@1.0.0 remains the optional explicit-column contract.',
 ]
 NODE_INTEGRATION_GUIDES['feature.state_machine']['upstreamStepsZh'] += [
-    '需要按现有数据进行日/周分组时，在当前特征帧上使用 period_extrema@2.0.0。auto 优先取当前 bar.start，其次 timestamp/end；按需显式配置时区、日界线和周起始日。periodGrouping 明确记录这些分组假设，不声称来源身份或交易所日历，不要求 provider/calendar authority 绑定。不得用上一已闭高周期时钟代替当前 bar，也不修改 OHLC。period_extrema@1.0.0 保留为可选的显式字段合同。',
+    '需要按现有数据进行日/周分组时，在当前特征帧上使用 period_extrema@2.0.0。auto 优先取当前 bar.start，其次 timestamp/end；按需显式配置时区、日界线和周起始日。periodGrouping 明确记录这些分组假设，不声称来源身份或交易所日历，夏令时重复日界取首次出现，缺失日界按时区间隙向前平移；不要求 provider/calendar authority 绑定。不得用上一已闭高周期时钟代替当前 bar，也不修改 OHLC。period_extrema@1.0.0 保留为可选的显式字段合同。',
 ]

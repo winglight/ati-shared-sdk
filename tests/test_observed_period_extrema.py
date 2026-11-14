@@ -73,3 +73,28 @@ def test_legacy_explicit_column_contract_unchanged_and_v2_does_not_require_it():
 @pytest.mark.parametrize('config',[{'period':'month'},{'timeField':'dailyPreviousStart'},{'weekStartsOn':True},{'dayBoundary':'25:00'},{'provider':'anything'}])
 def test_invalid_configuration_rejected(config):
  with pytest.raises((ValueError,TypeError)):scan([],config)
+
+
+def test_cannot_group_from_future_or_inverted_bar_clock():
+ r=bars(['2026-01-01T00:00Z']);r[0]['start']='2026-01-02T00:00Z'
+ with pytest.raises(ValueError,match='interval'):scan(r,{})
+ r=bars(['2026-01-01T00:00Z']);r[0]['availableAt']='2025-12-31T23:55Z'
+ with pytest.raises(ValueError,match='availability'):scan(r,{})
+ with pytest.raises(ValueError,match='too long'):scan([],{'highKind':'X'*129})
+
+
+def test_fall_back_ambiguous_boundary_fires_once_without_identity_reversal():
+ rows=bars(['2026-11-01T01:25:00-04:00','2026-11-01T01:45:00-04:00','2026-11-01T01:15:00-05:00','2026-11-01T01:45:00-05:00'])
+ out,_=scan(rows,{'timezone':'America/New_York','dayBoundary':'01:30'})
+ assert [r['periodGrouping']['groupKey']for r in out]==['2026-10-31','2026-11-01','2026-11-01','2026-11-01']
+ assert [len(r['levelEvents'])for r in out]==[0,2,0,0]
+ a,cp=scan(rows[:2],{'timezone':'America/New_York','dayBoundary':'01:30'})
+ b,_=scan(rows[2:],{'timezone':'America/New_York','dayBoundary':'01:30'},json.loads(json.dumps(cp)))
+ assert a+b==out
+
+def test_spring_missing_boundary_shifts_by_gap_not_market_data():
+ rows=bars(['2026-03-08T01:55:00-05:00','2026-03-08T03:25:00-04:00','2026-03-08T03:30:00-04:00'])
+ out,_=scan(rows,{'timezone':'America/New_York','dayBoundary':'02:30'})
+ assert [r['periodGrouping']['groupKey']for r in out]==['2026-03-07','2026-03-07','2026-03-08']
+ assert len(out)==3 and [len(r['levelEvents'])for r in out]==[0,0,2]
+ assert out[-1]['periodGrouping']['boundaryDstPolicy']=='first_occurrence_shift_forward_by_gap'
