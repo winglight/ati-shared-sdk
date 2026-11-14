@@ -79,6 +79,8 @@ def expected_mnq_context_slots(
     ``availableAt`` is the nominal aggregation boundary, not the exchange
     early-close time. The reader must preserve later explicit source clocks.
     """
+    if timeframe == "15m":
+        return _minute_context_slots(start, end)
     if timeframe not in {"1h", "1d"}:
         raise ValueError("native MNQ context calendar supports only 1h and 1d")
     if any(not isinstance(value, datetime) or value.tzinfo is None for value in (start, end)):
@@ -122,3 +124,37 @@ def expected_mnq_context_slots(
         "evidenceHash": MNQ_CONTEXT_EVIDENCE_HASH,
         "slots": [slots[stamp] for stamp in sorted(slots)],
     }
+
+
+def _minute_context_slots(start: datetime, end: datetime) -> dict[str, Any]:
+    """Full UTC-quarter-hour slots within independently audited ETH intervals.
+
+    Uses the public exact-minute calendar's narrower evidence bounds, not the
+    hourly context interpretation. Query bounds select labels without rebasing
+    the aggregation clock. Every source interval must be a complete 15 minutes.
+    """
+    from .cme_calendar import cme_equity_matching_sessions
+    from .read_semantics import MNQ_MINUTE_CONTEXT_SOURCE_SEMANTICS
+    raw = cme_equity_matching_sessions("future.MNQ", start, end)
+    start, end = start.astimezone(UTC), end.astimezone(UTC)
+    step = timedelta(minutes=15)
+    slots = []
+    for session in raw["sessions"]:
+        for interval in session["matchingIntervals"]:
+            opened, closed = interval["startTime"], interval["endTime"]
+            stamp = opened.replace(minute=(opened.minute // 15) * 15, second=0, microsecond=0)
+            if stamp < opened:
+                stamp += step
+            while stamp + step <= closed:
+                if start <= stamp < end:
+                    boundary = stamp + step
+                    slots.append({"timestamp": stamp, "aggregationBoundary": boundary, "availableAt": boundary})
+                stamp += step
+    slots.sort(key=lambda row: row["timestamp"])
+    version = "cme-mnq-15m-eth-context.2019-2023.v1"
+    identity = {"version": version, "sourceSemantics": MNQ_MINUTE_CONTEXT_SOURCE_SEMANTICS,
+                "calendarVersion": raw["calendarVersion"], "calendarEvidenceHash": raw["evidenceHash"],
+                "mapping": "complete UTC quarter-hour within one matching interval; label selected half-open.v1"}
+    return {"calendarVersion": version,
+            "evidenceHash": hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            "slots": slots}

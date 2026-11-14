@@ -12,11 +12,12 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION, MNQ_DAILY_SOURCE_SEMANTICS, MNQ_HOURLY_SOURCE_SEMANTICS
+from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION, MNQ_DAILY_SOURCE_SEMANTICS, MNQ_HOURLY_SOURCE_SEMANTICS, MNQ_MINUTE_CONTEXT_SOURCE_SEMANTICS
 from ati_shared_sdk.common.market_data.research_coverage import evaluate_bar_coverage, validate_bar_coverage
 
 RESEARCH_CONTEXT_COVERAGE_VERSION = "research-context-coverage.v1"
 CONTEXT_SOURCE_SEMANTICS = {
+    "15m": MNQ_MINUTE_CONTEXT_SOURCE_SEMANTICS,
     "1h": MNQ_HOURLY_SOURCE_SEMANTICS,
     "1d": MNQ_DAILY_SOURCE_SEMANTICS,
 }
@@ -144,6 +145,14 @@ class ContextCoverageAccumulator:
                 self.duplicates += 1
                 continue
             nominal = self.grid[stamp]
+            if self.timeframe == "15m":
+                # A label alone cannot establish closure or raw-minute origin.
+                # These are reserved producer fields bound to actual payloads.
+                if (not any(row.get(field) is True for field in ("is_closed", "isClosed", "closed"))
+                        or _utc(row.get("aggregationBoundary")) != nominal
+                        or row.get("availableAt") is None or _utc(row["availableAt"]) < nominal
+                        or (row.get("end") is not None and _utc(row["end"]) != nominal)):
+                    raise ValueError("native minute context completion provenance is unavailable")
             clocks = [nominal]
             for field in ("end", "availableAt", "available_at"):
                 if row.get(field) is not None:
