@@ -265,6 +265,11 @@ def _infer_security_type(symbol: str, sec_type: str | None, metadata: Mapping[st
             and symbol_key[3:] in FIAT_CURRENCY_CODES and symbol_key[:3] != symbol_key[3:]):
         return "CASH"
 
+    # Spot gold/silver use commodity contracts, retaining the full symbol.
+    # Check these bounded identifiers before the broad USD crypto heuristic.
+    if symbol_key in {"XAUUSD", "XAGUSD"}:
+        return "CMDTY"
+
     # Heuristics: common crypto USD pairs like BTCUSD/ETHUSDT should map to CRYPTO.
     symbol_key = _string_upper(symbol) or ""
     if symbol_key and (
