@@ -27,7 +27,9 @@ class Tests(unittest.TestCase):
   out,_=scan_session_extrema(rows(2,minutes=120),cfg)
   self.assertFalse(out[0]['anySessOn'])
   r=rows(1);del r[0]['start']
-  with self.assertRaises(ValueError):scan_session_extrema(r,cfg)
+  out,_=scan_session_extrema(r,cfg)
+  self.assertTrue(out[0]['anySessOn'])
+  self.assertNotIn('start',out[0])
  def test_period_requires_authoritative_identity(self):
   r=rows();out,_=scan_period_extrema(r,{'highKind':'PDH','lowKind':'PDL'})
   self.assertEqual([e['kind'] for e in out[3]['levelEvents']],['PDH','PDL'])

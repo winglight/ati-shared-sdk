@@ -5,12 +5,13 @@ from a guessed exchange timezone. Sessions use the canonical bar opening instant
 """
 from collections.abc import Mapping
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import hashlib
 import json
 import re
 from .liquidity_pool_reducer import _number, _integer
+from ..workflow_timeframes import require_fixed_bar_timeframe_seconds
 
 SESSION_CONFIG_SPEC = {
  'timezone': {'type':'string','default':'UTC'},
@@ -128,9 +129,12 @@ def scan_session_extrema(rows,config,checkpoint=None):
     cp=_checkpoint('session_extrema.v1',config,checkpoint); result=[]
     for row in rows:
         key,stamp,index,high,low,events,data=_bar(row,cp['partitions'])
-        # Explicit open/end avoids interpreting an end-stamped canonical bar as its open.
-        if 'start' not in row or 'end' not in row:raise ValueError('session extrema requires canonical bar start/end')
-        start,end=_stamp(row['start']),_stamp(row['end'])
+        # Standard historical/live market bars are opening-timestamped; explicit
+        # start/end remains authoritative for frames carrying another timestamp clock.
+        # Resolve only the local session clock, never rewrite row timestamps/OHLC.
+        start=_stamp(row['start']) if row.get('start') is not None else stamp
+        end=(_stamp(row['end']) if row.get('end') is not None else
+             start+timedelta(seconds=require_fixed_bar_timeframe_seconds(row.get('timeframe'))))
         if end<=start:raise ValueError('invalid bar interval')
         seconds=(end-start).total_seconds();allowed=seconds<86400 and seconds<=config['maxTimeframeSeconds']
         local=start.astimezone(zone);minute=60*local.hour+local.minute
