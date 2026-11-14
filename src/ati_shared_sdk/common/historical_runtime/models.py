@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serial
 from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.strategy_execution import StrategyEntryGeometry, StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
-from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenSchedule
+from ati_shared_sdk.common.next_open_schedule import StrategyNextOpenPolicy
 from .entry_capacity import HistoricalEntryCapacitySpec
 from ati_shared_sdk.common.source_session_entry_budget import StrategySessionEntryLimit
 
@@ -68,7 +68,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategySessionClose: StrategySessionClose | None = None
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
     strategySessionEntryLimit: StrategySessionEntryLimit | None = None
-    strategyNextOpenSchedule: StrategyNextOpenSchedule | None = None
+    strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")

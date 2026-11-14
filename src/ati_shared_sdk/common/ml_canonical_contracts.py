@@ -6,7 +6,7 @@ from typing import Any, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 from .workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from .historical_runtime.models import StudioBacktestSlippageModel
-from .next_open_schedule import StrategyNextOpenSchedule
+from .next_open_schedule import StrategyNextOpenPolicy
 from .strategy_execution import StrategyEntryGeometry
 from .historical_runtime.entry_capacity import HistoricalEntryCapacitySpec
 from .ml_signal import ConfidencePolicy, MlSignalReceipt, OutputContract, filter_signal, validate_signal_context
@@ -40,7 +40,7 @@ def _validate_standard_overlay(overlay, candidate=False):
 class StudioSimulationExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
     strategyEntryGeometry: StrategyEntryGeometry | None = None
-    strategyNextOpenSchedule: StrategyNextOpenSchedule | None = None
+    strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")
