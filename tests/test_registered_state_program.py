@@ -83,9 +83,24 @@ async def test_registered_native_warmup_then_scoring_matches_full_scan():
     warm=await prime_state_machine_features(StrategyStudioWorkflowEngine(),w,
         precomputed_node_outputs={'prefix':envelope},before=data[4]['timestamp'],variables={'runtimeMode':'backtest'})
     assert 'pool' in warm.checkpoints
+    def page(rs):return {'data':{'featureRows':rs,'latest':rs[-1],'rows':len(rs)},'artifacts':{'bars':rs}}
+    first=await prime_state_machine_features(StrategyStudioWorkflowEngine(),w,precomputed_node_outputs={'prefix':page(data[:2])},before=data[4]['timestamp'],variables={'runtimeMode':'backtest'})
+    continued=await prime_state_machine_features(StrategyStudioWorkflowEngine(),w,precomputed_node_outputs={'prefix':page(data[2:4])},before=data[4]['timestamp'],variables={'runtimeMode':'backtest'},initial_state=first)
+    assert continued.checkpoints==warm.checkpoints and continued.previous_rows==warm.previous_rows
+    assert compile_state_machine_config(CONFIG).requires_unbounded_history is False
     import json
     cp=json.loads(json.dumps(warm.checkpoints['pool']))
     score=scan_state_machine(data[4:],CONFIG,checkpoints=cp)
     full=scan_state_machine(data,CONFIG)
     assert score.checkpoints==full.checkpoints
     assert score.feature_rows==full.feature_rows[4:]
+
+def test_typed_event_lists_reject_bad_shapes_but_keep_null_levels():
+    from ati_shared_sdk.common.workflow_runtime.computation_executor import _validate_kernel_port_values
+    def check(value):_validate_kernel_port_values([value],data_type='series<liquidityLevelEvents.v1>',nullable=False,implementation='test',port='events')
+    event=dict(level=None,originBarIndex=0,side=1,sourceClass=0,kind='null evidence')
+    check([event]);check([])
+    for patch in ({'side':True},{'side':0},{'originBarIndex':-1},{'level':float('nan')},{'extra':1},{'sourceClass':'1'}):
+        with pytest.raises(RuntimeError):check([{**event,**patch}])
+    with pytest.raises(RuntimeError):check({})
+    with pytest.raises(RuntimeError):_validate_kernel_port_values([1],data_type='series<boolean>',nullable=False,implementation='test',port='flag')

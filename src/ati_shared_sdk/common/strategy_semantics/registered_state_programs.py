@@ -62,7 +62,7 @@ def compile_registered_program(config, *, available_features=None):
         digest=hashlib.sha256(json.dumps(materialized,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
         return CompiledStateMachineProgram(config=materialized,config_hash=digest,
             partition_by=('symbol','timeframe'),windows=compile_window_program({}),machines=(),
-            exports={},required_lookback=0,requires_unbounded_history=True,
+            exports={},required_lookback=0,requires_unbounded_history=False,
             registered_program=RegisteredStateProgram(dict(PROGRAM_REF),params,outputs))
     except (TypeError,ValueError) as exc:
         raise StateMachineError(str(exc),code='state_machine_registered_program_invalid',path='config') from exc

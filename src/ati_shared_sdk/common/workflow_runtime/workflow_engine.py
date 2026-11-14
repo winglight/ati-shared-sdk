@@ -1925,13 +1925,15 @@ class StrategyStudioWorkflowEngine:
                             workflow,
                             source_edges[0].from_node_id,
                         )
-                        required_source_fields = {
-                            ref.removeprefix("source.")
-                            for computation in plan.computations
-                            for reference in computation.inputs.values()
-                            for ref in reference.refs
-                            if ref.startswith("source.")
-                        }
+                        required_source_fields = set()
+                        for computation in plan.computations:
+                            ports = {port.name: port for port in computation.kernel.definition.input_ports} if computation.kernel is not None else {}
+                            for port_name, reference in computation.inputs.items():
+                                for ref in reference.refs:
+                                    if ref == "source.frame" and getattr(ports.get(port_name), "data_type", None) == "barFrame":
+                                        required_source_fields.update({"symbol","timeframe","timestamp","open","high","low","close","volume"})
+                                    elif ref.startswith("source."):
+                                        required_source_fields.add(ref.removeprefix("source."))
                         missing_source_fields = sorted(
                             required_source_fields - available_source_fields
                         )
@@ -5385,7 +5387,7 @@ class StrategyStudioWorkflowEngine:
                 "featureNames": sorted(latest.keys()),
                 "stateMachineVersion": node.config.get("version", "feature_state_machine.v1"),
                 "windowDslVersion": WINDOW_DSL_VERSION,
-                "windowRequiresFixedOrigin": compiled_program.windows.requires_full_history or compiled_program.requires_unbounded_history,
+                "windowRequiresFixedOrigin": compiled_program.registered_program is not None or compiled_program.windows.requires_full_history or compiled_program.requires_unbounded_history,
                 "requiredWarmup": result.required_warmup,
                 "incrementalReplayContextRows": output_context_rows,
             },
