@@ -7,7 +7,7 @@ from ati_shared_sdk.common.workflow_runtime.computation_compiler import Computat
 from ati_shared_sdk.common.workflow_runtime.computation_executor import ComputationExecutor
 from ati_shared_sdk.common.workflow_runtime.computation_replay import supports_computation_replay
 
-@pytest.mark.parametrize('name',['rolling_mean','rolling_median','rolling_quantile','rolling_percentile_rank'])
+@pytest.mark.parametrize('name',['rolling_mean','rolling_median','rolling_quantile','rolling_percentile_rank','rolling_stddev','rolling_zscore'])
 @pytest.mark.parametrize('include',[True,False])
 @pytest.mark.parametrize('window',[1,91])
 def test_original_full_statistic_equals_pages_and_json_restart(name,include,window):
@@ -41,7 +41,7 @@ def test_corrupt_kernel_suffix_fails_without_modifying_computation_state():
     assert s==before
 
 
-@pytest.mark.parametrize('name',['rolling_mean','rolling_median','rolling_quantile','rolling_percentile_rank'])
+@pytest.mark.parametrize('name',['rolling_mean','rolling_median','rolling_quantile','rolling_percentile_rank','rolling_stddev','rolling_zscore'])
 @pytest.mark.asyncio
 async def test_actual_engine_generic_plan_pages_statistic_signals_with_restart(name):
     from test_ordered_mtf_signal_pages import fixture, VARIABLES, OPTIONS
@@ -76,3 +76,27 @@ async def test_actual_engine_generic_plan_pages_statistic_signals_with_restart(n
         owner=FeatureCheckpointReplay(w,'finite');bag=owner.restore_state(saved)
     assert actual==_extract_signal_rows(full.output)
     assert any(row.get('signal') for row in actual) or actual
+
+
+@pytest.mark.parametrize('name',['rolling_stddev','rolling_zscore'])
+@pytest.mark.parametrize('include',[True,False])
+@pytest.mark.parametrize('values',[
+    [None]*80,
+    [3.0]*80,
+    [1e12+(i%3)*0.0001220703125 for i in range(80)],
+    [None if i%7==0 else (-1 if i%2 else 1)*1e150 for i in range(80)],
+])
+def test_moment_tail_keeps_exact_null_zero_variance_and_cancellation_math(name,include,values):
+    item=deepcopy(INDICATOR_REGISTRY.resolve(name,'1.0.0').definition.default_instance())
+    item['parameters'].update(window={'type':'rolling_bars','bars':19},minimumPeriods=2,includeCurrent=include)
+    cfg={'version':'indicator_pack.v3','computations':[item]};plan=ComputationCompiler().compile(cfg)
+    data=rows(len(values))
+    for row,value in zip(data,values):row['close']=value
+    e=ComputationExecutor();v={'symbol':'TEST','timeframe':'1m'}
+    expected=e.execute(plan,data,variables=v,node_config=cfg).feature_rows
+    actual=[];state={}
+    for a in range(0,len(data),3):
+        out=e.execute(plan,data[a:a+3],variables=v,node_config=cfg,replay_state=state)
+        actual.extend(out.feature_rows[-len(data[a:a+3]):])
+        for key,value in state['kernels'].items():state['kernels'][key]=json.loads(json.dumps(value,allow_nan=False))
+    assert tuple(actual)==expected
