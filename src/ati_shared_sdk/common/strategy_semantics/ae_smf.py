@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping, Sequence
@@ -50,17 +51,19 @@ def _sort_bars(bars: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return sorted([dict(item) for item in bars if isinstance(item, Mapping)], key=key)
 
 
-def _ema(values: Sequence[float | None], length: int) -> list[float | None]:
+def _ema(values: Sequence[float | None], length: int, state: dict[str, Any] | None = None) -> list[float | None]:
     length = max(int(length), 1)
     alpha = 2.0 / (length + 1.0)
     output: list[float | None] = []
-    current: float | None = None
+    current: float | None = state.get("current") if state else None
     for value in values:
         if value is None:
             output.append(current)
             continue
         current = value if current is None else ((value * alpha) + (current * (1.0 - alpha)))
         output.append(current)
+    if state is not None and len(values):
+        state.update(current=current)
     return output
 
 
@@ -107,18 +110,59 @@ def evaluate_ae_smf_liquidity_sweep(
     *,
     symbol: str | None = None,
     replay_source: str = "ae_smf_shared",
+    state: dict[str, Any] | None = None,
+    interval_seconds: int | None = None,
 ) -> AeSmfEvaluation:
-    rows = _sort_bars(bars)
+    fresh_rows = _sort_bars(bars)
+    staged = deepcopy(state) if state is not None else None
+    identity = dict(indicator=deepcopy(dict(indicator_config)), signal=deepcopy(dict(signal_config)),
+                    symbol=symbol, replaySource=replay_source, intervalSeconds=interval_seconds)
+    if staged and (set(staged) != {"schema","identity","count","rows","atr","emas","buy","sell","decays"}
+            or staged.get("schema") != "ae_smf.v1" or staged.get("identity") != identity):
+        raise ValueError("ae_smf_replay_identity_changed")
+    if staged is not None and not staged:
+        staged.update(schema="ae_smf.v1",identity=identity,count=0,rows=[],atr={},
+                      emas={str(k):{} for k in (21,50,200)},buy=[],sell=[],decays=[0.,0.,0.])
+    if staged is not None:
+        if (type(staged["count"]) is not int or staged["count"] < 0
+                or not isinstance(staged["rows"],list) or any(not isinstance(r,dict) for r in staged["rows"])
+                or not isinstance(staged["atr"],dict)
+                or not isinstance(staged["emas"],dict) or set(staged["emas"]) != {"21","50","200"}
+                or any(not isinstance(v,dict) or set(v)-{"current"}
+                       or (v.get("current") is not None and (type(v["current"]) not in (int,float) or _to_float(v["current"]) is None))
+                       for v in staged["emas"].values())
+                or not isinstance(staged["decays"],list) or len(staged["decays"]) != 3
+                or any(type(v) not in (int,float) or not math.isfinite(v) for v in staged["decays"])):
+            raise ValueError("ae_smf_replay_state_invalid")
+    prior = staged["rows"] if staged is not None else []
+    rows = [*prior,*fresh_rows]
+    prior_size = len(prior)
+    offset = staged["count"] - prior_size if staged is not None else 0
+    if staged is not None and prior and fresh_rows:
+        key = lambda row: str(row.get("timestamp") or row.get("time") or row.get("end") or row.get("start") or "")
+        if key(fresh_rows[0]) <= key(prior[-1]):
+            raise ValueError("ae_smf_replay_source_order_invalid")
     closes = [_to_float(row.get("close")) for row in rows]
     highs = [_to_float(row.get("high")) or close for row, close in zip(rows, closes, strict=False)]
     lows = [_to_float(row.get("low")) or close for row, close in zip(rows, closes, strict=False)]
     timestamps = [row.get("timestamp") or row.get("time") or row.get("end") or row.get("start") for row in rows]
     atr_cfg = _feature_config(indicator_config, "atr")
     atr_len = max(_to_int(atr_cfg.get("length"), 14), 1)
-    atr_values = atr_series(highs, lows, closes, atr_len, timestamps=timestamps)
-    ema21 = _ema(closes, 21)
-    ema50 = _ema(closes, 50)
-    ema200 = _ema(closes, 200)
+    if staged is not None and staged["atr"]:
+        checkpoint = staged["atr"]
+        if (set(checkpoint) != {"previous_close","previous_timestamp","seed","running"}
+                or not isinstance(checkpoint["seed"],list) or len(checkpoint["seed"])>=atr_len
+                or any(type(v) not in (int,float) or not math.isfinite(v) for v in checkpoint["seed"])
+                or any(checkpoint[k] is not None and (type(checkpoint[k]) not in (int,float)
+                       or not math.isfinite(checkpoint[k])) for k in ("previous_close","running"))
+                or (checkpoint["running"] is not None and checkpoint["seed"])
+                or not isinstance(checkpoint["previous_timestamp"],(datetime,type(None)))):
+            raise ValueError("ae_smf_replay_state_invalid")
+    atr_values = [None]*prior_size + atr_series(highs[prior_size:], lows[prior_size:], closes[prior_size:], atr_len,
+        timestamps=timestamps[prior_size:], interval_seconds=interval_seconds,
+        state=staged["atr"] if staged is not None else None)
+    ema21, ema50, ema200 = ([None]*prior_size + _ema(closes[prior_size:], length,
+        state=staged["emas"][str(length)] if staged is not None else None) for length in (21,50,200))
 
     pivot_cfg = _feature_config(indicator_config, "pivot_high_low")
     pools_cfg = _feature_config(indicator_config, "confirmed_pivot_pools")
@@ -135,13 +179,22 @@ def evaluate_ae_smf_liquidity_sweep(
     thr_step = _to_float(threshold_cfg.get("thrStep")) or 0.04
     threshold_arms = max(_to_int(threshold_cfg.get("thresholdArms"), 5), 1)
 
-    buyside_pools: list[dict[str, Any]] = []
-    sellside_pools: list[dict[str, Any]] = []
+    if staged is not None:
+        if len(prior) != min(staged["count"],2*piv_len) or any(not isinstance(r,dict) for r in prior):
+            raise ValueError("ae_smf_replay_state_invalid")
+        for side in ("buy","sell"):
+            pools=staged[side]
+            if (not isinstance(pools,list) or len(pools)>max_pools
+                    or any(not isinstance(x,dict) or set(x)!={"price","barIndex","timestamp"}
+                           or _to_float(x["price"]) is None or type(x["barIndex"]) is not int
+                           or not 0<=x["barIndex"]<staged["count"]
+                           or not isinstance(x["timestamp"],(str,type(None))) for x in pools)):
+                raise ValueError("ae_smf_replay_state_invalid")
+    buyside_pools: list[dict[str, Any]] = staged["buy"] if staged is not None else []
+    sellside_pools: list[dict[str, Any]] = staged["sell"] if staged is not None else []
     feature_rows: list[dict[str, Any]] = []
     signals: list[dict[str, Any]] = []
-    bullish_decay = 0.0
-    bearish_decay = 0.0
-    displacement_ewma = 0.0
+    bullish_decay, bearish_decay, displacement_ewma = staged["decays"] if staged is not None else (0.,0.,0.)
 
     def nearest(levels: list[dict[str, Any]], close: float, side: str) -> dict[str, Any]:
         if side == "buy":
@@ -160,6 +213,8 @@ def evaluate_ae_smf_liquidity_sweep(
         return {**chosen, "exists": True}
 
     for index, row in enumerate(rows):
+        if index < prior_size:
+            continue
         close = closes[index]
         high = highs[index]
         low = lows[index]
@@ -177,11 +232,11 @@ def evaluate_ae_smf_liquidity_sweep(
             pivot_low = lows[pivot_index]
             if pivot_high is not None and high_window and pivot_high >= max(high_window):
                 confirmed_pivot_high = pivot_high
-                buyside_pools.append({"price": pivot_high, "barIndex": pivot_index, "timestamp": _timestamp(timestamps[pivot_index])})
+                buyside_pools.append({"price": pivot_high, "barIndex": offset + pivot_index, "timestamp": _timestamp(timestamps[pivot_index])})
                 buyside_pools = buyside_pools[-max_pools:]
             if pivot_low is not None and low_window and pivot_low <= min(low_window):
                 confirmed_pivot_low = pivot_low
-                sellside_pools.append({"price": pivot_low, "barIndex": pivot_index, "timestamp": _timestamp(timestamps[pivot_index])})
+                sellside_pools.append({"price": pivot_low, "barIndex": offset + pivot_index, "timestamp": _timestamp(timestamps[pivot_index])})
                 sellside_pools = sellside_pools[-max_pools:]
 
         nearest_buy = nearest(buyside_pools, close, "buy")
@@ -234,7 +289,7 @@ def evaluate_ae_smf_liquidity_sweep(
         }
         feature = {
             "symbol": symbol or row.get("symbol"),
-            "barIndex": index,
+            "barIndex": offset + index,
             "timestamp": _timestamp(timestamps[index]),
             "open": _to_float(row.get("open")),
             "high": high,
@@ -270,6 +325,10 @@ def evaluate_ae_smf_liquidity_sweep(
             buyside_pools = [item for item in buyside_pools if high <= float(item["price"])]
             sellside_pools = [item for item in sellside_pools if low >= float(item["price"])]
 
+    if state is not None and fresh_rows:
+        staged.update(count=staged["count"]+len(fresh_rows),rows=deepcopy(rows[-2*piv_len:]),
+                      buy=buyside_pools,sell=sellside_pools,decays=[bullish_decay,bearish_decay,displacement_ewma])
+        state.clear();state.update(staged)
     return AeSmfEvaluation(feature_rows=feature_rows, signals=signals)
 
 
