@@ -137,6 +137,7 @@ def filter_bars(contract, manifest, bars, *, symbol, timeframe):
     exclusive=(manifest.get('datasetEndExclusive') or {}).get(key,manifest.get('endExclusive',False))
     chunks=sorted((instant(r['metadata']['chunkStartTime']),instant(r['metadata']['chunkEndTime'])) for r in manifest['references'] if r['datasetKey']==key)
     starts=[a for a,b in chunks]
+    interval_starts=[a for a,b in source['intervals']]
     previous=None
     selected=[]
     for row in bars:
@@ -149,8 +150,9 @@ def filter_bars(contract, manifest, bars, *, symbol, timeframe):
         previous=stamp
         interval=None
         if source['row']['mode']=='EXPLICIT_INTERVALS':
-            interval=next(((a,b) for a,b in source['intervals'] if a<=stamp<b),None)
-            if interval is None:continue
+            index=bisect_right(interval_starts,stamp)-1
+            if index<0 or stamp>=source['intervals'][index][1]:continue
+            interval=source['intervals'][index]
         # Nonselected RTH rows never reach features. Their physical origin and
         # order are checked above, not promoted into a new completion gate.
         if any(row.get(k) is False for k in ('is_closed','isClosed','closed')):
