@@ -35,6 +35,7 @@ class PineAtrKernel(IndicatorKernel):
 
     def catalog_metadata(self):
         return {'statefulness':'partitioned_ordered_state', 'requiresFixedOrigin':True,
+                'preferredNodeType':'feature.computation_transform',
                 'checkpointSchema':'pine-atr-state.v1',
                 'supportedNodeTypes':['feature.indicator_pack','feature.computation_transform'],
                 'availability':{'batch':True,'streaming':True,

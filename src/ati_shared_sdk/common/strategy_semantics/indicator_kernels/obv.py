@@ -34,6 +34,7 @@ class ObvKernel(IndicatorKernel):
 
     def catalog_metadata(self):
         return {'statefulness':'partitioned_ordered_state','requiresFixedOrigin':True,
+                'preferredNodeType':'feature.computation_transform',
                 'checkpointSchema':'obv-state.v1','supportedNodeTypes':['feature.indicator_pack','feature.computation_transform'],
                 'availability':{'batch':True,'streaming':True,'streamingMode':'closed_ordered_checkpoint_chunks','rowCardinality':'anchor','clock':'inherit'},
                 'calculationContract':{'initialValue':0,'equalCloseContribution':0,'gapPolicy':'preserve_previous_actual_close','invalidBarPolicy':'reject',
