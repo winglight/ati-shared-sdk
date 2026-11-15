@@ -14,6 +14,7 @@ from typing import Any
 
 from ati_shared_sdk.redis_client.manager import RedisClientManager
 from ati_shared_sdk.common.market_data.immutable_redis_read import read_immutable_payloads
+from ati_shared_sdk.common.market_data.redis_operation_diagnostics import observe_redis_operation
 
 from ati_shared_sdk.common.market_data.historical_bar_model import HISTORICAL_MODEL_FIELDS, HISTORICAL_OBSERVED_FIELDS, historical_bar_attestation, is_historical_bar_model, normalize_historical_bar_model, validate_historical_bar_row, validate_historical_model_window
 from ati_shared_sdk.common.market_data.read_semantics import BAR_TIMING_FIELDS
@@ -443,7 +444,9 @@ class StudioMarketDataReferenceReader:
         for offset in range(0, len(references), _MGET_BATCH_SIZE):
             reference_batch = references[offset : offset + _MGET_BATCH_SIZE]
             keys = [item["redisKey"] for item in reference_batch]
-            payloads = await asyncio.wait_for(read_immutable_payloads(client, keys, many=True), timeout=_REDIS_READ_TIMEOUT_SECONDS)
+            payloads = await observe_redis_operation(
+                asyncio.wait_for(read_immutable_payloads(client, keys, many=True), timeout=_REDIS_READ_TIMEOUT_SECONDS),
+                operation='MGET_BUDGET')
             if not isinstance(payloads, (list, tuple)) or len(payloads) != len(reference_batch):
                 raise MarketDataReferenceError("prepared timestamp Redis response is incomplete")
             for reference, payload in zip(reference_batch, payloads, strict=True):
@@ -537,7 +540,8 @@ class StudioMarketDataReferenceReader:
             pipe = client.pipeline(transaction=False)
             for key in keys:
                 pipe.expire(key, self._ttl_seconds)
-            await asyncio.wait_for(pipe.execute(), timeout=_REDIS_READ_TIMEOUT_SECONDS)
+            await observe_redis_operation(asyncio.wait_for(pipe.execute(), timeout=_REDIS_READ_TIMEOUT_SECONDS),
+                                          operation='PAYLOAD_TTL_PIPELINE')
 
     async def read_bars(
         self,
@@ -833,9 +837,15 @@ async def _renew_payload_keys(client: Any, keys: list[str], ttl_seconds: int) ->
     Only existing payload keys are renewed once. No retry: an unknown write
     result cannot extend retention a second time. Missing keys are not created.
     """
+    await observe_redis_operation(_renew_payload_keys_once(client, keys, ttl_seconds),
+                                  operation="PAYLOAD_TTL_PIPELINE")
+
+
+async def _renew_payload_keys_once(client: Any, keys: list[str], ttl_seconds: int) -> None:
     async with asyncio.timeout(_REDIS_READ_TIMEOUT_SECONDS):
         for offset in range(0, len(keys), _TTL_COMMAND_BATCH_SIZE):
             pipe = client.pipeline(transaction=False)
             for key in keys[offset : offset + _TTL_COMMAND_BATCH_SIZE]:
                 pipe.expire(key, ttl_seconds)
             await pipe.execute()
+
