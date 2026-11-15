@@ -16,8 +16,14 @@ DEFINITION = IndicatorDefinition(
 )
 
 
-def _compute(context, inputs, parameters):
+def _batch_compute(context, inputs, parameters):
     return {"ratio": bullish_bearish_candle_volume_ratio_series(numeric_series(inputs["open"]), numeric_series(inputs["close"]), numeric_series(inputs["volume"]), int(parameters["lookback"]), float(parameters["zeroVolumeFallback"]))}
+
+
+def _compute(context, inputs, parameters):
+    from .finite_multi_input_replay import compute_finite_multi_input
+    return compute_finite_multi_input(context, inputs, parameters, kernel="bullish_bearish_candle_volume_ratio",
+        history=int(parameters["lookback"]), batch=_batch_compute)
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute)

@@ -16,10 +16,16 @@ DEFINITION = IndicatorDefinition(
 )
 
 
-def _compute(context, inputs, parameters):
+def _batch_compute(context, inputs, parameters):
     source = numeric_series(inputs["source"])
     rows = [weighted_quadratic_projection(source, index, int(parameters["lookback"]), int(parameters["forecastHorizon"]), float(parameters["weightStrength"])) for index in range(len(source))]
     return {name: [row[index] for row in rows] for index, name in enumerate(("projectedFinal", "projectionSlope", "rSquared"))}
+
+
+def _compute(context, inputs, parameters):
+    from .finite_multi_input_replay import compute_finite_multi_input
+    return compute_finite_multi_input(context, inputs, parameters, kernel="weighted_quadratic_regression",
+        history=int(parameters["lookback"]), batch=_batch_compute)
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute)
