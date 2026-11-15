@@ -27,15 +27,21 @@ class HistoricalWorkflowSignalsMixin:
         request: StudioBacktestRunCreateRequest,
         market_data: _BacktestMarketData | None = None,
         *,
-        feature_trace_sink: list[dict[str, Any]] | None = None,
+        feature_trace_sink: Any | None = None,
         computation_replay_states: dict[str, Any] | None = None,
         feature_checkpoint_replay: Any | None = None,
     ) -> list[Mapping[str, Any] | None] | None:
         preparation_started = time.perf_counter()
         inputs = self._build_vector_workflow_inputs(bars, request, market_data, workflow=workflow)
         engine = self._historical_workflow_engine
+        from ..workflow_runtime.workflow_replay_plan import compile_workflow_replay_plan
+        from .feature_trace_pages import HistoricalFeatureTracePages
+        plan = compile_workflow_replay_plan(workflow) if feature_checkpoint_replay is not None else None
+        page_trace = (HistoricalFeatureTracePages(feature_trace_sink, self._extract_historical_feature_trace)
+                      if feature_trace_sink is not None and plan is not None
+                      and plan.pageable and plan.signal_output_supported else None)
         prepare = (feature_checkpoint_replay.run_signal_pages
-                   if feature_checkpoint_replay is not None and feature_trace_sink is None
+                   if feature_checkpoint_replay is not None and (feature_trace_sink is None or page_trace is not None)
                    else feature_checkpoint_replay.run if feature_checkpoint_replay is not None else None)
         run_workflow = (partial(prepare, engine)
                         if feature_checkpoint_replay is not None else engine.run)
@@ -56,7 +62,8 @@ class HistoricalWorkflowSignalsMixin:
                            if computation_replay_states is not None else {}),
                     },
                     trusted_internal_replay=True,
-                    compact_internal_replay=feature_trace_sink is None,
+                    compact_internal_replay=feature_trace_sink is None or page_trace is not None,
+                    **({"feature_trace_page_sink": page_trace} if page_trace is not None else {}),
                     **({"computation_replay_states": computation_replay_states, "emit_events": False,
                         "validate_workflow": False} if computation_replay_states is not None else {}),
                 )
@@ -90,7 +97,7 @@ class HistoricalWorkflowSignalsMixin:
             raise RuntimeError("Backtest vectorized workflow execution did not complete without an error detail.")
         from .event_trace import record_node_performance
         record_node_performance("__signal_preparation__", "workflow", time.perf_counter() - preparation_started)
-        if feature_trace_sink is not None:
+        if feature_trace_sink is not None and page_trace is None:
             feature_trace_sink.extend(self._extract_historical_feature_trace(run))
         rows = _engine_extract_signal_rows(run.output)
         if not rows and self._has_signal_rows_contract(run.output):

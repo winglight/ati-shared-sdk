@@ -991,6 +991,16 @@ async def replay_history_batch(
     signal_key = self._signal_cache_key(workflow, request, bars=bars)
     causal_signal_computed = False
     shadow_capture_enabled = request.unified_runtime_shadow is not None
+    if shadow_capture_enabled:
+        from .feature_trace_pages import HistoricalFeatureTraceRows
+        if not isinstance(state.runtime_shadow_features, HistoricalFeatureTraceRows):
+            trace_rows = HistoricalFeatureTraceRows()
+            try:
+                trace_rows.extend_atomic(state.runtime_shadow_features)
+            except BaseException:
+                trace_rows.close()
+                raise
+            state.runtime_shadow_features = trace_rows
     signals: list[Mapping[str, Any] | None] | None = None
     if source_execution is not None:
         signals = [None] * len(bars)
@@ -1671,6 +1681,7 @@ async def replay_history_batch(
         state.source_scoring_checkpoint=source_execution.scoring.snapshot()
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
+
 
 
 

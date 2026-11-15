@@ -26,7 +26,8 @@ async def run_ordered_page(owner,engine,workflow,*,inputs,variables,run_options)
         'stateMachinePreviousRows':owner.previous_rows},**options)
     if result.status!='completed':return result
     for node in result.node_runs:
-        if node.node_type=='feature.state_machine' and node.output is not None:
+        if (node.node_type=='feature.state_machine' and node.output is not None
+                and node.output.get('data',{}).get('featureRows')):
             owner.checkpoints[node.node_id]=deepcopy(node.output['artifacts']['stateMachineCheckpoints'])
             owner.previous_rows[node.node_id]=deepcopy(node.output['data']['latest'])
     if trace_sink is not None:
@@ -42,6 +43,10 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
     from .runtime_container_copy import _copy_runtime_containers
     from .workflow_engine import _extract_signal_rows
     if type(page_size) is not int or not 1<=page_size<=4096:raise ValueError('ordered_page_size_invalid')
+    if run_options.get('feature_trace_page_sink') is not None:
+        # Evidence canonicalization makes additional page-local containers.
+        # A shared conservative quantum bounds that peak for every consumer.
+        page_size=min(page_size,512)
     computations=run_options.get('computation_replay_states')
     if computations is None:raise ValueError('ordered_pages_require_computation_checkpoints')
     sources=[n for n in workflow.nodes if n.type in {'source.market_bars','input.market_bars'}]
@@ -61,7 +66,7 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
     for n in sources:
         payload=inputs.get(n.node_id) or (inputs.get('bars') if n==primary else None)
         values=payload.get('bars') if isinstance(payload,Mapping) else payload
-        if not isinstance(values,list) or not values:raise ValueError('ordered_page_source_missing')
+        if not isinstance(values,list) or (n==primary and not values):raise ValueError('ordered_page_source_missing')
         clocks=[stamp(r) for r in values]
         if clocks!=sorted(set(clocks)):raise ValueError('ordered_page_source_order_invalid')
         last=owner.last_outputs.get(n.node_id,{}).get('sourceRow')
@@ -84,6 +89,13 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
     for key in ('checkpoints','previous_rows','last_outputs'):
         setattr(staged,key,_copy_runtime_containers(getattr(owner,key)))
     options={**run_options,'computation_replay_states':_copy_runtime_containers(computations)}
+    if owner.last_primary_time is None:
+        initial_cutoff=bar_end(fresh[0],primary)
+        for source in sources:
+            if source!=primary and (not rows[source.node_id] or bar_end(rows[source.node_id][0],source)>=initial_cutoff):
+                staged.last_outputs.setdefault(source.node_id,{})['emptyStartSchema']=True
+    schema_sources=[key for key,value in staged.last_outputs.items() if value.get('emptyStartSchema')]
+    variables={**variables,'__emptyContextWarmupSources__':schema_sources}
     signals=[]
     cursors={n.node_id:0 for n in sources}
     for offset in range(0,len(fresh),page_size):
@@ -100,16 +112,12 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
                 while end<len(values) and bar_end(values[end],n)<=cutoff:end+=1
                 selected=values[start:end]
                 if last is not None:selected=[last,*selected]
-                elif not selected and start<len(values):
-                    # Preserve ordinary vector warmup when no HTF observation
-                    # has closed yet. The first actual right-side row is the
-                    # same existing input the full graph receives; original
-                    # strict ASOF end/availability checks keep it unmatched.
-                    # Do not manufacture a bar or require extra prior history.
-                    selected=values[start:start+1];end=start+1
-                if not selected:raise ValueError('ordered_page_secondary_context_missing')
+                # Before its first closed bar a real subscription is empty.
+                # Source/indicator/ASOF already support this null-warmup path;
+                # never execute a future seed or commit its source cursor.
                 cursors[n.node_id]=end
-            staged.last_outputs[n.node_id]={'sourceRow':deepcopy(selected[-1])}
+            if selected:
+                staged.last_outputs[n.node_id]={**staged.last_outputs.get(n.node_id,{}),'sourceRow':deepcopy(selected[-1])}
             original=inputs.get(n.node_id)
             page_inputs[n.node_id]={**(original if isinstance(original,Mapping) else {}),'bars':selected}
         result=await staged.run(engine,workflow,inputs=page_inputs,variables=variables,

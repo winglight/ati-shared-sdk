@@ -3597,6 +3597,8 @@ class StrategyStudioWorkflowEngine:
                         output = await executor(node, resolved_inputs, context)
                     if cache_enabled and cache_key:
                         self._node_cache[cache_key] = {"output": output, "cachedAt": datetime.now(UTC).isoformat()}
+                from .empty_feature_context import decorate_declared_context
+                output = decorate_declared_context(output, node, resolved_inputs, context)
                 outputs[node.node_id] = output
                 finished_at = datetime.now(UTC)
                 duration_ms = (finished_at - node_started_at).total_seconds() * 1000.0
@@ -4420,19 +4422,8 @@ class StrategyStudioWorkflowEngine:
         rows = self._extract_bars_rows(bars_payload)
         if not rows:
             if str(context.variables.get("runtimeMode") or "").strip().lower() == "backtest" and "bars" in inputs:
-                return {
-                    "type": "feature_set",
-                    "data": {
-                        "latest": {},
-                        "rows": 0,
-                        "symbol": context.variables.get("symbol") or context.workflow.execution_profile.symbol,
-                        "featureRows": [],
-                    },
-                    "meta": {"featureNames": [], "indicatorConfig": dict(node.config)},
-                    "trace": {"reasons": ["awaiting_first_closed_source_bar"]},
-                    "artifacts": {"bars": []},
-                    "stats": {"rows": 0},
-                }
+                from .empty_feature_context import empty_computation_frame
+                return empty_computation_frame(node, context, compile_runtime_computation_plan(node.config))
             raise RuntimeError("Indicator pack requires market_bars input.")
         try:
             plan = compile_runtime_computation_plan(node.config)
@@ -4515,6 +4506,25 @@ class StrategyStudioWorkflowEngine:
                 str(alias): self._extract_feature_rows(payload)
                 for alias, payload in raw_frames.items()
             }
+            if (str(context.variables.get('runtimeMode') or '').lower() == 'backtest'
+                    and all(not rows for rows in frames.values())
+                    and all(isinstance((payload.get('meta') or {}).get('emptyContextSchema'), Mapping)
+                            for payload in raw_frames.values() if isinstance(payload, Mapping))
+                    and all(isinstance(payload, Mapping) for payload in raw_frames.values())):
+                # Keep the original alias/shape admission even with zero rows.
+                declared_aliases = {item.alias for item in plan.inputs}
+                if set(frames) != declared_aliases:
+                    missing, unexpected = sorted(declared_aliases - set(frames)), sorted(set(frames) - declared_aliases)
+                    raise RowMergeError('row_merge_inputs_incomplete',
+                        f'Connected aliases do not match config; missing={missing}, unexpected={unexpected}.')
+                for item in plan.inputs:
+                    declared = raw_frames[item.alias]['meta']['emptyContextSchema']['fields']
+                    if any(field.source not in declared for field in item.fields):
+                        raise RowMergeError('row_merge_projection_field_missing', 'Empty input schema lacks a selected field.')
+                from types import SimpleNamespace
+                from .empty_feature_context import empty_computation_frame
+                fields = [*plan.join_keys, *(field.target for item in plan.inputs for field in item.fields)]
+                return empty_computation_frame(node, context, SimpleNamespace(output_aliases=fields), base_fields=False)
             # Execution feedback has exactly one verified current-decision row.
             # Stateful feature sources may prepend explicitly marked old context
             # for crossovers. Drop only that proven older prefix at this narrow
@@ -4606,6 +4616,12 @@ class StrategyStudioWorkflowEngine:
     ) -> dict[str, Any]:
         rows = self._extract_feature_rows(inputs.get("features"))
         if not rows:
+            features = inputs.get('features')
+            if (str(context.variables.get('runtimeMode') or '').lower() == 'backtest'
+                    and isinstance(features, Mapping)
+                    and isinstance((features.get('meta') or {}).get('emptyContextSchema'), Mapping)):
+                from .empty_feature_context import empty_computation_frame
+                return empty_computation_frame(node, context, compile_runtime_computation_plan(node.config), features)
             raise RuntimeError("feature.computation_transform requires non-empty feature rows.")
         features = inputs.get("features")
         meta = features.get("meta", {}) if isinstance(features, Mapping) else {}
@@ -5222,6 +5238,16 @@ class StrategyStudioWorkflowEngine:
     ) -> dict[str, Any]:
         features = inputs.get("features")
         feature_rows = self._extract_feature_rows(features)
+        if (not feature_rows and node.config.get('executionPositionContext') is None
+                and str(context.variables.get('runtimeMode') or '').lower() == 'backtest'
+                and isinstance(features, Mapping)
+                and isinstance((features.get('meta') or {}).get('emptyContextSchema'), Mapping)):
+            from types import SimpleNamespace
+            from .empty_feature_context import empty_computation_frame
+            program = compile_state_machine_config(node.config)
+            fields = (program.registered_program.outputs.values() if program.registered_program is not None
+                      else program.exports.keys())
+            return empty_computation_frame(node, context, SimpleNamespace(output_aliases=fields), features)
         if node.config.get('executionPositionContext') is not None:
             from ..execution_position_context import (EXECUTION_POSITION_INPUT_KEY,
                 require_execution_position_snapshot, execution_position_feature_row)
@@ -5529,10 +5555,13 @@ class StrategyStudioWorkflowEngine:
         retained_rows = primary_meta.get("incrementalReplayRetainedRows", max(1, context_count))
         if states is not None and not retained_rows:
             retained_rows = max(1, context_count)
+        from .empty_feature_context import join_empty_contexts
+        def causal_join_with_empty_schema(left, right, **kwargs):
+            return join_empty_contexts(causal_asof_join, left, right, frames=raw_contexts, **kwargs)
         joined = join_with_replay_context(primary_rows, context_rows, config=node.config,
                     required_primary_fields=required, context_count=context_count,
                     retained_rows=retained_rows, replay_states=states, node_id=node.node_id,
-                    join=causal_asof_join, retain_context=bool(states is not None and ctx.variables.get("__orderedMtfCheckpointReplay__")))
+                    join=causal_join_with_empty_schema, retain_context=bool(states is not None and ctx.variables.get("__orderedMtfCheckpointReplay__")))
         if context_count and (len(joined) != len(primary_rows) or any(
                 a.get("timestamp") != b.get("timestamp") for a, b in zip(joined, primary_rows))):
             raise ValueError("asof_replay_primary_clock_changed")
