@@ -12,6 +12,21 @@ RESEARCH_COVERAGE_PLANNING_VERSION = "research-preflight-scoped-calendar.v1"
 def coverage_diagnostics(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     result = []
     for source in rows:
+        from ati_shared_sdk.common.market_data.observed_coverage import is_observed, normalize
+        if is_observed(source):
+            window = source.get('window') or {}
+            checked = normalize(source, start=window.get('startTime'), end=window.get('endTime'))
+            # Diagnostics describe actual observations only, without leaking
+            # transport keys, context rows or claiming a theoretical deficit.
+            result.append({
+                **{key:checked[key] for key in ('schemaVersion','coverageBasis','observationStatus',
+                    'datasetKey','symbol','timeframe','window','observedBars','expectedBars',
+                    'missingBars','missingRatio','coverageComplete')},
+                'denominator':'UNKNOWN', 'receivedBars':checked.get('observedBars'),
+                **{key:checked[key] for key in ('firstBarTime','lastBarTime','observationManifestHash',
+                    'datasetVersion','manifestHash','instrumentId') if isinstance(checked.get(key),str)},
+            })
+            continue
         counts = validate_bar_coverage(source, require_admitted=False)
         affected = [row for row in source.get("sessions", [])
                     if row.get("missingBars") or row.get("duplicateBars") or row.get("offGridBars")]
@@ -52,6 +67,9 @@ class CoverageAdmissionError(ValueError):
             self.diagnostics = []
         if not self.diagnostics:
             super().__init__("source bar coverage contains invalid timestamps or lacks diagnostic provenance")
+            return
+        if any(row.get('coverageBasis') == 'OBSERVED_TIMESTAMPS' for row in self.diagnostics):
+            super().__init__('observed source coverage has no theoretical completeness denominator')
             return
         failed = next((row for row in self.diagnostics if not row["coverageComplete"]), self.diagnostics[0])
         super().__init__(

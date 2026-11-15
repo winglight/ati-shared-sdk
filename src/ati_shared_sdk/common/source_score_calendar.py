@@ -1,9 +1,8 @@
-"""Certified session observations for source-owned replay, never a bar filter.
+"""Versioned source scoring observations, never an executable bar filter.
 
-A hash is integrity, not authorization: the caller must bind this packet to the
-server-owned frozen R04 receipt. Calendar provenance is independently checked by
-the existing exact source-coverage validator. Runtime memory is O(sessions), not
-O(bars). Original positions, orders, and equity are never changed here.
+V2 binds only an authorized selection and observes actual native replay dates.
+V1 preserves the exact historical session validator for old frozen packets.
+Hashes prove integrity, not authorization. See docs/source-score-calendar.md.
 """
 from copy import deepcopy
 from datetime import timedelta
@@ -32,6 +31,12 @@ def _session(row):
 
 
 class SourceScoreCalendar:
+    def __new__(cls, contract, packet, **kwargs):
+        if isinstance(packet, dict) and packet.get('schemaVersion') == 'source-score-calendar.v2':
+            from ati_shared_sdk.common.source_score_observed import ObservedSourceScoreCalendar
+            return ObservedSourceScoreCalendar(contract, packet, **kwargs)
+        return super().__new__(cls)
+
     def __init__(self, contract, packet, *, expected_calendar_hash, history_binding):
         self.contract=SourceScoringContract.model_validate(contract)
         self.history=SourceExecutionHistoryBinding.model_validate(history_binding.model_dump() if hasattr(history_binding,'model_dump') else history_binding)
@@ -169,6 +174,9 @@ class SourceScoreCalendar:
 
     @classmethod
     def restore(cls,payload,contract,packet,**kwargs):
+        if isinstance(packet, dict) and packet.get('schemaVersion') == 'source-score-calendar.v2':
+            from ati_shared_sdk.common.source_score_observed import ObservedSourceScoreCalendar
+            return ObservedSourceScoreCalendar.restore(payload,contract,packet,**kwargs)
         result=cls(contract,packet,**kwargs)
         if (not isinstance(payload,dict) or set(payload)!=set(result.snapshot())
                 or payload['schemaVersion']!='source-score-calendar-state.v1'

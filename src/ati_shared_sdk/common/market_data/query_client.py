@@ -598,7 +598,8 @@ class StudioMarketDataQueryClient:
 
     async def observed_market_coverage(
         self, datasets, *, start, end, dataset_roles=None, source_windows=None,
-        source_bindings=None, coverage_policy=None, **_legacy_annotations,
+        source_bindings=None, coverage_policy=None, include_day_projection=False,
+        timezone_name="UTC", **_legacy_annotations,
     ):
         """Read actual labels and causal clocks without a theoretical calendar.
 
@@ -626,6 +627,10 @@ class StudioMarketDataQueryClient:
             if bounds[0] >= bounds[1] or bounds[1] > instant(end):
                 raise ValueError('actual context read leaves requested end')
             groups.setdefault(bounds, []).append((symbol, timeframe))
+        if type(include_day_projection) is not bool:
+            raise ValueError('include_day_projection must be boolean')
+        from .observed_days import ObservedDayProjection
+        dataset_days, unknown_days = {}, {}
         result = []
         reader = StudioMarketDataReferenceReader(self._redis_manager)
         for (lower, upper), group in sorted(groups.items()):
@@ -651,14 +656,21 @@ class StudioMarketDataQueryClient:
                         start=lower, end=upper, role=role)
                     # Actual completion clocks are needed for context warmup,
                     # not calendar names nor a context-source identity tag.
-                    batches = reader.iter_session_timing_batches if role in {'PRIMARY', 'HIGHER_CONTEXT'} else reader.iter_timestamp_batches
+                    days = ObservedDayProjection(start=lower, end=upper, timezone_name=timezone_name) if include_day_projection else None
+                    timing = include_day_projection or role in {'PRIMARY', 'HIGHER_CONTEXT'}
+                    batches = reader.iter_session_timing_batches if timing else reader.iter_timestamp_batches
                     async for batch in batches(locator, symbol=symbol, timeframe=timeframe, start=lower, end=upper,
                             source_version=(manifest.get('sourceDatasetVersions') or {}).get(key),
                             source_manifest=(manifest.get('sourceManifestHashes') or {}).get(key)):
-                        if role in {'PRIMARY', 'HIGHER_CONTEXT'}:
+                        if timing:
                             accumulator.add_timing_rows(batch)
+                            if days is not None:
+                                days.add_timing_rows(batch)
                         else:
                             accumulator.add_timestamps(batch)
+                    if days is not None:
+                        dataset_days[key] = days.finalize()
+                        unknown_days[key] = days.unknown
                     row = accumulator.finalize()
                     from ati_shared_sdk.common.canonical_json import canonical_hash
                     physical = [{'checksum':ref['checksum'], 'rowCount':ref['rowCount'],
@@ -683,7 +695,11 @@ class StudioMarketDataQueryClient:
             finally:
                 await self._close_reference_session(query)
         return {'coverage': sorted(result, key=lambda row:row['datasetKey']),
-                'coverageBasis':'OBSERVED_TIMESTAMPS', 'coverageComplete':None}
+                'coverageBasis':'OBSERVED_TIMESTAMPS', 'coverageComplete':None,
+                **({'datasetDays':dataset_days, 'unknownDayObservationBars':unknown_days,
+                    'sessions':next(iter(dataset_days.values())) if len(dataset_days)==1 else [],
+                    'calendarProfiles':{}, 'calendarOnly':False, 'timezone':timezone_name}
+                   if include_day_projection else {})}
 
     async def market_session_coverage(
         self, datasets: Sequence[tuple[str, str]], *, start: datetime, end: datetime,

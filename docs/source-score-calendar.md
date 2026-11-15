@@ -1,7 +1,63 @@
-# Source scoring calendar (BUG718 candidate)
+# Source scoring dates
 
 `SourceScoreCalendar` is an observer only. It never filters bars, submits orders,
 liquidates, changes the account, or grants data access.
+
+## Current research contract: observed dates (v2)
+
+Freeze a selection-only packet before replay, without reading the full planning
+envelope or a sealed/holdout window:
+
+- `schemaVersion: source-score-calendar.v2`
+- `coverageBasis: OBSERVED_TIMESTAMPS`
+- `observationStatus: DEFERRED_TO_REPLAY`
+- `datasetKey`, explicit reporting `timezone`, and authorized DEVELOPMENT
+  `window: {startTime,endTime}`
+- optional historical `sourceIdentity` metadata; no calendar/profile identity gate
+- no `sessions`, `coverage`, expected-bar counts, or completeness assertions
+
+The canonical packet hash still binds the trusted owner, scoring contract and
+history binding. A self-computed hash never grants read authority. Actual native
+reads must retain their own content, scope and checkpoint checks.
+
+Every actual replay bar feeds the observer with its actual open, close and
+post-bar equity. O(observed days) state groups by the opening label in the
+reporting timezone. Missing dates are absent, not manufactured holidays or
+zero-return days. Trading session filters and flat deadlines remain separate
+unchanged strategy rules.
+
+The `source-session-evidence.v2` report is `OBSERVED`, with
+`session: OBSERVED_LOCAL_DAY`. Completeness, missing-session counts, expected-bar
+counts and exchange-calendar identity are unknown (`null`), never true or zero.
+Returns are between consecutive observed day last-closes inside the score
+window. They may span unobserved dates and must not be labelled complete exchange
+sessions. Annualization assumptions belong to the consumer and must be explicit.
+Window MTM accounting and lifecycle records remain unchanged.
+
+`assert_closed_gap` v2 describes only a bounded gap at the actual replay frontier:
+`noObservedBars: true`, `noTradingExpected: null`. It is not proof the exchange
+was closed. Native sequential replay supplies the actual next bar; no future bar
+or synthetic boundary price is created. Checkpoints and reports are validated
+against the accepted packet/contract and actual clocks.
+
+## Actual development-day planning projection
+
+`observed_market_coverage(..., include_day_projection=True, timezone_name=...)`
+reads only the supplied, independently authorized window. It returns
+`datasetDays[datasetKey]` separately for each dataset, never a cross-source
+intersection/completeness claim. Each nonempty usable day has its real first/last
+labels, last bar end and observed count. The compatibility `sessionOpen` and
+`sessionClose` names mean these actual observation bounds, NOT exchange sessions
+or executable strategy deadlines. Unknown publication, late revision or closes
+beyond the authorized endpoint do not become usable planning dates; their counts
+are reported as `unknownDayObservationBars`. No calendar/profile lookup occurs.
+Cloud must select its explicitly bound primary dataset and must not use this
+API to scan a sealed planning envelope.
+
+## Legacy v1 reference (existing frozen packets only)
+
+The following contract is retained unchanged for old v1 hashes/checkpoints; it
+is not the admission policy for new observed-date research.
 
 ## Bind before reads
 
@@ -64,3 +120,4 @@ in an uploaded report. This does not authenticate arbitrary external reports.
 Tests use the actual audited 2019 CME schedule including its 15-minute matching
 pause: no schedule mocking or fabricated holiday provenance. No deployment,
 external study execution, or holdout access was performed.
+
