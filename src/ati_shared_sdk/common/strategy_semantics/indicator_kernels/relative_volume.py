@@ -16,9 +16,15 @@ DEFINITION = IndicatorDefinition(
 )
 
 
-def _compute(context, inputs, parameters):
+def _batch_compute(context, inputs, parameters):
     values = relative_volume_series(numeric_series(inputs["volume"]), int(parameters["lookback"]))
     return {"ratio": values[0], "averageVolume": values[1]}
+
+
+def _compute(context, inputs, parameters):
+    from .finite_multi_input_replay import compute_finite_multi_input
+    return compute_finite_multi_input(context, inputs, parameters, kernel="relative_volume",
+        history=int(parameters["lookback"]), batch=_batch_compute)
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute)
