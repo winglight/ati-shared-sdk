@@ -89,7 +89,7 @@ def _inside(
     return lower_match and upper_match
 
 
-def _compute(context, inputs, parameters):
+def _batch_compute(context, inputs, parameters):
     del context
     source = numeric_series(inputs["source"])
     lower_bounds = numeric_series(inputs["lowerBound"])
@@ -133,6 +133,13 @@ def _compute(context, inputs, parameters):
             matches.append(matched)
             ratios.append(matched / sample_count)
     return {"ratio": ratios, "matchCount": matches, "sampleCount": samples}
+
+
+def _compute(context, inputs, parameters):
+    from .finite_multi_input_replay import compute_finite_multi_input
+    bars, _, include = validate_rolling_window(parameters)
+    return compute_finite_multi_input(context, inputs, parameters, kernel="rolling_in_range_ratio",
+        history=bars + (0 if include else 1), batch=_batch_compute)
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute, validate=_validate, required_history=_history)
