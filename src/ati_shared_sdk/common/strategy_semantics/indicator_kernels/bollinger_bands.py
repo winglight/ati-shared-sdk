@@ -16,9 +16,15 @@ DEFINITION = IndicatorDefinition(
 )
 
 
-def _compute(context, inputs, parameters):
+def _batch_compute(context, inputs, parameters):
     values = bollinger_band_series(numeric_series(inputs["source"]), int(parameters["length"]), float(parameters["stdDevMultiplier"]))
     return dict(zip(("middle", "upper", "lower", "bandwidth"), values, strict=True))
+
+
+def _compute(context, inputs, parameters):
+    from .finite_multi_input_replay import compute_finite_multi_input
+    return compute_finite_multi_input(context, inputs, parameters, kernel="bollinger_bands",
+        history=int(parameters["length"]), batch=_batch_compute)
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute)
