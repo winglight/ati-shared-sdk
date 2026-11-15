@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 from ati_shared_sdk.common.strategy_semantics.indicators import atr_series, ema_series
 
 from .base import IndicatorDefinition, InputPortDefinition, OutputPortDefinition, ParameterDefinition
@@ -17,11 +19,25 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    middle = ema_series(numeric_series(inputs["source"]), int(parameters["length"]))
-    atr = atr_series(numeric_series(inputs["high"]), numeric_series(inputs["low"]), numeric_series(inputs["close"]), int(parameters["atrLength"]), timestamps=inputs["timestamp"])
+    staged = deepcopy(context.replay_state) if context.replay_state is not None else None
+    if staged and (set(staged) != {"schema", "parameters", "ema", "atr"}
+            or staged.get("schema") != "keltner.v1" or staged.get("parameters") != dict(parameters)
+            or not isinstance(staged.get("ema"), dict) or not isinstance(staged.get("atr"), dict)):
+        raise ValueError("keltner_replay_state_invalid")
+    if staged is not None and not staged:
+        staged.update(schema="keltner.v1", parameters=deepcopy(dict(parameters)), ema={}, atr={})
+    middle = ema_series(numeric_series(inputs["source"]), int(parameters["length"]),
+                       state=staged["ema"] if staged is not None else None)
+    atr = atr_series(numeric_series(inputs["high"]), numeric_series(inputs["low"]), numeric_series(inputs["close"]),
+                     int(parameters["atrLength"]), timestamps=inputs["timestamp"],
+                     interval_seconds=context.variables.get("__replayIntervalSeconds__") if staged is not None else None,
+                     state=staged["atr"] if staged is not None else None)
     multiplier = float(parameters["atrMultiplier"])
     upper = [None if base is None or spread is None else base + multiplier * spread for base, spread in zip(middle, atr, strict=False)]
     lower = [None if base is None or spread is None else base - multiplier * spread for base, spread in zip(middle, atr, strict=False)]
+    if context.replay_state is not None and len(inputs["source"]) > 0:
+        context.replay_state.clear()
+        context.replay_state.update(staged)
     return {"middle": middle, "upper": upper, "lower": lower}
 
 
