@@ -50,6 +50,20 @@ def bind_input_session_contract(snapshot: Mapping[str, Any]) -> dict[str, Any] |
     # Bind the complete frozen DATA_CHECK source window, not the narrowed scoring
     # phase. Never infer warmup sessions from the list used to score PnL.
     rows = validate_snapshot_bar_coverage(snapshot)
+    raw_rows=snapshot.get('sourceBarCoverage') or []
+    legacy_rth=(policy['session']=='RTH' and 'inputSessionIntervals' not in snapshot
+        and raw_rows and all(row.get('coverageBasis')!='OBSERVED_TIMESTAMPS' for row in raw_rows))
+    if not legacy_rth:
+        from .observed_input_scope import build
+        return build(snapshot,policy,rows)
+    # Existing exact RTH contracts retain their original interval semantics.
+    # New UNKNOWN snapshots must provide an explicit strategy interval policy;
+    # observed date summaries never substitute for that policy.
+    from .research_coverage import validate_source_bar_coverage
+    from .coverage_contract import coverage_policy
+    rows=validate_source_bar_coverage(raw_rows,policy=coverage_policy(snapshot),
+        start=snapshot.get('startTime'),end=snapshot.get('endTime'),
+        source_windows=snapshot.get('contextSourceWindows'))
     sources = []
     for row in rows:
         native = row.get("coverageRole") == "HIGHER_CONTEXT"
@@ -81,6 +95,9 @@ def bind_input_session_contract(snapshot: Mapping[str, Any]) -> dict[str, Any] |
 @lru_cache(maxsize=32)
 def _validated_contract(serialized: str) -> dict[str, Any]:
     contract = json.loads(serialized)
+    if isinstance(contract,dict) and contract.get('schemaVersion')=='research-source-input-session.v2':
+        from .observed_input_scope import validate
+        return validate(contract)
     if (not isinstance(contract, dict) or set(contract) != {"schemaVersion", "policy", "datasets", "contentHash"}
             or contract["schemaVersion"] != INPUT_SESSION_VERSION
             or contract["contentHash"] != canonical_hash({key: value for key, value in contract.items() if key != "contentHash"})):
@@ -204,6 +221,9 @@ def bind_prepared_input_sessions(request: Any, manifest: Mapping[str, Any]) -> d
 def bind_prepared_input_contract(contract: Mapping[str, Any] | None, manifest: Mapping[str, Any]) -> dict[str, Any]:
     if contract is None:
         return dict(manifest)
+    if contract.get('schemaVersion')=='research-source-input-session.v2':
+        from .observed_input_scope import bind
+        return bind(contract,manifest)
     sources = _validated_contract(json.dumps(contract, sort_keys=True, separators=(",", ":")))
     for key, source in sources.items():
         row = source["row"]
@@ -228,6 +248,9 @@ def filter_source_input_bars(request: Any, bars: Sequence[dict[str, Any]], *, sy
 def filter_prepared_source_bars(contract, manifest, bars, *, symbol, timeframe):
     if contract is None:
         return list(bars)
+    if contract.get('schemaVersion')=='research-source-input-session.v2':
+        from .observed_input_scope import filter_bars
+        return filter_bars(contract,manifest,bars,symbol=symbol,timeframe=timeframe)
     sources = _validated_contract(json.dumps(contract, sort_keys=True, separators=(",", ":")))
     key = f"{symbol.strip().upper()}|{timeframe.strip().lower()}"
     source = sources.get(key)
