@@ -164,7 +164,10 @@ class ComputationExecutor:
                     replay_state=replay_state.setdefault("kernels", {}).setdefault(computation.computation_id, {}),
                 )
                 outputs = dict(executor(computation, kernel_context,
-                    {key: values[replay_offset:] for key, values in resolved_inputs.items()},
+                    {key: ([list(value)[replay_offset:] for value in values]
+                           if computation.inputs[key].value_type == "seriesList"
+                           else values[replay_offset:])
+                     for key, values in resolved_inputs.items()},
                     {key: values[replay_offset:] for key, values in series.items()}, feature_rows[replay_offset:]))
                 for port, alias in computation.outputs.items():
                     outputs[port] = [row.get(alias) for row in prior_rows] + list(outputs[port])
