@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 import math
 from statistics import median
 from typing import Any
@@ -175,7 +175,7 @@ def _session_time_quantile_scalar(
 ) -> list[float | None]:
     timezone = ZoneInfo(session_timezone)
     history: dict[int, list[tuple[str, float]]] = defaultdict(list)
-    seen = {}
+    observed_history = defaultdict(list)
     identity = dict(sessions=sessions, minimum_periods=minimum_periods, include_current=include_current,
                     quantile=quantile, session_timezone=session_timezone, bucket_minutes=bucket_minutes)
     last_time = None
@@ -188,22 +188,25 @@ def _session_time_quantile_scalar(
         for key, entries in state["buckets"].items():
             if (not isinstance(key, str) or not key.isdigit() or str(int(key)) != key
                     or not 0 <= int(key) <= 1439 // bucket_minutes or not isinstance(entries, list)
-                    or len(entries) > sessions + 8):
+                    or len(entries) > sessions):
                 raise ValueError("session_quantile_replay_state_invalid")
             for entry in entries:
                 if not isinstance(entry, list) or len(entry) != 3:
                     raise ValueError("session_quantile_replay_state_invalid")
                 day, value, stamp = entry
                 if (not isinstance(day, str) or datetime.fromisoformat(day).date().isoformat() != day
-                        or type(value) not in (int, float) or (int(key), day) in seen):
+                        or type(value) not in (int, float)
+                        or (history[int(key)] and history[int(key)][-1][0] == day)):
                     raise ValueError("session_quantile_replay_state_invalid")
                 observed = _parse_timestamp(stamp, index=0)
                 observed_local = observed.astimezone(timezone)
-                if (observed > last_time or observed_local.date().isoformat() != day
+                if (observed > last_time
+                        or (observed_history[int(key)] and observed <= observed_history[int(key)][-1])
+                        or observed_local.date().isoformat() != day
                         or (observed_local.hour * 60 + observed_local.minute) // bucket_minutes != int(key)
                         or not math.isfinite(value)):
                     raise ValueError("session_quantile_replay_state_invalid")
-                history[int(key)].append((day, value)); seen[(int(key), day)] = observed
+                history[int(key)].append((day, value)); observed_history[int(key)].append(observed)
     result: list[float | None] = []
     for index, (value, row) in enumerate(zip(values, rows, strict=True)):
         timestamp = _parse_timestamp(row.get("eventTime") or row.get("end") or row.get("timestamp"), index=index)
@@ -214,27 +217,30 @@ def _session_time_quantile_scalar(
         bucket = (local.hour * 60 + local.minute) // bucket_minutes
         session = local.date().isoformat()
         if include_current and value is not None:
+            if state is not None:
+                if history[bucket] and history[bucket][-1][0] == session:
+                    observed_history[bucket][-1] = timestamp
+                else:
+                    observed_history[bucket].append(timestamp)
             _upsert_session(history[bucket], session, float(value))
-            if state is not None: seen[(bucket, session)] = timestamp
         sample = [item[1] for item in history[bucket][-sessions:]]
         result.append(quantile_linear(sample, quantile) if len(sample) >= minimum_periods else None)
         if not include_current and value is not None:
+            if state is not None:
+                if history[bucket] and history[bucket][-1][0] == session:
+                    observed_history[bucket][-1] = timestamp
+                else:
+                    observed_history[bucket].append(timestamp)
             _upsert_session(history[bucket], session, float(value))
-            if state is not None: seen[(bucket, session)] = timestamp
         if state is not None:
-            # A datetime UTC offset is strictly within +/-24 hours. A local
-            # date cannot recur after 72 hours of monotone UTC time. Preserve
-            # these recent dates as well as the actual last-N sample so even
-            # historical dateline rollback keeps original upsert ordering.
-            keep_days = {day for day, _ in history[bucket][-sessions:]}
-            kept = [(day, val) for day, val in history[bucket]
-                    if day in keep_days or timestamp - seen[(bucket, day)] <= timedelta(hours=72)]
-            removed = {day for day, _ in history[bucket]} - {day for day, _ in kept}
-            for day in removed: seen.pop((bucket, day))
-            history[bucket] = kept
+            # Original upsert only replaces the last entry when its date is
+            # equal; nonconsecutive repeated dates are distinct observations.
+            # Thus only the exact last-N entries can affect any future sample.
+            history[bucket] = history[bucket][-sessions:]
+            observed_history[bucket] = observed_history[bucket][-sessions:]
     if state is not None and len(rows) > 0:
         replacement = dict(schema="session_quantile.v1", identity=identity, lastTimestamp=last_time.isoformat(),
-            buckets={str(key): [[day, val, seen[(key, day)].isoformat()] for day, val in items]
+            buckets={str(key): [[day, val, stamp.isoformat()] for (day, val), stamp in zip(items, observed_history[key], strict=True)]
                      for key, items in history.items()})
         state.clear(); state.update(replacement)
     return result

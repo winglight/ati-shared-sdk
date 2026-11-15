@@ -12,6 +12,7 @@ from ati_shared_sdk.common.workflow_runtime.computation_executor import Computat
     ('America/New_York','2026-03-01T00:00:00+00:00'),
     ('Pacific/Kwajalein','1969-09-25T00:00:00+00:00'),
     ('Pacific/Apia','2011-12-25T00:00:00+00:00'),
+    ('America/Anchorage','1867-10-15T00:00:00+00:00'),
 ])
 @pytest.mark.parametrize('include',[False,True])
 @pytest.mark.parametrize('sessions',[1,3])
@@ -27,7 +28,7 @@ def test_scalar_semantics_across_dst_dateline_and_bounded_json_state(timezone,st
         actual.extend(session_time_quantile(values[a:a+37],rows[a:a+37],state=state,**options))
         state=json.loads(json.dumps(state,allow_nan=False))
         assert len(state['buckets'])<=24
-        assert all(len(items)<=sessions+8 for items in state['buckets'].values())
+        assert all(len(items)<=sessions for items in state['buckets'].values())
         before=deepcopy(state);assert session_time_quantile([],[],state=state,**options)==[];assert state==before
     assert actual==expected
     before=deepcopy(state)
@@ -87,3 +88,17 @@ async def test_session_quantile_real_engine_pages_and_json_restart(include):
     assert actual==_extract_signal_rows(full.output)
     assert any(row.get('signal') for row in actual) or actual
 
+
+@pytest.mark.parametrize('include',[False,True])
+def test_noncontiguous_repeated_local_date_retains_distinct_entries(include):
+    origin=datetime(1867,10,17,tzinfo=UTC)
+    rows=[{'timestamp':(origin+timedelta(hours=i)).isoformat()} for i in range(100)]
+    values=list(map(float,range(100)))
+    options=dict(sessions=3,minimum_periods=1,include_current=include,quantile=.5,
+                 session_timezone='America/Anchorage',bucket_minutes=1440)
+    expected=session_time_quantile(values,rows,**options);actual=[];state={}
+    for i in range(100):
+        actual.extend(session_time_quantile(values[i:i+1],rows[i:i+1],state=state,**options))
+        state=json.loads(json.dumps(state,allow_nan=False))
+        assert all(len(entries)<=3 for entries in state['buckets'].values())
+    assert actual==expected
