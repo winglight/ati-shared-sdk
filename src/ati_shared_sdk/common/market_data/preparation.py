@@ -807,8 +807,8 @@ class HistoricalMarketDataPipeline:
                 request, self._cache_reader, datasets=unique, manifest=manifest,
                 allow_observed=not no_overnight)
             _validate_source_coverage_identity(native_coverage, manifest)
-            exact = [row for row in native_coverage if "expectedBars" in row]
-            observed = [row for row in native_coverage if "expectedBars" not in row]
+            exact = [row for row in native_coverage if row.get("coverageBasis") != "OBSERVED_TIMESTAMPS"]
+            observed = [row for row in native_coverage if row.get("coverageBasis") == "OBSERVED_TIMESTAMPS"]
             manifest = dict(manifest)
             if exact:
                 manifest["nativeActualBarCoverage"] = exact
@@ -1706,10 +1706,7 @@ def native_coverage_session(request: Any, *, default: str | None = None) -> str:
 async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datasets: Sequence[tuple[str, str]],
                                      manifest: Mapping[str, Any], allow_observed: bool = False) -> list[dict[str, Any]]:
     """Certify every consumed dataset from its actual prepared payload labels."""
-    from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY
-    from ati_shared_sdk.common.market_data.session_coverage import SessionCoverageAccumulator
-    from ati_shared_sdk.common.market_data.session_profiles import SessionCalendarUnavailable, exact_session_profile
-    session = native_coverage_session(request, default="ETH" if allow_observed else None)
+    from ati_shared_sdk.common.market_data.observed_coverage import ObservedCoverageAccumulator
     reader = getattr(cache_reader, "iter_timestamp_batches", None)
     if not callable(reader):
         raise ValueError("native_bar_coverage_unknown: prepared timestamp reader is unavailable")
@@ -1717,53 +1714,25 @@ async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datase
     for dataset in datasets:
         symbol, timeframe = _dataset_key(*dataset)
         key = "|".join((symbol, timeframe))
-        profile = (manifest.get("datasetProfiles") or {}).get(key)
-        exclusive = bool((manifest.get("datasetEndExclusive") or {}).get(key, manifest.get("endExclusive", False)))
+        exclusive = (manifest.get("datasetEndExclusive") or {}).get(key, manifest.get("endExclusive", False))
+        if type(exclusive) is not bool:
+            raise ValueError("invalid observed end-boundary semantics")
         end = request.end_time if exclusive else request.end_time + timedelta(microseconds=1)
-        version = (manifest.get("sourceDatasetVersions") or {}).get(key)
-        source_hash = (manifest.get("sourceManifestHashes") or {}).get(key)
-        try:
-            if not isinstance(profile, Mapping) or not profile.get("calendar") or not profile.get("instrumentId"):
-                raise SessionCalendarUnavailable("actual source calendar profile is missing")
-            exact = exact_session_profile(profile["calendar"], session, profile["instrumentId"], timeframe)
-            accumulator = SessionCoverageAccumulator(symbol=symbol, timeframe=timeframe,
-                instrument_id=profile["instrumentId"], calendar_code=profile["calendar"],
-                session=session, timezone_name=exact.timezone, start=request.start_time, end=end,
-                source_version=version, source_manifest=source_hash)
-        except SessionCalendarUnavailable as exc:
-            if not allow_observed:
-                raise ValueError(f"native_bar_coverage_unknown: {exc}") from exc
-            accumulator = None
-        # Expected slots use the entire logical replay window. Read only the
-        # actual prepared bounds: absent portions remain missing, while a
-        # proven closed-market tail contributes no expected slots at all.
+        accumulator = ObservedCoverageAccumulator(symbol=symbol, timeframe=timeframe, start=request.start_time, end=end)
         read_start = max(request.start_time, _research_window_timestamp(manifest.get("startTime")),
             _research_window_timestamp((manifest.get("datasetStartTimes") or {}).get(key, manifest.get("startTime"))))
         prepared_end = min(_research_window_timestamp(manifest.get("endTime")),
             _research_window_timestamp((manifest.get("datasetEndTimes") or {}).get(key, manifest.get("endTime"))))
         read_end = min(end, prepared_end if exclusive else prepared_end + timedelta(microseconds=1))
-        observed = 0
-        first = last = None
         if read_start < read_end:
             async for timestamps in reader(encode_reference_locator(manifest), symbol=symbol, timeframe=timeframe,
-                    start=read_start, end=read_end, source_version=version, source_manifest=source_hash,
+                    start=read_start, end=read_end,
+                    source_version=(manifest.get("sourceDatasetVersions") or {}).get(key),
+                    source_manifest=(manifest.get("sourceManifestHashes") or {}).get(key),
                     **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request))):
-                if accumulator is not None:
-                    accumulator.add_timestamps(timestamps)
-                elif timestamps:
-                    observed += len(timestamps)
-                    first = first if first is not None else timestamps[0]
-                    last = timestamps[-1]
-        if accumulator is None:
-            if not observed:
-                raise ValueError(f"market_data_missing: {key} has no prepared bars in the requested window")
-            evidence.append({"datasetKey": key, "observedBars": observed, "coverageBasis": "OBSERVED_TIMESTAMPS",
-                "firstBarTime": first.isoformat(), "lastBarTime": last.isoformat()})
-            continue
-        checked = validate_source_bar_coverage([accumulator.finalize()], policy=BAR_COVERAGE_POLICY,
-            start=request.start_time, end=end)
-        evidence.extend(checked)
-    return deepcopy(evidence)
+                accumulator.add_timestamps(timestamps)
+        evidence.append(accumulator.finalize())
+    return evidence
 
 
 async def refresh_request_research_bar_coverage(
@@ -1784,13 +1753,6 @@ async def refresh_request_research_bar_coverage(
     previous = getattr(execution, "researchSourceBarCoverage", None)
     if not isinstance(previous, list) or not previous or any(not isinstance(row, Mapping) for row in previous):
         raise ValueError("research source coverage scope is missing")
-    scoring = [row for row in previous if row.get("coverageRole") != "HIGHER_CONTEXT"]
-    sessions, zones = ({row.get(field) for row in scoring} for field in ("session", "timezone"))
-    if len(sessions) != 1 or len(zones) != 1 or None in sessions or None in zones:
-        raise ValueError("research source coverage session or timezone is ambiguous")
-    session, zone = next(iter(sessions)), next(iter(zones))
-    if getattr(execution, "marketSession", None) not in (None, session):
-        raise ValueError("research source coverage session differs from requested session")
     keys = [row.get("datasetKey") for row in previous]
     required = {"|".join(_dataset_key(*dataset)) for dataset in datasets}
     if len(keys) != len(set(keys)) or not required <= set(keys):
@@ -1809,14 +1771,23 @@ async def refresh_request_research_bar_coverage(
             lower, upper = (_research_window_timestamp(bounds[field]) for field in ("startTime", "endTime"))
             if not lower < upper or (allowed is not None and not allowed[0] <= lower < upper <= allowed[1]):
                 raise ValueError("research_data_window_violation: context coverage read leaves authorized data window")
-    loader = getattr(query_client, "market_session_coverage", None)
+    read_windows = getattr(execution, 'researchContextReadWindows', None)
+    if read_windows is not None:
+        if not isinstance(read_windows, Mapping) or not isinstance(source_windows, Mapping) or set(read_windows) != set(source_windows):
+            raise ValueError('context phase read windows are incomplete')
+        for key, bounds in read_windows.items():
+            lower, upper = (_research_window_timestamp(bounds[field]) for field in ('startTime', 'endTime'))
+            frozen = source_windows[key]
+            if not _research_window_timestamp(frozen['startTime']) <= lower < upper <= min(request.end_time, _research_window_timestamp(frozen['endTime'])):
+                raise ValueError('context phase read window leaves authorized source scope')
+    loader = getattr(query_client, "observed_market_coverage", None)
     if not callable(loader):
         raise ValueError("current research source coverage resolver is unavailable")
     result = await loader(
         coverage_datasets, start=request.start_time, end=request.end_time,
-        session=session, timezone_name=zone, coverage_policy=policy,
+        coverage_policy=policy,
         dataset_roles=getattr(execution, "researchDatasetRoles", None),
-        source_windows=getattr(execution, "researchContextSourceWindows", None),
+        source_windows=getattr(execution, "researchContextReadWindows", None) or getattr(execution, "researchContextSourceWindows", None),
         source_bindings=getattr(request, "market_data_source_bindings", None) or None,
     )
     # Validate a detached candidate. Old locators are not the new preparation;
@@ -1830,8 +1801,17 @@ async def refresh_request_research_bar_coverage(
             or {row.get("datasetKey") for row in actual} != set(keys)):
         raise ValueError("current research coverage datasets differ from requested datasets")
     candidate.execution.researchSourceBarCoverage = deepcopy(actual)
+    if any(row.get('coverageRole') == 'HIGHER_CONTEXT' for row in actual):
+        from ati_shared_sdk.common.market_data.coverage_contract import phase_context_evaluation_start
+        candidate.execution.researchContextEvaluationStartTime = phase_context_evaluation_start({
+            'startTime':request.start_time.isoformat(), 'endTime':request.end_time.isoformat(),
+            'contextEvaluationStartTime':getattr(execution, 'researchContextEvaluationStartTime', None)
+                or request.start_time.isoformat(),
+        }, actual)
     fresh = validate_request_research_bar_coverage(candidate, datasets=datasets)
     request.execution.researchSourceBarCoverage = deepcopy(fresh)
+    if any(row.get('coverageRole') == 'HIGHER_CONTEXT' for row in actual):
+        request.execution.researchContextEvaluationStartTime = candidate.execution.researchContextEvaluationStartTime
     return fresh
 
 
@@ -1846,6 +1826,7 @@ def validate_request_research_bar_coverage(
         getattr(execution, "researchSourceBarCoverage", None), policy=policy,
         start=request.start_time, end=request.end_time,
         source_windows=getattr(execution, "researchContextSourceWindows", None),
+        observed_only=True,
     )
     from ati_shared_sdk.common.market_data.coverage_contract import context_phase_read_windows, phase_context_evaluation_start, validate_context_history, validate_coverage_roles, validate_prepared_context_history
 
