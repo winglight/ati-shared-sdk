@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Literal, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 from pydantic import Field, field_validator, model_validator
 
@@ -500,33 +500,24 @@ def apply_single_asset_oms_event(
 def replay_single_asset_oms_lifecycle(
     state: SingleAssetPortfolioStateV1,
     *,
-    intents: Sequence[OrderIntentV2],
-    events: Sequence[SingleAssetOmsEventV1],
+    intents: Iterable[OrderIntentV2],
+    events: Iterable[SingleAssetOmsEventV1],
 ) -> SingleAssetPortfolioStateV1:
     """Replay intents and OMS events in one deterministic event-clock order."""
 
-    operations: list[tuple[str, int, int, OrderIntentV2 | SingleAssetOmsEventV1]] = []
-    operations.extend(
-        (intent.available_at, 0, index, intent)
-        for index, intent in enumerate(intents)
-    )
-    operations.extend(
-        (event.available_at, 1, index, event)
-        for index, event in enumerate(events)
-    )
+    from .oms_replay_order import ordered_oms_operations
+
     next_state = state
-    for _available_at, operation_type, _index, payload in sorted(
-        operations,
-        key=lambda item: (parse_utc_datetime(item[0]), item[1], item[2]),
-    ):
-        if operation_type == 0:
-            if not isinstance(payload, OrderIntentV2):
-                raise UnifiedRuntimeContractError("OMS replay intent operation is invalid")
-            next_state = register_order_intent_v2(next_state, payload)
-        else:
-            if not isinstance(payload, SingleAssetOmsEventV1):
-                raise UnifiedRuntimeContractError("OMS replay event operation is invalid")
-            next_state = apply_single_asset_oms_event(next_state, payload)
+    with ordered_oms_operations(intents, events, parse_timestamp=parse_utc_datetime) as operations:
+        for operation_type, payload in operations:
+            if operation_type == 0:
+                if not isinstance(payload, OrderIntentV2):
+                    raise UnifiedRuntimeContractError("OMS replay intent operation is invalid")
+                next_state = register_order_intent_v2(next_state, payload)
+            else:
+                if not isinstance(payload, SingleAssetOmsEventV1):
+                    raise UnifiedRuntimeContractError("OMS replay event operation is invalid")
+                next_state = apply_single_asset_oms_event(next_state, payload)
     return next_state
 
 
