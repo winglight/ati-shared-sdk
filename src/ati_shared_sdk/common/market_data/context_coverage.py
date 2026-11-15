@@ -355,6 +355,9 @@ def context_available_prefix_count(evidence: Any, *, as_of: Any, lower_bound: An
     delays in the certified read. Missing bars are skipped, matching the frozen
     missing-bar policy; they never create fictitious indicator history.
     """
+    from .observed_coverage import is_observed, prefix_count
+    if is_observed(evidence):
+        return prefix_count(evidence, as_of=as_of, lower_bound=lower_bound)
     grid, missing, overrides, _, _ = _validated_scope(evidence)
     as_of = _utc(as_of)
     read_window = evidence["contextProof"]["readWindow"]

@@ -166,7 +166,7 @@ def validate_snapshot_bar_coverage(snapshot: Mapping[str, Any]) -> list[dict[str
         raise ValueError('explicit frozen bar coverage policy is missing')
     rows = validate_source_bar_coverage(snapshot.get('sourceBarCoverage'), policy=policy,
         start=snapshot.get('startTime'), end=snapshot.get('endTime'),
-        source_windows=snapshot.get("contextSourceWindows"))
+        source_windows=snapshot.get("contextSourceWindows"), observed_only=True)
     expected = {f"{str(row.get('symbol') or '').upper()}|{str(row.get('timeframe') or '').lower()}"
                 for row in snapshot.get('datasets', []) if isinstance(row, Mapping)}
     actual = {str(row.get('datasetKey') or '') for row in rows}
@@ -200,6 +200,14 @@ def phase_context_evaluation_start(snapshot: Mapping[str, Any], rows: list[Mappi
         return result.astimezone(timezone.utc)
     original = instant(snapshot.get("contextEvaluationStartTime"))
     lower, upper = instant(snapshot.get("startTime")), instant(snapshot.get("endTime"))
+    from .observed_coverage import is_observed
+    if all(is_observed(row) for row in rows):
+        actual = [instant(row['firstAvailableAt']) for row in rows
+                  if row.get('coverageRole') == 'PRIMARY' and row.get('firstAvailableAt') is not None]
+        evaluation = max(original, lower, min(actual) if actual else lower)
+        if evaluation > upper:
+            raise ValueError('actual evaluation clock is outside the phase window')
+        return evaluation.isoformat().replace('+00:00', 'Z')
     starts = []
     for row in rows:
         if row.get("coverageRole") != "PRIMARY":
@@ -254,7 +262,8 @@ def request_bar_coverage_fields(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError('frozen source bar coverage is missing')
     # Phase snapshots retain the original source manifest but narrow start/end.
     # Recount from exact missing grid ranges; never borrow the full-window ratio.
-    rows = [slice_bar_coverage(row, start=snapshot.get('startTime'), end=snapshot.get('endTime'))
+    from .observed_coverage import normalize
+    rows = [normalize(row, start=snapshot.get('startTime'), end=snapshot.get('endTime'))
             for row in raw]
     scoped = {**snapshot, 'sourceBarCoverage': rows}
     evaluation = phase_context_evaluation_start(snapshot, rows)

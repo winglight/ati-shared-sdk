@@ -596,6 +596,86 @@ class StudioMarketDataQueryClient:
             )
         return rows
 
+    async def observed_market_coverage(
+        self, datasets, *, start, end, dataset_roles=None, source_windows=None,
+        source_bindings=None, coverage_policy=None, **_legacy_annotations,
+    ):
+        """Read actual labels and causal clocks without a theoretical calendar.
+
+        No source type/calendar identity is an admission requirement. The
+        established reference reader still checks bytes, scope and row counts.
+        Query sessions are closed on success, failure and cancellation.
+        """
+        from .observed_coverage import ObservedCoverageAccumulator, instant
+        from .references import StudioMarketDataReferenceReader, encode_reference_locator
+        from .context_coverage import canonical_context_source_windows
+        normalized = sorted({(str(s).strip().upper(), str(t).removeprefix('bar_').strip().lower())
+                             for s, t in datasets})
+        if not normalized or instant(start) >= instant(end):
+            raise ValueError('observed coverage requires datasets and a nonempty actual scope')
+        roles = _canonical_dataset_roles(normalized, dataset_roles)
+        windows = source_windows
+        contexts = {key for key, role in (roles or {}).items() if role == 'HIGHER_CONTEXT'}
+        if windows is not None and (not isinstance(windows, Mapping) or set(windows) != contexts):
+            raise ValueError('actual context read windows must match requested context datasets')
+        groups = {}
+        for symbol, timeframe in normalized:
+            key = f'{symbol}|{timeframe}'
+            own = (windows or {}).get(key)
+            bounds = (instant(own['startTime']), instant(own['endTime'])) if own else (instant(start), instant(end))
+            if bounds[0] >= bounds[1] or bounds[1] > instant(end):
+                raise ValueError('actual context read leaves requested end')
+            groups.setdefault(bounds, []).append((symbol, timeframe))
+        result = []
+        reader = StudioMarketDataReferenceReader(self._redis_manager)
+        for (lower, upper), group in sorted(groups.items()):
+            query = await self._open_reference_session(group, start=lower, end=upper,
+                adjustment_view='raw', require_complete_coverage=False, end_exclusive=True,
+                include_observed_revision=True,
+                **({'source_bindings':source_bindings} if source_bindings else {}))
+            try:
+                manifest = await self._collect_reference_manifest(query, group, start=lower, end=upper,
+                    adjustment_view='raw', end_exclusive=True)
+                # Redis decodes whole Arrow chunks before filtering. Validate
+                # every physical payload bound before the first actual read.
+                for ref in manifest.get('references', []):
+                    meta = ref.get('metadata') or {}
+                    if (ref.get('datasetKey') not in {f'{s}|{t}' for s,t in group}
+                            or not lower <= instant(meta.get('chunkStartTime')) <= instant(meta.get('chunkEndTime')) < upper):
+                        raise ValueError('actual coverage physical chunk leaves authorized read window')
+                locator = encode_reference_locator(manifest)
+                for symbol, timeframe in group:
+                    key = f'{symbol}|{timeframe}'
+                    role = (roles or {}).get(key)
+                    accumulator = ObservedCoverageAccumulator(symbol=symbol, timeframe=timeframe,
+                        start=lower, end=upper, role=role)
+                    # Actual completion clocks are needed for context warmup,
+                    # not calendar names nor a context-source identity tag.
+                    batches = reader.iter_session_timing_batches if role in {'PRIMARY', 'HIGHER_CONTEXT'} else reader.iter_timestamp_batches
+                    async for batch in batches(locator, symbol=symbol, timeframe=timeframe, start=lower, end=upper,
+                            source_version=(manifest.get('sourceDatasetVersions') or {}).get(key),
+                            source_manifest=(manifest.get('sourceManifestHashes') or {}).get(key)):
+                        if role in {'PRIMARY', 'HIGHER_CONTEXT'}:
+                            accumulator.add_timing_rows(batch)
+                        else:
+                            accumulator.add_timestamps(batch)
+                    row = accumulator.finalize()
+                    # Preserve available transport metadata from this SAME
+                    # physical read. It is informational, never an admission
+                    # requirement or a second catalog lookup.
+                    for source, target in (('sourceDatasetVersions','datasetVersion'), ('sourceManifestHashes','manifestHash')):
+                        value = (manifest.get(source) or {}).get(key)
+                        if isinstance(value, str) and value:
+                            row[target] = value
+                    profile = (manifest.get('datasetProfiles') or {}).get(key)
+                    if isinstance(profile, Mapping) and isinstance(profile.get('instrumentId'), str):
+                        row['instrumentId'] = profile['instrumentId']
+                    result.append(row)
+            finally:
+                await self._close_reference_session(query)
+        return {'coverage': sorted(result, key=lambda row:row['datasetKey']),
+                'coverageBasis':'OBSERVED_TIMESTAMPS', 'coverageComplete':None}
+
     async def market_session_coverage(
         self, datasets: Sequence[tuple[str, str]], *, start: datetime, end: datetime,
         session: str, timezone_name: str,
@@ -919,6 +999,7 @@ class StudioMarketDataQueryClient:
         source_bindings: Mapping[str, Mapping[str, str]] | None = None,
         pin_source_identity: bool = False, end_exclusive: bool = False,
         include_context_source: bool = False,
+        include_observed_revision: bool = False,
         include_regime_source: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
@@ -932,6 +1013,7 @@ class StudioMarketDataQueryClient:
             "startTime": _utc(start).isoformat(), "endTime": _utc(end).isoformat(),
             "adjustmentView": adjustment_view, "deliveryMode": "redis_ref",
             "fields": [*_HISTORICAL_BAR_FIELDS, *(BAR_CONTEXT_SOURCE_FIELDS if include_context_source else ()),
+                       *(BAR_REVISION_FIELDS if include_observed_revision else ()),
                        *(BAR_REGIME_SOURCE_FIELDS if include_regime_source else ())],
             "maxRows": self._max_rows, "maxBytes": self._max_bytes,
             "requireCompleteCoverage": require_complete_coverage,

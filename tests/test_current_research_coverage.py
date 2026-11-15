@@ -18,18 +18,12 @@ def text(stamp):
 
 
 def proof(start=OPEN, end=CLOSE, absent=()):
-    grid = {OPEN + timedelta(minutes=index) for index in range(390)}
-    expected = {stamp for stamp in grid if start <= stamp < end}
-    observed = expected - set(absent)
-    counts = evaluate_bar_coverage(expected_bars=len(expected), observed_bars=len(observed))
-    session = {"date": "2025-03-10", "startTime": text(OPEN), "endTime": text(CLOSE),
-               "sessionOpen": text(OPEN), "sessionClose": text(CLOSE), **counts,
-               "missingBarRanges": missing_bar_ranges(expected, observed, step=timedelta(minutes=1), session_close=CLOSE)}
-    return {**counts, "datasetKey": "MNQ|1m", "symbol": "MNQ", "timeframe": "1m",
-            "instrumentId": "future.MNQ", "datasetVersion": VERSION, "manifestHash": HASH,
-            "calendar": "CME_FUTURES", "sessionProfile": "CME_MNQ_RTH", "session": "RTH",
-            "timezone": "America/New_York", "window": {"startTime": text(start), "endTime": text(end)},
-            "sessions": [session]}
+    from ati_shared_sdk.common.market_data.observed_coverage import ObservedCoverageAccumulator
+    a=ObservedCoverageAccumulator(symbol='MNQ',timeframe='1m',start=start,end=end)
+    a.add_timestamps([OPEN+timedelta(minutes=i) for i in range(390)
+                      if start<=OPEN+timedelta(minutes=i)<end and OPEN+timedelta(minutes=i) not in absent])
+    return dict(a.finalize(),datasetVersion=VERSION,manifestHash=HASH)
+
 
 
 
@@ -46,11 +40,11 @@ async def test_rebuilds_actual_coverage_instead_of_relabeling_old_proof(mode, sh
     start, end = (OPEN+timedelta(hours=1), CLOSE-timedelta(hours=1)) if shrink else (OPEN,CLOSE)
     req=request(mode,start,end); old=deepcopy(req.execution.researchSourceBarCoverage)
     fresh=proof(start,end);fresh.update(datasetVersion='mdv-'+'b'*20, manifestHash='b'*64)
-    query=SimpleNamespace(market_session_coverage=AsyncMock(return_value={'coverage':[fresh]}))
+    query=SimpleNamespace(observed_market_coverage=AsyncMock(return_value={'coverage':[fresh]}))
     result=await refresh_request_research_bar_coverage(req,query,datasets=[('MNQ','1m')])
     assert result==req.execution.researchSourceBarCoverage==[fresh]
     assert old==[proof()]
-    assert 'expected_source_identity' not in query.market_session_coverage.call_args.kwargs
+    assert 'expected_source_identity' not in query.observed_market_coverage.call_args.kwargs
     manifest={'references':[{'datasetKey':'MNQ|1m','redisKey':'actual','checksum':'chunk'}],
         'sourceDatasetVersions':{'MNQ|1m':fresh['datasetVersion']},'sourceManifestHashes':{'MNQ|1m':fresh['manifestHash']}}
     _validate_source_coverage_identity(result,manifest)
@@ -60,7 +54,7 @@ async def test_rebuilds_actual_coverage_instead_of_relabeling_old_proof(mode, sh
 @pytest.mark.asyncio
 async def test_real_query_error_is_not_empty_or_reused_old_evidence():
     req=request('simulation',OPEN,CLOSE);old=deepcopy(req.execution.researchSourceBarCoverage)
-    query=SimpleNamespace(market_session_coverage=AsyncMock(side_effect=PermissionError('denied')))
+    query=SimpleNamespace(observed_market_coverage=AsyncMock(side_effect=PermissionError('denied')))
     with pytest.raises(PermissionError):
         await refresh_request_research_bar_coverage(req,query,datasets=[('MNQ','1m')])
     assert req.execution.researchSourceBarCoverage==old
@@ -68,8 +62,8 @@ async def test_real_query_error_is_not_empty_or_reused_old_evidence():
 @pytest.mark.asyncio
 async def test_bad_current_data_does_not_replace_old_request():
     req=request('backtest',OPEN,CLOSE);old=deepcopy(req.execution.researchSourceBarCoverage)
-    fresh=proof();fresh['duplicateBars']=1
-    query=SimpleNamespace(market_session_coverage=AsyncMock(return_value={'coverage':[fresh]}))
+    fresh=proof();fresh['observedBars']=-1
+    query=SimpleNamespace(observed_market_coverage=AsyncMock(return_value={'coverage':[fresh]}))
     with pytest.raises(ValueError):
         await refresh_request_research_bar_coverage(req,query,datasets=[('MNQ','1m')])
     assert req.execution.researchSourceBarCoverage==old
@@ -84,18 +78,20 @@ async def test_higher_context_refreshes_real_prefix_evidence(mode,shrink):
     floor=OPEN-timedelta(days=4)
     start,end=(OPEN+timedelta(hours=1),CLOSE-timedelta(hours=1)) if shrink else (OPEN,CLOSE)
     def context(version,hash):
-        a=ContextCoverageAccumulator(symbol='MNQ',timeframe='1h',instrument_id='future.MNQ',calendar_code='CME_FUTURES',start=floor,end=CLOSE,source_version=version,source_manifest=hash)
-        a.add_timing_rows([{'timestamp':stamp,'availableAt':available,'is_closed':True,'sourceContextSemantics':CONTEXT_SOURCE_SEMANTICS['1h']} for stamp,available in a.grid.items()])
-        return slice_context_bar_coverage(a.finalize(),start=start,end=end)
+        from ati_shared_sdk.common.market_data.observed_coverage import ObservedCoverageAccumulator
+        a=ObservedCoverageAccumulator(symbol='MNQ',timeframe='1h',start=floor,end=end,role='HIGHER_CONTEXT')
+        a.add_timing_rows([{'timestamp':floor+timedelta(hours=i),'availableAt':floor+timedelta(hours=i+1),'is_closed':True}
+            for i in range(int((end-floor).total_seconds()//3600))])
+        return dict(a.finalize(),datasetVersion=version,manifestHash=hash)
     req=request(mode,start,end);e=req.execution
-    e.researchSourceBarCoverage=[dict(proof(start,end),coverageRole='PRIMARY'),context(VERSION,HASH)]
+    e.researchSourceBarCoverage=[dict(proof(start,end),coverageRole='PRIMARY',firstAvailableAt=text(start+timedelta(minutes=1))),context(VERSION,HASH)]
     e.researchDatasetRoles={'MNQ|1m':'PRIMARY','MNQ|1h':'HIGHER_CONTEXT'}
     e.researchContextHistoryRequirements={'MNQ|1h':1}
     e.researchContextEvaluationStartTime=text(start+timedelta(minutes=1))
     e.researchContextSourceWindows={'MNQ|1h':{'startTime':text(floor),'endTime':text(CLOSE)}}
     e.researchContextReadWindows={'MNQ|1h':{'startTime':text(floor),'endTime':text(end)}}
-    current=[dict(proof(start,end),coverageRole='PRIMARY'),context('mdv-'+'b'*20,'b'*64)]
-    query=SimpleNamespace(market_session_coverage=AsyncMock(return_value={'coverage':current}))
+    current=[dict(proof(start,end),coverageRole='PRIMARY',firstAvailableAt=text(start+timedelta(minutes=1))),context('mdv-'+'b'*20,'b'*64)]
+    query=SimpleNamespace(observed_market_coverage=AsyncMock(return_value={'coverage':current}))
     actual=await refresh_request_research_bar_coverage(req,query,datasets=[('MNQ','1m'),('MNQ','1h')])
     assert actual[1]['manifestHash']=='b'*64
     m={'sourceIdentityPinned':True,'referencePreparationComplete':True,'readSemanticsVersion':BAR_READ_SEMANTICS_VERSION,
@@ -113,10 +109,10 @@ async def test_context_read_cannot_expand_past_authorized_window_before_query():
     req=request('backtest',OPEN,CLOSE)
     req.execution.researchDataWindow={'startTime':text(OPEN),'endTime':text(CLOSE)}
     req.execution.researchContextSourceWindows={'MNQ|1h':{'startTime':text(OPEN-timedelta(days=1)),'endTime':text(CLOSE)}}
-    query=SimpleNamespace(market_session_coverage=AsyncMock())
+    query=SimpleNamespace(observed_market_coverage=AsyncMock())
     with pytest.raises(ValueError,match='context coverage read leaves'):
         await refresh_request_research_bar_coverage(req,query,datasets=[('MNQ','1m')])
-    query.market_session_coverage.assert_not_called()
+    query.observed_market_coverage.assert_not_called()
 
 @pytest.mark.asyncio
 async def test_public_pipeline_refreshes_before_materializing(monkeypatch):
@@ -129,7 +125,7 @@ async def test_public_pipeline_refreshes_before_materializing(monkeypatch):
     req.execution.researchBarCoveragePolicy=BAR_COVERAGE_POLICY
     req.execution.researchSourceBarCoverage=[proof()]
     fresh=dict(proof(),datasetVersion='mdv-'+'c'*20,manifestHash='c'*64)
-    query=SimpleNamespace(market_session_coverage=AsyncMock(return_value={'coverage':[fresh]}))
+    query=SimpleNamespace(observed_market_coverage=AsyncMock(return_value={'coverage':[fresh]}))
     pipeline=module.HistoricalMarketDataPipeline(query_client=query,cache_reader=object())
     class Observed(Exception):pass
     async def materialize(*args,**kwargs):
@@ -138,7 +134,7 @@ async def test_public_pipeline_refreshes_before_materializing(monkeypatch):
     monkeypatch.setattr(pipeline,'_prepare_with_history',materialize)
     with pytest.raises(Observed):
         await pipeline.prepare(req,[('MNQ','1m')],require_complete_coverage=True)
-    query.market_session_coverage.assert_awaited_once()
+    query.observed_market_coverage.assert_awaited_once()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode',['backtest','simulation'])
@@ -153,7 +149,7 @@ async def test_original_command_proof_is_separate_from_actual_prepared_data(mode
     req.execution.researchBarCoveragePolicy=BAR_COVERAGE_POLICY
     original=[proof()];req.execution.researchSourceBarCoverage=deepcopy(original)
     fresh=dict(proof(),datasetVersion='mdv-'+'c'*20,manifestHash='c'*64)
-    query=SimpleNamespace(market_session_coverage=AsyncMock(return_value={'coverage':[fresh]}))
+    query=SimpleNamespace(observed_market_coverage=AsyncMock(return_value={'coverage':[fresh]}))
     pipeline=module.HistoricalMarketDataPipeline(query_client=query,cache_reader=object())
     raw={'startTime':text(OPEN),'endTime':text(CLOSE),'adjustmentView':'qfq_split',
          'sourceDatasetVersions':{'MNQ|1m':fresh['datasetVersion']},'sourceManifestHashes':{'MNQ|1m':fresh['manifestHash']},
@@ -167,3 +163,4 @@ async def test_original_command_proof_is_separate_from_actual_prepared_data(mode
     assert 'frozenResearchSourceCoverage' not in raw
     req.execution.researchSourceBarCoverage[0]['datasetVersion']='later'
     assert decode_reference_locator(locator)['frozenResearchSourceCoverage']==original
+

@@ -75,6 +75,9 @@ def slice_bar_coverage(evidence: Any, *, start: Any, end: Any) -> dict[str, Any]
     The frozen source's full window and all rows are revalidated before clipping;
     counts from other phases, sessions or timeframes can never dilute a deficit.
     """
+    from .observed_coverage import is_observed, normalize
+    if is_observed(evidence):
+        return normalize(evidence, start=start, end=end)
     if isinstance(evidence, Mapping) and evidence.get("coverageRole") == "HIGHER_CONTEXT":
         from ati_shared_sdk.common.market_data.context_coverage import slice_context_bar_coverage
 
@@ -189,8 +192,29 @@ def validate_source_bar_coverage(
     value: Any, *, policy: Any, start: Any, end: Any,
     source_windows: Mapping[str, Mapping[str, Any]] | None = None,
     allow_missing_bars: bool = False,
+    observed_only: bool = False,
 ) -> list[dict[str, Any]]:
     canonical_bar_coverage_policy(policy)
+    if observed_only:
+        from .observed_coverage import normalize
+        if not isinstance(value, list) or not value:
+            raise ValueError("research coverage dataset scope is missing")
+        result = []
+        keys = set()
+        for row in value:
+            own_start, own_end = start, end
+            if isinstance(row, Mapping) and row.get('coverageRole') == 'HIGHER_CONTEXT' and source_windows is not None:
+                frozen = source_windows.get(row.get('datasetKey'))
+                if not isinstance(frozen, Mapping):
+                    raise ValueError('context source read window is missing')
+                own_start, own_end = row['window']['startTime'], row['window']['endTime']
+                if not _utc(frozen['startTime']) <= _utc(own_start) < _utc(own_end) <= min(_utc(end), _utc(frozen['endTime'])):
+                    raise ValueError('context source window leaves authorized scope')
+            normalized = normalize(row, start=own_start, end=own_end)
+            if normalized['datasetKey'] in keys:
+                raise ValueError('duplicate research coverage dataset')
+            keys.add(normalized['datasetKey']); result.append(normalized)
+        return result
     if not isinstance(value, list) or not value:
         raise ValueError("exact source bar coverage evidence is missing")
     if source_windows is not None:
@@ -222,7 +246,10 @@ def validate_source_bar_coverage(
         if (_utc(evidence["window"].get("startTime")) != _utc(own_start)
                 or _utc(evidence["window"].get("endTime")) != _utc(own_end)):
             raise ValueError("source bar coverage must match the actual requested window")
-        if evidence.get("coverageRole") == "HIGHER_CONTEXT":
+        from .observed_coverage import is_observed, normalize
+        if is_observed(evidence):
+            normalized = normalize(evidence, start=own_start, end=own_end)
+        elif evidence.get("coverageRole") == "HIGHER_CONTEXT":
             from ati_shared_sdk.common.market_data.context_coverage import validate_context_bar_coverage
 
             normalized = validate_context_bar_coverage(evidence, start=own_start, end=own_end)
