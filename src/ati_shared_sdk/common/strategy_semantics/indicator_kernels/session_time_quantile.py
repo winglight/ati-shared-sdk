@@ -39,6 +39,6 @@ def _compute(context, inputs, parameters):
     rows = [dict(row) for row in context.rows]
     for index, timestamp in enumerate(inputs["timestamp"]):
         rows[index]["eventTime"] = timestamp
-    return {"value": session_time_quantile(numeric_series(inputs["source"]), rows, sessions=sessions, minimum_periods=minimum, include_current=include, quantile=quantile, session_timezone=timezone, bucket_minutes=bucket_minutes)}
+    return {"value": session_time_quantile(numeric_series(inputs["source"]), rows, sessions=sessions, minimum_periods=minimum, include_current=include, quantile=quantile, session_timezone=timezone, bucket_minutes=bucket_minutes, state=context.replay_state)}
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute, validate=_validate, required_history=_history)
