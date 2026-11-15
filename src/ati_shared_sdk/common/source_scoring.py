@@ -325,7 +325,10 @@ class SourceScoreLedger:
                 observed=instant(p['baseline']['markObservedAt'])
                 if observed>result.contract.scoreStart:
                     raise ValueError('source_scoring_baseline_future_mark')
-                result.calendar.assert_closed_gap(observed,result.contract.scoreStart)
+                if hasattr(result.calendar, 'validate_score_baseline'):
+                    result.calendar.validate_score_baseline(observed)
+                else:
+                    result.calendar.assert_closed_gap(observed,result.contract.scoreStart)
         elif p['calendar'] is not None or p['lastAccounting'] is not None:
             raise ValueError('source_scoring_unexpected_calendar_checkpoint')
         counts=p['activityCounts']

@@ -40,6 +40,13 @@ was closed. Native sequential replay supplies the actual next bar; no future bar
 or synthetic boundary price is created. Checkpoints and reports are validated
 against the accepted packet/contract and actual clocks.
 
+The observer records the first actual scored opening and its preceding observed
+close in `scoreBoundary`. Checkpoint restoration validates the historical score
+baseline against that evidence, not against the replay frontier after later bars.
+Realtime gap assertions still require the current last close. Old v1 static
+calendar checkpoints keep their original validation; an earlier v2 checkpoint
+without boundary evidence must be rerun rather than guessing a historical gap.
+
 ## Actual development-day planning projection
 
 `observed_market_coverage(..., include_day_projection=True, timezone_name=...)`

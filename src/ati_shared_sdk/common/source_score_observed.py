@@ -43,12 +43,16 @@ class ObservedSourceScoreCalendar:
             raise ValueError('source_calendar_outside_authorized_read')
         self.days = []
         self.last_open = self.last_close = self.last_equity = None
+        self.score_boundary = None
 
     def observe(self, *, opened, closed, equity):
         opened, closed, equity = instant(opened), instant(closed), finite(equity)
         if (not self.history.historyOrigin <= opened < closed <= self.contract.scoreEndExclusive
                 or (self.last_close is not None and opened < self.last_close)):
             raise ValueError('source_calendar_bar_clock')
+        if self.score_boundary is None and opened >= self.contract.scoreStart:
+            self.score_boundary = {'firstScoredOpen': opened.isoformat(),
+                'previousClose': self.last_close.isoformat() if self.last_close is not None else None}
         label = opened.astimezone(self.zone).date().isoformat()
         if self.days and label < self.days[-1]['date']:
             raise ValueError('source_observed_day_order')
@@ -69,6 +73,20 @@ class ObservedSourceScoreCalendar:
         # bar. This is not a holiday/exchange-closed assertion.
         return {'calendarHash':self.hash, 'startTime':start.isoformat(), 'endTime':end.isoformat(),
                 'noObservedBars':True, 'noTradingExpected':None, 'coverageComplete':None}
+
+    def validate_score_baseline(self, observed):
+        """Validate a historical baseline, not a gap at today's replay frontier."""
+        observed = instant(observed)
+        boundary = self.score_boundary
+        if boundary is None:
+            raise ValueError('source_observed_baseline_boundary_missing')
+        first = instant(boundary['firstScoredOpen'])
+        if first == self.contract.scoreStart and observed == first:
+            return
+        previous = boundary['previousClose']
+        if (previous is None or observed != instant(previous)
+                or not observed <= self.contract.scoreStart < first):
+            raise ValueError('source_observed_baseline_boundary_mismatch')
 
     def validate_complete_replay(self):
         # The native read/owner chain proves which payloads were consumed.
@@ -112,7 +130,7 @@ class ObservedSourceScoreCalendar:
 
     def snapshot(self):
         return deepcopy({'schemaVersion':'source-score-calendar-state.v2', 'sourceContractHash':self.contract.contract_hash,
-            'calendarHash':self.hash, 'days':self.days,
+            'calendarHash':self.hash, 'days':self.days, 'scoreBoundary':self.score_boundary,
             'lastOpen':self.last_open.isoformat() if self.last_open else None,
             'lastClose':self.last_close.isoformat() if self.last_close else None, 'lastEquity':self.last_equity})
 
@@ -146,6 +164,23 @@ class ObservedSourceScoreCalendar:
         elif (payload['lastOpen'] != days[-1]['lastOpen'] or payload['lastClose'] != days[-1]['lastClose']
               or finite(payload['lastEquity']) != days[-1]['equity']):
             raise ValueError('source_calendar_checkpoint_clock')
+        boundary = deepcopy(payload['scoreBoundary'])
+        if boundary is not None:
+            if not isinstance(boundary, dict) or set(boundary) != {'firstScoredOpen','previousClose'}:
+                raise ValueError('source_calendar_checkpoint_boundary')
+            first = instant(boundary['firstScoredOpen'])
+            previous = instant(boundary['previousClose']) if boundary['previousClose'] is not None else None
+            if (not days or not result.contract.scoreStart <= first <= instant(payload['lastOpen'])
+                    or not result.history.historyOrigin <= first < result.contract.scoreEndExclusive
+                    or (previous is not None and not result.history.historyOrigin < previous <= first)
+                    or (first > result.contract.scoreStart and (previous is None or previous > result.contract.scoreStart))):
+                raise ValueError('source_calendar_checkpoint_boundary')
+            matching = next((r for r in days if r['date'] == first.astimezone(result.zone).date().isoformat()), None)
+            if matching is None or not instant(matching['firstOpen']) <= first <= instant(matching['lastOpen']):
+                raise ValueError('source_calendar_checkpoint_boundary')
+        elif days and instant(payload['lastOpen']) >= result.contract.scoreStart:
+            raise ValueError('source_calendar_checkpoint_boundary')
+        result.score_boundary = boundary
         result.days = days
         result.last_open = instant(payload['lastOpen']) if days else None
         result.last_close = instant(payload['lastClose']) if days else None
