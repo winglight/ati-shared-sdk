@@ -16,7 +16,7 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    return {"value": hma_series(numeric_series(inputs["source"]), int(parameters["length"]))}
+    return {"value": hma_series(numeric_series(inputs["source"]), int(parameters["length"]), state=context.replay_state)}
 
 
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute, required_history=lambda parameters: int(parameters["length"]) * 3)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import deepcopy
 from datetime import UTC, datetime, time, timedelta
 import math
 from math import sqrt
@@ -10,13 +11,23 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 
-def wma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+def wma_series(values: Sequence[float | None], period: int, *, state: dict[str, Any] | None = None) -> list[float | None]:
     """Linearly weighted rolling mean with O(n) total updates."""
     period = max(int(period), 1)
     result: list[float | None] = []
-    window: deque[float] = deque()
-    running_sum = 0.0
-    weighted_sum = 0.0
+    checkpoint = state or {}
+    if checkpoint and (set(checkpoint) != {"schema", "period", "window", "running_sum", "weighted_sum"}
+                       or checkpoint.get("schema") != "weighted_mean.v1"
+                       or type(checkpoint.get("period")) is not int or checkpoint.get("period") != period):
+        raise ValueError("wma_replay_identity_changed")
+    saved_window = checkpoint.get("window", [])
+    if (not isinstance(saved_window, list) or len(saved_window) > period
+            or any(type(v) not in (int, float) for v in saved_window)
+            or any(type(checkpoint.get(k, 0.0)) not in (int, float) for k in ("running_sum", "weighted_sum"))):
+        raise ValueError("wma_replay_state_invalid")
+    window: deque[float] = deque(saved_window)
+    running_sum = checkpoint.get("running_sum", 0.0)
+    weighted_sum = checkpoint.get("weighted_sum", 0.0)
     divisor = period * (period + 1) / 2.0
     for raw_value in values:
         if raw_value is None:
@@ -34,6 +45,10 @@ def wma_series(values: Sequence[float | None], period: int) -> list[float | None
         window.append(value)
         running_sum += value
         result.append(weighted_sum / divisor if len(window) == period else None)
+    if state is not None and len(values) > 0:
+        state.clear()
+        state.update(schema="weighted_mean.v1", period=period, window=list(window),
+                     running_sum=running_sum, weighted_sum=weighted_sum)
     return result
 
 
@@ -374,20 +389,34 @@ def _number(value: Any) -> float | None:
         return None
 
 
-def hma_series(values: Sequence[float | None], period: int) -> list[float | None]:
+def hma_series(values: Sequence[float | None], period: int, *, state: dict[str, Any] | None = None) -> list[float | None]:
+    if state and (state.get("schema") != "hull_mean.v1" or state.get("period") != period):
+        raise ValueError("hma_replay_identity_changed")
     if period <= 1:
         return [float(value) if value is not None else None for value in values]
+    staged = deepcopy(state) if state is not None else None
+    if staged and (set(staged) != {"schema", "period", "half", "full", "difference"}
+                   or type(staged.get("period")) is not int
+                   or staged.get("schema") != "hull_mean.v1" or staged.get("period") != period
+                   or any(not isinstance(staged.get(k), dict) for k in ("half", "full", "difference"))):
+        raise ValueError("hma_replay_state_invalid")
+    if staged is not None and not staged:
+        staged.update(schema="hull_mean.v1", period=period, half={}, full={}, difference={})
     half_period = max(int(period / 2), 1)
     sqrt_period = max(int(sqrt(period)), 1)
-    wma_half = wma_series(values, half_period)
-    wma_full = wma_series(values, period)
+    wma_half = wma_series(values, half_period, state=staged["half"] if staged is not None else None)
+    wma_full = wma_series(values, period, state=staged["full"] if staged is not None else None)
     diff: list[float | None] = []
     for half, full in zip(wma_half, wma_full, strict=False):
         if half is None or full is None:
             diff.append(None)
         else:
             diff.append((2.0 * half) - full)
-    return wma_series(diff, sqrt_period)
+    result = wma_series(diff, sqrt_period, state=staged["difference"] if staged is not None else None)
+    if state is not None and len(values) > 0:
+        state.clear()
+        state.update(staged)
+    return result
 
 
 def rsi_series(
