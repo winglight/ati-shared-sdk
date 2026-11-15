@@ -1255,6 +1255,7 @@ def build_runtime_parity_artifact(
     if set(evidence_levels) != set(REQUIRED_PARITY_LAYERS):
         raise UnifiedRuntimeContractError("evidence levels must declare every canonical parity layer")
 
+    from .runtime_parity_stream import StreamedRuntimeParityPayload
     layers: list[RuntimeParityLayerEvidenceV1] = []
     for layer in REQUIRED_PARITY_LAYERS:
         payload = layer_payloads[layer]
@@ -1267,8 +1268,11 @@ def build_runtime_parity_artifact(
         else:
             if payload is None:
                 raise UnifiedRuntimeContractError(f"non-missing layer {layer} requires payload")
-            content_hash = compute_runtime_contract_hash(payload)
-            item_count = len(payload) if isinstance(payload, (list, tuple, dict)) else 1
+            if isinstance(payload, StreamedRuntimeParityPayload):
+                content_hash, item_count = payload.content_hash, payload.item_count
+            else:
+                content_hash = compute_runtime_contract_hash(payload)
+                item_count = len(payload) if isinstance(payload, (list, tuple, dict)) else 1
         layers.append(
             RuntimeParityLayerEvidenceV1(
                 layer=layer,
