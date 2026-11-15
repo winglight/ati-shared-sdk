@@ -1,0 +1,205 @@
+"""Bounded feature pages for capability-checked ordered dependency graphs.
+
+Existing computation/state-machine owners implement all state transitions.
+This adapter only schedules their inputs; it never truncates an unconsumed bar.
+"""
+from collections.abc import Mapping
+from copy import deepcopy
+from .computation_runtime_cache import compile_runtime_computation_plan
+from .computation_replay import supports_computation_replay
+from ..strategy_semantics.feature_frame import parse_utc_timestamp
+
+def supports_ordered_mtf_feature_replay(workflow):
+    # Compatibility entry point. Eligibility is compiled per node/clock, not
+    # selected by a named strategy, source count, or join count.
+    from .workflow_replay_plan import compile_workflow_replay_plan
+    plan=compile_workflow_replay_plan(workflow)
+    return plan.pageable and plan.signal_output_supported
+
+async def run_ordered_page(owner,engine,workflow,*,inputs,variables,run_options):
+    """Run one bounded page; outer FeatureCheckpointReplay stages the transaction."""
+    options={**run_options,'compact_internal_replay':False}
+    trace_sink=options.pop('feature_trace_page_sink',None)
+    result=await engine.run(workflow,inputs=inputs,variables={**variables,
+        '__statefulIncrementalReplay__':owner.last_primary_time is not None, '__orderedMtfCheckpointReplay__':True,
+        'stateMachineCheckpoints':owner.checkpoints,
+        'stateMachinePreviousRows':owner.previous_rows},**options)
+    if result.status!='completed':return result
+    for node in result.node_runs:
+        if node.node_type=='feature.state_machine' and node.output is not None:
+            owner.checkpoints[node.node_id]=deepcopy(node.output['artifacts']['stateMachineCheckpoints'])
+            owner.previous_rows[node.node_id]=deepcopy(node.output['data']['latest'])
+    if trace_sink is not None:
+        trace_sink.append_result_page(result)
+    # Diagnostics from completed pages are not persistent continuation state.
+    if run_options.get('compact_internal_replay'):
+        for node in result.node_runs:node.inputs={};node.output=None
+    return result
+
+async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,primary_bars,
+                                   source_identity,page_size,run_options):
+    import copy
+    from .runtime_container_copy import _copy_runtime_containers
+    from .workflow_engine import _extract_signal_rows
+    if type(page_size) is not int or not 1<=page_size<=4096:raise ValueError('ordered_page_size_invalid')
+    computations=run_options.get('computation_replay_states')
+    if computations is None:raise ValueError('ordered_pages_require_computation_checkpoints')
+    sources=[n for n in workflow.nodes if n.type in {'source.market_bars','input.market_bars'}]
+    from .workflow_replay_plan import compile_workflow_replay_plan
+    plan=compile_workflow_replay_plan(workflow)
+    if not (plan.pageable and plan.signal_output_supported):raise ValueError('workflow_replay_capability_unavailable: '+repr(plan.issues))
+    primary=next(n for n in sources if n.node_id==plan.primary_source)
+    def stamp(row):return parse_utc_timestamp(row['timestamp'],path='source.timestamp')
+    def bar_end(row,node):
+        # Same native timestamp=open fallback as _base_feature_rows. No guessed
+        # exchange calendar or substitution of a closed HTF clock for primary.
+        if row.get('end') is not None:return parse_utc_timestamp(row['end'],path='source.end')
+        from datetime import timedelta
+        from .computation_executor import _interval_seconds
+        return stamp(row)+timedelta(seconds=_interval_seconds(str(row.get('timeframe') or row.get('interval') or node.config['timeframe'])))
+    rows={}
+    for n in sources:
+        payload=inputs.get(n.node_id) or (inputs.get('bars') if n==primary else None)
+        values=payload.get('bars') if isinstance(payload,Mapping) else payload
+        if not isinstance(values,list) or not values:raise ValueError('ordered_page_source_missing')
+        clocks=[stamp(r) for r in values]
+        if clocks!=sorted(set(clocks)):raise ValueError('ordered_page_source_order_invalid')
+        last=owner.last_outputs.get(n.node_id,{}).get('sourceRow')
+        if last is not None:
+            from bisect import bisect_left
+            position=bisect_left(clocks,stamp(last))
+            if position<len(values) and clocks[position]==stamp(last) and values[position]!=last:
+                raise ValueError('ordered_source_revision_requires_replay')
+        rows[n.node_id]=values
+    requested_clocks=[stamp(r) for r in primary_bars]
+    if requested_clocks!=sorted(set(requested_clocks)):raise ValueError('ordered_page_primary_order_invalid')
+    requested=set(requested_clocks)
+    if not requested or not requested.issubset({stamp(r) for r in rows[primary.node_id]}):raise ValueError('ordered_page_primary_mismatch')
+    if owner.last_primary_time is not None and min(requested)<=owner.last_primary_time:raise ValueError('simulation_feature_checkpoint_page_order_invalid')
+    last_requested=max(requested)
+    fresh=[r for r in rows[primary.node_id] if stamp(r)<=last_requested
+           and (owner.last_primary_time is None or stamp(r)>owner.last_primary_time)]
+    if not fresh:raise ValueError('ordered_page_not_advanced')
+    staged=copy.copy(owner)
+    for key in ('checkpoints','previous_rows','last_outputs'):
+        setattr(staged,key,_copy_runtime_containers(getattr(owner,key)))
+    options={**run_options,'computation_replay_states':_copy_runtime_containers(computations)}
+    signals=[]
+    cursors={n.node_id:0 for n in sources}
+    for offset in range(0,len(fresh),page_size):
+        page=fresh[offset:offset+page_size]
+        cutoff=bar_end(page[-1],primary)
+        page_inputs={**inputs,'bars':page,'bar':page[-1]}
+        for n in sources:
+            if n==primary:selected=page
+            else:
+                values=rows[n.node_id];start=cursors[n.node_id]
+                last=staged.last_outputs.get(n.node_id,{}).get('sourceRow')
+                while start<len(values) and last is not None and stamp(values[start])<=stamp(last):start+=1
+                end=start
+                while end<len(values) and bar_end(values[end],n)<=cutoff:end+=1
+                selected=values[start:end]
+                if last is not None:selected=[last,*selected]
+                elif not selected and start<len(values):
+                    # Preserve ordinary vector warmup when no HTF observation
+                    # has closed yet. The first actual right-side row is the
+                    # same existing input the full graph receives; original
+                    # strict ASOF end/availability checks keep it unmatched.
+                    # Do not manufacture a bar or require extra prior history.
+                    selected=values[start:start+1];end=start+1
+                if not selected:raise ValueError('ordered_page_secondary_context_missing')
+                cursors[n.node_id]=end
+            staged.last_outputs[n.node_id]={'sourceRow':deepcopy(selected[-1])}
+            original=inputs.get(n.node_id)
+            page_inputs[n.node_id]={**(original if isinstance(original,Mapping) else {}),'bars':selected}
+        result=await staged.run(engine,workflow,inputs=page_inputs,variables=variables,
+                               primary_bars=page,source_identity=source_identity,**options)
+        if result.status!='completed':return result
+        # Carried feature context can emit an otherwise valid signal again.
+        # Keep all candidates for newly owned bars, not earlier page clocks.
+        page_clocks={stamp(row) for row in page}
+        signals.extend(r for r in _extract_signal_rows(result.output) if stamp(r) in requested and stamp(r) in page_clocks)
+    result.output={**result.output,'signals':signals,'runtimeSignals':[],'latestSignal':None,
+        'data':{**result.output.get('data',{}),'signals':signals,'runtimeSignals':[],'latestSignal':None},
+        'meta':{**result.output.get('meta',{}),'count':len(signals)},
+        'stats':{**result.output.get('stats',{}),'signals':len(signals)},
+        'summary':{**result.output.get('summary',{}),'signals':len(signals)}}
+    sink=run_options.get('feature_trace_page_sink')
+    if sink is not None:sink.commit()
+    for key in ('checkpoints','previous_rows','last_outputs','owner','last_primary_time'):
+        setattr(owner,key,getattr(staged,key))
+    computations.clear();computations.update(options['computation_replay_states'])
+    return result
+
+
+async def run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,primary_bars,
+                                   source_identity,page_size,run_options):
+    """State and trace pages share the existing replay transaction boundary."""
+    sink=run_options.get('feature_trace_page_sink')
+    if sink is not None:
+        if any(not callable(getattr(sink,name,None)) for name in ('begin','append_result_page','commit','abort')):
+            raise ValueError('feature_trace_page_sink_contract_invalid')
+        sink.begin()
+    committed=False
+    try:
+        result=await _run_ordered_signal_pages(owner,engine,workflow,inputs=inputs,variables=variables,
+            primary_bars=primary_bars,source_identity=source_identity,page_size=page_size,run_options=run_options)
+        committed=result.status=='completed'
+        return result
+    finally:
+        if sink is not None and not committed:sink.abort()
+
+
+def align_replay_merge_frames(frames, payloads):
+    """Remove only marked carried rows before the unchanged strict merge.
+
+    Different native kernels retain different finite tails. Those tails are
+    context, not new rows; the merge must join the same newly owned clock set.
+    A context-only side clock still presents one real cursor to downstream ASOF.
+    """
+    fresh={}
+    for alias,rows in frames.items():
+        payload=payloads[alias]
+        meta=payload.get('meta',{}) if isinstance(payload,Mapping) else {}
+        count=meta.get('incrementalReplayContextRows',0)
+        if type(count) is not int or not 0<=count<=len(rows):
+            raise ValueError('row_merge_replay_context_metadata_invalid')
+        fresh[alias]=rows[count:]
+    if all(not rows for rows in fresh.values()):
+        if any(not rows for rows in frames.values()):
+            raise ValueError('row_merge_context_cursor_missing')
+        return {alias:rows[-1:] for alias,rows in frames.items()},1
+    return fresh,0
+
+
+def prepare_decision_replay_frames(frames, config, states, node_id):
+    """Carry declared rule lookback; rule evaluation remains the original DSL."""
+    import hashlib,json
+    from .computation_replay import replay_timestamp
+    history=0
+    for group in config.get('featureSets') or [config]:
+        for rule in [*group.get('entryRules',[]),*group.get('exitRules',[])]:
+            if rule.get('operator') in {'crosses_above','crosses_below','rising','falling'}:
+                try:lookback=max(int(rule.get('lookback',1)),1)
+                except (TypeError,ValueError):lookback=1
+                history=max(history,lookback)
+    if history==0:return frames
+    fingerprint=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    saved=states.get(node_id)
+    if saved is not None and (saved.get('schemaVersion')!='decision_history.v1' or saved.get('fingerprint')!=fingerprint
+            or set(saved.get('frames',{}))!=set(frames)):
+        raise ValueError('decision_history_checkpoint_mismatch')
+    output={};tails={}
+    for alias,rows in frames.items():
+        old=(saved or {}).get('frames',{}).get(alias,[])
+        merged={replay_timestamp(row):row for row in old}
+        clocks=[replay_timestamp(row) for row in rows]
+        if clocks!=sorted(set(clocks)):raise ValueError('decision_history_input_order_invalid')
+        for clock,row in zip(clocks,rows):
+            if clock in merged and merged[clock]!=row:raise ValueError('decision_history_context_revision')
+            merged[clock]=row
+        combined=[merged[clock] for clock in sorted(merged)]
+        output[alias]=combined;tails[alias]=deepcopy(combined[-history:])
+    # Engine owns this staged node-keyed bag; downstream failure cannot commit it.
+    states[node_id]={'schemaVersion':'decision_history.v1','fingerprint':fingerprint,'frames':tails}
+    return output
