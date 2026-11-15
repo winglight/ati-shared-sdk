@@ -13,6 +13,7 @@ from itertools import pairwise
 from typing import Any
 
 from ati_shared_sdk.redis_client.manager import RedisClientManager
+from ati_shared_sdk.common.market_data.immutable_redis_read import read_immutable_payloads
 
 from ati_shared_sdk.common.market_data.historical_bar_model import HISTORICAL_MODEL_FIELDS, HISTORICAL_OBSERVED_FIELDS, historical_bar_attestation, is_historical_bar_model, normalize_historical_bar_model, validate_historical_bar_row, validate_historical_model_window
 from ati_shared_sdk.common.market_data.read_semantics import BAR_TIMING_FIELDS
@@ -312,7 +313,8 @@ class StudioMarketDataReferenceReader:
         """Pinned, complete, end-exclusive OHLCV reads; exhaust before certifying.
 
         At most four shared payloads per MGET and 8192 decoded rows per batch.
-        No retries, fallback, new cache keys, or prefix replay between batches.
+        Transport retries repeat only the same pinned keys; no fallback, new cache
+        keys, or prefix replay between batches.
         """
         previous = None
         async for batch in self._iter_coverage_batches(
@@ -440,7 +442,7 @@ class StudioMarketDataReferenceReader:
         for offset in range(0, len(references), _MGET_BATCH_SIZE):
             reference_batch = references[offset : offset + _MGET_BATCH_SIZE]
             keys = [item["redisKey"] for item in reference_batch]
-            payloads = await asyncio.wait_for(client.mget(keys), timeout=_REDIS_READ_TIMEOUT_SECONDS)
+            payloads = await asyncio.wait_for(read_immutable_payloads(client, keys, many=True), timeout=_REDIS_READ_TIMEOUT_SECONDS)
             if not isinstance(payloads, (list, tuple)) or len(payloads) != len(reference_batch):
                 raise MarketDataReferenceError("prepared timestamp Redis response is incomplete")
             for reference, payload in zip(reference_batch, payloads, strict=True):
@@ -621,8 +623,8 @@ class StudioMarketDataReferenceReader:
         # payloads monopolizes Redis output and can exceed the socket timeout.
         for offset in range(0, len(references), _MGET_BATCH_SIZE):
             reference_batch = references[offset : offset + _MGET_BATCH_SIZE]
-            payloads = await client.mget(
-                [str(item["redisKey"]) for item in reference_batch]
+            payloads = await read_immutable_payloads(
+                client, [str(item["redisKey"]) for item in reference_batch], many=True
             )
             keys.extend(str(item["redisKey"]) for item in reference_batch)
             for reference, payload in zip(reference_batch, payloads, strict=True):
@@ -824,3 +826,4 @@ def _coverage_references(
             if _coverage_timestamp(left["metadata"]["chunkEndTime"]) >= _coverage_timestamp(right["metadata"]["chunkStartTime"]):
                 raise ValueError("prepared reference chunks overlap")
     return selected
+
