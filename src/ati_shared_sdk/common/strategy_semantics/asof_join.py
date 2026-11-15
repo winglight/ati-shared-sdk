@@ -82,6 +82,7 @@ def causal_asof_join(
     *,
     config: Mapping[str, Any],
     required_primary_fields: frozenset[str] = frozenset(),
+    context_field_schemas: Sequence[Mapping[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     if config.get("version") != ASOF_JOIN_VERSION:
         raise FeatureFrameError("Unsupported ASOF version.", code="asof_version_unsupported", path="config.version")
@@ -120,6 +121,15 @@ def causal_asof_join(
         and raw_output_features
         else None
     )
+    if context_field_schemas is not None and len(context_field_schemas) != len(context_frames):
+        raise FeatureFrameError('ASOF context schema count mismatch.', code='asof_context_schema_invalid', path='context')
+    for schema in context_field_schemas or ():
+        if schema is not None and (not isinstance(schema, Mapping)
+                or set(schema) != {'timeframe', 'fields'}
+                or not isinstance(schema['timeframe'], str) or not schema['timeframe']
+                or not isinstance(schema['fields'], (list, tuple))
+                or any(not isinstance(name, str) or not name for name in schema['fields'])):
+            raise FeatureFrameError('Invalid declared ASOF context schema.', code='asof_context_schema_invalid', path='context')
     indexes: list[dict[tuple[Any, ...], tuple[list[Any], list[dict[str, Any]], _AvailabilityIndex]]] = []
     for frame_index, frame in enumerate(context_frames):
         grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
@@ -160,9 +170,10 @@ def causal_asof_join(
                 position = availability.rightmost(position, decision_at)
             match = rows[position] if position >= 0 else None
             exemplar = match or (rows[0] if rows else {})
-            timeframe = str(exemplar.get("timeframe") or exemplar.get("interval") or frame_index)
+            declared = context_field_schemas[frame_index] if context_field_schemas is not None else None
+            timeframe = str((declared or {}).get('timeframe') or exemplar.get("timeframe") or exemplar.get("interval") or frame_index)
             prefix_value = f"{prefix_leading}{timeframe}{prefix_separator}" if prefix else ""
-            if isinstance(exemplar.get("computationEvidence"), Mapping):
+            if isinstance(exemplar.get("computationEvidence"), Mapping) and (match is not None or declared is None):
                 quality = merged.setdefault("computationEvidence", {})
                 for alias, evidence in exemplar["computationEvidence"].items():
                     output_alias = prefix_value + alias
@@ -170,7 +181,9 @@ def causal_asof_join(
                         quality[output_alias] = dict(evidence) if match is not None else {"value": None, "status": "warmup", "reason": "insufficient_history", "reasons": ["insufficient_history"], "availableAt": None}
             if match is None:
                 if output_features is None:
-                    for field in node_fields(rows, partition_by, right_time):
+                    fields = (set(declared['fields']) - {*partition_by, right_time, 'timestamp', 'end', 'is_closed', 'isClosed'}
+                              if declared is not None else node_fields(rows, partition_by, right_time))
+                    for field in fields:
                         merged[f"{prefix_value}{field}"] = None
                 continue
             for field, value in match.items():

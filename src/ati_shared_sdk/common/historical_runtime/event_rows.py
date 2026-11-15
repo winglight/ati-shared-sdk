@@ -64,7 +64,7 @@ class ReplayEventRows(Sequence):
         self._count = 0
         self._timestamp_resolver = timestamp_resolver or _stamp
         self._connection = sqlite3.connect(self.path + '/events.sqlite', check_same_thread=False)
-        self._connection.execute('PRAGMA journal_mode=OFF')
+        self._connection.execute('PRAGMA journal_mode=DELETE')
         self._connection.execute('PRAGMA synchronous=OFF')
         self._connection.execute('PRAGMA cache_size=-2048')
         self._connection.execute('CREATE TABLE rows (ordinal INTEGER PRIMARY KEY, stamp TEXT, payload BLOB NOT NULL, checksum BLOB NOT NULL, source_key TEXT)')
@@ -97,6 +97,33 @@ class ReplayEventRows(Sequence):
     def extend(self, rows):
         for row in rows:
             self.append(row)
+
+    @contextmanager
+    def atomic_write(self):
+        """One disk-backed derived-evidence write transaction."""
+        with self._lock:
+            self._check()
+            previous = self._count
+            self._connection.execute('SAVEPOINT derived_event_append')
+            try:
+                yield
+                self._connection.execute('RELEASE derived_event_append')
+            except BaseException:
+                self._connection.execute('ROLLBACK TO derived_event_append')
+                self._connection.execute('RELEASE derived_event_append')
+                self._count = previous
+                raise
+
+    def extend_atomic(self, rows):
+        """Publish derived evidence only when every row has been stored."""
+        with self.atomic_write():
+            self.extend(rows)
+
+    def clear(self):
+        with self._lock:
+            self._check()
+            self._connection.execute('DELETE FROM rows')
+            self._count = 0
 
     def __len__(self):
         return self._count
@@ -277,7 +304,7 @@ class ExactOccurrenceCounter:
     def __init__(self):
         self._directory = tempfile.TemporaryDirectory(prefix='studio-derived-ordinals-', dir=_event_temp_root())
         self._connection = sqlite3.connect(self._directory.name + '/counts.sqlite')
-        self._connection.execute('PRAGMA journal_mode=OFF')
+        self._connection.execute('PRAGMA journal_mode=DELETE')
         self._connection.execute('PRAGMA synchronous=OFF')
         self._connection.execute('PRAGMA cache_size=-2048')
         self._connection.execute('CREATE TABLE counts (payload TEXT PRIMARY KEY, n INTEGER NOT NULL)')
