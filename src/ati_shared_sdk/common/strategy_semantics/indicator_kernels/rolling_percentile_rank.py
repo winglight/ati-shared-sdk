@@ -14,7 +14,12 @@ DEFINITION = IndicatorDefinition(
 def _validate(inputs, parameters): validate_rolling_window(parameters)
 def _history(parameters):
     bars, _, include = validate_rolling_window(parameters); return bars + (0 if include else 1)
-def _compute(context, inputs, parameters):
+def _batch_compute(context, inputs, parameters):
     bars, minimum, include = validate_rolling_window(parameters)
     return {"value": rolling_percentile_rank(numeric_series(inputs["source"]), window=bars, minimum_periods=minimum, include_current=include)}
+def _compute(context, inputs, parameters):
+    from .finite_window_replay import compute_finite_window
+    return compute_finite_window(context, inputs, parameters, kernel="rolling_percentile_rank",
+                                 history=_history(parameters), batch=_batch_compute)
+
 KERNEL = CallableIndicatorKernel(DEFINITION, _compute, validate=_validate, required_history=_history)
