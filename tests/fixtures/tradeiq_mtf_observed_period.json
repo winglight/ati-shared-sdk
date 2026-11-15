@@ -1,0 +1,1249 @@
+{
+  "category": "general",
+  "dataSubscriptionSpec": {
+    "subscriptions": [
+      {
+        "historyLookback": "200 bars",
+        "metadata": {
+          "assetClass": "FUT",
+          "source": "bars"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MNQ|bar_5m",
+        "symbol": "MNQ",
+        "timeframe": "5m"
+      },
+      {
+        "historyLookback": "60 bars",
+        "metadata": {
+          "assetClass": "FUT",
+          "source": "daily_bars"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MNQ|bar_1d",
+        "symbol": "MNQ",
+        "timeframe": "1d"
+      }
+    ]
+  },
+  "edges": [
+    {
+      "fromNodeId": "bars",
+      "fromPath": "$.data.bars",
+      "toInputKey": "bars",
+      "toNodeId": "boundary"
+    },
+    {
+      "fromNodeId": "daily_direction",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "sessions"
+    },
+    {
+      "fromNodeId": "sessions",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "day"
+    },
+    {
+      "fromNodeId": "day",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "week"
+    },
+    {
+      "fromNodeId": "week",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "swing"
+    },
+    {
+      "fromNodeId": "swing",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "pool"
+    },
+    {
+      "fromNodeId": "pool",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "structure_pivots"
+    },
+    {
+      "fromNodeId": "structure_pivots",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "internal_pivots"
+    },
+    {
+      "fromNodeId": "internal_pivots",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "structure"
+    },
+    {
+      "fromNodeId": "structure",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "range"
+    },
+    {
+      "fromNodeId": "range",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "idm"
+    },
+    {
+      "fromNodeId": "idm",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "volume"
+    },
+    {
+      "fromNodeId": "volume",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "trend"
+    },
+    {
+      "fromNodeId": "trend",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "reversal"
+    },
+    {
+      "fromNodeId": "reversal",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "arbitration"
+    },
+    {
+      "fromNodeId": "arbitration",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "targets"
+    },
+    {
+      "fromNodeId": "daily_bars",
+      "fromPath": "$.data.bars",
+      "toInputKey": "bars",
+      "toNodeId": "daily_ema"
+    },
+    {
+      "fromNodeId": "daily_ema",
+      "fromPath": "$",
+      "toInputKey": "contextFeatures",
+      "toNodeId": "asof"
+    },
+    {
+      "fromNodeId": "boundary",
+      "fromPath": "$",
+      "toInputKey": "primary",
+      "toNodeId": "asof"
+    },
+    {
+      "fromNodeId": "asof",
+      "fromPath": "$",
+      "toInputKey": "features",
+      "toNodeId": "daily_direction"
+    },
+    {
+      "fromNodeId": "targets",
+      "fromPath": "$",
+      "toInputAlias": "main",
+      "toInputKey": "features",
+      "toNodeId": "decision"
+    },
+    {
+      "fromNodeId": "decision",
+      "fromPath": "$",
+      "toInputKey": "decision",
+      "toNodeId": "output"
+    }
+  ],
+  "entryWorkflow": true,
+  "executionProfile": {
+    "duration": "200 bars",
+    "maxConcurrency": 1,
+    "mode": "research",
+    "subscriptionTargets": [
+      {
+        "historyLookback": "200 bars",
+        "metadata": {
+          "assetClass": "FUT",
+          "source": "bars"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MNQ|bar_5m",
+        "symbol": "MNQ",
+        "timeframe": "5m"
+      },
+      {
+        "historyLookback": "60 bars",
+        "metadata": {
+          "assetClass": "FUT",
+          "source": "daily_bars"
+        },
+        "realtimeRequired": true,
+        "stream": "bars",
+        "subscriptionId": "MNQ|bar_1d",
+        "symbol": "MNQ",
+        "timeframe": "1d"
+      }
+    ],
+    "symbol": "MNQ",
+    "timeframe": "5m",
+    "timezone": "America/New_York"
+  },
+  "layout": {},
+  "metadata": {
+    "deliveryStatus": "DRAFT_FOR_IMPORT_NOT_RESEARCH_QUALIFIED",
+    "runtimeTemplateDisclosure": "Canonical SDK strategy_v3_workflow_runtime_defaults: Risk daily trade limit5/order max1/symbol position max2; EE ATR14 stop1ATR and take profit2R. These are execution template choices, not original Pine exits. Research stages control Risk activation separately.",
+    "workflowGenerationContractVersion": "2026-09-30.1"
+  },
+  "metricsSpec": {},
+  "name": "Liquidity & Inducement + Sessions [TradeIQ]",
+  "nodes": [
+    {
+      "config": {
+        "lookbackBars": 200,
+        "symbol": "MNQ",
+        "timeframe": "5m"
+      },
+      "enabled": true,
+      "nodeId": "bars",
+      "title": "Bars",
+      "type": "source.market_bars"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "atr",
+            "implementation": {
+              "name": "atr",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "close": {
+                "ref": "bar.close",
+                "type": "series"
+              },
+              "high": {
+                "ref": "bar.high",
+                "type": "series"
+              },
+              "low": {
+                "ref": "bar.low",
+                "type": "series"
+              },
+              "timestamp": {
+                "ref": "bar.timestamp",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "value": "atr"
+            },
+            "parameters": {
+              "length": 14
+            }
+          },
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "sma",
+            "implementation": {
+              "name": "sma",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "ref": "bar.volume",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "value": "volumeAverage"
+            },
+            "parameters": {
+              "length": 20
+            }
+          },
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "ema",
+            "implementation": {
+              "name": "ema",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "ref": "bar.close",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "value": "ema200"
+            },
+            "parameters": {
+              "length": 200
+            }
+          }
+        ],
+        "version": "indicator_pack.v3"
+      },
+      "enabled": true,
+      "nodeId": "boundary",
+      "title": "Closed bar source boundary",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "session_extrema",
+            "implementation": {
+              "name": "session_extrema",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "anyIn": "anyIn",
+              "anySessOn": "anySessOn",
+              "events": "sessionEvents",
+              "in2or3or4": "in2or3or4",
+              "sessionValue": "sessionValue"
+            },
+            "parameters": {
+              "emitEvents": true,
+              "eventsField": "",
+              "maxTimeframeSeconds": 3600,
+              "sessions": [
+                {
+                  "enabled": true,
+                  "end": "00:00",
+                  "name": "Asia",
+                  "start": "20:00"
+                },
+                {
+                  "enabled": true,
+                  "end": "05:00",
+                  "name": "London",
+                  "start": "02:00"
+                },
+                {
+                  "enabled": true,
+                  "end": "10:00",
+                  "name": "New York",
+                  "start": "07:00"
+                },
+                {
+                  "enabled": false,
+                  "end": "16:00",
+                  "name": "NY PM",
+                  "start": "13:30"
+                }
+              ],
+              "sourceClass": 2,
+              "timezone": "America/New_York"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "sessions",
+      "title": "sessions",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "period_extrema",
+            "implementation": {
+              "name": "period_extrema",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "events": "dayEvents",
+              "periodGrouping": "dayGrouping"
+            },
+            "parameters": {
+              "dayBoundary": "00:00",
+              "emitEvents": true,
+              "eventsField": "sessionEvents",
+              "highKind": "PDH",
+              "lowKind": "PDL",
+              "period": "day",
+              "sourceClass": 3,
+              "timeField": "auto",
+              "timezone": "UTC",
+              "weekStartsOn": 0
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "day",
+      "title": "day",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "period_extrema",
+            "implementation": {
+              "name": "period_extrema",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "events": "weekEvents",
+              "periodGrouping": "weekGrouping"
+            },
+            "parameters": {
+              "dayBoundary": "00:00",
+              "emitEvents": true,
+              "eventsField": "dayEvents",
+              "highKind": "PWH",
+              "lowKind": "PWL",
+              "period": "week",
+              "sourceClass": 3,
+              "timeField": "auto",
+              "timezone": "UTC",
+              "weekStartsOn": 0
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "week",
+      "title": "week",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "pivot_high_low",
+            "implementation": {
+              "name": "pivot_high_low",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "events": "levelEvents",
+              "pivotHigh": "swingHigh",
+              "pivotHighOriginBarIndex": "swingHighOrigin",
+              "pivotLow": "swingLow",
+              "pivotLowOriginBarIndex": "swingLowOrigin"
+            },
+            "parameters": {
+              "emitEvents": true,
+              "eventsField": "weekEvents",
+              "highKind": "BSL",
+              "leftBars": 5,
+              "lowKind": "SSL",
+              "rightBars": 5,
+              "sourceClass": 0
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "swing",
+      "title": "swing",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "parameters": {},
+        "programRef": {
+          "name": "liquidity_level_lifecycle",
+          "version": "1.0.0"
+        },
+        "version": "feature_state_machine.registered.v1"
+      },
+      "enabled": true,
+      "nodeId": "pool",
+      "title": "Liquidity state owner",
+      "type": "feature.state_machine"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "pivot_high_low",
+            "implementation": {
+              "name": "pivot_high_low",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "events": "unusedStructureEvents",
+              "pivotHigh": "structurePivotHigh",
+              "pivotHighOriginBarIndex": "structureHighOrigin",
+              "pivotLow": "structurePivotLow",
+              "pivotLowOriginBarIndex": "structureLowOrigin"
+            },
+            "parameters": {
+              "emitEvents": false,
+              "eventsField": "",
+              "highKind": "BSL",
+              "leftBars": 10,
+              "lowKind": "SSL",
+              "rightBars": 10,
+              "sourceClass": 0
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "structure_pivots",
+      "title": "structure_pivots",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "pivot_high_low",
+            "implementation": {
+              "name": "pivot_high_low",
+              "version": "2.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "events": "unusedInternalEvents",
+              "pivotHigh": "internalPivotHigh",
+              "pivotHighOriginBarIndex": "internalHighOrigin",
+              "pivotLow": "internalPivotLow",
+              "pivotLowOriginBarIndex": "internalLowOrigin"
+            },
+            "parameters": {
+              "emitEvents": false,
+              "eventsField": "",
+              "highKind": "BSL",
+              "leftBars": 3,
+              "lowKind": "SSL",
+              "rightBars": 3,
+              "sourceClass": 0
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "internal_pivots",
+      "title": "internal_pivots",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "structure_break",
+            "implementation": {
+              "name": "structure_break",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "structureBos": "structureBos",
+              "structureBrokeDown": "structureBrokeDown",
+              "structureBrokeUp": "structureBrokeUp",
+              "structureChoch": "structureChoch",
+              "structureDirection": "structureDirection",
+              "structureHigh": "structureHigh",
+              "structureLow": "structureLow"
+            },
+            "parameters": {
+              "highPivotField": "structurePivotHigh",
+              "lowPivotField": "structurePivotLow"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "structure",
+      "title": "structure",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "range_zone",
+            "implementation": {
+              "name": "range_zone",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "dealingHigh": "dealingHigh",
+              "dealingLow": "dealingLow",
+              "dealingPosition": "dealingPosition",
+              "dealingZone": "dealingZone"
+            },
+            "parameters": {
+              "equilibriumBand": 0.1,
+              "highPivotField": "structurePivotHigh",
+              "lookbackBars": 100,
+              "lowPivotField": "structurePivotLow",
+              "mode": "structure"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "range",
+      "title": "range",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "post_break_inducement",
+            "implementation": {
+              "name": "post_break_inducement",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "inducementBearBar": "inducementBearBar",
+              "inducementBearEvent": "inducementBearEvent",
+              "inducementBullBar": "inducementBullBar",
+              "inducementBullEvent": "inducementBullEvent",
+              "inducementDirection": "inducementDirection",
+              "inducementLevel": "inducementLevel",
+              "internalHigh": "internalHigh",
+              "internalLow": "internalLow"
+            },
+            "parameters": {
+              "breakDownField": "structureBrokeDown",
+              "breakUpField": "structureBrokeUp",
+              "highPivotField": "internalPivotHigh",
+              "lowPivotField": "internalPivotLow",
+              "pivotRightBars": 3
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "idm",
+      "title": "idm",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "volume_availability",
+            "implementation": {
+              "name": "volume_availability",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "hasVolume": "hasVolume",
+              "volumeAboveThreshold": "volumeAboveThreshold",
+              "volumeEligible": "volumeEligible"
+            },
+            "parameters": {
+              "averageField": "volumeAverage",
+              "filterEnabled": true,
+              "multiplier": 1.2,
+              "volumeField": "volume"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "volume",
+      "title": "volume",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "sweep_confirmation",
+            "implementation": {
+              "name": "sweep_confirmation",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "confirmation": "trendConfirmation"
+            },
+            "parameters": {
+              "againstStructure": false,
+              "anySessionEnabledField": "anySessOn",
+              "channel": "trend",
+              "inFocusSessionField": "in2or3or4",
+              "inSessionField": "anyIn",
+              "internalHighField": "internalHigh",
+              "internalLowField": "internalLow",
+              "mode": "close_back",
+              "poolField": "liquidityValue",
+              "requireZone": false,
+              "sessionMode": "any",
+              "structureField": "structureDirection",
+              "volumeEligibleField": "volumeEligible",
+              "windowBars": 5,
+              "zoneField": "dealingZone"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "trend",
+      "title": "trend",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "sweep_confirmation",
+            "implementation": {
+              "name": "sweep_confirmation",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "confirmation": "reversalConfirmation"
+            },
+            "parameters": {
+              "againstStructure": true,
+              "anySessionEnabledField": "anySessOn",
+              "channel": "reversal",
+              "inFocusSessionField": "in2or3or4",
+              "inSessionField": "anyIn",
+              "internalHighField": "internalHigh",
+              "internalLowField": "internalLow",
+              "mode": "internal_break",
+              "poolField": "liquidityValue",
+              "requireZone": true,
+              "sessionMode": "any",
+              "structureField": "structureDirection",
+              "volumeEligibleField": "volumeEligible",
+              "windowBars": 10,
+              "zoneField": "dealingZone"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "reversal",
+      "title": "reversal",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "priority_signal_arbitration",
+            "implementation": {
+              "name": "priority_signal_arbitration",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "reversalBuy": "reversalBuy",
+              "reversalSell": "reversalSell",
+              "signalEvidence": "signalEvidence",
+              "tradeBuy": "tradeBuy",
+              "tradeSell": "tradeSell",
+              "trendBuy": "trendBuy",
+              "trendSell": "trendSell"
+            },
+            "parameters": {
+              "atrField": "atr",
+              "cooldownBars": 5,
+              "displacementAtr": 1,
+              "emaField": "ema200",
+              "htfDirectionField": "higherTimeframeDirection",
+              "inducementBearBarField": "inducementBearBar",
+              "inducementBullBarField": "inducementBullBar",
+              "inducementWindowBars": 30,
+              "minimumGrade": 1,
+              "requireInducement": false,
+              "reversalConfirmationField": "reversalConfirmation",
+              "showReversal": true,
+              "showTrend": true,
+              "structureField": "structureDirection",
+              "trendConfirmationField": "trendConfirmation",
+              "trendMode": "structure",
+              "volumeAboveThresholdField": "volumeAboveThreshold"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "arbitration",
+      "title": "arbitration",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "hypothetical_targets",
+            "implementation": {
+              "name": "hypothetical_targets",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "hypotheticalTargetState": "hypotheticalTargetState",
+              "stopTouched": "stopTouched",
+              "targetTouched": "targetTouched"
+            },
+            "parameters": {
+              "atrField": "atr",
+              "buyField": "tradeBuy",
+              "enabled": true,
+              "evidenceField": "signalEvidence",
+              "minimumRiskAtr": 0.25,
+              "sellField": "tradeSell",
+              "stopBufferAtr": 0.25,
+              "targetCount": 3,
+              "targetSpacingR": 1
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "targets",
+      "title": "targets",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "lookbackBars": 60,
+        "symbol": "MNQ",
+        "timeframe": "1d"
+      },
+      "enabled": true,
+      "nodeId": "daily_bars",
+      "title": "Daily closed source",
+      "type": "source.market_bars"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "ema",
+            "implementation": {
+              "name": "ema",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "source": {
+                "ref": "bar.close",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "value": "dailyEma"
+            },
+            "parameters": {
+              "length": 50
+            }
+          }
+        ],
+        "version": "indicator_pack.v3"
+      },
+      "enabled": true,
+      "nodeId": "daily_ema",
+      "title": "Daily EMA",
+      "type": "feature.indicator_pack"
+    },
+    {
+      "config": {
+        "computations": [
+          {
+            "condition": {
+              "type": "always"
+            },
+            "id": "relative_comparison",
+            "implementation": {
+              "name": "relative_comparison",
+              "version": "1.0.0"
+            },
+            "inputs": {
+              "frame": {
+                "ref": "source.frame",
+                "type": "series"
+              }
+            },
+            "kind": "indicator",
+            "outputs": {
+              "relativeDirection": "higherTimeframeDirection"
+            },
+            "parameters": {
+              "equalPolicy": "negative",
+              "nullPolicy": "negative",
+              "referenceField": "tf_1d__dailyEma",
+              "valueField": "tf_1d__close"
+            }
+          }
+        ],
+        "version": "computation_transform.v1"
+      },
+      "enabled": true,
+      "nodeId": "daily_direction",
+      "title": "Prior closed direction",
+      "type": "feature.computation_transform"
+    },
+    {
+      "config": {
+        "allowExactMatches": false,
+        "direction": "backward",
+        "leftTime": "end",
+        "missingMatchPolicy": "null",
+        "partitionBy": [
+          "symbol"
+        ],
+        "prefixByTimeframe": true,
+        "prefixLeading": "tf_",
+        "prefixSeparator": "__",
+        "requireClosed": true,
+        "rightTime": "end",
+        "version": "feature_asof_join.v1"
+      },
+      "enabled": true,
+      "nodeId": "asof",
+      "title": "Prior closed daily context",
+      "type": "feature.asof_join"
+    },
+    {
+      "config": {
+        "anchorInput": "main",
+        "direction": "long_short",
+        "featureSets": [
+          {
+            "entryCombine": "any",
+            "entryRules": [
+              {
+                "enabled": true,
+                "id": "long",
+                "left": {
+                  "ref": "tradeBuy",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "side": "long"
+              },
+              {
+                "enabled": true,
+                "id": "short",
+                "left": {
+                  "ref": "tradeSell",
+                  "type": "feature"
+                },
+                "operator": "is_true",
+                "side": "short"
+              }
+            ],
+            "exitCombine": "any",
+            "exitRules": [],
+            "inputAlias": "main",
+            "inputAliases": [
+              "main"
+            ]
+          }
+        ],
+        "version": "signal_rule_engine.dsl.v3"
+      },
+      "enabled": true,
+      "nodeId": "decision",
+      "title": "Original confirmed TradeIQ buy and sell",
+      "type": "decision.signal_rule_engine"
+    },
+    {
+      "config": {},
+      "enabled": true,
+      "nodeId": "output",
+      "title": "TradeIQ signals",
+      "type": "execution.trade_signal_batch"
+    }
+  ],
+  "origin": {
+    "sourceType": "manual"
+  },
+  "outputContract": {
+    "publishable": true,
+    "type": "trade_signal_batch"
+  },
+  "outputNodeId": "output",
+  "packageBinding": {},
+  "runtimeBindings": {},
+  "runtimeSemanticsSpec": {
+    "exitOwner": "exit_engine_spec",
+    "featureOwner": "stage_graph",
+    "riskOwner": "risk_management_spec",
+    "schemaVersion": "runtime_semantics.v1",
+    "signalOwner": "stage_graph",
+    "statefulFeatureRuntime": {
+      "checkpointScope": "deployment_node_partition",
+      "gapPolicy": "require_replay",
+      "outOfOrderPolicy": "fail",
+      "versionMismatchPolicy": "require_replay"
+    }
+  },
+  "runtimeSpecs": {
+    "eeSpec": {
+      "rules": [
+        {
+          "enabled": true,
+          "layer": "risk",
+          "ruleId": "hard_stop.atr_multiple",
+          "semantic": "hard_stop.atr_multiple",
+          "triggerParams": {
+            "atrPeriod": 14,
+            "mode": "atr_multiple",
+            "unit": "atr",
+            "value": 1
+          }
+        },
+        {
+          "enabled": true,
+          "layer": "profit",
+          "ruleId": "take_profit.rr",
+          "semantic": "take_profit.rr",
+          "triggerParams": {
+            "mode": "risk_reward",
+            "rr": 2
+          }
+        }
+      ],
+      "schemaVersion": "strategy-exit-lifecycle.v3"
+    },
+    "riskSpec": {
+      "rules": [
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxTradesPerDay": 5
+          },
+          "phase": "pre_trade",
+          "ruleId": "daily_trade_limit",
+          "ruleType": "daily_trade_limit",
+          "subjectScope": "strategy_portfolio"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxQuantity": 1
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_order_quantity",
+          "ruleType": "max_order_quantity",
+          "subjectScope": "order_intent"
+        },
+        {
+          "action": "block",
+          "hardConstraint": true,
+          "params": {
+            "maxSymbolPosition": 2
+          },
+          "phase": "pre_trade",
+          "ruleId": "max_symbol_position",
+          "ruleType": "max_symbol_position",
+          "subjectScope": "position_group"
+        }
+      ],
+      "schemaVersion": "strategy-risk-overlay.v3"
+    }
+  },
+  "schemaVersion": "strategy-studio-workflow.v3",
+  "settings": {},
+  "specLayeringMode": "strategy_v3",
+  "status": "draft",
+  "tags": [],
+  "tradePlan": {},
+  "uiLayout": {},
+  "universeSpec": {
+    "currency": "USD",
+    "exchange": "CME",
+    "instrumentType": "FUT",
+    "primaryTimeframe": "5m",
+    "symbols": [
+      "MNQ"
+    ]
+  },
+  "workflowConfig": {
+    "assetFamily": "NON_OPTION",
+    "liveTradingEnabled": false,
+    "positionScope": "STRATEGY_DEPLOYMENT",
+    "previewSupported": true,
+    "runtimeMode": "research",
+    "simulationSupported": true,
+    "stateful": true,
+    "timezone": "America/New_York"
+  },
+  "workflowId": "audit-branch_6a4fc473bfc54d2b8ee7eb731fbcd904"
+}

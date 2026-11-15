@@ -109,6 +109,12 @@ class FeatureCheckpointReplay:
             "last_primary_time": self.last_primary_time, "computations": computation_states,
         })
 
+    def consumed_source_clocks(self) -> dict[str, Any]:
+        """Actual committed source cursors, not estimates of required history."""
+        return {node_id: parse_utc_timestamp(value['sourceRow']['timestamp'], path='source.timestamp')
+                for node_id,value in self.last_outputs.items()
+                if isinstance(value, Mapping) and isinstance(value.get('sourceRow'), Mapping)}
+
     def restore_state(self, document: Mapping[str, Any]) -> dict[str, Any]:
         state = decode_replay_state(document)
         if state["workflow"] != self.workflow or state["source_identity"] != self.source_identity:
@@ -156,6 +162,11 @@ class FeatureCheckpointReplay:
         only requested execution signals survive a page. All pages commit as
         one transaction; no execution/account checkpoint is implied.
         """
+        from .ordered_mtf_replay import supports_ordered_mtf_feature_replay, run_ordered_signal_pages
+        if supports_ordered_mtf_feature_replay(workflow) and (run_options.get("compact_internal_replay") or run_options.get("feature_trace_page_sink") is not None):
+            return await run_ordered_signal_pages(self,engine,workflow,inputs=inputs,
+                variables=variables,primary_bars=primary_bars,source_identity=source_identity,
+                page_size=page_size,run_options=run_options)
         if (not supports_bounded_feature_graph_replay(workflow)
                 or not run_options.get("compact_internal_replay")):
             return await self.run(engine, workflow, inputs=inputs, variables=variables,
@@ -232,6 +243,12 @@ class FeatureCheckpointReplay:
                 or (self.last_primary_time is not None and primary_times[0] <= self.last_primary_time)):
             raise ValueError("simulation_feature_checkpoint_page_order_invalid")
         self.owner = owner
+        from .ordered_mtf_replay import supports_ordered_mtf_feature_replay, run_ordered_page
+        if supports_ordered_mtf_feature_replay(workflow):
+            result = await run_ordered_page(self, engine, workflow, inputs=inputs,
+                variables=variables, run_options=run_options)
+            if result.status == "completed": self.last_primary_time = primary_times[-1]
+            return result
         fresh_graph = supports_bounded_feature_graph_replay(workflow)
         if fresh_graph:
             if run_options.get("computation_replay_states") is None:
@@ -399,7 +416,8 @@ class FeatureCheckpointReplay:
 
 def supports_native_computation_replay(workflow: Any) -> bool:
     """Conservative proof for independent, row-aligned recursive feature graphs."""
-    if supports_noise_feature_graph_replay(workflow) or supports_bounded_feature_graph_replay(workflow):
+    from .ordered_mtf_replay import supports_ordered_mtf_feature_replay
+    if supports_ordered_mtf_feature_replay(workflow) or supports_noise_feature_graph_replay(workflow) or supports_bounded_feature_graph_replay(workflow):
         return True
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
     from ati_shared_sdk.common.workflow_runtime.computation_replay import supports_computation_replay

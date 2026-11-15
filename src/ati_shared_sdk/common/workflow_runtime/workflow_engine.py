@@ -4531,7 +4531,20 @@ class StrategyStudioWorkflowEngine:
                     frames, raw_frames, feedback_aliases=feedback_aliases,
                     snapshot=context.inputs.get(EXECUTION_FEEDBACK_INPUT_KEY),
                 )
+            ordered_context_rows = None
+            if context.variables.get('__orderedMtfCheckpointReplay__') and not feedback_aliases:
+                from .ordered_mtf_replay import align_replay_merge_frames
+                frames, ordered_context_rows = align_replay_merge_frames(frames, raw_frames)
             rows = merge_row_aligned_features(frames, plan=plan)
+            if ordered_context_rows is not None:
+                # Projection may omit barIndex, but receipts still refer to the
+                # original source ordinal rather than the page-local index.
+                primary_ordinals = {row.get('timestamp'):row.get('barIndex')
+                    for row in frames[plan.primary_input_alias]}
+                for row in rows:
+                    ordinal = primary_ordinals.get(row.get('timestamp'))
+                    if type(ordinal) is int and 'barIndex' not in row:
+                        row['barIndex'] = ordinal
         except RowMergeError as exc:
             location = f" at `{exc.path}`" if exc.path else ""
             raise RuntimeError(f"{exc.code}{location}: {exc}") from exc
@@ -4577,7 +4590,8 @@ class StrategyStudioWorkflowEngine:
                 "joinKeys": list(plan.join_keys),
                 "clock": dict(primary_meta.get("clock") or {}) if isinstance(primary_meta, Mapping) else {},
                 "rowMergeVersion": "row_merge.v1",
-                **({"incrementalReplayContextRows": 0} if feedback_aliases else {}),
+                **({"incrementalReplayContextRows": 0} if feedback_aliases else
+                   {"incrementalReplayContextRows": ordered_context_rows} if ordered_context_rows is not None else {}),
             },
             "trace": {},
             "artifacts": {},
@@ -5019,6 +5033,20 @@ class StrategyStudioWorkflowEngine:
             if is_v3
             else None
         )
+        if context.variables.get('__orderedMtfCheckpointReplay__'):
+            states = context.variables.get('__nativeComputationReplayStates__')
+            if states is None:
+                raise ValueError('decision_history_requires_checkpoint_owner')
+            from .ordered_mtf_replay import prepare_decision_replay_frames
+            original_frames = feature_sets if is_v3 else {'main':feature_rows}
+            carried_frames = prepare_decision_replay_frames(original_frames, node.config, states, node.node_id)
+            if is_v3:
+                feature_sets = carried_frames
+                feature_rows = carried_frames[anchor_alias]
+            else:
+                feature_rows = carried_frames['main']
+            if carried_frames is not original_frames:
+                bars = [dict(row) for row in feature_rows]
         available_features = (
             {key for rows in (feature_sets or {}).values() for row in rows for key in row}
             if is_v3
@@ -5504,7 +5532,7 @@ class StrategyStudioWorkflowEngine:
         joined = join_with_replay_context(primary_rows, context_rows, config=node.config,
                     required_primary_fields=required, context_count=context_count,
                     retained_rows=retained_rows, replay_states=states, node_id=node.node_id,
-                    join=causal_asof_join)
+                    join=causal_asof_join, retain_context=bool(states is not None and ctx.variables.get("__orderedMtfCheckpointReplay__")))
         if context_count and (len(joined) != len(primary_rows) or any(
                 a.get("timestamp") != b.get("timestamp") for a, b in zip(joined, primary_rows))):
             raise ValueError("asof_replay_primary_clock_changed")
