@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from .oms_replay_state import copy_oms_mapping
 from typing import Any, Iterable, Literal, Sequence
 
 from pydantic import Field, field_validator, model_validator
@@ -261,6 +262,9 @@ def _validated_state_update(
     state: SingleAssetPortfolioStateV1,
     **updates: Any,
 ) -> SingleAssetPortfolioStateV1:
+    from .oms_replay_state import _DiskState
+    if isinstance(state, _DiskState):
+        return state._owner.update(state, updates)
     payload = state.model_dump(by_alias=True, mode="json")
     for field_name, value in updates.items():
         alias = state.__class__.model_fields[field_name].alias or field_name
@@ -304,7 +308,7 @@ def register_order_intent_v2(
         if reserved_reduce_quantity + Decimal(intent.quantity_decimal) > abs(current_quantity):
             raise UnifiedRuntimeContractError("reduce-only orders exceed the current position quantity")
 
-    orders = dict(state.orders)
+    orders = copy_oms_mapping(state.orders)
     orders[intent.client_order_id] = SingleAssetOmsOrderV1(
         intentId=intent.intent_id,
         commandId=intent.command_id,
@@ -316,7 +320,7 @@ def register_order_intent_v2(
         reduceOnly=intent.reduce_only,
         status="SUBMITTED",
     )
-    command_hashes = dict(state.command_hashes)
+    command_hashes = copy_oms_mapping(state.command_hashes)
     command_hashes[intent.command_id] = intent_hash
     next_status = "EXITING" if intent.reduce_only else (
         "ENTERING" if Decimal(state.quantity_decimal) == 0 else "REBALANCING"
@@ -409,7 +413,7 @@ def apply_single_asset_oms_event(
     if order.command_id != event.command_id:
         raise UnifiedRuntimeContractError("OMS event commandId does not match registered order")
 
-    orders = dict(state.orders)
+    orders = copy_oms_mapping(state.orders)
     quantity = Decimal(state.quantity_decimal)
     average = Decimal(state.average_price_decimal) if state.average_price_decimal is not None else None
     realized = Decimal(state.realized_pnl_decimal)
@@ -474,9 +478,9 @@ def apply_single_asset_oms_event(
         next_status = "OPEN" if quantity != 0 else "FLAT"
 
     orders[event.client_order_id] = next_order
-    processed = dict(state.processed_event_hashes)
+    processed = copy_oms_mapping(state.processed_event_hashes)
     processed[event.event_id] = event_hash
-    processed_fills = dict(state.processed_fill_hashes)
+    processed_fills = copy_oms_mapping(state.processed_fill_hashes)
     if fill_hash is not None and event.fill_id is not None:
         processed_fills[event.fill_id] = fill_hash
     return _validated_state_update(
