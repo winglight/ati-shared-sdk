@@ -177,8 +177,14 @@ def validate_snapshot_bar_coverage(snapshot: Mapping[str, Any]) -> list[dict[str
             or len(snapshot.get("references", [])) != len(expected)):
         raise ValueError('source bar coverage must match every frozen dataset and reference')
     roles = validate_coverage_roles(rows, snapshot.get("datasetRoles"), primary_timeframe=snapshot.get("timeframe"))
-    validate_context_history(rows, requirements=snapshot.get("contextHistoryRequirements"),
-                             evaluation_start=snapshot.get("contextEvaluationStartTime"))
+    deferred = snapshot.get("coverageDeferredToReplay") is True and all(
+        row.get("coverageBasis") == "OBSERVED_TIMESTAMPS" and row.get("observationStatus") == "UNKNOWN"
+        for row in rows)
+    if not deferred:
+        validate_context_history(rows, requirements=snapshot.get("contextHistoryRequirements"),
+                                 evaluation_start=snapshot.get("contextEvaluationStartTime"))
+    # UNKNOWN selection never certifies warmup. Native preparation must replace
+    # it with a physical observation; request validation still enforces prefix.
     for row in rows:
         reference = references[row['datasetKey']]
         if roles is not None and reference.get("coverageRole") != roles[row["datasetKey"]]:
@@ -266,6 +272,10 @@ def request_bar_coverage_fields(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     rows = [normalize(row, start=snapshot.get('startTime'), end=snapshot.get('endTime'))
             for row in raw]
     scoped = {**snapshot, 'sourceBarCoverage': rows}
+    if all(row.get('observationStatus') == 'UNKNOWN' for row in rows):
+        # Legacy frozen annotations are also selection, not actual prefix proof.
+        # Construction may defer; the native request validator never does.
+        scoped['coverageDeferredToReplay'] = True
     evaluation = phase_context_evaluation_start(snapshot, rows)
     if evaluation is not None:
         scoped["contextEvaluationStartTime"] = evaluation
