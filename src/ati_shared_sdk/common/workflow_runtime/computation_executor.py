@@ -84,7 +84,7 @@ class ComputationExecutor:
                         source_rows=tuple(_copy_runtime_containers(replay_state["previous_source_rows"])),
                     )
                 raise ValueError("computation_replay_page_not_advanced")
-            if any(item.implementation_name == "atr" for item in plan.computations):
+            if any(item.implementation_name in {"atr", "keltner_channels"} for item in plan.computations):
                 # Ordinary ATR infers its interval from the entire prefix.
                 # Prove the median remains equal to the frozen timeframe.
                 interval = variables.get("__replayIntervalSeconds__")

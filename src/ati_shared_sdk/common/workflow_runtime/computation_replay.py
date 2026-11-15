@@ -12,7 +12,7 @@ from typing import Any
 
 from .computation_contracts import CompiledComputationPlan
 
-_NATIVE_KERNELS = {"linear_regression", "wavetrend", "bullish_bearish_candle_volume_ratio", "weighted_quadratic_regression", "cci", "relative_volume", "bollinger_bands", "rolling_in_range_ratio", "wma", "hma", "rolling_stddev", "rolling_zscore", "rolling_mean", "rolling_median", "rolling_quantile", "rolling_percentile_rank", "pine_atr", "obv", "adx", "ema", "macd", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
+_NATIVE_KERNELS = {"keltner_channels", "linear_regression", "wavetrend", "bullish_bearish_candle_volume_ratio", "weighted_quadratic_regression", "cci", "relative_volume", "bollinger_bands", "rolling_in_range_ratio", "wma", "hma", "rolling_stddev", "rolling_zscore", "rolling_mean", "rolling_median", "rolling_quantile", "rolling_percentile_rank", "pine_atr", "obv", "adx", "ema", "macd", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
@@ -44,7 +44,7 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
                                      and ref.split(".", 1)[1] in available_features))
                            for port in item.inputs.values() for ref in port.refs)):
                 return False
-            if item.implementation_name == "atr" and item.inputs["timestamp"].refs != ("bar.timestamp",):
+            if item.implementation_name in {"atr", "keltner_channels"} and item.inputs["timestamp"].refs != ("bar.timestamp",):
                 return False
         elif item.kind == "formula":
             if item.formula_tree is None:
