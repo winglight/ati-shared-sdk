@@ -1221,7 +1221,8 @@ class StudioMarketDataQueryClient:
                     "Market-data chunk did not provide the configured delivery reference"
                 )
             redis_client = await self._redis_manager.get_client()
-            payload = await redis_client.get(redis_key)
+            from ati_shared_sdk.common.market_data.immutable_redis_read import read_immutable_payloads
+            payload = await read_immutable_payloads(redis_client, [redis_key], many=False)
             if not isinstance(payload, bytes):
                 raise StudioMarketDataQueryError(
                     f"Market-data Redis chunk is missing or expired: {redis_key}"
@@ -1640,4 +1641,5 @@ def _validate_source_bindings(session, datasets, bindings):
         if expected and ((session.get("datasetProfiles") or {}).get(key,{}).get("sourceVersionId") != expected
                          or session.get("sourceIdentityPinned") is not True or session.get("endExclusive") is not True):
             raise StudioMarketDataQueryError("Bound query source was not confirmed")
+
 
