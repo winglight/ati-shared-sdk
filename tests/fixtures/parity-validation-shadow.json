@@ -1,0 +1,305 @@
+{
+  "schemaVersion": "unified-runtime-shadow-input.v1",
+  "runManifest": {
+    "schemaVersion": "run-manifest.v1",
+    "runId": "run:parity:001",
+    "environment": "backtest",
+    "clockMode": "event_time",
+    "randomSeed": 7,
+    "workflowId": "workflow:single-asset",
+    "workflowVersion": 3,
+    "strategySpecHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "workflowEngineVersion": "workflow-engine.v2",
+    "nodeRegistryVersion": "node-registry.v2",
+    "datasetSnapshotIds": [
+      "snapshot:mnq:5m:v1",
+      "snapshot:mnq:1h:v1"
+    ],
+    "effectiveRuntimePlanId": "runtime-plan:shadow:001",
+    "effectiveRuntimePlanHash": "c767dd5d7747330d6214879852de52028ddcae333ff76b8e8aead68487c6b48d",
+    "portfolioModelVersion": "portfolio.single-asset.v1",
+    "riskModelVersion": "risk.legacy-shadow.v1",
+    "feeProfileRef": "fee:ibkr:v1",
+    "costModelVersion": "cost:default:v1",
+    "fillModelVersion": "fill:next-bar:v1",
+    "executionModelVersion": "execution:sim:v1",
+    "instrumentMetadataVersions": {
+      "future:MNQ:202609:CME": 4
+    },
+    "codeCommits": {
+      "cloud": "1111111111111111111111111111111111111111",
+      "ati-shared-sdk": "2222222222222222222222222222222222222222"
+    },
+    "sharedSdkProtocolFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "createdAt": "2026-08-02T00:00:00Z",
+    "manifestHash": "cf042dbc4b8f30dccef2a4b21df96fca1a5efb72907976b0947a133e04ccedc6"
+  },
+  "effectiveRuntimePlan": {
+    "schemaVersion": "effective-runtime-plan.v1",
+    "authorityMode": "shadow",
+    "planId": "runtime-plan:shadow:001",
+    "environment": "backtest",
+    "workflowId": "workflow:single-asset",
+    "workflowVersion": 3,
+    "strategySpecHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "deploymentId": "deployment:simulation:001",
+    "accountId": "account:simulation:001",
+    "deploymentBindingHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "instrumentBindings": [
+      {
+        "instrumentId": "future:MNQ:202609:CME",
+        "instrumentRefHash": "b50c2cf2ed37cefdda19baaa0ff2b37ac29e01d3b31d2a68d8f5dc9533a415b5",
+        "bindingSnapshotId": "binding:mnq:simulation:v1",
+        "bindingSnapshotHash": "fce7c06fa913c707ec6c3da3c16b1b8ed0291665d57ca251b0e1f6a6e3c92deb",
+        "executionTargetId": "execution-target:simulation:001",
+        "marketDataTargetId": "market-data-target:cloud:001",
+        "adapterId": "adapter:simulation:v1",
+        "brokerSymbol": "MNQU6",
+        "metadataVersion": 4,
+        "capabilityHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    ],
+    "policyRefs": [
+      {
+        "policyType": "account_execution",
+        "policyId": "policy:account_execution:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "account_risk",
+        "policyId": "policy:account_risk:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "asset_exit",
+        "policyId": "policy:asset_exit:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "asset_risk",
+        "policyId": "policy:asset_risk:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "execution_quality",
+        "policyId": "policy:execution_quality:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "simulation_environment",
+        "policyId": "policy:simulation_environment:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "strategy_exit",
+        "policyId": "policy:strategy_exit:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "policyType": "strategy_risk",
+        "policyId": "policy:strategy_risk:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "profileRefs": [
+      {
+        "kind": "cost",
+        "profileId": "cost:default:v1",
+        "version": "1",
+        "contentHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      {
+        "kind": "execution",
+        "profileId": "execution:sim:v1",
+        "version": "1",
+        "contentHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      {
+        "kind": "fee",
+        "profileId": "fee:ibkr:v1",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "kind": "fill",
+        "profileId": "fill:next-bar:v1",
+        "version": "1",
+        "contentHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    ],
+    "sourceTrace": [
+      {
+        "path": "strategySpec",
+        "sourceType": "workflow",
+        "sourceId": "workflow:single-asset",
+        "version": "3",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "deploymentBinding",
+        "sourceType": "deployment_binding",
+        "sourceId": "deployment:simulation:001",
+        "version": "1",
+        "contentHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      {
+        "path": "instrumentBindings.future:MNQ:202609:CME.instrumentRef",
+        "sourceType": "instrument_catalog",
+        "sourceId": "future:MNQ:202609:CME",
+        "version": "4",
+        "contentHash": "b50c2cf2ed37cefdda19baaa0ff2b37ac29e01d3b31d2a68d8f5dc9533a415b5"
+      },
+      {
+        "path": "instrumentBindings.future:MNQ:202609:CME.bindingSnapshot",
+        "sourceType": "instrument_binding",
+        "sourceId": "binding:mnq:simulation:v1",
+        "version": "4",
+        "contentHash": "fce7c06fa913c707ec6c3da3c16b1b8ed0291665d57ca251b0e1f6a6e3c92deb"
+      },
+      {
+        "path": "policyRefs.account_execution.policy:account_execution:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:account_execution:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.account_risk.policy:account_risk:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:account_risk:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.asset_exit.policy:asset_exit:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:asset_exit:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.asset_risk.policy:asset_risk:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:asset_risk:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.execution_quality.policy:execution_quality:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:execution_quality:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.simulation_environment.policy:simulation_environment:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:simulation_environment:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.strategy_exit.policy:strategy_exit:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:strategy_exit:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "policyRefs.strategy_risk.policy:strategy_risk:001",
+        "sourceType": "policy_registry",
+        "sourceId": "policy:strategy_risk:001",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "profileRefs.cost",
+        "sourceType": "profile_registry",
+        "sourceId": "cost:default:v1",
+        "version": "1",
+        "contentHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      {
+        "path": "profileRefs.execution",
+        "sourceType": "profile_registry",
+        "sourceId": "execution:sim:v1",
+        "version": "1",
+        "contentHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      {
+        "path": "profileRefs.fee",
+        "sourceType": "profile_registry",
+        "sourceId": "fee:ibkr:v1",
+        "version": "1",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "path": "profileRefs.fill",
+        "sourceType": "profile_registry",
+        "sourceId": "fill:next-bar:v1",
+        "version": "1",
+        "contentHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    ],
+    "compiledAt": "2026-08-02T00:00:00Z",
+    "planHash": "c767dd5d7747330d6214879852de52028ddcae333ff76b8e8aead68487c6b48d"
+  },
+  "orderIntents": [
+    {
+      "schemaVersion": "order-intent.v2",
+      "intentId": "order-intent:entry",
+      "commandId": "command:entry",
+      "clientOrderId": "client-order:entry",
+      "strategyIntentId": "strategy-intent:entry",
+      "positionGroupId": "position-group:paper:mnq",
+      "legId": null,
+      "instrumentId": "future:MNQ:202609:CME",
+      "executionTargetId": "execution-target:simulation:001",
+      "side": "BUY",
+      "quantityDecimal": "1",
+      "orderType": "MARKET",
+      "limitPriceDecimal": null,
+      "stopPriceDecimal": null,
+      "timeInForce": "DAY",
+      "reduceOnly": false,
+      "riskDecisionId": "risk-decision:entry",
+      "riskReservationId": "risk-reservation:entry",
+      "executionPolicyId": "execution-policy:paper:001",
+      "effectiveRuntimePlanHash": "c767dd5d7747330d6214879852de52028ddcae333ff76b8e8aead68487c6b48d",
+      "eventTime": "2026-08-02T00:00:01Z",
+      "availableAt": "2026-08-02T00:00:01Z"
+    },
+    {
+      "schemaVersion": "order-intent.v2",
+      "intentId": "order-intent:exit",
+      "commandId": "command:exit",
+      "clientOrderId": "client-order:exit",
+      "strategyIntentId": "strategy-intent:exit",
+      "positionGroupId": "position-group:paper:mnq",
+      "legId": null,
+      "instrumentId": "future:MNQ:202609:CME",
+      "executionTargetId": "execution-target:simulation:001",
+      "side": "SELL",
+      "quantityDecimal": "1",
+      "orderType": "MARKET",
+      "limitPriceDecimal": null,
+      "stopPriceDecimal": null,
+      "timeInForce": "DAY",
+      "reduceOnly": true,
+      "riskDecisionId": "risk-decision:exit",
+      "riskReservationId": "risk-reservation:exit",
+      "executionPolicyId": "execution-policy:paper:001",
+      "effectiveRuntimePlanHash": "c767dd5d7747330d6214879852de52028ddcae333ff76b8e8aead68487c6b48d",
+      "eventTime": "2026-08-02T00:00:03Z",
+      "availableAt": "2026-08-02T00:00:03Z"
+    }
+  ]
+}

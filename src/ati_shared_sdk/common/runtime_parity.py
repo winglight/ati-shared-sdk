@@ -9,6 +9,10 @@ from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .runtime_parity_validation_index import (
+    INDEX_THRESHOLD, validate_cost_bindings, validate_intent_uniqueness,
+)
+
 from .basket_oms import (
     BasketOmsEventV1,
     create_basket_portfolio_state,
@@ -852,46 +856,49 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
                     f"shadow input RunManifest {kind} profile does not match EffectiveRuntimePlan"
                 )
         cost_profile = profiles["cost"]
-        intent_by_order_identity = {
-            (intent.command_id, intent.client_order_id): intent
-            for intent in self.order_intents
-        }
-        observed_fill_identities: set[tuple[str, str, int]] = set()
-        observed_quantity_by_order: dict[tuple[str, str], Decimal] = {}
-        for observation in self.fill_cost_observations:
-            order_identity = (observation.command_id, observation.client_order_id)
-            intent = intent_by_order_identity.get(order_identity)
-            if intent is None:
-                raise UnifiedRuntimeContractError(
-                    "fillCostObservations require matching explicit OrderIntentV2"
+        if max(len(self.order_intents), len(self.fill_cost_observations)) > INDEX_THRESHOLD:
+            validate_cost_bindings(self.order_intents, self.fill_cost_observations, cost_profile.profile_id)
+        else:
+            intent_by_order_identity = {
+                (intent.command_id, intent.client_order_id): intent
+                for intent in self.order_intents
+            }
+            observed_fill_identities: set[tuple[str, str, int]] = set()
+            observed_quantity_by_order: dict[tuple[str, str], Decimal] = {}
+            for observation in self.fill_cost_observations:
+                order_identity = (observation.command_id, observation.client_order_id)
+                intent = intent_by_order_identity.get(order_identity)
+                if intent is None:
+                    raise UnifiedRuntimeContractError(
+                        "fillCostObservations require matching explicit OrderIntentV2"
+                    )
+                if observation.cost_profile_id != cost_profile.profile_id:
+                    raise UnifiedRuntimeContractError(
+                        "fillCostObservation costProfileId does not match EffectiveRuntimePlan"
+                    )
+                if (
+                    observation.instrument_id != intent.instrument_id
+                    or observation.side != intent.side
+                ):
+                    raise UnifiedRuntimeContractError(
+                        "fillCostObservation instrument/side does not match OrderIntentV2"
+                    )
+                fill_identity = (*order_identity, observation.fill_ordinal)
+                if fill_identity in observed_fill_identities:
+                    raise UnifiedRuntimeContractError(
+                        "fillCostObservations must be unique by command/client/fillOrdinal"
+                    )
+                observed_fill_identities.add(fill_identity)
+                observed_quantity_by_order[order_identity] = (
+                    observed_quantity_by_order.get(order_identity, Decimal("0"))
+                    + Decimal(observation.quantity_decimal)
                 )
-            if observation.cost_profile_id != cost_profile.profile_id:
-                raise UnifiedRuntimeContractError(
-                    "fillCostObservation costProfileId does not match EffectiveRuntimePlan"
-                )
-            if (
-                observation.instrument_id != intent.instrument_id
-                or observation.side != intent.side
-            ):
-                raise UnifiedRuntimeContractError(
-                    "fillCostObservation instrument/side does not match OrderIntentV2"
-                )
-            fill_identity = (*order_identity, observation.fill_ordinal)
-            if fill_identity in observed_fill_identities:
-                raise UnifiedRuntimeContractError(
-                    "fillCostObservations must be unique by command/client/fillOrdinal"
-                )
-            observed_fill_identities.add(fill_identity)
-            observed_quantity_by_order[order_identity] = (
-                observed_quantity_by_order.get(order_identity, Decimal("0"))
-                + Decimal(observation.quantity_decimal)
-            )
-            if observed_quantity_by_order[order_identity] > Decimal(
-                intent.quantity_decimal
-            ):
-                raise UnifiedRuntimeContractError(
-                    "fillCostObservation quantity exceeds OrderIntentV2 quantity"
-                )
+                if observed_quantity_by_order[order_identity] > Decimal(
+                    intent.quantity_decimal
+                ):
+                    raise UnifiedRuntimeContractError(
+                        "fillCostObservation quantity exceeds OrderIntentV2 quantity"
+                    )
         if self.profile_snapshots:
             snapshots = {snapshot.kind: snapshot for snapshot in self.profile_snapshots}
             if len(snapshots) != len(self.profile_snapshots):
@@ -919,24 +926,27 @@ class RuntimeParityShadowInputV1(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError(
                 "shadow input expectedFeatureNodes must be unique by nodeId/nodeType"
             )
-        intent_ids = [intent.intent_id for intent in self.order_intents]
-        command_ids = [intent.command_id for intent in self.order_intents]
-        client_order_ids = [intent.client_order_id for intent in self.order_intents]
-        strategy_intent_ids = [intent.strategy_intent_id for intent in self.order_intents]
-        if any(
-            len(values) != len(set(values))
-            for values in (
-                intent_ids,
-                command_ids,
-                client_order_ids,
-            )
-        ) or (
-            self.basket_strategy_intent is None
-            and len(strategy_intent_ids) != len(set(strategy_intent_ids))
-        ):
-            raise UnifiedRuntimeContractError(
-                "shadow input OrderIntentV2 identities must be unique"
-            )
+        if len(self.order_intents) > INDEX_THRESHOLD:
+            validate_intent_uniqueness(self.order_intents, basket=self.basket_strategy_intent is not None)
+        else:
+            intent_ids = [intent.intent_id for intent in self.order_intents]
+            command_ids = [intent.command_id for intent in self.order_intents]
+            client_order_ids = [intent.client_order_id for intent in self.order_intents]
+            strategy_intent_ids = [intent.strategy_intent_id for intent in self.order_intents]
+            if any(
+                len(values) != len(set(values))
+                for values in (
+                    intent_ids,
+                    command_ids,
+                    client_order_ids,
+                )
+            ) or (
+                self.basket_strategy_intent is None
+                and len(strategy_intent_ids) != len(set(strategy_intent_ids))
+            ):
+                raise UnifiedRuntimeContractError(
+                    "shadow input OrderIntentV2 identities must be unique"
+                )
         plan_targets = {
             (binding.instrument_id, binding.execution_target_id)
             for binding in plan.instrument_bindings
