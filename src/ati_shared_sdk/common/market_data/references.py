@@ -20,6 +20,7 @@ from ati_shared_sdk.common.market_data.read_semantics import BAR_TIMING_FIELDS
 
 _PREFIX = "studio-md-ref:v1:"
 _MGET_BATCH_SIZE = 4
+_TTL_COMMAND_BATCH_SIZE = 256
 _PAYLOAD_KEY_PREFIX = "cloud:studio-md:query:payload:"
 _TIMESTAMP_BATCH_SIZE = 8192
 _REDIS_READ_TIMEOUT_SECONDS = 15.0
@@ -681,10 +682,7 @@ class StudioMarketDataReferenceReader:
                 ]
                 if evaluation_times and chunk_starts[next_offset] > min(evaluation_times):
                     break
-        pipe = client.pipeline(transaction=False)
-        for key in keys:
-            pipe.expire(key, self._ttl_seconds)
-        await asyncio.wait_for(pipe.execute(), timeout=_REDIS_READ_TIMEOUT_SECONDS)
+        await _renew_payload_keys(client, keys, self._ttl_seconds)
         start_utc, end_utc = _utc(start), _utc(end)
         normalized: list[dict[str, Any]] = []
         for bar in bars:
@@ -827,3 +825,17 @@ def _coverage_references(
                 raise ValueError("prepared reference chunks overlap")
     return selected
 
+
+
+async def _renew_payload_keys(client: Any, keys: list[str], ttl_seconds: int) -> None:
+    """Bound queued TTL commands, preserving the original total timeout.
+
+    Only existing payload keys are renewed once. No retry: an unknown write
+    result cannot extend retention a second time. Missing keys are not created.
+    """
+    async with asyncio.timeout(_REDIS_READ_TIMEOUT_SECONDS):
+        for offset in range(0, len(keys), _TTL_COMMAND_BATCH_SIZE):
+            pipe = client.pipeline(transaction=False)
+            for key in keys[offset : offset + _TTL_COMMAND_BATCH_SIZE]:
+                pipe.expire(key, ttl_seconds)
+            await pipe.execute()
