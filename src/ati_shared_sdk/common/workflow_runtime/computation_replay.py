@@ -12,7 +12,7 @@ from typing import Any
 
 from .computation_contracts import CompiledComputationPlan
 
-_NATIVE_KERNELS = {"lorentzian_classification", "session_time_quantile", "keltner_channels", "linear_regression", "wavetrend", "bullish_bearish_candle_volume_ratio", "weighted_quadratic_regression", "cci", "relative_volume", "bollinger_bands", "rolling_in_range_ratio", "wma", "hma", "rolling_stddev", "rolling_zscore", "rolling_mean", "rolling_median", "rolling_quantile", "rolling_percentile_rank", "pine_atr", "obv", "adx", "ema", "macd", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
+_NATIVE_KERNELS = {'pivot_high_low', 'confirmed_pivot_pools', 'liquidity_sweep', 'online_draw_on_liquidity_feature_set', 'ucb_threshold_by_trend_strength_regime', "lorentzian_classification", "session_time_quantile", "keltner_channels", "linear_regression", "wavetrend", "bullish_bearish_candle_volume_ratio", "weighted_quadratic_regression", "cci", "relative_volume", "bollinger_bands", "rolling_in_range_ratio", "wma", "hma", "rolling_stddev", "rolling_zscore", "rolling_mean", "rolling_median", "rolling_quantile", "rolling_percentile_rank", "pine_atr", "obv", "adx", "ema", "macd", "rsi", "sma", "atr", "session_vwap", "intraday_noise_area", "decimal_scale", "autocorrelation_common_mean_v1",
                    "variance_ratio_population_v1", "hurst_dfa1_returns_v1"}
 
 
