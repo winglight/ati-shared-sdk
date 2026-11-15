@@ -103,7 +103,7 @@ def rolling_std_series(values: Sequence[float | None], period: int) -> list[floa
 
 
 def linear_regression_series(
-    values: Sequence[float | None], period: int
+    values: Sequence[float | None], period: int, *, state: dict[str, Any] | None = None
 ) -> tuple[list[float | None], list[float | None], list[float | None], list[float | None], list[float | None]]:
     period = max(int(period), 2)
     fitted: list[float | None] = []
@@ -111,12 +111,24 @@ def linear_regression_series(
     intercepts: list[float | None] = []
     r_squared: list[float | None] = []
     correlations: list[float | None] = []
-    window: deque[float] = deque()
-    origin = 0.0
-    updates_since_rebase = 0
+    checkpoint = state or {}
+    if checkpoint and (set(checkpoint) != {"schema", "period", "window", "origin", "updates_since_rebase", "sum_y", "sum_y2", "sum_xy"}
+            or checkpoint.get("schema") != "linear_regression.v1"
+            or type(checkpoint.get("period")) is not int or checkpoint.get("period") != period):
+        raise ValueError("linear_regression_replay_identity_changed")
+    saved_window = checkpoint.get("window", [])
+    updates_since_rebase = checkpoint.get("updates_since_rebase", 0)
+    if (not isinstance(saved_window, list) or len(saved_window) > period
+            or any(type(v) not in (int, float) for v in saved_window)
+            or type(updates_since_rebase) is not int or not 0 <= updates_since_rebase < period
+            or (len(saved_window) < period and updates_since_rebase != len(saved_window))
+            or any(type(checkpoint.get(k, 0.0)) not in (int, float) for k in ("origin", "sum_y", "sum_y2", "sum_xy"))):
+        raise ValueError("linear_regression_replay_state_invalid")
+    window: deque[float] = deque(saved_window)
+    origin = checkpoint.get("origin", 0.0)
     # Accumulate offsets rather than prices. Periodic rebasing bounds rounding
     # drift independently of the history length, with O(n) amortized work.
-    sum_y = sum_y2 = sum_xy = 0.0
+    sum_y, sum_y2, sum_xy = (checkpoint.get(k, 0.0) for k in ("sum_y", "sum_y2", "sum_xy"))
     sum_x = period * (period - 1) / 2.0
     sum_x2 = period * (period - 1) * (2 * period - 1) / 6.0
     denominator = period * sum_x2 - sum_x * sum_x
@@ -166,6 +178,10 @@ def linear_regression_series(
         intercepts.append(intercept)
         r_squared.append(max(0.0, min(1.0, correlation * correlation)))
         correlations.append(max(-1.0, min(1.0, correlation)))
+    if state is not None and len(values) > 0:
+        state.clear()
+        state.update(schema="linear_regression.v1", period=period, window=list(window), origin=origin,
+                     updates_since_rebase=updates_since_rebase, sum_y=sum_y, sum_y2=sum_y2, sum_xy=sum_xy)
     return fitted, slopes, intercepts, r_squared, correlations
 
 
@@ -243,21 +259,38 @@ def cci_series(
 
 
 def wavetrend_series(
-    source: Sequence[float | None], channel_length: int, average_length: int
+    source: Sequence[float | None], channel_length: int, average_length: int, *, state: dict[str, Any] | None = None
 ) -> list[float | None]:
-    esa = ema_series(source, channel_length)
+    staged = deepcopy(state) if state is not None else None
+    if staged and (set(staged) != {"schema", "channel_length", "average_length", "esa", "deviation", "average"}
+            or staged.get("schema") != "wavetrend.v1"
+            or type(staged.get("channel_length")) is not int or type(staged.get("average_length")) is not int
+            or staged.get("channel_length") != channel_length
+            or staged.get("average_length") != average_length
+            or any(not isinstance(staged.get(k), dict) or set(staged[k]) - {"previous"}
+                   or ("previous" in staged[k] and staged[k]["previous"] is not None
+                       and type(staged[k]["previous"]) not in (int, float)) for k in ("esa", "deviation", "average"))):
+        raise ValueError("wavetrend_replay_state_invalid")
+    if staged is not None and not staged:
+        staged.update(schema="wavetrend.v1", channel_length=channel_length, average_length=average_length,
+                      esa={}, deviation={}, average={})
+    esa = ema_series(source, channel_length, state=staged["esa"] if staged is not None else None)
     deviation = ema_series(
         [
             None if value is None or baseline is None else abs(value - baseline)
             for value, baseline in zip(source, esa, strict=False)
         ],
-        channel_length,
+        channel_length, state=staged["deviation"] if staged is not None else None,
     )
     ci = [
         None if value is None or baseline is None or spread in (None, 0) else (value - baseline) / (0.015 * spread)
         for value, baseline, spread in zip(source, esa, deviation, strict=False)
     ]
-    return ema_series(ci, average_length)
+    result = ema_series(ci, average_length, state=staged["average"] if staged is not None else None)
+    if state is not None and len(source) > 0:
+        state.clear()
+        state.update(staged)
+    return result
 
 
 def bullish_bearish_candle_volume_ratio_series(

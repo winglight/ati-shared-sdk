@@ -17,7 +17,7 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    values = linear_regression_series(numeric_series(inputs["source"]), int(parameters["length"]))
+    values = linear_regression_series(numeric_series(inputs["source"]), int(parameters["length"]), state=context.replay_state)
     return dict(zip(("value", "slope", "intercept", "rSquared", "correlation"), values, strict=True))
 
 

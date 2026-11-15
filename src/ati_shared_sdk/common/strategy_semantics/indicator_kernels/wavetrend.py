@@ -17,7 +17,7 @@ DEFINITION = IndicatorDefinition(
 
 
 def _compute(context, inputs, parameters):
-    return {"value": wavetrend_series(numeric_series(inputs["source"]), int(parameters["channelLength"]), int(parameters["averageLength"]))}
+    return {"value": wavetrend_series(numeric_series(inputs["source"]), int(parameters["channelLength"]), int(parameters["averageLength"]), state=context.replay_state)}
 
 
 KERNEL = CallableIndicatorKernel(
