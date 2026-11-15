@@ -107,6 +107,9 @@ async def test_observed_query_reads_real_arrow_without_calendar_and_closes(fault
     else:
         result=await query.observed_market_coverage([('MNQ','1m')],start=T,end=END)
         assert result['coverage'][0]['observedBars']==2
+        from ati_shared_sdk.common.canonical_json import canonical_hash
+        expected={'datasetKey':'MNQ|1m','window':result['coverage'][0]['window'],'references':[{'checksum':sha,'rowCount':2,'chunkStartTime':raw['references'][0]['metadata']['chunkStartTime'],'chunkEndTime':raw['references'][0]['metadata']['chunkEndTime']}]}
+        assert result['coverage'][0]['observationManifestHash']==canonical_hash(expected)
         assert result['coverage'][0]['coverageComplete'] is None
     query._close_reference_session.assert_awaited_once()
     assert query._open_reference_session.call_args.kwargs['require_complete_coverage'] is False

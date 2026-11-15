@@ -660,6 +660,15 @@ class StudioMarketDataQueryClient:
                         else:
                             accumulator.add_timestamps(batch)
                     row = accumulator.finalize()
+                    from ati_shared_sdk.common.canonical_json import canonical_hash
+                    physical = [{'checksum':ref['checksum'], 'rowCount':ref['rowCount'],
+                        'chunkStartTime':ref['metadata']['chunkStartTime'],
+                        'chunkEndTime':ref['metadata']['chunkEndTime']}
+                        for ref in manifest.get('references', []) if ref['datasetKey'] == key]
+                    row['observationManifestHash'] = canonical_hash({
+                        'datasetKey':key, 'window':row['window'],
+                        'references':sorted(physical, key=lambda ref:(ref['chunkStartTime'],ref['checksum'])),
+                    })
                     # Preserve available transport metadata from this SAME
                     # physical read. It is informational, never an admission
                     # requirement or a second catalog lookup.
