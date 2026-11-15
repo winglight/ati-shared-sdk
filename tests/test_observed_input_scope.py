@@ -135,3 +135,15 @@ def test_existing_v1_rth_contract_creation_read_and_filter_are_unchanged():
     assert filter_prepared_source_bars(c,m,data,symbol='SPY',timeframe='5m')==data[1:]
     m['sourceDatasetVersions']['SPY|5m']='changed'
     with pytest.raises(ValueError):filter_prepared_source_bars(c,m,data,symbol='SPY',timeframe='5m')
+
+def test_duplicate_manifest_declaration_is_not_an_exact_scope():
+    c=bind_input_session_contract(snapshot());m=manifest();m['datasets']*=2
+    with pytest.raises(ValueError,match='dataset scope'):bind_prepared_input_contract(c,m)
+
+def test_unconsumed_rth_rows_do_not_gain_a_completion_gate():
+    snap=snapshot('RTH');snap['inputSessionIntervals']={'CUSTOM|5m':[dict(startTime=(T+timedelta(hours=10,minutes=10)).isoformat(),endTime=(T+timedelta(hours=11)).isoformat())]}
+    c=bind_input_session_contract(snap);m=bind_prepared_input_contract(c,manifest());b=bars()
+    b[0]['is_closed']=False;b[0]['end']=END+timedelta(days=1)
+    assert filter_prepared_source_bars(c,m,b,symbol='CUSTOM',timeframe='5m')==b[1:]
+    b[1]['aggregationBoundary']=T+timedelta(hours=12)
+    with pytest.raises(ValueError,match='crosses explicit'):filter_prepared_source_bars(c,m,b,symbol='CUSTOM',timeframe='5m')

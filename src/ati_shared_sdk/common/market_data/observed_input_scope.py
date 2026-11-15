@@ -97,7 +97,8 @@ def bind(contract, manifest):
     keys=set(sources)
     if (not isinstance(manifest,Mapping) or set(manifest.get('datasetStartTimes') or {})!=keys
             or set(manifest.get('datasetEndTimes') or {})!=keys
-            or {f'{s}|{t}' for s,t in manifest.get('datasets',[])}!=keys):
+            or {f'{s}|{t}' for s,t in manifest.get('datasets',[])}!=keys
+            or len(manifest.get('datasets',[]))!=len(keys)):
         raise ValueError('input_scope_invalid: prepared dataset scope')
     qlo,qhi=instant(manifest.get('startTime')),instant(manifest.get('endTime'))
     if not min(s['lower'] for s in sources.values())<=qlo<qhi<=max(s['upper'] for s in sources.values()):
@@ -145,19 +146,22 @@ def filter_bars(contract, manifest, bars, *, symbol, timeframe):
             raise ValueError('input_scope_invalid: actual label outside scope or unordered')
         chunk=bisect_right(starts,stamp)-1
         if chunk<0 or stamp>chunks[chunk][1]:raise ValueError('input_scope_invalid: label outside physical references')
-        if any(row.get(k) is False for k in ('is_closed','isClosed','closed')):
-            raise ValueError('input_scope_invalid: unfinished actual bar')
-        for field in ('end','aggregationBoundary'):
-            if row.get(field) is not None and not stamp<instant(row[field])<=source['upper']:
-                raise ValueError('input_scope_invalid: actual completion outside source window')
         previous=stamp
+        interval=None
         if source['row']['mode']=='EXPLICIT_INTERVALS':
             interval=next(((a,b) for a,b in source['intervals'] if a<=stamp<b),None)
             if interval is None:continue
-            completed=row.get('end',row.get('aggregationBoundary'))
-            if completed is None:
+        # Nonselected RTH rows never reach features. Their physical origin and
+        # order are checked above, not promoted into a new completion gate.
+        if any(row.get(k) is False for k in ('is_closed','isClosed','closed')):
+            raise ValueError('input_scope_invalid: unfinished actual bar')
+        clocks=[instant(row[field]) for field in ('end','aggregationBoundary') if row.get(field) is not None]
+        if any(not stamp<closed<=source['upper'] for closed in clocks):
+            raise ValueError('input_scope_invalid: actual completion outside source window')
+        if interval is not None:
+            if not clocks:
                 raise ValueError('input_scope_invalid: actual RTH completion clock required')
-            if instant(completed)>interval[1]:
+            if max(clocks)>interval[1]:
                 raise ValueError('input_scope_invalid: actual bar crosses explicit session close')
         selected.append(row)
     return selected
