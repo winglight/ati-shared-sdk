@@ -49,7 +49,7 @@ def test_open_position_end_is_mtm_not_fabricated_realization():
     assert r['openCarry']['entryTime']==O.isoformat()
 
 @pytest.mark.parametrize('changes',[
-    {'authorizedReadStart':O+D}, {'scoreEndExclusive':O+5*D},
+    {'authorizedReadStart':O+3*D}, {'scoreEndExclusive':O+5*D},
     {'scoreStart':O-D},{'scope':'FINAL'}, {'scoreStart':O.replace(tzinfo=None)},
 ])
 def test_reject_unauthorized_or_ambiguous_windows(changes):
@@ -128,3 +128,10 @@ def test_certified_weekend_baseline_retains_friday_mark_and_monday_gap(monkeypat
     assert result['sourceSessionEvidence']['status']=='COMPLETE'
     clone=SourceScoreLedger.restore(ledger.snapshot(),c,calendar=packet,history_binding=h)
     assert clone.report()==result
+
+
+def test_history_origin_is_not_an_extra_score_window_admission_boundary():
+    original=contract().model_dump()
+    actual=SourceScoringContract.model_validate(original|{'authorizedReadStart':O+D})
+    assert actual.historyOrigin==O and actual.authorizedReadStart==O+D
+    assert actual.scoreStart==original['scoreStart'] and actual.scoreEndExclusive==original['scoreEndExclusive']

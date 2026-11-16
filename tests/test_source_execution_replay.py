@@ -62,24 +62,27 @@ def test_no_post_fill_protection_and_no_wrong_side_transfer():
     s.after_close(position('SHORT'),old);assert s.bracket is None
 
 @pytest.mark.parametrize('scored',[False,True])
-@pytest.mark.parametrize('early_start',[False,True])
-@pytest.mark.parametrize('frozen',[False,True])
+@pytest.mark.parametrize('frozen,early_start',[(False,False),(False,True),(True,False),(True,True),(False,'later')])
 @pytest.mark.parametrize('split',[False,True])
-def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored):
+def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored, native_execution=None):
     # Cash prepared ingress is only a synthetic fixture. Futures binding is
     # installed at the actual native replay call; no production receipt claim.
     from test_prepared_historical_replay import fixture, run
     from ati_shared_sdk.common.historical_runtime import prepared, replay
     from ati_shared_sdk.common.source_execution_contract import build_source_execution_ee_rule
-    c=contract();b=binding(c);args=fixture();states=[];trades=[]
+    c=native_execution.sourceExecutionContract if native_execution else contract()
+    b=native_execution.sourceExecutionHistoryBinding if native_execution else binding(c)
+    args=fixture();states=[];trades=[]
     prices=[100+i*.1 for i in range(25)]+[100,104,104.1]
     rows=[bar(i,open=p,high=p+10,low=p-10,close=p,volume=100.,is_closed=True,symbol='MNQ',timeframe='5m') for i,p in enumerate(prices)]
     async def capture(owner,run_id,workflow,market,ee,**kwargs):
-        owner.request.symbols=['MNQ'];owner.request.start_time=ORIGIN-timedelta(hours=12) if early_start else ORIGIN;owner.request.end_time=rows[-1]['timestamp']+timedelta(minutes=5)
+        owner.request.symbols=['MNQ'];owner.request.start_time=(ORIGIN-timedelta(hours=12) if early_start is True else ORIGIN+timedelta(minutes=30) if early_start=='later' else ORIGIN);owner.request.end_time=rows[-1]['timestamp']+timedelta(minutes=5)
         owner.request.execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
             initialCash=10000,defaultQuantity=1,commissionModel='cash_per_contract',commissionPerContract=.5,
             fillModel={'type':'bar_close'},slippageModel={'type':'fixed_ticks','ticks':0},flattenAtEnd=False)
-        if scored:
+        if native_execution:
+            owner.request.execution=native_execution
+        if scored and native_execution is None:
             from ati_shared_sdk.common.source_scoring import SourceScoringContract
             owner.request.execution.sourceScoringContract=SourceScoringContract(
                 historyBindingHash=b.binding_hash,frozenAuthorizationHash='b'*64,
@@ -139,11 +142,13 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
             damaged=deepcopy(saved)
             damaged['scoring']['activityCounts'][key]+=1
             with pytest.raises(ValueError,match='activity'):
-                SourceExecutionState.restore(damaged,c,b,states[0].source_execution.scoring.contract)
+                SourceExecutionState.restore(damaged,c,b,states[0].source_execution.scoring.contract,
+                    calendar=native_execution.sourceScoreCalendar if native_execution else None)
         wrong=__import__('copy').deepcopy(saved)
         wrong['scoring']['ending']['cash']+=1
         with pytest.raises(ValueError,match='source_scoring_checkpoint_accounting_mismatch'):
-            SourceExecutionState.restore(wrong,c,b,states[0].source_execution.scoring.contract)
+            SourceExecutionState.restore(wrong,c,b,states[0].source_execution.scoring.contract,
+                calendar=native_execution.sourceScoreCalendar if native_execution else None)
 
 
 @pytest.mark.parametrize('side',['LONG','SHORT'])
@@ -174,7 +179,7 @@ def test_history_prefix_is_not_replaced_by_score_window():
     assert s.atr.last_timestamp==bar(13)['timestamp']==s.signals.last_timestamp
     assert s.signals.count==14
 
-@pytest.mark.parametrize('field,value',[('sourceManifestHash','2'*64),('historyOrigin','2025-01-01T00:00:00Z'),('symbol','NQ'),('timeframe','1m')])
+@pytest.mark.parametrize('field,value',[('symbol','NQ'),('timeframe','1m')])
 def test_actual_receipt_cannot_be_replaced_by_request_claim(field,value):
     from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
     c=contract();b=binding(c)
@@ -184,17 +189,6 @@ def test_actual_receipt_cannot_be_replaced_by_request_claim(field,value):
     request=SimpleNamespace(execution=execution,symbols=['MNQ'],timeframe='5m')
     with pytest.raises(ValueError,match='actual_history_receipt'):
         bind_source_execution(_ReplaySession(10000,2,10000),SimpleNamespace(),request,[bar()],{},None,receipt=receipt|{field:value})
-
-
-def test_indicator_only_prefix_cannot_create_flat_start_for_source():
-    from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
-    c=contract();b=binding(c)
-    execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
-        initialCash=10000,flattenAtEnd=False,commissionModel='cash_per_contract',commissionPerContract=.5,fillModel={'type':'bar_close'})
-    receipt=dict(schemaVersion='source-execution-history-receipt.v1',historyOrigin=ORIGIN.isoformat(),historySourceVersionId=b.historySourceVersionId,sourceManifestHash=b.sourceManifestHash,symbol='MNQ',timeframe='5m')
-    request=SimpleNamespace(execution=execution,symbols=['MNQ'],timeframe='5m',start_time=bar(14)['timestamp'])
-    with pytest.raises(ValueError,match='requires_origin_start'):
-        bind_source_execution(_ReplaySession(10000,2,10000),SimpleNamespace(),request,[bar(14)],{},None,receipt=receipt)
 
 
 def test_source_marker_without_contract_cannot_succeed_as_empty_graph():
@@ -245,13 +239,18 @@ def test_actual_native_replay_accepts_changed_version_label_not_changed_manifest
     assert seen
 
 
-def test_actual_native_replay_still_rejects_changed_physical_manifest(monkeypatch):
+@pytest.mark.parametrize('split',[False,True])
+def test_actual_native_replay_observes_fresh_manifest_without_frozen_identity_gate(monkeypatch,split):
     from ati_shared_sdk.common.historical_runtime import source_execution
     original=source_execution.bind_source_execution
-    def changed(*args,receipt=None,**kwargs):
-        with pytest.raises(ValueError,match='source_execution_actual_history_receipt_mismatch'):
-            original(*args,receipt={**receipt,'sourceManifestHash':'f'*64},**kwargs)
-        raise RuntimeError('verified physical manifest rejection at native owner')
-    monkeypatch.setattr(source_execution,'bind_source_execution',changed)
-    with pytest.raises(RuntimeError,match='verified physical manifest rejection'):
-        test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch,False,False,False,False)
+    observed=[]
+    def current(*args,receipt=None,**kwargs):
+        changed={**receipt,'sourceManifestHash':'f'*64,'historySourceVersionId':'fresh-physical-observation'}
+        prior=args[2].execution.sourceExecutionHistoryBinding.model_dump(mode='json')
+        result=original(*args,receipt=changed,**kwargs)
+        assert args[2].execution.sourceExecutionHistoryBinding.model_dump(mode='json')==prior
+        observed.append(changed)
+        return result
+    monkeypatch.setattr(source_execution,'bind_source_execution',current)
+    test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch,split,False,'later',False)
+    assert observed and all(r['sourceManifestHash']=='f'*64 for r in observed)

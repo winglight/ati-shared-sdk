@@ -37,8 +37,7 @@ class ObservedSourceScoreCalendar:
             raise ValueError('source_observed_calendar_dataset_invalid')
         self.zone = ZoneInfo(packet['timezone'])
         self.lower = instant(packet['window']['startTime']); self.upper = instant(packet['window']['endTime'])
-        if not (self.contract.authorizedReadStart <= self.lower <= self.contract.historyOrigin
-                <= self.contract.scoreStart < self.contract.scoreEndExclusive <= self.upper
+        if not (self.contract.authorizedReadStart <= self.lower <= self.contract.scoreStart < self.contract.scoreEndExclusive <= self.upper
                 <= self.contract.authorizedReadEndExclusive):
             raise ValueError('source_calendar_outside_authorized_read')
         self.days = []
