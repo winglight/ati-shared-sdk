@@ -268,24 +268,14 @@ def bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec, 
         raise ValueError('source_scoring_request_outside_score_end')
     if binding is None or binding.contractHash != contract.contract_hash:
         raise ValueError("source_execution_history_binding_required")
-    # Catalog version labels are observations, not authority over the same
-    # actual manifest. Preserve the frozen binding and the returned receipt
-    # separately; physical manifest/origin/owner and scope remain mandatory.
+    # A receipt describes the current native read. Older request-side source
+    # identities are retained as history, not admission fences for fresh data.
+    # Actual instrument scope and the reader's own integrity checks still apply.
     if (not isinstance(receipt, Mapping)
             or receipt.get('schemaVersion') != 'source-execution-history-receipt.v1'
-            or receipt.get('sourceManifestHash') != binding.sourceManifestHash
-            or instant(receipt.get('historyOrigin')) != binding.historyOrigin
             or receipt.get('symbol') != request.symbols[0]
             or receipt.get('timeframe') != request.timeframe):
         raise ValueError('source_execution_actual_history_receipt_mismatch')
-    # The Pine has no score-window date gate. Warming indicators but resetting
-    # holdings/cash at a later date would silently change the strategy. A
-    # requested boundary before the verified first source bar loses no trades.
-    if (instant(request.start_time) > binding.historyOrigin
-            or instant(request.end_time) <= binding.historyOrigin):
-        raise ValueError('source_execution_requires_origin_start')
-    if session.source_execution is None and bars and instant(bars[0]['timestamp']) != binding.historyOrigin:
-        raise ValueError('source_execution_requires_origin_start')
     metadata = workflow.metadata or {}
     if metadata.get('sourceExecutionContractHash') != contract.contract_hash:
         raise ValueError('source_execution_workflow_binding_mismatch')

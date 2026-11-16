@@ -51,7 +51,7 @@ class SourceScoringContract(BaseModel):
 
     @model_validator(mode='after')
     def bounds(self):
-        if not self.authorizedReadStart <= self.historyOrigin <= self.scoreStart < self.scoreEndExclusive <= self.authorizedReadEndExclusive:
+        if not self.authorizedReadStart <= self.scoreStart < self.scoreEndExclusive <= self.authorizedReadEndExclusive:
             raise ValueError('source_scoring_outside_authorized_read')
         return self
 

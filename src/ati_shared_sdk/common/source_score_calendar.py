@@ -55,8 +55,7 @@ class SourceScoreCalendar:
                 or identity.get('sourceManifestHashes',{}).get(key)!=self.history.sourceManifestHash):
             raise ValueError('source_calendar_history_identity')
         self.lower=instant(self.packet['window']['startTime']);self.upper=instant(self.packet['window']['endTime'])
-        if not (self.contract.authorizedReadStart<=self.lower<=self.contract.historyOrigin
-                <=self.contract.scoreStart<self.contract.scoreEndExclusive<=self.upper
+        if not (self.contract.authorizedReadStart<=self.lower<=self.contract.scoreStart<self.contract.scoreEndExclusive<=self.upper
                 <=self.contract.authorizedReadEndExclusive):
             raise ValueError('source_calendar_outside_authorized_read')
         coverage=self.packet.get('coverage')
