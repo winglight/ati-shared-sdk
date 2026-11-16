@@ -109,70 +109,20 @@ async def _bound_source(client, symbol, timeframe, binding, sources):
 
 
 async def registered_source_start_limits(client, request, datasets, source_bindings, *, sources):
-    """Bound optional acquisition hints; actual compiled warmup remains strict."""
-    if (not ordinary_bound_read(request) or not source_bindings
-            or not callable(getattr(client, 'source_bindings_catalog', None))):
-        return {}
-    result = {}
-    for symbol, timeframe in datasets:
-        binding = source_bindings.get(f'{symbol}|{timeframe}')
-        if not binding:
-            continue
-        source = await _bound_source(client, symbol, timeframe, binding, sources)
-        lower, upper = instant(source['start']), instant(source['endExclusive'])
-        if source.get('assetClass') in {'stock', 'etf'} and lower <= request.start_time < upper:
-            result[(symbol, timeframe)] = lower
-    return result
+    """Catalog bounds are annotations, never a limit on actual acquisition.
+
+    Keep the callable for existing preparation callers. The real query/reader
+    owns available bars and compiled-history validation; an absent registration
+    cannot justify clipping a requested prefix or rejecting readable data.
+    """
+    return {}
 
 
 async def registered_empty_tail_plan(client, request, datasets, starts, ends, source_bindings, *, sources=None):
-    execution = getattr(request, 'execution', None)
-    context = getattr(request, 'worker_context', None) or {}
-    from ati_shared_sdk.common.market_data.preparation import request_uses_no_overnight_risk
-    risk_calendar = request_uses_no_overnight_risk(request)
-    ordinary = ordinary_bound_read(request)
-    selected = getattr(execution, 'marketSession', None)
-    rth = selected == 'RTH' and (context.get('__cloudStudyOperationId__') or ordinary and risk_calendar)
-    sip = ordinary and not risk_calendar and selected in {None, 'ETH'}
-    if (not source_bindings or not callable(getattr(client, 'source_bindings_catalog', None))
-            or getattr(execution, 'flatten_at_end', None) is not True or not (rth or sip)):
-        return {}
-    sources = {} if sources is None else sources
-    result = {}
-    for symbol, timeframe in datasets:
-        key = f'{symbol}|{timeframe}'
-        binding = source_bindings.get(key)
-        if not binding:
-            raise ValueError('registered_empty_tail_unbound_input')
-        source = await _bound_source(client, symbol, timeframe, binding, sources)
-        read_start, read_end = starts.get((symbol,timeframe),request.start_time), ends.get((symbol,timeframe),request.end_time)
-        if read_end <= instant(source['endExclusive']):
-            # No suffix lies outside this exact registered source. Its native
-            # query still enforces the full window, file bytes and coverage;
-            # an equity-only empty-tail proof must not reject in-bounds futures.
-            continue
-        if source.get('assetClass') not in {'stock', 'etf'}:
-            raise ValueError('registered_empty_tail_source_identity_mismatch')
-        if rth:
-            proof = prove_empty_tail(source, dataset_key=key, logical_start=request.start_time,
-                logical_end=request.end_time, read_start=read_start, read_end=read_end)
-        else:
-            lower, upper = instant(source['start']), instant(source['endExclusive'])
-            if read_end <= upper:
-                continue
-            if not lower <= read_start <= request.start_time < request.end_time or read_end != request.end_time:
-                raise ValueError('registered_empty_tail_uncovered_warmup_or_dependency')
-            from ati_shared_sdk.common.market_data.alpaca_source_clock import required_source_sessions
-            required, clock = required_source_sessions(source, request.start_time, request.end_time, read_start)
-            if not required or any(row['sessionClose'] > request.end_time for row in required):
-                raise ValueError('registered_empty_tail_partial_or_empty_session')
-            last = max(row['sessionClose'] for row in required)
-            if not read_start < last <= upper < request.end_time:
-                raise ValueError('registered_empty_tail_missing_required_session')
-            proof = RegisteredEmptyTail(key, source['sourceVersionId'], lower.isoformat(), upper.isoformat(),
-                request.start_time.isoformat(), request.end_time.isoformat(), read_start.isoformat(),
-                upper.isoformat(), last.isoformat(), tuple(row['date'] for row in required),
-                schema_version='registered-source-clock-tail.v1', source_clock=clock)
-        if proof is not None:
-            result[(symbol,timeframe)] = proof
-    return result
+    """Read the original physical window instead of inferring empty catalog tails.
+
+    Old proof decoding remains available above for historical records. New
+    acquisition must not omit bytes because registration or a calendar says
+    that an interval should be empty.
+    """
+    return {}

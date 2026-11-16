@@ -268,9 +268,11 @@ def bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec, 
         raise ValueError('source_scoring_request_outside_score_end')
     if binding is None or binding.contractHash != contract.contract_hash:
         raise ValueError("source_execution_history_binding_required")
+    # Catalog version labels are observations, not authority over the same
+    # actual manifest. Preserve the frozen binding and the returned receipt
+    # separately; physical manifest/origin/owner and scope remain mandatory.
     if (not isinstance(receipt, Mapping)
             or receipt.get('schemaVersion') != 'source-execution-history-receipt.v1'
-            or receipt.get('historySourceVersionId') != binding.historySourceVersionId
             or receipt.get('sourceManifestHash') != binding.sourceManifestHash
             or instant(receipt.get('historyOrigin')) != binding.historyOrigin
             or receipt.get('symbol') != request.symbols[0]
@@ -335,4 +337,5 @@ def bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec, 
                 or accounting['entryPrice'] != (session.position.entry_price if session.position else None)):
             raise ValueError('source_execution_accounting_position_mismatch')
     return session.source_execution
+
 
