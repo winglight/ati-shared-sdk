@@ -907,6 +907,9 @@ def validate_node_config_template(node_type: str, config: Mapping[str, Any]) -> 
         compile_signal_rule_engine_config(config, available_features=set())
         return
     if node_type == "risk.trend_guardrails":
+        from ati_shared_sdk.common.risk_semantics import market_regime_filter_enabled
+
+        market_regime_filter_enabled(config)
         if not isinstance(config.get("requireMtfAlignment"), bool):
             raise ValueError("risk.trend_guardrails config.requireMtfAlignment must be boolean.")
         if float(config.get("allowThreshold", 0)) <= float(config.get("degradeThreshold", 0)):

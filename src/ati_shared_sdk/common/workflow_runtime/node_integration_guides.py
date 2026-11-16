@@ -215,6 +215,7 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
             "传递一组高周期确认特征；主周期交易信号上下文由 decision 输入负责。"
         ),
         "upstreamSteps": [
+            "marketRegimeFilter.enabled=false disables this node's higher-timeframe entry-alignment check; omission/true preserves requireMtfAlignment. It does not bypass ADX, location, execution checks or exits, or synthesize a market-regime classifier.",
             "Connect the strategy decision output to decision using the full decision envelope ($).",
             "Connect genuinely different higher-timeframe feature_set producers to the same multi-connection features input.",
             "Use this generic scorer only when every connected feature set exposes its canonical trend vocabulary (trend, trendBias, bias, direction, or the documented generic HMA/EMA fields). A custom indicator pack or market-regime classifier is not automatically compatible merely because it is a feature_set.",
@@ -223,6 +224,7 @@ NODE_INTEGRATION_GUIDES: dict[str, dict[str, Any]] = {
             "Inputs are graph edges. They are not fields under config and are not restored by a config template.",
         ],
         "upstreamStepsZh": [
+            "marketRegimeFilter.enabled=false 仅关闭本节点的高周期入场趋势确认；省略或 true 保持 requireMtfAlignment。它不绕过 ADX、位置、执行检查或退出，也不自动创建市场状态分类器。",
             "将策略决策输出通过完整 decision envelope（$）连接到 decision。",
             "需要多周期确认时，将确实不同的高周期 feature_set 输出也连接到同一个可多连 features 输入。",
             "只有每个输入特征集都提供该通用评分器支持的标准趋势字段时才使用本节点；自定义指标包或市场状态分类器并不会仅因类型是 feature_set 就自动兼容。",
