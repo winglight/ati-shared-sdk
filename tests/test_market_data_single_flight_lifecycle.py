@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -10,6 +11,16 @@ import pytest
 
 from ati_shared_sdk.common.market_data.preparation import HistoricalMarketDataPipeline
 from ati_shared_sdk.common.market_data.preparation_progress import preparation_observer
+from ati_shared_sdk.common.market_data.references import decode_reference_locator
+
+
+def empty_manifest(datasets, start, end):
+    """An explicitly synthetic reference to an empty prepared test payload."""
+    return {'startTime': start.isoformat(), 'endTime': end.isoformat(),
+            'endExclusive': True, 'references': [
+                {'datasetKey': f'{symbol}|{timeframe}', 'redisKey': f'fixture:empty:{symbol}:{timeframe}',
+                 'checksum': hashlib.sha256(b'[]').hexdigest(), 'rowCount': 0}
+                for symbol, timeframe in datasets]}
 
 
 class QueryClient:
@@ -25,11 +36,18 @@ class QueryClient:
         await self.release.wait()
         if self.failure:
             raise ValueError("private source failure")
-        return {"references": []}
+        return empty_manifest(datasets, kwargs['start'], kwargs['end'])
+
+
+class EmptyPreparedReader:
+    """The query fixture publishes no references and therefore no timestamps."""
+
+    async def iter_timestamp_batches(self, locator, **kwargs):
+        yield []
 
 
 def pipeline_for(client):
-    return HistoricalMarketDataPipeline(query_client=client, cache_reader=SimpleNamespace())
+    return HistoricalMarketDataPipeline(query_client=client, cache_reader=EmptyPreparedReader())
 
 
 async def prepare(pipeline, owner, *, snapshots=None, start=None, symbol="MNQ"):
@@ -75,6 +93,10 @@ async def test_ten_waiters_share_one_preparation_and_keep_distinct_run_bindings(
     results = await asyncio.gather(*waiters)
     assert len(set(results)) == 1
     assert results[0].startswith("studio-md-ref:v1:")
+    coverage = decode_reference_locator(results[0])['nativeObservedBarCoverage']
+    assert len(coverage) == 1 and coverage[0]['observedBars'] == 0
+    assert coverage[0]['firstBarTime'] is coverage[0]['lastBarTime'] is None
+    assert coverage[0]['coverageComplete'] is None
     assert not pipeline._active_preparations
 
 
@@ -134,7 +156,7 @@ async def test_one_blocked_failing_key_does_not_block_other_key():
     class IndependentClient(QueryClient):
         async def prepare_references(self, datasets, **kwargs):
             if datasets == [("SPY", "1m")]:
-                return {"references": []}
+                return empty_manifest(datasets, kwargs['start'], kwargs['end'])
             return await super().prepare_references(datasets, **kwargs)
 
     client = IndependentClient()

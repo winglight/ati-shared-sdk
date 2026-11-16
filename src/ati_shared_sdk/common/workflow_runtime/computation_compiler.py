@@ -176,9 +176,9 @@ class ComputationCompiler:
         for requirement in cumulative_history.values():
             required_history = required_history.union(requirement)
         if self._indicator_registry is INDICATOR_REGISTRY:
-            from .feature_config_registry import get_computation_catalog
+            from .feature_config_registry import get_execution_computation_catalog
 
-            catalog_fingerprint = str(get_computation_catalog()["fingerprint"])
+            catalog_fingerprint = str(get_execution_computation_catalog()["fingerprint"])
         else:
             catalog_fingerprint = hashlib.sha256(
                 json.dumps(

@@ -70,9 +70,11 @@ def test_checkpoint_parameter_or_partition_tamper_rejected(kernel):
     with pytest.raises(ValueError):run(kernel,rows()[3:],state)
 
 
-def test_registered_catalog_and_actual_computation_replay():
+@pytest.mark.parametrize('node_type,version', [('feature.indicator_pack','indicator_pack.v3'),
+                                              ('feature.computation_transform','computation_transform.v1')])
+def test_registered_catalog_and_actual_computation_replay(node_type,version):
     items={x['name']:x for x in get_computation_catalog()['items']}
-    cfg={'version':'indicator_pack.v3','computations':[deepcopy(items[k]['defaultInstance']) for k in ('pine_atr','obv')]}
+    cfg={'version':version,'computations':[deepcopy(items[k]['defaultInstancesByNodeType'][node_type]) for k in ('pine_atr','obv')]}
     cfg['computations'][0]['parameters']['length']=3
     assert all(items[k]['requiresFixedOrigin'] is True for k in ('pine_atr','obv'))
     plan=ComputationCompiler().compile(cfg);assert supports_computation_replay(plan)
