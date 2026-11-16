@@ -69,6 +69,7 @@ class NativeOpenBrokerEvidence(EvidenceModel):
             'NATIVE_OPEN_ORDER_MISMATCH', 'The exact native OPEN request must cover the confirmed plan and adverse limit.')
         expected = execution_legs(spec.legs, 'OPEN')
         bindings = {b.leg_id: b for b in spec.bindings}
+        economic_hashes = {leg.leg_id: digest(leg.contract.model_dump(mode='json')) for leg in spec.legs}
         require(len(native.legs) == len(expected), 'NATIVE_OPEN_ORDER_MISMATCH', 'Native OPEN changed the economic vector.')
         for observed, leg in zip(native.legs, expected):
             binding = bindings[leg.leg_id]
@@ -81,7 +82,10 @@ class NativeOpenBrokerEvidence(EvidenceModel):
                 and observed.binding.broker_contract_id == binding.provider_contract_id
                 and observed.binding.local_symbol == binding.local_symbol
                 and observed.binding.exchange == binding.exchange
-                and observed.binding.metadata_version == binding.metadata_hash
+                # metadata_hash pins the economic contract; metadata_version is
+                # the broker's independent ContractDetails revision. The latter
+                # remains covered by the exact native request/cost hash below.
+                and binding.metadata_hash == economic_hashes[leg.leg_id]
                 and utc_datetime(observed.binding.qualified_at) <= at
                 and utc_datetime(binding.qualified_at) <= at,
                 'NATIVE_OPEN_ORDER_MISMATCH', 'Native OPEN must preserve actual qualified contracts, directions and ratios.')
