@@ -743,6 +743,10 @@ def completed_partial_reduction(details,receipt,released,*,now):
 
 
 class OptionProtectionClient(OptionServiceHttpClient):
+    async def copilot_assessment(self, request, *, event_type='ORDER_INTENT', event_key=None, order_ids=(), event_data=None):
+        return await self._response('/internal/options/v1/reservations/copilot-assessment',request.context,
+            {'request':request.model_dump(mode='json'),'eventType':event_type,'eventKey':event_key,'orderIds':list(order_ids),'eventData':event_data or {}},timeout=55)
+
     async def track_confirmed_open(self, request) -> ProtectionDetails:
         from .confirmed_open import ConfirmedOptionOpen
         request = ConfirmedOptionOpen.model_validate(request.model_dump(mode="json"))

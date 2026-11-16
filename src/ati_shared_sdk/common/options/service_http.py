@@ -44,15 +44,15 @@ class OptionServiceHttpClient:
             raise OptionDomainError(self.error_prefix + "_TRANSPORT_UNAVAILABLE", "Service discovery is unavailable.", status=503) from exc
         return str(url).rstrip("/") + path
 
-    async def _response(self, path, target, body=None, *, expected_status=200, query_params=None):
+    async def _response(self, path, target, body=None, *, expected_status=200, query_params=None, timeout=None):
         path = await self._path(path)
         headers = {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"}
         try:
             if body is not None:
-                response = await self._client.post(path, content=canonical_bytes(body), headers=headers, timeout=self._timeout, follow_redirects=False)
+                response = await self._client.post(path, content=canonical_bytes(body), headers=headers, timeout=self._timeout if timeout is None else timeout, follow_redirects=False)
             else:
                 params = {**(query_params or {}), **target.model_dump(mode="json"), "execution_target": account_key(target)}
-                response = await self._client.get(path, params=params, headers=headers, timeout=self._timeout, follow_redirects=False)
+                response = await self._client.get(path, params=params, headers=headers, timeout=self._timeout if timeout is None else timeout, follow_redirects=False)
         except httpx.TransportError as exc:
             raise OptionDomainError(self.error_prefix + "_TRANSPORT_UNAVAILABLE", "Service control response is unavailable.", status=503) from exc
         try:

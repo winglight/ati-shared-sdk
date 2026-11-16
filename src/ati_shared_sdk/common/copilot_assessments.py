@@ -9,11 +9,14 @@ import asyncio
 from contextlib import suppress
 import hashlib
 import json
+import logging
 import time
 from typing import Literal
 from uuid import uuid4
 from pydantic import BaseModel,ConfigDict,Field,field_validator
 from ati_shared_sdk.database import BaseRepository
+
+LOGGER=logging.getLogger(__name__)
 
 
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)
@@ -66,6 +69,7 @@ class AssessmentRepository(BaseRepository):
     async def ensure_schema(self):
         for sql in SCHEMA:await self.execute(sql)
         await self.execute('ALTER TABLE native_copilot_subjects ADD COLUMN IF NOT EXISTS source_binding_json TEXT')
+        await self.execute('ALTER TABLE copilot_assessments ADD COLUMN IF NOT EXISTS policy_mode VARCHAR(16)')
 
     async def policy(self):
         row=await self.fetch_one('SELECT config_value FROM config WHERE config_key=?',(self.POLICY_KEY,))
@@ -126,9 +130,21 @@ class AssessmentRepository(BaseRepository):
 
     async def claim(self,subject,policy,owner,binding):
         identity=uuid4().hex
-        changed=await self.execute("INSERT IGNORE INTO copilot_assessments(id,event_id,subject_version,policy_revision,owner,binding_json,state,created_at) VALUES (?,?,?,?,?,?,'RUNNING',?)",
-            (identity,subject['event_id'],subject['subject_version'],policy.revision,owner,canonical(binding),time.time()))
+        changed=await self.execute("INSERT IGNORE INTO copilot_assessments(id,event_id,subject_version,policy_revision,owner,binding_json,state,created_at,policy_mode) VALUES (?,?,?,?,?,?,'RUNNING',?,?)",
+            (identity,subject['event_id'],subject['subject_version'],policy.revision,owner,canonical(binding),time.time(),policy.mode))
         return await self.assessment(subject['event_id'],subject['subject_version'],policy.revision),changed.rowcount==1
+
+
+    async def order_results(self,order_id,command_id=None):
+        rows=await self.fetch_all("""SELECT s.event_id,s.event_type,s.subject_id,s.notice_code,s.created_at,
+            a.id,a.policy_revision,a.policy_mode,a.state,a.result,a.result_json,a.provider_revision
+            FROM native_copilot_subjects s LEFT JOIN copilot_assessments a ON a.event_id=s.event_id
+            WHERE (s.subject_id=? OR JSON_UNQUOTE(JSON_EXTRACT(s.payload_json,'$.orderId'))=? OR JSON_UNQUOTE(JSON_EXTRACT(s.payload_json,'$.orderReference'))=?)
+            ORDER BY s.created_at DESC,a.created_at DESC LIMIT 50""",(command_id or '',str(order_id),command_id or ''))
+        return [dict(eventId=row['event_id'],eventType=row['event_type'],subjectId=row['subject_id'],
+            assessmentId=row.get('id'),mode=row.get('policy_mode'),policyRevision=row.get('policy_revision'),
+            state=row.get('state') or 'NOT_EVALUATED',noticeCode=row.get('notice_code'),createdAt=row['created_at'],
+            result=json.loads(row['result_json']) if row.get('result_json') else None,executionAuthority=False) for row in rows]
 
 
 class NativeAssessmentGate:
@@ -144,7 +160,7 @@ class NativeAssessmentGate:
         policy=await self.repository.policy()
         return asset in policy.assets and (policy.mode=='REQUIRED' if required else policy.mode!='OFF')
 
-    async def admit(self,asset,subject_id,payload,*,reducing=False,event_type='ORDER_INTENT'):
+    async def admit(self,asset,subject_id,payload,*,reducing=False,event_type='ORDER_INTENT',defer_advisory=False):
         if reducing:return None
         if asset not in {'STOCK','FUTURE','OPTIONS','CRYPTO'}:raise AssessmentError('COPILOT_ASSESSMENT_ASSET_INVALID')
         policy=await self.repository.policy()
@@ -159,6 +175,8 @@ class NativeAssessmentGate:
             if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':return None
             raise AssessmentError('COPILOT_ASSESSMENT_STORAGE_UNAVAILABLE') from None
         if policy.mode=='REQUIRED' and event_type=='ORDER_INTENT':self._material(subject,payload)
+        LOGGER.info('copilot.assessment.requested',extra={'copilot.event_id':subject['event_id'],'copilot.subject_id':subject_id,'copilot.mode':policy.mode,'copilot.event_type':event_type})
+        if policy.mode=='ADVISORY' and defer_advisory and event_type=='ORDER_INTENT':return None
         if policy.mode=='ADVISORY' or event_type!='ORDER_INTENT':
             if len(self.tasks)>=16:
                 await self.repository.notice(subject['event_id'],'COPILOT_ASSESSMENT_BACKPRESSURE');return None
