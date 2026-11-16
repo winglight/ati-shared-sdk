@@ -14,12 +14,20 @@ import time
 from typing import Mapping
 
 from ati_shared_sdk.common.execution_feedback import execution_feedback_workflow_hash
+from ati_shared_sdk.common.order_lifecycle import assert_terminal_exit_open_available
 from ati_shared_sdk.common.prop_evaluation import (
     historical_account_limit_fill,
     historical_position_equity_observation,
 )
 from .entry_capacity import EntryCapacityLedger, EntryCapacityScope
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
+
+
+def _assert_terminal_exit_opens(book):
+    # Validate every lot before settling any of them at a report boundary.
+    for lot in book.lots.values():
+        if lot.position is not None:
+            assert_terminal_exit_open_available(lot.pending_exit_order)
 
 
 def _digest(value):
@@ -752,6 +760,7 @@ async def replay_portfolio_batch(
             and state.session_equity is not None
             and state.session_equity.is_final_session_close(bar)
         ):
+            _assert_terminal_exit_opens(book)
             for position in book.open_positions:
                 policies.session_policy.assert_complete(
                     request.execution,
@@ -805,6 +814,7 @@ async def replay_portfolio_batch(
         book.assert_invariants()
     terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
     if final_chunk:
+        _assert_terminal_exit_opens(book)
         for position in book.open_positions:
             policies.session_policy.assert_complete(
                 request.execution,

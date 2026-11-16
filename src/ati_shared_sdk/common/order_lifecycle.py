@@ -98,6 +98,17 @@ def _exact_next_open_epoch(signal: Mapping[str, Any], created_at: Any) -> float 
     return epoch if mode == 'exact_next_open.v1' else None
 
 
+def assert_terminal_exit_open_available(pending) -> None:
+    """A report boundary cannot replace an unresolved contracted exit quote."""
+    if pending is None or pending.state not in {'PENDING_ORDER', 'PARTIALLY_FILLED'}:
+        return
+    mode, expected = _next_open_clock(pending.signal, pending.created_at)
+    if mode == 'exact_next_open.v1':
+        raise NextOpenExecutionError('exact_next_bar_open_exit_unavailable',
+            symbol=pending.symbol, expectedOpenEpoch=expected,
+            signalCreatedAt=pending.created_at, orderId=pending.order_id)
+
+
 def _observed_open_price(bar):
     value = bar.get('open')
     if type(value) not in (int, float) or not math.isfinite(value):
