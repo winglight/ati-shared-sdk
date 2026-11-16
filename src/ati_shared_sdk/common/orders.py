@@ -37,6 +37,7 @@ class OrderSource(str, Enum):
 
     MANUAL = "manual"
     AGENT = "agent"
+    COPILOT = "copilot"
     STRATEGY = "strategy"
     RISK = "risk"
     SYSTEM = "system"

@@ -101,7 +101,7 @@ class OrderIntent(RuntimeEnvelope):
     quantity: float = Field(..., gt=0.0)
     order_type: Literal["market", "limit", "stop", "stop_limit"] = Field(alias="orderType")
     ts: str
-    source: Literal["strategy", "risk", "manual", "studio", "agent"]
+    source: Literal["strategy", "risk", "manual", "studio", "agent", "copilot"]
     limit_price: float | None = Field(default=None, alias="limitPrice")
     stop_price: float | None = Field(default=None, alias="stopPrice")
     local_symbol: str | None = Field(default=None, alias="localSymbol")
