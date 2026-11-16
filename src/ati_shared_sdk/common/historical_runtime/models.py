@@ -6,6 +6,8 @@ fill modes, fee configuration, validation or legacy holding-limit migration.
 """
 from __future__ import annotations
 
+from ati_shared_sdk.common.source_execution_fees import SourceExecutionFeeOverride
+
 import math
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
@@ -57,6 +59,7 @@ from ati_shared_sdk.common.source_selection_binding import SourceSelectionBindin
 
 class StudioBacktestExecutionConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
+    sourceExecutionFeeOverride: SourceExecutionFeeOverride | None = None
     sourceExecutionContract: SourceExecutionContract | None = None
     sourceExecutionHistoryBinding: SourceExecutionHistoryBinding | None = None
     sourceScoringContract: SourceScoringContract | None = None
@@ -74,7 +77,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("sourceExecutionContract", "sourceExecutionHistoryBinding", "sourceScoringContract", "sourceSelectionBinding", "strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
+        for key in ("sourceExecutionFeeOverride", "sourceExecutionContract", "sourceExecutionHistoryBinding", "sourceScoringContract", "sourceSelectionBinding", "strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -116,7 +119,7 @@ class StudioBacktestExecutionConfig(BaseModel):
         if self.sourceExecutionContract is not None:
             from .source_execution import require_execution
             require_execution(self)
-        elif self.sourceExecutionHistoryBinding is not None or self.sourceScoringContract is not None or self.sourceSelectionBinding is not None:
+        elif self.sourceExecutionFeeOverride is not None or self.sourceExecutionHistoryBinding is not None or self.sourceScoringContract is not None or self.sourceSelectionBinding is not None:
             raise ValueError("source_execution_history_without_contract")
         if self.strategySessionEntryLimit is not None:
             if self.fill_model.type != "next_bar_open" or self.entryCapacitySpec is not None:
@@ -158,5 +161,6 @@ class StudioBacktestExecutionConfig(BaseModel):
 HistoricalSlippageModel = StudioBacktestSlippageModel
 HistoricalFillModel = StudioBacktestFillModel
 HistoricalExecutionConfig = StudioBacktestExecutionConfig
+
 
 

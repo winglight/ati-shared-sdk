@@ -1441,7 +1441,7 @@ async def replay_history_batch(
                 account_risk_bar = filled_risk_bar
         if source_execution is not None:
             if position is not None and not position.entry_order.get('sourceEntryCommissionPaid'):
-                fee = source_execution.contract.commissionPerContract * position.quantity
+                fee = source_execution.fee_per_side * position.quantity
                 cash -= fee
                 position.entry_order['sourceEntryCommissionPaid'] = fee
             source_execution.after_close(position, source_projected)
@@ -1458,6 +1458,7 @@ async def replay_history_batch(
             )
         if source_execution is not None:
             state.source_execution_accounting = {
+                **({'sourceFeeOverrideHash':source_execution.fee_override.override_hash} if source_execution.fee_override is not None else {}),
                 'schemaVersion':'source-execution-accounting.v1',
                 'contractHash':source_execution.contract.contract_hash,
                 'bindingHash':source_execution.binding.binding_hash,
@@ -1681,6 +1682,7 @@ async def replay_history_batch(
         state.source_scoring_checkpoint=source_execution.scoring.snapshot()
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)
     return session
+
 
 
 

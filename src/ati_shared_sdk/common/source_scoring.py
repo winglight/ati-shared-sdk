@@ -11,9 +11,10 @@ from datetime import datetime, UTC
 import hashlib
 import json
 import math
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer
 
 
 def instant(value):
@@ -32,6 +33,7 @@ def finite(value):
 class SourceScoringContract(BaseModel):
     model_config=ConfigDict(extra='forbid',frozen=True,strict=True,revalidate_instances='always')
     schemaVersion: Literal['source-prefix-scoring.v1']='source-prefix-scoring.v1'
+    sourceFeeOverrideHash: str | None=Field(default=None,pattern=r'^[0-9a-f]{64}$')
     historyBindingHash: str=Field(pattern=r'^[0-9a-f]{64}$')
     frozenAuthorizationHash: str=Field(pattern=r'^[0-9a-f]{64}$')
     scope: Literal['DEVELOPMENT']='DEVELOPMENT'
@@ -53,6 +55,13 @@ class SourceScoringContract(BaseModel):
             raise ValueError('source_scoring_outside_authorized_read')
         return self
 
+    @model_serializer(mode='wrap')
+    def preserve_legacy_fee_absence(self, handler):
+        result = handler(self)
+        if self.sourceFeeOverrideHash is None:
+            result.pop('sourceFeeOverrideHash', None)
+        return result
+
     @property
     def contract_hash(self):
         return hashlib.sha256(json.dumps(self.model_dump(mode='json'),sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
@@ -67,8 +76,19 @@ class SourceScoreLedger:
     Thus the carried position's overnight gap to the score opening is excluded,
     while all economic changes from that opening onward are included.
     """
-    def __init__(self,contract,*,calendar=None,history_binding=None):
+    def __init__(self,contract,*,calendar=None,history_binding=None,fee_override=None):
         self.contract=SourceScoringContract.model_validate(contract)
+        self.fee_per_side = 0.5
+        if fee_override is None:
+            if self.contract.sourceFeeOverrideHash is not None:
+                raise ValueError('source_scoring_fee_override_required')
+        else:
+            from ati_shared_sdk.common.source_execution_fees import (
+                SourceExecutionFeeOverride, fee_override_per_side)
+            override = SourceExecutionFeeOverride.model_validate(fee_override)
+            self.fee_per_side = fee_override_per_side(override)
+            if self.contract.sourceFeeOverrideHash != override.override_hash:
+                raise ValueError('source_scoring_fee_override_mismatch')
         self.calendar=None
         if self.contract.sourceCalendarHash is not None:
             from ati_shared_sdk.common.source_score_calendar import SourceScoreCalendar
@@ -119,6 +139,8 @@ class SourceScoreLedger:
                     raise ValueError('source_scoring_position_invalid')
                 unrealized=(1 if position.side=='LONG' else -1)*quantity*point_value*(mark-entry)
                 fee=finite(position.entry_order['sourceEntryCommissionPaid'])
+                if not math.isclose(fee,self.fee_per_side,rel_tol=0,abs_tol=1e-8):
+                    raise ValueError('source_scoring_carry_fee_mismatch')
                 equity+=unrealized
                 self.carry={'entryTime':instant(position.entry_time).isoformat(),'side':position.side,
                             'preWindowPnl':unrealized-fee}
@@ -151,22 +173,22 @@ class SourceScoreLedger:
                 raise ValueError('source_scoring_activity_count_invalid')
             prior=self.activity_counts[name]
             self.activity_counts[name]=prior+value if prior is not None and value is not None else None
-        self.window_commission+=finite(new_entry_commission)
+        self.window_commission=float(Decimal(str(self.window_commission))+Decimal(str(finite(new_entry_commission))))
         for trade in trades:
             pnl=finite(trade.pnl)
             total_fee=finite(trade.commission)
-            if total_fee!=1.0:
+            if not math.isclose(total_fee,2*self.fee_per_side,rel_tol=0,abs_tol=1e-8):
                 raise ValueError('source_scoring_unexpected_trade_fee')
             window_fee=total_fee
             carried=False
-            self.window_commission+=.5
+            self.window_commission=float(Decimal(str(self.window_commission))+Decimal(str(self.fee_per_side)))
             entry_time=instant(trade.entry_time).isoformat()
             if self.carry is not None and entry_time==self.carry['entryTime']:
                 if trade.side!=self.carry['side']:
                     raise ValueError('source_scoring_carry_identity_mismatch')
                 carried=True
                 pnl-=self.carry['preWindowPnl']
-                window_fee-=.5
+                window_fee-=self.fee_per_side
                 self.carry=None
             elif instant(trade.entry_time)<self.contract.scoreStart:
                 raise ValueError('source_scoring_unmatched_prefix_trade')
@@ -237,8 +259,8 @@ class SourceScoreLedger:
         return json.loads(json.dumps(payload,allow_nan=False))
 
     @classmethod
-    def restore(cls,payload,contract,*,calendar=None,history_binding=None):
-        result=cls(contract,calendar=calendar,history_binding=history_binding)
+    def restore(cls,payload,contract,*,calendar=None,history_binding=None,fee_override=None):
+        result=cls(contract,calendar=calendar,history_binding=history_binding,fee_override=fee_override)
         if isinstance(payload,dict) and 'activityCounts' not in payload:
             payload={**payload,'activityCounts':{key:(0 if payload.get('scoredBars')==0 else None)
                 for key in ('signals','entrySignals','filledOrders')}}
@@ -291,7 +313,7 @@ class SourceScoreLedger:
             finite(row['lifecyclePnl']);finite(row['windowPnl']);finite(row['windowCommission']);finite(row['holdingSeconds'])
             if type(row['carriedAtScoreStart']) is not bool:
                 raise ValueError('source_scoring_checkpoint_carry_flag')
-            adjustment=(p['baseline']['equity']-p['baseline']['cash']-.5) if row['carriedAtScoreStart'] else 0.0
+            adjustment=(p['baseline']['equity']-p['baseline']['cash']-result.fee_per_side) if row['carriedAtScoreStart'] else 0.0
             if not math.isclose(row['windowPnl'],row['lifecyclePnl']-adjustment,rel_tol=0,abs_tol=1e-8):
                 raise ValueError('source_scoring_checkpoint_attribution')
         if sum(row['carriedAtScoreStart'] for row in p['closedAttributions'])>1:
@@ -337,13 +359,14 @@ class SourceScoreLedger:
                 or (counts['signals'] is not None and counts['entrySignals'] is not None
                     and counts['entrySignals']>counts['signals'])):
             raise ValueError('source_scoring_checkpoint_activity')
-        # Exact source v1 has a fixed .5 fee for each filled side, all
+        # The verified source fee owner fixes an equal fee for each side; all
         # emitted source intents are market entries, and no rejected/pending
         # entry path. Verify observed counters, never synthesize missing ones.
-        fills=finite(p['windowCommission'])/.5
+        amount=finite(p['windowCommission'])
+        fills=round(amount/result.fee_per_side)
         entries=fills-len(p['closedAttributions'])
         expected_counts={'filledOrders':fills,'entrySignals':entries,'signals':entries}
-        if (fills!=int(fills) or entries<0 or any(value is not None and value!=expected_counts[key]
+        if (not math.isclose(amount,fills*result.fee_per_side,rel_tol=0,abs_tol=1e-8) or entries<0 or any(value is not None and value!=expected_counts[key]
                 for key,value in counts.items())):
             raise ValueError('source_scoring_checkpoint_activity_accounting')
         result.activity_counts=dict(counts)
@@ -354,3 +377,4 @@ class SourceScoreLedger:
         result.peak=p['peak'];result.max_drawdown=p['maxDrawdown'];result.max_drawdown_pct=p['maxDrawdownPct']
         result.scored_bars=p['scoredBars'];result.carry=p['carry'];result.closed_attributions=p['closedAttributions']
         return result
+
