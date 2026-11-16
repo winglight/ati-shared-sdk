@@ -1637,9 +1637,11 @@ def _calendar_binding(symbol, timeframe, bindings):
 def _validate_source_bindings(session, datasets, bindings):
     for symbol,timeframe in datasets:
         key = f"{symbol}|{timeframe}"
-        expected = ((bindings or {}).get(key) or {}).get("sourceVersionId")
-        if expected and ((session.get("datasetProfiles") or {}).get(key,{}).get("sourceVersionId") != expected
-                         or session.get("sourceIdentityPinned") is not True or session.get("endExclusive") is not True):
-            raise StudioMarketDataQueryError("Bound query source was not confirmed")
+        # Requested catalog identifiers are historical annotations, not proof of
+        # readable bytes. The provider records the actual source independently;
+        # never relabel its profile to satisfy a stale requested identifier.
+        if (bindings or {}).get(key) and session.get("endExclusive") is not True:
+            raise StudioMarketDataQueryError("Bound query window was not confirmed")
+
 
 

@@ -10,7 +10,7 @@ import math
 
 from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION
 from ati_shared_sdk.common.market_data.references import decode_reference_locator, encode_reference_locator, reference_content_fingerprint, validate_reference_read_semantics
-from ati_shared_sdk.common.market_data.registered_read_tail import _bound_source, instant, ordinary_bound_read
+from ati_shared_sdk.common.market_data.registered_read_tail import instant, ordinary_bound_read
 
 VERSION = "warmup-source-prefix.v1"
 FIELD = "warmupSourcePrefixes"
@@ -48,10 +48,11 @@ def request_prefixes(request, *, manifest=None):
         return {}
     result = {}
     for key, value in values.items():
-        if (not isinstance(key, str) or key.count("|") != 1 or not isinstance(primary.get(key), Mapping)
-                or not primary[key].get("datasetId") or not isinstance(value, Mapping) or set(value) != BINDING_FIELDS
+        if (not isinstance(key, str) or key.count("|") != 1 or not isinstance(primary.get(key, {}), Mapping)
+                or not isinstance(value, Mapping) or set(value) - BINDING_FIELDS
+                or not {"startTime", "endTime"}.issubset(value)
                 or any(not isinstance(v, str) or not v.strip() for v in value.values())):
-            fail("expected an explicit registered source and half-open interval for a scoring dataset")
+            fail("expected optional source annotations and an explicit half-open interval for a scoring dataset")
         symbol, timeframe = key.split("|")
         if symbol != symbol.strip().upper() or timeframe not in {"1m", "5m", "15m", "30m"}:
             fail("unsupported dataset clock")
@@ -68,7 +69,7 @@ def request_prefixes(request, *, manifest=None):
         for key, binding in result.items():
             item = frozen[key]
             if (not isinstance(item, Mapping) or item.get("binding") != binding
-                    or item.get("mainBinding") != primary[key]
+                    or item.get("mainBinding") != primary.get(key, {})
                     or not instant(item["scoreStartTime"]) <= instant(request.start_time)
                     <= instant(request.end_time) <= instant(item["scoreEndTime"])):
                 fail("prepared prefix or scoring source/window differs")
@@ -89,17 +90,17 @@ def validate_plan(key, item, main_manifest=None):
             or manifest.get("endExclusive") is not True):
         fail("prefix reference identity or completion differs")
     profile = (manifest.get("datasetProfiles") or {}).get(key) or {}
-    if (profile.get("sourceVersionId") != binding["sourceVersionId"]
-            or binding["datasetId"] != f"bars:{profile.get('instrumentId')}:{key.split('|')[1]}:raw"
-            or set(manifest.get("sourceDatasetVersions") or {}) != {key}
+    if (profile.get("timestampConvention") not in {None, "bar_start"}
+            or profile.get("priceAdjustment") not in {None, "none", "raw"}):
+        fail("prefix physical clock or price semantics differ from raw bar-start history")
+    if (set(manifest.get("sourceDatasetVersions") or {}) != {key}
             or set(manifest.get("sourceManifestHashes") or {}) != {key}
             or any(row.get("datasetKey") != key for row in manifest.get("references", []))):
         fail("prefix source identity differs")
     validate_reference_read_semantics(encode_reference_locator(manifest), required_version=BAR_READ_SEMANTICS_VERSION)
     lower, upper = instant(binding["startTime"]), instant(binding["endTime"])
     if (instant(manifest["startTime"]) != lower or instant(manifest["endTime"]) != upper
-            or not lower < upper <= instant(item["scoreStartTime"])
-            or any(profile.get(field) != item["sourceIdentity"].get(field) for field in IDENTITY_FIELDS)):
+            or not lower < upper <= instant(item["scoreStartTime"])):
         fail("prefix range or producer differs")
     count = item.get("requiredBars")
     step = timedelta(minutes=int(key.split("|")[1][:-1]))
@@ -118,11 +119,12 @@ def validate_plan(key, item, main_manifest=None):
                     or metadata.get("sourceManifestHash") != (main_manifest.get("sourceManifestHashes") or {}).get(key)):
                 fail("prefix or foreign references cannot enter the scoring source")
         main_profile = (main_manifest.get("datasetProfiles") or {}).get(key) or {}
+        if (main_manifest.get("adjustmentView") != "raw"
+                or main_profile.get("timestampConvention") not in {None, "bar_start"}
+                or main_profile.get("priceAdjustment") not in {None, "none", "raw"}):
+            fail("main physical clock or price semantics differ from raw bar-start history")
         first = instant(item["firstEvaluationTime"])
         if (not instant(item["scoreStartTime"]) <= first < instant(item["scoreEndTime"])
-                or main_profile.get("sourceVersionId") != item["mainBinding"]["sourceVersionId"]
-                or main_profile.get("instrumentId") != profile.get("instrumentId")
-                or any(main_profile.get(field) != item["sourceIdentity"].get(field) for field in IDENTITY_FIELDS)
                 or upper > instant(main_manifest["datasetStartTimes"][key])):
             fail("prefix overlaps or changes the main scoring source")
 
@@ -136,35 +138,22 @@ async def prepare_prefixes(client, reader, request, datasets, requirements, main
         if (dataset not in datasets or requirement is None or requirement.calendar_windows
                 or not 0 < requirement.bar_warmup <= 8192):
             fail("prefix requires a used dataset with an exact compiled bar-only history requirement")
-        primary = request.market_data_source_bindings[key]
-        main = await _bound_source(client, *dataset, primary, main_sources)
-        prefix = await _bound_source(client, *dataset, binding, {})  # Never reuse the main-source catalog cache.
-        attributes = main.get("attributes") or {}
-        other = prefix.get("attributes") or {}
-        expected = {"provider": "alpaca", "feed": "sip", "rawOnly": True, "priceAdjustment": "none",
-                    "timestampConvention": "bar_start", "timezone": "UTC", "calendar": "US_EQUITIES"}
-        if (any(attributes.get(k) != v for k, v in expected.items())
-                or not isinstance(attributes.get("connectionId"), str) or not attributes["connectionId"]
-                or any(other.get(k) != attributes.get(k) for k in IDENTITY_FIELDS)
-                or main["instrumentId"] != prefix["instrumentId"] or main["datasetId"] != prefix["datasetId"]):
-            fail("main and prefix must have the same registered instrument, provider connection, raw feed and clock")
+        primary = (getattr(request, "market_data_source_bindings", None) or {}).get(key, {})
+        # Read the explicitly requested prefix, not a catalog approximation of
+        # its availability. Actual source metadata is retained in the manifest.
         lower, upper = instant(binding["startTime"]), instant(binding["endTime"])
-        if not instant(prefix["start"]) <= lower < upper <= instant(prefix["endExclusive"]):
-            fail("prefix exceeds registered source bounds")
-        # No overlap/precedence rule can silently replace main-source bars.
-        if upper > instant(main["start"]):
-            fail("prefix overlaps the registered main source")
         step = timedelta(minutes=int(dataset[1][:-1]))
         if upper - lower != step * requirement.bar_warmup or lower.timestamp() % step.total_seconds():
             fail("prefix interval must contain exactly the compiled bar history, not the optional lookback floor")
         manifest = await client.prepare_references([dataset], start=lower, end=upper, adjustment_view="raw",
-            require_complete_coverage=True, required_coverage_start=lower, required_coverage_end=upper,
-            source_bindings={key: {k: binding[k] for k in ("sourceVersionId", "datasetId")}},
+            require_complete_coverage=False, required_coverage_start=lower, required_coverage_end=upper,
+            source_bindings={key: {k: binding[k] for k in ("sourceVersionId", "datasetId") if k in binding}},
             pin_source_identity=True, end_exclusive=True)
         item = {"schemaVersion": VERSION, "binding": binding, "mainBinding": dict(primary),
             "scoreStartTime": instant(request.start_time).isoformat(), "scoreEndTime": instant(request.end_time).isoformat(),
             "requiredBars": requirement.bar_warmup,
-            "sourceIdentity": {k: attributes[k] for k in IDENTITY_FIELDS}, "manifest": manifest,
+            "sourceIdentity": {k: (manifest.get("datasetProfiles") or {}).get(key, {}).get(k)
+                               for k in IDENTITY_FIELDS}, "manifest": manifest,
             "contentFingerprint": reference_content_fingerprint(encode_reference_locator(manifest))}
         await read_prefix(reader, key, item)
         result[key] = item
@@ -204,8 +193,13 @@ async def read_prefix(reader, key, item):
         if row["high"] < max(row["open"], row["close"], row["low"]) or row["low"] > min(row["open"], row["close"]):
             fail("prefix OHLC bounds are inconsistent")
         closed = stamp + step
-        # Registered Alpaca bar-start provenance permits the normal interval
-        # close when no explicit clock is present. Never overwrite source fields.
+        # Only actual bar-start semantics permit deriving a missing close.
+        # Unknown metadata must instead supply real close and availability.
+        profile = (manifest.get("datasetProfiles") or {}).get(key) or {}
+        if (profile.get("timestampConvention") != "bar_start"
+                and (row.get("end") is None or not any(row.get(field) is not None
+                     for field in ("availableAt", "available_at")))):
+            fail("prefix needs actual close and availability when source clock is unknown")
         if row.get("end") is not None and instant(row["end"]) != closed:
             fail("prefix explicit close differs from the registered clock")
         if closed > upper or any(instant(row[field]) < closed or instant(row[field]) > upper
@@ -232,3 +226,4 @@ async def prepend_first_page(reader, manifest, key, bars):
     if instant(prefix[-1]["timestamp"]) >= stamps[0]:
         fail("prefix overlaps the main page")
     return [*prefix, *bars]
+

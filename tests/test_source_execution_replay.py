@@ -174,7 +174,7 @@ def test_history_prefix_is_not_replaced_by_score_window():
     assert s.atr.last_timestamp==bar(13)['timestamp']==s.signals.last_timestamp
     assert s.signals.count==14
 
-@pytest.mark.parametrize('field,value',[('sourceManifestHash','2'*64),('historySourceVersionId','other'),('historyOrigin','2025-01-01T00:00:00Z'),('symbol','NQ'),('timeframe','1m')])
+@pytest.mark.parametrize('field,value',[('sourceManifestHash','2'*64),('historyOrigin','2025-01-01T00:00:00Z'),('symbol','NQ'),('timeframe','1m')])
 def test_actual_receipt_cannot_be_replaced_by_request_claim(field,value):
     from ati_shared_sdk.common.historical_runtime.source_execution import bind_source_execution
     c=contract();b=binding(c)
@@ -225,3 +225,33 @@ def test_effective_ee_override_is_not_silently_discarded(override):
     ee=ExitEngineSpec(strategyEESpec={'layers':{'state':rows}})
     with pytest.raises(ValueError,match='compiled_ee_marker'):
         bind_source_execution(_ReplaySession(10000,2,10000),workflow,request,[bar()],{},ee,receipt=receipt)
+
+
+@pytest.mark.parametrize('split',[False,True])
+def test_actual_native_replay_accepts_changed_version_label_not_changed_manifest(monkeypatch,split):
+    from ati_shared_sdk.common.historical_runtime import source_execution
+    original=source_execution.bind_source_execution
+    seen=[]
+    def observed(*args,receipt=None,**kwargs):
+        changed={**receipt,'historySourceVersionId':'new-observation-label'}
+        frozen=args[2].execution.sourceExecutionHistoryBinding.historySourceVersionId
+        result=original(*args,receipt=changed,**kwargs)
+        assert args[2].execution.sourceExecutionHistoryBinding.historySourceVersionId==frozen
+        assert changed['historySourceVersionId']=='new-observation-label'
+        seen.append(result)
+        return result
+    monkeypatch.setattr(source_execution,'bind_source_execution',observed)
+    test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch,split,False,False,False)
+    assert seen
+
+
+def test_actual_native_replay_still_rejects_changed_physical_manifest(monkeypatch):
+    from ati_shared_sdk.common.historical_runtime import source_execution
+    original=source_execution.bind_source_execution
+    def changed(*args,receipt=None,**kwargs):
+        with pytest.raises(ValueError,match='source_execution_actual_history_receipt_mismatch'):
+            original(*args,receipt={**receipt,'sourceManifestHash':'f'*64},**kwargs)
+        raise RuntimeError('verified physical manifest rejection at native owner')
+    monkeypatch.setattr(source_execution,'bind_source_execution',changed)
+    with pytest.raises(RuntimeError,match='verified physical manifest rejection'):
+        test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch,False,False,False,False)
