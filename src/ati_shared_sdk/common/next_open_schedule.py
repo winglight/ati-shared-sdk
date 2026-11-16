@@ -11,7 +11,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 import hashlib
 import json
-from typing import Any, Literal, Mapping
+from typing import Annotated, Any, Literal, Mapping, Union
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from .next_open_diagnostics import NextOpenExecutionError
@@ -157,14 +157,17 @@ class StrategyNextObservedOpen(BaseModel):
         if mode == 'next_observed_open.v1':
             return result
         if expected is None:
-            # Ordinary legacy orders already use the next supplied bar.
-            return result
+            # An ordinary signal has no nominal future clock. Bind the
+            # explicit revision anyway so source day/session admission waits
+            # for the real fill. Creation is only a lower bound; the lifecycle
+            # also requires a later bar index, never a fabricated next open.
+            metadata['expectedNextBarOpenEpoch'] = _epoch(
+                created_at.isoformat() if isinstance(created_at, datetime) else str(created_at))
         metadata['nextBarOpenContract'] = 'next_observed_open.v1'
-        metadata['nextOpenRevision'] = {'from': mode, 'to': 'next_observed_open.v1'}
+        metadata['nextOpenRevision'] = {'from': mode or 'legacy_next_bar_open', 'to': 'next_observed_open.v1'}
         return result
 
 
 # Existing exact-calendar requests keep their original model and serialization.
-from typing import Annotated, Union
 StrategyNextOpenPolicy = Annotated[
     Union[StrategyNextOpenSchedule, StrategyNextObservedOpen], Field(discriminator='schemaVersion')]
