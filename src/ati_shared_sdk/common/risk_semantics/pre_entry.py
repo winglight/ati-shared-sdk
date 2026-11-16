@@ -3,6 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Mapping
+from typing import Any
+
+
+def market_regime_filter_enabled(config: Mapping[str, Any]) -> bool:
+    """Legacy Trend Guardrails switch for higher-timeframe entry alignment.
+
+    This does not calculate a classifier or disable the other entry safeguards.
+    Omission keeps the existing requireMtfAlignment behavior.
+    """
+    if "marketRegimeFilter" not in config:
+        return True
+    regime = config["marketRegimeFilter"]
+    if not isinstance(regime, Mapping):
+        raise ValueError("risk.trend_guardrails config.marketRegimeFilter must be an object.")
+    enabled = regime.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("risk.trend_guardrails config.marketRegimeFilter.enabled must be boolean.")
+    return enabled
 
 
 @dataclass(frozen=True)
@@ -21,6 +40,7 @@ def evaluate_mtf_alignment(
     require_alignment: bool,
     block_on_misalignment: bool,
     block_on_missing_htf: bool,
+    require_higher_alignment: bool = True,
 ) -> MtfAlignmentResult:
     if not require_alignment:
         return MtfAlignmentResult(
@@ -29,6 +49,15 @@ def evaluate_mtf_alignment(
             reasons=(),
             hard_failures=(),
         )
+
+    if not require_higher_alignment:
+        if primary_bias is not None and primary_bias != direction:
+            reason = "MTF primary trend conflicts with entry direction."
+            return MtfAlignmentResult(
+                score=0.15, state="fail", reasons=(reason,),
+                hard_failures=(reason,) if block_on_misalignment else (),
+            )
+        return MtfAlignmentResult(score=0.55, state="neutral", reasons=(), hard_failures=())
 
     if primary_bias == direction and higher_bias == direction:
         return MtfAlignmentResult(

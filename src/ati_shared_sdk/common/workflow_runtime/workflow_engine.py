@@ -49,6 +49,7 @@ from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec, build_su
 from ati_shared_sdk.common.workflow_timeframes import normalize_workflow_timeframe_token, workflow_timeframe_seconds, require_fixed_bar_timeframe_seconds
 from ati_shared_sdk.common.strategy_semantics.window_dsl import WINDOW_DSL_VERSION
 from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
+from ati_shared_sdk.common.risk_semantics import market_regime_filter_enabled
 from ati_shared_sdk.common.strategy_semantics import (
     DSL_VERSION,
     DSL_V3_VERSION,
@@ -1133,7 +1134,7 @@ class StrategyStudioWorkflowEngine:
                 description="Evaluate decision_result as allow/degrade/block before entry using multi-timeframe trend, regime, location, and execution quality.",
                 inputKeys=["decision", "features"],
                 optionalInputKeys=["trendFeatures", "trendFeaturesList", "market", "execution", "context", "account"],
-                configSchema={"required": []},
+                configSchema=RiskTrendGuardrailsNode.DEFINITION.config_schema,
                 uiSchema={"fields": [
                     {"name": "requireMtfAlignment", "component": "boolean"},
                     {"name": "minAdx", "component": "number"},
@@ -2151,6 +2152,15 @@ class StrategyStudioWorkflowEngine:
                             nodeId=node.node_id,
                         )
                     )
+            if node.type == "risk.trend_guardrails":
+                try:
+                    market_regime_filter_enabled(node.config)
+                except ValueError as exc:
+                    issues.append(StrategyStudioWorkflowValidationIssue(
+                        severity="error", path=f"nodes[{index}].config.marketRegimeFilter",
+                        message=str(exc), code="trend_guardrails_regime_filter_invalid",
+                        nodeId=node.node_id,
+                    ))
             if node.type == "decision.position_group_state_machine":
                 expected = {"version": "position_group_state_machine.v1"}
                 for key in ("stateId", "runId"):

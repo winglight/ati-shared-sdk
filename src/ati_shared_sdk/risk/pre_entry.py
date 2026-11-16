@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Mapping, Sequence
 
-from ati_shared_sdk.common.risk_semantics import MtfAlignmentResult, evaluate_mtf_alignment
+from ati_shared_sdk.common.risk_semantics import MtfAlignmentResult, evaluate_mtf_alignment, market_regime_filter_enabled
 
 DEFAULT_SCORE_WEIGHTS: dict[str, float] = {
     "trend_alignment": 0.30,
@@ -248,6 +248,7 @@ def evaluate_pre_entry_trend_risk(
     scores: dict[str, float] = {}
 
     require_alignment = _coerce_bool(config_map.get("requireMtfAlignment"), default=True)
+    require_higher_alignment = market_regime_filter_enabled(config_map)
     block_on_misalignment = _coerce_bool(config_map.get("blockOnMtfMisalignment"), default=True)
     block_on_missing_htf = _coerce_bool(config_map.get("blockOnMissingHtf"), default=False)
     primary_bias = _resolve_bias(primary)
@@ -256,7 +257,13 @@ def evaluate_pre_entry_trend_risk(
     if not higher_biases and context_bias is not None:
         higher_biases = [context_bias]
     higher_bias = next((item for item in higher_biases if item is not None), context_bias)
-    if len(higher_biases) <= 1:
+    if not require_higher_alignment:
+        alignment = evaluate_mtf_alignment(
+            direction=direction, primary_bias=primary_bias, higher_bias=higher_bias,
+            require_alignment=require_alignment, require_higher_alignment=False,
+            block_on_misalignment=block_on_misalignment, block_on_missing_htf=block_on_missing_htf,
+        )
+    elif len(higher_biases) <= 1:
         alignment = evaluate_mtf_alignment(
             direction=direction,
             primary_bias=primary_bias,

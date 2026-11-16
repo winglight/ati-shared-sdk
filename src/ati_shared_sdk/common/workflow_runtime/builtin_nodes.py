@@ -1413,7 +1413,14 @@ class RiskTrendGuardrailsNode(_RunnerBackedNode):
         semanticCapabilities=semantic_capabilities_for("risk.trend_guardrails"),
         inputKeys=["decision", "features"],
         optionalInputKeys=["trendFeatures", "trendFeaturesList", "market", "execution", "context", "account"],
-        configSchema={"required": []},
+        configSchema={
+            "required": [],
+            "properties": {"marketRegimeFilter": {
+                "type": "object",
+                "description": "Optional higher-timeframe entry-alignment switch; other guardrails remain active.",
+                "properties": {"enabled": {"type": "boolean", "default": True}},
+            }},
+        },
         uiSchema={"fields": [
             {"name": "requireMtfAlignment", "component": "boolean"},
             {"name": "minAdx", "component": "number"},
