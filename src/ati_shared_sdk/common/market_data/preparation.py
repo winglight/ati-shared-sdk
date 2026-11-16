@@ -2012,7 +2012,7 @@ def validate_request_source_bindings(request):
         raise ValueError("market_data_source_binding_invalid")
     for key, binding in bindings.items():
         if (not isinstance(key,str) or key.count("|") != 1 or not isinstance(binding,Mapping)
-                or set(binding) - {"sourceVersionId","datasetId"} or not binding.get("sourceVersionId")
+                or set(binding) - {"sourceVersionId","datasetId"}
                 or any(not isinstance(v,str) or not v.strip() for v in binding.values())):
             raise ValueError("market_data_source_binding_invalid")
     locator = getattr(request,"market_data_snapshot_locator",None)
@@ -2024,10 +2024,10 @@ def validate_request_source_bindings(request):
 
 
 def _validate_bound_source_manifest(manifest,bindings):
-    for key,binding in (bindings or {}).items():
-        profile = (manifest.get("datasetProfiles") or {}).get(key) or {}
-        expected_dataset = f"bars:{profile.get('instrumentId')}:{key.split('|')[1]}:raw"
-        if (profile.get("sourceVersionId") != binding.get("sourceVersionId")
-                or (binding.get("datasetId") is not None and binding["datasetId"] != expected_dataset)
-                or manifest.get("endExclusive") is not True):
-            raise ValueError("market_data_source_binding_manifest_mismatch")
+    # Preserve the actual half-open read boundary. Catalog version/dataset IDs
+    # may be absent or stale even when the authorized physical input is readable.
+    # Its true profile remains in the manifest and sourceIdentityObservation;
+    # request annotations must not be rewritten to masquerade as that source.
+    if bindings and manifest.get("endExclusive") is not True:
+        raise ValueError("market_data_source_binding_manifest_mismatch")
+

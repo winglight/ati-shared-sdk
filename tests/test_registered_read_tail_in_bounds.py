@@ -1,4 +1,4 @@
-"""Exact in-bounds sources do not need an equity-only civil-tail proof."""
+"""Catalog annotations never replace reading the actual requested window."""
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -38,22 +38,20 @@ async def test_in_bounds_original_futures_month_needs_no_empty_tail_proof():
 
 
 @pytest.mark.asyncio
-async def test_mixed_sources_check_the_out_of_bounds_future_instead_of_globally_skipping():
+async def test_mixed_sources_preserve_physical_query_instead_of_catalog_clipping():
     rows=[source(),source('MES',end='2025-09-30T23:00:00Z')];r=request(rows);catalog=Catalog(rows)
-    with pytest.raises(ValueError,match='source_identity_mismatch'):
-        await registered_empty_tail_plan(catalog,r,[('MNQ','5m'),('MES','5m')],{},{},r.market_data_source_bindings)
-    assert catalog.calls==['MNQ','MES']
+    assert await registered_empty_tail_plan(catalog,r,[('MNQ','5m'),('MES','5m')],{},{},r.market_data_source_bindings)=={}
+    assert catalog.calls==[]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('asset',['stock','etf'])
-async def test_mixed_future_with_equity_preserves_original_equity_civil_tail_proof(asset):
+async def test_mixed_future_with_equity_does_not_infer_empty_physical_tail(asset):
     rows=[source(),source('SPY',asset=asset,end='2022-12-30T21:00:00Z',timeframe='1m')]
     r=request(rows,start='2022-12-01T05:00:00Z',end='2023-01-01T05:00:00Z')
     result=await registered_empty_tail_plan(Catalog(rows),r,[('MNQ','5m'),('SPY','1m')],{},{},r.market_data_source_bindings)
-    assert set(result)=={('SPY','1m')}
-    assert result[('SPY','1m')].read_end_exclusive=='2022-12-30T21:00:00+00:00'
-    assert len(result[('SPY','1m')].expected_session_dates)==21
+    assert result=={}
+    assert r.end_time==instant('2023-01-01T05:00:00Z')
 
 
 @pytest.mark.asyncio
@@ -61,7 +59,9 @@ async def test_mixed_future_with_equity_preserves_original_equity_civil_tail_pro
     {'instrumentId':'future.MES'}, {'timeframe':'1m'}, {'assetClass':'etf'},
     {'sourceVersionId':'same-window-other-source'}, {'datasetId':'bars:future.MES:5m:raw'},
 ])
-async def test_in_bounds_window_does_not_bypass_exact_identity(mutation):
+async def test_catalog_identity_does_not_gate_the_physical_read(mutation):
     row=source();r=request([row]);changed={**deepcopy(row),**mutation}
-    with pytest.raises(ValueError,match='source_identity'):
-        await registered_empty_tail_plan(Catalog([changed]),r,[('MNQ','5m')],{},{},r.market_data_source_bindings)
+    catalog=Catalog([changed])
+    assert await registered_empty_tail_plan(catalog,r,[('MNQ','5m')],{},{},r.market_data_source_bindings)=={}
+    assert catalog.calls==[]
+
