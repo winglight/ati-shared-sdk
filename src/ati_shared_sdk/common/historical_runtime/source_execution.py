@@ -29,18 +29,26 @@ def position_id(position):
     return None if position is None else f'{position.entry_time.isoformat()}:{position.side}'
 
 
+from ati_shared_sdk.common.source_execution_fees import resolve_source_fee_override, source_fee_per_side
+
+
 def require_execution(execution):
     contract = execution.sourceExecutionContract
     if contract is None:
         return
+    fee_override = resolve_source_fee_override(contract, getattr(execution, 'sourceExecutionFeeOverride', None))
+    if fee_override is not None and (getattr(execution,'fee_profile_id',None) != fee_override.feeProfileId or execution.commission_per_contract is not None):
+        raise ValueError('source_fee_override_execution_mismatch')
+    if fee_override is None and getattr(execution,'fee_profile_id',None) is not None:
+        raise ValueError('source_fee_override_required')
     if (execution.fill_model.type != 'bar_close' or execution.default_quantity != 1
-            or execution.initial_cash != 10000 or execution.commission_per_contract != 0.5
+            or execution.initial_cash != 10000 or (fee_override is None and execution.commission_per_contract != 0.5)
             or execution.slippage_model.ticks != 0 or execution.allow_pyramiding
             or execution.flatten_at_end or execution.max_holding_bars != 0):
         raise ValueError('source_execution_cost_quantity_fill_mismatch')
     if execution.commission_model not in {'cash_per_contract', 'per_contract'} or any(
             getattr(execution, key, None) is not None for key in (
-                'fee_profile_id', 'cost_profile_id', 'fill_profile_id', 'execution_profile_id',
+                'cost_profile_id', 'fill_profile_id', 'execution_profile_id',
                 'strategyEntryGeometry', 'strategyEntryPriceBounds', 'strategySessionClose',
                 'strategyEntryCountLimit', 'strategySessionEntryLimit', 'strategyNextOpenSchedule',
                 'dailyExecutionClock', 'entryCapacitySpec', 'researchObservedBarPolicy',
@@ -59,6 +67,8 @@ def require_execution(execution):
     if scoring is not None:
         from ati_shared_sdk.common.source_scoring import SourceScoringContract
         scoring=SourceScoringContract.model_validate(scoring)
+        if scoring.sourceFeeOverrideHash != (fee_override.override_hash if fee_override is not None else None):
+            raise ValueError('source_scoring_fee_override_mismatch')
         binding=execution.sourceExecutionHistoryBinding
         calendar=getattr(execution,'sourceScoreCalendar',None)
         if scoring.sourceCalendarHash is not None:
@@ -76,9 +86,11 @@ def require_execution(execution):
 
 
 class SourceExecutionState:
-    def __init__(self, contract, binding, scoring=None, calendar=None):
+    def __init__(self, contract, binding, scoring=None, calendar=None, fee_override=None):
         if binding.contractHash != contract.contract_hash:
             raise ValueError("source_execution_history_contract_mismatch")
+        self.fee_override = resolve_source_fee_override(contract, fee_override)
+        self.fee_per_side = source_fee_per_side(contract, self.fee_override)
         self.contract = contract
         self.binding = binding
         self.atr = PineAtrState(length=contract.atrLength, identity=binding.binding_hash)
@@ -87,26 +99,28 @@ class SourceExecutionState:
         self.revision = 0
         self.accounting = None
         from ati_shared_sdk.common.source_scoring import SourceScoreLedger
-        self.scoring = SourceScoreLedger(scoring,calendar=calendar,history_binding=binding) if scoring is not None else None
+        self.scoring = SourceScoreLedger(scoring,calendar=calendar,history_binding=binding,fee_override=self.fee_override) if scoring is not None else None
 
     def snapshot(self):
-        return {'schemaVersion':'pine-source-native-state.v1', 'contractHash':self.contract.contract_hash, 'bindingHash':self.binding.binding_hash,
+        return {**({'sourceFeeOverrideHash':self.fee_override.override_hash} if self.fee_override is not None else {}), 'schemaVersion':'pine-source-native-state.v1', 'contractHash':self.contract.contract_hash, 'bindingHash':self.binding.binding_hash,
                 'atr':self.atr.snapshot(), 'signals':self.signals.snapshot(), 'bracket':self.bracket.model_dump(mode='json', by_alias=True) if self.bracket else None,
                 'revision':self.revision, 'accounting':deepcopy(self.accounting),
                 **({'scoring':self.scoring.snapshot()} if self.scoring is not None else {})}
 
     @classmethod
-    def restore(cls, saved, contract, binding, scoring=None, calendar=None):
-        if (not isinstance(saved, dict) or set(saved) != ({'schemaVersion','contractHash','bindingHash','atr','signals','bracket','revision','accounting'} | ({'scoring'} if scoring is not None else set()))
+    def restore(cls, saved, contract, binding, scoring=None, calendar=None, fee_override=None):
+        fee_override = resolve_source_fee_override(contract, fee_override)
+        if (not isinstance(saved, dict) or set(saved) != ({'schemaVersion','contractHash','bindingHash','atr','signals','bracket','revision','accounting'} | ({'scoring'} if scoring is not None else set()) | ({'sourceFeeOverrideHash'} if fee_override is not None else set()))
                 or saved['schemaVersion'] != 'pine-source-native-state.v1'
+                or saved.get('sourceFeeOverrideHash') != (fee_override.override_hash if fee_override is not None else None)
                 or saved['contractHash'] != contract.contract_hash
                 or saved['bindingHash'] != binding.binding_hash
                 or type(saved['revision']) is not int or saved['revision'] < 0):
             raise ValueError('source_execution_checkpoint_mismatch')
-        result = cls(contract, binding, scoring,calendar)
+        result = cls(contract, binding, scoring,calendar,fee_override)
         if scoring is not None:
             from ati_shared_sdk.common.source_scoring import SourceScoreLedger
-            result.scoring=SourceScoreLedger.restore(saved['scoring'],scoring,calendar=calendar,history_binding=binding)
+            result.scoring=SourceScoreLedger.restore(saved['scoring'],scoring,calendar=calendar,history_binding=binding,fee_override=fee_override)
         result.atr = PineAtrState.restore(saved['atr'], identity=binding.binding_hash, expected_length=contract.atrLength)
         result.signals = PineSourceSignalState.restore(saved['signals'], contract=contract, identity=binding.binding_hash)
         if result.signals.last_timestamp != result.atr.last_timestamp:
@@ -118,7 +132,8 @@ class SourceExecutionState:
             if (not isinstance(a, dict) or a.get('schemaVersion') != 'source-execution-accounting.v1'
                     or a.get('contractHash') != contract.contract_hash or a.get('bindingHash') != binding.binding_hash
                     or any(type(a.get(k)) not in (int,float) or not math.isfinite(a[k]) for k in ('cash','equity','openEntryCommission','positionQuantity'))
-                    or a['openEntryCommission'] != contract.commissionPerContract*a['positionQuantity']
+                    or a.get('sourceFeeOverrideHash') != (fee_override.override_hash if fee_override is not None else None)
+                    or a['openEntryCommission'] != result.fee_per_side*a['positionQuantity']
                     or a['positionQuantity'] not in (0,1)
                     or a.get('positionSide') not in ({'LONG','SHORT'} if a['positionQuantity'] else {None})
                     or result.atr.last_timestamp is None or instant(a.get('lastTimestamp')) <= result.atr.last_timestamp):
@@ -305,12 +320,12 @@ def bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec, 
     if session.source_execution is None:
         if session.processed_bars:
             raise ValueError('source_execution_checkpoint_missing')
-        session.source_execution = SourceExecutionState(contract, binding, scoring,getattr(request.execution,'sourceScoreCalendar',None))
+        session.source_execution = SourceExecutionState(contract, binding, scoring,getattr(request.execution,'sourceScoreCalendar',None),getattr(request.execution,'sourceExecutionFeeOverride',None))
         if bars:
             session.source_execution.seed(bars, instant(bars[0]['timestamp']))
     else:
         saved = session.source_execution if isinstance(session.source_execution, dict) else session.source_execution.snapshot()
-        session.source_execution = SourceExecutionState.restore(saved, contract, binding, scoring,getattr(request.execution,'sourceScoreCalendar',None))
+        session.source_execution = SourceExecutionState.restore(saved, contract, binding, scoring,getattr(request.execution,'sourceScoreCalendar',None),getattr(request.execution,'sourceExecutionFeeOverride',None))
     accounting = session.source_execution.accounting
     if accounting is not None:
         actual_quantity = session.position.quantity if session.position else 0.0
@@ -320,3 +335,4 @@ def bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec, 
                 or accounting['entryPrice'] != (session.position.entry_price if session.position else None)):
             raise ValueError('source_execution_accounting_position_mismatch')
     return session.source_execution
+
