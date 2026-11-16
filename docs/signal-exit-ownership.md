@@ -1,9 +1,10 @@
 # Explicit graph exit ownership (BUG828)
 
 A connected `decision.signal_rule_engine.exitRules` emits exit intent. Strategy
-v3's authoritative EE spec must explicitly consume that intent. New Cloud
-definition admission calls `validate_signal_exit_ownership`; old model reads,
-historical results, and runtime arbitration are unchanged. Existing enabled
+v3's authoritative EE spec must explicitly consume that intent. New Cloud R02
+candidate persistence calls `validate_signal_exit_ownership`; the general
+workflow validator and historical source-proof readers do not apply this new
+admission rule. Historical results and runtime arbitration are unchanged. Existing enabled
 partial and route-scoped signal consumers remain valid explicit choices.
 
 `with_close_only_signal_exit_owner(workflow, rule_id=...)` creates a detached,
@@ -27,3 +28,11 @@ before terminal settlement. Single and multiple-lot replay check both final
 session and final-chunk boundaries; all lots are checked before any settlement.
 Nonfinal chunks preserve pending orders. Nonexact/legacy terminal policy stays
 available. Fees, quantities, stops, actual quote times and fills are untouched.
+
+The existing `ee_template.strategy_signal_close` builder defaults to
+`mode=close_immediately`, `policy=close_only`, `ownershipScope=any_route`.
+It consumes opposing actual BUY/SELL outputs without needing DSL exitRules;
+explicit matching-side EXIT actions also work. This was supported before this
+fix. It does not implement a no-overnight Risk rule, and generic overnight
+backtest holdings are not an execution defect. Actual broker fill parity is
+outside these offline historical regressions.
