@@ -15,18 +15,25 @@ from ati_shared_sdk.common.strategy_semantics.indicator_kernels.base import (
 )
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels.factory import CallableIndicatorKernel
 from ati_shared_sdk.common.strategy_semantics.indicator_kernels.regime import RegimeIndicatorKernel
+from ati_shared_sdk.common.strategy_semantics.indicator_kernels.pine_atr import PineAtrKernel
+from ati_shared_sdk.common.strategy_semantics.indicator_kernels.obv import ObvKernel
+from ati_shared_sdk.common.strategy_semantics.indicator_kernels.causal_components import CausalComponentKernel
 from ati_shared_sdk.common.workflow_runtime import feature_config_registry as catalog_module
 from ati_shared_sdk.common.history_requirements import HistoryRequirement
 
 _NATIVE_GETTER = catalog_module.get_computation_catalog
 _HOOKS = tuple((cls, name, getattr(cls, name)) for cls, names in (
-    (registry_module.IndicatorRegistry, ('catalog', 'definitions', 'resolve')),
+    (catalog_module, ('get_execution_computation_catalog',)),
+    (registry_module.IndicatorRegistry, ('catalog', 'definitions', 'resolve', '_default_instance')),
     (IndicatorDefinition, ('as_catalog_item', 'default_instance')),
     (InputPortDefinition, ('as_dict',)), (OutputPortDefinition, ('as_dict',)),
     (ParameterDefinition, ('as_dict','has_default')),
     (IndicatorKernel, ('catalog_metadata','required_history')),
     (CallableIndicatorKernel, ('catalog_metadata','required_history','validate_configuration','compute')),
     (RegimeIndicatorKernel, ('catalog_metadata','required_history','validate_configuration','compute')),
+    (PineAtrKernel, ('catalog_metadata','required_history','validate_configuration','compute')),
+    (ObvKernel, ('catalog_metadata','required_history','validate_configuration','compute')),
+    (CausalComponentKernel, ('catalog_metadata','required_history','validate_configuration','compute','_parameters','_pure')),
     (HistoryRequirement, ('as_dict',)),
 ) for name in names)
 _NATIVE_KERNELS = tuple(kernels_module.INDICATOR_REGISTRY._items.values())
@@ -37,6 +44,10 @@ _NATIVE_KERNEL_IDS = frozenset(map(id, _NATIVE_KERNELS))
 _NATIVE_DEFINITION_IDS = frozenset(map(id, _NATIVE_DEFINITIONS))
 _NATIVE_CALLBACKS = {id(kernel): (kernel._compute, kernel._validate, kernel._required_history)
                      for kernel in _NATIVE_KERNELS if type(kernel) is CallableIndicatorKernel}
+_NATIVE_COMPONENT_STATE = {
+    id(kernel): tuple(getattr(kernel, field) for field in ('_module', '_scan', '_events', '_outputs'))
+    for kernel in _NATIVE_KERNELS if type(kernel) is CausalComponentKernel
+}
 _MAX_CHARS = 128 * 1024
 
 class _Identity:
@@ -122,6 +133,17 @@ def runtime_catalog_token() -> tuple | None:
                 if set(vars(kernel)) != {"definition"}:
                     return None
                 functions = ()
+            elif kind in (PineAtrKernel, ObvKernel):
+                if vars(kernel):
+                    return None
+                functions = ()
+            elif kind is CausalComponentKernel:
+                if set(vars(kernel)) != {'definition', '_module', '_scan', '_events', '_outputs'}:
+                    return None
+                actual = tuple(getattr(kernel, field) for field in ('_module', '_scan', '_events', '_outputs'))
+                if any(value is not original for value, original in zip(actual, _NATIVE_COMPONENT_STATE[id(kernel)])):
+                    return None
+                functions = ()
             else:
                 return None
             definition = kernel.definition
@@ -138,7 +160,9 @@ def runtime_catalog_token() -> tuple | None:
             # not the instance definition. Observe that shared projection once
             # per token, while still inspecting every mutable default/history.
             # The hook and exact-type checks above reject custom implementations.
-            metadata_key = kind.__name__
+            # Component metadata includes its own module's mutable grouping
+            # contract; observing one component cannot bless the other modules.
+            metadata_key = f'{kind.__name__}:{key!r}' if kind is CausalComponentKernel else kind.__name__
             if metadata_key not in metadata:
                 metadata[metadata_key] = kernel.catalog_metadata()
             dynamic.append((

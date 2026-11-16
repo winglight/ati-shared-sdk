@@ -190,15 +190,16 @@ class _PlanCache:
         self.catalog_observation: tuple[Any, str, object] | None = None
 
     def catalog_fingerprint(self, getter: Any) -> tuple[str, Any]:
+        from .feature_config_registry import get_execution_computation_catalog
         token = runtime_catalog_token()
         if token is None:
             # Custom/dynamic implementations retain their original observation.
-            return getter()["fingerprint"], None
+            return get_execution_computation_catalog(getter)["fingerprint"], None
         with self.lock:
             observed = self.catalog_observation
             if not self.closed and observed is not None and observed[0] == token:
                 return observed[1], observed[2]
-        fingerprint = getter()["fingerprint"]
+        fingerprint = get_execution_computation_catalog(getter)["fingerprint"]
         # Do not publish a catalogue assembled across a mutation, or late work
         # from a cancelled attempt. Compilation is independently checked below.
         if runtime_catalog_token() == token:

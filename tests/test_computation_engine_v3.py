@@ -65,6 +65,31 @@ def test_computation_catalog_is_projected_from_all_executable_definitions() -> N
         })
 
 
+@pytest.mark.parametrize('name', ['obv', 'pine_atr'])
+def test_preferred_transform_catalog_default_does_not_mutate_raw_indicator_defaults(name):
+    from copy import deepcopy
+    definition = INDICATOR_REGISTRY.resolve(name, '1.0.0').definition
+    original = deepcopy(definition.default_instance())
+    item = next(row for row in get_computation_catalog()['items'] if row['name'] == name)
+    assert item['preferredNodeType'] == 'feature.computation_transform'
+    assert all(value['ref'].startswith('source.') for value in item['defaultInstance']['inputs'].values())
+    assert definition.default_instance() == original
+    ComputationCompiler().compile({'version': 'indicator_pack.v3', 'computations': [original]})
+    with pytest.raises(ComputationConfigError, match='must use source'):
+        ComputationCompiler().compile({'version': 'computation_transform.v1', 'computations': [original]})
+
+
+@pytest.mark.parametrize('node_type,version', [('feature.indicator_pack', 'indicator_pack.v3'),
+                                             ('feature.computation_transform', 'computation_transform.v1')])
+def test_explicit_node_catalog_defaults_compile_without_relaxing_port_restrictions(node_type, version):
+    catalog = get_computation_catalog(node_type=node_type)
+    assert catalog['defaultNodeType'] == node_type
+    assert catalog['items']
+    for item in catalog['items']:
+        assert item['defaultInstance'] == item['defaultInstancesByNodeType'][node_type]
+        ComputationCompiler().compile({'version': version, 'computations': [item['defaultInstance']]})
+
+
 def test_explicit_v2_migration_materializes_typed_v3_inputs_without_mutating_source() -> None:
     source = {
         "version": "indicator_pack.v2",
@@ -285,11 +310,16 @@ def test_every_catalog_default_executes_through_the_same_generic_node_executor()
     for item in get_computation_catalog()["items"]:
         transform = item.get('preferredNodeType') == 'feature.computation_transform'
         if transform:
-            # These kernels consume prior typed features, not raw OHLC alone.
-            # Build real producer output; do not invent absent signal/period data.
-            from test_source_oracle import inputs, pipeline
             from datetime import datetime, timedelta
-            feature_rows, _ = pipeline(inputs(30))
+            if 'frameBindingsByNodeType' in item:
+                # Causal components need prior typed producer output, including
+                # genuine missing volume. Do not fabricate its missing evidence.
+                from test_source_oracle import inputs, pipeline
+                feature_rows, _ = pipeline(inputs(30))
+            else:
+                # Raw OHLCV reducers require finite volume and explicit clocks;
+                # the component oracle intentionally contains missing volume.
+                feature_rows = _bars(30)
             for row in feature_rows:
                 for alias in item['defaultInstance']['outputs'].values():
                     row.pop(alias, None)

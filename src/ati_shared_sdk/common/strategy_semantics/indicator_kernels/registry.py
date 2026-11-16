@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from copy import deepcopy
 
 from .base import IndicatorDefinition, IndicatorKernel
 
@@ -31,6 +31,19 @@ class IndicatorRegistry:
             for _, kernel in sorted(self._items.items())
             if include_hidden or not kernel.definition.hidden
         )
+
+    @staticmethod
+    def _default_instance(instance: dict, node_type: str) -> dict:
+        result = deepcopy(instance)
+        namespace = 'source.' if node_type == 'feature.computation_transform' else 'bar.'
+        def project(ref):
+            return namespace + ref.split('.', 1)[1] if ref.startswith(('bar.', 'source.')) else ref
+        for binding in result['inputs'].values():
+            if binding.get('type') == 'series':
+                binding['ref'] = project(binding['ref'])
+            elif binding.get('type') == 'seriesList':
+                binding['refs'] = [project(ref) for ref in binding['refs']]
+        return result
 
     def catalog(self) -> list[dict[str, object]]:
         items: list[dict[str, object]] = []

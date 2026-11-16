@@ -117,6 +117,35 @@ def test_plain_oversized_internal_metadata_is_not_retained():
         subject._Snapshot().snapshot({"internal": "x" * (subject._MAX_CHARS + 1)})
 
 
+@pytest.mark.parametrize('name', ['pine_atr', 'obv', 'period_extrema'])
+def test_new_native_kernel_implementations_and_instance_overrides_still_fall_back(monkeypatch, name):
+    kernel = next(k for k in subject._NATIVE_KERNELS if k.definition.name == name)
+    assert subject.runtime_catalog_token() is not None
+    with monkeypatch.context() as changed:
+        original = type(kernel).catalog_metadata
+        changed.setattr(type(kernel), 'catalog_metadata', lambda self: original(self))
+        assert subject.runtime_catalog_token() is None
+    with monkeypatch.context() as changed:
+        changed.setitem(vars(kernel), 'compute', lambda *args: {})
+        assert subject.runtime_catalog_token() is None
+    assert subject.runtime_catalog_token() is not None
+
+
+def test_each_component_module_metadata_is_observed_and_callback_replacement_is_rejected(monkeypatch):
+    kernel = next(k for k in subject._NATIVE_KERNELS
+                  if k.definition.name == 'period_extrema' and hasattr(k._module, 'GROUPING_CONTRACT'))
+    before = subject.runtime_catalog_token()
+    catalog = feature_config_registry.get_computation_catalog()['fingerprint']
+    with monkeypatch.context() as changed:
+        changed.setitem(kernel._module.GROUPING_CONTRACT, 'diagnostic_revision', 7)
+        assert subject.runtime_catalog_token() not in (None, before)
+        assert feature_config_registry.get_computation_catalog()['fingerprint'] != catalog
+    with monkeypatch.context() as changed:
+        changed.setattr(kernel, '_scan', lambda *args: ([], {}))
+        assert subject.runtime_catalog_token() is None
+    assert subject.runtime_catalog_token() == before
+
+
 
 def test_native_membership_does_not_rescan_identity_tuples(monkeypatch):
     """Per-bar token cost must remain linear in catalogue size, not quadratic."""

@@ -23,3 +23,22 @@ Both are origin-dependent recursive series. Replay uses an admitted fixed input 
 Batch and continuation use the same reducer. State is bounded, partitioned by symbol/timeframe, and atomically committed only after an entire valid chunk. Timestamps must match anchor rows and increase in UTC (including DST transitions). Explicit open-bar flags, invalid OHLC/nonfinite values, invalid/negative volume, conflicting partitions and damaged checkpoints are rejected. Empty chunks do not advance state. The computation executor may return its ordinary overlapping context suffix; consumers deduplicate by the existing owner cursor, not by altering indicator state.
 
 Select `pine_atr` only when the source requires this gap-preserving rule. VWAP session anchoring and actual order/exit policies are separate contracts, not inferred by either indicator.
+
+## Designer defaults and execution identity
+
+The computation catalog's `defaultInstance` follows `preferredNodeType`.
+Consumers creating a particular supported node use
+`defaultInstancesByNodeType[nodeType]`: `indicator_pack.v3` uses `bar.*` and
+`computation_transform.v1` uses `source.*`. The underlying definition defaults
+remain unchanged; namespaces are still strictly validated by the compiler.
+Prompt/catalog adapters may request `get_computation_catalog(node_type=...)` for
+one node; only compatible defaults are returned and `defaultNodeType` identifies
+that view. Explicit port restrictions remain enforced.
+
+The public catalog `fingerprint` hashes its complete presentation payload.
+`executionFingerprint` hashes the original executable catalog projection before
+the designer defaults are added. The native compiler/cache use that original
+projection, preserving existing plan/checkpoint identities for this UI-only
+change. Real executable definition/default/history/metadata changes still change
+the execution fingerprint. Custom catalog getters retain their existing call and
+fingerprint contract. No stored checkpoint or frozen result is rewritten.

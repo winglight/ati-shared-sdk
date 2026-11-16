@@ -11,6 +11,7 @@ from copy import deepcopy
 import hashlib
 import json
 from typing import Any, Mapping, Sequence
+from ..strategy_semantics.registered_state_programs import registered_program_contract, VERSION as REGISTERED_STATE_VERSION
 
 from .formula_feature_engine import (
     FORMULA_COMPUTATION_LANGUAGE_VERSION,
@@ -662,19 +663,63 @@ def list_indicator_definitions() -> list[dict[str, Any]]:
     return definitions
 
 
-def get_computation_catalog() -> dict[str, Any]:
+def get_computation_catalog(*, execution_only: bool = False, node_type: str | None = None) -> dict[str, Any]:
     from ati_shared_sdk.common.strategy_semantics.indicator_kernels import INDICATOR_REGISTRY
 
+    if node_type not in (None, 'feature.indicator_pack', 'feature.computation_transform'):
+        raise ValueError('Unsupported computation catalog node type')
+    if execution_only and node_type is not None:
+        raise ValueError('Execution catalog is independent of designer node context')
     payload = {
         "schemaVersion": "computation_catalog.v2",
         "formulaLanguageVersion": FORMULA_COMPUTATION_LANGUAGE_VERSION,
         "items": INDICATOR_REGISTRY.catalog(),
     }
     fingerprint_source = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    execution_fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+    if execution_only:
+        return {**payload, "fingerprint": execution_fingerprint}
+    # Keep the original executable projection/hash unchanged for checkpoints.
+    # Node-specific designer defaults are a separate presentation projection.
+    projected = []
+    for item in payload['items']:
+        preferred = item.get('preferredNodeType', 'feature.indicator_pack')
+        defaults = {}
+        for target in item.get('supportedNodeTypes', ['feature.indicator_pack', 'feature.computation_transform']):
+            if target not in ('feature.indicator_pack', 'feature.computation_transform'):
+                continue
+            candidate = INDICATOR_REGISTRY._default_instance(item['defaultInstance'], target)
+            # Preserve explicit kernel port restrictions, e.g. regime bar.frame.
+            if any(port['allowedRefs'] and any(ref not in port['allowedRefs'] for ref in (
+                [candidate['inputs'][port['name']]['ref']] if not port['multiple']
+                else candidate['inputs'][port['name']]['refs']))
+                for port in item['inputs'] if port['name'] in candidate['inputs']):
+                continue
+            defaults[target] = candidate
+        item['defaultInstancesByNodeType'] = defaults
+        if node_type is not None and node_type not in defaults:
+            continue
+        if (node_type or preferred) in defaults:
+            item['defaultInstance'] = deepcopy(defaults[node_type or preferred])
+        projected.append(item)
+    payload['items'] = projected
+    if node_type is not None:
+        payload['defaultNodeType'] = node_type
+    payload['executionFingerprint'] = execution_fingerprint
+    fingerprint_source = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return {
         **payload,
         "fingerprint": hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest(),
     }
+
+
+_NATIVE_COMPUTATION_CATALOG_GETTER = get_computation_catalog
+
+
+def get_execution_computation_catalog(getter=None) -> dict[str, Any]:
+    """Observe custom getters unchanged; native execution excludes UI defaults."""
+    getter = get_computation_catalog if getter is None else getter
+    return getter(execution_only=True) if getter is _NATIVE_COMPUTATION_CATALOG_GETTER else getter()
 
 
 def get_formula_feature_dsl_contract() -> dict[str, Any]:
@@ -1015,7 +1060,6 @@ __all__ = [
     "validate_node_config_template",
 ]
 
-from ..strategy_semantics.registered_state_programs import registered_program_contract, VERSION as REGISTERED_STATE_VERSION
 _registered_program = registered_program_contract()
 _NODE_CONFIG_TEMPLATES['feature.state_machine'] += ({
     'templateId':'state_machine.registered_liquidity_lifecycle',
