@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class RuntimeTraceContext(BaseModel):
@@ -101,13 +101,20 @@ class OrderIntent(RuntimeEnvelope):
     quantity: float = Field(..., gt=0.0)
     order_type: Literal["market", "limit", "stop", "stop_limit"] = Field(alias="orderType")
     ts: str
-    source: Literal["strategy", "risk", "manual", "studio"]
+    source: Literal["strategy", "risk", "manual", "studio", "agent"]
     limit_price: float | None = Field(default=None, alias="limitPrice")
     stop_price: float | None = Field(default=None, alias="stopPrice")
     local_symbol: str | None = Field(default=None, alias="localSymbol")
     contract_id: int | None = Field(default=None, alias="contractId")
     last_trade_date: str | None = Field(default=None, alias="lastTradeDate")
     reduce_only: bool = Field(default=False, alias="reduceOnly")
+
+
+    @model_validator(mode="after")
+    def agent_origin(self):
+        if self.source == "agent" and (self.metadata or self.trace.workflow_id is not None or self.trace.strategy_id is not None or self.trace.node_id is not None):
+            raise ValueError("Agent orders have no system strategy/workflow/node or metadata override; use trace.runId for the Agent task run.")
+        return self
 
 
 class OrderExecutionResult(RuntimeEnvelope):

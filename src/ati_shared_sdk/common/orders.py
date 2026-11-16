@@ -36,6 +36,7 @@ class OrderSource(str, Enum):
     """High-level origin of an order used for analytics."""
 
     MANUAL = "manual"
+    AGENT = "agent"
     STRATEGY = "strategy"
     RISK = "risk"
     SYSTEM = "system"
