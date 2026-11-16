@@ -27,6 +27,7 @@ from ati_shared_sdk.common.order_lifecycle import (
     advance_pending_exit_order,
     create_pending_entry_order,
     create_pending_exit_order,
+    assert_terminal_exit_open_available,
 )
 from ati_shared_sdk.common.prop_evaluation import (
     AccountRuleState,
@@ -1611,6 +1612,7 @@ async def replay_history_batch(
         if (position is not None and request.execution.flatten_at_end
                 and session_equity is not None
                 and session_equity.is_final_session_close(bar)):
+            assert_terminal_exit_open_available(pending_exit_order)
             session_policy.assert_complete(
                 request.execution, position.entry_time, request.timeframe,
                 request.end_time, symbol=position.symbol,
@@ -1648,6 +1650,7 @@ async def replay_history_batch(
             session.execution_feedback.commit_bar(session.processed_bars + index)
     terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
     if position is not None and final_chunk:
+        assert_terminal_exit_open_available(pending_exit_order)
         session_policy.assert_complete(
             request.execution,
             position.entry_time,

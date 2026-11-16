@@ -52,3 +52,30 @@ def test_legacy_market_orders_keep_first_available_bar_behavior():
     p,_=create_pending_entry_order(legacy,order_spec={'orderType':'MKT'},bar_index=0,timestamp='2025-09-03T05:55:00+00:00')
     _,event=advance_pending_entry_order(p,bar(LATE),bar_index=1)
     assert event.state=='FILLED'
+
+
+@pytest.mark.parametrize('state', ['PENDING_ORDER', 'PARTIALLY_FILLED'])
+def test_terminal_boundary_cannot_replace_missing_exact_exit_open(state):
+    from ati_shared_sdk.common.order_lifecycle import assert_terminal_exit_open_available
+    from ati_shared_sdk.common.next_open_diagnostics import NextOpenExecutionError
+    pending, _ = create_pending_exit_order({'symbol':'MES','side':'LONG','quantity':4.},
+        signal(action='SELL'), order_spec={}, bar_index=1, timestamp=OPEN, quantity=4.)
+    pending.state = state
+    before = pending.model_dump(mode='json')
+    with pytest.raises(NextOpenExecutionError, match='exact_next_bar_open_exit_unavailable') as caught:
+        assert_terminal_exit_open_available(pending)
+    assert pending.model_dump(mode='json') == before
+    details = caught.value.next_open_diagnostic['details']
+    assert details['expectedOpenEpoch'] == datetime.fromisoformat(OPEN).timestamp()
+    assert 'observedOpenEpoch' not in details  # Never invent the missing quote.
+
+
+@pytest.mark.parametrize('mode', [None, 'next_observed_open.v1'])
+def test_ordinary_terminal_policy_remains_available_without_exact_exit_contract(mode):
+    from ati_shared_sdk.common.order_lifecycle import assert_terminal_exit_open_available
+    row = signal(action='SELL')
+    if mode is None: row.pop('metadata')
+    else: row['metadata']['nextBarOpenContract'] = mode
+    pending, _ = create_pending_exit_order({'symbol':'MES','side':'LONG','quantity':4.},
+        row, order_spec={}, bar_index=1, timestamp=OPEN, quantity=4.)
+    assert_terminal_exit_open_available(pending)
