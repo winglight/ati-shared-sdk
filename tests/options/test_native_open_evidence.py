@@ -5,10 +5,10 @@ from decimal import Decimal
 from types import SimpleNamespace as N
 
 import pytest
-from algo_trader_broker_sdk import dataclass_to_payload
+from algo_trader_broker_sdk import BrokerContractError, dataclass_to_payload
 from algo_trader_broker_sdk.options import NativeOptionCostObservation, OrderPreview, OptionExecutionRequest, option_request_hash
 
-from ati_shared_sdk.common.options.canonical import utc_string, utc_datetime
+from ati_shared_sdk.common.options.canonical import digest, utc_string, utc_datetime
 from ati_shared_sdk.common.options.entry_risk import OptionEntryPolicyEvidence, OptionEntryMetrics, OptionEntryRequest, _financial_metrics, assess_entry
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.market_reads import market_scope
@@ -32,6 +32,30 @@ def native_sources(golden, family='LONG_CALL', margin='100', fee=None):
 
 def policy_for(raw, **kwargs):
     return build_native_open_policy(raw['spec'], raw['opening_request'], raw['opening_preview'], raw['calendar'], now=NOW, **kwargs)
+
+
+@pytest.mark.parametrize('family', ['LONG_CALL', 'LONG_STRADDLE', 'CALL_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL'])
+def test_native_details_revision_is_distinct_from_economic_contract_hash(golden, family):
+    raw = native_sources(golden, family, fee='1.2')
+    native = _native(raw['opening_request'], OptionExecutionRequest)
+    native = replace(native, legs=tuple(replace(leg, binding=replace(leg.binding,
+        metadata_version='ib-details-' + digest(dict(canonical_id=leg.binding.canonical_id,
+            broker_contract_id=leg.binding.broker_contract_id)))) for leg in native.legs))
+    assert all(leg.binding.metadata_version != binding.metadata_hash
+        for leg, binding in zip(native.legs, raw['spec'].bindings))
+    costs = NativeOptionCostObservation.from_native(scope=market_scope(raw['spec'].execution_target),
+        request_hash=option_request_hash(native), observed_at=utc_string(NOW), api_version='178',
+        native_fields=dict(commission='1.2', minCommission='1.2', maxCommission='1.2', commissionCurrency='USD'))
+    raw['opening_request'] = dataclass_to_payload(native)
+    raw['opening_preview'] = dataclass_to_payload(OrderPreview('BROKER_WHAT_IF', '100', '1.2', 'USD', (), utc_string(NOW), costs))
+    policy = policy_for(raw)
+    assert policy.opening_fee_cash == '1.2'
+    assert policy.native_open_model.opening_request == raw['opening_request']
+    # The broker revision remains bound by the exact native request/cost hash.
+    retained = policy.model_dump(mode='json')
+    retained['native_open_model']['opening_request']['legs'][0]['binding']['metadata_version'] = 'changed-after-preview'
+    with pytest.raises((OptionDomainError, ValueError, BrokerContractError)):
+        OptionEntryPolicyEvidence.model_validate(retained)
 
 
 @pytest.mark.parametrize('family', ['LONG_CALL', 'LONG_STRADDLE', 'CALL_DEBIT_VERTICAL', 'CALL_CREDIT_VERTICAL'])
