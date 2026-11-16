@@ -5,9 +5,31 @@ This adapter only schedules their inputs; it never truncates an unconsumed bar.
 """
 from collections.abc import Mapping
 from copy import deepcopy
-from .computation_runtime_cache import compile_runtime_computation_plan
-from .computation_replay import supports_computation_replay
 from ..strategy_semantics.feature_frame import parse_utc_timestamp
+
+def _source_stamp(row):
+    return parse_utc_timestamp(row['timestamp'],path='source.timestamp')
+
+def _source_rows_ordered(values):
+    # Preserve parsing/error precedence across the entire source, without
+    # retaining a datetime list plus sorted/deduplicated copies of its history.
+    previous=None;ordered=True
+    for row in values:
+        clock=_source_stamp(row)
+        if previous is not None and clock<=previous:ordered=False
+        previous=clock
+    return ordered
+
+def _requested_clocks_present(values,requested):
+    # Both sides are already strictly ordered. Visit each source row at most
+    # once instead of allocating a second all-history datetime set.
+    source=iter(values);clock=None
+    for wanted in requested:
+        while clock is None or clock<wanted:
+            try:clock=_source_stamp(next(source))
+            except StopIteration:return False
+        if clock!=wanted:return False
+    return True
 
 def supports_ordered_mtf_feature_replay(workflow):
     # Compatibility entry point. Eligibility is compiled per node/clock, not
@@ -54,7 +76,7 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
     plan=compile_workflow_replay_plan(workflow)
     if not (plan.pageable and plan.signal_output_supported):raise ValueError('workflow_replay_capability_unavailable: '+repr(plan.issues))
     primary=next(n for n in sources if n.node_id==plan.primary_source)
-    def stamp(row):return parse_utc_timestamp(row['timestamp'],path='source.timestamp')
+    stamp=_source_stamp
     def bar_end(row,node):
         # Same native timestamp=open fallback as _base_feature_rows. No guessed
         # exchange calendar or substitution of a closed HTF clock for primary.
@@ -67,19 +89,21 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
         payload=inputs.get(n.node_id) or (inputs.get('bars') if n==primary else None)
         values=payload.get('bars') if isinstance(payload,Mapping) else payload
         if not isinstance(values,list) or (n==primary and not values):raise ValueError('ordered_page_source_missing')
-        clocks=[stamp(r) for r in values]
-        if clocks!=sorted(set(clocks)):raise ValueError('ordered_page_source_order_invalid')
+        if not _source_rows_ordered(values):raise ValueError('ordered_page_source_order_invalid')
         last=owner.last_outputs.get(n.node_id,{}).get('sourceRow')
         if last is not None:
             from bisect import bisect_left
-            position=bisect_left(clocks,stamp(last))
-            if position<len(values) and clocks[position]==stamp(last) and values[position]!=last:
+            # bisect's key reads only logarithmically many existing rows.
+            # The source order proof above makes a parallel clock array redundant.
+            last_clock=stamp(last)
+            position=bisect_left(values,last_clock,key=stamp)
+            if position<len(values) and stamp(values[position])==last_clock and values[position]!=last:
                 raise ValueError('ordered_source_revision_requires_replay')
         rows[n.node_id]=values
     requested_clocks=[stamp(r) for r in primary_bars]
     if requested_clocks!=sorted(set(requested_clocks)):raise ValueError('ordered_page_primary_order_invalid')
     requested=set(requested_clocks)
-    if not requested or not requested.issubset({stamp(r) for r in rows[primary.node_id]}):raise ValueError('ordered_page_primary_mismatch')
+    if not requested or not _requested_clocks_present(rows[primary.node_id],requested_clocks):raise ValueError('ordered_page_primary_mismatch')
     if owner.last_primary_time is not None and min(requested)<=owner.last_primary_time:raise ValueError('simulation_feature_checkpoint_page_order_invalid')
     last_requested=max(requested)
     fresh=[r for r in rows[primary.node_id] if stamp(r)<=last_requested
