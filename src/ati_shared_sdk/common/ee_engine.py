@@ -471,6 +471,24 @@ def reference_take_profit_price_from_signal(
     return None
 
 
+def bind_ee_entry_references(spec: ExitEngineSpec, context: EEContext, signal: Mapping[str, Any]) -> None:
+    """Seed immutable entry references; later quotes never replace them or loosen stops."""
+    from .pretrade_risk import reference_stop_distance
+    strategy = spec.strategy_ee_spec
+    if strategy is None:
+        return
+    for rule in strategy.layers.risk:
+        if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "hard_stop.reference_price":
+            distance = reference_stop_distance({**signal, "entryPrice": context.position.entry_price,
+                "side": context.position.side}, rule.params)
+            if distance is not None and context.risk.initial_stop_price is None:
+                stop = context.position.entry_price + (-distance if context.position.side == "long" else distance)
+                _seed_initial_risk(context, stop, distance)
+    target = reference_take_profit_price_from_signal(signal, spec)
+    if target is not None and context.risk.initial_take_profit_price is None:
+        context.risk = context.risk.model_copy(update={"initial_take_profit_price": target})
+
+
 def initialize_ee_entry_protection(
     spec: ExitEngineSpec,
     context: EEContext,
