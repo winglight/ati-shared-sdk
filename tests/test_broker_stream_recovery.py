@@ -84,3 +84,42 @@ async def test_owner_lost_during_initial_activation_requests_stream_reconnect():
     assert is_transport_failure(caught.value)
     listener.aclose.assert_awaited_once()
     client._delete.assert_awaited_once_with("/broker/streams/stream")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["listen", "activation"])
+async def test_cancelled_stream_setup_releases_its_native_owner(phase):
+    entered = asyncio.Event()
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+    client = BrokerRunnerClient(object())
+    listener = BlockingListener()
+    client._pubsub = type("PubSub", (), {"listen": AsyncMock(
+        side_effect=blocked if phase == "listen" else None,
+        return_value=listener,
+    )})()
+    client._post = AsyncMock(side_effect=blocked if phase == "activation" else None)
+    client._delete = AsyncMock()
+    task = asyncio.create_task(client._remote_stream({
+        "stream_id": "setup-stream", "channel": "channel", "owner_id": "owner", "activation_required": True,
+    }, None))
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    client._delete.assert_awaited_once_with("/broker/streams/setup-stream")
+    assert listener.aclose.await_count == (phase == "activation")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_pubsub", [False, True])
+async def test_listener_setup_failure_deletes_the_already_created_stream(missing_pubsub):
+    client = BrokerRunnerClient(object())
+    client._delete = AsyncMock()
+    client._pubsub = None if missing_pubsub else type("PubSub", (), {
+        "listen": AsyncMock(side_effect=BrokerConnectionError("listener unavailable"))
+    })()
+    with pytest.raises(BrokerConnectionError):
+        await client._remote_stream({"stream_id": "unheard", "channel": "channel"}, None)
+    client._delete.assert_awaited_once_with("/broker/streams/unheard")
