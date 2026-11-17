@@ -1,0 +1,122 @@
+"""Grounded conditional plans compiled into the existing native workflow/EE."""
+from datetime import datetime, timezone
+from decimal import Decimal
+import math
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field
+from .facts import numeric
+from .contracts import CopilotError
+
+
+class PlanProposal(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str = Field(pattern=r'^[A-Za-z][A-Za-z0-9_]{0,31}$')
+    side: Literal['buy', 'sell']
+    trigger: Literal['close_break', 'close_break_retest']
+    entryFact: str
+    stopFact: str
+    targetFacts: list[str] = Field(min_length=1, max_length=4)
+
+
+async def prepare_existing_plans(complete, source, context, *, request_id):
+    """Structure an archived answer against its original facts, without reanalysis."""
+    from .contracts import canonical
+    original=source['result']
+    schema=dict(type='object',additionalProperties=False,required=['tradePlans'],properties={
+        'tradePlans':dict(type='array',maxItems=4,items=PlanProposal.model_json_schema())})
+    output=await complete(prompt=canonical(dict(task='Extract executable conditional plans from this archived Copilot answer. Do not change the answer, levels or conditions. Return an empty list for unsupported/discretionary conditions. close_break means a completed candle closes beyond the entry level; close_break_retest additionally requires a later completed candle to touch the level and close on the breakout side. Reference only the supplied fact IDs. This is preparation, not permission to execute.',
+        question=source['input']['text'],answer=original['answer'],facts=original.get('facts',[]),outputSchema=schema)),
+        request_id=request_id,response_schema=schema,purpose='copilot.plan.prepare')
+    if not isinstance(output,dict):
+        raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID',502)
+    plans=resolve_plans(output.get('tradePlans'),original.get('facts',[]),context)
+    return dict(original,tradePlans=plans,preparedFrom=source['id'],originQuestion=source['input']['text'],executionAuthority=False)
+
+
+def resolve_plans(proposals, facts, context):
+    if not isinstance(proposals, list) or len(proposals) > 4:
+        raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID', 502)
+    found, identities = [], set()
+    values = {fact['id']: fact for fact in facts}
+    try:
+        for raw in proposals:
+            plan = PlanProposal.model_validate(raw)
+            if plan.id in identities:
+                raise ValueError('duplicate plan')
+            identities.add(plan.id)
+            refs = [plan.entryFact, plan.stopFact, *plan.targetFacts]
+            prices = []
+            for ref in refs:
+                fact = values[ref]
+                # A timestamp, volume, identifier or percentage is not a price.
+                if fact['operation'] not in {'value', 'sum', 'difference'} or not all(
+                    source['pointer'].rsplit('/', 1)[-1].lower() in {
+                        'open', 'high', 'low', 'close', 'last', 'price', 'bid', 'ask',
+                        'last_price', 'lastprice', 'midprice', 'mid_price'}
+                    for source in fact['sources']):
+                    raise ValueError('price evidence required')
+                prices.append(numeric(fact['value']))
+            entry, stop, *targets = prices
+            direction = Decimal(1 if plan.side == 'buy' else -1)
+            if any(value <= 0 for value in prices) or (entry-stop)*direction <= 0 or any((target-entry)*direction <= 0 for target in targets):
+                raise ValueError('invalid price ordering')
+            scope = (context or {}).get('scope') or {}
+            symbol, timeframe = scope.get('instrument'), scope.get('timeframe')
+            from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
+            require_fixed_bar_timeframe_seconds(timeframe)
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError('symbol required')
+            found.append(dict(plan.model_dump(), symbol=symbol.strip().upper(), timeframe=timeframe,
+                entryPrice=str(entry), stopLossPrice=str(stop), takeProfitPrices=[str(value) for value in targets]))
+    except (ValueError, TypeError, KeyError, ArithmeticError):
+        raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID', 502) from None
+    return found
+
+
+def plan_workflow(plan, *, identity, armed_at, expires_at, target_index, direct=False):
+    """Emit one signal after explicit arming; reuse native state, Risk and EE."""
+    symbol, timeframe = plan['symbol'], plan['timeframe']
+    level = float(plan['entryPrice'])
+    stop, target = float(plan['stopLossPrice']), float(plan['takeProfitPrices'][target_index])
+    comparison, touch = ('>', '<=') if plan['side'] == 'buy' else ('<', '>=')
+    touch_field = 'low' if plan['side'] == 'buy' else 'high'
+    from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
+    interval = require_fixed_bar_timeframe_seconds(timeframe)
+    start = datetime.fromtimestamp(math.ceil(armed_at), timezone.utc).isoformat()
+    # Native bars are timestamped at open; eligibility is decided at close.
+    end = datetime.fromtimestamp(math.floor(expires_at-interval), timezone.utc).isoformat()
+    eligible = f'timestamp >= {start!r} and timestamp < {end!r}'
+    # Direct plans use the explicit native command exactly once; background
+    # bars keep protection alive but cannot produce an additional entry.
+    breakout = 'False' if direct else f'{eligible} and close {comparison} {level!r}'
+    transitions = [dict(id='break', **{'from':'WAIT', 'to':'RETEST' if plan['trigger']=='close_break_retest' else 'FIRED'}, when=breakout)]
+    if plan['trigger'] == 'close_break_retest':
+        transitions.append(dict(id='retest', **{'from':'RETEST', 'to':'FIRED'},
+            when=f'{eligible} and {touch_field} {touch} {level!r} and close {comparison} {level!r}'))
+    state = dict(version='feature_state_machine.v1', partitionBy=['symbol'], orderBy='timestamp',
+        evaluation=dict(trigger='bar_close', transitionPolicy='first_match', assignments='simultaneous', nullConditionPolicy='false'),
+        machines=[dict(id='plan', initialState='WAIT', variables={}, transitions=transitions)],
+        exports={'planReady': "machine.plan.state == 'FIRED' and machine.plan.transitioned"})
+    return dict(schemaVersion='strategy-studio-workflow.v3', workflowId='copilot-plan-'+identity,
+        name='Copilot '+plan['side'].upper()+' '+symbol, entryWorkflow=True, specLayeringMode='strategy_v3',
+        executionProfile=dict(mode='live', symbol=symbol, timeframe=timeframe, timezone='America/New_York'),
+        workflowConfig=dict(evaluationMode='stateful_bar', stateful=True),
+        runtimeSemanticsSpec={'schemaVersion':'runtime_semantics.v1','statefulFeatureRuntime':{}},
+        dataSubscriptionSpec={'subscriptions':[dict(symbol=symbol, stream='bars', timeframe=timeframe, realtimeRequired=True)]},
+        outputContract=dict(type='trade_signal_batch', publishable=True),
+        runtimeSpecs=dict(riskSpec=dict(schemaVersion='strategy-risk-overlay.v3',rules=[]),
+            eeSpec=dict(schemaVersion='strategy-exit-lifecycle.v3',rules=[
+                dict(ruleId='copilot-stop',layer='risk',semantic='hard_stop.reference_price',enabled=True,triggerParams=dict(mode='reference_price',reference='copilotStop')),
+                dict(ruleId='copilot-target',layer='profit',semantic='take_profit.reference_price',enabled=True,triggerParams=dict(mode='reference_price',reference='copilotTarget'))])),
+        nodes=[dict(nodeId='bars',title='Bars',type='source.market_bars',config=dict(symbol=symbol,timeframe=timeframe,lookbackBars=2)),
+            dict(nodeId='prices',title='Prices',type='feature.indicator_pack',config={'version':'indicator_pack.v2','features':[], 'derivedFeatures':{'planPrice':'close'}}),
+            dict(nodeId='condition',title='Condition',type='feature.state_machine',config=state),
+            dict(nodeId='decision',title='Plan',type='decision.signal_rule_engine',config=dict(version='signal_rule_engine.dsl.v2',direction='long_only' if plan['side']=='buy' else 'short_only',combine='all',
+                entryRules=[dict(id='ready',left=dict(type='feature',ref='planReady'),operator='eq',right=dict(type='constant',value=True))],exitRules=[],
+                signalTemplate=dict(entryPrice=dict(type='bar',field='close'),referenceLevels={
+                    'copilotStop':dict(type='constant',value=stop),'copilotTarget':dict(type='constant',value=target)}))),
+            dict(nodeId='signals',title='Signal',type='execution.trade_signal_batch',config={})],
+        edges=[dict(fromNodeId='bars',toNodeId='prices',toInputKey='bars',fromPath='$.data.bars'),
+            dict(fromNodeId='prices',toNodeId='condition',toInputKey='features',fromPath='$'),
+            dict(fromNodeId='condition',toNodeId='decision',toInputKey='features',fromPath='$'),
+            dict(fromNodeId='decision',toNodeId='signals',toInputKey='decision',fromPath='$')],outputNodeId='signals')
