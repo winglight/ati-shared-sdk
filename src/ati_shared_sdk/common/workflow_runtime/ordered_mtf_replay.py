@@ -4,6 +4,7 @@ Existing computation/state-machine owners implement all state transitions.
 This adapter only schedules their inputs; it never truncates an unconsumed bar.
 """
 from collections.abc import Mapping
+from bisect import bisect_left, bisect_right
 from copy import deepcopy
 from ..strategy_semantics.feature_frame import parse_utc_timestamp
 
@@ -92,7 +93,6 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
         if not _source_rows_ordered(values):raise ValueError('ordered_page_source_order_invalid')
         last=owner.last_outputs.get(n.node_id,{}).get('sourceRow')
         if last is not None:
-            from bisect import bisect_left
             # bisect's key reads only logarithmically many existing rows.
             # The source order proof above makes a parallel clock array redundant.
             last_clock=stamp(last)
@@ -100,21 +100,29 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
             if position<len(values) and stamp(values[position])==last_clock and values[position]!=last:
                 raise ValueError('ordered_source_revision_requires_replay')
         rows[n.node_id]=values
-    requested_clocks=[stamp(r) for r in primary_bars]
-    if requested_clocks!=sorted(set(requested_clocks)):raise ValueError('ordered_page_primary_order_invalid')
-    requested=set(requested_clocks)
-    if not requested or not _requested_clocks_present(rows[primary.node_id],requested_clocks):raise ValueError('ordered_page_primary_mismatch')
-    if owner.last_primary_time is not None and min(requested)<=owner.last_primary_time:raise ValueError('simulation_feature_checkpoint_page_order_invalid')
-    last_requested=max(requested)
-    fresh=[r for r in rows[primary.node_id] if stamp(r)<=last_requested
-           and (owner.last_primary_time is None or stamp(r)>owner.last_primary_time)]
-    if not fresh:raise ValueError('ordered_page_not_advanced')
+    # Reuse caller-owned score rows instead of allocating all-history clock
+    # lists/sets. One-shot iterables retain compatibility via a reference list.
+    if not isinstance(primary_bars,(list,tuple)):primary_bars=list(primary_bars)
+    if not _source_rows_ordered(primary_bars):raise ValueError('ordered_page_primary_order_invalid')
+    if not primary_bars or not _requested_clocks_present(rows[primary.node_id],(stamp(r) for r in primary_bars)):
+        raise ValueError('ordered_page_primary_mismatch')
+    if owner.last_primary_time is not None and stamp(primary_bars[0])<=owner.last_primary_time:
+        raise ValueError('simulation_feature_checkpoint_page_order_invalid')
+    last_requested=stamp(primary_bars[-1])
+    primary_values=rows[primary.node_id]
+    first_index=(0 if owner.last_primary_time is None else
+                 bisect_right(primary_values,owner.last_primary_time,key=stamp))
+    end_index=bisect_right(primary_values,last_requested,key=stamp)
+    if first_index>=end_index:raise ValueError('ordered_page_not_advanced')
+    def requested(clock):
+        index=bisect_left(primary_bars,clock,key=stamp)
+        return index<len(primary_bars) and stamp(primary_bars[index])==clock
     staged=copy.copy(owner)
     for key in ('checkpoints','previous_rows','last_outputs'):
         setattr(staged,key,_copy_runtime_containers(getattr(owner,key)))
     options={**run_options,'computation_replay_states':_copy_runtime_containers(computations)}
     if owner.last_primary_time is None:
-        initial_cutoff=bar_end(fresh[0],primary)
+        initial_cutoff=bar_end(primary_values[first_index],primary)
         for source in sources:
             if source!=primary and (not rows[source.node_id] or bar_end(rows[source.node_id][0],source)>=initial_cutoff):
                 staged.last_outputs.setdefault(source.node_id,{})['emptyStartSchema']=True
@@ -122,8 +130,8 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
     variables={**variables,'__emptyContextWarmupSources__':schema_sources}
     signals=[]
     cursors={n.node_id:0 for n in sources}
-    for offset in range(0,len(fresh),page_size):
-        page=fresh[offset:offset+page_size]
+    for offset in range(first_index,end_index,page_size):
+        page=primary_values[offset:min(offset+page_size,end_index)]
         cutoff=bar_end(page[-1],primary)
         page_inputs={**inputs,'bars':page,'bar':page[-1]}
         for n in sources:
@@ -150,7 +158,9 @@ async def _run_ordered_signal_pages(owner,engine,workflow,*,inputs,variables,pri
         # Carried feature context can emit an otherwise valid signal again.
         # Keep all candidates for newly owned bars, not earlier page clocks.
         page_clocks={stamp(row) for row in page}
-        signals.extend(r for r in _extract_signal_rows(result.output) if stamp(r) in requested and stamp(r) in page_clocks)
+        for signal in _extract_signal_rows(result.output):
+            clock=stamp(signal)
+            if clock in page_clocks and requested(clock):signals.append(signal)
     result.output={**result.output,'signals':signals,'runtimeSignals':[],'latestSignal':None,
         'data':{**result.output.get('data',{}),'signals':signals,'runtimeSignals':[],'latestSignal':None},
         'meta':{**result.output.get('meta',{}),'count':len(signals)},
