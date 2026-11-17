@@ -2,6 +2,8 @@
 
 import httpx
 from pydantic import ValidationError
+from ..discovery import ServiceDiscoveryError
+from .errors import BrokerConnectionError
 
 from algo_trader_broker_sdk import dataclass_to_payload, BrokerContractError
 from .options import (
@@ -175,11 +177,11 @@ class OptionsReadClientMixin:
         token = self._options_service_token
         if not token:
             raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "An explicit options service credential is required.", status=503)
-        client = await self._ensure_client()
         try:
+            client = await self._ensure_client()
             response = await client.post("/broker/options/v1" + path, content=canonical_bytes(payload),
                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, timeout=self._timeout)
-        except httpx.TransportError as exc:
+        except (httpx.TransportError, ServiceDiscoveryError, BrokerConnectionError) as exc:
             # Only fixed read endpoints receive transport-stage diagnostics. Do not
             # expose exception text/URLs, infer DNS failures, or retry requests.
             read_paths = {"/history", "/underlying/history", "/snapshots"}
