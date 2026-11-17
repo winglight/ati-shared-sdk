@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ati_shared_sdk.common.ee_engine import (
     EEContext, EEPosition, EERiskState, estimate_ee_atr, extract_ee_atr_period,
-    initialize_ee_entry_protection, reference_take_profit_price_from_signal, has_reference_take_profit,
+    initialize_ee_entry_protection, reference_take_profit_price_from_signal, has_reference_take_profit, bind_ee_entry_references,
 )
 from ati_shared_sdk.common.execution_templates import (
     FEE_PROFILE_IBKR_DEFAULT_V1, FeeFill, calculate_fill_fees, resolve_fee_profile,
@@ -626,6 +626,11 @@ class HistoricalEconomicsMixin:
                     initialTakeProfitPrice=reference_take_profit_price_from_signal(signal, ee_spec),
                 ),
             )
+            if ee_spec.strategy_ee_spec is not None and any(
+                rule.enabled and resolve_ee_rule_semantic(rule.type,rule.params)=='partial_take_profit.reference_price'
+                for rule in ee_spec.strategy_ee_spec.layers.profit
+            ):
+                bind_ee_entry_references(ee_spec, ee_context, signal)
         state.markers.append(
             {
                 "time": entry_time.isoformat(),

@@ -44,6 +44,7 @@ _EE_RULES: dict[str, dict[str, Any]] = {
     "take_profit.fixed_points": {"layer": "profit", "type": "takeProfit"},
     "take_profit.atr_multiple": {"layer": "profit", "type": "takeProfit"},
     "take_profit.reference_price": {"layer": "profit", "type": "takeProfit"},
+    "partial_take_profit.reference_price": {"layer": "profit", "type": "partialTakeProfit"},
     "partial_take_profit.rr_ladder": {"layer": "profit", "type": "partialTakeProfit"},
     "break_even.after_rr": {"layer": "profit", "type": "breakEven"},
     "trailing_stop.atr": {"layer": "profit", "type": "trailingStop"},
@@ -444,6 +445,8 @@ def resolve_ee_rule_semantic(
         if mode in {"risk_reward", "rr", "r_multiple"} or values.get("rr") is not None:
             return "take_profit.rr"
         return None
+    if type_token == "partialtakeprofit" and mode == "reference_price":
+        return "partial_take_profit.reference_price"
     if type_token == "timestop":
         if values.get("minMfeRR") is not None or values.get("min_mfe_rr") is not None:
             return "time_stop.mfe_below_rr"
@@ -536,11 +539,15 @@ def require_executable_ee_rule(
         positive_key = None
     if positive_key is not None and not positive(params.get(positive_key)):
         raise ValueError(f"EE rule {rule_id}: {semantic} requires finite positive {positive_key}.")
-    if semantic == "take_profit.reference_price":
+    if semantic in {"take_profit.reference_price", "partial_take_profit.reference_price"}:
         reference = params.get("reference")
         if not isinstance(reference, str) or not reference.strip():
             raise ValueError(f"EE rule {rule_id}: reference take profit requires a non-empty reference name.")
         allowed = {"mode", "reference", "orderType"}
+        if semantic == "partial_take_profit.reference_price":
+            allowed.add("closeQuantity")
+            if not positive(params.get("closeQuantity")):
+                raise ValueError(f"EE rule {rule_id}: partial reference target requires closeQuantity > 0.")
         if set(params) - allowed:
             raise ValueError(f"EE rule {rule_id}: reference take profit contains unsupported parameters.")
         if params.get("orderType") not in {None, "limit"}:
@@ -822,6 +829,12 @@ def get_ee_requirement_materialization_contract() -> dict[str, Any]:
                 "referenceBinding": "entry signal referenceLevels; frozen once per filled position",
                 "tickRounding": "long floor; short ceiling",
                 "missingReferencePolicy": "explicit risk exit; no fallback target",
+            },
+            "partial_take_profit.reference_price": {
+                "requiredParams": ["mode", "reference", "closeQuantity"],
+                "supportedParams": ["mode", "reference", "closeQuantity", "orderType"],
+                "referenceBinding": "immutable entry signal referenceLevels",
+                "quantityPolicy": "close at most closeQuantity remaining units once; preserve residual stop and final target",
             },
             "partial_take_profit.rr_ladder": {
                 "requiredParams": ["levels"],

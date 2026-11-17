@@ -638,6 +638,19 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
             assert current.count(addition) == 1
             current = current.replace(addition, "", 1)
 
+    # Absolute partial targets deliberately add one entry-reference binding.
+    # Live and full/chunked historical replay certify the opt-in behavior.
+    if name == "_apply_signal":
+        partial_binding = (
+            "            if ee_spec.strategy_ee_spec is not None and any(\n"
+            "                rule.enabled and resolve_ee_rule_semantic(rule.type,rule.params)=='partial_take_profit.reference_price'\n"
+            "                for rule in ee_spec.strategy_ee_spec.layers.profit\n"
+            "            ):\n"
+            "                bind_ee_entry_references(ee_spec, ee_context, signal)\n"
+        )
+        assert current.count(partial_binding) == 1
+        current = current.replace(partial_binding, "", 1)
+
     # New reference-target behavior has its own fill/cost/replay tests. Strip
     # only these exact reviewed additions; every legacy AST remains compared.
     reviewed_reference_changes = {

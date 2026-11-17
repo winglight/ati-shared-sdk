@@ -73,11 +73,48 @@ def resolve_plans(proposals, facts, context):
     return found
 
 
+def confirmed_execution_plan(plan, *, stop=None, targets=None, first_quantity=None, quantity):
+    """Validate explicit user prices without rewriting the frozen Copilot evidence."""
+    result = dict(plan)
+    if stop is not None:
+        result['stopLossPrice'] = str(numeric(stop))
+    if targets is not None:
+        if not 1 <= len(targets) <= 2:
+            raise ValueError('COPILOT_PLAN_PRICES_INVALID')
+        result['takeProfitPrices'] = [str(numeric(price)) for price in targets]
+    direction = Decimal(1 if plan['side']=='buy' else -1)
+    entry, stop_value = numeric(plan['entryPrice']), numeric(result['stopLossPrice'])
+    prices = [numeric(price) for price in result['takeProfitPrices']]
+    if stop_value <= 0 or (entry-stop_value)*direction <= 0 or any(price<=0 or (price-entry)*direction<=0 for price in prices):
+        raise ValueError('COPILOT_PLAN_PRICES_INVALID')
+    if first_quantity is not None:
+        if quantity <= 1 or not 0 < first_quantity < quantity or targets is None or len(prices)!=2 or (prices[1]-prices[0])*direction<=0:
+            raise ValueError('COPILOT_PLAN_SPLIT_INVALID')
+        from ati_shared_sdk.common.historical_runtime.quantities import executable_quantity
+        try:
+            executable_quantity(plan.get('symbol',''), first_quantity)
+            executable_quantity(plan.get('symbol',''), quantity-first_quantity)
+        except ValueError:
+            raise ValueError('COPILOT_PLAN_SPLIT_INVALID') from None
+        result['partialCloseQuantity'] = first_quantity
+    elif targets is not None and len(prices)!=1:
+        raise ValueError('COPILOT_PLAN_SPLIT_INVALID')
+    return result
+
+
 def plan_workflow(plan, *, identity, armed_at, expires_at, target_index, direct=False):
     """Emit one signal after explicit arming; reuse native state, Risk and EE."""
     symbol, timeframe = plan['symbol'], plan['timeframe']
     level = float(plan['entryPrice'])
-    stop, target = float(plan['stopLossPrice']), float(plan['takeProfitPrices'][target_index])
+    stop, target = float(plan['stopLossPrice']), float(plan['takeProfitPrices'][1 if plan.get('partialCloseQuantity') else target_index])
+    partial = plan.get('partialCloseQuantity')
+    references = {'copilotStop':dict(type='constant',value=stop),'copilotTarget':dict(type='constant',value=target)}
+    rules = [dict(ruleId='copilot-stop',layer='risk',semantic='hard_stop.reference_price',enabled=True,triggerParams=dict(mode='reference_price',reference='copilotStop')),
+        dict(ruleId='copilot-target',layer='profit',semantic='take_profit.reference_price',enabled=True,triggerParams=dict(mode='reference_price',reference='copilotTarget'))]
+    if partial:
+        references['copilotPartialTarget'] = dict(type='constant',value=float(plan['takeProfitPrices'][0]))
+        rules.append(dict(ruleId='copilot-partial-target',layer='profit',semantic='partial_take_profit.reference_price',enabled=True,
+            triggerParams=dict(mode='reference_price',reference='copilotPartialTarget',closeQuantity=partial)))
     comparison, touch = ('>', '<=') if plan['side'] == 'buy' else ('<', '>=')
     touch_field = 'low' if plan['side'] == 'buy' else 'high'
     from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
@@ -105,16 +142,13 @@ def plan_workflow(plan, *, identity, armed_at, expires_at, target_index, direct=
         dataSubscriptionSpec={'subscriptions':[dict(symbol=symbol, stream='bars', timeframe=timeframe, realtimeRequired=True)]},
         outputContract=dict(type='trade_signal_batch', publishable=True),
         runtimeSpecs=dict(riskSpec=dict(schemaVersion='strategy-risk-overlay.v3',rules=[]),
-            eeSpec=dict(schemaVersion='strategy-exit-lifecycle.v3',rules=[
-                dict(ruleId='copilot-stop',layer='risk',semantic='hard_stop.reference_price',enabled=True,triggerParams=dict(mode='reference_price',reference='copilotStop')),
-                dict(ruleId='copilot-target',layer='profit',semantic='take_profit.reference_price',enabled=True,triggerParams=dict(mode='reference_price',reference='copilotTarget'))])),
+            eeSpec=dict(schemaVersion='strategy-exit-lifecycle.v3',rules=rules)),
         nodes=[dict(nodeId='bars',title='Bars',type='source.market_bars',config=dict(symbol=symbol,timeframe=timeframe,lookbackBars=2)),
             dict(nodeId='prices',title='Prices',type='feature.indicator_pack',config={'version':'indicator_pack.v2','features':[], 'derivedFeatures':{'planPrice':'close'}}),
             dict(nodeId='condition',title='Condition',type='feature.state_machine',config=state),
             dict(nodeId='decision',title='Plan',type='decision.signal_rule_engine',config=dict(version='signal_rule_engine.dsl.v2',direction='long_only' if plan['side']=='buy' else 'short_only',combine='all',
                 entryRules=[dict(id='ready',left=dict(type='feature',ref='planReady'),operator='eq',right=dict(type='constant',value=True))],exitRules=[],
-                signalTemplate=dict(entryPrice=dict(type='bar',field='close'),referenceLevels={
-                    'copilotStop':dict(type='constant',value=stop),'copilotTarget':dict(type='constant',value=target)}))),
+                signalTemplate=dict(entryPrice=dict(type='bar',field='close'),referenceLevels=references))),
             dict(nodeId='signals',title='Signal',type='execution.trade_signal_batch',config={})],
         edges=[dict(fromNodeId='bars',toNodeId='prices',toInputKey='bars',fromPath='$.data.bars'),
             dict(fromNodeId='prices',toNodeId='condition',toInputKey='features',fromPath='$'),

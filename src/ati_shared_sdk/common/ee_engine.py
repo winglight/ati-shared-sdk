@@ -40,6 +40,7 @@ SUPPORTED_EE_RULE_SEMANTICS: frozenset[str] = frozenset(
         "take_profit.fixed_points",
         "take_profit.atr_multiple",
         "take_profit.reference_price",
+        "partial_take_profit.reference_price",
         "partial_take_profit.rr_ladder",
         "break_even.after_rr",
         "trailing_stop.atr",
@@ -484,6 +485,12 @@ def bind_ee_entry_references(spec: ExitEngineSpec, context: EEContext, signal: M
             if distance is not None and context.risk.initial_stop_price is None:
                 stop = context.position.entry_price + (-distance if context.position.side == "long" else distance)
                 _seed_initial_risk(context, stop, distance)
+    for rule in strategy.layers.profit:
+        if rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "partial_take_profit.reference_price":
+            raw = (signal.get("referenceLevels") or {}).get(rule.params["reference"])
+            key = "entryReference:"+rule.rule_id
+            if key not in context.orders and type(raw) in (int, float) and math.isfinite(raw):
+                context.orders[key] = float(raw)
     target = reference_take_profit_price_from_signal(signal, spec)
     if target is not None and context.risk.initial_take_profit_price is None:
         context.risk = context.risk.model_copy(update={"initial_take_profit_price": target})
@@ -1064,6 +1071,25 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         return None
     params = rule.params
     semantic = resolve_ee_rule_semantic(rule.type, params)
+    if semantic == "partial_take_profit.reference_price":
+        if context.triggered_rules.get(rule.rule_id, {}).get("triggered"):
+            return None
+        reference = context.orders.get("entryReference:"+rule.rule_id)
+        if not isinstance(reference, (int, float)) or not math.isfinite(reference):
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
+                             "required_reference_take_profit_missing", target_price=market.price)
+        target = _normalize_stop_price(context, reference)
+        valid = target > context.position.entry_price if context.position.side == "long" else target < context.position.entry_price
+        if not valid:
+            return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
+                             "invalid_reference_take_profit", target_price=market.price)
+        if _rule_trigger_due(spec, rule, market) and _take_profit_already_crossed(context, market, target):
+            quantity = min(float(params["closeQuantity"]), context.position.quantity)
+            return _decision(spec, context, "PARTIAL_EXIT", "profit", rule.rule_id, 25,
+                "partial_take_profit_reference_price", target_price=target,
+                close_percent=quantity/context.position.quantity,
+                extra_explanation={"takeProfitThresholdPrice": target, "closeQuantity": quantity})
+        return None
     if semantic == "take_profit.reference_price":
         reference = context.risk.initial_take_profit_price
         if reference is None or not math.isfinite(reference):
