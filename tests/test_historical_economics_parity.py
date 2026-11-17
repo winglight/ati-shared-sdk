@@ -498,9 +498,14 @@ def test_production_dependency_graph_excludes_cloud_live_and_broker_clients():
     ],
 )
 def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
+    _assert_economic_method_parity(
+        name, inspect.getsource(getattr(HistoricalEconomicsMixin, name))
+    )
+
+
+def _assert_economic_method_parity(name, current):
     import textwrap
 
-    current = inspect.getsource(getattr(HistoricalEconomicsMixin, name))
     legacy = inspect.getsource(getattr(LegacyRunner, name))
     current = current.replace("HistoricalEconomicsMixin.", "StudioBacktestRunner.")
     current = current.replace("self._historical_trade_record_type(", "StudioBacktestTradeRecord(")
@@ -512,6 +517,9 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
         "self._historical_policies.session_policy.entry_time(", "frozen_entry_time("
     )
     current = current.replace("self._historical_policies.trading_timezone(", "trading_timezone(")
+
+    if name == "_close_position":
+        current = _normalize_reviewed_close_extensions(current)
 
     # REQ175 adds an opt-in native portfolio exposure input. Normalize only
     # its exact reviewed additions; legacy defaults and all other AST nodes
@@ -735,6 +743,144 @@ def test_all_economic_methods_have_only_whitelisted_adapter_changes(name):
     assert ast.dump(AdapterImports().visit(ast.parse(textwrap.dedent(current)))) == ast.dump(
         AdapterImports().visit(ast.parse(textwrap.dedent(legacy)))
     )
+
+
+def _normalize_reviewed_close_extensions(current):
+    # BUG-718 (80afbcf) prepays entry commission and permits source protective
+    # fills at entry time. 728d4c0 adds the passive causal receipt. These are
+    # explicit extensions to the immutable f4be918d baseline, not legacy adapter
+    # renames. Pin their exact bodies AND their neighboring statements: moving
+    # a guard/observation or changing a fee must still fail the frozen AST gate.
+    # Behavioral coverage: source_execution_replay, source_fee_actual_replay,
+    # causal_entry_observation, and the close-boundary cases below.
+    immediate_prefix = (
+        '        entry_exit = (getattr(position, "entry_order", None) or {}).get("entryProtectionExit", {})\n'
+        '        immediate_protection = (\n'
+        '            isinstance(entry_exit, Mapping) and entry_exit.get("reason") == reason\n'
+        '            and exit_time == position.entry_time\n'
+        '        )\n'
+    )
+    source_immediate = (
+        "        if (getattr(state.request.execution, 'sourceExecutionContract', None) is not None\n"
+        "                and reason in {'source_stop', 'source_target'}\n"
+        "                and bar['timestamp'] >= position.entry_time and exit_time == position.entry_time):\n"
+        '            immediate_protection = True\n'
+    )
+    time_guard = '        if exit_time <= position.entry_time and not immediate_protection:\n'
+    observation = (
+        '        from .causal_entry_observation import observe_native_trade\n'
+        '        observe_native_trade(position, trade)\n'
+    )
+    prepaid_return = (
+        '        prepaid = 0.0\n'
+        "        if getattr(state.request.execution, 'sourceExecutionContract', None) is not None:\n"
+        "            prepaid = position.entry_order.get('sourceEntryCommissionPaid')\n"
+        '            if prepaid != entry_commission:\n'
+        "                raise ValueError('source_execution_entry_commission_checkpoint_mismatch')\n"
+        '        return None, cash + pnl + prepaid\n'
+    )
+    changes = [
+        (immediate_prefix + source_immediate + time_guard, immediate_prefix + time_guard),
+        ('        )\n' + observation + '        state.trades.append(trade)\n',
+         '        )\n        state.trades.append(trade)\n'),
+        ('        )\n' + prepaid_return, '        )\n        return None, cash + pnl\n'),
+    ]
+    for reviewed, original in changes:
+        assert current.count(reviewed) == 1, "Unreviewed historical close extension"
+        current = current.replace(reviewed, original, 1)
+    return current
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("and reason in {'source_stop', 'source_target'}", "and reason in {'source_stop', 'source_target', 'RTH_END'}"),
+        ("and bar['timestamp'] >= position.entry_time", "and bar['timestamp'] <= position.entry_time"),
+        ("and exit_time == position.entry_time):", "and exit_time <= position.entry_time):"),
+        ("'sourceExecutionContract', None) is not None", "'sourceExecutionContract', None) is None"),
+        ('        observe_native_trade(position, trade)\n', '        observe_native_trade(position, trade)\n        observe_native_trade(position, trade)\n'),
+        ('observe_native_trade(position, trade)', 'observe_native_trade(trade, position)'),
+        ('        observe_native_trade(position, trade)\n        state.trades.append(trade)\n',
+         '        state.trades.append(trade)\n        observe_native_trade(position, trade)\n'),
+        ('if prepaid != entry_commission:', 'if prepaid < entry_commission:'),
+        ('cash + pnl + prepaid', 'cash + pnl - prepaid'),
+        ('        return None, cash + pnl + prepaid\n', '        cash += 1\n        return None, cash + pnl + prepaid\n'),
+        ('gross_pnl - commission', 'gross_pnl + commission'),
+        ('position.quantity * multiplier * point_value', 'position.quantity * multiplier'),
+    ],
+)
+def test_close_parity_rejects_extension_and_legacy_economic_mutations(old, new):
+    current = inspect.getsource(HistoricalEconomicsMixin._close_position)
+    assert old in current
+    with pytest.raises(AssertionError):
+        _assert_economic_method_parity('_close_position', current.replace(old, new))
+
+
+def _source_close_state():
+    from ati_shared_sdk.common.historical_runtime.models import HistoricalExecutionConfig
+    from test_source_execution_replay import binding, contract
+
+    source = contract()
+    s = state()
+    s.request.symbols = ['MNQ']
+    s.request.execution = HistoricalExecutionConfig(
+        sourceExecutionContract=source, sourceExecutionHistoryBinding=binding(source),
+        initialCash=10000, defaultQuantity=1, flattenAtEnd=False,
+        commissionModel='cash_per_contract', commissionPerContract=0.5,
+        fillModel={'type': 'bar_close'}, slippageModel={'type': 'fixed_ticks', 'ticks': 0},
+    )
+    return s
+
+
+@pytest.mark.parametrize('side', ['LONG', 'SHORT'])
+@pytest.mark.parametrize(
+    'source,reason,bar_minutes,exit_seconds,expected_minutes',
+    [
+        (True, 'source_stop', 0, 0, 0),
+        (True, 'source_target', 0, 0, 0),
+        (False, 'source_stop', 0, 0, 5),
+        (True, 'source_reverse', 0, 0, 5),
+        (True, 'RTH_END', 0, 0, 5),
+        (True, 'source_stop', 0, -1, 5),
+        (True, 'source_stop', -5, 0, None),
+    ],
+)
+def test_source_immediate_close_has_exact_time_and_reason_boundary(
+    side, source, reason, bar_minutes, exit_seconds, expected_minutes
+):
+    s = _source_close_state() if source else state(commissionPerContract=0.5)
+    position = _OpenPosition('MNQ', side, 1, START, 100)
+    position.entry_order['sourceEntryCommissionPaid'] = 0.5
+    args = dict(
+        state=s, position=position, bar={'timestamp': START + timedelta(minutes=bar_minutes)},
+        price=101 if side == 'LONG' else 99, cash=9999.5 if source else 10000,
+        point_value=2, reason=reason, ee_rule_id='source-test' if source else None,
+        exit_time=START + timedelta(seconds=exit_seconds),
+    )
+    if expected_minutes is None:
+        with pytest.raises(ValueError, match='exit must be later'):
+            SharedOwner()._close_position(**args)
+        assert s.trades == s.markers == []
+        return
+    result = SharedOwner()._close_position(**args)
+    trade = s.trades[0]
+    assert result == (None, 10001)
+    assert trade.exit_time == START + timedelta(minutes=expected_minutes)
+    assert trade.holding_seconds == expected_minutes * 60
+    assert trade.grossPnl == 2 and trade.commission == 1 and trade.pnl == 1
+
+
+@pytest.mark.parametrize('paid', [None, 0, 0.25, 0.75, 1])
+def test_source_close_rejects_missing_or_mismatched_prepaid_entry_fee(paid):
+    s = _source_close_state()
+    position = _OpenPosition('MNQ', 'LONG', 1, START, 100)
+    if paid is not None:
+        position.entry_order['sourceEntryCommissionPaid'] = paid
+    with pytest.raises(ValueError, match='source_execution_entry_commission_checkpoint_mismatch'):
+        SharedOwner()._close_position(
+            state=s, position=position, bar={'timestamp': START + timedelta(minutes=5)},
+            price=101, cash=9999.5, point_value=2, reason='source_target', ee_rule_id=None,
+        )
 
 
 def test_neutral_trade_record_retains_original_field_aliases_and_validation():

@@ -3,7 +3,10 @@
 from __future__ import annotations
 import ast
 import inspect
+import json
+from copy import deepcopy
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
@@ -19,23 +22,41 @@ def test_execution_schema_names_aliases_defaults_and_validation_are_unchanged():
     assert models.HistoricalExecutionConfig is models.StudioBacktestExecutionConfig
     assert models.HistoricalFillModel is models.StudioBacktestFillModel
     assert models.HistoricalSlippageModel is models.StudioBacktestSlippageModel
-    schema = models.HistoricalExecutionConfig.model_json_schema()
-    # Explicit opt-in geometry adds a strict type; legacy defaults stay unchanged.
-    geometry = schema["properties"].pop("strategyEntryGeometry")
-    assert geometry["default"] is None
-    assert schema["$defs"].pop("StrategyEntryGeometry")["additionalProperties"] is False
-    # The original schema addition is a strict optional owned-research policy;
-    # absent policy must retain every legacy field/default and serialized byte.
-    added = schema["properties"].pop("researchObservedBarPolicy")
-    assert added["default"] is None
-    assert schema["$defs"].pop("ResearchObservedBarPolicy")["additionalProperties"] is False
-    assert schema == ReferenceExecution.model_json_schema()
+    _assert_execution_schema_parity(models.HistoricalExecutionConfig.model_json_schema())
     assert models.HistoricalExecutionConfig().model_dump(
         by_alias=True
     ) == ReferenceExecution().model_dump(by_alias=True)
     assert models.HistoricalExecutionConfig().flatten_at_end is True
     assert models.HistoricalExecutionConfig().fill_model.type == "next_bar_open"
     assert models.HistoricalExecutionConfig().initial_cash == 100000
+
+
+def _assert_execution_schema_parity(schema):
+    # Freeze the entire reviewed opt-in extension, including definitions,
+    # discriminators, numeric bounds, aliases and defaults. Do not discard
+    # arbitrary new fields/definitions or regenerate this fixture at test time.
+    additions = json.loads((Path(__file__).parent / 'fixtures' /
+                            'historical_execution_schema_extensions.json').read_text())
+    expected = ReferenceExecution.model_json_schema()
+    for section in ('properties', '$defs'):
+        assert not expected[section].keys() & additions[section].keys()
+        expected[section].update(additions[section])
+    assert schema == expected
+
+
+@pytest.mark.parametrize('mutation', [
+    lambda s: s['properties']['sourceExecutionContract'].update(default={}),
+    lambda s: s['$defs']['SourceExecutionContract'].update(additionalProperties=True),
+    lambda s: s['$defs']['HistoricalEntryCapacitySpec']['properties']['maxConcurrentEntries'].update(enum=[1, 2, 5, 100]),
+    lambda s: s['properties']['initialCash'].update(default=1),
+    lambda s: s['properties'].update(unreviewed={'type': 'number', 'default': None}),
+    lambda s: s['$defs'].update(Unreviewed={'type': 'object'}),
+])
+def test_execution_schema_guard_rejects_unreviewed_extension_and_legacy_changes(mutation):
+    schema = deepcopy(models.HistoricalExecutionConfig.model_json_schema())
+    mutation(schema)
+    with pytest.raises(AssertionError):
+        _assert_execution_schema_parity(schema)
 
 
 @pytest.mark.parametrize(
@@ -108,17 +129,70 @@ def test_holding_limit_legacy_migration_is_identical(legacy, timeframe):
 
 
 def test_session_policy_module_is_mechanically_identical():
-    actual = ast.parse(inspect.getsource(session_policy))
+    _assert_session_policy_parity(inspect.getsource(session_policy))
+
+
+def _assert_session_policy_parity(source):
+    # Pin source-owned close and fixed-session additions in their original
+    # positions. The frozen calendar, admission order, and all other AST remain
+    # exact; their opt-in behavior has separate native replay coverage.
+    source_close = (
+        '    source_close = getattr(execution, "strategySessionClose", None)\n'
+        '    if source_close is not None:\n'
+        '        source_close = StrategySessionClose.model_validate(source_close)\n'
+        '        yield _calendar(execution, strategy=True, symbol=symbol), source_close.model_dump(), "strategy.session_close"\n'
+    )
+    research_policy = '        yield _calendar(execution, symbol=symbol), {}, "research.frozen.overnight"\n'
+    risk_policy = '    params = getattr(execution, "_no_overnight_params", None)\n'
+    fixed_policy = (
+        '    if params is not None:\n'
+        "        if params.get('fixedSession') is not None:\n"
+        '            from ati_shared_sdk.common.fixed_session import FixedSessionClock\n'
+        "            clock = FixedSessionClock(params['fixedSession'])\n"
+        '        else:\n'
+        '            clock = _calendar(execution, strategy=True, symbol=symbol)\n'
+        '        yield clock, params, "no_overnight_positions"\n'
+    )
+    for reviewed, original in [
+        ('from ati_shared_sdk.common.strategy_execution import StrategySessionClose\n', ''),
+        (research_policy + source_close + risk_policy, research_policy + risk_policy),
+        (risk_policy + fixed_policy, risk_policy + '    if params is not None:\n'
+         '        yield _calendar(execution, strategy=True, symbol=symbol), params, "no_overnight_positions"\n'),
+    ]:
+        assert source.count(reviewed) == 1, 'Unreviewed historical session extension'
+        source = source.replace(reviewed, original, 1)
+    actual = ast.parse(source)
     calls = [node for node in ast.walk(actual) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Name) and node.func.id == "historical_session_liquidation"]
     assert len(calls) == 1
     added = [keyword for keyword in calls[0].keywords if keyword.arg == "deadline_bar_open"]
     assert len(added) == 1
-    assert ast.unparse(added[0].value) == "getattr(execution, 'researchObservedBarPolicy', None) is not None"
+    reviewed = ast.parse(
+        "getattr(execution, 'researchObservedBarPolicy', None) is not None "
+        "or (rule_id == 'strategy.session_close' "
+        "and params.get('liquidationPricePolicy') == 'deadline_bar_open')", mode='eval'
+    ).body
+    assert ast.dump(added[0].value) == ast.dump(reviewed)
     calls[0].keywords.remove(added[0])
     assert ast.dump(actual) == ast.dump(
         ast.parse(inspect.getsource(reference_session))
     )
+
+
+@pytest.mark.parametrize('old,new', [
+    ('rule_id == "strategy.session_close"', 'rule_id != "strategy.session_close"'),
+    ('and params.get("liquidationPricePolicy")', 'or params.get("liquidationPricePolicy")'),
+    ('== "deadline_bar_open"', '!= "deadline_bar_open"'),
+    ('source_close = StrategySessionClose.model_validate(source_close)', 'source_close = source_close'),
+    ("FixedSessionClock(params['fixedSession'])", "FixedSessionClock({})"),
+    ('clock = _calendar(execution, strategy=True, symbol=symbol)', 'clock = _calendar(execution, strategy=False, symbol=symbol)'),
+    ('result = admitted', 'result = session_utc(timestamp)'),
+])
+def test_session_parity_rejects_unreviewed_policy_changes(old, new):
+    current = inspect.getsource(session_policy)
+    assert current.count(old) == 1
+    with pytest.raises(AssertionError):
+        _assert_session_policy_parity(current.replace(old, new, 1))
 
 
 @pytest.mark.parametrize(

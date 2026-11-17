@@ -28,6 +28,36 @@ Entry commission is paid immediately. A still-open position remains marked to
 market at the terminal bar, with its prepaid fee separately reconciled. Reports
 must not rebuild terminal equity from closed trades alone or silently flatten.
 
+## Frozen economics parity guard
+
+The immutable Cloud `f4be918d` fixture predates the source execution owner
+(`80afbcf`) and passive causal observation (`728d4c0`). The close-method AST
+guard initially omitted these reviewed extensions, producing one false failure
+even though its legacy numerical parity cases passed. The guard now checks the
+exact source-protection time condition, causal receipt call, and prepaid-fee
+settlement, including their neighboring statements, before comparing every
+remaining AST node with the unchanged fixture. It neither skips the method nor
+replaces the frozen baseline. Production execution code is unchanged.
+
+Source stop/target exits may share entry time only when the bar is not earlier
+than entry; other reasons and pre-entry times retain the ordinary time guard.
+Closed-trade PnL includes both commissions, while cash adds back the already-paid
+entry fee to avoid charging it twice. Missing or mismatched prepaid checkpoints
+are rejected. Full/chunked source replay and passive-observer comparisons cover
+these behaviors. Mutation cases additionally verify that changing the fee
+arithmetic, time/reason restrictions, receipt arguments/order, or legacy PnL
+calculation still fails the AST guard.
+
+The companion execution-schema and session-policy parity checks also predated
+later opt-in policies. The complete reviewed addition of 14 optional fields and
+19 definitions is pinned in
+`tests/fixtures/historical_execution_schema_extensions.json`; the test combines
+it with the untouched legacy schema and compares the entire result. Legacy
+default serialized values still compare exactly with the legacy model. Session
+checks pin source close, fixed-session clock selection and deadline-open pricing
+before comparing the remaining original AST. Mutation tests reject extra schema
+fields, loosened definitions/defaults and widened session conditions.
+
 Unproved equal-distance OHLC dual-hit ordering and newly marketable close-order
 queue cases fail closed. The separate prepared cash-only report interface still
 requires flat positions and is not advertised as supporting this source.

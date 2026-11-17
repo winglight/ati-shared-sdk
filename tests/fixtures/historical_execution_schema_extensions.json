@@ -1,0 +1,1177 @@
+{
+  "$defs": {
+    "DailyExecutionClockConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "ownerRef": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$",
+          "title": "Ownerref",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "daily-execution-clock.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "sourceVersionId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Sourceversionid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "ownerRef",
+        "sourceVersionId"
+      ],
+      "title": "DailyExecutionClockConfig",
+      "type": "object"
+    },
+    "HistoricalEntryCapacitySpec": {
+      "additionalProperties": false,
+      "properties": {
+        "directionPolicy": {
+          "const": "single_direction",
+          "title": "Directionpolicy",
+          "type": "string"
+        },
+        "maxConcurrentEntries": {
+          "enum": [
+            1,
+            2,
+            5
+          ],
+          "title": "Maxconcurrententries",
+          "type": "integer"
+        },
+        "oppositeSignalPolicy": {
+          "const": "close_only_when_enabled",
+          "title": "Oppositesignalpolicy",
+          "type": "string"
+        },
+        "perEntryQuantity": {
+          "const": 1,
+          "title": "Perentryquantity",
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "const": "historical-entry-capacity.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "maxConcurrentEntries",
+        "perEntryQuantity",
+        "directionPolicy",
+        "oppositeSignalPolicy"
+      ],
+      "title": "HistoricalEntryCapacitySpec",
+      "type": "object"
+    },
+    "MatchingInterval": {
+      "additionalProperties": false,
+      "properties": {
+        "endTime": {
+          "title": "Endtime",
+          "type": "string"
+        },
+        "startTime": {
+          "title": "Starttime",
+          "type": "string"
+        }
+      },
+      "required": [
+        "startTime",
+        "endTime"
+      ],
+      "title": "MatchingInterval",
+      "type": "object"
+    },
+    "ObservedStrategySessionEntryLimit": {
+      "additionalProperties": false,
+      "description": "Explicit local reset grouping of actual fills, not a trading calendar.\n\nNo quote/session/holiday is manufactured. A real bar is the only fill\nopportunity. Chicago 17:00 labels remain stable across midnight and DST;\nbreaks and missing observations do not create/reset extra sessions.",
+      "properties": {
+        "instrumentId": {
+          "enum": [
+            "future.MNQ",
+            "future.NQ",
+            "future.MES",
+            "future.ES"
+          ],
+          "title": "Instrumentid",
+          "type": "string"
+        },
+        "maxFilledEntriesPerSession": {
+          "exclusiveMinimum": 0,
+          "title": "Maxfilledentriespersession",
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "const": "strategy-session-entry-limit.v2",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "sessionStartTime": {
+          "const": "17:00",
+          "title": "Sessionstarttime",
+          "type": "string"
+        },
+        "timezone": {
+          "const": "America/Chicago",
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "maxFilledEntriesPerSession",
+        "timezone",
+        "sessionStartTime",
+        "instrumentId"
+      ],
+      "title": "ObservedStrategySessionEntryLimit",
+      "type": "object"
+    },
+    "ResearchObservedBarPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "flatTime": {
+          "anyOf": [
+            {
+              "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d:00$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Flattime"
+        },
+        "schemaVersion": {
+          "const": "research-observed-bar-days.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "timezone": {
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "timezone",
+        "flatTime"
+      ],
+      "title": "ResearchObservedBarPolicy",
+      "type": "object"
+    },
+    "ScheduledClosure": {
+      "additionalProperties": false,
+      "properties": {
+        "endTime": {
+          "title": "Endtime",
+          "type": "string"
+        },
+        "evidenceRef": {
+          "minLength": 1,
+          "title": "Evidenceref",
+          "type": "string"
+        },
+        "startTime": {
+          "title": "Starttime",
+          "type": "string"
+        },
+        "symbol": {
+          "pattern": "^[A-Z0-9._-]+$",
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol",
+        "startTime",
+        "endTime",
+        "evidenceRef"
+      ],
+      "title": "ScheduledClosure",
+      "type": "object"
+    },
+    "SourceExecutionContract": {
+      "additionalProperties": false,
+      "description": "Exactly the recovered Pine v5 default variant, not a general Pine compiler.\n\nSource identity is mandatory. This contract proves supported semantics, not\nchart-history seed availability or economic readiness of an attached run.",
+      "properties": {
+        "atrAlgorithm": {
+          "const": "pine_rma_tr_true.v1",
+          "default": "pine_rma_tr_true.v1",
+          "title": "Atralgorithm",
+          "type": "string"
+        },
+        "atrLength": {
+          "const": 14,
+          "default": 14,
+          "title": "Atrlength",
+          "type": "integer"
+        },
+        "bracketUpdate": {
+          "const": "replace_both_at_evaluation",
+          "default": "replace_both_at_evaluation",
+          "title": "Bracketupdate",
+          "type": "string"
+        },
+        "calcOnEveryTick": {
+          "const": true,
+          "default": true,
+          "title": "Calconeverytick",
+          "type": "boolean"
+        },
+        "calcOnOrderFills": {
+          "const": false,
+          "default": false,
+          "title": "Calconorderfills",
+          "type": "boolean"
+        },
+        "commissionModel": {
+          "const": "cash_per_contract",
+          "default": "cash_per_contract",
+          "title": "Commissionmodel",
+          "type": "string"
+        },
+        "commissionPerContract": {
+          "const": 0.5,
+          "default": 0.5,
+          "title": "Commissionpercontract",
+          "type": "number"
+        },
+        "emaFastLength": {
+          "const": 21,
+          "default": 21,
+          "title": "Emafastlength",
+          "type": "integer"
+        },
+        "emaTrendLength": {
+          "const": 100,
+          "default": 100,
+          "title": "Ematrendlength",
+          "type": "integer"
+        },
+        "entrySemantics": {
+          "const": "pine-ema-reclaim-defaults.v1",
+          "default": "pine-ema-reclaim-defaults.v1",
+          "title": "Entrysemantics",
+          "type": "string"
+        },
+        "evaluationPolicy": {
+          "const": "historical_bar_close_no_fill_recalculation.v1",
+          "default": "historical_bar_close_no_fill_recalculation.v1",
+          "title": "Evaluationpolicy",
+          "type": "string"
+        },
+        "executionMode": {
+          "const": "historical_standard_ohlc.v1",
+          "default": "historical_standard_ohlc.v1",
+          "title": "Executionmode",
+          "type": "string"
+        },
+        "initialCapital": {
+          "const": 10000,
+          "default": 10000,
+          "title": "Initialcapital",
+          "type": "integer"
+        },
+        "instrumentId": {
+          "enum": [
+            "future.MNQ",
+            "future.NQ"
+          ],
+          "title": "Instrumentid",
+          "type": "string"
+        },
+        "longEntryId": {
+          "const": "Long",
+          "default": "Long",
+          "title": "Longentryid",
+          "type": "string"
+        },
+        "longExitId": {
+          "const": "L-Exit",
+          "default": "L-Exit",
+          "title": "Longexitid",
+          "type": "string"
+        },
+        "priceBasis": {
+          "const": "pre_fill_position_average",
+          "default": "pre_fill_position_average",
+          "title": "Pricebasis",
+          "type": "string"
+        },
+        "processOrdersOnClose": {
+          "const": true,
+          "default": true,
+          "title": "Processordersonclose",
+          "type": "boolean"
+        },
+        "quantity": {
+          "const": 1,
+          "default": 1,
+          "title": "Quantity",
+          "type": "integer"
+        },
+        "rsiLength": {
+          "const": 14,
+          "default": 14,
+          "title": "Rsilength",
+          "type": "integer"
+        },
+        "rsiLongMin": {
+          "const": 52,
+          "default": 52,
+          "title": "Rsilongmin",
+          "type": "integer"
+        },
+        "rsiShortMax": {
+          "const": 48,
+          "default": 48,
+          "title": "Rsishortmax",
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "const": "pine-ema-reclaim.v1",
+          "default": "pine-ema-reclaim.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "session": {
+          "const": "0930-1600",
+          "default": "0930-1600",
+          "title": "Session",
+          "type": "string"
+        },
+        "sessionTimezone": {
+          "const": "America/Chicago",
+          "default": "America/Chicago",
+          "title": "Sessiontimezone",
+          "type": "string"
+        },
+        "sessionTimezoneBasis": {
+          "const": "instrument_exchange",
+          "default": "instrument_exchange",
+          "title": "Sessiontimezonebasis",
+          "type": "string"
+        },
+        "shortEntryId": {
+          "const": "Short",
+          "default": "Short",
+          "title": "Shortentryid",
+          "type": "string"
+        },
+        "shortExitId": {
+          "const": "S-Exit",
+          "default": "S-Exit",
+          "title": "Shortexitid",
+          "type": "string"
+        },
+        "sourceCodeHash": {
+          "const": "0f4e98c09228ff32e877b12671205d34337108cae71386cb82a2dc7a7fb684d2",
+          "title": "Sourcecodehash",
+          "type": "string"
+        },
+        "sourceHash": {
+          "const": "ad71408260cc688413b66fc341059ac5b0261d4d05455fddc26dc993c8f55c0f",
+          "title": "Sourcehash",
+          "type": "string"
+        },
+        "stopAtrMultiple": {
+          "const": 1.2,
+          "default": 1.2,
+          "title": "Stopatrmultiple",
+          "type": "number"
+        },
+        "targetAtrMultiple": {
+          "const": 1.6,
+          "default": 1.6,
+          "title": "Targetatrmultiple",
+          "type": "number"
+        },
+        "useBarMagnifier": {
+          "const": false,
+          "default": false,
+          "title": "Usebarmagnifier",
+          "type": "boolean"
+        },
+        "useSession": {
+          "const": true,
+          "default": true,
+          "title": "Usesession",
+          "type": "boolean"
+        },
+        "useTrail": {
+          "const": false,
+          "default": false,
+          "title": "Usetrail",
+          "type": "boolean"
+        },
+        "useVWAP": {
+          "const": false,
+          "default": false,
+          "title": "Usevwap",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sourceHash",
+        "sourceCodeHash",
+        "instrumentId"
+      ],
+      "title": "SourceExecutionContract",
+      "type": "object"
+    },
+    "SourceExecutionFeeOverride": {
+      "additionalProperties": false,
+      "properties": {
+        "feeProfileHash": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Feeprofilehash",
+          "type": "string"
+        },
+        "feeProfileId": {
+          "const": "fee_profile.ibkr_default.v2",
+          "title": "Feeprofileid",
+          "type": "string"
+        },
+        "feeProfileVersion": {
+          "title": "Feeprofileversion",
+          "type": "string"
+        },
+        "instrumentId": {
+          "enum": [
+            "future.MNQ",
+            "future.NQ"
+          ],
+          "title": "Instrumentid",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "source-execution-fee-override.v1",
+          "default": "source-execution-fee-override.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "selectionBasis": {
+          "const": "EXPLICIT_RESEARCH_FEE_PROFILE",
+          "default": "EXPLICIT_RESEARCH_FEE_PROFILE",
+          "title": "Selectionbasis",
+          "type": "string"
+        },
+        "sourceContractHash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sourcecontracthash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceContractHash",
+        "instrumentId",
+        "feeProfileId",
+        "feeProfileVersion",
+        "feeProfileHash"
+      ],
+      "title": "SourceExecutionFeeOverride",
+      "type": "object"
+    },
+    "SourceExecutionHistoryBinding": {
+      "additionalProperties": false,
+      "description": "Required frozen dataset seed evidence, separate from preparation semantics.",
+      "properties": {
+        "atrSeedPolicy": {
+          "const": "full_history_origin.v1",
+          "default": "full_history_origin.v1",
+          "title": "Atrseedpolicy",
+          "type": "string"
+        },
+        "contractHash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Contracthash",
+          "type": "string"
+        },
+        "historyOrigin": {
+          "format": "date-time",
+          "title": "Historyorigin",
+          "type": "string"
+        },
+        "historySourceVersionId": {
+          "minLength": 1,
+          "title": "Historysourceversionid",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "source-execution-history-binding.v1",
+          "default": "source-execution-history-binding.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "sourceManifestHash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sourcemanifesthash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "historyOrigin",
+        "historySourceVersionId",
+        "sourceManifestHash",
+        "contractHash"
+      ],
+      "title": "SourceExecutionHistoryBinding",
+      "type": "object"
+    },
+    "SourceScoringContract": {
+      "additionalProperties": false,
+      "properties": {
+        "accountingBasis": {
+          "const": "ACTUAL_OPEN_MTM_TO_ACTUAL_CLOSE_MTM",
+          "default": "ACTUAL_OPEN_MTM_TO_ACTUAL_CLOSE_MTM",
+          "title": "Accountingbasis",
+          "type": "string"
+        },
+        "authorizedReadEndExclusive": {
+          "format": "date-time",
+          "title": "Authorizedreadendexclusive",
+          "type": "string"
+        },
+        "authorizedReadStart": {
+          "format": "date-time",
+          "title": "Authorizedreadstart",
+          "type": "string"
+        },
+        "frozenAuthorizationHash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Frozenauthorizationhash",
+          "type": "string"
+        },
+        "historyBindingHash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Historybindinghash",
+          "type": "string"
+        },
+        "historyOrigin": {
+          "format": "date-time",
+          "title": "Historyorigin",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "source-prefix-scoring.v1",
+          "default": "source-prefix-scoring.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "scope": {
+          "const": "DEVELOPMENT",
+          "default": "DEVELOPMENT",
+          "title": "Scope",
+          "type": "string"
+        },
+        "scoreEndExclusive": {
+          "format": "date-time",
+          "title": "Scoreendexclusive",
+          "type": "string"
+        },
+        "scoreStart": {
+          "format": "date-time",
+          "title": "Scorestart",
+          "type": "string"
+        },
+        "sourceCalendarHash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sourcecalendarhash"
+        },
+        "sourceFeeOverrideHash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sourcefeeoverridehash"
+        }
+      },
+      "required": [
+        "historyBindingHash",
+        "frozenAuthorizationHash",
+        "authorizedReadStart",
+        "authorizedReadEndExclusive",
+        "historyOrigin",
+        "scoreStart",
+        "scoreEndExclusive"
+      ],
+      "title": "SourceScoringContract",
+      "type": "object"
+    },
+    "SourceSelectionBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "policyHash": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Policyhash",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "source-selection-binding.v1",
+          "default": "source-selection-binding.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "selectionHash": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Selectionhash",
+          "type": "string"
+        },
+        "selectionId": {
+          "maxLength": 191,
+          "minLength": 1,
+          "title": "Selectionid",
+          "type": "string"
+        },
+        "stage": {
+          "enum": [
+            "R03",
+            "R05"
+          ],
+          "title": "Stage",
+          "type": "string"
+        }
+      },
+      "required": [
+        "policyHash",
+        "selectionHash",
+        "selectionId",
+        "stage"
+      ],
+      "title": "SourceSelectionBinding",
+      "type": "object"
+    },
+    "SourceSessionWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "date": {
+          "title": "Date",
+          "type": "string"
+        },
+        "endTime": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endtime"
+        },
+        "matchingIntervals": {
+          "items": {
+            "$ref": "#/$defs/MatchingInterval"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Matchingintervals",
+          "type": "array"
+        },
+        "sessionClose": {
+          "title": "Sessionclose",
+          "type": "string"
+        },
+        "sessionOpen": {
+          "title": "Sessionopen",
+          "type": "string"
+        },
+        "startTime": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Starttime"
+        }
+      },
+      "required": [
+        "date",
+        "sessionOpen",
+        "sessionClose",
+        "matchingIntervals"
+      ],
+      "title": "SourceSessionWindow",
+      "type": "object"
+    },
+    "StrategyEntryCountLimit": {
+      "additionalProperties": false,
+      "properties": {
+        "maxFilledEntriesPerTradingDay": {
+          "exclusiveMinimum": 0,
+          "title": "Maxfilledentriespertradingday",
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "const": "strategy-entry-count-limit.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "timezone": {
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "maxFilledEntriesPerTradingDay",
+        "timezone"
+      ],
+      "title": "StrategyEntryCountLimit",
+      "type": "object"
+    },
+    "StrategyEntryGeometry": {
+      "additionalProperties": false,
+      "description": "Opt-in source geometry; never an account Risk or live execution rule.",
+      "properties": {
+        "invalidGeometryPolicy": {
+          "const": "skip_before_fill",
+          "title": "Invalidgeometrypolicy",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "strategy-entry-geometry.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "invalidGeometryPolicy"
+      ],
+      "title": "StrategyEntryGeometry",
+      "type": "object"
+    },
+    "StrategyEntryPriceBounds": {
+      "additionalProperties": false,
+      "properties": {
+        "maxSignalPath": {
+          "anyOf": [
+            {
+              "pattern": "^referenceLevels\\.[A-Za-z_][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maxsignalpath"
+        },
+        "minSignalPath": {
+          "anyOf": [
+            {
+              "pattern": "^referenceLevels\\.[A-Za-z_][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Minsignalpath"
+        },
+        "schemaVersion": {
+          "const": "strategy-entry-price-bounds.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion"
+      ],
+      "title": "StrategyEntryPriceBounds",
+      "type": "object"
+    },
+    "StrategyNextObservedOpen": {
+      "additionalProperties": false,
+      "description": "Explicit immutable revision: wait for an observed open, never a calendar.\n\nMissing intervals have no execution events. The first later supplied bar is\nexecuted at its own timestamp/price, not at the former nominal deadline.\nThis is a data-driven execution convention, not proof of exchange closure.",
+      "properties": {
+        "schemaVersion": {
+          "const": "strategy-next-observed-open.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion"
+      ],
+      "title": "StrategyNextObservedOpen",
+      "type": "object"
+    },
+    "StrategyNextOpenSchedule": {
+      "additionalProperties": false,
+      "properties": {
+        "closures": {
+          "items": {
+            "$ref": "#/$defs/ScheduledClosure"
+          },
+          "maxItems": 20000,
+          "title": "Closures",
+          "type": "array"
+        },
+        "endTime": {
+          "title": "Endtime",
+          "type": "string"
+        },
+        "scheduleId": {
+          "minLength": 1,
+          "title": "Scheduleid",
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": "strategy-next-open-schedule.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "startTime": {
+          "title": "Starttime",
+          "type": "string"
+        },
+        "symbols": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Symbols",
+          "type": "array"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "scheduleId",
+        "startTime",
+        "endTime",
+        "symbols",
+        "closures"
+      ],
+      "title": "StrategyNextOpenSchedule",
+      "type": "object"
+    },
+    "StrategySessionClose": {
+      "additionalProperties": false,
+      "properties": {
+        "forceCloseBeforeCloseMinutes": {
+          "minimum": 0,
+          "title": "Forceclosebeforecloseminutes",
+          "type": "number"
+        },
+        "liquidationPricePolicy": {
+          "anyOf": [
+            {
+              "const": "deadline_bar_open",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Liquidationpricepolicy"
+        },
+        "noEntryBeforeCloseMinutes": {
+          "minimum": 0,
+          "title": "Noentrybeforecloseminutes",
+          "type": "number"
+        },
+        "schemaVersion": {
+          "const": "strategy-session-close.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "noEntryBeforeCloseMinutes",
+        "forceCloseBeforeCloseMinutes"
+      ],
+      "title": "StrategySessionClose",
+      "type": "object"
+    },
+    "StrategySessionEntryLimit": {
+      "additionalProperties": false,
+      "description": "Frozen source contract; no changes to existing daily-limit wire fields.",
+      "properties": {
+        "calendarEvidenceHash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Calendarevidencehash",
+          "type": "string"
+        },
+        "calendarProfile": {
+          "const": "CME_EQUITY_GLOBEX_ETH",
+          "title": "Calendarprofile",
+          "type": "string"
+        },
+        "calendarVersion": {
+          "minLength": 1,
+          "title": "Calendarversion",
+          "type": "string"
+        },
+        "instrumentId": {
+          "enum": [
+            "future.MNQ",
+            "future.NQ",
+            "future.MES",
+            "future.ES"
+          ],
+          "title": "Instrumentid",
+          "type": "string"
+        },
+        "maxFilledEntriesPerSession": {
+          "exclusiveMinimum": 0,
+          "title": "Maxfilledentriespersession",
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "const": "strategy-session-entry-limit.v1",
+          "title": "Schemaversion",
+          "type": "string"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SourceSessionWindow"
+          },
+          "maxItems": 10000,
+          "minItems": 1,
+          "title": "Sessions",
+          "type": "array"
+        },
+        "timezone": {
+          "const": "America/Chicago",
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "maxFilledEntriesPerSession",
+        "timezone",
+        "instrumentId",
+        "calendarProfile",
+        "calendarVersion",
+        "calendarEvidenceHash",
+        "sessions"
+      ],
+      "title": "StrategySessionEntryLimit",
+      "type": "object"
+    }
+  },
+  "baseline": "Cloud f4be918d",
+  "properties": {
+    "dailyExecutionClock": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DailyExecutionClockConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "entryCapacitySpec": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HistoricalEntryCapacitySpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "researchObservedBarPolicy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ResearchObservedBarPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "sourceExecutionContract": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceExecutionContract"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "sourceExecutionFeeOverride": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceExecutionFeeOverride"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "sourceExecutionHistoryBinding": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceExecutionHistoryBinding"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "sourceScoringContract": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceScoringContract"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "sourceSelectionBinding": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SourceSelectionBinding"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "strategyEntryCountLimit": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StrategyEntryCountLimit"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "strategyEntryGeometry": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StrategyEntryGeometry"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "strategyEntryPriceBounds": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StrategyEntryPriceBounds"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "strategyNextOpenSchedule": {
+      "anyOf": [
+        {
+          "discriminator": {
+            "mapping": {
+              "strategy-next-observed-open.v1": "#/$defs/StrategyNextObservedOpen",
+              "strategy-next-open-schedule.v1": "#/$defs/StrategyNextOpenSchedule"
+            },
+            "propertyName": "schemaVersion"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/StrategyNextOpenSchedule"
+            },
+            {
+              "$ref": "#/$defs/StrategyNextObservedOpen"
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Strategynextopenschedule"
+    },
+    "strategySessionClose": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StrategySessionClose"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "strategySessionEntryLimit": {
+      "anyOf": [
+        {
+          "discriminator": {
+            "mapping": {
+              "strategy-session-entry-limit.v1": "#/$defs/StrategySessionEntryLimit",
+              "strategy-session-entry-limit.v2": "#/$defs/ObservedStrategySessionEntryLimit"
+            },
+            "propertyName": "schemaVersion"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/StrategySessionEntryLimit"
+            },
+            {
+              "$ref": "#/$defs/ObservedStrategySessionEntryLimit"
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Strategysessionentrylimit"
+    }
+  },
+  "reviewedSdkRevision": "ec0f3bc"
+}
