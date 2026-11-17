@@ -31,7 +31,9 @@ if TYPE_CHECKING:
 
 
 _Plan = TypeVar("_Plan")
-_MAX_ENTRIES = 8
+# A normal wide graph can borrow more than eight distinct plans per page.
+# Retain that working set; the independent byte/AST caps below remain hard.
+_MAX_ENTRIES = 64
 _MAX_KEY_BYTES = 128 * 1024
 _MAX_CONFIG_ITEMS = 16_384
 _MAX_CONFIG_DEPTH = 64
