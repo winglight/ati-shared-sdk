@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import json
 import math
-from contextlib import ExitStack
+from contextlib import contextmanager, nullcontext
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from statistics import mean
@@ -16,7 +16,7 @@ from .inputs import stable_input_hash
 from .metrics import max_drawdown_pct_from_pnls, percentile_rank, profit_factor, quantile, sharpe_from_returns
 from .recommendations import position_sizing_recommendation
 from .schemas import MonteCarloAnalysisConfig, MonteCarloInputSet, MonteCarloReport
-from .intraday_rows import intraday_trade_rows, fixed_clock, storage_clock
+from .intraday_rows import intraday_trade_rows, intraday_partitions, fixed_clock, storage_clock
 from ..prop_path_rows import normalized_path
 
 ALGORITHM_VERSION = "mc.v6"
@@ -1396,12 +1396,15 @@ def _intraday_stop_rules_with_rows(input_set, timestamped_trades):
     trade_counts = [float(item["trades"]) for item in daily.values()]
     loss_streaks = [float(item["maxLossStreak"]) for item in daily.values()]
     candidates: list[dict[str, Any]] = []
-    if losing_days:
-        candidates.append(_evaluate_intraday_stop_rule(timestamped_trades, "maxDailyLossAmount", round(quantile(losing_days, 0.75), 2)))
-    if loss_streaks and max(loss_streaks) > 0:
-        candidates.append(_evaluate_intraday_stop_rule(timestamped_trades, "maxConsecutiveLosses", max(1, int(round(quantile(loss_streaks, 0.75))))))
-    if trade_counts:
-        candidates.append(_evaluate_intraday_stop_rule(timestamped_trades, "maxTradesPerDay", max(1, int(round(quantile(trade_counts, 0.9))))))
+    # Small/custom-clock fallbacks keep their original per-candidate traversal.
+    shared = nullcontext(None) if type(timestamped_trades) is list else _intraday_replay(timestamped_trades)
+    with shared as prepared:
+        if losing_days:
+            candidates.append(_evaluate_intraday_stop_rule(timestamped_trades, "maxDailyLossAmount", round(quantile(losing_days, 0.75), 2), prepared=prepared))
+        if loss_streaks and max(loss_streaks) > 0:
+            candidates.append(_evaluate_intraday_stop_rule(timestamped_trades, "maxConsecutiveLosses", max(1, int(round(quantile(loss_streaks, 0.75)))), prepared=prepared))
+        if trade_counts:
+            candidates.append(_evaluate_intraday_stop_rule(timestamped_trades, "maxTradesPerDay", max(1, int(round(quantile(trade_counts, 0.9)))), prepared=prepared))
     daily_summaries = [
         {
             "day": day,
@@ -1421,24 +1424,30 @@ def _intraday_stop_rules_with_rows(input_set, timestamped_trades):
     }
 
 
-def _evaluate_intraday_stop_rule(
-    trades: Sequence[dict[str, Any]],
-    rule: str,
-    value: float | int,
-) -> dict[str, Any]:
+@contextmanager
+def _intraday_replay(trades):
     # Preserve input-order floating sums before chronological replay, including
     # the original stable ordering of equal timestamps and custom tz/fold cases.
     original_total = sum(float(item["pnl"]) for item in trades)
     original_daily_tail_loss = _daily_tail_loss(trades)
-    count = len(trades) if all(fixed_clock(item['timestamp']) for item in trades) else 0
-    with ExitStack() as resources:
-        allowed = resources.enter_context(intraday_trade_rows(count))
-        blocked = resources.enter_context(intraday_trade_rows(count))
-        ordered = resources.enter_context(normalized_path(
-            trades, lambda rows: sorted(rows, key=lambda item: item["timestamp"])
-        ))
+    with normalized_path(trades, lambda rows: sorted(rows, key=lambda item: item["timestamp"])) as ordered:
+        yield ordered, original_total, original_daily_tail_loss
+
+
+def _evaluate_intraday_stop_rule(
+    trades: Sequence[dict[str, Any]],
+    rule: str,
+    value: float | int,
+    *,
+    prepared=None,
+) -> dict[str, Any]:
+    if prepared is None:
+        with _intraday_replay(trades) as prepared:
+            return _evaluate_intraday_stop_rule(trades, rule, value, prepared=prepared)
+    ordered, original_total, original_daily_tail_loss = prepared
+    with intraday_partitions(ordered) as (indexed, allowed, blocked):
         return _evaluate_intraday_stop_rule_with_rows(
-            ordered, rule, value, original_total, original_daily_tail_loss, allowed, blocked
+            indexed, rule, value, original_total, original_daily_tail_loss, allowed, blocked
         )
 
 
@@ -1457,16 +1466,16 @@ def _evaluate_intraday_stop_rule_with_rows(
     }
     trigger_count = 0
     state: dict[str, dict[str, Any]] = {}
-    for trade in ordered:
+    for ordinal, trade in ordered:
         day = str(trade["day"])
         bucket = state.setdefault(day, {"pnl": 0.0, "trades": 0, "lossStreak": 0, "halted": False})
         should_block = bool(bucket["halted"])
         if not should_block and rule == "maxTradesPerDay" and int(bucket["trades"]) >= int(value):
             should_block = True
         if should_block:
-            blocked.append(trade)
+            blocked.keep(ordinal, trade)
             continue
-        allowed.append(trade)
+        allowed.keep(ordinal, trade)
         pnl = float(trade["pnl"])
         bucket["pnl"] += pnl
         bucket["trades"] += 1
