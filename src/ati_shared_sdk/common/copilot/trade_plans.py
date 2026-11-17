@@ -8,6 +8,22 @@ from .facts import numeric
 from .contracts import CopilotError
 
 
+MINIMUM_RECOMMENDATION_REWARD_RISK = Decimal('2')
+
+
+def quality_hold_answer(user_text):
+    """A rejected recommendation cannot retain actionable prose or price rows."""
+    chinese = any('\u4e00' <= char <= '\u9fff' for char in user_text)
+    answer = ('**HOLD — 暂不行动。** 当前证据支持的目标收益相对止损风险未达到建议质量要求，'
+              '不提供可执行交易计划。等待有充分价格依据、收益风险更合适的机会；'
+              '不会为提高盈亏比而拉远止盈或缩紧止损。' if chinese else
+              '**HOLD — no action.** The evidence-backed targets do not meet the minimum reward/risk requirement. '
+              'No executable plan is offered. Wait for a better supported reward/risk opportunity; '
+              'do not stretch targets or tighten stops just to improve the ratio.')
+    return dict(answer=answer, facts=[], tradePlans=[], recommendation='HOLD',
+                qualityReason='COPILOT_OUTPUT_PLAN_QUALITY', executionAuthority=False)
+
+
 class PlanProposal(BaseModel):
     model_config = ConfigDict(extra='forbid')
     id: str = Field(pattern=r'^[A-Za-z][A-Za-z0-9_]{0,31}$')
@@ -29,7 +45,13 @@ async def prepare_existing_plans(complete, source, context, *, request_id):
         request_id=request_id,response_schema=schema,purpose='copilot.plan.prepare')
     if not isinstance(output,dict):
         raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID',502)
-    plans=resolve_plans(output.get('tradePlans'),original.get('facts',[]),context)
+    try:
+        plans=resolve_plans(output.get('tradePlans'),original.get('facts',[]),context)
+    except CopilotError as error:
+        if error.code != 'COPILOT_OUTPUT_PLAN_QUALITY':
+            raise
+        return dict(original, **quality_hold_answer(source['input']['text']),
+                    preparedFrom=source['id'],originQuestion=source['input']['text'])
     return dict(original,tradePlans=plans,preparedFrom=source['id'],originQuestion=source['input']['text'],executionAuthority=False)
 
 
@@ -60,6 +82,9 @@ def resolve_plans(proposals, facts, context):
             direction = Decimal(1 if plan.side == 'buy' else -1)
             if any(value <= 0 for value in prices) or (entry-stop)*direction <= 0 or any((target-entry)*direction <= 0 for target in targets):
                 raise ValueError('invalid price ordering')
+            risk = (entry-stop)*direction
+            if any((target-entry)*direction < risk*MINIMUM_RECOMMENDATION_REWARD_RISK for target in targets):
+                raise CopilotError('COPILOT_OUTPUT_PLAN_QUALITY', 502)
             scope = (context or {}).get('scope') or {}
             symbol, timeframe = scope.get('instrument'), scope.get('timeframe')
             from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
@@ -68,6 +93,8 @@ def resolve_plans(proposals, facts, context):
                 raise ValueError('symbol required')
             found.append(dict(plan.model_dump(), symbol=symbol.strip().upper(), timeframe=timeframe,
                 entryPrice=str(entry), stopLossPrice=str(stop), takeProfitPrices=[str(value) for value in targets]))
+    except CopilotError:
+        raise
     except (ValueError, TypeError, KeyError, ArithmeticError):
         raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID', 502) from None
     return found
