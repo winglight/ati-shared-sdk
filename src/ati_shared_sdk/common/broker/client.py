@@ -733,9 +733,13 @@ class BrokerRunnerClient(OptionsReadClientMixin):
     async def stream_real_time_price(
         self, contract: Mapping[str, Any] | Any, *, snapshot: bool = False
     ) -> AsyncIterator[RealTimePrice]:
+        # A snapshot may publish its only tick before the HTTP handle returns.
+        # Keep its owner inactive until _remote_stream has attached Redis.
+        owner_id = f"broker-runner-client:{uuid4().hex}"
         handle = await self._post(
             "/broker/streams/realtime-price",
-            {"contract": _contract_payload(contract), "snapshot": snapshot},
+            {"contract": _contract_payload(contract), "snapshot": snapshot,
+             "owner_id": owner_id, "heartbeat_timeout_seconds": 90.0},
             timeout=self._market_data_timeout,
         )
         return await self._remote_stream(handle, RealTimePrice)
@@ -764,19 +768,23 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         await self._post("/broker/streams/dom", {"contract": _contract_payload(contract), "depth": depth})
 
     async def _remote_stream(self, handle: Mapping[str, Any], item_cls: type[Any] | None):
-        if self._pubsub is None:
-            raise BrokerConnectionError("Redis pub/sub is required for broker runner streams")
-        listener = await self._pubsub.listen(str(handle["channel"]))
         owner_id = str(handle.get("owner_id") or "").strip() or None
-        if owner_id is not None and bool(handle.get("activation_required")):
-            try:
+        listener = None
+        try:
+            if self._pubsub is None:
+                raise BrokerConnectionError("Redis pub/sub is required for broker runner streams")
+            listener = await self._pubsub.listen(str(handle["channel"]))
+            if owner_id is not None and bool(handle.get("activation_required")):
                 await _renew_stream_owner(self, str(handle["stream_id"]), owner_id)
-            except Exception:
-                with suppress(Exception):
+        except BaseException:
+            # Cancellation and listener setup failure must release the native
+            # request too, including close before the first __anext__ call.
+            if listener is not None:
+                with suppress(asyncio.CancelledError, Exception):
                     await listener.aclose()
-                with suppress(Exception):
-                    await self._delete(f"/broker/streams/{handle['stream_id']}")
-                raise
+            with suppress(asyncio.CancelledError, Exception):
+                await self._delete(f"/broker/streams/{handle['stream_id']}")
+            raise
         return _RemoteStream(
             client=self,
             stream_id=str(handle["stream_id"]),
