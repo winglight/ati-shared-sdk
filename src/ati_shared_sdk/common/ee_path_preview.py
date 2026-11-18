@@ -14,7 +14,7 @@ from .schemas.strategy_spec import ExitEngineSpec
 
 class EEPathScenario(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid", allow_inf_nan=False)
-    scenario: Literal["trend_pullback", "range", "entry_failure"] = "trend_pullback"
+    scenario: Literal["trend_pullback", "gradual_trend", "range", "entry_failure"] = "trend_pullback"
     side: Literal["long", "short"] = "long"
     entry_price: float = Field(default=100, gt=0, alias="entryPrice")
     atr: float = Field(default=1, gt=0)
@@ -23,6 +23,7 @@ class EEPathScenario(BaseModel):
 
 _PATHS = {
     "trend_pullback": [0, .2, .6, 1.2, 2, 2.6, 3.5, 5.5, 6.5, 6.2, 5.3, 4.1, 3],
+    "gradual_trend": [0, .2, .6, 1.2, 1.5, 1.75, 2, 2.6, 3.5, 5.5, 6.5, 6.2, 5.3, 4.1, 3],
     "range": [0, .3, -.2, .6, .1, -.4, .4, .7, .2, -.3, .1, .4, 0],
     "entry_failure": [0, .1, -.2, -.6, -1.2, -2, -3, -3.2, -2.8, -3.5, -4],
 }
@@ -53,7 +54,7 @@ def preview_ee_path(spec: ExitEngineSpec, scenario: EEPathScenario) -> dict[str,
         raise ValueError("The plan cannot establish initial protection from the supplied scenario")
     points = []
     stopped = False
-    signal_index = 10 if scenario.scenario == "trend_pullback" else None
+    signal_index = len(prices) - 3 if scenario.scenario in {"trend_pullback", "gradual_trend"} else None
     for index, price in enumerate(prices):
         before_stop = context.risk.current_stop_price
         before_target = context.risk.current_take_profit_price
@@ -104,7 +105,7 @@ def preview_ee_path(spec: ExitEngineSpec, scenario: EEPathScenario) -> dict[str,
             "scenario": scenario.model_dump(mode="json", by_alias=True),
             "initialRiskPoints": context.risk.initial_risk_points,
             "assumptions": ["Synthetic observations; constant ATR; volume is twice its synthetic average.",
-                            "A confirmed opposite signal is emitted during the trend pullback scenario.",
+                            "A confirmed opposite signal is emitted during the pullback in trend scenarios.",
                             "Stops update after testing the previous protection at each observation.",
                             "Partial exits assume immediate fills only to show the remaining plan; real fills are not simulated.",
                             "A full close action is a request, not a fill. Evaluation pauses there; subsequent prices are context only."],
