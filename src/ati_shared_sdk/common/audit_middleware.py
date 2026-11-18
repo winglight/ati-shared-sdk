@@ -81,6 +81,8 @@ def _extract_error_detail(response: Any) -> str | None:
 def _classify_failure(stage: str, status_code: int, detail: str | None) -> str | None:
     if status_code < 400:
         return None
+    if status_code == 499:
+        return "client_disconnected"
     detail_text = (detail or "").strip().lower()
     if stage == "risk_pipeline" and status_code == 503:
         if "not configured" in detail_text or "unavailable" in detail_text:

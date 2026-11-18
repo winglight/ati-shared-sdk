@@ -5,6 +5,7 @@ import logging
 import traceback
 import uuid
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 from ati_shared_sdk.app_logging.context import ContextRequestIdManager
@@ -41,6 +42,10 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         response: Response | None = None
         try:
             response = await call_next(request)
+        except ClientDisconnect:
+            # An explicit ASGI disconnect while reading the body is a client
+            # cancellation. Retain the correlated outcome for outer telemetry.
+            response = Response(status_code=499)
         except asyncio.CancelledError:
             disconnected = False
             try:
