@@ -1217,6 +1217,11 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
             if offset_ticks:
                 offset += offset_ticks * resolve_min_price_increment(context.position.symbol)
             stop = context.position.entry_price + offset if context.position.side == "long" else context.position.entry_price - offset
+            # Crossing the activation threshold may precede reaching the
+            # configured floor. Arm it only once the stop is placeable; an
+            # already armed stop is tested separately on each observation.
+            if _stop_crossed(context, market, _normalize_stop_price(context, stop)):
+                return None
             return _move_stop_if_tighter(spec, context, rule, stop, "profit", 35)
     if semantic == "trailing_stop.atr" and market.atr is not None:
         if not _rule_trigger_due(spec, rule, market):

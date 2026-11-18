@@ -1,5 +1,6 @@
 import pytest
 
+from ati_shared_sdk.common.ee_engine import EEContext, EEMarketSnapshot, EEPosition, evaluate_ee
 from ati_shared_sdk.common.ee_path_preview import EEPathScenario, preview_ee_path
 from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_exit
 
@@ -39,6 +40,42 @@ def test_initial_distance_changes_exit_and_target_is_engine_seeded():
     assert wide["points"][0]["takeProfit"] == 106
     exit_at = lambda result: next(point["index"] for point in result["points"] if point["action"] and point["action"]["type"] == "EXIT_POSITION")
     assert exit_at(tight) < exit_at(wide)
+
+
+@pytest.mark.parametrize(("side", "sign"), [("long", 1), ("short", -1)])
+def test_break_even_waits_for_favorable_price_then_exits_on_retracement(side, sign):
+    compiled = compile_strategy_v3_exit({
+        "schemaVersion": "strategy-exit-lifecycle.v3",
+        "rules": [
+            {"ruleId": "initial", "layer": "risk", "semantic": "hard_stop.fixed_points",
+             "triggerParams": {"mode": "fixed_points", "unit": "points", "value": 2}},
+            {"ruleId": "be", "layer": "profit", "semantic": "break_even.after_rr",
+             "triggerParams": {"activateAtRR": .8, "offset": 4}},
+        ],
+    }, timeframe="5m")
+    context = EEContext(position=EEPosition(symbol="MNQ", side=side, quantity=1, entryPrice=100))
+
+    def evaluate(profit):
+        return evaluate_ee(compiled, context, EEMarketSnapshot(price=100 + sign * profit, atr=1))
+
+    assert evaluate(0).action.type == "PLACE_STOP"
+    for profit in (2, 4, 3):
+        assert evaluate(profit).action.type == "NO_ACTION"
+        assert context.risk.current_stop_price == 100 - sign * 2
+    armed = evaluate(4.25)
+    assert (armed.action.type, armed.source.rule_id, armed.action.target_price) == ("MOVE_STOP", "be", 100 + sign * 4)
+    assert evaluate(5).action.type == "NO_ACTION"
+    exited = evaluate(4)
+    assert (exited.action.type, exited.source.rule_id, exited.action.reason) == (
+        "EXIT_POSITION", "be", "current_stop_crossed",
+    )
+
+    points = preview_ee_path(compiled, EEPathScenario(side=side))["points"]
+    armed_point = next(point for point in points if (point["action"] or {}).get("type") == "MOVE_STOP")
+    exit_point = next(point for point in points if (point["action"] or {}).get("type") == "EXIT_POSITION")
+    assert armed_point["index"] < exit_point["index"]
+    assert armed_point["stopAfter"] == exit_point["stopBefore"] == 100 + sign * 4
+    assert exit_point["actionSource"]["ruleId"] == "be"
 
 
 def test_partial_exit_preview_continues_for_assumed_remaining_position():
