@@ -1,0 +1,100 @@
+"""Synthetic held lots and native BBO; no broker certification or actual send."""
+from datetime import timedelta
+import json
+from pathlib import Path
+from types import SimpleNamespace as N
+from unittest.mock import Mock
+
+import pytest
+from algo_trader_broker_sdk import dataclass_to_payload
+from algo_trader_broker_sdk.options_capabilities import OptionCapability, OptionShapeCapability
+from ati_shared_sdk.common.options.canonical import digest, utc_datetime, utc_string
+from ati_shared_sdk.common.options.close_authorization import build_close_authorization
+from ati_shared_sdk.common.options.contract import content_hash
+from ati_shared_sdk.common.options.errors import OptionDomainError
+from ati_shared_sdk.common.options.market import OptionMarketEvidence, OptionMarketQuery
+from ati_shared_sdk.common.options.models import OptionExecutionSpec, ProtectionSession, Quote
+
+
+def scenario(*, zero_supported=False, single=False, tick='0.01'):
+    golden=json.loads((Path(__file__).parent/'fixtures/golden-lifecycle.json').read_text())
+    spec=OptionExecutionSpec.model_validate(golden['plan']['spec'])
+    spec=spec.model_copy(update={'exit_policy':spec.exit_policy.model_copy(update={'max_exit_slippage':'0'})})
+    if single:spec=spec.model_copy(update={'legs':spec.legs[:1],'bindings':spec.bindings[:1]})
+    now=utc_datetime(spec.entry_policy.valid_from)+timedelta(seconds=1)
+    state=ProtectionSession.model_validate({**golden['protection_at_prepare'],
+        'plan_hash':content_hash('OptionExecutionSpec',spec.model_dump(mode='json')),
+        'status':'EXIT_REQUESTED','lease_expires_at':utc_string(now+timedelta(seconds=15)),
+        'actual_legs':[dict(leg_id=l.leg_id,signed_contracts=spec.groups*l.ratio) for l in spec.legs]})
+    ownership=N(complete=True,as_of=utc_string(now),lots=[])
+    lots=[N(lot_id='synthetic-'+l.leg_id,leg_id=l.leg_id,signed_remaining_contracts=spec.groups*l.ratio,
+        reserved_close_contracts=0) for l in spec.legs]
+    query=OptionMarketQuery(context=spec.execution_target,legs=spec.legs,bindings=spec.bindings,
+        purpose='PROTECTION',max_age_ms=3000,max_leg_skew_ms=1000)
+    # The vertical has equal long bid / short ask; the single has a zero bid.
+    quotes=[Quote(**{**dict.fromkeys(Quote.model_fields), **dict(contract_id=l.contract.contract_id,bid='0' if single else '1',
+        ask='0.01' if single else '1',bid_size=10,ask_size=10,as_of=utc_string(now),
+        received_at=utc_string(now),provider=spec.execution_target.broker,feed='OPRA',
+        quality='EXECUTABLE',reference_pricing_allowed=False)}) for l in spec.legs]
+    shape=OptionShapeCapability('LONG_CALL' if single else 'CALL_CREDIT_VERTICAL','NATIVE',
+        OptionCapability('FIXTURE_VERIFIED',(),()),len(spec.legs),1,tick,zero_supported,not single,False,False)
+    # Closing the fixture debit vertical uses the opposite native structure.
+    from ati_shared_sdk.common.options.residual import execution_structure
+    shape=OptionShapeCapability(execution_structure(spec.legs,closing=True),'NATIVE',shape.capability,
+        shape.max_legs,shape.max_ratio,shape.net_tick,shape.zero_net_price,shape.native_combo,False,False)
+    body=dict(query=query.model_dump(mode='json'),snapshot_id='synthetic-zero-bbo',feed='OPRA',
+        quotes=[q.model_dump(mode='json') for q in quotes],missing_contract_ids=[],observed_at=utc_string(now),
+        expires_at=utc_string(now+timedelta(seconds=3)),capability_revision='synthetic-shape',
+        capability_status='FIXTURE_VERIFIED',executable=True,quality_reasons=[],execution_shape=dataclass_to_payload(shape))
+    market=OptionMarketEvidence(**body,snapshot_hash=digest(body))
+    details=N(spec=spec,session=state,active_close_intent_id='synthetic-close',requested_groups=None,
+        residual_exit=False,recovery=None,replacement_receipt=None,market_evidence=market,
+        account_evidence=N(complete=True,require_fresh=Mock(),ownership=ownership),
+        orders_evidence=N(ownership=ownership,groups=[],lots=lots,query=object(),financial_sequence=1))
+    return now,details
+
+
+def authorize(now,details):
+    return build_close_authorization(details,now=now,group_id='synthetic-successor',
+        command_id='synthetic-command',permit_id='synthetic-permit')
+
+
+@pytest.mark.parametrize('tick',['0.01','0.05'])
+def test_unsupported_zero_combo_uses_only_a_favorable_certified_tick(tick):
+    now,details=scenario(tick=tick)
+    original=details.spec.model_dump(mode='json')
+    authority=authorize(now,details)
+    assert authority.command.order_group.signed_limit == '-'+tick
+    assert len(authority.command.order_group.legs)==2
+    assert authority.command.order_group.action=='CLOSE'
+    assert all(l.position_intent.endswith('_TO_CLOSE') for l in authority.command.order_group.legs)
+    assert sum(a.contracts for a in authority.command.closing_lot_allocations)==details.spec.groups*2
+    assert details.spec.model_dump(mode='json')==original
+    assert details.market_evidence.execution_shape['zero_net_price'] is False
+
+
+def test_certified_zero_route_keeps_zero_and_does_not_require_a_credit():
+    now,details=scenario(zero_supported=True)
+    assert authorize(now,details).command.order_group.signed_limit=='0'
+
+
+def test_single_zero_bid_remains_a_specific_native_price_wait():
+    now,details=scenario(single=True)
+    with pytest.raises(OptionDomainError,match='ZERO_NET_PRICE_UNSUPPORTED'):authorize(now,details)
+
+
+def test_expired_source_cannot_be_replaced_with_a_conservative_price():
+    now,details=scenario()
+    details.account_evidence.require_fresh.side_effect=OptionDomainError('ACCOUNT_SNAPSHOT_STALE','Actual source expired')
+    with pytest.raises(OptionDomainError,match='ACCOUNT_SNAPSHOT_STALE'):authorize(now,details)
+    details.account_evidence.require_fresh.side_effect=None
+    with pytest.raises(OptionDomainError,match='EXIT_BLOCKED_PRICE'):authorize(now+timedelta(seconds=4),details)
+
+
+def test_explicit_zero_reprice_remains_exact_and_cannot_be_silently_changed():
+    now,details=scenario()
+    details.session=details.session.model_copy(update={'active_close_group_id':'synthetic-previous'})
+    details.replacement_receipt=N(request=N(purpose='CLOSE_REPLACE',order_group_id='synthetic-previous'),
+        previous_group=N(intent_id=details.active_close_intent_id),orders=N(query=details.orders_evidence.query,
+        financial_sequence=1),remaining_groups=details.spec.groups,reprice_request=N(new_signed_limit='0'))
+    with pytest.raises(OptionDomainError,match='ZERO_NET_PRICE_UNSUPPORTED'):authorize(now,details)

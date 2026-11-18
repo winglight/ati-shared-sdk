@@ -101,6 +101,13 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
         context.prec = 160
         limit = quote_boundary_limit(decimal_string(-value.value), adverse_buffer=spec.exit_policy.max_exit_slippage,
             certified_net_tick=shape.net_tick)
+    if (limit == 0 and not shape.zero_net_price and len(legs) > 1 and shape.native_combo
+            and (replacement is None or replacement.reprice_request is None)):
+        # A BUY BAG's signed limit is a maximum debit: negative means credit.
+        # Zero is not routable on this certified shape. Use one *favorable*
+        # native tick, never invent a debit allowance or split protective legs.
+        # This passive limit still needs a real counterparty; it is no fill.
+        limit = -decimal_value(shape.net_tick)
     if replacement is not None and replacement.reprice_request is not None:
         requested = decimal_value(replacement.reprice_request.new_signed_limit)
         require(requested <= limit and requested % decimal_value(shape.net_tick) == 0,
