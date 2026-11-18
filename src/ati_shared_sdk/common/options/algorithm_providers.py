@@ -88,10 +88,18 @@ LIMITATIONS = ['公开 OI 不说明持仓方或买卖方向；无符号 Gamma �
 
 def providers(scenario):
     require(scenario in {'STUDIO','OPTIONS_TRADING'},'ALGORITHM_SCENARIO_INVALID','Unknown option scenario.')
-    return dict(items=[dict(provider_id='gex_rules',display_name='GEX',provider_version=RULES['version'],
+    items=[dict(provider_id='gex_rules',display_name='GEX',provider_version=RULES['version'],
         content_hash=RULE_HASH if scenario=='STUDIO' else price_provider_content_hash(),schema_version='option.algorithm-result/v1',execution_mode='DETERMINISTIC',
         capabilities=['analysis','template_recommendation'] if scenario=='STUDIO' else ['analysis','plan_pricing'],
-        scenario=scenario,llm_required=False,execution_authority=False)],execution_authority=False)
+        scenario=scenario,llm_required=False,execution_authority=False)]
+    if scenario == 'OPTIONS_TRADING':
+        from .expectancy import VERSION
+        terms = dict(provider_id='expectancy_rules', display_name='EV', provider_version=VERSION,
+            schema_version='option.expectancy-result/v1', execution_mode='DETERMINISTIC',
+            capabilities=['template_recommendation', 'candidate_evaluation'], scenario=scenario,
+            llm_required=False, execution_authority=False)
+        items.append(dict(**terms, content_hash=digest(terms)))
+    return dict(items=items, execution_authority=False)
 
 
 def price_provider_content_hash():
