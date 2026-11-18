@@ -61,10 +61,16 @@ def test_broker_structure_approval_is_not_a_preparation_gate(golden):
     assert assess(values).required_cash
 
 
+def test_preparation_ignores_unrelated_account_completeness(golden):
+    values=inputs(golden)
+    values[1].complete=False
+    assert assess(values).required_cash
+
+
 @pytest.mark.parametrize('change,code',[
     ('entry','PLAN_PREPARATION_SCOPE_INVALID'),('fees','FEE_ESTIMATE_UNAVAILABLE'),
     ('cash','ACCOUNT_BP_EXCEEDED'),('risk','PLAN_RISK_LIMIT_EXCEEDED'),
-    ('account','ACCOUNT_RECONCILIATION_REQUIRED'),('calendar','CALENDAR_UNAVAILABLE'),
+    ('calendar','CALENDAR_UNAVAILABLE'),
     ('capability','CAPABILITY_EXPIRED'),('scope','EXECUTION_TARGET_CHANGED'),
     ('past','ENTRY_WINDOW_CLOSED'),('policy','EXPOSURE_POLICY_UNAVAILABLE'),
 ])
@@ -78,8 +84,6 @@ def test_preparation_cannot_bypass_current_scope_funding_or_deadlines(golden,cha
         account.observation.cash_available='0'
     elif change=='risk':
         policy=policy.model_copy(update=dict(incremental_risk_cash_bound='999999'))
-    elif change=='account':
-        account.complete=False
     elif change=='calendar':
         calendar.reason_codes=['MARKET_CLOSED']
     elif change=='capability':

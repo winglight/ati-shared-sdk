@@ -67,17 +67,16 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     bindings = [binding for binding in spec.bindings if binding.leg_id in {leg.leg_id for leg in legs}]
     require(details.active_close_intent_id is not None and state.active_close_group_id in {None, previous_id},
             "ACTIVE_CLOSE_EXISTS", "A pending intent without an active close group is required.")
-    require(orders is not None and orders.ownership.complete and
-            0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
-            "ORDERS_EVIDENCE_STALE", "Closing needs complete current Orders ownership.")
+    require(orders is not None, "ORDERS_EVIDENCE_UNAVAILABLE", "Closing needs the original Orders groups and lots.")
+    unresolved = set(orders.ownership.unresolved_order_refs)
     require(all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"} for item in orders.groups)
-            and not any((item.active_close and item.order_group.order_group_id != previous_id) or item.progress_reasons for item in orders.groups),
+            and not any((item.active_close and item.order_group.order_group_id != previous_id) or item.progress_reasons
+                or item.order_group.order_group_id in unresolved for item in orders.groups),
             "ORDER_RECONCILIATION_REQUIRED", "Prior orders must be reconciled before another close.")
     require(sum(item.dispatch_attempted for item in orders.groups if item.order_group.intent_id == details.active_close_intent_id)
             < spec.order_policy.max_attempts, "MAX_ORDER_ATTEMPTS", "The exit intent exhausted its confirmed native attempt limit.")
-    require(account is not None and account.complete, "ACCOUNT_RECONCILIATION_REQUIRED", "Closing needs reconciled independent Account evidence.")
-    account.require_fresh(now)
-    require(account.ownership.lots == orders.ownership.lots, "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders ownership must agree.")
+    from .protection import require_round_positions
+    require_round_positions(orders, account, {leg.contract.contract_id for leg in legs}, now=now)
     if replacement is not None:
         require(replacement.orders.query == orders.query and (residual or replacement.previous_group.intent_id == details.active_close_intent_id)
                 and replacement.orders.financial_sequence == orders.financial_sequence,

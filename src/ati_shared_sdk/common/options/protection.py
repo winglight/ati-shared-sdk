@@ -205,20 +205,43 @@ class ProtectionTerminalRequest(EvidenceModel):
         return self
 
 
+def require_round_positions(orders, account, contract_ids, *, now):
+    """Verify the native quantities for these contracts, independently of account-wide diagnostics."""
+    require(account is not None, "ACCOUNT_EVIDENCE_UNAVAILABLE", "Current native position evidence is unavailable.")
+    require(account.observation.execution_target == orders.query.context,
+            "EXECUTION_TARGET_CHANGED", "Position evidence must cover the exact execution context.")
+    account.require_fresh(now, contract_ids=contract_ids)
+    require(0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
+            "ORDERS_EVIDENCE_STALE", "The round needs current Orders quantities.")
+    require(not {"BROKER_JOURNAL_UNAVAILABLE", "BROKER_JOURNAL_LAG"}.intersection(orders.ownership.quality_reasons),
+            "ORDER_SOURCE_UNAVAILABLE", "The original order journal is not current.")
+    scoped = {lot.lot_id: lot for lot in orders.ownership.lots if lot.contract_id in contract_ids}
+    observed = {lot.lot_id: lot for lot in account.ownership.lots if lot.contract_id in contract_ids}
+    require(scoped == observed, "OWNERSHIP_CHECKPOINT_CHANGED", "Orders and Account disagree on a contract in this round.")
+    positions = {row.contract.contract_id: row.signed_contracts for row in account.observation.positions}
+    signs = {contract: {lot.signed_remaining_contracts > 0 for lot in scoped.values()
+                        if lot.contract_id == contract and lot.signed_remaining_contracts}
+             for contract in contract_ids}
+    require(all(len(values) <= 1 for values in signs.values()),
+            "ROUND_POSITION_MISMATCH", "Offsetting lots cannot prove a reducible position for this round.")
+    require(all((contract in positions or account.observation.positions_complete)
+                   and positions.get(contract, 0) == sum(lot.signed_remaining_contracts
+                       for lot in scoped.values() if lot.contract_id == contract)
+                for contract in contract_ids),
+            "ROUND_POSITION_MISMATCH", "Native and owned quantities differ for a contract in this round.")
+    require(not any(event.contract_id in contract_ids and event.revision_ref in account.unallocated_lifecycle
+                    for event in account.observation.lifecycle_events),
+            "ROUND_LIFECYCLE_PENDING", "A lifecycle event for this round still affects its quantity.")
+
+
 def require_terminal_orders(orders, account, *, now, allow_unaccepted=False):
-    """Terminal financial quantities and independent, complete broker evidence."""
-    require(orders.ownership.complete and not orders.ownership.unresolved_order_refs
-            and 0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
-            "TERMINAL_ORDERS_UNRESOLVED", "Terminal reconciliation requires current complete Orders evidence.")
+    """Terminal broker facts and independently verified quantities for this round."""
+    unresolved = set(orders.ownership.unresolved_order_refs)
     require((bool(orders.groups) or allow_unaccepted) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
-            and not item.progress_reasons for item in orders.groups),
+            and not item.progress_reasons and item.order_group.order_group_id not in unresolved for item in orders.groups),
             "TERMINAL_ORDERS_UNRESOLVED", "Every group must have reached its reconciled terminal state.")
-    require(account.observation.execution_target == orders.query.context and account.complete,
-            "ACCOUNT_RECONCILIATION_REQUIRED", "Independent Account evidence must confirm reconciliation.")
-    account.require_fresh(now)
-    require({lot.lot_id: lot for lot in account.ownership.lots} == {lot.lot_id: lot for lot in orders.ownership.lots}
-            and set(account.ownership.owned_order_refs) == set(orders.ownership.owned_order_refs),
-            "OWNERSHIP_CHECKPOINT_CHANGED", "Account and Orders must agree on current ownership.")
+    contracts = {leg.contract_id for item in orders.groups for leg in item.order_group.legs}
+    require_round_positions(orders, account, contracts, now=now)
 
 
 def require_terminal_flat(orders, account, *, now, allow_unaccepted=False):
@@ -546,10 +569,12 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     if observation_only:
         # A quote-driven trigger observes actual recorded owned fills. It is
         # never a close permit or a claim that old native balances are current.
-        # Close authorization independently requires fresh complete Account and
-        # Orders evidence, exact lot equality and current executable quotes.
+        # Close authorization independently verifies the round's native and
+        # owned quantities and obtains current executable quotes.
         reasons.append('ACCOUNT_REFRESH_REQUIRED_BEFORE_DISPATCH')
-        if details.orders_evidence is None or not details.orders_evidence.ownership.complete:
+        orders = details.orders_evidence
+        if orders is None or any(item.progress_reasons or item.order_group.order_group_id in orders.ownership.unresolved_order_refs
+                                 for item in orders.groups):
             value = None
             reasons.append('OWNERSHIP_REVIEW_REQUIRED')
     elif details.account_evidence is None:
@@ -557,7 +582,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         reasons.append("ACCOUNT_EVIDENCE_UNAVAILABLE")
     else:
         try:
-            details.account_evidence.require_fresh(now)
+            details.account_evidence.require_fresh(now, contract_ids={leg.contract.contract_id for leg in spec.legs})
         except OptionDomainError as exc:
             value = None
             reasons.append(exc.code)
@@ -649,8 +674,11 @@ def reconcile_protection(details, orders, account, *, now):
         require(contracts.get(lot.leg_id) == lot.contract_id, "PROTECTION_SCOPE_CONFLICT", "Owned lot differs from its frozen leg.")
         actual[lot.leg_id] += lot.signed_remaining_contracts
     inventory = split_inventory(spec.legs, actual)
-    reasons = set(orders.ownership.quality_reasons)
-    unresolved = not orders.ownership.complete
+    reasons = {reason for item in orders.groups for reason in item.progress_reasons}
+    group_ids = {item.order_group.order_group_id for item in orders.groups}
+    if group_ids.intersection(orders.ownership.unresolved_order_refs):
+        reasons.add("ORDER_STATE_UNRESOLVED")
+    unresolved = bool(reasons)
     if not 0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5:
         reasons.add("ORDERS_EVIDENCE_STALE")
         unresolved = True
@@ -660,19 +688,10 @@ def reconcile_protection(details, orders, account, *, now):
         unresolved = True
     else:
         require(account.observation.execution_target == query.context, "EXECUTION_TARGET_CHANGED", "Account evidence differs from protection context.")
-        reasons.update(account.blocking_reasons)
-        unresolved |= not account.complete
         try:
-            account.require_fresh(now)
+            require_round_positions(orders, account, set(contracts.values()), now=now)
         except OptionDomainError as exc:
             reasons.add(exc.code)
-            unresolved = True
-        # Independently collected snapshots can have different timestamps and
-        # checkpoint IDs; their complete lot attribution and quantities must agree.
-        own = {lot.lot_id: lot.model_dump(mode="json") for lot in orders.ownership.lots}
-        observed = {lot.lot_id: lot.model_dump(mode="json") for lot in account.ownership.lots}
-        if own != observed:
-            reasons.add("OWNERSHIP_CHECKPOINT_CHANGED")
             unresolved = True
         lifecycle = any(event.contract_id in set(contracts.values()) and
             event.revision_ref in account.unallocated_lifecycle for event in account.observation.lifecycle_events)

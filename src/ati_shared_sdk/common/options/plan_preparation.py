@@ -55,8 +55,8 @@ def _assess_preparation(request, account, calendar, policy, capabilities, *, now
     require(request.model_policy is None,'MODEL_PREPARATION_UNAVAILABLE',
         'Model plans still require their independently evaluated model terms.')
     account.require_fresh(now)
-    require(account.complete and account.observation.execution_target==target,
-        'ACCOUNT_RECONCILIATION_REQUIRED','Preparation needs the exact reconciled account.')
+    require(account.observation.execution_target==target,
+        'EXECUTION_TARGET_CHANGED','Preparation funding evidence belongs to another execution target.')
     require(all(0<=(now-utc_datetime(at)).total_seconds()*1000<=spec.risk_policy.account_snapshot_max_age_ms
         for at in (account.observation.as_of,account.ownership.as_of,*(position.broker_as_of for position in account.observation.positions))),
         'ACCOUNT_SNAPSHOT_STALE','Preparation must respect the fixed account freshness bound.')

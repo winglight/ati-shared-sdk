@@ -234,8 +234,8 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
     if spec.exit_policy.profit_gate is not None and policy.method != NATIVE_OPEN_METHOD:
         require(decimal_value(spec.exit_policy.profit_gate.closing_fee_bound_cash_per_group)*spec.groups>=decimal_value(policy.closing_fee_cash),
             'PROFIT_GATE_FEE_BOUND_TOO_SMALL','Profit-gated protection must cover the current independent closing fee bound.')
-    require(account.observation.execution_target == target and account.complete,
-            "ACCOUNT_RECONCILIATION_REQUIRED", "Entry needs independent reconciled account evidence.")
+    require(account.observation.execution_target == target,
+            "EXECUTION_TARGET_CHANGED", "Entry funding evidence belongs to another execution target.")
     account.require_fresh(now)
     require(all(0 <= (now - utc_datetime(value)).total_seconds() * 1000 <= spec.risk_policy.account_snapshot_max_age_ms
                 for value in (account.observation.as_of, account.ownership.as_of,

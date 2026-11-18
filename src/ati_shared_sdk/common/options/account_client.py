@@ -55,11 +55,13 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
             "TIME_INVALID", "Recorded account evidence precedes its observations.")
         return self
 
-    def require_fresh(self, now=None):
+    def require_fresh(self, now=None, *, contract_ids=None):
         now = now or datetime.now(timezone.utc)
         require(now.tzinfo is not None and utc_datetime(self.recorded_at) <= now,
                 "TIME_INVALID", "Evidence must be recorded before the admission decision.")
-        for value in (self.observation.as_of, self.ownership.as_of, *(item.broker_as_of for item in self.observation.positions)):
+        position_times = (item.broker_as_of for item in self.observation.positions
+                          if contract_ids is None or item.contract.contract_id in contract_ids)
+        for value in (self.observation.as_of, self.ownership.as_of, *position_times):
             require(0 <= (now - utc_datetime(value)).total_seconds() <= 5,
                     "ACCOUNT_SNAPSHOT_STALE", "Admission requires fresh independent account and ownership evidence.")
         require(utc_datetime(self.capabilities.snapshot_at) <= now < utc_datetime(self.capabilities.valid_until),

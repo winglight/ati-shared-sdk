@@ -26,9 +26,11 @@ def scenario(*, zero_supported=False, single=False, tick='0.01'):
         'plan_hash':content_hash('OptionExecutionSpec',spec.model_dump(mode='json')),
         'status':'EXIT_REQUESTED','lease_expires_at':utc_string(now+timedelta(seconds=15)),
         'actual_legs':[dict(leg_id=l.leg_id,signed_contracts=spec.groups*l.ratio) for l in spec.legs]})
-    ownership=N(complete=True,as_of=utc_string(now),lots=[])
     lots=[N(lot_id='synthetic-'+l.leg_id,leg_id=l.leg_id,signed_remaining_contracts=spec.groups*l.ratio,
-        reserved_close_contracts=0) for l in spec.legs]
+        reserved_close_contracts=0,contract_id=l.contract.contract_id) for l in spec.legs]
+    ownership=N(complete=True,as_of=utc_string(now),lots=lots,quality_reasons=[],unresolved_order_refs=[])
+    observation=N(execution_target=spec.execution_target,positions_complete=True,lifecycle_events=[],
+        positions=[N(contract=leg.contract,signed_contracts=spec.groups*leg.ratio) for leg in spec.legs])
     query=OptionMarketQuery(context=spec.execution_target,legs=spec.legs,bindings=spec.bindings,
         purpose='PROTECTION',max_age_ms=3000,max_leg_skew_ms=1000)
     # The vertical has equal long bid / short ask; the single has a zero bid.
@@ -49,8 +51,9 @@ def scenario(*, zero_supported=False, single=False, tick='0.01'):
     market=OptionMarketEvidence(**body,snapshot_hash=digest(body))
     details=N(spec=spec,session=state,active_close_intent_id='synthetic-close',requested_groups=None,
         residual_exit=False,recovery=None,replacement_receipt=None,market_evidence=market,
-        account_evidence=N(complete=True,require_fresh=Mock(),ownership=ownership),
-        orders_evidence=N(ownership=ownership,groups=[],lots=lots,query=object(),financial_sequence=1))
+        account_evidence=N(complete=True,require_fresh=Mock(),ownership=ownership,observation=observation,
+            unallocated_lifecycle=[]),
+        orders_evidence=N(ownership=ownership,groups=[],lots=lots,query=N(context=spec.execution_target),financial_sequence=1))
     return now,details
 
 
@@ -76,6 +79,22 @@ def test_unsupported_zero_combo_uses_only_a_favorable_certified_tick(tick):
 def test_certified_zero_route_keeps_zero_and_does_not_require_a_credit():
     now,details=scenario(zero_supported=True)
     assert authorize(now,details).command.order_group.signed_limit=='0'
+
+
+def test_unrelated_account_facts_do_not_block_owned_close():
+    now, details = scenario()
+    details.account_evidence.complete = False
+    details.orders_evidence.ownership.complete = False
+    details.orders_evidence.ownership.quality_reasons = ['ORDER_EVENTS_UNRESOLVED']
+    details.orders_evidence.ownership.unresolved_order_refs = ['legacy-unrelated-order']
+    details.account_evidence.ownership = N(lots=[*details.orders_evidence.ownership.lots,
+        N(lot_id='unrelated', contract_id='expired-unrelated-contract', signed_remaining_contracts=1)])
+
+    assert authorize(now, details).command.order_group.action == 'CLOSE'
+
+    details.account_evidence.observation.positions[0].signed_contracts = 0
+    with pytest.raises(OptionDomainError, match='ROUND_POSITION_MISMATCH'):
+        authorize(now, details)
 
 
 def test_single_zero_bid_remains_a_specific_native_price_wait():
