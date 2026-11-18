@@ -2,13 +2,26 @@
 
 from pydantic import Field, model_validator, model_serializer
 
-from .account_evidence import EvidenceModel, Hash
+from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest
 from .errors import require
+from .execution_identity import option_execution_key
 from .models import FeeRevision, Fill
+from .order_events import LegExecutionFact
+from .ownership import owned_lot_id
 from .protection import ProtectionOrdersEvidence
 from .delivery_lots import OwnedDeliveryLot
 from .round_cashflows import RoundLifecycleEffect, DeliveryExitFacts
+
+
+class ExternalOptionClose(EvidenceModel):
+    """An attributed native exit without a managed submission or order group."""
+
+    lot_id: Identifier
+    leg_id: Identifier
+    receipt_id: Identifier
+    execution_key: Identifier
+    execution: LegExecutionFact
 
 
 class ResearchRoundEvidence(EvidenceModel):
@@ -18,12 +31,13 @@ class ResearchRoundEvidence(EvidenceModel):
     lifecycle_effects: list[RoundLifecycleEffect] = Field(default_factory=list, max_length=10000)
     delivery_lots: list[OwnedDeliveryLot] = Field(default_factory=list, max_length=10000)
     delivery_exits: list[DeliveryExitFacts] = Field(default_factory=list, max_length=10000)
+    external_closes: list[ExternalOptionClose] = Field(default_factory=list, max_length=10000)
     checkpoint: Hash
 
     @model_serializer(mode='wrap')
     def retain_existing_wire(self, handler):
         value = handler(self)
-        for key in ('lifecycle_effects', 'delivery_lots', 'delivery_exits'):
+        for key in ('lifecycle_effects', 'delivery_lots', 'delivery_exits', 'external_closes'):
             if not value[key]:
                 value.pop(key)
         return value
@@ -46,6 +60,20 @@ class ResearchRoundEvidence(EvidenceModel):
                 "RESEARCH_FEE_SCOPE_CHANGED", "Return one current fee revision per known execution.")
         query = self.protection.query
         lots = {lot.lot_id: lot for lot in self.protection.lots}
+        opening = {owned_lot_id(query.context, fill.fill_id): fill for fill in self.fills
+                   if groups[fill.order_group_id].action == 'OPEN'}
+        managed = {option_execution_key(query.context, fill.broker_execution_id, fill.contract_id) for fill in self.fills}
+        external = set()
+        for close in self.external_closes:
+            fact, lot = close.execution, lots.get(close.lot_id)
+            key = option_execution_key(query.context, fact.broker_execution_id, fact.contract_id)
+            entry = opening.get(close.lot_id)
+            require(lot is not None and (lot.leg_id, lot.contract_id) == (close.leg_id, fact.contract_id)
+                    and entry is not None and entry.side != fact.side and entry.multiplier == fact.multiplier
+                    and fact.correlation.client_order_ref is None and not fact.is_bust and close.execution_key == key
+                    and key not in managed and key not in external,
+                    'RESEARCH_FILL_SCOPE_CHANGED', 'External executions must uniquely reduce an owned round lot.')
+            external.add(key)
         effect_ids = [(item.source, item.activity_id) for item in self.lifecycle_effects]
         require(len(effect_ids) == len(set(effect_ids)) and all(effect.context == query.context
                 and all((item.basket_id, item.round_id) == (query.basket_id, query.round_id)

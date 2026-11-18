@@ -115,11 +115,12 @@ def project_round_cashflows(evidence):
     actions = {item.order_group.order_group_id: item.order_group.action for item in evidence.protection.groups}
     return project_execution_cashflows(evidence.fills, evidence.fee_revisions, actions=actions,
         lifecycle_effects=evidence.lifecycle_effects, delivery_exits=evidence.delivery_exits,
-        delivery_lots=evidence.delivery_lots, owned_lots=evidence.protection.lots)
+        delivery_lots=evidence.delivery_lots, owned_lots=evidence.protection.lots,
+        external_closes=getattr(evidence, 'external_closes', ()))
 
 
 def project_execution_cashflows(fills, fee_revisions, *, actions, lifecycle_effects, delivery_exits,
-                               delivery_lots, owned_lots=None):
+                               delivery_lots, owned_lots=None, external_closes=()):
     """One monetary algorithm for private Orders facts and public research facts."""
     options = project_cashflows(fills, fee_revisions, group_actions=actions)
     quantities = dict(options.quantities)
@@ -129,8 +130,19 @@ def project_execution_cashflows(fills, fee_revisions, *, actions, lifecycle_effe
     times = [fill.effective_at for fill in fills if not fill.is_bust and actions[fill.order_group_id] != 'OPEN']
     dates = []
     stock_count = shares = 0
+    external_cash = Decimal(0)
+    external_contracts = 0
     with localcontext() as ctx:
         ctx.prec = 160
+        for close in external_closes:
+            fact = close.execution
+            quantity = fact.contracts if fact.side == 'BUY' else -fact.contracts
+            quantities[fact.contract_id] = quantities.get(fact.contract_id, 0) + quantity
+            external_cash -= quantity * D(fact.price) * fact.multiplier
+            external_contracts += fact.contracts
+            times.append(fact.effective_at)
+            missing.append(close.execution_key)
+            final = False
         for effect in lifecycle_effects:
             for item in effect.attributions:
                 quantities[item.contract_id] = quantities.get(item.contract_id, 0) + item.signed_option_contracts_delta
@@ -157,7 +169,8 @@ def project_execution_cashflows(fills, fee_revisions, *, actions, lifecycle_effe
             if fee.fill_id not in latest_fees or fee.revision > latest_fees[fee.fill_id].revision:
                 latest_fees[fee.fill_id] = fee
         known_fees = sum((D(fee.fee_cash) for fee in latest_fees.values()), Decimal(0)) + stock_fees
-        exit_cash = options.exit_cashflow + lifecycle + stock_cash
+        option_exit = options.exit_cashflow + external_cash
+        exit_cash = option_exit + lifecycle + stock_cash
         fees = options.fees_cash + stock_fees if not missing else None
         net = options.entry_cashflow + exit_cash - fees if fees is not None else None
     owned = {}
@@ -173,6 +186,7 @@ def project_execution_cashflows(fills, fee_revisions, *, actions, lifecycle_effe
     # A date-only retirement on the latest day cannot supply an exact close
     # time. Do not substitute allocation/observation time or local midnight.
     closing_at = exact if exact_day and all(day < exact_day for day in dates) else None
-    return RoundCashProjection(options.entry_cashflow, options.exit_cashflow, lifecycle, stock_cash, exit_cash,
-        fees, net, final, tuple(sorted(missing)), quantities, options.fill_count, options.total_traded_contracts,
+    return RoundCashProjection(options.entry_cashflow, option_exit, lifecycle, stock_cash, exit_cash,
+        fees, net, final, tuple(sorted(missing)), quantities, options.fill_count + len(external_closes),
+        options.total_traded_contracts + external_contracts,
         stock_count, shares, delivery_flat, agree, closing_at, closing_day, known_fees)
