@@ -49,7 +49,8 @@ class ProtectionCloseAuthorization(EvidenceModel):
         return self
 
 
-def build_close_authorization(details, *, now, group_id, command_id, permit_id, market_override=None):
+def build_close_authorization(details, *, now, group_id, command_id, permit_id, market_override=None,
+                              renew_dispatch_quote=False):
     """Normal closes or a proven next step of residual liquidation."""
     from algo_trader_broker_sdk.options import option_from_payload
     from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
@@ -127,8 +128,11 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
                 allocations.append(dict(lot_id=lot.lot_id, leg_id=leg.leg_id, contracts=take))
                 remaining -= take
         require(remaining == 0, "CLOSE_QUANTITY_EXCEEDED", "The close exceeds unreserved owned quantities.")
-    expiry = min(now + timedelta(seconds=10), utc_datetime(market.expires_at),
-        utc_datetime(state.lease_expires_at), utc_datetime(orders.ownership.as_of) + timedelta(seconds=5))
+    expiry = min(now + timedelta(seconds=10), utc_datetime(state.lease_expires_at))
+    # Runner revalidates the exact fixed limit with live BBO at the send gate
+    # for renewed permits. Ownership and the original quote are fresh here.
+    if not renew_dispatch_quote:
+        expiry = min(expiry, utc_datetime(market.expires_at), utc_datetime(orders.ownership.as_of) + timedelta(seconds=5))
     group = dict(order_group_id=group_id, intent_id=details.active_close_intent_id, command_id=command_id,
         basket_id=spec.basket_id, round_id=state.round_id, plan_hash=state.plan_hash,
         execution_target=state.execution_target.model_dump(mode="json"), action=action, groups=groups,

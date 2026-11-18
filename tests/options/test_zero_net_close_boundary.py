@@ -91,6 +91,17 @@ def test_expired_source_cannot_be_replaced_with_a_conservative_price():
     with pytest.raises(OptionDomainError,match='EXIT_BLOCKED_PRICE'):authorize(now+timedelta(seconds=4),details)
 
 
+def test_native_quote_renewal_extends_the_handoff_only_after_fresh_source_checks():
+    now, details = scenario()
+    authority = build_close_authorization(details, now=now, group_id='synthetic-successor',
+        command_id='synthetic-command', permit_id='synthetic-permit', renew_dispatch_quote=True)
+    assert authority.command.expires_at == authority.permit.expires_at == utc_string(now+timedelta(seconds=10))
+    assert authorize(now, details).command.expires_at == details.market_evidence.expires_at
+    with pytest.raises(OptionDomainError, match='EXIT_BLOCKED_PRICE'):
+        build_close_authorization(details, now=now+timedelta(seconds=4), group_id='synthetic-successor',
+            command_id='synthetic-command', permit_id='synthetic-permit', renew_dispatch_quote=True)
+
+
 def test_explicit_zero_reprice_remains_exact_and_cannot_be_silently_changed():
     now,details=scenario()
     details.session=details.session.model_copy(update={'active_close_group_id':'synthetic-previous'})

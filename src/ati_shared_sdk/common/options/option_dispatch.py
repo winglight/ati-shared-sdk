@@ -24,6 +24,10 @@ class OptionDispatchApproval(EvidenceModel):
     checked_at: str
     valid_until: str
 
+    def needs_native_quote_check(self, command):
+        return (command.order_group.action != "OPEN" and self.market is not None
+                and utc_datetime(self.valid_until) > utc_datetime(self.market.expires_at))
+
     def check(self, command, now):
         require(self.command_hash == command.payload_hash, "DISPATCH_AUTHORIZATION_INVALID", "Orders authorized another command.")
         validate_command_for_spec(command.model_dump(mode="json"), self.spec.model_dump(mode="json"))
@@ -38,9 +42,12 @@ class OptionDispatchApproval(EvidenceModel):
             require(self.market is not None and self.market.snapshot_hash == command.quote_snapshot_hash
                     and self.market.query.context == command.order_group.execution_target,
                     "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
+        if self.needs_native_quote_check(command):
+            target = command.order_group.execution_target
+            require(target.broker == 'IBKR' and target.environment == 'PAPER' and self.market.query.purpose == 'PROTECTION',
+                    "DISPATCH_AUTHORIZATION_INVALID", "This native route does not support refreshing the close quote.")
         checked, expiry = utc_datetime(self.checked_at), utc_datetime(self.valid_until)
-        quote_bound = utc_datetime(command.expires_at) if opening else utc_datetime(self.market.expires_at)
-        require(checked <= now < expiry <= min(utc_datetime(command.expires_at), quote_bound),
+        require(checked <= now < expiry <= utc_datetime(command.expires_at),
                 "DISPATCH_AUTHORIZATION_EXPIRED", "Orders dispatch authorization is no longer current.")
 
 
