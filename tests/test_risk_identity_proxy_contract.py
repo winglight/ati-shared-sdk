@@ -12,19 +12,25 @@ IDENTITY = {"schemaVersion":"account-risk-identity.v2", "verified":True,
 
 
 @pytest.mark.asyncio
-async def test_settings_proxy_preserves_backend_owned_defaults_and_version():
+@pytest.mark.parametrize("with_execution_mode", [False, True])
+async def test_settings_proxy_preserves_backend_owned_defaults_and_version(with_execution_mode):
     settings = {'max_drawdown_ratio': .05, 'max_loss_streak_trades': 3,
         'consecutive_loss_days_threshold': 2, 'halt_duration_days': 1,
         'single_trade_max_loss': None, 'daily_max_loss': None, 'weekend_force_close': False}
+    defaults = dict(settings)
+    if with_execution_mode:
+        settings["stop_loss_execution"] = "risk_market"
+        defaults["stop_loss_execution"] = "broker_stp"
+
     async def transport(request):
         if request.url.path == '/healthz': return httpx.Response(200, json={'status': 'ok'})
         return httpx.Response(200, json={'broker_account_id': 'logical', 'settings': settings,
-            'defaults': settings, 'defaultsVersion': 'account-risk.v1'})
+            'defaults': defaults, 'defaultsVersion': 'account-risk.v1'})
     client = RiskServiceClient('http://synthetic-risk', transport=httpx.MockTransport(transport))
     try:
         response = await client.get_global_settings('logical')
-        assert response.defaults.model_dump() == settings
-        assert response.settings.model_dump() == settings
+        assert response.defaults.model_dump(exclude_unset=True) == defaults
+        assert response.settings.model_dump(exclude_unset=True) == settings
         assert response.defaultsVersion == 'account-risk.v1'
     finally:
         await client.aclose()
