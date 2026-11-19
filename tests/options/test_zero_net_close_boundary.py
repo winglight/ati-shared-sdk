@@ -81,6 +81,21 @@ def test_certified_zero_route_keeps_zero_and_does_not_require_a_credit():
     assert authorize(now,details).command.order_group.signed_limit=='0'
 
 
+def test_confirmed_open_closes_using_only_its_orders_lots():
+    now, details = scenario()
+    details.account_evidence = None
+    opening = N(order_group_id='original', intent_id='entry', action='OPEN', status='FILLED', reservation_id=None)
+    details.orders_evidence.groups = [N(order_group=opening, active_close=False,
+                                      progress_reasons=[], dispatch_attempted=True)]
+    details.orders_evidence.ownership.unresolved_order_refs = ['unrelated']
+    authority = authorize(now, details)
+    assert sum(item.contracts for item in authority.command.closing_lot_allocations) == details.spec.groups * 2
+
+    details.orders_evidence.ownership.unresolved_order_refs.append('original')
+    with pytest.raises(OptionDomainError, match='ORDER_RECONCILIATION_REQUIRED'):
+        authorize(now, details)
+
+
 def test_unrelated_account_facts_do_not_block_owned_close():
     now, details = scenario()
     details.account_evidence.complete = False

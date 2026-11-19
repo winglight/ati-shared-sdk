@@ -75,8 +75,11 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
             "ORDER_RECONCILIATION_REQUIRED", "Prior orders must be reconciled before another close.")
     require(sum(item.dispatch_attempted for item in orders.groups if item.order_group.intent_id == details.active_close_intent_id)
             < spec.order_policy.max_attempts, "MAX_ORDER_ATTEMPTS", "The exit intent exhausted its confirmed native attempt limit.")
-    from .protection import require_round_positions
-    require_round_positions(orders, account, {leg.contract.contract_id for leg in legs}, now=now)
+    from .protection import confirmed_orders_round, require_current_round_orders, require_round_positions
+    if confirmed_orders_round(orders):
+        require_current_round_orders(orders, now=now)
+    else:
+        require_round_positions(orders, account, {leg.contract.contract_id for leg in legs}, now=now)
     if replacement is not None:
         require(replacement.orders.query == orders.query and (residual or replacement.previous_group.intent_id == details.active_close_intent_id)
                 and replacement.orders.financial_sequence == orders.financial_sequence,

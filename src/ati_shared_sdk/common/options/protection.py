@@ -205,16 +205,25 @@ class ProtectionTerminalRequest(EvidenceModel):
         return self
 
 
-def require_round_positions(orders, account, contract_ids, *, now):
-    """Verify the native quantities for these contracts, independently of account-wide diagnostics."""
-    require(account is not None, "ACCOUNT_EVIDENCE_UNAVAILABLE", "Current native position evidence is unavailable.")
-    require(account.observation.execution_target == orders.query.context,
-            "EXECUTION_TARGET_CHANGED", "Position evidence must cover the exact execution context.")
-    account.require_fresh(now, contract_ids=contract_ids)
+def confirmed_orders_round(orders):
+    openings = [item.order_group for item in orders.groups if item.order_group.action == "OPEN"]
+    return bool(openings) and all(group.reservation_id is None for group in openings)
+
+
+def require_current_round_orders(orders, *, now):
     require(0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
             "ORDERS_EVIDENCE_STALE", "The round needs current Orders quantities.")
     require(not {"BROKER_JOURNAL_UNAVAILABLE", "BROKER_JOURNAL_LAG"}.intersection(orders.ownership.quality_reasons),
             "ORDER_SOURCE_UNAVAILABLE", "The original order journal is not current.")
+
+
+def require_round_positions(orders, account, contract_ids, *, now):
+    """Verify independently observed positions for reservation-backed rounds."""
+    require(account is not None, "ACCOUNT_EVIDENCE_UNAVAILABLE", "Current native position evidence is unavailable.")
+    require(account.observation.execution_target == orders.query.context,
+            "EXECUTION_TARGET_CHANGED", "Position evidence must cover the exact execution context.")
+    account.require_fresh(now, contract_ids=contract_ids)
+    require_current_round_orders(orders, now=now)
     scoped = {lot.lot_id: lot for lot in orders.ownership.lots if lot.contract_id in contract_ids}
     observed = {lot.lot_id: lot for lot in account.ownership.lots if lot.contract_id in contract_ids}
     require(scoped == observed, "OWNERSHIP_CHECKPOINT_CHANGED", "Orders and Account disagree on a contract in this round.")
@@ -240,8 +249,11 @@ def require_terminal_orders(orders, account, *, now, allow_unaccepted=False):
     require((bool(orders.groups) or allow_unaccepted) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
             and not item.progress_reasons and item.order_group.order_group_id not in unresolved for item in orders.groups),
             "TERMINAL_ORDERS_UNRESOLVED", "Every group must have reached its reconciled terminal state.")
-    contracts = {leg.contract_id for item in orders.groups for leg in item.order_group.legs}
-    require_round_positions(orders, account, contracts, now=now)
+    if account is None and confirmed_orders_round(orders):
+        require_current_round_orders(orders, now=now)
+    else:
+        contracts = {leg.contract_id for item in orders.groups for leg in item.order_group.legs}
+        require_round_positions(orders, account, contracts, now=now)
 
 
 def require_terminal_flat(orders, account, *, now, allow_unaccepted=False):
@@ -284,7 +296,7 @@ class ProtectionTerminalGroup(EvidenceModel):
 class ProtectionTerminalReceipt(EvidenceModel):
     request: ProtectionTerminalRequest
     orders: ProtectionOrdersEvidence
-    account: AccountEvidenceSnapshot
+    account: AccountEvidenceSnapshot | None
     terminal_groups: list[ProtectionTerminalGroup]
     checked_at: str
     receipt_hash: Hash
@@ -294,8 +306,9 @@ class ProtectionTerminalReceipt(EvidenceModel):
         require(self.orders.query == self.request.query
                 and [item.group_id for item in self.terminal_groups] == sorted({item.order_group.order_group_id for item in self.orders.groups}),
                 "TERMINAL_SCOPE_CONFLICT", "Broker terminal evidence must cover every group in this session.")
-        require(all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
-                "ACCOUNT_SNAPSHOT_STALE", "Account must observe the broker after the terminal order events.")
+        cutoff = self.checked_at if self.account is None else self.account.observation.as_of
+        require(all(utc_datetime(item.effective_at) <= utc_datetime(cutoff) for item in self.terminal_groups),
+                "TERMINAL_EVIDENCE_STALE", "Terminal events must precede the checked source.")
         require_terminal_flat(self.orders, self.account, now=utc_datetime(self.checked_at),
             allow_unaccepted=self.request.unaccepted_command is not None)
         require(self.receipt_hash == digest(self.model_dump(mode="json", exclude={"receipt_hash"})),
@@ -333,7 +346,7 @@ class ProtectionReplacementReceipt(EvidenceModel):
     request: ProtectionReplacementRequest
     reprice_request: OptionReplaceRequest | None = None
     orders: ProtectionOrdersEvidence
-    account: AccountEvidenceSnapshot
+    account: AccountEvidenceSnapshot | None
     terminal_groups: list[ProtectionTerminalGroup]
     allocations: list[ReleasedCloseAllocation]
     checked_at: str
@@ -382,9 +395,10 @@ class ProtectionReplacementReceipt(EvidenceModel):
                 and {item.order_group.order_group_id for item in self.orders.groups if item.active_close} in
                     ([set(),{previous.order_group_id}] if partial else [set() if previous.action == "OPEN" else {previous.order_group_id}]),
                 "REPLACEMENT_NOT_READY", "The terminal predecessor must own the close slot, or be the reconciled opening.")
+        cutoff = self.checked_at if self.account is None else self.account.observation.as_of
         require([item.group_id for item in self.terminal_groups] == sorted({item.order_group.order_group_id for item in self.orders.groups})
-                and all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
-                "BROKER_TERMINAL_REQUIRED", "Every prior native order must be terminal before the Account observation.")
+                and all(utc_datetime(item.effective_at) <= utc_datetime(cutoff) for item in self.terminal_groups),
+                "BROKER_TERMINAL_REQUIRED", "Every prior native order must be terminal before the checked source.")
         require((not self.allocations if previous.action == "OPEN" else
                 len({item.lot_id for item in self.allocations}) == len(self.allocations)
                 and {item.leg_id for item in self.allocations} == {leg.leg_id for leg in previous.legs}
@@ -566,13 +580,15 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
                 value = decimal_string(priced.value)
     else:
         reasons.append("MARKET_DATA_UNAVAILABLE")
-    if observation_only:
+    orders = details.orders_evidence
+    direct = orders is not None and confirmed_orders_round(orders)
+    if observation_only or direct:
         # A quote-driven trigger observes actual recorded owned fills. It is
         # never a close permit or a claim that old native balances are current.
         # Close authorization independently verifies the round's native and
         # owned quantities and obtains current executable quotes.
-        reasons.append('ACCOUNT_REFRESH_REQUIRED_BEFORE_DISPATCH')
-        orders = details.orders_evidence
+        if not direct:
+            reasons.append('ACCOUNT_REFRESH_REQUIRED_BEFORE_DISPATCH')
         if orders is None or any(item.progress_reasons or item.order_group.order_group_id in orders.ownership.unresolved_order_refs
                                  for item in orders.groups):
             value = None
@@ -683,7 +699,13 @@ def reconcile_protection(details, orders, account, *, now):
         reasons.add("ORDERS_EVIDENCE_STALE")
         unresolved = True
     lifecycle = False
-    if account is None:
+    if confirmed_orders_round(orders):
+        try:
+            require_current_round_orders(orders, now=now)
+        except OptionDomainError as exc:
+            reasons.add(exc.code)
+            unresolved = True
+    elif account is None:
         reasons.add("ACCOUNT_EVIDENCE_UNAVAILABLE")
         unresolved = True
     else:
@@ -753,7 +775,8 @@ def completed_partial_reduction(details,receipt,released,*,now):
     clear=remaining==0
     updates.update(status='ARMED' if clear else 'EXIT_REQUESTED',active_close_group_id=None)
     stage=details.profit_stage_completed or details.profit_stage_intent_id==previous.intent_id
-    return dict(session=updates,orders_evidence=released.model_dump(mode='json'),account_evidence=receipt.account.model_dump(mode='json'),
+    return dict(session=updates,orders_evidence=released.model_dump(mode='json'),
+        account_evidence=receipt.account.model_dump(mode='json') if receipt.account is not None else None,
         health_reasons=reasons,active_close_intent_id=None if clear else details.active_close_intent_id,
         close_reason=None if clear else details.close_reason,requested_groups=None if clear else remaining,
         close_authorization=None,replacement_receipt=None,profit_stage_completed=stage,profit_stage_intent_id=None,
