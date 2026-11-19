@@ -492,6 +492,13 @@ class OrderServiceClient:
             )
         return OrderRecordPayload.model_validate(record)
 
+    async def modify_copilot_entry_limit(self, order_id: int, limit_price: float) -> OrderRecordPayload:
+        payload = await self._request("PATCH", f"/orders/{order_id}/copilot-entry-limit", json={"limit_price": limit_price})
+        record = payload.get("order") if isinstance(payload, Mapping) else None
+        if not isinstance(record, Mapping):
+            raise OrderServiceResponseError(502, "Orders service returned an unexpected payload")
+        return OrderRecordPayload.model_validate(record)
+
     async def cancel_all(
         self,
         *,

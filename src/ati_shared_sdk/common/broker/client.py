@@ -501,11 +501,15 @@ class BrokerRunnerClient(OptionsReadClientMixin):
 
     async def prepare_execution(self, *, contract: Mapping[str, Any], instrument_id: str,
                                 side: str, position_effect: str,
-                                preferences: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                                preferences: Mapping[str, Any] | None = None,
+                                explicit_entry_type: str | None = None,
+                                explicit_limit_price: float | None = None) -> dict[str, Any]:
         return await self._post('/broker/execution/prepare', {
             'contract': dict(contract), 'instrument_id': instrument_id,
             'side': side, 'position_effect': position_effect,
             'preferences': dict(preferences) if preferences is not None else None,
+            **({'explicit_entry_type': explicit_entry_type, 'explicit_limit_price': explicit_limit_price}
+               if explicit_entry_type is not None else {}),
         })
 
     async def request_contract_details(self, contract: Mapping[str, Any] | Any) -> list[dict[str, Any]]:
