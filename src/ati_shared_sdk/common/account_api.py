@@ -86,6 +86,8 @@ class AccountPosition(BaseModel):
         None,
         description="Latest normalised mark price for the position",
     )
+    updated_at: datetime | None = Field(None, description="Broker position observation time")
+    market_price_updated_at: datetime | None = Field(None, description="Market price observation time")
     unrealized_pnl: float | None = Field(
         None,
         description="Latest computed unrealized PnL for the position",
