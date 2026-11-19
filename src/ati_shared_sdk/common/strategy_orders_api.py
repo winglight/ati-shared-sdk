@@ -328,6 +328,7 @@ class AsyncOrdersClient:
         reason: str | None = None,
         remaining_quantity: float | None = None,
         position_scope: Mapping[str, Any] | None = None,
+        manual_price: bool = False,
     ) -> Mapping[str, Any]:
         """Modify an active stop order through the downstream orders service."""
 
@@ -336,6 +337,8 @@ class AsyncOrdersClient:
             payload["remaining_quantity"] = remaining_quantity
         if position_scope is not None:
             payload["position_scope"] = dict(position_scope)
+        if manual_price:
+            payload["manual_price"] = True
         if id is not None:
             payload["id"] = id
         if adapter_order_id:
