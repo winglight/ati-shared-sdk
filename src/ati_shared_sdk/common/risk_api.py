@@ -556,6 +556,7 @@ class GlobalRiskSettingsPayload(BaseModel):
     single_trade_max_loss: float | None = None
     daily_max_loss: float | None = None
     weekend_force_close: bool | None = None
+    stop_loss_execution: Literal["broker_stp", "risk_market"] | None = None
 
 
 class GlobalRiskSettingsResponse(BaseModel):
@@ -567,6 +568,16 @@ class GlobalRiskSettingsResponse(BaseModel):
     settings: GlobalRiskSettingsPayload
     defaults: GlobalRiskSettingsPayload | None = None
     defaultsVersion: str | None = None
+
+
+class PositionExitLevelUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    symbol: str = Field(min_length=1, max_length=30)
+    contract_id: int = Field(gt=0)
+    position_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    field: Literal["sl", "tp"]
+    price: float = Field(gt=0)
 
 
 class AccountRiskIdentityDiagnostics(BaseModel):
@@ -1118,6 +1129,14 @@ class RiskServiceClient:
             json=payload.model_dump(mode="json", exclude_none=True),
         )
         return GlobalRiskSettingsResponse.model_validate(response or {"settings": {}})
+
+    async def update_position_exit_level(
+        self, broker_account_id: str, payload: PositionExitLevelUpdate,
+    ) -> Mapping[str, Any]:
+        return await self._request(
+            "PUT", "/risk/exit/position-level",
+            params={"broker_account_id": broker_account_id}, json=payload.model_dump(mode="json"),
+        )
 
     async def get_global_status(self, broker_account_id: str) -> GlobalRiskStatusResponse:
         payload = await self._request("GET", "/risk/global-status", params={"broker_account_id": broker_account_id})

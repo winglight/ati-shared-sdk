@@ -84,6 +84,7 @@ class EERiskState(BaseModel):
     current_stop_price: float | None = Field(default=None, alias="currentStopPrice")
     current_stop_rule_id: str | None = Field(default=None, alias="currentStopRuleId")
     current_take_profit_price: float | None = Field(default=None, alias="currentTakeProfitPrice")
+    manual_take_profit_price: float | None = Field(default=None, alias="manualTakeProfitPrice")
     initial_take_profit_price: float | None = Field(default=None, alias="initialTakeProfitPrice", allow_inf_nan=False, strict=True, frozen=True)
     effective_stop_price: float | None = Field(default=None, alias="effectiveStopPrice")
     current_rr: float = Field(default=0.0, alias="currentRR")
@@ -1091,7 +1092,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                 extra_explanation={"takeProfitThresholdPrice": target, "closeQuantity": quantity})
         return None
     if semantic == "take_profit.reference_price":
-        reference = context.risk.initial_take_profit_price
+        reference = context.risk.manual_take_profit_price or context.risk.initial_take_profit_price
         if reference is None or not math.isfinite(reference):
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
                              "required_reference_take_profit_missing", target_price=market.price)
@@ -1100,7 +1101,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         target = _normalize_stop_price(context, reference)
         context.risk.current_take_profit_price = target
         valid = target > context.position.entry_price if context.position.side == "long" else target < context.position.entry_price
-        if not valid:
+        if not valid and context.risk.manual_take_profit_price is None:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
                              "invalid_reference_take_profit", target_price=market.price,
                              extra_explanation={"takeProfitThresholdPrice": target})

@@ -326,10 +326,16 @@ class AsyncOrdersClient:
         client_order_id: str | None = None,
         stop_price: float,
         reason: str | None = None,
+        remaining_quantity: float | None = None,
+        position_scope: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         """Modify an active stop order through the downstream orders service."""
 
         payload: dict[str, Any] = {"stop_price": stop_price}
+        if remaining_quantity is not None:
+            payload["remaining_quantity"] = remaining_quantity
+        if position_scope is not None:
+            payload["position_scope"] = dict(position_scope)
         if id is not None:
             payload["id"] = id
         if adapter_order_id:
@@ -345,6 +351,13 @@ class AsyncOrdersClient:
         if isinstance(record, Mapping):
             return record
         return response
+
+    async def managed_stop_observation(self, *, symbol: str, account: str, adapter_id: str,
+                                       position_id: str, owner_id: str, contract_id: int) -> Mapping[str, Any]:
+        return await self._request("GET", "/orders/managed-stop/observation", params={
+            "symbol": symbol, "account": account, "adapter_id": adapter_id,
+            "position_id": position_id, "owner_id": owner_id, "contract_id": contract_id,
+        })
 
     async def _find_order_by_command_id(self, command_id: str) -> Mapping[str, Any] | None:
         try:
