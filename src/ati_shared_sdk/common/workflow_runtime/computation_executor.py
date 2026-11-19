@@ -132,6 +132,10 @@ class ComputationExecutor:
             variables=variables,
             node_config=_kernel_node_config(plan, node_config),
         )
+        if replay_offset:
+            context.memoize(("formula_replay_context",), lambda: (
+                replay_offset, replay_state["count"] - replay_offset,
+            ))
         # Carry opt-in causal quality across node boundaries, not just across
         # computations in one plan. Legacy frames without the sidecar are unchanged.
         inherited_aliases = {str(alias) for row in rows if isinstance(row.get("computationEvidence"), Mapping) for alias in row["computationEvidence"]}
@@ -365,11 +369,23 @@ class ComputationExecutor:
                         field = reference.refs[0].split(".", 1)[1]
                         if field in {"open", "high", "low", "close", "volume"}:
                             expression_series[f"__input_{name}"] = expression_series[field]
+        replay_offset, index_origin = context.cached(("formula_replay_context",)) or (0, 0)
         for index, row in enumerate(rows):
             if needs_quality:
-                evidence = evaluate_formula_expression_with_quality(
-                    computation.formula_tree, row, series=expression_series, index=index, source_quality=source_quality,
-                )
+                # A retained row was evaluated with its own complete window.
+                # Recomputing it on this page can turn valid lagged evidence
+                # into warmup and change a later formula's decision clock.
+                evidence = (row.get("formulaEvidence", {}).get(computation.computation_id)
+                            if index < replay_offset else None)
+                if evidence is None:
+                    evidence = evaluate_formula_expression_with_quality(
+                        computation.formula_tree, row, series=expression_series, index=index, source_quality=source_quality,
+                    )
+                    if index_origin:
+                        for event in evidence["functionDiagnostics"]:
+                            event["rowIndex"] += index_origin
+                            event["sourceIndex"] += index_origin
+                            event["sourceIndices"] = [position + index_origin for position in event["sourceIndices"]]
                 # Additive evidence only for the new extension; existing formula
                 # rows and outputs remain byte-for-byte shape compatible.
                 row.setdefault("formulaEvidence", {})[computation.computation_id] = evidence

@@ -58,6 +58,42 @@ def test_native_dependency_chain_matches_every_value_including_null_and_resume(c
     assert state['count'] == len(data)
 
 
+@pytest.mark.parametrize('function', ['ln', 'log'])
+@pytest.mark.parametrize('chunk', [1, 13, 29])
+def test_logarithm_windows_and_evidence_match_full_transform(function, chunk):
+    from ati_shared_sdk.common.workflow_runtime.feature_checkpoint_replay import decode_replay_state, encode_replay_state
+
+    cfg, data = config(), rows()
+    cfg['computations'].extend({
+        'id': name, 'kind': 'formula',
+        'implementation': {'name': 'feature_formula', 'version': '2.0.0'},
+        'inputs': {'value': {'type': 'series', 'ref': reference}},
+        'parameters': {'language': 'feature_formula.v2', 'expression': expression},
+        'condition': {'type': 'always'}, 'outputs': {'value': name},
+    } for name, reference, expression in [
+        ('range_log', 'source.ci', f'{function}(highest(input.value, 14) - lowest(input.value, 14))'),
+        ('sum_log', 'source.ci', f'{function}(rolling_sum(input.value, 14))'),
+        ('previous_log', 'feature.range_log', 'input.value[-1]'),
+    ])
+    for index, row in enumerate(data):
+        row['availableAt'] = (datetime.fromisoformat(row['timestamp']) + timedelta(minutes=index % 4)).isoformat()
+    plan = compile_runtime_computation_plan(cfg)
+    assert supports_computation_replay(plan)
+    executor = ComputationExecutor()
+    expected = executor.execute(plan, data, variables={}, node_config=cfg).feature_rows
+    state, actual = {}, []
+    for start in range(0, len(data), chunk):
+        page = data[start:start + chunk]
+        result = executor.execute(plan, page, variables={}, node_config=cfg, replay_state=state)
+        actual.extend(result.feature_rows[-len(page):])
+        assert len(state['previous_rows']) <= 14
+        if start < 60 <= start + len(page):
+            state = decode_replay_state(json.loads(json.dumps(encode_replay_state(state))))
+    assert tuple(actual) == expected
+    assert any(row['range_log'] is not None for row in actual)
+    assert any(row['formulaEvidence']['sum_log']['reason'] == 'domain_error' for row in actual)
+
+
 @pytest.mark.asyncio
 async def test_context_only_is_exact_noop_and_keeps_previous_output():
     data, state = rows(2), {}

@@ -58,7 +58,9 @@ def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
             # over derived features retain their exact original warmup values.
             for part in ast.walk(item.formula_tree):
                 if isinstance(part, ast.Call):
-                    if isinstance(part.func, ast.Name) and part.func.id in {"min", "max", "abs", "round", "count_true"}:
+                    if isinstance(part.func, ast.Name) and part.func.id in {
+                        "min", "max", "abs", "round", "count_true", "ln", "log",
+                    }:
                         continue
                     if (not isinstance(part.func, ast.Name)
                             or part.func.id not in {"highest", "lowest", "rolling_mean", "rolling_sum"}
