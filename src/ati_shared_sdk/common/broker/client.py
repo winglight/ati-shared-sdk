@@ -710,6 +710,7 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         use_rth: bool = True,
         keep_up_to_date: bool = True,
         emit_history: bool = False,
+        include_open: bool = False,
     ) -> AsyncIterator[HistoricalBar]:
         # The runner can publish the bootstrap bar immediately after creating
         # the stream.  Activate it only after this client has attached its
@@ -729,6 +730,7 @@ class BrokerRunnerClient(OptionsReadClientMixin):
                 "use_rth": use_rth,
                 "keep_up_to_date": keep_up_to_date,
                 "emit_history": emit_history,
+                **({"include_open": True} if include_open else {}),
             },
             timeout=self._market_data_timeout,
         )
