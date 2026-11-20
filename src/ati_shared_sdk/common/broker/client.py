@@ -291,7 +291,10 @@ class BrokerRunnerClient(OptionsReadClientMixin):
         await self._post("/broker/reconnect", {"reason": reason})
 
     async def ensure_connected(self) -> None:
-        await self._get("/broker/connection")
+        await self.read_connection_state()
+
+    async def read_connection_state(self) -> Mapping[str, Any]:
+        return await self._get("/broker/connection")
 
     def connection_state_snapshot(self) -> Mapping[str, Any]:
         return {"connected": True, "adapter": "broker-runner"}
