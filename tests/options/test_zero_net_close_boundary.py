@@ -53,7 +53,7 @@ def scenario(*, zero_supported=False, single=False, tick='0.01'):
         residual_exit=False,recovery=None,replacement_receipt=None,market_evidence=market,
         account_evidence=N(complete=True,require_fresh=Mock(),ownership=ownership,observation=observation,
             unallocated_lifecycle=[]),
-        orders_evidence=N(ownership=ownership,groups=[],lots=lots,query=N(context=spec.execution_target),financial_sequence=1))
+        orders_evidence=N(ownership=ownership,groups=[],lots=lots,query=N(context=spec.execution_target),financial_sequence=1,opening_fills=[]))
     return now,details
 
 
@@ -108,8 +108,8 @@ def test_unrelated_account_facts_do_not_block_owned_close():
     assert authorize(now, details).command.order_group.action == 'CLOSE'
 
     details.account_evidence.observation.positions[0].signed_contracts = 0
-    with pytest.raises(OptionDomainError, match='ROUND_POSITION_MISMATCH'):
-        authorize(now, details)
+    assert authorize(now, details).command.order_group.action == 'CLOSE'
+    details.account_evidence.require_fresh.assert_not_called()
 
 
 def test_single_zero_bid_remains_a_specific_native_price_wait():
@@ -119,9 +119,10 @@ def test_single_zero_bid_remains_a_specific_native_price_wait():
 
 def test_expired_source_cannot_be_replaced_with_a_conservative_price():
     now,details=scenario()
-    details.account_evidence.require_fresh.side_effect=OptionDomainError('ACCOUNT_SNAPSHOT_STALE','Actual source expired')
-    with pytest.raises(OptionDomainError,match='ACCOUNT_SNAPSHOT_STALE'):authorize(now,details)
-    details.account_evidence.require_fresh.side_effect=None
+    details.orders_evidence.ownership.as_of = utc_string(now - timedelta(seconds=6))
+    with pytest.raises(OptionDomainError, match='ORDERS_EVIDENCE_STALE'):
+        authorize(now, details)
+    details.orders_evidence.ownership.as_of = utc_string(now)
     with pytest.raises(OptionDomainError,match='EXIT_BLOCKED_PRICE'):authorize(now+timedelta(seconds=4),details)
 
 
@@ -141,5 +142,6 @@ def test_explicit_zero_reprice_remains_exact_and_cannot_be_silently_changed():
     details.session=details.session.model_copy(update={'active_close_group_id':'synthetic-previous'})
     details.replacement_receipt=N(request=N(purpose='CLOSE_REPLACE',order_group_id='synthetic-previous'),
         previous_group=N(intent_id=details.active_close_intent_id),orders=N(query=details.orders_evidence.query,
-        financial_sequence=1),remaining_groups=details.spec.groups,reprice_request=N(new_signed_limit='0'))
+        lots=details.orders_evidence.lots, opening_fills=details.orders_evidence.opening_fills),
+        remaining_groups=details.spec.groups,reprice_request=N(new_signed_limit='0'))
     with pytest.raises(OptionDomainError,match='ZERO_NET_PRICE_UNSUPPORTED'):authorize(now,details)

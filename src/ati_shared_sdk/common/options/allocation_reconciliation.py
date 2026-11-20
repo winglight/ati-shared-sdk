@@ -1,4 +1,4 @@
-"""Proof that changed released-close consumption agrees with independent Account."""
+"""Proof of a native execution correction to released close consumption."""
 
 from pydantic import Field, model_validator
 
@@ -7,7 +7,7 @@ from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest, utc_datetime
 from .errors import require
 from .models import Fill
-from .protection import ProtectionOrdersEvidence, ProtectionTerminalGroup, ProtectionTerminalRequest
+from .protection import ProtectionOrdersEvidence, ProtectionTerminalGroup, ProtectionTerminalRequest, require_terminal_orders
 
 ALLOCATION_CHANGED = "EXECUTION_AFTER_ALLOCATION_RELEASE"
 
@@ -24,6 +24,11 @@ class AllocationConsumptionChange(EvidenceModel):
 
 
 def require_allocation_reconciliation(orders, account, *, now):
+    if account is None:
+        require(any(ALLOCATION_CHANGED in item.progress_reasons for item in orders.groups),
+                "ALLOCATION_RECONCILIATION_BLOCKED", "The correction must belong to this round.")
+        require_terminal_orders(orders, None, now=now, allowed_progress={ALLOCATION_CHANGED})
+        return
     allowed = {ALLOCATION_CHANGED, "TERMINAL_EXPOSURE_RECOVERY_REQUIRED"}
     require(ALLOCATION_CHANGED in orders.ownership.quality_reasons
             and set(orders.ownership.quality_reasons) <= allowed and not orders.ownership.unresolved_order_refs,
@@ -47,7 +52,7 @@ def require_allocation_reconciliation(orders, account, *, now):
 class ProtectionAllocationReceipt(EvidenceModel):
     request: ProtectionTerminalRequest
     orders: ProtectionOrdersEvidence
-    account: AccountEvidenceSnapshot
+    account: AccountEvidenceSnapshot | None
     terminal_groups: list[ProtectionTerminalGroup]
     changes: list[AllocationConsumptionChange] = Field(min_length=1, max_length=10000)
     current_fills: list[Fill] = Field(max_length=10000)
@@ -60,9 +65,10 @@ class ProtectionAllocationReceipt(EvidenceModel):
                 "ALLOCATION_SCOPE_CONFLICT", "Consumption reconciliation must bind its retained protected round.")
         require_allocation_reconciliation(self.orders, self.account, now=utc_datetime(self.checked_at))
         groups = {item.order_group.order_group_id: item.order_group for item in self.orders.groups}
+        cutoff = self.checked_at if self.account is None else self.account.observation.as_of
         require([item.group_id for item in self.terminal_groups] == sorted(groups)
-                and all(utc_datetime(item.effective_at) <= utc_datetime(self.account.observation.as_of) for item in self.terminal_groups),
-                "BROKER_TERMINAL_REQUIRED", "Original terminal facts must precede the independent Account observation.")
+                and all(utc_datetime(item.effective_at) <= utc_datetime(cutoff) for item in self.terminal_groups),
+                "BROKER_TERMINAL_REQUIRED", "Original terminal facts must precede the checked source.")
         require(len({(item.group_id, item.lot_id) for item in self.changes}) == len(self.changes)
                 and all(item.group_id in groups and groups[item.group_id].action != "OPEN"
                     and item.previous_consumed_contracts != item.reconciled_consumed_contracts

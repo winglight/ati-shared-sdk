@@ -210,6 +210,13 @@ def confirmed_orders_round(orders):
     return bool(openings) and all(group.reservation_id is None for group in openings)
 
 
+def requires_prepared_entry_account(details, orders):
+    return (details.reservation_id is not None and details.active_close_intent_id is None and not orders.lots
+        and (not orders.groups or any(item.order_group.action == 'OPEN'
+            and item.order_group.status not in {'FILLED', 'CANCELED', 'REJECTED', 'EXPIRED'}
+            for item in orders.groups)))
+
+
 def require_current_round_orders(orders, *, now):
     require(0 <= (now - utc_datetime(orders.ownership.as_of)).total_seconds() <= 5,
             "ORDERS_EVIDENCE_STALE", "The round needs current Orders quantities.")
@@ -243,13 +250,14 @@ def require_round_positions(orders, account, contract_ids, *, now):
             "ROUND_LIFECYCLE_PENDING", "A lifecycle event for this round still affects its quantity.")
 
 
-def require_terminal_orders(orders, account, *, now, allow_unaccepted=False):
-    """Terminal broker facts and independently verified quantities for this round."""
+def require_terminal_orders(orders, account, *, now, allow_unaccepted=False, allowed_progress=()):
+    """Verify the terminal groups and quantities belonging to this round."""
     unresolved = set(orders.ownership.unresolved_order_refs)
     require((bool(orders.groups) or allow_unaccepted) and all(item.order_group.status in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
-            and not item.progress_reasons and item.order_group.order_group_id not in unresolved for item in orders.groups),
+            and not set(item.progress_reasons).difference(allowed_progress)
+            and item.order_group.order_group_id not in unresolved for item in orders.groups),
             "TERMINAL_ORDERS_UNRESOLVED", "Every group must have reached its reconciled terminal state.")
-    if account is None and confirmed_orders_round(orders):
+    if account is None:
         require_current_round_orders(orders, now=now)
     else:
         contracts = {leg.contract_id for item in orders.groups for leg in item.order_group.legs}
@@ -581,27 +589,10 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     else:
         reasons.append("MARKET_DATA_UNAVAILABLE")
     orders = details.orders_evidence
-    direct = orders is not None and confirmed_orders_round(orders)
-    if observation_only or direct:
-        # A quote-driven trigger observes actual recorded owned fills. It is
-        # never a close permit or a claim that old native balances are current.
-        # Close authorization independently verifies the round's native and
-        # owned quantities and obtains current executable quotes.
-        if not direct:
-            reasons.append('ACCOUNT_REFRESH_REQUIRED_BEFORE_DISPATCH')
-        if orders is None or any(item.progress_reasons or item.order_group.order_group_id in orders.ownership.unresolved_order_refs
-                                 for item in orders.groups):
-            value = None
-            reasons.append('OWNERSHIP_REVIEW_REQUIRED')
-    elif details.account_evidence is None:
+    if orders is None or any(item.progress_reasons or item.order_group.order_group_id in orders.ownership.unresolved_order_refs
+                             for item in orders.groups):
         value = None
-        reasons.append("ACCOUNT_EVIDENCE_UNAVAILABLE")
-    else:
-        try:
-            details.account_evidence.require_fresh(now, contract_ids={leg.contract.contract_id for leg in spec.legs})
-        except OptionDomainError as exc:
-            value = None
-            reasons.append(exc.code)
+        reasons.append('OWNERSHIP_REVIEW_REQUIRED')
     premium = opening_premium(spec, details.orders_evidence)
     residual = bool(split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs}).residual) and not getattr(details,'managed_leg_exits',False)
     residual |= "DELIVERY_REVIEW" in details.health_reasons
@@ -699,7 +690,8 @@ def reconcile_protection(details, orders, account, *, now):
         reasons.add("ORDERS_EVIDENCE_STALE")
         unresolved = True
     lifecycle = False
-    if confirmed_orders_round(orders):
+    prepared_entry = requires_prepared_entry_account(details, orders)
+    if not prepared_entry:
         try:
             require_current_round_orders(orders, now=now)
         except OptionDomainError as exc:
@@ -708,13 +700,14 @@ def reconcile_protection(details, orders, account, *, now):
     elif account is None:
         reasons.add("ACCOUNT_EVIDENCE_UNAVAILABLE")
         unresolved = True
-    else:
+    if account is not None:
         require(account.observation.execution_target == query.context, "EXECUTION_TARGET_CHANGED", "Account evidence differs from protection context.")
-        try:
-            require_round_positions(orders, account, set(contracts.values()), now=now)
-        except OptionDomainError as exc:
-            reasons.add(exc.code)
-            unresolved = True
+        if prepared_entry:
+            try:
+                require_round_positions(orders, account, set(contracts.values()), now=now)
+            except OptionDomainError as exc:
+                reasons.add(exc.code)
+                unresolved = True
         lifecycle = any(event.contract_id in set(contracts.values()) and
             event.revision_ref in account.unallocated_lifecycle for event in account.observation.lifecycle_events)
         if lifecycle:
@@ -764,13 +757,19 @@ def completed_partial_reduction(details,receipt,released,*,now):
         and details.active_close_intent_id==previous.intent_id and details.close_authorization is not None
         and details.close_authorization.command.order_group.order_group_id==previous.order_group_id,
         'PARTIAL_CLOSE_SCOPE_CHANGED','Completion must retain the exact pending reduction and frozen plan.')
-    require((released.financial_sequence,released.raw_sequence)==(receipt.orders.financial_sequence,receipt.orders.raw_sequence)
-        and released.lots==receipt.orders.lots and not any(item.active_close for item in released.groups),
+    def groups_without_released_slot(orders):
+        return [item.model_dump(exclude={'resource_version', 'active_close'})
+                if item.order_group.order_group_id == previous.order_group_id else item.model_dump()
+                for item in orders.groups]
+
+    require(groups_without_released_slot(released) == groups_without_released_slot(receipt.orders)
+        and released.lots == receipt.orders.lots and released.opening_fills == receipt.orders.opening_fills
+        and not any(item.active_close for item in released.groups),
         'PARTIAL_CLOSE_EVIDENCE_CHANGED','A native correction or another close requires fresh reconciliation.')
     require_terminal_orders(released,receipt.account,now=now)
     updates,reasons=reconcile_protection(details,released,receipt.account,now=now)
     require(updates['status'] not in {'RECOVERING','RESIDUAL_EXPOSURE','FLAT_PENDING_RECONCILE'},
-        'PARTIAL_CLOSE_EVIDENCE_CHANGED','Remaining inventory must be independently reconciled complete groups.')
+        'PARTIAL_CLOSE_EVIDENCE_CHANGED','The remaining owned lots must form complete groups.')
     remaining=None if details.requested_groups is None else max(0,details.requested_groups-previous.groups)
     clear=remaining==0
     updates.update(status='ARMED' if clear else 'EXIT_REQUESTED',active_close_group_id=None)

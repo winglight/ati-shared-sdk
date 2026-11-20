@@ -56,7 +56,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
 
     spec, state = details.spec, details.session
-    orders, account, market = details.orders_evidence, details.account_evidence, details.market_evidence
+    orders, market = details.orders_evidence, details.market_evidence
     replacement = details.replacement_receipt
     if replacement is not None and replacement.request.purpose == "OPEN_REPLACE":
         replacement = None
@@ -75,14 +75,12 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
             "ORDER_RECONCILIATION_REQUIRED", "Prior orders must be reconciled before another close.")
     require(sum(item.dispatch_attempted for item in orders.groups if item.order_group.intent_id == details.active_close_intent_id)
             < spec.order_policy.max_attempts, "MAX_ORDER_ATTEMPTS", "The exit intent exhausted its confirmed native attempt limit.")
-    from .protection import confirmed_orders_round, require_current_round_orders, require_round_positions
-    if confirmed_orders_round(orders):
-        require_current_round_orders(orders, now=now)
-    else:
-        require_round_positions(orders, account, {leg.contract.contract_id for leg in legs}, now=now)
+    from .protection import require_current_round_orders
+    require_current_round_orders(orders, now=now)
     if replacement is not None:
         require(replacement.orders.query == orders.query and (residual or replacement.previous_group.intent_id == details.active_close_intent_id)
-                and replacement.orders.financial_sequence == orders.financial_sequence,
+                and replacement.orders.lots == orders.lots
+                and replacement.orders.opening_fills == orders.opening_fills,
                 "REPLACEMENT_EVIDENCE_CHANGED", "Replacement must use the current reconciled financial quantities.")
         if not residual:
             groups = min(groups, replacement.remaining_groups)
