@@ -24,7 +24,7 @@ from .models import ClosePermit, ExecutionTarget, Fill, FeeRevision, OptionExecu
 from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
-from .entry_authorization import ProtectionEntryAuthorization, OptionEntryClaim
+from .entry_authorization import ProtectionEntryAuthorization
 
 
 class ProtectionCommand(EvidenceModel):
@@ -203,18 +203,6 @@ class ProtectionTerminalRequest(EvidenceModel):
                     group.round_id, group.plan_hash) == (query.context, query.protection_session_id, query.basket_id,
                     query.round_id, query.plan_hash), "TERMINAL_SCOPE_CONFLICT", "Unaccepted opening must belong to the exact prepared round.")
         return self
-
-
-def confirmed_orders_round(orders):
-    openings = [item.order_group for item in orders.groups if item.order_group.action == "OPEN"]
-    return bool(openings) and all(group.reservation_id is None for group in openings)
-
-
-def requires_prepared_entry_account(details, orders):
-    return (details.reservation_id is not None and details.active_close_intent_id is None and not orders.lots
-        and (not orders.groups or any(item.order_group.action == 'OPEN'
-            and item.order_group.status not in {'FILLED', 'CANCELED', 'REJECTED', 'EXPIRED'}
-            for item in orders.groups)))
 
 
 def require_current_round_orders(orders, *, now):
@@ -690,24 +678,13 @@ def reconcile_protection(details, orders, account, *, now):
         reasons.add("ORDERS_EVIDENCE_STALE")
         unresolved = True
     lifecycle = False
-    prepared_entry = requires_prepared_entry_account(details, orders)
-    if not prepared_entry:
-        try:
-            require_current_round_orders(orders, now=now)
-        except OptionDomainError as exc:
-            reasons.add(exc.code)
-            unresolved = True
-    elif account is None:
-        reasons.add("ACCOUNT_EVIDENCE_UNAVAILABLE")
+    try:
+        require_current_round_orders(orders, now=now)
+    except OptionDomainError as exc:
+        reasons.add(exc.code)
         unresolved = True
     if account is not None:
         require(account.observation.execution_target == query.context, "EXECUTION_TARGET_CHANGED", "Account evidence differs from protection context.")
-        if prepared_entry:
-            try:
-                require_round_positions(orders, account, set(contracts.values()), now=now)
-            except OptionDomainError as exc:
-                reasons.add(exc.code)
-                unresolved = True
         lifecycle = any(event.contract_id in set(contracts.values()) and
             event.revision_ref in account.unallocated_lifecycle for event in account.observation.lifecycle_events)
         if lifecycle:
@@ -799,29 +776,6 @@ class OptionProtectionClient(OptionServiceHttpClient):
         return result
 
     error_prefix = "PROTECTION"
-
-    async def entry_reservation(self, command):
-        from .exposure_client import ExposureClient
-        group = command.order_group
-        payload = await self._response("/internal/options/v1/reservations/" + quote(group.reservation_id, safe=""), group.execution_target)
-        return ExposureClient._checked(payload, group.execution_target, group.reservation_id)
-
-    async def claim_entry(self, command, *, expected_version):
-        from .exposure_client import ExposureClient
-        group = command.order_group
-        request = OptionEntryClaim(command=command, expected_version=expected_version)
-        payload = await self._response("/internal/options/v1/reservations/" + quote(group.reservation_id, safe="") + "/claim",
-            group.execution_target, request.model_dump(mode="json"))
-        result = ExposureClient._checked(payload, group.execution_target, group.reservation_id)
-        require(result.status == "COMMITTED" and result.bound_order_group_id == group.order_group_id,
-                "ENTRY_CLAIM_INVALID", "Risk did not commit this exact opening group.")
-        return result
-
-    async def authorize_entry(self, command):
-        from .option_dispatch import OptionDispatchApproval
-        result = OptionDispatchApproval.model_validate(await self._response("/internal/options/v1/reservations/authorize-dispatch",
-            command.order_group.execution_target, command.model_dump(mode="json")))
-        return result
 
     async def close_permit(self, intent_id, permit_id, target):
         result = ClosePermit.model_validate(await self._response(

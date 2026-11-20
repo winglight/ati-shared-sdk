@@ -14,7 +14,7 @@ from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.market_reads import market_scope
 from ati_shared_sdk.common.options.native_open_evidence import NativeOpenBrokerEvidence, build_native_open_policy, native_open_handoff_seconds
 from ati_shared_sdk.common.options.paper_entry_model import _native
-from ati_shared_sdk.common.options.reprice import opening_terms, OptionEntryReplacementTerms
+from ati_shared_sdk.common.options.reprice import OptionEntryReplacementTerms
 from test_profile_fee_evidence import sources, NOW
 
 
@@ -254,21 +254,14 @@ def test_genuine_requalification_retains_both_source_clocks_without_changing_pla
     assert proof.opening_request['legs'][0]['binding']['qualified_at'] == newer
 
 
-def test_reprice_receipt_replay_preserves_unknown_fee_and_idempotent_terms(golden):
-    spec = native_sources(golden)['spec']
-    previous = N(action='OPEN', intent_id='synthetic-intent', order_group_id='synthetic-previous', signed_limit='0.91')
-    receipt = N(previous_group=previous, request=N(purpose='OPEN_REPLACE'),
-        reprice_request=N(new_signed_limit='0.92'), remaining_groups=1, receipt_hash='a'*64,
-        orders=N(groups=[N(order_group=previous, dispatch_attempted=True)], opening_fills=[]))
-    first = opening_terms(spec, receipt, prior_fee_bound_cash=None)
-    second = opening_terms(spec, receipt, prior_fee_bound_cash=None)
-    assert first == second and first.prior_fee_bound_cash is None and first.opening_attempts == 2
-    wire = first.model_dump(mode='json')
-    assert wire['prior_fee_bound_cash'] is None and OptionEntryReplacementTerms.model_validate(wire) == first
-    from ati_shared_sdk.common.options.canonical import digest
-    assert digest(wire) == digest(second.model_dump(mode='json'))
-    # Legacy explicit/default zero remains byte-for-byte present in old terms.
-    assert opening_terms(spec, receipt).model_dump(mode='json')['prior_fee_bound_cash'] == '0'
+def test_retained_reprice_terms_preserve_unknown_or_legacy_default_fee():
+    raw = dict(previous_group_id='synthetic-previous', reconciliation_hash='a'*64,
+        remaining_groups=1, signed_limit='0.92', conservative_price='0.92', opening_attempts=2)
+    unknown = OptionEntryReplacementTerms.model_validate({**raw, 'prior_fee_bound_cash': None})
+    wire = unknown.model_dump(mode='json')
+    assert wire['prior_fee_bound_cash'] is None
+    assert OptionEntryReplacementTerms.model_validate(wire) == unknown
+    assert OptionEntryReplacementTerms.model_validate(raw).model_dump(mode='json')['prior_fee_bound_cash'] == '0'
 
 
 def test_plan_preparation_has_no_live_quote_or_future_fee_prerequisite(golden):
