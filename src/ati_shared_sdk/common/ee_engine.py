@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, time, timezone
+from decimal import Decimal
 import math
-from typing import Any, Literal, Mapping, Sequence
+from typing import Annotated, Any, Literal, Mapping, Sequence
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -87,6 +88,10 @@ class EERiskState(BaseModel):
     manual_take_profit_price: float | None = Field(default=None, alias="manualTakeProfitPrice")
     initial_take_profit_price: float | None = Field(default=None, alias="initialTakeProfitPrice", allow_inf_nan=False, strict=True, frozen=True)
     effective_stop_price: float | None = Field(default=None, alias="effectiveStopPrice")
+    reference_trailing_points: dict[str, Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
+        default_factory=dict, alias="referenceTrailingPoints",
+    )
+    trailing_price_timestamp: str | None = Field(default=None, alias="trailingPriceTimestamp")
     current_rr: float = Field(default=0.0, alias="currentRR")
     unrealized_pnl_points: float = Field(default=0.0, alias="unrealizedPnLPoints")
 
@@ -410,6 +415,13 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
             require_executable_ee_rule(
                 rule.type, rule.params, rule_id=rule.rule_id, layer=rule.layer
             )
+    if context.risk.reference_trailing_points:
+        observed = _parse_timestamp(market.timestamp)
+        previous = _parse_timestamp(context.risk.trailing_price_timestamp)
+        if observed is not None and previous is not None and observed < previous:
+            return _decision(spec, context, "NO_ACTION", "none", None, 0, "trailing_quote_out_of_order")
+        if observed is not None:
+            context.risk.trailing_price_timestamp = observed.isoformat()
     # Freeze the initialization observation once. Recovered active positions
     # must carry this value; a later quote may not reconstruct entry volatility.
     if context.state == "NEW" and context.risk.initial_atr is None and market.atr is not None and math.isfinite(market.atr) and market.atr > 0:
@@ -811,6 +823,22 @@ def _evaluate_risk_rule(spec: ExitEngineSpec, context: EEContext, market: EEMark
     params = rule.params
     semantic = resolve_ee_rule_semantic(rule.type, params)
     if semantic == "hard_stop.reference_price":
+        points = context.risk.reference_trailing_points.get(params.get("reference"))
+        if points is not None:
+            initial = context.risk.initial_stop_price
+            if initial is None:
+                initial = trailing_reference_price(context, context.position.entry_price, points, stop=True)
+                _seed_initial_risk(context, initial, points)
+            candidate = trailing_reference_price(context, market.price, points, stop=True)
+            tighter = max if context.position.side == "long" else min
+            stop = tighter(initial, candidate)
+            if context.risk.effective_stop_price is not None:
+                stop = tighter(stop, context.risk.effective_stop_price)
+            if stop <= 0:
+                return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
+                                 "invalid_reference_stop", target_price=market.price)
+            context.risk.effective_stop_price = stop
+            return _move_stop_if_tighter(spec, context, rule, stop, "risk", 65)
         reference = context.risk.effective_stop_price or context.risk.initial_stop_price
         if reference is None:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100, "required_reference_stop_missing", target_price=market.price, extra_explanation={"required": True})
@@ -1075,13 +1103,20 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
     if semantic == "partial_take_profit.reference_price":
         if context.triggered_rules.get(rule.rule_id, {}).get("triggered"):
             return None
-        reference = context.orders.get("entryReference:"+rule.rule_id)
+        key = "entryReference:"+rule.rule_id
+        reference = context.orders.get(key)
+        points = context.risk.reference_trailing_points.get(params["reference"])
+        if points is not None:
+            reference, crossed = _trailing_take_profit(context, market, points, reference)
+            context.orders[key] = reference
+            if not crossed:
+                return None
         if not isinstance(reference, (int, float)) or not math.isfinite(reference):
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
                              "required_reference_take_profit_missing", target_price=market.price)
         target = _normalize_stop_price(context, reference)
         valid = target > context.position.entry_price if context.position.side == "long" else target < context.position.entry_price
-        if not valid:
+        if not valid and points is None:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
                              "invalid_reference_take_profit", target_price=market.price)
         if _rule_trigger_due(spec, rule, market) and _take_profit_already_crossed(context, market, target):
@@ -1092,6 +1127,16 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                 extra_explanation={"takeProfitThresholdPrice": target, "closeQuantity": quantity})
         return None
     if semantic == "take_profit.reference_price":
+        points = context.risk.reference_trailing_points.get(params["reference"])
+        if points is not None:
+            target, crossed = _trailing_take_profit(context, market, points, context.risk.current_take_profit_price)
+            context.risk.current_take_profit_price = target
+            if crossed and _rule_trigger_due(spec, rule, market):
+                return _decision(spec, context, "EXIT_POSITION", "profit", rule.rule_id, 40,
+                                 "take_profit_reference_price", target_price=target,
+                                 order_type=params.get("orderType"),
+                                 extra_explanation={"takeProfitThresholdPrice": target})
+            return None
         reference = context.risk.manual_take_profit_price or context.risk.initial_take_profit_price
         if reference is None or not math.isfinite(reference):
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
@@ -1605,6 +1650,29 @@ def _trailing_atr_is_activated(context: EEContext, rule: EERuleSpec) -> bool:
 
 def _has_enabled_trailing_atr(spec: ExitEngineSpec) -> bool:
     return _enabled_trailing_atr_rule(spec) is not None
+
+
+def trailing_reference_price(context: EEContext, anchor: float, points: float, *, stop: bool) -> float:
+    """Apply a fixed distance and round away from the observed price."""
+    side = context.position.side
+    rounding_side = side if stop else ("short" if side == "long" else "long")
+    return normalize_stop_order_price(
+        float(Decimal(str(anchor)) + Decimal(str(-points if rounding_side == "long" else points))),
+        symbol=context.position.symbol, side=rounding_side,
+    )
+
+
+def _trailing_take_profit(context: EEContext, market: EEMarketSnapshot, points: float,
+                         previous: float | None) -> tuple[float | None, bool]:
+    target = previous if previous is not None else trailing_reference_price(
+        context, context.position.entry_price, points, stop=False,
+    )
+    # Test the armed price before moving the target. Otherwise every favourable
+    # quote would move the target away and a price jump could never take profit.
+    if target > 0 and _take_profit_already_crossed(context, market, target):
+        return target, True
+    candidate = trailing_reference_price(context, market.price, points, stop=False)
+    return (candidate if candidate > 0 else target if target > 0 else None), False
 
 
 def _normalize_stop_price(context: EEContext, price: float) -> float:
