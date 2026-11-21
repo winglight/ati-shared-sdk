@@ -1,4 +1,5 @@
 """Actual entry fills and pending capacity are distinct, order-idempotent facts."""
+from collections import Counter
 from datetime import datetime, timezone
 from threading import RLock
 from zoneinfo import ZoneInfo
@@ -30,24 +31,30 @@ class FilledEntryBudget:
         ZoneInfo(timezone_name)
         self.timezone_name=timezone_name
         self._filled={};self._reserved={};self._lock=RLock()
+        self._filled_by_day = Counter()
 
     def counts(self):
         with self._lock:
-            result={}
-            for day in self._filled.values(): result[day]=result.get(day,0)+1
-            return result
+            return dict(self._filled_by_day)
 
     def reserved_count(self, *, exclude_order_id=None):
         with self._lock:
-            return sum(key!=exclude_order_id for key in self._reserved)
+            if exclude_order_id is None:
+                return len(self._reserved)
+            return sum(key != exclude_order_id for key in self._reserved)
 
     def has_capacity(self, timestamp, *, limit, session_day=None, exclude_order_id=None):
         """Read the same filled/reserved facts without consuming a reservation."""
         day=trading_day_key(timestamp,timezone_name=self.timezone_name,session_day=session_day)
         if day is None: raise ValueError("entry_budget_identity_or_clock_missing")
         with self._lock:
-            used=sum(value==day for value in self._filled.values())+self.reserved_count(exclude_order_id=exclude_order_id)
-            return limit<=0 or used<limit
+            return self._has_capacity_on(day, limit, exclude_order_id)
+
+    def _has_capacity_on(self, day, limit, exclude_order_id=None):
+        if limit <= 0:
+            return True
+        reserved = self.reserved_count(exclude_order_id=exclude_order_id)
+        return self._filled_by_day[day] + reserved < limit
 
     def reserve(self, order_id, timestamp, *, limit, session_day=None):
         key=str(order_id or "").strip()
@@ -55,7 +62,7 @@ class FilledEntryBudget:
         if not key or day is None: raise ValueError("entry_budget_identity_or_clock_missing")
         with self._lock:
             if key in self._filled or key in self._reserved: return True
-            if not self.has_capacity(timestamp,limit=limit,session_day=session_day): return False
+            if not self._has_capacity_on(day, limit): return False
             self._reserved[key]=day
             return True
 
@@ -71,6 +78,7 @@ class FilledEntryBudget:
             self._reserved.pop(key,None)
             if key in self._filled: return False
             self._filled[key]=day
+            self._filled_by_day[day] += 1
             return True
 
     def release(self, order_id):
@@ -87,6 +95,7 @@ class FilledEntryBudget:
         result=cls(timezone_name=snapshot["timezone"])
         result._filled=dict(snapshot["firstFilledOrders"]);result._reserved=dict(snapshot["pendingReservations"])
         if result._filled.keys() & result._reserved.keys(): raise ValueError("entry_budget_state_inconsistent")
+        result._filled_by_day.update(result._filled.values())
         return result
 
     def __deepcopy__(self,memo): return self.restore(self.snapshot())

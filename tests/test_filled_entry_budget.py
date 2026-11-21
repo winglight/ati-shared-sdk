@@ -44,6 +44,23 @@ def test_reservation_crosses_midnight_but_count_belongs_to_first_fill_day():
     assert b.reserve("two","2024-01-13T05:01:00Z",limit=1)
     assert trading_day_key(T,session_day="2024-01-12")=="2024-01-12"
 
+def test_restored_daily_counts_drive_capacity_and_are_independent_snapshots():
+    tomorrow = "2024-01-12T14:30:00Z"
+    budget = FilledEntryBudget()
+    assert budget.record_fill("first", T, quantity=1)
+    assert budget.reserve("pending", T, limit=2)
+    restored = FilledEntryBudget.restore(budget.snapshot())
+
+    assert not restored.has_capacity(T, limit=2)
+    assert restored.has_capacity(T, limit=2, exclude_order_id="pending")
+    assert restored.has_capacity(T, limit=0)
+    saved_counts = restored.counts()
+    assert restored.record_fill("pending", tomorrow, quantity=1)
+    assert not restored.record_fill("pending", T, quantity=1)
+    assert restored.counts() == {"2024-01-11": 1, "2024-01-12": 1}
+    assert saved_counts == {"2024-01-11": 1}
+    assert not restored.has_capacity(tomorrow, limit=1)
+
 def test_pending_capacity_has_a_distinct_reason_and_never_looks_like_a_fill():
     result=evaluate_daily_trade_limit_rule(rule_id="daily",rule_type="daily_trade_limit",
         scope="preEntry",signal={"timestamp":T},params={"maxTradesPerDay":5},
