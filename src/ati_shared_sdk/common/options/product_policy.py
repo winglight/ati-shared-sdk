@@ -30,5 +30,5 @@ def requires_product(method,path,body=None):
         if RECOVERY_POST.fullmatch(path):
             return False
         if re.fullmatch(r'direct/orders/[^/]+/controls',path):
-            return not (isinstance(body,dict) and body.get('action') in {'CLOSE','EXIT_PRICES'})
+            return not (isinstance(body,dict) and body.get('action') in {'CLOSE','EXIT_PRICES','TRAIL_MODE'})
     return True

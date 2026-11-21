@@ -25,6 +25,7 @@ from .orders_control import Epoch
 from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
 from .entry_authorization import ProtectionEntryAuthorization
+from .trail_mode import OptionTrailMode, ProtectionTrailToggle
 
 
 class ProtectionCommand(EvidenceModel):
@@ -439,6 +440,8 @@ class ProtectionDetails(EvidenceModel):
     completed_partial_close_groups: list[Identifier] = Field(default_factory=list,max_length=100)
     leg_stops: dict[str, str] = Field(default_factory=dict)
     leg_targets: dict[str, str] = Field(default_factory=dict)
+    trail_mode: OptionTrailMode | None = None
+    trail_revision: int = Field(default=0, ge=0)
     underlying_stop: str | None = None
     underlying_evidence: UnderlyingSnapshot | None = None
     exit_policy_override: OptionExitPolicy | None = None
@@ -484,6 +487,10 @@ class ProtectionDetails(EvidenceModel):
         if not self.selected_close_retry:wire.pop('selected_close_retry',None)
         for key in ('leg_stops', 'leg_targets', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at', 'overnight_review', 'overnight_approval'):
             if not wire.get(key): wire.pop(key, None)
+        if self.trail_mode is None:
+            wire.pop('trail_mode', None)
+        if not self.trail_revision:
+            wire.pop('trail_revision', None)
         if self.entry_authorization is None:
             wire.pop("entry_authorization", None)
         if self.terminal_receipt is None:
@@ -553,6 +560,7 @@ def opening_premium(spec, orders):
 
 def evaluate_protection(details, market, *, now, global_halt=False, underlying=None, observation_only=False):
     spec, state = details.spec, details.session
+    trail_mode = getattr(details, 'trail_mode', None)
     value, reasons = None, []
     if market is not None:
         managed=getattr(details,'managed_leg_exits',False)
@@ -566,6 +574,8 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         reasons.extend(market.quality_reasons)
         if not market.executable or now >= utc_datetime(market.expires_at):
             reasons.append("MARKET_DATA_UNAVAILABLE")
+        elif trail_mode is not None and not trail_mode.accepts(market.quotes):
+            reasons.append('TRAIL_QUOTE_OUT_OF_ORDER')
         else:
             priced = quote_value(market.query.legs, market.quotes, now=now, purpose="LIQUIDATION",
                 max_age_ms=spec.entry_policy.max_quote_age_ms, max_leg_skew_ms=spec.entry_policy.max_leg_skew_ms,
@@ -631,7 +641,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         live_policy=OptionExitPolicy.model_validate(raw)
         quotes={leg.leg_id:{'bid':q.bid,'ask':q.ask} for leg in spec.legs if leg.leg_id in live
             for q in market.quotes if q.contract_id==leg.contract.contract_id}
-        decision=evaluate_rule(live_policy,exit_state,value,quotes,None,per_leg_only=True)
+        decision=evaluate_rule(live_policy,exit_state,value,quotes,None,per_leg_only=True,trail_mode=trail_mode)
         if details.close_reason=='USER' and decision.action!='CLOSE':decision=ExitDecision('CLOSE','MANUAL_CLOSE',decision.state)
         return decision,value,premium,sorted(set(reasons))
     decision = evaluate_exit(policy, exit_state, now=now, liquidation_value=value,
@@ -640,7 +650,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         manual_close=details.close_reason == "USER",
         leg_quotes={leg.leg_id: {'bid': quote.bid, 'ask': quote.ask} for leg in spec.legs for quote in market.quotes
             if quote.contract_id == leg.contract.contract_id} if value is not None else None,
-        underlying_price=spot)
+        underlying_price=spot, trail_mode=trail_mode)
     gate=policy.profit_gate
     if (decision.action=='HOLD' and gate is not None and gate.stage_close_groups is not None
             and not details.profit_stage_completed and details.active_close_intent_id is None
@@ -817,6 +827,10 @@ class OptionProtectionClient(OptionServiceHttpClient):
     async def tighten(self, session_id: str, request: ProtectionTighten) -> ProtectionDetails:
         checked = ProtectionTighten.model_validate(request.model_dump(mode="json"))
         return await self._read(session_id, checked.context, "tighten", checked)
+
+    async def set_trail(self, session_id: str, request: ProtectionTrailToggle) -> ProtectionDetails:
+        checked = ProtectionTrailToggle.model_validate(request.model_dump(mode="json"))
+        return await self._read(session_id, checked.context, "trail-mode", checked)
 
     async def replace_close(self, session_id, group_id, request):
         from .models import CommandAccepted

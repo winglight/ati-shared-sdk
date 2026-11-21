@@ -1,5 +1,6 @@
 """Synthetic held lots and native BBO; no broker certification or actual send."""
 from datetime import timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 from types import SimpleNamespace as N
@@ -8,12 +9,14 @@ from unittest.mock import Mock
 import pytest
 from algo_trader_broker_sdk import dataclass_to_payload
 from algo_trader_broker_sdk.options_capabilities import OptionCapability, OptionShapeCapability
-from ati_shared_sdk.common.options.canonical import digest, utc_datetime, utc_string
+from ati_shared_sdk.common.options.canonical import decimal_string, digest, utc_datetime, utc_string
 from ati_shared_sdk.common.options.close_authorization import build_close_authorization
 from ati_shared_sdk.common.options.contract import content_hash
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.market import OptionMarketEvidence, OptionMarketQuery
-from ati_shared_sdk.common.options.models import OptionExecutionSpec, ProtectionSession, Quote
+from ati_shared_sdk.common.options.models import OptionExecutionSpec, OptionExitPolicy, ProtectionSession, Quote
+from ati_shared_sdk.common.options.protection import evaluate_protection
+from ati_shared_sdk.common.options.trail_mode import change_trail_mode
 
 
 def scenario(*, zero_supported=False, single=False, tick='0.01'):
@@ -110,6 +113,74 @@ def test_unrelated_account_facts_do_not_block_owned_close():
     details.account_evidence.observation.positions[0].signed_contracts = 0
     assert authorize(now, details).command.order_group.action == 'CLOSE'
     details.account_evidence.require_fresh.assert_not_called()
+
+
+def test_copilot_trail_freezes_reanchors_and_closes_only_remaining_owned_lots():
+    now, details = scenario()
+    details.account_evidence = None
+    base = details.spec.exit_policy.model_dump(mode='json')
+    base['rule'] = dict(mode='any', underlying_direction=None, underlying_stop=None, keep_take_profit=True,
+        leg_prices=[dict(leg_id='long600', entry='1', stop='0.65', take_profit='1.45'),
+                    dict(leg_id='short605', entry='1', stop='1.35', take_profit='0.55')])
+    details.exit_policy_override = OptionExitPolicy.model_validate(base)
+    details.active_close_intent_id = details.close_reason = None
+    details.health_reasons, details.leg_stops, details.leg_targets = [], {}, {}
+    details.trailing_active, details.trail_revision, details.trail_mode = False, 0, None
+    details.underlying_stop = details.effective_due_at = None
+    # Two groups originally filled. One group remains after a partial exit.
+    details.session = details.session.model_copy(update={'status': 'ARMED', 'actual_legs': [
+        leg.model_copy(update={'signed_contracts': int(leg.signed_contracts / 2)}) for leg in details.session.actual_legs]})
+    for lot in details.orders_evidence.lots:
+        lot.signed_remaining_contracts = int(lot.signed_remaining_contracts / 2)
+    details.orders_evidence.ownership.unresolved_order_refs = ['unrelated-order']
+    old_market = details.market_evidence
+
+    def evaluate(long, short, seconds):
+        instant = now + timedelta(seconds=seconds)
+        raw = old_market.model_dump(mode='json', exclude={'snapshot_hash'})
+        raw.update(observed_at=utc_string(instant), expires_at=utc_string(instant+timedelta(seconds=3)))
+        for row, price in zip(raw['quotes'], [long, short]):
+            price = decimal_string(Decimal(price))
+            row.update(bid=price, ask=price, as_of=utc_string(instant), received_at=utc_string(instant))
+        market = OptionMarketEvidence(**raw, snapshot_hash=digest(raw))
+        result, value, _, reasons = evaluate_protection(details, market, now=instant)
+        if 'TRAIL_QUOTE_OUT_OF_ORDER' in reasons:
+            assert value is None
+        else:
+            assert value is not None
+            details.trail_mode = details.trail_mode.observed(market.quotes)
+            details.leg_stops = {key: decimal_string(value) for key, value in result.state.leg_stops.items()}
+            details.leg_targets = {key: decimal_string(value) for key, value in result.state.leg_targets.items()}
+            details.market_evidence = market
+        return result
+
+    vars(details).update(change_trail_mode(details, enabled=True, quotes=old_market.quotes))
+    assert details.trail_revision == 1
+    assert evaluate('1.20', '0.90', 1).action == 'HOLD'
+    assert {key: Decimal(value) for key, value in details.leg_stops.items()} == {
+        'long600': Decimal('.85'), 'short605': Decimal('1.25')}
+    assert {key: Decimal(value) for key, value in details.leg_targets.items()} == {
+        'long600': Decimal('1.65'), 'short605': Decimal('.45')}
+    active_levels = details.leg_stops, details.leg_targets
+    vars(details).update(change_trail_mode(details, enabled=False, quotes=()))
+    assert details.trail_revision == 2 and not details.trail_mode.enabled
+    assert evaluate('1.15', '0.95', 2).action == 'HOLD'
+    assert (details.leg_stops, details.leg_targets) == active_levels
+
+    vars(details).update(change_trail_mode(details, enabled=True, quotes=details.market_evidence.quotes))
+    assert details.trail_revision == 3
+    assert details.trail_mode.distances['long600'].stop == '0.3'
+    assert details.trail_mode.distances['long600'].target == '0.5'
+    assert evaluate('0.10', '0.90', 1).action == 'RECONCILE'
+    assert evaluate('1.30', '0.85', 3).action == 'HOLD'
+    assert evaluate('1.85', '0.85', 4).reason == 'TAKE_PROFIT'
+    details.session = details.session.model_copy(update={'status': 'EXIT_REQUESTED'})
+    details.active_close_intent_id = 'trail-close'
+    details.orders_evidence.ownership.as_of = utc_string(now+timedelta(seconds=4))
+    command = authorize(now+timedelta(seconds=4), details).command
+    assert command.order_group.groups == 1
+    assert {item.lot_id: item.contracts for item in command.closing_lot_allocations} == {
+        'synthetic-long600': 1, 'synthetic-short605': 1}
 
 
 def test_single_zero_bid_remains_a_specific_native_price_wait():

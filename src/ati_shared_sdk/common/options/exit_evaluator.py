@@ -14,6 +14,7 @@ from typing import Literal
 from .canonical import decimal_string, decimal_value as D, utc_datetime
 from .errors import require
 from .models import OptionExitPolicy
+from .trail_mode import trail_next_levels
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,7 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
                   liquidation_value: str | None, actual_entry_signed_premium: str | None,
                   residual_exposure: bool = False, emergency_reason: str | None = None,
                   manual_close: bool = False, leg_quotes: dict | None = None,
-                  underlying_price: str | None = None) -> ExitDecision:
+                  underlying_price: str | None = None, trail_mode=None) -> ExitDecision:
     require(now.tzinfo is not None, "TIME_INVALID", "Exit clock must be timezone-aware.")
     decimal_string(state.effective_stop)
     require(state.effective_stop >= D(policy.initial_stop_value), "STOP_LOOSENING_FORBIDDEN", "Persisted stop is below the confirmed stop.")
@@ -62,7 +63,7 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
     if liquidation_value is None:
         return ExitDecision("RECONCILE", "MARKET_DATA_UNAVAILABLE", state)
     if policy.rule is not None:
-        return evaluate_rule(policy, state, liquidation_value, leg_quotes, underlying_price)
+        return evaluate_rule(policy, state, liquidation_value, leg_quotes, underlying_price, trail_mode=trail_mode)
     value = D(liquidation_value)
     with localcontext() as ctx:
         ctx.prec = 160
@@ -83,7 +84,7 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
         return ExitDecision("HOLD", None, next_state)
 
 
-def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_only=False):
+def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_only=False, trail_mode=None):
     """V9 fixed distance rules: executable Bid for longs, Ask for shorts.
 
     The caller supplies only scoped, synchronized and fresh observations. Missing
@@ -93,7 +94,7 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
     rule, value = policy.rule, D(value)
     stop, high = state.effective_stop, value if state.highwater is None else max(state.highwater, value)
     leg_stops, spot_stop, leg_targets = dict(state.leg_stops), state.underlying_stop, dict(state.leg_targets)
-    active = state.trailing_active
+    active = trail_mode.enabled if trail_mode is not None else state.trailing_active
     trailing = rule.mode.startswith('trail')
     distance = D(policy.trailing_distance) if trailing else None
     reason = None
@@ -108,6 +109,14 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
                 long = D(leg.take_profit) > D(leg.entry)
                 price = D(quotes[leg.leg_id]['bid' if long else 'ask'])
                 previous = leg_stops.get(leg.leg_id, D(leg.stop))
+                if trail_mode is not None and (not trail_mode.enabled or leg.leg_id in trail_mode.distances):
+                    target = leg_targets.get(leg.leg_id, D(leg.take_profit))
+                    stop, target, stopped, profited = trail_next_levels(
+                        trail_mode, leg.leg_id, price=price, stop=previous, target=target, long=long)
+                    leg_stops[leg.leg_id], leg_targets[leg.leg_id] = stop, target
+                    hit_stop |= stopped
+                    hit_profit |= profited
+                    continue
                 require(previous >= D(leg.stop) if long else previous <= D(leg.stop),
                         'STOP_LOOSENING_FORBIDDEN', 'A leg checkpoint may only tighten.')
                 if rule.mode == 'trailLeg':
@@ -144,11 +153,11 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
             active = True
             if (spot <= spot_stop if up else spot >= spot_stop): reason = 'STOP'
     updated = ExitState(stop, high, active, leg_stops, spot_stop, leg_targets)
-    if not per_leg_only and rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
+    if trail_mode is None and not per_leg_only and rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
         return ExitDecision('CLOSE', 'STOP', updated)
     if reason in {'STOP', 'TAKE_PROFIT'}:
         return ExitDecision('CLOSE', reason, updated)
-    if not per_leg_only and (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
+    if trail_mode is None and not per_leg_only and (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
         return ExitDecision('CLOSE', 'TAKE_PROFIT', updated)
     return ExitDecision('RECONCILE' if reason else 'HOLD', reason, updated)
 
