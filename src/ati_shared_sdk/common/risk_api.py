@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Mapping, MutableMapping, Sequence, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from ati_shared_sdk.common.market_data.pricing import PriceNormalizer
 from ati_shared_sdk.common.service_client_retry import await_service_readiness, request_with_retry
@@ -580,6 +580,17 @@ class PositionExitLevelUpdate(BaseModel):
     price: float = Field(gt=0)
 
 
+class CopilotTrailUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=1, max_length=30)
+    contract_id: StrictInt = Field(gt=0)
+    position_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    operation_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    enabled: StrictBool
+    expected_revision: StrictInt = Field(ge=0)
+
+
 class AccountRiskIdentityDiagnostics(BaseModel):
     """Allowlisted verified identity evidence; legacy services may omit it."""
 
@@ -1136,6 +1147,15 @@ class RiskServiceClient:
         return await self._request(
             "PUT", "/risk/exit/position-level",
             params={"broker_account_id": broker_account_id}, json=payload.model_dump(mode="json"),
+        )
+
+    async def update_copilot_trail(
+        self, broker_account_id: str, payload: CopilotTrailUpdate,
+    ) -> Mapping[str, Any]:
+        return await self._request(
+            "PUT", "/risk/exit/copilot-trail",
+            params={"broker_account_id": broker_account_id},
+            json=payload.model_dump(mode="json"), retry_attempts=0,
         )
 
     async def get_global_status(self, broker_account_id: str) -> GlobalRiskStatusResponse:

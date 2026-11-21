@@ -415,7 +415,7 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
             require_executable_ee_rule(
                 rule.type, rule.params, rule_id=rule.rule_id, layer=rule.layer
             )
-    if context.risk.reference_trailing_points:
+    if context.risk.reference_trailing_points or context.orders.get("runtimeReferenceQuoteFence") is True:
         observed = _parse_timestamp(market.timestamp)
         previous = _parse_timestamp(context.risk.trailing_price_timestamp)
         if observed is not None and previous is not None and observed < previous:
@@ -1106,6 +1106,11 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
         key = "entryReference:"+rule.rule_id
         reference = context.orders.get(key)
         points = context.risk.reference_trailing_points.get(params["reference"])
+        frozen = context.orders.get("frozenReferenceTakeProfit:" + rule.rule_id) if points is None else None
+        if type(frozen) in (int, float) and math.isfinite(frozen) and frozen > 0:
+            reference = frozen
+        else:
+            frozen = None
         if points is not None:
             reference, crossed = _trailing_take_profit(context, market, points, reference)
             context.orders[key] = reference
@@ -1116,7 +1121,7 @@ def _evaluate_profit_rule(spec: ExitEngineSpec, context: EEContext, market: EEMa
                              "required_reference_take_profit_missing", target_price=market.price)
         target = _normalize_stop_price(context, reference)
         valid = target > context.position.entry_price if context.position.side == "long" else target < context.position.entry_price
-        if not valid and points is None:
+        if not valid and points is None and frozen is None:
             return _decision(spec, context, "EXIT_POSITION", "risk", rule.rule_id, 100,
                              "invalid_reference_take_profit", target_price=market.price)
         if _rule_trigger_due(spec, rule, market) and _take_profit_already_crossed(context, market, target):
