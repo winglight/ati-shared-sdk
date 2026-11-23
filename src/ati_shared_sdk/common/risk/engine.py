@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -27,6 +27,7 @@ __all__ = [
     "OrderEvaluationContext",
     "PositionRiskContext",
     "RiskDecision",
+    "RiskPositionExecutionPolicy",
     "RiskEngine",
 ]
 
@@ -49,6 +50,15 @@ class OrderEvaluationContext:
     atr_ratio: float | None = None
     bullish_fractal_count: int | None = None
     bearish_fractal_count: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RiskPositionExecutionPolicy:
+    """A runtime-resolved account override, not a caller-supplied risk input."""
+
+    trailing_cooldown_seconds: float
+    exit_cooldown_seconds: float
+    default_reduce_fraction: float
 
 
 @dataclass(slots=True)
@@ -102,6 +112,12 @@ class PositionRiskContext:
     entry_route_episode_id: str | None = None
     signal_batch_id: str | None = None
     signal_spec_key: tuple[str, str, str] | None = None
+    execution_policy: RiskPositionExecutionPolicy | None = None
+    execution_scope: str | None = None
+    # Exact runtime-evidenced account, instrument and position lifetime.
+    execution_identity: tuple[str, str, str] | None = None
+    # Native lifecycle proof is independent from a verified logical policy binding.
+    execution_native_identity: tuple[str, str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -161,6 +177,10 @@ class RiskEngine:
         self._position_epsilon = max(self.settings.position_epsilon, 0.0)
         self._rules: dict[str, RiskRule] = {}
         self._state: dict[str, _RuleState] = {}
+        self._account_state: dict[tuple[tuple[str, str, str], str], _RuleState] = {}
+        self._legacy_state_owners: dict[str, tuple[str, str, str] | None] = {}
+        self._legacy_native_origins: dict[str, tuple[str, str, str] | None] = {}
+        self._account_native_index: dict[tuple[tuple[str, str, str], str], tuple[tuple[str, str, str], str]] = {}
 
     def list_rules(self) -> Sequence[RiskRule]:
         return tuple(self._rules.values())
@@ -170,8 +190,16 @@ class RiskEngine:
 
         return self._rules.get(rule_id)
 
-    def snapshot_rule_state(self, rule_id: str) -> Mapping[str, float | bool | None]:
-        state = self._state.get(rule_id)
+    def snapshot_rule_state(
+        self, rule_id: str, *, execution_identity: tuple[str, str, str] | None = None,
+    ) -> Mapping[str, float | bool | None]:
+        state = self._account_state.get((execution_identity, rule_id)) if execution_identity else None
+        if state is None and (execution_identity is None or self._legacy_state_owners.get(rule_id) == execution_identity):
+            state = self._state.get(rule_id)
+        return self._snapshot_position_state(state)
+
+    @staticmethod
+    def _snapshot_position_state(state: _RuleState | None) -> Mapping[str, float | bool | None]:
         if state is None:
             return {
                 "peak_price": None,
@@ -213,10 +241,22 @@ class RiskEngine:
             new_state[rule.id] = state
         self._rules = new_rules
         self._state = new_state
+        self._account_state.clear()
+        self._legacy_state_owners.clear()
+        self._legacy_native_origins.clear()
+        self._account_native_index.clear()
 
     def remove_rule(self, rule_id: str) -> None:
         self._rules.pop(rule_id, None)
         self._state.pop(rule_id, None)
+        self._legacy_state_owners.pop(rule_id, None)
+        self._legacy_native_origins.pop(rule_id, None)
+        for key in tuple(self._account_state):
+            if key[1] == rule_id:
+                self._account_state.pop(key, None)
+        for key in tuple(self._account_native_index):
+            if key[1] == rule_id:
+                self._account_native_index.pop(key, None)
 
     def evaluate_order(self, context: OrderEvaluationContext) -> RiskDecision:
         events: list[RiskEvent] = []
@@ -240,23 +280,38 @@ class RiskEngine:
         for rule in self._iter_rules(context.symbol):
             if rule.id in excluded:
                 continue
-            events.extend(self._check_position_rule(rule, context))
+            current = context
+            identity = context.execution_identity
+            legacy = self._state.get(rule.id)
+            if context.execution_policy is not None and (
+                identity is None or (
+                    (identity, rule.id) not in self._account_state
+                    and legacy is not None and legacy.last_position_sign
+                    and self._legacy_state_owners.get(rule.id) is None
+                    and self._legacy_native_origins.get(rule.id) is None
+                )
+            ):
+                # If protection already exists but its provenance was never proven,
+                # defer the optional override. It must neither replace the stop
+                # nor claim it on behalf of a newly identified account.
+                current = replace(context, execution_policy=None)
+            events.extend(self._check_position_rule(rule, current))
         return tuple(events)
 
     def preview_atr_trailing_state(
-        self, rule: RiskRule, context: PositionRiskContext
+        self, rule: RiskRule, context: PositionRiskContext, *, update_state: bool = True,
     ) -> Mapping[str, float | bool | None]:
-        """Advance ATR trailing runtime state without emitting risk events."""
+        """Project ATR state; report callers can avoid changing protection state."""
 
         price = context.market_price
         atr_value = self._resolve_atr_value(context)
         if price is None or atr_value is None or atr_value <= 0:
-            return self.snapshot_rule_state(rule.id)
+            return self.snapshot_rule_state(rule.id, execution_identity=context.execution_identity)
         multiplier = self._resolve_atr_multiplier(rule)
         if multiplier is None or multiplier <= 0:
-            return self.snapshot_rule_state(rule.id)
+            return self.snapshot_rule_state(rule.id, execution_identity=context.execution_identity)
 
-        state = self._prepare_position_state(rule.id, context, now=datetime.now(timezone.utc))
+        state = self._prepare_position_state(rule.id, context, now=datetime.now(timezone.utc), update_state=update_state)
         quantity = context.quantity
         threshold = atr_value * multiplier
         take_profit_multiplier = self._resolve_atr_take_profit_multiplier(rule)
@@ -293,7 +348,7 @@ class RiskEngine:
             if take_profit_threshold is not None:
                 state.trailing_take_profit_price = price - take_profit_threshold
 
-        return self.snapshot_rule_state(rule.id)
+        return self._snapshot_position_state(state)
 
     def iter_rules_for_symbol(self, symbol: str) -> Iterable[RiskRule]:
         return self._iter_rules(symbol)
@@ -720,7 +775,7 @@ class RiskEngine:
                 for event in events
             )
             if close_triggered:
-                cooldown = max(self.settings.exit_cooldown_seconds, 0.0)
+                cooldown = max((context.execution_policy or self.settings).exit_cooldown_seconds, 0.0)
                 if cooldown > 0:
                     state.exit_cooldown_until = now + timedelta(seconds=cooldown)
         return tuple(events)
@@ -1634,8 +1689,9 @@ class RiskEngine:
                 if event is not None:
                     events.append(event)
 
-        if events and self.settings.trailing_cooldown_seconds > 0:
-            state.cooldown_until = now + timedelta(seconds=self.settings.trailing_cooldown_seconds)
+        cooldown = (context.execution_policy or self.settings).trailing_cooldown_seconds
+        if events and cooldown > 0:
+            state.cooldown_until = now + timedelta(seconds=cooldown)
         return tuple(events)
 
     def _check_atr_trailing_stop(
@@ -1655,6 +1711,7 @@ class RiskEngine:
         if state.cooldown_until and now < state.cooldown_until:
             return (), True
 
+        cooldown = (context.execution_policy or self.settings).trailing_cooldown_seconds
         quantity = context.quantity
         events: list[RiskEvent] = []
         threshold = atr_value * multiplier
@@ -1703,9 +1760,9 @@ class RiskEngine:
                     if event is not None:
                         events.append(event)
                     if events:
-                        if self.settings.trailing_cooldown_seconds > 0:
+                        if cooldown > 0:
                             state.cooldown_until = now + timedelta(
-                                seconds=self.settings.trailing_cooldown_seconds
+                                seconds=cooldown
                             )
                         return tuple(events), True
             if state.peak_price is None or price > state.peak_price:
@@ -1788,9 +1845,9 @@ class RiskEngine:
                     if event is not None:
                         events.append(event)
                     if events:
-                        if self.settings.trailing_cooldown_seconds > 0:
+                        if cooldown > 0:
                             state.cooldown_until = now + timedelta(
-                                seconds=self.settings.trailing_cooldown_seconds
+                                seconds=cooldown
                             )
                         return tuple(events), True
             if state.trough_price is None or price < state.trough_price:
@@ -1837,16 +1894,59 @@ class RiskEngine:
                 if event is not None:
                     events.append(event)
 
-        if events and self.settings.trailing_cooldown_seconds > 0:
+        if events and cooldown > 0:
             state.cooldown_until = now + timedelta(
-                seconds=self.settings.trailing_cooldown_seconds
+                seconds=cooldown
             )
         return tuple(events), True
 
     def _prepare_position_state(
-        self, rule_id: str, context: PositionRiskContext, *, now: datetime
+        self, rule_id: str, context: PositionRiskContext, *, now: datetime, update_state: bool = True
     ) -> _RuleState:
-        state = self._state.setdefault(rule_id, _RuleState())
+        identity = context.execution_identity
+        native = context.execution_native_identity
+        native_key = (native, rule_id) if native is not None else None
+        scoped_key = ((identity, rule_id) if identity is not None else
+                      self._account_native_index.get(native_key) if native_key is not None else None)
+        legacy_owner = self._legacy_state_owners.get(rule_id)
+        legacy_native = self._legacy_native_origins.get(rule_id)
+        same_position = (
+            (identity is not None and identity == legacy_owner) or
+            (native is not None and native == legacy_native and (legacy_owner is None or identity is None))
+        )
+        state = self._account_state.get(scoped_key) if scoped_key is not None else None
+        if not update_state:
+            if state is None and (same_position or (identity is None and native is None)):
+                state = self._state.get(rule_id)
+            state = replace(state) if state is not None else _RuleState()
+        elif state is None and scoped_key is not None and context.execution_policy is not None:
+            legacy = self._state.get(rule_id)
+            # Opting in must not erase a stop watermark or cooldown already
+            # established for this exact position. Never copy another position.
+            state = replace(legacy) if legacy is not None and same_position else _RuleState()
+            self._account_state[scoped_key] = state
+            if native_key is not None:
+                self._account_native_index[native_key] = scoped_key
+            for old_key in tuple(self._account_state):
+                # Only the active net-position lifetime participates in this
+                # rule. A reopened instrument cannot re-use the closed bucket.
+                if old_key != scoped_key and old_key[1] == rule_id and old_key[0][:2] == identity[:2]:
+                    self._account_state.pop(old_key, None)
+                    for old_native, indexed in tuple(self._account_native_index.items()):
+                        if indexed == old_key:
+                            self._account_native_index.pop(old_native, None)
+        if state is None:
+            state = self._state.setdefault(rule_id, _RuleState())
+            quantity = context.quantity
+            new_sign = 0 if math.isclose(quantity, 0.0, abs_tol=self._position_epsilon) else 1 if quantity > 0 else -1
+            if not state.last_position_sign or new_sign != state.last_position_sign or same_position:
+                self._legacy_state_owners[rule_id] = identity if identity is not None else legacy_owner if same_position else None
+                self._legacy_native_origins[rule_id] = native if native is not None else legacy_native if same_position else None
+            else:
+                # Continue existing unscoped protection unchanged. If these observations
+                # did not prove the same lifecycle, discard provenance, never the stop.
+                self._legacy_state_owners.pop(rule_id, None)
+                self._legacy_native_origins.pop(rule_id, None)
         quantity = context.quantity
         if math.isclose(quantity, 0.0, abs_tol=self._position_epsilon):
             state.reset()
@@ -2132,7 +2232,7 @@ class RiskEngine:
         desired = reduce_to
         excess = quantity - desired
         side = OrderSide.SELL if quantity > 0 else OrderSide.BUY
-        action_quantity = abs(excess) * self.settings.default_reduce_fraction
+        action_quantity = abs(excess) * (context.execution_policy or self.settings).default_reduce_fraction
         if action_quantity < epsilon:
             return None
         action = RiskAction(

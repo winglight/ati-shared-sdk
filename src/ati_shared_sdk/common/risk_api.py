@@ -1126,6 +1126,11 @@ class RiskServiceClient:
         payload = await self._request("DELETE", f"/risk/exit/templates/{template_id}")
         return dict(payload) if isinstance(payload, Mapping) else {}
 
+    async def get_account_execution_baseline(self) -> Mapping[str, Any]:
+        """Obtain the running Risk service's effective legacy knobs and Redis namespace."""
+        data = await self._request("GET", "/internal/risk/account-execution-baseline")
+        return dict(data) if isinstance(data, Mapping) else {}
+
     async def get_global_settings(self, broker_account_id: str) -> GlobalRiskSettingsResponse:
         payload = await self._request("GET", "/risk/global-settings", params={"broker_account_id": broker_account_id})
         return GlobalRiskSettingsResponse.model_validate(payload or {"settings": {}})
