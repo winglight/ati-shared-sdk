@@ -326,6 +326,7 @@ class PerformanceLedger:
         self._active_rounds: dict[tuple[str, ...], str] = {}
         self._hint_consumed: dict[tuple[str, ...], Decimal] = defaultdict(lambda: ZERO)
         normalized = [self._normalize(dict(row)) for row in self._source_rows]
+        self.recovered_manual_open_orders = self._recover_linked_manual_openings(normalized)
         self._openers = {
             (f["adapter"], f["account"], f["instrument"], f["currency"], f["orderId"]): f
             for f in normalized
@@ -358,6 +359,75 @@ class PerformanceLedger:
                 continue
             seen[identity] = digest
             self._apply(fill)
+
+    @staticmethod
+    def _position_round_key(fill):
+        direction = "1" if fill["side"] in {"BUY", "BOT"} else "-1"
+        return (fill["adapter"], fill["account"], fill["instrument"], fill["currency"],
+                fill["owner"], str(fill["versionId"]), fill["group"], direction)
+
+    def _recover_linked_manual_openings(self, normalized):
+        """Use a filled exit's verified lifecycle to recover its manual opener."""
+        candidates = defaultdict(list)
+        for index, (row, fill) in enumerate(zip(self._source_rows, normalized, strict=True)):
+            if not fill["orderId"] or fill["at"] is None or fill["qty"] is None or fill["qty"] <= 0:
+                continue
+            restored = self._restore_manual_open_at_flat_boundary(row, fill)
+            if restored is not row:
+                candidates[(*self._position_round_key(fill)[:4], fill["orderId"])].append(
+                    (index, self._normalize(restored))
+                )
+        recovered = set()
+        if not candidates:
+            return recovered
+        for row, close in zip(self._source_rows, normalized):
+            if (close["adapter"] != "ibkr_paper" or close["scopeConflict"] or not close["closeOnly"]
+                    or close["owner"] != "MANUAL" or close["at"] is None or len(close["links"]) != 1
+                    or close["qty"] is None or close["qty"] <= 0 or row.get("order_source") != "risk"):
+                continue
+            link = close["links"][0]
+            if not isinstance(link, Mapping):
+                continue
+            order_id = str(link.get("order_id") or "")
+            key = (*self._position_round_key(close)[:4], order_id)
+            matches = candidates.get(key)
+            if not matches or key in recovered:
+                continue
+            payload = decoded(row.get("raw_payload"), {})
+            metadata = payload.get("metadata") if isinstance(payload, Mapping) else None
+            scope = metadata.get("strategy_position_scope") if isinstance(metadata, Mapping) else None
+            meta = decoded(row.get("adapter_metadata"), {})
+            accounting = ((meta.get("extensions") or {}).get("accounting") or {}) if isinstance(meta, Mapping) else {}
+            owner = accounting.get("ownership") or {}
+            native = meta.get("native") if isinstance(meta, Mapping) else None
+            evidence = execution_evidence(meta)
+            if (not isinstance(scope, Mapping) or scope.get("ownerId") != "MANUAL"
+                    or owner.get("ownerId") != "MANUAL" or owner.get("entryLinks") != close["links"]
+                    or not isinstance(native, Mapping) or native.get("openClose") != "C"
+                    or evidence.get("account") != close["account"]
+                    or f"conid:{evidence.get('contractId')}" != close["instrument"]
+                    or not evidence.get("sourceExecutionId")
+                    or evidence["sourceExecutionId"] != row.get("adapter_execution_id")):
+                continue
+            scope_links = scope.get("entryLinks")
+            if not isinstance(scope_links, list) or len(scope_links) != 1 or not isinstance(scope_links[0], Mapping):
+                continue
+            quantity = decimal(link.get("quantity"))
+            if (not order_id or str(scope_links[0].get("order_id")) != order_id or quantity is None
+                    or quantity < close["qty"] or decimal(scope_links[0].get("quantity")) != quantity):
+                continue
+            openers = [opening for _, opening in matches]
+            first = min(openers, key=lambda opening: (opening["at"], opening["id"]))
+            round_key = self._position_round_key(first)
+            identity = hashlib.sha256(":".join((*round_key, first["id"])).encode()).hexdigest()
+            if (scope.get("positionId") != identity or self._position_round_key(close)[-1] == round_key[-1]
+                    or any(opening["at"] >= close["at"] or self._position_round_key(opening) != round_key for opening in openers)
+                    or sum({opening["id"]: opening["qty"] for opening in openers}.values(), ZERO) < quantity):
+                continue
+            for index, opening in matches:
+                normalized[index] = opening
+            recovered.add(key)
+        return recovered
 
     def _normalize(self, row: dict[str, Any]) -> dict[str, Any]:
         payload = decoded(row.get("raw_payload"), {})
@@ -722,7 +792,7 @@ class PerformanceLedger:
                 self._issue(fill, "MISSING_OPENING_LOT")
                 self._event(fill, fill, remaining, None, fee)
                 return
-            round_key = (*key, fill["owner"], str(fill["versionId"]), fill["group"], str(direction))
+            round_key = self._position_round_key(fill)
             round_id = self._active_rounds.get(round_key)
             if round_id is None or self.rounds[round_id].closed_at is not None:
                 round_id = ":".join((*round_key, fill["id"]))

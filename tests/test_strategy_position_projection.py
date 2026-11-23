@@ -1,4 +1,6 @@
 """Executable ownership starts at the current physical episode, not old PNL residue."""
+from decimal import Decimal
+
 import pytest
 from ati_shared_sdk.common.accounting.performance import PerformanceLedger
 from test_performance_explicit_open import fill, link
@@ -78,3 +80,25 @@ def test_live_episode_recovers_manual_entry_from_frozen_execution_without_rewrit
 def test_flat_boundary_cannot_override_explicit_close_or_unverified_manual_ownership(overrides):
     ledger = PerformanceLedger([misattributed_manual_fill(**overrides)])
     assert active(ledger, -1) == []
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_canonical_pnl_recovers_a_manual_entry_only_for_its_own_verified_exit(verified):
+    entry = misattributed_manual_fill()
+    [position] = active(PerformanceLedger([entry]), -1)
+    close = {**misattributed_manual_fill(4, native_effect="C"), "side": "BUY", "price": 100,
+             "order_source": "risk", "metrics_owner_id": "MANUAL"}
+    close["adapter_metadata"]["extensions"]["accounting"]["ownership"]["entryLinks"] = [link(3)]
+    close["raw_payload"] = {"metadata": {"close_position": True, "reduce_only": True,
+        "strategy_position_scope": {"positionId": position["positionId"] if verified else "other_lifecycle",
+                                    "ownerId": "MANUAL", "entryLinks": [link(3)]}}}
+
+    ledger = PerformanceLedger([close, entry])
+    executed_close = next(event for event in ledger.events if event["orderId"] == "4")
+    if verified:
+        assert ledger.recovered_manual_open_orders == {("ibkr_paper", "TEST", "conid:1", "USD", "3")}
+        assert executed_close["entryId"] == "fill-3" and executed_close["net"] == Decimal("6")
+        assert ledger.issues == []
+    else:
+        assert not ledger.recovered_manual_open_orders
+        assert executed_close["net"] is None
