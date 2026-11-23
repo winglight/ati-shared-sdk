@@ -9,6 +9,8 @@ from .contracts import CopilotError
 
 
 MINIMUM_RECOMMENDATION_REWARD_RISK = Decimal('2')
+MAX_IMMEDIATE_CAPTURE_PRICE_AGE = Decimal('30')
+CONDITIONAL_TRIGGERS = frozenset({"close_break", "close_break_retest"})
 
 
 def quality_hold_answer(user_text):
@@ -28,7 +30,7 @@ class PlanProposal(BaseModel):
     model_config = ConfigDict(extra='forbid')
     id: str = Field(pattern=r'^[A-Za-z][A-Za-z0-9_]{0,31}$')
     side: Literal['buy', 'sell']
-    trigger: Literal['close_break', 'close_break_retest']
+    trigger: Literal['immediate', 'close_break', 'close_break_retest']
     entryFact: str
     stopFact: str
     targetFacts: list[str] = Field(min_length=1, max_length=4)
@@ -40,19 +42,42 @@ async def prepare_existing_plans(complete, source, context, *, request_id):
     original=source['result']
     schema=dict(type='object',additionalProperties=False,required=['tradePlans'],properties={
         'tradePlans':dict(type='array',maxItems=4,items=PlanProposal.model_json_schema())})
-    output=await complete(prompt=canonical(dict(task='Extract executable conditional plans from this archived Copilot answer. Do not change the answer, levels or conditions. Return an empty list for unsupported/discretionary conditions. close_break means a completed candle closes beyond the entry level; close_break_retest additionally requires a later completed candle to touch the level and close on the breakout side. Reference only the supplied fact IDs. This is preparation, not permission to execute.',
+    schema['properties']['tradePlans']['items']['properties']['trigger']['enum'] = sorted(CONDITIONAL_TRIGGERS)
+    output=await complete(prompt=canonical(dict(task='Extract executable conditional plans from this archived Copilot answer. Do not change the answer, levels or conditions. Return an empty list for unsupported/discretionary conditions. close_break means a completed candle closes beyond the entry level; close_break_retest additionally requires a later completed candle to touch the level and close on the breakout side. Reference only the supplied fact IDs. Never infer immediate readiness from archived prose. This is preparation, not permission to execute.',
         question=source['input']['text'],answer=original['answer'],facts=original.get('facts',[]),outputSchema=schema)),
         request_id=request_id,response_schema=schema,purpose='copilot.plan.prepare')
     if not isinstance(output,dict):
         raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID',502)
     try:
         plans=resolve_plans(output.get('tradePlans'),original.get('facts',[]),context)
+        if any(plan['trigger'] not in CONDITIONAL_TRIGGERS for plan in plans):
+            raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID',502)
     except CopilotError as error:
         if error.code != 'COPILOT_OUTPUT_PLAN_QUALITY':
             raise
         return dict(original, **quality_hold_answer(source['input']['text']),
                     preparedFrom=source['id'],originQuestion=source['input']['text'])
-    return dict(original,tradePlans=plans,preparedFrom=source['id'],originQuestion=source['input']['text'],executionAuthority=False)
+    return dict(original, tradePlans=plans, recommendation='CONDITIONAL' if plans else 'HOLD',
+                preparedFrom=source['id'], originQuestion=source['input']['text'], executionAuthority=False)
+
+
+def require_immediate_entry_evidence(fact, context, symbol):
+    sources = fact["sources"]
+    if fact["operation"] != "value" or len(sources) != 1 or sources[0]["pointer"] != "/price":
+        raise ValueError("immediate entry requires a directly observed native price")
+    part = next(item for item in context["parts"] if item["id"] == sources[0]["evidenceRef"])
+    quote = part["data"]
+    raw_stamp = quote["timestamp"]
+    if not isinstance(raw_stamp, str):
+        raise ValueError("native price timestamp missing")
+    stamp = datetime.fromisoformat(raw_stamp.replace("Z", "+00:00"))
+    age = numeric(quote["sourceAgeSeconds"])
+    if (part["kind"] != "market.price" or part["source"] != "market-data"
+            or part.get("nativePath") != "/market/price/latest"
+            or quote.get("symbol") != symbol or stamp.tzinfo is None
+            or not 0 <= age <= MAX_IMMEDIATE_CAPTURE_PRICE_AGE
+            or numeric(quote["price"]) != numeric(fact["value"])):
+        raise ValueError("immediate entry requires a fresh matching native price at capture")
 
 
 def resolve_plans(proposals, facts, context):
@@ -91,11 +116,14 @@ def resolve_plans(proposals, facts, context):
             require_fixed_bar_timeframe_seconds(timeframe)
             if not isinstance(symbol, str) or not symbol.strip():
                 raise ValueError('symbol required')
-            found.append(dict(plan.model_dump(), symbol=symbol.strip().upper(), timeframe=timeframe,
+            symbol = symbol.strip().upper()
+            if plan.trigger == "immediate":
+                require_immediate_entry_evidence(values[plan.entryFact], context, symbol)
+            found.append(dict(plan.model_dump(), symbol=symbol, timeframe=timeframe,
                 entryPrice=str(entry), stopLossPrice=str(stop), takeProfitPrices=[str(value) for value in targets]))
     except CopilotError:
         raise
-    except (ValueError, TypeError, KeyError, ArithmeticError):
+    except (ValueError, TypeError, KeyError, ArithmeticError, StopIteration):
         raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID', 502) from None
     return found
 
@@ -131,6 +159,8 @@ def confirmed_execution_plan(plan, *, stop=None, targets=None, first_quantity=No
 
 def plan_workflow(plan, *, identity, armed_at, expires_at, target_index, direct=False):
     """Emit one signal after explicit arming; reuse native state, Risk and EE."""
+    if plan.get('trigger') == 'immediate' and not direct:
+        raise ValueError('An immediate recommendation cannot become a conditional workflow')
     symbol, timeframe = plan['symbol'], plan['timeframe']
     level = float(plan['entryPrice'])
     stop, target = float(plan['stopLossPrice']), float(plan['takeProfitPrices'][1 if plan.get('partialCloseQuantity') else target_index])
