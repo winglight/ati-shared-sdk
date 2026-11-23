@@ -138,11 +138,60 @@ class PerformanceLedger:
             if (not fill["id"] or fill["at"] is None or fill["qty"] is None or fill["qty"] <= 0
                     or fill["side"] not in {"BUY", "BOT", "SELL", "SLD"}):
                 raise ValueError("strategy_position_execution_boundary_unavailable")
-            selected.extend(item[0] for item in group)
+            selected.extend(group)
             remaining -= fill["qty"] * (1 if fill["side"] in {"BUY", "BOT"} else -1)
             if remaining == 0:
-                return PerformanceLedger(selected).open_strategy_positions()
+                opening_order = fill["orderId"]
+                episode = [
+                    self._restore_manual_open_at_flat_boundary(row, fact)
+                    if (opening_order and fact["orderId"] == opening_order
+                        and fact["adapter"] == fill["adapter"] and fact["side"] == fill["side"])
+                    else row
+                    for row, fact in selected
+                ]
+                return PerformanceLedger(episode).open_strategy_positions()
         raise ValueError("strategy_position_flat_boundary_unavailable")
+
+    @staticmethod
+    def _restore_manual_open_at_flat_boundary(row, fill):
+        # The live broker quantity and native executions locate the last flat
+        # boundary. A legacy attribution can label that first manual fill as a
+        # close by consuming a stale historical lot. Only the live replay may
+        # disregard that derived label, using evidence frozen with the fill.
+        if (fill["adapter"] != "ibkr_paper" or fill["secType"] != "FUT"
+                or not fill["closeOnly"] or fill["scopeConflict"]
+                or str(row.get("order_source") or "").lower() != "manual"
+                or row.get("parent_order_id") or row.get("reduce_only")):
+            return row
+        payload = decoded(row.get("raw_payload"), {})
+        if not isinstance(payload, Mapping):
+            return row
+        metadata = payload.get("metadata") or {}
+        if not isinstance(metadata, Mapping):
+            return row
+        for container in (payload, metadata):
+            if (any(container.get(key) for key in (
+                    "position_effect", "positionEffect", "order_intent", "orderIntent", "intent_type", "intentType",
+                    "close_position", "closePosition", "close_only", "reduce_only", "reduceOnly",
+                    "exit_id", "exitId", "strategy_position_scope", "performanceEntryLinks",
+                )) or str(container.get("ibOpenClose") or "").upper() == "C"
+                    or str(container.get("execution_kind") or container.get("executionKind") or "").lower() == "exit"):
+                return row
+        meta = decoded(row.get("adapter_metadata"), {})
+        if not isinstance(meta, Mapping):
+            return row
+        accounting = (meta.get("extensions") or {}).get("accounting") or {}
+        owner = accounting.get("ownership") or {}
+        native = meta.get("native") or {}
+        evidence = execution_evidence(meta)
+        if (not isinstance(native, Mapping) or native.get("openClose") != "O"
+                or owner.get("ownerId") != "MANUAL" or owner.get("entryLinks") != []
+                or any(owner.get(key) for key in ("deploymentId", "workflowId", "specHash", "positionGroupId"))
+                or evidence.get("account") != fill["account"] or not evidence.get("contractId")
+                or f"conid:{evidence['contractId']}" != fill["instrument"]
+                or evidence.get("sourceExecutionId") != row.get("adapter_execution_id")):
+            return row
+        return {**row, "position_effect": "OPEN", "strategy_name": "Manual", "workflow_id": None, "spec_hash": None}
 
     def open_strategy_positions(self) -> list[dict[str, Any]]:
         """Project surviving native lots; never reconstruct inventory from order status."""
