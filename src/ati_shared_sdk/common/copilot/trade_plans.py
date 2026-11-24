@@ -80,12 +80,14 @@ def require_immediate_entry_evidence(fact, context, symbol):
         raise ValueError("immediate entry requires a fresh matching native price at capture")
 
 
-def resolve_plans(proposals, facts, context):
+def resolve_plans(proposals, facts, context, *, minimum_reward_risk=MINIMUM_RECOMMENDATION_REWARD_RISK):
     if not isinstance(proposals, list) or len(proposals) > 4:
         raise CopilotError('COPILOT_OUTPUT_PLAN_INVALID', 502)
     found, identities = [], set()
     values = {fact['id']: fact for fact in facts}
     try:
+        if not minimum_reward_risk.is_finite() or minimum_reward_risk <= 0:
+            raise ValueError('invalid minimum reward/risk')
         for raw in proposals:
             plan = PlanProposal.model_validate(raw)
             if plan.id in identities:
@@ -108,7 +110,7 @@ def resolve_plans(proposals, facts, context):
             if any(value <= 0 for value in prices) or (entry-stop)*direction <= 0 or any((target-entry)*direction <= 0 for target in targets):
                 raise ValueError('invalid price ordering')
             risk = (entry-stop)*direction
-            if any((target-entry)*direction < risk*MINIMUM_RECOMMENDATION_REWARD_RISK for target in targets):
+            if any((target-entry)*direction < risk*minimum_reward_risk for target in targets):
                 raise CopilotError('COPILOT_OUTPUT_PLAN_QUALITY', 502)
             scope = (context or {}).get('scope') or {}
             symbol, timeframe = scope.get('instrument'), scope.get('timeframe')
