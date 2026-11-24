@@ -582,15 +582,18 @@ class PositionExitLevelUpdate(BaseModel):
     price: float = Field(gt=0)
 
 
-class CopilotTrailUpdate(BaseModel):
+class PositionTrailUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     symbol: str = Field(min_length=1, max_length=30)
     contract_id: StrictInt = Field(gt=0)
     position_id: str = Field(pattern=r"^[a-f0-9]{64}$")
-    operation_id: str = Field(pattern=r"^[a-f0-9]{64}$")
     enabled: StrictBool
     expected_revision: StrictInt = Field(ge=0)
+
+
+class CopilotTrailUpdate(PositionTrailUpdate):
+    operation_id: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class AccountRiskIdentityDiagnostics(BaseModel):
@@ -1156,6 +1159,15 @@ class RiskServiceClient:
     ) -> Mapping[str, Any]:
         return await self._request(
             "PUT", "/risk/exit/copilot-trail",
+            params={"broker_account_id": broker_account_id},
+            json=payload.model_dump(mode="json"), retry_attempts=0,
+        )
+
+    async def update_manual_position_trail(
+        self, broker_account_id: str, payload: PositionTrailUpdate,
+    ) -> Mapping[str, Any]:
+        return await self._request(
+            "PUT", "/risk/exit/manual-trail",
             params={"broker_account_id": broker_account_id},
             json=payload.model_dump(mode="json"), retry_attempts=0,
         )
