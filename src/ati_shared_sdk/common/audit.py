@@ -33,7 +33,7 @@ def _is_truthy(value: str | None, *, default: bool = False) -> bool:
 
 
 class AuditEventReporter:
-    """Asynchronous fire-and-forget reporter for watchdog collector events."""
+    """Asynchronous fire-and-forget reporter for audit events."""
 
     def __init__(
         self,
@@ -45,9 +45,10 @@ class AuditEventReporter:
         auth_token: str | None = None,
         max_pending_tasks: int = 1000,
         discovery_provider: Callable[[], ServiceDiscovery | None] | None = None,
+        ingest_url: str | None = None,
     ) -> None:
         base = (collector_url or "").strip().rstrip("/")
-        self._endpoint = f"{base}/watchdog/collect/events" if base else ""
+        self._endpoint = (ingest_url or "").strip() or (f"{base}/watchdog/collect/events" if base else "")
         self._service = service.strip()
         self._enabled = bool(enabled and (self._endpoint or discovery_provider) and self._service)
         self._discovery_provider = discovery_provider
@@ -192,7 +193,8 @@ def build_audit_reporter_from_env(
         or env.get("SERVICE_WATCHDOG_COLLECTOR_URL")
         or ""
     ).strip()
-    if not collector_url and discovery_provider is None:
+    ingest_url = (env.get("AUDIT_INGEST_URL") or "").strip()
+    if not ingest_url and not collector_url and discovery_provider is None:
         return None
 
     enabled = _is_truthy(env.get("AUDIT_COLLECTOR_ENABLED"), default=True)
@@ -213,6 +215,7 @@ def build_audit_reporter_from_env(
     return AuditEventReporter(
         collector_url,
         service=service,
+        ingest_url=ingest_url,
         enabled=enabled,
         timeout_seconds=timeout,
         auth_token=token,

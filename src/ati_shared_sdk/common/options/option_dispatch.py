@@ -1,14 +1,15 @@
 """Authenticated option dispatch approval and exact native receipts."""
 
 from datetime import datetime, timezone
+import re
 
 from algo_trader_broker_sdk.options import OptionOrderState, option_from_payload
 from pydantic import model_validator
 
 from .account_evidence import EvidenceModel, Hash, Identifier
-from .canonical import utc_datetime
+from .canonical import digest, utc_datetime, utc_string
 from .schedule import within_entry_window
-from .errors import require
+from .errors import OptionDomainError, require
 from .market import OptionMarketEvidence
 from .models import OptionExecutionSpec, OptionOrderGroupCommand
 from .order_events import client_order_reference
@@ -70,6 +71,32 @@ class OptionDispatchReceipt(EvidenceModel):
         return state
 
 
+def native_no_effect_snapshot_hash(record) -> str:
+    """Bind Runner's validation to the same durable attempt Orders will lock."""
+    return digest({
+        "phase": record["phase"],
+        "command_hash": record["command_hash"],
+        "request_payload": record["request_payload"],
+        "native_payload": record["native_payload"],
+        "prepared_native_payload": record["prepared_native_payload"],
+        "prepared_native_hash": record["prepared_native_hash"],
+        "no_effect_proof": record["no_effect_proof"],
+        "no_effect_hash": record["no_effect_hash"],
+        "created_at": utc_string(record["created_at"].replace(tzinfo=timezone.utc)),
+    })
+
+
+class OptionDispatchNoEffect(OptionDomainError):
+    def __init__(self, message: str, snapshot_hash: str, *, status: int = 422):
+        super().__init__("OPTION_DISPATCH_NOT_STARTED", message, status=status)
+        self.snapshot_hash = snapshot_hash
+
+    def response(self, correlation_id: str, *, current_version: int | None = None) -> dict:
+        result = super().response(correlation_id, current_version=current_version)
+        result["error"]["no_effect_snapshot_hash"] = self.snapshot_hash
+        return result
+
+
 class OptionDispatchAuthorityClient(OptionServiceHttpClient):
     async def authorize_cancel(self, command):
         from .cancel import OptionCancelClient
@@ -83,6 +110,13 @@ class OptionDispatchAuthorityClient(OptionServiceHttpClient):
 
 
 class OptionRunnerDispatchClient(OptionServiceHttpClient):
+    def _service_error(self, error, status):
+        snapshot_hash = error.get("no_effect_snapshot_hash")
+        if (error["code"] == "OPTION_DISPATCH_NOT_STARTED" and isinstance(snapshot_hash, str)
+                and re.fullmatch(r"[0-9a-f]{64}", snapshot_hash)):
+            return OptionDispatchNoEffect(error["message"], snapshot_hash, status=status)
+        return super()._service_error(error, status)
+
     async def submit(self, command, *, recover=False):
         result = OptionDispatchReceipt.model_validate(await self._response(
             "/broker/options/v1/orders/receipt" if recover else "/broker/options/v1/orders/submit",

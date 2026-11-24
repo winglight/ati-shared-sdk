@@ -23,6 +23,16 @@ class Discovery:
         return self.instance
 
 
+def test_standalone_runtime_posts_to_the_direct_audit_ingestion_url():
+    ingest_url = "http://audit-service:8109/audit/events/ingest"
+    reporter = build_audit_reporter_from_env(
+        {"AUDIT_INGEST_URL": ingest_url}, service="risk"
+    )
+
+    assert reporter.enabled
+    assert reporter._endpoint == ingest_url
+
+
 @pytest.mark.parametrize('key', ['AUDIT_COLLECTOR_URL', 'SERVICE_WATCHDOG_COLLECTOR_URL'])
 def test_explicit_destination_wins_over_discovery(key):
     discovery = Discovery()
