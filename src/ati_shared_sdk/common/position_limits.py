@@ -1,6 +1,15 @@
 """Explicit product quantity controls; these are not capital or margin budgets."""
 from dataclasses import dataclass
 import json
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+
+PositionQuantityCaps = dict[
+    Literal["MNQ", "QQQ"], Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
+]
+POSITION_QUANTITY_ASSET_TYPES = {"MNQ": "FUT", "QQQ": "STK"}
 
 
 @dataclass(frozen=True)
@@ -24,4 +33,4 @@ class PositionQuantityLimits:
 
     def covers(self, profile_id, environment, symbol, sec_type):
         return (profile_id == self.profile_id and environment == self.environment
-                and symbol in self.quantities and sec_type == {'MNQ':'FUT','QQQ':'STK'}[symbol])
+                and symbol in self.quantities and sec_type == POSITION_QUANTITY_ASSET_TYPES[symbol])

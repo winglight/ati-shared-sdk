@@ -18,6 +18,10 @@ _SCHEMA = "account-risk-identity.v2"
 _FIELDS = ("schemaVersion", "adapter_id", "broker_account_id", "account_fingerprint")
 
 
+def account_risk_settings_key(broker_account_id: str) -> str:
+    return f"risk:broker_account:settings:{broker_account_id}"
+
+
 @dataclass(frozen=True)
 class AccountRiskHaltState:
     daily_halt: bool

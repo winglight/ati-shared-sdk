@@ -12,6 +12,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from ati_shared_sdk.common.market_data.pricing import PriceNormalizer
+from ati_shared_sdk.common.position_limits import PositionQuantityCaps
 from ati_shared_sdk.common.service_client_retry import await_service_readiness, request_with_retry
 
 try:
@@ -557,6 +558,7 @@ class GlobalRiskSettingsPayload(BaseModel):
     daily_max_loss: float | None = None
     weekend_force_close: bool | None = None
     stop_loss_execution: Literal["broker_stp", "risk_market"] | None = None
+    position_quantity_limits: PositionQuantityCaps | None = None
 
 
 class GlobalRiskSettingsResponse(BaseModel):
