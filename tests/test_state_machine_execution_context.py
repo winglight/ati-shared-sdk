@@ -1,6 +1,9 @@
 """Typed native ledger context affects transitions, never inferred from signals."""
 import asyncio
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 import pytest
 from ati_shared_sdk.common.rule_idea_templates import preview_rule_idea_template
 from ati_shared_sdk.common.execution_position_context import ExecutionPositionContextSnapshot, EXECUTION_POSITION_INPUT_KEY
@@ -21,14 +24,94 @@ def workflow():
     return StrategyStudioWorkflowDefinition.model_validate(d)
 
 
-@pytest.mark.parametrize('state',['flat','held','pending_entry','pending_exit','serialized','wrong_symbol','wrong_tf','wrong_clock','paper','old_rows','unclosed','row_wrong_tf'])
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field_mode, archive_end, expected', [
+    ('null', True, True), ('missing', True, True), ('true', False, True),
+    ('false', True, False), ('conflict', True, False), ('null', False, False),
+    ('bad_end', True, False),
+])
+async def test_archived_arrow_bar_reaches_the_position_machine(field_mode, archive_end, expected):
+    import hashlib
+    import json
+    import pyarrow as pa
+    from ati_shared_sdk.common.market_data.observed_coverage import ObservedCoverageAccumulator
+    from ati_shared_sdk.common.market_data.preparation import HistoricalMarketDataPipeline
+    from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
+    from ati_shared_sdk.common.market_data.references import StudioMarketDataReferenceReader, encode_reference_locator
+
+    w = workflow()
+    boundary = datetime(2026, 9, 1, tzinfo=UTC)
+    step = timedelta(minutes=5)
+    prior, close = boundary - step, boundary + step
+    records = [dict(symbol='MNQ', timeframe='5m', timestamp=stamp, open=101., high=102., low=99., close=100., volume=1.)
+               for stamp in (prior, boundary)]
+    records[0].update(end=boundary, availableAt=boundary, isClosed=True)
+    if field_mode == 'true':
+        records[1]['isClosed'] = True
+    elif field_mode == 'false':
+        records[1]['isClosed'] = False
+    elif field_mode == 'conflict':
+        records[0]['closed'] = None
+        records[1].update(isClosed=True, closed=False)
+    elif field_mode == 'bad_end':
+        records[1]['end'] = close + step
+
+    table = pa.Table.from_pylist(records)
+    if field_mode == 'missing':
+        table = table.drop(['end', 'availableAt', 'isClosed'])
+    table = table.replace_schema_metadata({b'ati.read_semantics': BAR_READ_SEMANTICS_VERSION.encode(),
+        b'ati.requested_fields': json.dumps(['timestamp', *BAR_TIMING_FIELDS]).encode()})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    payload = sink.getvalue().to_pybytes()
+    checksum = hashlib.sha256(payload).hexdigest()
+    coverage = ObservedCoverageAccumulator(symbol='MNQ', timeframe='5m', start=prior, end=close)
+    coverage.add_timestamps([prior, boundary])
+    manifest = {'readSemanticsVersion': BAR_READ_SEMANTICS_VERSION, 'referencePreparationComplete': True,
+                'endExclusive': False, 'datasetEndTimes': {'MNQ|5m': (close - timedelta(microseconds=1)).isoformat()},
+                'references': [{'datasetKey': 'MNQ|5m', 'checksum': checksum, 'rowCount': 2,
+                    'redisKey': 'cloud:studio-md:query:payload:' + checksum,
+                    'metadata': {'readSemanticsVersion': BAR_READ_SEMANTICS_VERSION}}]}
+    if archive_end:
+        manifest['nativeObservedBarCoverage'] = [coverage.finalize()]
+    redis = SimpleNamespace(mget=AsyncMock(return_value=[payload]),
+                            pipeline=MagicMock(return_value=SimpleNamespace(expire=MagicMock(), execute=AsyncMock())))
+    reader = StudioMarketDataReferenceReader(SimpleNamespace(get_client=AsyncMock(return_value=redis)))
+    pipeline = HistoricalMarketDataPipeline(query_client=None, cache_reader=reader)
+    request = SimpleNamespace(workflow_snapshot=w, market_data_snapshot_locator=encode_reference_locator(manifest),
+                              symbols=['MNQ'], timeframe='5m')
+    rows = await pipeline.fetch_bars(request, 'MNQ', '5m', start=prior, end=boundary)
+    bar = rows[-1]
+    snapshot = ExecutionPositionContextSnapshot.from_owner(workflow_hash=execution_feedback_workflow_hash(w),
+        symbol='MNQ', timeframe='5m', bar=bar, position=SimpleNamespace(quantity=1., side='LONG'),
+        pending_entry=None, pending_exit=None)
+    context = WorkflowExecutionContext(workflow=w, inputs={'bar': bar, EXECUTION_POSITION_INPUT_KEY: snapshot},
+                                      variables={'runtimeMode': 'backtest', 'symbol': 'MNQ', 'timeframe': '5m'})
+    node = next(n for n in w.nodes if n.node_id == 'appliedCycle')
+    call = StrategyStudioWorkflowEngine()._execute_feature_state_machine(node,
+        {'features': {'type': 'feature_set', 'data': {'featureRows': [bar], 'latest': bar}}}, context)
+    if expected:
+        result = await call
+        assert result['data']['latest']['executionQuantity'] == 1.
+        assert result['data']['latest']['executionBarEndEpoch'] == close.timestamp()
+    else:
+        with pytest.raises(ValueError, match='^execution_position_closed_bar_required$'):
+            await call
+
+
+@pytest.mark.parametrize('state',['flat','held','pending_entry','pending_exit','serialized','wrong_symbol','wrong_tf','wrong_clock','paper','old_rows','unclosed','row_wrong_tf','missing','null','conflicting','nullable_alias'])
 def test_current_native_snapshot_is_verified_and_reserved_fields_cannot_be_spoofed(state):
     w=workflow();node=next(n for n in w.nodes if n.node_id=='appliedCycle')
     stamp='2025-10-01T14:45:00+00:00'
     row=dict(symbol='MNQ',timeframe='5m',timestamp=stamp,end='2025-10-01T14:50:00+00:00',
         open=101.,high=102.,low=99.,close=100.,volume=1.,executionIsFlat=True,
-        executionQuantity=0.,executionPendingEntry=False,executionPendingExit=False)
+        executionQuantity=0.,executionPendingEntry=False,executionPendingExit=False,is_closed=True)
     if state=='unclosed':row['is_closed']=False
+    if state=='missing':row.pop('is_closed')
+    if state=='null':row['is_closed']=None
+    if state=='conflicting':row['closed']=False
+    if state=='nullable_alias':row['isClosed']=None
     if state=='row_wrong_tf':row['timeframe']='15m'
     snapshot=ExecutionPositionContextSnapshot(execution_feedback_workflow_hash(w),
         'MES' if state=='wrong_symbol' else 'MNQ','15m' if state=='wrong_tf' else '5m',
@@ -39,11 +122,13 @@ def test_current_native_snapshot_is_verified_and_reserved_fields_cannot_be_spoof
         {'quantity':0} if state=='serialized' else snapshot},variables={'runtimeMode':'paper' if state=='paper' else 'backtest','symbol':'MNQ','timeframe':'5m'})
     rows=[{**row,'timestamp':'2025-10-01T14:40:00+00:00'},row] if state=='old_rows' else [row]
     call=StrategyStudioWorkflowEngine()._execute_feature_state_machine(node,{'features':{'type':'feature_set','data':{'featureRows':rows,'latest':row}}},context)
-    if state in {'serialized','wrong_symbol','wrong_tf','wrong_clock','paper','old_rows','unclosed','row_wrong_tf'}:
+    if state in {'missing','null','unclosed','conflicting'}:
+        with pytest.raises(ValueError,match='^execution_position_closed_bar_required$'):asyncio.run(call)
+    elif state in {'serialized','wrong_symbol','wrong_tf','wrong_clock','paper','old_rows','row_wrong_tf'}:
         with pytest.raises(ValueError,match='execution_position_'):asyncio.run(call)
     else:
         result=asyncio.run(call)
-        assert result['data']['latest']['eligible'] is (state=='flat')
+        assert result['data']['latest']['eligible'] is (state in {'flat', 'nullable_alias'})
         assert result['data']['latest']['executionQuantity']==(1. if state=='held' else 0.)
 
 

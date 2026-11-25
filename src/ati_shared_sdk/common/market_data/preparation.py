@@ -1453,6 +1453,17 @@ class HistoricalMarketDataPipeline:
             start, end = _bounded_research_read(window, start, end)
         if include_regime_metadata is None:
             include_regime_metadata = _workflow_uses_regime_metadata(getattr(request, "workflow_snapshot", None))
+        workflow = getattr(request, "workflow_snapshot", None)
+        confirm_historical_closure = (
+            bool(getattr(request, "symbols", ()))
+            and _dataset_key(symbol, timeframe) == _dataset_key(request.symbols[0], request.timeframe)
+            and any(
+                node.enabled and node.type == "feature.state_machine" and node.config.get("executionPositionContext") is not None
+                for node in getattr(workflow, "nodes", ()) or ()
+            )
+        )
+        if confirm_historical_closure and required_read_semantics_version is None:
+            required_read_semantics_version = BAR_READ_SEMANTICS_VERSION
         from ati_shared_sdk.common.market_data.registered_read_tail import ordinary_bound_read, instant
         if source_bindings and ordinary_bound_read(request):
             # Replay consumes the same frozen acquisition range; it cannot ask
@@ -1474,6 +1485,7 @@ class HistoricalMarketDataPipeline:
             **({"required_read_semantics_version": required_read_semantics_version}
                if required_read_semantics_version is not None else {}),
             **({"include_regime_metadata": True} if include_regime_metadata else {}),
+            **({"confirm_historical_closure": True} if confirm_historical_closure else {}),
             **_historical_read_options(historical_model, resolved_evidence),
         )
         if not getattr(request, "market_data_warmup_source_bindings", None):

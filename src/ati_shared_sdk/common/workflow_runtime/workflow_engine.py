@@ -5285,7 +5285,8 @@ class StrategyStudioWorkflowEngine:
             bar = context.inputs.get('bar')
             if not isinstance(bar, Mapping):
                 raise ValueError('execution_position_current_row_required')
-            if bar.get('is_closed', bar.get('isClosed', True)) is not True:
+            from ..market_data.bar_completion import closed_bar_status
+            if closed_bar_status(bar) is not True:
                 raise ValueError('execution_position_closed_bar_required')
             if node.config.get('executionPositionContext') == 'native_entry_capacity.v1':
                 from ..historical_runtime.entry_capacity import (ENTRY_CAPACITY_INPUT_KEY,

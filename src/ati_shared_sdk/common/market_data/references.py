@@ -17,7 +17,7 @@ from ati_shared_sdk.common.market_data.immutable_redis_read import read_immutabl
 from ati_shared_sdk.common.market_data.redis_operation_diagnostics import observe_redis_operation
 
 from ati_shared_sdk.common.market_data.historical_bar_model import HISTORICAL_MODEL_FIELDS, HISTORICAL_OBSERVED_FIELDS, historical_bar_attestation, is_historical_bar_model, normalize_historical_bar_model, validate_historical_bar_row, validate_historical_model_window
-from ati_shared_sdk.common.market_data.read_semantics import BAR_TIMING_FIELDS
+from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
 
 _PREFIX = "studio-md-ref:v1:"
 _MGET_BATCH_SIZE = 4
@@ -555,6 +555,7 @@ class StudioMarketDataReferenceReader:
         required_read_semantics_version: str | None = None,
         include_regime_metadata: bool = False,
         historical_bar_model: Any = None, resolved_evidence: Any = None,
+        confirm_historical_closure: bool = False,
     ) -> list[dict[str, Any]]:
         # Keep service startup and non-market-data research endpoints independent
         # from the heavyweight Arrow runtime. The reader still fails immediately
@@ -705,6 +706,16 @@ class StudioMarketDataReferenceReader:
                 bar["time"] = timestamp
                 normalized.append(bar)
         normalized.sort(key=lambda item: item["timestamp"])
+        if (confirm_historical_closure and normalized and daily_owner is None and not model_attestations
+                and required_read_semantics_version == BAR_READ_SEMANTICS_VERSION
+                and manifest.get("referencePreparationComplete") is True):
+            from .bar_completion import archived_completion_cutoff, confirm_archived_bar
+            now = datetime.now(UTC)
+            observed_through = min(now, normalized[-1]["timestamp"])
+            archive_cutoff = archived_completion_cutoff(manifest, dataset_key, now=now)
+            cutoff = max(observed_through, archive_cutoff) if archive_cutoff else observed_through
+            for bar in normalized:
+                confirm_archived_bar(bar, timeframe=timeframe, cutoff=cutoff)
         if include_regime_metadata:
             # Disabled indicators do not import/build calendars or rescan rows.
             # This uses the same checksum-verified cache, not another acquisition.
