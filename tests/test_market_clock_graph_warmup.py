@@ -105,6 +105,30 @@ def output(rows):
     return {"data": {"featureRows": rows, "latest": rows[-1] if rows else None, "rows": len(rows)}, "artifacts": {"bars": rows}}
 
 
+def test_bbe66_paged_admission_compiles_once_per_machine(monkeypatch):
+    from ati_shared_sdk.common.historical_runtime import stateful_warmup
+    from ati_shared_sdk.common.strategy_semantics import state_machine
+    from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import computation_plan_scope
+
+    original = state_machine.compile_state_machine_config
+    graph = StrategyStudioWorkflowDefinition.model_validate(migrated(66))
+    compiled = []
+
+    def compile_program(config, **kwargs):
+        compiled.append(config)
+        return original(config, **kwargs)
+
+    monkeypatch.setattr(state_machine, "compile_state_machine_config", compile_program)
+    monkeypatch.setattr(stateful_warmup, "compile_state_machine_config", compile_program)
+    data = bars()
+    with computation_plan_scope():
+        assert supports_paged_state_machine_warmup(graph, boundary_node_id="features", rows=data)
+    assert len(compiled) <= 2 * sum(node.type == "feature.state_machine" for node in graph.nodes)
+    assert not supports_paged_state_machine_warmup(
+        graph, boundary_node_id="features", rows=[*data[:-1], {**data[-1], "symbol": "MES"}],
+    )
+
+
 async def run(engine, graph, rows, checkpoints=None, previous=None):
     result = await engine.run(graph, precomputed_node_outputs={"features": output(rows)},
         variables={"__statefulIncrementalReplay__": True, "stateMachineCheckpoints": checkpoints or {},

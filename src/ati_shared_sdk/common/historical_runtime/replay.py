@@ -964,14 +964,17 @@ async def replay_history_batch(
     workflow_config = getattr(workflow, "workflow_config", None)
     stateful_bar_evaluation = source_execution is None and getattr(workflow_config, "evaluation_mode", None) == "stateful_bar"
     if stateful_bar_evaluation:
-        session.stateful_workflow = await self._prepare_stateful_workflow_replay(
-            workflow,
-            bars,
-            request,
-            market_data,
-            previous=session.stateful_workflow,
-            computation_replay_states=getattr(state, "stateful_computation_replay_states", None),
-        )
+        preparation_progress = getattr(self, "_stateful_preparation_progress", None)
+        phase = preparation_progress(run_id) if callable(preparation_progress) else contextlib.nullcontext()
+        async with phase:
+            session.stateful_workflow = await self._prepare_stateful_workflow_replay(
+                workflow,
+                bars,
+                request,
+                market_data,
+                previous=session.stateful_workflow,
+                computation_replay_states=getattr(state, "stateful_computation_replay_states", None),
+            )
         if session.execution_feedback is not None and session.stateful_workflow is None:
             raise ValueError("execution_feedback_adapter_context_missing")
         if session.stateful_workflow is not None:

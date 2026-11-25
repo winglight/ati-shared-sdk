@@ -370,6 +370,7 @@ def _can_page_boundary(nodes, incoming, eligible, output):
            for key in eligible):
         return False
     from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import compile_runtime_state_machine_program
+    partition_fields = {}
     for key in eligible:
         if nodes[key].type != "feature.state_machine":
             continue
@@ -379,6 +380,7 @@ def _can_page_boundary(nodes, incoming, eligible, output):
             return False  # Preserve the ordinary kernel's error reporting.
         if program.requires_unbounded_history or program.windows.requires_full_history:
             return False
+        partition_fields[key] = program.partition_by
     partitions, last = {}, None
     has_transforms = any(nodes[key].type == "feature.computation_transform" for key in eligible)
     transform_partition = None
@@ -394,10 +396,7 @@ def _can_page_boundary(nodes, incoming, eligible, output):
             if not current_partition[0] or (transform_partition is not None and current_partition != transform_partition):
                 return False
             transform_partition = current_partition
-        for key in eligible:
-            if nodes[key].type != "feature.state_machine":
-                continue
-            fields = compile_state_machine_config(nodes[key].config).partition_by
+        for key, fields in partition_fields.items():
             if any(field not in row for field in fields):
                 return False
             partition = tuple(row[field] for field in fields)
