@@ -3953,6 +3953,22 @@ class StrategyStudioWorkflowEngine:
                     required_history,
                 )
             if runtime_mode == "backtest":
+                for row in normalized_bars:
+                    # Arrow can materialize an absent historical flag as null
+                    # when another source partition supplies the column. Let
+                    # the bar output apply its existing historical default.
+                    unconfirmed = False
+                    for name in ("is_closed", "isClosed", "closed"):
+                        if name not in row:
+                            continue
+                        if row[name] is None:
+                            del row[name]
+                        elif row[name] is not True:
+                            unconfirmed = True
+                    if unconfirmed:
+                        # The legacy indicator frame sets its own is_closed.
+                        # Preserve the explicit source rejection through it.
+                        row["isClosed"] = False
                 return {
                     "symbol": symbol,
                     "timeframe": timeframe,

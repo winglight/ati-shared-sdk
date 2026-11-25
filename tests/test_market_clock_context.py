@@ -97,3 +97,52 @@ def test_explicit_null_and_global_store_shadow_rejected():
         compile_state_machine_config(config(marketClockContext=None))
     with pytest.raises(ValueError, match='reserved'):
         compile_state_machine_config(config(stores={'marketBarEndEpoch':{'type':'level_set','maxItems':2}}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_type", ["source.market_bars", "input.market_bars"])
+@pytest.mark.parametrize("completion", [
+    {"isClosed": None},
+    {"isClosed": None, "is_closed": True},
+    {"closed": None},
+    {"isClosed": False},
+    {"is_closed": False},
+    {"isClosed": True, "closed": False},
+])
+async def test_market_clock_consumes_historical_rows_across_optional_flag_boundary(source_type, completion):
+    from ati_shared_sdk.common.workflow_runtime.schemas import StrategyStudioWorkflowDefinition
+    from ati_shared_sdk.common.workflow_runtime.workflow_engine import StrategyStudioWorkflowEngine
+
+    workflow = StrategyStudioWorkflowDefinition.model_validate({
+        "workflowId": "historical-clock", "name": "Historical clock",
+        "nodes": [
+            {"nodeId": "source", "type": source_type, "title": "Bars",
+             "config": {"symbol": "MNQ", "timeframe": "5m"}},
+            {"nodeId": "features", "type": "feature.indicator_pack", "title": "Features", "config": {}},
+            {"nodeId": "clock", "type": "feature.state_machine", "title": "Clock", "config": config()},
+        ],
+        "edges": [
+            {"fromNodeId": "source", "toNodeId": "features", "toInputKey": "bars", "fromPath": "$"},
+            {"fromNodeId": "features", "toNodeId": "clock", "toInputKey": "features", "fromPath": "$"},
+        ],
+        "outputNodeId": "clock",
+    })
+    first = row("2026-08-31T23:55:00Z", end="2026-09-01T00:00:00Z")
+    second = row("2026-09-01T00:00:00Z")
+    second.pop("is_closed")
+    second.update(completion, end=None, availableAt=None)
+    bars = [first, second]
+    saved = deepcopy(bars)
+    run = await StrategyStudioWorkflowEngine().run(
+        workflow, inputs={"source": {"bars": bars}}, variables={"runtimeMode": "backtest"},
+        validate_workflow=False, emit_events=False,
+    )
+    assert bars == saved
+    if False in completion.values():
+        assert run.status == "failed"
+        assert run.error == "market_clock_closed_bar_required"
+    else:
+        assert run.status == "completed", run.error
+        assert [item["marketBarCloseTime"] for item in run.output["data"]["featureRows"]] == [
+            "20:00:00", "20:05:00",
+        ]
