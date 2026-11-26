@@ -25,26 +25,32 @@ def workflow():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('field_mode, archive_end, expected', [
-    ('null', True, True), ('missing', True, True), ('true', False, True),
-    ('false', True, False), ('conflict', True, False), ('null', False, False),
-    ('bad_end', True, False),
+@pytest.mark.parametrize('field_mode, archive_evidence, following_bar, expected', [
+    ('null', 'coverage', False, True), ('missing', 'coverage', False, True), ('true', None, False, True),
+    ('false', 'coverage', False, False), ('conflict', 'coverage', False, False), ('null', None, False, False),
+    ('bad_end', 'coverage', False, False),
+    ('missing', None, True, True), ('null', None, True, True),
+    ('false', None, True, False), ('conflict', None, True, False),
+    ('bad_end', None, True, False), ('bad_boundary', None, True, False), ('bad_label', None, True, False),
+    ('missing', 'selection', False, True), ('false', 'selection', False, False),
 ])
-async def test_archived_arrow_bar_reaches_the_position_machine(field_mode, archive_end, expected):
+async def test_archived_arrow_bar_reaches_the_position_machine(field_mode, archive_evidence, following_bar, expected):
     import hashlib
     import json
     import pyarrow as pa
     from ati_shared_sdk.common.market_data.observed_coverage import ObservedCoverageAccumulator
     from ati_shared_sdk.common.market_data.preparation import HistoricalMarketDataPipeline
+    from ati_shared_sdk.common.market_data.query_client import StudioMarketDataQueryClient
     from ati_shared_sdk.common.market_data.read_semantics import BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
-    from ati_shared_sdk.common.market_data.references import StudioMarketDataReferenceReader, encode_reference_locator
+    from ati_shared_sdk.common.market_data.references import StudioMarketDataReferenceReader, decode_reference_locator, encode_reference_locator
 
     w = workflow()
     boundary = datetime(2026, 9, 1, tzinfo=UTC)
     step = timedelta(minutes=5)
     prior, close = boundary - step, boundary + step
+    timestamps = (prior, boundary, close) if following_bar else (prior, boundary)
     records = [dict(symbol='MNQ', timeframe='5m', timestamp=stamp, open=101., high=102., low=99., close=100., volume=1.)
-               for stamp in (prior, boundary)]
+               for stamp in timestamps]
     records[0].update(end=boundary, availableAt=boundary, isClosed=True)
     if field_mode == 'true':
         records[1]['isClosed'] = True
@@ -55,6 +61,12 @@ async def test_archived_arrow_bar_reaches_the_position_machine(field_mode, archi
         records[1].update(isClosed=True, closed=False)
     elif field_mode == 'bad_end':
         records[1]['end'] = close + step
+    elif field_mode == 'bad_boundary':
+        records[0]['aggregationBoundary'] = None
+        records[1]['aggregationBoundary'] = close + step
+    elif field_mode == 'bad_label':
+        records[0]['barTimeSemantics'] = None
+        records[1]['barTimeSemantics'] = 'trade_date_label'
 
     table = pa.Table.from_pylist(records)
     if field_mode == 'missing':
@@ -68,21 +80,44 @@ async def test_archived_arrow_bar_reaches_the_position_machine(field_mode, archi
     checksum = hashlib.sha256(payload).hexdigest()
     coverage = ObservedCoverageAccumulator(symbol='MNQ', timeframe='5m', start=prior, end=close)
     coverage.add_timestamps([prior, boundary])
+    source_end = close if following_bar else close - timedelta(microseconds=1)
     manifest = {'readSemanticsVersion': BAR_READ_SEMANTICS_VERSION, 'referencePreparationComplete': True,
-                'endExclusive': False, 'datasetEndTimes': {'MNQ|5m': (close - timedelta(microseconds=1)).isoformat()},
-                'references': [{'datasetKey': 'MNQ|5m', 'checksum': checksum, 'rowCount': 2,
+                'endExclusive': False, 'datasetEndTimes': {'MNQ|5m': source_end.isoformat()},
+                'references': [{'datasetKey': 'MNQ|5m', 'checksum': checksum, 'rowCount': len(records),
                     'redisKey': 'cloud:studio-md:query:payload:' + checksum,
-                    'metadata': {'readSemanticsVersion': BAR_READ_SEMANTICS_VERSION}}]}
-    if archive_end:
+                    'metadata': {'readSemanticsVersion': BAR_READ_SEMANTICS_VERSION,
+                                 'chunkStartTime': prior.isoformat(), 'chunkEndTime': timestamps[-1].isoformat()}}]}
+    if archive_evidence == 'coverage':
         manifest['nativeObservedBarCoverage'] = [coverage.finalize()]
     redis = SimpleNamespace(mget=AsyncMock(return_value=[payload]),
                             pipeline=MagicMock(return_value=SimpleNamespace(expire=MagicMock(), execute=AsyncMock())))
     reader = StudioMarketDataReferenceReader(SimpleNamespace(get_client=AsyncMock(return_value=redis)))
-    pipeline = HistoricalMarketDataPipeline(query_client=None, cache_reader=reader)
+    client = None
+    if archive_evidence == 'selection':
+        client = StudioMarketDataQueryClient(service_secret='fixture')
+        client._request = AsyncMock(side_effect=[
+            {'sessionId': 'fixture', 'cursor': 'first', 'readSemanticsVersion': BAR_READ_SEMANTICS_VERSION},
+            {**manifest['references'][0], 'chunkId': 'first', 'done': True},
+            {},
+            {},
+        ])
+    pipeline = HistoricalMarketDataPipeline(query_client=client, cache_reader=reader)
     request = SimpleNamespace(workflow_snapshot=w, market_data_snapshot_locator=encode_reference_locator(manifest),
                               symbols=['MNQ'], timeframe='5m')
+    if client is not None:
+        request.start_time, request.end_time = prior, source_end
+        request.execution = SimpleNamespace()
+        request.market_data_snapshot_locator = None
+        locator = await pipeline.prepare(request, [('MNQ', '5m')], require_complete_coverage=False)
+        prepared = decode_reference_locator(locator)
+        selected = datetime.fromisoformat(prepared['referenceSelectionStartedAtByDataset']['MNQ|5m'])
+        assert close <= selected
     rows = await pipeline.fetch_bars(request, 'MNQ', '5m', start=prior, end=boundary)
+    assert [row['timestamp'] for row in rows] == [prior, boundary]
     bar = rows[-1]
+    if following_bar:
+        full_rows = await pipeline.fetch_bars(request, 'MNQ', '5m', start=prior, end=close)
+        assert bar == full_rows[1]
     snapshot = ExecutionPositionContextSnapshot.from_owner(workflow_hash=execution_feedback_workflow_hash(w),
         symbol='MNQ', timeframe='5m', bar=bar, position=SimpleNamespace(quantity=1., side='LONG'),
         pending_entry=None, pending_exit=None)

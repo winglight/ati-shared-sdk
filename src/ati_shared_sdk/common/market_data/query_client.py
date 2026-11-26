@@ -982,6 +982,7 @@ class StudioMarketDataQueryClient:
         pin_source_identity: bool = False,
         end_exclusive: bool = False,
         include_regime_source: bool = False,
+        record_selection_time: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
@@ -1000,6 +1001,7 @@ class StudioMarketDataQueryClient:
             pin_source_identity=pin_source_identity, include_context_source=pin_source_identity,
             end_exclusive=end_exclusive, source_bindings=source_bindings,
             include_regime_source=include_regime_source,
+            record_selection_time=record_selection_time,
             **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
             daily_clock_owner_ref=daily_clock_owner_ref,
             historical_bar_model=historical_bar_model,
@@ -1026,6 +1028,7 @@ class StudioMarketDataQueryClient:
         include_context_source: bool = False,
         include_observed_revision: bool = False,
         include_regime_source: bool = False,
+        record_selection_time: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
@@ -1081,7 +1084,7 @@ class StudioMarketDataQueryClient:
             payload["requiredCoverageEndTime"] = _utc(required_coverage_end).isoformat()
         # Persist the start of reference selection. Collection completion alone
         # cannot establish that a bar was closed when an earlier page was read.
-        selection_started_at = datetime.now(UTC).isoformat() if include_regime_source else None
+        selection_started_at = datetime.now(UTC).isoformat() if include_regime_source or record_selection_time else None
         if model.get("sourceEvidenceId", "").startswith("hbe-"):
             from ati_shared_sdk.common.market_data.historical_bar_model import validate_historical_model_window
             if historical_evidence_authority is None or resolved_evidence is None:

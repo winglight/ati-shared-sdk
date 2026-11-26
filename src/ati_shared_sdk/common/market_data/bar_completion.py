@@ -20,7 +20,8 @@ def archived_completion_cutoff(manifest: Mapping, dataset_key: str, *, now: date
         return None
     try:
         bound = instant(manifest["datasetEndTimes"][dataset_key])
-        if manifest.get("endExclusive") is False:
+        exclusive_end = (manifest.get("datasetEndExclusive") or {}).get(dataset_key, manifest.get("endExclusive"))
+        if exclusive_end is False:
             bound += timedelta(microseconds=1)
         selection = (manifest.get("referenceSelectionStartedAtByDataset") or {}).get(dataset_key)
         if selection is not None:
@@ -49,11 +50,11 @@ def confirm_archived_bar(row: dict, *, timeframe: str, cutoff: datetime | None) 
         stamp = row["timestamp"]
         if not isinstance(stamp, datetime) or stamp.utcoffset() != timedelta(0) or stamp.timestamp() % seconds:
             return
-        if any(row[key] not in {"start", "bar_start"} for key in ("timestampRole", "timestampLabel", "clockLabel")
+        if any(row[key] not in {"start", "bar_start"} for key in ("timestampRole", "timestampLabel", "clockLabel", "barTimeSemantics")
                if row.get(key) is not None):
             return
         close = stamp + timedelta(seconds=seconds)
-        for key in ("end", "availableAt", "available_at", "revisionAvailableAt", "revision_available_at"):
+        for key in ("end", "aggregationBoundary", "availableAt", "available_at", "revisionAvailableAt", "revision_available_at"):
             value = row.get(key)
             if value is not None and instant(value) != close:
                 return

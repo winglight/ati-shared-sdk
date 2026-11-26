@@ -689,6 +689,11 @@ class StudioMarketDataReferenceReader:
                     break
         await _renew_payload_keys(client, keys, self._ttl_seconds)
         start_utc, end_utc = _utc(start), _utc(end)
+        check_closure = (confirm_historical_closure and daily_owner is None and not model_attestations
+                         and required_read_semantics_version == BAR_READ_SEMANTICS_VERSION
+                         and manifest.get("referencePreparationComplete") is True)
+        now = datetime.now(UTC) if check_closure else None
+        observed_through = None
         normalized: list[dict[str, Any]] = []
         for bar in bars:
             timestamp = bar.get("timestamp")
@@ -697,6 +702,11 @@ class StudioMarketDataReferenceReader:
             if not isinstance(timestamp, datetime):
                 continue
             timestamp = _utc(timestamp)
+            # A later label in a checksum-verified payload is closure evidence
+            # even when this replay page ends before it. Keep it out of the
+            # returned rows and ignore labels beyond the current wall clock.
+            if now is not None and timestamp <= now:
+                observed_through = max(observed_through or timestamp, timestamp)
             if start_utc <= timestamp <= end_utc:
                 bar["symbol"] = str(bar.get("symbol") or symbol).upper()
                 # Backtest and simulation engines operate on datetime values.
@@ -706,14 +716,10 @@ class StudioMarketDataReferenceReader:
                 bar["time"] = timestamp
                 normalized.append(bar)
         normalized.sort(key=lambda item: item["timestamp"])
-        if (confirm_historical_closure and normalized and daily_owner is None and not model_attestations
-                and required_read_semantics_version == BAR_READ_SEMANTICS_VERSION
-                and manifest.get("referencePreparationComplete") is True):
+        if now is not None and normalized:
             from .bar_completion import archived_completion_cutoff, confirm_archived_bar
-            now = datetime.now(UTC)
-            observed_through = min(now, normalized[-1]["timestamp"])
             archive_cutoff = archived_completion_cutoff(manifest, dataset_key, now=now)
-            cutoff = max(observed_through, archive_cutoff) if archive_cutoff else observed_through
+            cutoff = max((stamp for stamp in (observed_through, archive_cutoff) if stamp is not None), default=None)
             for bar in normalized:
                 confirm_archived_bar(bar, timeframe=timeframe, cutoff=cutoff)
         if include_regime_metadata:

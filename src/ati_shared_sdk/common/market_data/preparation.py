@@ -662,7 +662,9 @@ class HistoricalMarketDataPipeline:
             normalized_requirements[key] = normalized_requirements.get(key, HistoryRequirement()).union(
                 requirement
             )
-        include_regime_source = _workflow_uses_regime_metadata(getattr(request, "workflow_snapshot", None))
+        workflow = getattr(request, "workflow_snapshot", None)
+        include_regime_source = _workflow_uses_regime_metadata(workflow)
+        record_selection_time = _workflow_uses_position_context(workflow)
         microstructure_adapter = getattr(request, "microstructure_adapter", None)
         if microstructure_adapter is not None:
             from ati_shared_sdk.common.market_data.read_semantics import microstructure_projection
@@ -716,6 +718,7 @@ class HistoricalMarketDataPipeline:
             tuple(sorted(normalized_requirements.items())),
             adjustment_view or "qfq_split",
             include_regime_source,
+            record_selection_time,
             *((json.dumps(microstructure_adapter, sort_keys=True),) if microstructure_adapter is not None else ()),
             research_data_window,
             json.dumps(source_bindings, sort_keys=True), pinned_read,
@@ -753,6 +756,7 @@ class HistoricalMarketDataPipeline:
                         context_rows=context_rows, context_requirements=context_requirements,
                         context_evaluation=context_evaluation, context_read_windows=context_read_windows,
                         include_regime_source=include_regime_source,
+                        record_selection_time=record_selection_time,
                         **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                         **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                         input_session_contract=input_session_contract,
@@ -937,6 +941,7 @@ class HistoricalMarketDataPipeline:
         context_evaluation: str | None = None,
         context_read_windows: Mapping[str, Mapping[str, str]] | None = None,
         include_regime_source: bool = False,
+        record_selection_time: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
         allow_leading_warmup: bool = False,
@@ -985,6 +990,7 @@ class HistoricalMarketDataPipeline:
                 adjustment_view=adjustment_view,
                 research_data_window=research_data_window,
                 **({"include_regime_source": True} if include_regime_source else {}),
+                **({"record_selection_time": True} if record_selection_time else {}),
                 **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                 **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                 **_historical_read_options(historical_bar_model, resolved_evidence),
@@ -1288,6 +1294,7 @@ class HistoricalMarketDataPipeline:
         dataset_end_exclusive: Mapping[tuple[str, str], bool] | None = None,
         source_bindings: Mapping[str, Mapping[str, str]] | None = None,
         include_regime_source: bool = False,
+        record_selection_time: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
@@ -1325,6 +1332,7 @@ class HistoricalMarketDataPipeline:
                 **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                 **({"end_exclusive": True} if any(end_flags.values()) else {}),
                 **({"include_regime_source": True} if include_regime_source else {}),
+                **({"record_selection_time": True} if record_selection_time else {}),
                 **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                 **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
             )
@@ -1357,6 +1365,7 @@ class HistoricalMarketDataPipeline:
                     **({"historical_evidence_authority": historical_evidence_authority} if historical_evidence_authority is not None else {}),
                     **({"end_exclusive": True} if end_flags[dataset] else {}),
                     **({"include_regime_source": True} if include_regime_source else {}),
+                    **({"record_selection_time": True} if record_selection_time else {}),
                 **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
                 **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                 )
@@ -1457,10 +1466,7 @@ class HistoricalMarketDataPipeline:
         confirm_historical_closure = (
             bool(getattr(request, "symbols", ()))
             and _dataset_key(symbol, timeframe) == _dataset_key(request.symbols[0], request.timeframe)
-            and any(
-                node.enabled and node.type == "feature.state_machine" and node.config.get("executionPositionContext") is not None
-                for node in getattr(workflow, "nodes", ()) or ()
-            )
+            and _workflow_uses_position_context(workflow)
         )
         if confirm_historical_closure and required_read_semantics_version is None:
             required_read_semantics_version = BAR_READ_SEMANTICS_VERSION
@@ -1573,6 +1579,13 @@ class HistoricalMarketDataPipeline:
             "Workflow market-data snapshot is insufficient after dynamic history expansion: "
             f"{detail}"
         )
+
+
+def _workflow_uses_position_context(workflow: Any) -> bool:
+    return any(
+        node.enabled and node.type == "feature.state_machine" and node.config.get("executionPositionContext") is not None
+        for node in getattr(workflow, "nodes", ()) or ()
+    )
 
 
 def _workflow_uses_regime_metadata(workflow: Any) -> bool:
