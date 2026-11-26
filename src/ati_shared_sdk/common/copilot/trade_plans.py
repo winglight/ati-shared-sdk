@@ -1,6 +1,6 @@
 """Grounded conditional plans compiled into the existing native workflow/EE."""
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import math
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,6 +11,33 @@ from .contracts import CopilotError
 MINIMUM_RECOMMENDATION_REWARD_RISK = Decimal('2')
 MAX_IMMEDIATE_CAPTURE_PRICE_AGE = Decimal('30')
 CONDITIONAL_TRIGGERS = frozenset({"close_break", "close_break_retest"})
+
+
+def meets_reward_risk(side, entry, stop, targets, minimum):
+    """Check the nearest target at the worst permitted entry price."""
+    direction = 1 if side == 'buy' else -1
+    entry, stop = numeric(str(entry)), numeric(str(stop))
+    risk = direction * (entry - stop)
+    return risk > 0 and all(direction * (numeric(str(target)) - entry) >= risk * minimum for target in targets)
+
+
+def conditional_entry_boundary(side, trigger, stop, targets, tick, minimum):
+    """Return the widest tick-aligned entry boundary meeting the gross floor."""
+    if tick is None:
+        return None
+    trigger, stop, tick = numeric(str(trigger)), numeric(str(stop)), numeric(tick)
+    if tick <= 0 or not minimum.is_finite() or minimum <= 0:
+        return None
+    buy = side == 'buy'
+    target = (min if buy else max)(numeric(str(value)) for value in targets)
+    rounding = ROUND_FLOOR if buy else ROUND_CEILING
+    ticks = ((target + minimum * stop) / ((1 + minimum) * tick)).to_integral_value(rounding=rounding)
+    boundary = ticks * tick
+    if (boundary > trigger if buy else 0 < boundary < trigger) and meets_reward_risk(
+        side, boundary, stop, [target], minimum,
+    ):
+        return boundary
+    return None
 
 
 def quality_hold_answer(user_text):
