@@ -58,8 +58,10 @@ checks pin source close, fixed-session clock selection and deadline-open pricing
 before comparing the remaining original AST. Mutation tests reject extra schema
 fields, loosened definitions/defaults and widened session conditions.
 
-Unproved equal-distance OHLC dual-hit ordering and newly marketable close-order
-queue cases fail closed. The separate prepared cash-only report interface still
+An updated stop or target that is marketable on the close fills at that close
+when the source submits no competing reversal. Unproved equal-distance OHLC
+dual-hit ordering and same-close exit/reversal queue cases fail closed.
+The separate prepared cash-only report interface still
 requires flat positions and is not advertised as supporting this source.
 
 Tests use synthetic bars and deterministic reference formulas. No 2026 holdout,

@@ -1269,9 +1269,10 @@ async def replay_history_batch(
             raw_signal = self._step_signal_provider(dict(source_bar),
                 self._step_snapshot(bar, position, cash, point_value, session, pending_order))
         source_projected = None
+        source_close_exit = None
         if source_execution is not None:
-            raw_signal, source_projected = source_execution.evaluate_close(
-                position, None, bar, self._bar_close_timestamp(bar, request.timeframe))
+            raw_signal, source_projected, source_close_exit = source_execution.evaluate_close(
+                position, bar, self._bar_close_timestamp(bar, request.timeframe))
         source_signal_identity = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
                                   if source_execution is not None and raw_signal is not None else None)
         raw_signal = bind_daily_signal(raw_signal, bar)
@@ -1420,6 +1421,11 @@ async def replay_history_batch(
                 market_close_rule=market_close_rule, risk_spec=risk_spec,
                 order_spec=order_spec, observer=observer, current_time=current_time,
             )
+        elif source_close_exit is not None and position is not None:
+            position, cash = self._close_position(state=state, position=position, bar=bar,
+                price=float(bar['close']), cash=cash, point_value=point_value,
+                reason=source_close_exit, ee_rule_id='source-pine-atr-bracket',
+                exit_time=self._bar_close_timestamp(bar, request.timeframe))
         elif signal is not None and position is not None:
             # The source submits an opposite qty=1 entry: close the old lot,
             # then open one unit at the same closing tick, without recalculation.

@@ -64,7 +64,7 @@ def test_no_post_fill_protection_and_no_wrong_side_transfer():
 @pytest.mark.parametrize('scored',[False,True])
 @pytest.mark.parametrize('frozen,early_start',[(False,False),(False,True),(True,False),(True,True),(False,'later')])
 @pytest.mark.parametrize('split',[False,True])
-def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored, native_execution=None):
+def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored, native_execution=None, close_bracket=False):
     # Cash prepared ingress is only a synthetic fixture. Futures binding is
     # installed at the actual native replay call; no production receipt claim.
     from test_prepared_historical_replay import fixture, run
@@ -73,7 +73,7 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
     c=native_execution.sourceExecutionContract if native_execution else contract()
     b=native_execution.sourceExecutionHistoryBinding if native_execution else binding(c)
     args=fixture();states=[];trades=[]
-    prices=[100+i*.1 for i in range(25)]+[100,104,104.1]
+    prices=[100+i*.1 for i in range(25)]+[100,104,155 if close_bracket else 104.1]
     rows=[bar(i,open=p,high=p+10,low=p-10,close=p,volume=100.,is_closed=True,symbol='MNQ',timeframe='5m') for i,p in enumerate(prices)]
     async def capture(owner,run_id,workflow,market,ee,**kwargs):
         owner.request.symbols=['MNQ'];owner.request.start_time=(ORIGIN-timedelta(hours=12) if early_start is True else ORIGIN+timedelta(minutes=30) if early_start=='later' else ORIGIN);owner.request.end_time=rows[-1]['timestamp']+timedelta(minutes=5)
@@ -114,9 +114,17 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
             state=await replay.replay_history_batch(owner,run_id,workflow,right,ee,state,**kwargs)
         else:
             state=await replay.replay_history_batch(owner,run_id,workflow,market,ee,**kwargs)
-        assert state.source_execution.accounting['cash']==9990.5
+        assert state.source_execution.accounting['cash']==(10092. if close_bracket else 9990.5)
         states.append(state);trades.extend(owner._state(run_id).trades);return state
     monkeypatch.setattr(prepared,'replay_history_batch',capture)
+    if close_bracket:
+        run(args)
+        assert states[0].position is None and states[0].source_execution.bracket is None
+        assert [(trade.exit_price, trade.exit_reason, trade.pnl) for trade in trades] == [
+            (104, 'source_reverse', -9), (155, 'source_target', 101),
+        ]
+        assert trades[-1].exit_time == rows[-1]['timestamp'] + timedelta(minutes=5)
+        return
     with pytest.raises(ValueError,match='source_execution_conflicting_policy' if frozen else 'daily_report_position_not_flat'):
         run(args)
     if frozen:
@@ -154,9 +162,9 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
 @pytest.mark.parametrize('side',['LONG','SHORT'])
 def test_current_atr_replaces_both_sides_wider_and_narrower(side):
     s=ready();p=position(side)
-    _,first=s.evaluate_close(p,None,bar(14),bar(15)['timestamp'])
-    _,wide=s.evaluate_close(p,None,bar(15,high=110.,low=90.),bar(16)['timestamp'])
-    _,tight=s.evaluate_close(p,None,bar(16,high=100.1,low=99.9),bar(17)['timestamp'])
+    _,first,_=s.evaluate_close(p,bar(14),bar(15)['timestamp'])
+    _,wide,_=s.evaluate_close(p,bar(15,high=110.,low=90.),bar(16)['timestamp'])
+    _,tight,_=s.evaluate_close(p,bar(16,high=100.1,low=99.9),bar(17)['timestamp'])
     assert abs(wide.stop_price-100)>abs(first.stop_price-100)
     assert abs(wide.target_price-100)>abs(first.target_price-100)
     assert abs(tight.stop_price-100)<abs(wide.stop_price-100)
@@ -165,10 +173,27 @@ def test_current_atr_replaces_both_sides_wider_and_narrower(side):
     assert s.bracket==tight
 
 
+@pytest.mark.parametrize(('side', 'close', 'reason'), [
+    ('LONG', 120., 'source_target'), ('LONG', 80., 'source_stop'),
+    ('SHORT', 120., 'source_stop'), ('SHORT', 80., 'source_target'),
+])
+def test_lone_marketable_bracket_fills_on_close(side, close, reason):
+    s = ready()
+    current = bar(14, high=max(101., close), low=min(99., close), close=close)
+    assert s.evaluate_close(position(side), current, bar(15)['timestamp']) == (None, None, reason)
+
+
 def test_unproved_marketable_close_queue_is_not_guessed():
-    s=ready()
-    with pytest.raises(ValueError,match='marketable_close_queue'):
-        s.evaluate_close(position(),None,bar(14,open=100.,high=120.,close=120.),bar(15)['timestamp'])
+    s = ready()
+    s.signals = SimpleNamespace(update=lambda *args: SimpleNamespace(long_signal=False, short_signal=True))
+    with pytest.raises(ValueError, match='marketable_close_queue'):
+        s.evaluate_close(position(), bar(14, high=120., close=120.), bar(15)['timestamp'])
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_marketable_close_exit_runs_through_the_native_replay(monkeypatch, split):
+    test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(
+        monkeypatch, split, False, False, False, close_bracket=True)
 
 
 def test_history_prefix_is_not_replaced_by_score_window():

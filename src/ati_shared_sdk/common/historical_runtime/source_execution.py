@@ -220,17 +220,11 @@ class SourceExecutionState:
         # a completed-bar accounting label, never a claimed exchange tick.
         return (target if take_profit else stop), ('source_target' if take_profit else 'source_stop'), None
 
-    def evaluate_close(self, position, raw_signal, bar, closed):
+    def evaluate_close(self, position, bar, closed):
         atr = self.atr.update(bar['timestamp'], bar['high'], bar['low'], bar['close'])
         projected = project_atr_bracket(self.contract, side=position.side.lower() if position else None,
             average_price=position.entry_price if position else None, atr=atr,
             position_id=position_id(position), evaluated_at=closed)
-        if projected is not None:
-            # No proved precedence between a newly marketable close-tick exit
-            # and the source's entry/reversal queue. Do not guess a fill.
-            close = float(bar['close'])
-            if not min(projected.stop_price, projected.target_price) < close < max(projected.stop_price, projected.target_price):
-                raise ValueError('source_execution_marketable_close_queue_unproven')
         observation = self.signals.update(bar['timestamp'], bar['close'])
         desired = 'LONG' if observation.long_signal else 'SHORT' if observation.short_signal else None
         signal = None
@@ -241,7 +235,18 @@ class SourceExecutionState:
                 'producerNodeId':'source-pine-ema-reclaim',
                 'metadata':{'sourceExecutionContractHash':self.contract.contract_hash,
                             'sourceExecutionHistoryBindingHash':self.binding.binding_hash}}
-        return signal, projected
+        if projected is not None:
+            close = float(bar['close'])
+            long = position.side == 'LONG'
+            stop_hit = close <= projected.stop_price if long else close >= projected.stop_price
+            target_hit = close >= projected.target_price if long else close <= projected.target_price
+            if stop_hit or target_hit:
+                # process_orders_on_close admits a lone eligible price order at
+                # the close. A competing reversal has no proven queue priority.
+                if signal is not None:
+                    raise ValueError('source_execution_marketable_close_queue_unproven')
+                return None, None, 'source_stop' if stop_hit else 'source_target'
+        return signal, projected, None
 
     def after_close(self, position, projected):
         self.revision += 1
