@@ -4672,9 +4672,19 @@ class StrategyStudioWorkflowEngine:
                     last_time = replay_state.get("last_time")
                     carried = rows[:raw_context_rows]
                     prior = replay_state.get("previous_source_rows", [])
-                    if carried and (len(carried) > len(prior) or
-                                    carried != prior[-len(carried):]):
-                        raise ValueError("computation_replay_context_mismatch")
+                    if carried:
+                        # An upstream node can retain a longer suffix than this
+                        # transform needs. Verify the overlapping rows and drop
+                        # the unused prefix before handing it to the executor.
+                        overlap = min(len(carried), len(prior))
+                        if not overlap or carried[-overlap:] != prior[-overlap:]:
+                            raise ValueError("computation_replay_context_mismatch")
+                        if len(carried) > overlap:
+                            times = [replay_timestamp(row) for row in carried]
+                            if any(left >= right for left, right in zip(times, times[1:])):
+                                raise ValueError("computation_replay_source_order_invalid")
+                            rows = rows[len(carried) - overlap:]
+                            raw_context_rows = overlap
                     if last_time is not None and any(replay_timestamp(row) <= last_time
                                                      for row in rows[raw_context_rows:]):
                         raise ValueError("computation_replay_unmarked_duplicate")

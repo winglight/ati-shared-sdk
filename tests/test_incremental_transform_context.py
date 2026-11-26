@@ -113,6 +113,30 @@ async def test_context_only_is_exact_noop_and_keeps_previous_output():
 
 
 @pytest.mark.asyncio
+async def test_transform_accepts_upstream_context_longer_than_its_checkpoint():
+    data, state = rows(40), {}
+    first = await transform(data[:30], state)
+    assert first.status == 'completed', first.error
+    saved = deepcopy(state)
+    context_only = await transform(data[25:30], state, context=5)
+    assert context_only.status == 'completed', context_only.error
+    assert context_only.output['data']['latest'] == first.output['data']['latest']
+    assert state == saved
+
+    changed = deepcopy(data[25:])
+    changed[4]['ci'] += 1
+    rejected = await transform(changed, state, context=5)
+    assert rejected.error == 'computation_replay_context_mismatch'
+    assert state == saved
+
+    resumed = await transform(data[25:], state, context=5)
+    assert resumed.status == 'completed', resumed.error
+    expected = await transform(data, {})
+    assert resumed.output['data']['featureRows'][-10:] == expected.output['data']['featureRows'][-10:]
+    assert state['debug-node']['count'] == len(data)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['unmarked', 'changed_context', 'out_of_order', 'bad_marker', 'plan_changed'])
 async def test_invalid_context_and_repeated_clock_fail_without_checkpoint_mutation(case):
     data, state = rows(4), {}
