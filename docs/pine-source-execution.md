@@ -67,4 +67,8 @@ requires flat positions and is not advertised as supporting this source.
 Tests use synthetic bars and deterministic reference formulas. No 2026 holdout,
 external strategy generation, research dispatch, trading or deployment is part
 of this code change. External TradingView order-trace comparison remains a
-separate validation step; unit tests are not a claim of bitwise engine parity.
+separate validation step. The independent v5 probe in
+`tests/fixtures/pine_close_queue_probe_v5.pine` exposes held direction, stop or
+target, equal or crossed trigger, and the presence or direction of the second
+entry. The test bar and the order IDs identify whether the competing orders
+settled on the same close. It uses only closed historical bars.

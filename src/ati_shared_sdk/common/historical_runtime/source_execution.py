@@ -18,6 +18,16 @@ from ati_shared_sdk.common.source_execution_contract import (
 )
 
 
+class SourceCloseOrderPriorityUnproven(ValueError):
+    """A new protection order and an opposite entry both qualified at the close."""
+
+    def __init__(self, *, position_side: str, protective_order: str, at_trigger: bool):
+        super().__init__('source_execution_marketable_close_queue_unproven')
+        self.position_side = position_side
+        self.protective_order = protective_order
+        self.at_trigger = at_trigger
+
+
 def instant(value):
     value = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace('Z', '+00:00'))
     if value.tzinfo is None or value.utcoffset() is None:
@@ -244,7 +254,11 @@ class SourceExecutionState:
                 # process_orders_on_close admits a lone eligible price order at
                 # the close. A competing reversal has no proven queue priority.
                 if signal is not None:
-                    raise ValueError('source_execution_marketable_close_queue_unproven')
+                    raise SourceCloseOrderPriorityUnproven(
+                        position_side=position.side,
+                        protective_order='STOP' if stop_hit else 'TARGET',
+                        at_trigger=close == (projected.stop_price if stop_hit else projected.target_price),
+                    )
                 return None, None, 'source_stop' if stop_hit else 'source_target'
         return signal, projected, None
 

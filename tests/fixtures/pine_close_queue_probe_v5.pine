@@ -1,0 +1,44 @@
+//@version=5
+strategy("ATI close-order priority diagnostic", overlay=true, initial_capital=1000000,
+     default_qty_type=strategy.fixed, default_qty_value=1, pyramiding=0,
+     process_orders_on_close=true, calc_on_every_tick=true, calc_on_order_fills=false,
+     backtest_fill_limits_assumption=0, slippage=0,
+     commission_type=strategy.commission.cash_per_contract, commission_value=0.5)
+
+// Inspect a closed historical bar. No alerts or broker integration.
+bool heldLong = input.bool(true, "Initial position is long")
+bool stopCase = input.bool(true, "Test the stop")
+bool equalTrigger = input.bool(true, "Close equals the trigger")
+string entryCase = input.string("Opposite", "Entry signal at the test close",
+     options=["None", "Same side", "Opposite"])
+var int testBar = last_bar_index - 5
+string originalId = heldLong ? "Long" : "Short"
+
+if barstate.ishistory and bar_index == testBar - 2
+    strategy.entry(originalId, heldLong ? strategy.long : strategy.short, qty=1)
+
+if barstate.ishistory and bar_index == testBar - 1
+    float farAbove = close * 10
+    float farBelow = close * 0.1
+    strategy.exit("Protection", from_entry=originalId,
+         stop=heldLong ? farBelow : farAbove, limit=heldLong ? farAbove : farBelow)
+
+if barstate.ishistory and bar_index == testBar
+    // Match the source sequence: evaluate entry before replacing old protection.
+    bool wantsLong = entryCase == "Same side" ? heldLong : entryCase == "Opposite" and not heldLong
+    bool wantsShort = entryCase == "Same side" ? not heldLong : entryCase == "Opposite" and heldLong
+    if wantsLong and strategy.position_size <= 0
+        strategy.entry("Long", strategy.long, qty=1)
+    if wantsShort and strategy.position_size >= 0
+        strategy.entry("Short", strategy.short, qty=1)
+    float delta = equalTrigger ? 0 : syminfo.mintick
+    float stop = stopCase ? close + (heldLong ? delta : -delta) : close * (heldLong ? 0.1 : 10)
+    float target = stopCase ? close * (heldLong ? 10 : 0.1) : close + (heldLong ? -delta : delta)
+    strategy.exit("Protection", from_entry=originalId, stop=stop, limit=target)
+
+if barstate.ishistory and bar_index == testBar + 1
+    int closed = strategy.closedtrades - 1
+    bool closedOnTestBar = closed >= 0 and strategy.closedtrades.exit_bar_index(closed) == testBar
+    string closeId = closedOnTestBar ? strategy.closedtrades.exit_id(closed) : "No exit at the test close"
+    string newId = strategy.opentrades > 0 ? strategy.opentrades.entry_id(strategy.opentrades - 1) : "Flat"
+    label.new(bar_index, high, closeId + "\nPosition " + str.tostring(strategy.position_size) + "\nEntry " + newId)

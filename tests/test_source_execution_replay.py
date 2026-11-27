@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import pickle
 import pytest
 from ati_shared_sdk.common.source_execution_contract import SourceExecutionContract, SourceExecutionHistoryBinding
-from ati_shared_sdk.common.historical_runtime.source_execution import SourceExecutionState, position_id
+from ati_shared_sdk.common.historical_runtime.source_execution import (
+    SourceCloseOrderPriorityUnproven, SourceExecutionState, position_id,
+)
 from ati_shared_sdk.common.historical_runtime.models import HistoricalExecutionConfig
 from ati_shared_sdk.common.historical_runtime.state import _OpenPosition, _ReplaySession
 
@@ -183,11 +185,44 @@ def test_lone_marketable_bracket_fills_on_close(side, close, reason):
     assert s.evaluate_close(position(side), current, bar(15)['timestamp']) == (None, None, reason)
 
 
-def test_unproved_marketable_close_queue_is_not_guessed():
-    s = ready()
-    s.signals = SimpleNamespace(update=lambda *args: SimpleNamespace(long_signal=False, short_signal=True))
-    with pytest.raises(ValueError, match='marketable_close_queue'):
-        s.evaluate_close(position(), bar(14, high=120., close=120.), bar(15)['timestamp'])
+@pytest.mark.parametrize('side', ['LONG', 'SHORT'])
+@pytest.mark.parametrize('kind', ['STOP', 'TARGET'])
+@pytest.mark.parametrize('same_side_signal', [False, True])
+def test_lone_protection_fills_when_close_equals_trigger(side, kind, same_side_signal):
+    state, current = close_at_trigger(side, kind)
+    state.signals = SimpleNamespace(update=lambda *_: SimpleNamespace(
+        long_signal=same_side_signal and side == 'LONG',
+        short_signal=same_side_signal and side == 'SHORT',
+    ))
+    assert state.evaluate_close(position(side), current, bar(15)['timestamp']) == (
+        None, None, 'source_stop' if kind == 'STOP' else 'source_target',
+    )
+
+
+@pytest.mark.parametrize('side', ['LONG', 'SHORT'])
+@pytest.mark.parametrize('kind', ['STOP', 'TARGET'])
+def test_unproved_marketable_close_queue_captures_the_competing_orders(side, kind):
+    state, current = close_at_trigger(side, kind)
+    state.signals = SimpleNamespace(update=lambda *_: SimpleNamespace(
+        long_signal=side == 'SHORT', short_signal=side == 'LONG',
+    ))
+    with pytest.raises(SourceCloseOrderPriorityUnproven, match='marketable_close_queue') as error:
+        state.evaluate_close(position(side), current, bar(15)['timestamp'])
+    assert error.value.position_side == side
+    assert error.value.protective_order == kind
+    assert error.value.at_trigger is True
+
+
+def close_at_trigger(side, kind):
+    from ati_shared_sdk.common.source_execution_contract import project_atr_bracket
+
+    state = ready()
+    current = bar(14, high=107., low=93.)
+    atr = deepcopy(state.atr).update(current['timestamp'], current['high'], current['low'], current['close'])
+    bracket = project_atr_bracket(state.contract, side=side.lower(), average_price=100., atr=atr,
+        position_id=position_id(position(side)), evaluated_at=bar(15)['timestamp'])
+    current['close'] = bracket.stop_price if kind == 'STOP' else bracket.target_price
+    return state, current
 
 
 @pytest.mark.parametrize('split', [False, True])
