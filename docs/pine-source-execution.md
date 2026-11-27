@@ -59,15 +59,24 @@ before comparing the remaining original AST. Mutation tests reject extra schema
 fields, loosened definitions/defaults and widened session conditions.
 
 An updated stop or target that is marketable on the close fills at that close
-when the source submits no competing reversal. Unproved equal-distance OHLC
-dual-hit ordering and same-close exit/reversal queue cases fail closed.
+when the source submits no competing reversal. If the source has submitted an
+opposite market entry on that close, it closes the old lot and opens one
+opposite lot at the same close. The refreshed protection belongs to the old
+entry, so it does not fill again or attach to the new lot. Previously active
+protection still matches before the completed-bar evaluation, and unproved
+equal-distance OHLC dual-hit ordering still fails closed.
 The separate prepared cash-only report interface still
 requires flat positions and is not advertised as supporting this source.
 
 Tests use synthetic bars and deterministic reference formulas. No 2026 holdout,
 external strategy generation, research dispatch, trading or deployment is part
-of this code change. External TradingView order-trace comparison remains a
-separate validation step. The independent v5 probe in
+of this code change. A standalone TradingView test on MNQ 5m observed all 24
+combinations of held side, stop/target, equality/one tick through, and
+opposite/none/same-side signal. All eight opposite cases closed by the new
+entry ID at the bar close and left one opposite lot. The 16 controls closed
+by the protection ID at the bar close and ended flat. Every observed old
+lot closed once with its original one-contract quantity and two $0.50 fees.
+The independent v5 probe in
 `tests/fixtures/pine_close_queue_probe_v5.pine` exposes held direction, stop or
 target, equal or crossed trigger, and the presence or direction of the second
 entry. The test bar and the order IDs identify whether the competing orders

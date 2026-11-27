@@ -1,9 +1,9 @@
 """Opt-in, source-owned historical close execution; not a realtime Pine engine.
 
 The v5 broker-emulator documentation defines nearest-extreme OHLC paths and
-opening-gap fills. It does not resolve equidistant dual-touch paths or the
-relative queue order of a newly marketable exit/reversal on the same closing
-tick. Those cases fail explicitly rather than acquire invented executions.
+opening-gap fills. Equidistant dual-touch paths still fail explicitly. For
+newly marketable brackets on the same closing tick as a source reversal, the
+independent Pine v5 trace establishes priority for the opposite market entry.
 """
 from __future__ import annotations
 
@@ -242,14 +242,12 @@ class SourceExecutionState:
             stop_hit = close <= projected.stop_price if long else close >= projected.stop_price
             target_hit = close >= projected.target_price if long else close <= projected.target_price
             if stop_hit or target_hit:
-                # process_orders_on_close admits a lone eligible price order at
-                # the close. A competing reversal has no proven queue priority.
+                # Pine v5 orders-on-close: the already-submitted market
+                # reversal closes this lot before the refreshed bracket can
+                # fill. The entry-ID-bound protection must not transfer to
+                # the new opposite lot (no post-fill recalculation).
                 if signal is not None:
-                    raise SourceCloseOrderPriorityUnproven(
-                        position_side=position.side,
-                        protective_order='STOP' if stop_hit else 'TARGET',
-                        at_trigger=close == (projected.stop_price if stop_hit else projected.target_price),
-                    )
+                    return signal, None, None
                 return None, None, 'source_stop' if stop_hit else 'source_target'
         return signal, projected, None
 
