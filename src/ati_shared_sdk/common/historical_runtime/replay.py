@@ -131,6 +131,7 @@ def _advance_lot_open(
                 observer.pending_terminal(pending_order, current_time)
             pending_order = None
             pending_exit_order = None
+    completed_exit_id = None
     if pending_exit_order is not None:
         pending_exit_order, lifecycle_event = advance_pending_exit_order(
             pending_exit_order,
@@ -160,10 +161,17 @@ def _advance_lot_open(
                 ),
                 exit_signal=pending_exit_order.signal,
             )
+            if lifecycle_event.state == "FILLED" and position is None:
+                completed_exit_id = pending_exit_order.order_id
         if pending_exit_order.state not in {"PENDING_ORDER", "PARTIALLY_FILLED"}:
             pending_exit_order = None
     if pending_order is not None:
-        if not session_policy.pending_entry_allowed(
+        required_exit_id = (pending_order.signal.get("_historicalReentryAfterExitId")
+                            if getattr(request.execution.fill_model, "sameOpenReentry", False) else None)
+        if required_exit_id is not None and pending_exit_order is not None and pending_exit_order.order_id == required_exit_id:
+            return position, cash, pending_order, pending_exit_order
+        pair_failed = required_exit_id is not None and completed_exit_id != required_exit_id
+        if pair_failed or not session_policy.pending_entry_allowed(
             request.execution,
             pending_order.created_at,
             current_time,
@@ -181,7 +189,8 @@ def _advance_lot_open(
                     "position": "aboveBar",
                     "color": "#dc2626",
                     "shape": "square",
-                    "text": "Pending entry cancelled: session deadline",
+                    "text": ("Pending entry cancelled: paired exit did not fill" if pair_failed
+                             else "Pending entry cancelled: session deadline"),
                 }
             )
             session.filled_entry_budget.release(pending_order.order_id)
@@ -573,6 +582,14 @@ async def _advance_entry(
         if binding is not None:
             emit_trace("NEXT_OPEN_SCHEDULE", timestamp=self._bar_close_timestamp(bar, request.timeframe),
                 source_key=trace_source_key(signal), intent="ENTRY", **binding)
+    paired_exit = (getattr(request.execution.fill_model, "sameOpenReentry", False)
+        and self._is_entry_signal(signal) and position is not None and pending_exit_order is not None
+        and pending_exit_order.created_bar_index == session.processed_bars + index
+        and pending_exit_order.order_type == "MKT" and pending_exit_order.remaining_quantity == position.quantity
+        and pending_exit_order.symbol == str(signal.get("symbol") or request.symbols[0]).strip().upper()
+        and str(signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"}
+        and _next_open_clock(signal, current_time) == _next_open_clock(pending_exit_order.signal, pending_exit_order.created_at))
+    entry_position_clear = paired_exit or (position is None and pending_exit_order is None)
     observed_entry = (signal is not None and self._is_entry_signal(signal)
         and request.execution.fill_model.type == "next_bar_open"
         and _next_open_clock(signal, current_time)[0] == "next_observed_open.v1")
@@ -601,7 +618,7 @@ async def _advance_entry(
             accountAllowed=account_rules_allow_entry)
     session_allows_entry = False
     if (signal is not None and self._is_entry_signal(signal)
-            and position is None and pending_order is None and pending_exit_order is None
+            and entry_position_clear and pending_order is None
             and account_rules_allow_entry and source_count_allows_entry and session_count_allows_entry):
         symbol = str(signal.get("symbol") or request.symbols[0])
         expected = (_exact_next_open_epoch(signal, current_time)
@@ -624,9 +641,8 @@ async def _advance_entry(
     can_enter = (
         signal is not None
         and self._is_entry_signal(signal)
-        and position is None
+        and entry_position_clear
         and pending_order is None
-        and pending_exit_order is None
         and account_rules_allow_entry
         and source_count_allows_entry
         and session_count_allows_entry
@@ -652,9 +668,9 @@ async def _advance_entry(
         )
     )
     if observer is not None and getattr(observer, "account_recorder", None) is not None and self._is_entry_signal(signal):
-        if position is not None:
+        if position is not None and not paired_exit:
             reason = "position_already_open"
-        elif pending_order is not None or pending_exit_order is not None:
+        elif pending_order is not None or (pending_exit_order is not None and not paired_exit):
             reason = "pending_order"
         elif not account_rules_allow_entry:
             reason = "account_risk_locked"
@@ -690,6 +706,11 @@ async def _advance_entry(
             timestamp=current_time,
             entry_price_bounds=getattr(request.execution, "strategyEntryPriceBounds", None),
         )
+        if paired_exit and pending_order is not None:
+            if pending_order.order_type == "MKT":
+                pending_order.signal["_historicalReentryAfterExitId"] = pending_exit_order.order_id
+            else:
+                pending_order = None
         if pending_order is not None and on_reserve is not None:
             if not on_reserve(pending_order):
                 pending_order = None
@@ -1421,6 +1442,11 @@ async def replay_history_batch(
                 market_close_rule=market_close_rule, risk_spec=risk_spec,
                 order_spec=order_spec, observer=observer, current_time=current_time,
             )
+            if (getattr(request.execution.fill_model, "sameOpenReentry", False)
+                    and position is not None and pending_exit_order is not None
+                    and pending_exit_order.created_bar_index == session.processed_bars + index
+                    and isinstance(raw_signal, Mapping)):
+                entry_candidates = raw_signal.get("_backtestCandidates", [raw_signal])
         elif source_close_exit is not None and position is not None:
             position, cash = self._close_position(state=state, position=position, bar=bar,
                 price=float(bar['close']), cash=cash, point_value=point_value,

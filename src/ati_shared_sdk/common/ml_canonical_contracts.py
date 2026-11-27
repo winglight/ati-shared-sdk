@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from datetime import datetime
 from typing import Any, Literal, Mapping, Sequence
-from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator, model_serializer
 from .workflow_runtime.schemas import StrategyStudioWorkflowDefinition
 from .historical_runtime.models import StudioBacktestSlippageModel
 from .next_open_schedule import StrategyNextOpenPolicy
@@ -44,6 +44,7 @@ class StudioSimulationExecutionConfig(BaseModel):
     strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
     strategySessionEntryLimit: StrategySessionEntryPolicy | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
+    sameOpenReentry: StrictBool | None = None
 
     @model_serializer(mode="wrap")
     def preserve_schedule_absence(self, handler):
@@ -56,6 +57,8 @@ class StudioSimulationExecutionConfig(BaseModel):
             result.pop("strategySessionEntryLimit", None)
         if self.entryCapacitySpec is None:
             result.pop("entryCapacitySpec", None)
+        if self.sameOpenReentry is None:
+            result.pop("sameOpenReentry", None)
         return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(
@@ -88,6 +91,9 @@ class StudioSimulationExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_slippage_stress_ticks(self) -> "StudioSimulationExecutionConfig":
+        if self.sameOpenReentry and (self.fill_model != "next_bar_open" or self.entryCapacitySpec is not None
+                                     or getattr(self, "allowPyramiding", False)):
+            raise ValueError("sameOpenReentry requires single-position next_bar_open replay")
         if self.strategySessionEntryLimit is not None and (self.fill_model != "next_bar_open" or self.entryCapacitySpec is not None):
             raise ValueError("source session limit requires single-position next_bar_open")
         if self.strategyEntryGeometry is not None and self.fill_model != "next_bar_open":

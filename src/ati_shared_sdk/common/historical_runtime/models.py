@@ -10,7 +10,7 @@ from ati_shared_sdk.common.source_execution_fees import SourceExecutionFeeOverri
 
 import math
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator, model_serializer
 from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.strategy_execution import StrategyEntryGeometry, StrategyEntryPriceBounds, StrategySessionClose, StrategyEntryCountLimit
 from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
@@ -29,6 +29,14 @@ class StudioBacktestFillModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
     type: Literal["next_bar_open", "bar_close"] = "next_bar_open"
+    sameOpenReentry: StrictBool | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_reentry_absence(self, handler):
+        result = handler(self)
+        if self.sameOpenReentry is None:
+            result.pop("sameOpenReentry", None)
+        return result
 
 class ResearchObservedBarPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -116,6 +124,9 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.fill_model.sameOpenReentry and (self.fill_model.type != "next_bar_open"
+                or self.entryCapacitySpec is not None or self.allow_pyramiding):
+            raise ValueError("sameOpenReentry requires single-position next_bar_open replay")
         if self.sourceExecutionContract is not None:
             from .source_execution import require_execution
             require_execution(self)

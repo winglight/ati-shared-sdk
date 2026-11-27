@@ -10,6 +10,7 @@ from .pine_atr import KERNEL as PINE_ATR
 from .obv import KERNEL as OBV
 from .bollinger_bands import KERNEL as BOLLINGER_BANDS
 from .candle_volume_ratio import KERNEL as CANDLE_VOLUME_RATIO
+from .cash_session import PRIOR_SESSION_POC, SESSION_OHLC
 from .cci import KERNEL as CCI
 from .confirmed_pivot_pools import KERNEL as CONFIRMED_PIVOT_POOLS
 from .decimal_scale import KERNEL as DECIMAL_SCALE
@@ -52,6 +53,8 @@ BUILTIN_INDICATOR_KERNELS = (
     CANDLE_VOLUME_RATIO,
     EMA,
     SESSION_VWAP,
+    SESSION_OHLC,
+    PRIOR_SESSION_POC,
     LINEAR_REGRESSION,
     WEIGHTED_QUADRATIC_REGRESSION,
     DECIMAL_SCALE,
