@@ -203,6 +203,16 @@ class SourceAtrBracket(BaseModel):
         return _stamp(value)
 
 
+class SourceCloseOrderPriorityUnproven(ValueError):
+    """A new protection order and an opposite entry both qualified at the close."""
+
+    def __init__(self, *, position_side: str, protective_order: str, at_trigger: bool):
+        super().__init__('source_execution_marketable_close_queue_unproven')
+        self.position_side = position_side
+        self.protective_order = protective_order
+        self.at_trigger = at_trigger
+
+
 def project_atr_bracket(contract: SourceExecutionContract, *, side: str | None,
                         average_price: float | None, atr: float | None,
                         position_id: str | None, evaluated_at: Any) -> SourceAtrBracket | None:

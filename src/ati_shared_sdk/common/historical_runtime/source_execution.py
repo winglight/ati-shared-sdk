@@ -14,18 +14,9 @@ import math
 
 from ati_shared_sdk.common.source_execution_contract import (
     SourceExecutionContract, SourceAtrBracket, PineAtrState, project_atr_bracket,
+    SourceCloseOrderPriorityUnproven,
     SourceExecutionHistoryBinding, build_source_execution_ee_rule, PineSourceSignalState,
 )
-
-
-class SourceCloseOrderPriorityUnproven(ValueError):
-    """A new protection order and an opposite entry both qualified at the close."""
-
-    def __init__(self, *, position_side: str, protective_order: str, at_trigger: bool):
-        super().__init__('source_execution_marketable_close_queue_unproven')
-        self.position_side = position_side
-        self.protective_order = protective_order
-        self.at_trigger = at_trigger
 
 
 def instant(value):
