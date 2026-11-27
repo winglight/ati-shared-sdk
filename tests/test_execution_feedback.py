@@ -10,6 +10,7 @@ from ati_shared_sdk.common.execution_feedback import (
     ExecutionFeedbackLedger,
     ExecutionFeedbackScope,
     execution_feedback_dependent_node_ids,
+    ExecutionFeedbackReferenceError,
     execution_feedback_ref_from_signal,
     execution_feedback_workflow_hash,
     has_execution_feedback,
@@ -173,6 +174,23 @@ def test_ref_is_a_bounded_immutable_string(value):
         validate_execution_feedback_ref(value)
     with pytest.raises(ValueError, match="ref_invalid"):
         execution_feedback_ref_from_signal({"metadata": {"executionFeedbackRef": value}})
+
+
+@pytest.mark.parametrize(("metadata", "reason"), [
+    (None, "MISSING_SIGNAL_METADATA"),
+    ({}, "MISSING_REFERENCE"),
+    ({"executionFeedbackRef": 1}, "REFERENCE_NOT_STRING"),
+    ({"executionFeedbackRef": ""}, "EMPTY_REFERENCE"),
+    ({"executionFeedbackRef": "x" * 513}, "REFERENCE_TOO_LONG"),
+    ({"executionFeedbackRef": "private\nvalue"}, "REFERENCE_HAS_CONTROL_CHARACTERS"),
+    ({"executionFeedbackRef": " private-value"}, "REFERENCE_HAS_SURROUNDING_WHITESPACE"),
+])
+def test_ref_failure_captures_reason_and_producer_without_recording_value(metadata, reason):
+    with pytest.raises(ExecutionFeedbackReferenceError) as error:
+        execution_feedback_ref_from_signal({"metadata": metadata, "producerNodeId": "signals"})
+    assert str(error.value) == "execution_feedback_ref_invalid"
+    assert error.value.reason == reason
+    assert error.value.producer_node_id == "signals"
 
 
 def test_ref_helper_never_uses_slot_or_arbitrary_metadata_fallback():

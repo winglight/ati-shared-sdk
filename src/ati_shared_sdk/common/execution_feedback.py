@@ -34,9 +34,30 @@ def _identity(value: Any, label: str) -> str:
     return value
 
 
+class ExecutionFeedbackReferenceError(ValueError):
+    """Retain the validation cause without recording the rejected value."""
+
+    def __init__(self, reason: str, *, producer_node_id: str | None = None):
+        super().__init__("execution_feedback_ref_invalid")
+        self.reason = reason
+        self.producer_node_id = producer_node_id
+
+
 def validate_execution_feedback_ref(value: Any) -> str:
     """Validate an immutable feature identity without interpreting its contents."""
-    return _identity(value, "ref")
+    if value is None:
+        raise ExecutionFeedbackReferenceError("MISSING_REFERENCE")
+    if not isinstance(value, str):
+        raise ExecutionFeedbackReferenceError("REFERENCE_NOT_STRING")
+    if not value:
+        raise ExecutionFeedbackReferenceError("EMPTY_REFERENCE")
+    if len(value) > _MAX_ID_LENGTH:
+        raise ExecutionFeedbackReferenceError("REFERENCE_TOO_LONG")
+    if any(ord(char) < 32 for char in value):
+        raise ExecutionFeedbackReferenceError("REFERENCE_HAS_CONTROL_CHARACTERS")
+    if value != value.strip():
+        raise ExecutionFeedbackReferenceError("REFERENCE_HAS_SURROUNDING_WHITESPACE")
+    return value
 
 
 def execution_feedback_ref_from_signal(
@@ -48,7 +69,15 @@ def execution_feedback_ref_from_signal(
     value = metadata.get("executionFeedbackRef") if isinstance(metadata, Mapping) else None
     if value is None and not required:
         return None
-    return validate_execution_feedback_ref(value)
+    producer = signal.get("producerNodeId")
+    producer = producer if isinstance(producer, str) and 0 < len(producer) <= 96 else None
+    if not isinstance(metadata, Mapping):
+        raise ExecutionFeedbackReferenceError("MISSING_SIGNAL_METADATA", producer_node_id=producer)
+    try:
+        return validate_execution_feedback_ref(value)
+    except ExecutionFeedbackReferenceError as error:
+        error.producer_node_id = producer
+        raise
 
 
 def _timestamp(value: datetime | str) -> str:
