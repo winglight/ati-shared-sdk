@@ -5,7 +5,7 @@ import pickle
 import pytest
 from ati_shared_sdk.common.source_execution_contract import SourceExecutionContract, SourceExecutionHistoryBinding
 from ati_shared_sdk.common.historical_runtime.source_execution import (
-    SourceCloseOrderPriorityUnproven, SourceExecutionState, position_id,
+    SourceExecutionState, position_id,
 )
 from ati_shared_sdk.common.historical_runtime.models import HistoricalExecutionConfig
 from ati_shared_sdk.common.historical_runtime.state import _OpenPosition, _ReplaySession
@@ -66,7 +66,7 @@ def test_no_post_fill_protection_and_no_wrong_side_transfer():
 @pytest.mark.parametrize('scored',[False,True])
 @pytest.mark.parametrize('frozen,early_start',[(False,False),(False,True),(True,False),(True,True),(False,'later')])
 @pytest.mark.parametrize('split',[False,True])
-def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored, native_execution=None, close_bracket=False):
+def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monkeypatch, split, frozen, early_start, scored, native_execution=None, close_bracket=False, close_collision=False):
     # Cash prepared ingress is only a synthetic fixture. Futures binding is
     # installed at the actual native replay call; no production receipt claim.
     from test_prepared_historical_replay import fixture, run
@@ -76,7 +76,22 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
     b=native_execution.sourceExecutionHistoryBinding if native_execution else binding(c)
     args=fixture();states=[];trades=[]
     prices=[100+i*.1 for i in range(25)]+[100,104,155 if close_bracket else 104.1]
-    rows=[bar(i,open=p,high=p+10,low=p-10,close=p,volume=100.,is_closed=True,symbol='MNQ',timeframe='5m') for i,p in enumerate(prices)]
+    # The 4-point jump on bar 26 clears the refreshed short ATR stop
+    # when there is a narrow range leading up to the real long reversal.
+    half_range = .25 if close_collision else 10.
+    rows=[bar(i,open=p,high=p+half_range,low=p-half_range,close=p,volume=100.,is_closed=True,symbol='MNQ',timeframe='5m') for i,p in enumerate(prices)]
+    if close_collision:
+        s = SourceExecutionState(c, b)
+        for row in rows[:26]:
+            s.atr.update(row['timestamp'], row['high'], row['low'], row['close'])
+            s.signals.update(row['timestamp'], row['close'])
+        held = position('SHORT', 100.)
+        refreshed_atr = deepcopy(s.atr).update(rows[26]['timestamp'], rows[26]['high'], rows[26]['low'], rows[26]['close'])
+        from ati_shared_sdk.common.source_execution_contract import project_atr_bracket
+        refreshed = project_atr_bracket(c, side='short', average_price=100., atr=refreshed_atr,
+            position_id=position_id(held), evaluated_at=rows[27]['timestamp'])
+        assert rows[26]['close'] > refreshed.stop_price
+        assert s.signals.update(rows[26]['timestamp'], rows[26]['close']).long_signal
     async def capture(owner,run_id,workflow,market,ee,**kwargs):
         owner.request.symbols=['MNQ'];owner.request.start_time=(ORIGIN-timedelta(hours=12) if early_start is True else ORIGIN+timedelta(minutes=30) if early_start=='later' else ORIGIN);owner.request.end_time=rows[-1]['timestamp']+timedelta(minutes=5)
         owner.request.execution=HistoricalExecutionConfig(sourceExecutionContract=c,sourceExecutionHistoryBinding=b,
@@ -135,6 +150,9 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
     assert states[0].position.side=='LONG' and states[0].position.quantity==1
     assert states[0].cash==9990.5 # short loss 8 + closed roundtrip1 + new entry0.5
     assert len(trades)==1 and trades[0].pnl==-9
+    if close_collision:
+        assert (trades[0].exit_reason, trades[0].exit_price) == ('source_reverse', 104.)
+        assert trades[0].exit_time == rows[26]['timestamp'] + timedelta(minutes=5)
     assert states[0].source_execution.bracket is not None
     assert states[0].source_execution.bracket.position_id==position_id(states[0].position)
     if scored:
@@ -146,7 +164,6 @@ def test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(monke
         assert score['netPnl']==pytest.approx(-.8)
         assert score['closedTradeAttributions'][0]['lifecyclePnl']==-9
         assert score['closedTradeAttributions'][0]['windowPnl']==-.5
-        from ati_shared_sdk.common.historical_runtime.source_execution import SourceExecutionState
         saved=states[0].source_execution.snapshot()
         for key in ('signals','entrySignals','filledOrders'):
             damaged=deepcopy(saved)
@@ -201,16 +218,28 @@ def test_lone_protection_fills_when_close_equals_trigger(side, kind, same_side_s
 
 @pytest.mark.parametrize('side', ['LONG', 'SHORT'])
 @pytest.mark.parametrize('kind', ['STOP', 'TARGET'])
-def test_unproved_marketable_close_queue_captures_the_competing_orders(side, kind):
+@pytest.mark.parametrize('through', [False, True])
+@pytest.mark.parametrize('signal_case', ['opposite', 'none', 'same_side'])
+def test_tradingview_marketable_close_order_matrix(side, kind, through, signal_case):
     state, current = close_at_trigger(side, kind)
+    if through:
+        # For a long, a stop is crossed downward and a target upward;
+        # the directions are mirrored for a short.
+        current['close'] += .25 if (side == 'LONG') == (kind == 'TARGET') else -.25
     state.signals = SimpleNamespace(update=lambda *_: SimpleNamespace(
-        long_signal=side == 'SHORT', short_signal=side == 'LONG',
+        long_signal=signal_case == ('same_side' if side == 'LONG' else 'opposite'),
+        short_signal=signal_case == ('same_side' if side == 'SHORT' else 'opposite'),
     ))
-    with pytest.raises(SourceCloseOrderPriorityUnproven, match='marketable_close_queue') as error:
-        state.evaluate_close(position(side), current, bar(15)['timestamp'])
-    assert error.value.position_side == side
-    assert error.value.protective_order == kind
-    assert error.value.at_trigger is True
+    signal, bracket, exit_reason = state.evaluate_close(position(side), current, bar(15)['timestamp'])
+    assert bracket is None
+    if signal_case == 'opposite':
+        assert exit_reason is None
+        assert (signal['side'], signal['action'], signal['quantity'], signal['orderType']) == (
+            ('SHORT', 'SELL', 1, 'MKT') if side == 'LONG' else ('LONG', 'BUY', 1, 'MKT')
+        )
+    else:
+        assert signal is None
+        assert exit_reason == ('source_stop' if kind == 'STOP' else 'source_target')
 
 
 def close_at_trigger(side, kind):
@@ -229,6 +258,12 @@ def close_at_trigger(side, kind):
 def test_marketable_close_exit_runs_through_the_native_replay(monkeypatch, split):
     test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(
         monkeypatch, split, False, False, False, close_bracket=True)
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_marketable_close_reversal_runs_through_native_replay(monkeypatch, split):
+    test_native_source_owner_reverse_costs_checkpoint_and_no_early_bracket(
+        monkeypatch, split, False, False, False, close_collision=True)
 
 
 def test_history_prefix_is_not_replaced_by_score_window():
