@@ -182,6 +182,9 @@ This check includes the worker's Redis reads and report readback. The worker
 host is already running. Use `benchmark_single_clock.py` for fresh-process
 timings. Both comparators require the complete business event population to
 fit within the report's trace retention limit for the chosen fixture.
+The local worker check writes the full report once and reads it once in each
+lane. Reuse the same container resources and install timed binaries into its
+filesystem before collecting samples.
 
 The prepared transport keeps bare UTC OHLCV Arrow payloads columnar through
 window clipping and bounded wire encoding. Payloads carrying additional
@@ -193,3 +196,5 @@ The opening-range comparison also accepts `--initial-cash`,
 `--slippage-ticks` for zero, one or two fixed ticks, and `--max-notional` to
 exercise rejected entries when strategy risk is enabled. Use `--acceptance`
 to compare historical simulation coverage flags and thresholds with Python.
+An opening-range workflow with narrowed trading windows can exercise
+verified time-window rejections and their retained account evidence.

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{Result, formula::Scalar, invalid};
 
@@ -169,6 +169,28 @@ pub(super) struct DecisionRules {
     exit: Phase,
 }
 
+// The declaration order also supplies the sorted keys used by source identities.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Signal<'a> {
+    pub(super) action: &'static str,
+    bar_index: usize,
+    confidence: u8,
+    entry_price: f64,
+    matched_rule_ids: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<BTreeMap<&'a str, &'a ScalarValue>>,
+    price: f64,
+    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_levels: Option<BTreeMap<&'a str, &'a ScalarValue>>,
+    replay_source: &'static str,
+    side: &'static str,
+    pub(super) symbol: &'a str,
+    timeframe: &'a str,
+    pub(super) timestamp: Cow<'a, str>,
+}
+
 impl DecisionRules {
     pub(super) fn compile(config: &Value, names: &[String], edge_alias: Option<&str>) -> Result<Self> {
         let config: Config = serde_json::from_value(config.clone())?;
@@ -194,7 +216,7 @@ impl DecisionRules {
         })
     }
 
-    pub(super) fn signals(&self, row: &[ScalarValue], clock: &Clock<'_>, close: f64, index: usize) -> Vec<Value> {
+    pub(super) fn signals<'a>(&'a self, row: &'a [ScalarValue], clock: &'a Clock<'_>, close: f64, index: usize) -> Vec<Signal<'a>> {
         let mut signals = Vec::new();
         for (entry, phase) in [(true, &self.entry), (false, &self.exit)] {
             for &(side, entry_action, exit_action) in &self.sides {
@@ -203,21 +225,17 @@ impl DecisionRules {
                     Scalar::Number(value) => Some(value),
                     _ => None,
                 }).unwrap_or(close);
-                let mut signal = json!({
-                    "timestamp": clock.signal_timestamp, "barIndex": index,
-                    "symbol": clock.symbol, "timeframe": clock.timeframe,
-                    "action": if entry { entry_action } else { exit_action }, "side": side,
-                    "price": price, "entryPrice": price, "confidence": 1,
-                    "reason": matched_ids.join(","), "matchedRuleIds": matched_ids,
-                    "replaySource": "signal_rule_engine_dsl_v3",
+                let bind = |fields: &'a BTreeMap<String, usize>| {
+                    fields.iter().map(|(name, slot)| (name.as_str(), &row[*slot])).collect()
+                };
+                signals.push(Signal {
+                    action: if entry { entry_action } else { exit_action }, bar_index: index,
+                    confidence: 1, entry_price: price, reason: matched_ids.join(","), matched_rule_ids: matched_ids,
+                    metadata: phase.metadata.as_ref().map(bind), price,
+                    reference_levels: phase.reference_levels.as_ref().map(bind),
+                    replay_source: "signal_rule_engine_dsl_v3", side, symbol: clock.symbol, timeframe: clock.timeframe,
+                    timestamp: Cow::Borrowed(&clock.signal_timestamp),
                 });
-                for (key, fields) in [("metadata", &phase.metadata), ("referenceLevels", &phase.reference_levels)] {
-                    if let Some(fields) = fields {
-                        let values: BTreeMap<_, _> = fields.iter().map(|(name, slot)| (name, &row[*slot])).collect();
-                        signal[key] = json!(values);
-                    }
-                }
-                signals.push(signal);
             }
         }
         signals

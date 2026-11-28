@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pyarrow as pa
 import pytest
+from pydantic import BaseModel, Field
 
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
@@ -48,6 +49,18 @@ def test_report_readback_requires_the_requested_identity(tmp_path):
         _read_report(tmp_path, "task")
     destination.write_text('{"runId":"task","netPnl":123.45}')
     assert _read_report(tmp_path, "task") == {"runId": "task", "netPnl": 123.45}
+
+
+def test_model_decoder_reads_native_json_and_checks_its_identity(tmp_path):
+    class Report(BaseModel):
+        run_id: str = Field(alias="runId")
+        net_pnl: float = Field(alias="netPnl")
+
+    (tmp_path / "studio-report.json").write_text('{"runId":"task","netPnl":123.45}')
+    report = _read_report(tmp_path, "task", Report.model_validate_json)
+    assert report.net_pnl == 123.45
+    with pytest.raises(ValueError, match="RUST_STUDIO_REPORT_IDENTITY_MISMATCH"):
+        _read_report(tmp_path, "other", Report.model_validate_json)
 
 
 @pytest.mark.asyncio

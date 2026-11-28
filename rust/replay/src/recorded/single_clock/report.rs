@@ -297,6 +297,7 @@ struct Trace {
     counts: BTreeMap<String, usize>,
     digest: Sha256,
     source_digest: Sha256,
+    canonical_event: Vec<u8>,
     sequence: usize,
 }
 
@@ -335,8 +336,10 @@ impl Trace {
         let event = json!({
             "sequence":self.sequence,"kind":kind,"runId":run_id,"eventTime":time,"sourceSignalKey":source,"facts":facts,
         });
-        serde_json::to_writer(&mut self.digest, &event)?;
-        self.digest.update(b"\n");
+        self.canonical_event.clear();
+        serde_json::to_writer(&mut self.canonical_event, &event)?;
+        self.canonical_event.push(b'\n');
+        self.digest.update(&self.canonical_event);
         if self.events.len() < TRACE_LIMIT {
             self.events.push(event);
         }
@@ -344,12 +347,14 @@ impl Trace {
     }
 
     fn finish(self, run_id: &str, bars: usize) -> (Value, String) {
-        (json!({
+        let mut trace = json!({
             "schemaVersion":"native-execution-trace.v1","runId":run_id,"coverage":"ACTUAL_SHARED_KERNEL_OBSERVATIONS",
             "observedBars":bars,"sourceWindowCompleteness":"OWNED_BY_HISTORICAL_DATA_ADMISSION","finalChunkObserved":true,
             "eventCount":self.sequence,"counts":self.counts,"computationMetrics":trace::computation(),
             "eventStreamHash":format!("{:x}",self.digest.finalize()),"limit":TRACE_LIMIT,
-            "truncated":self.sequence>TRACE_LIMIT,"events":self.events,
-        }), format!("{:x}", self.source_digest.finalize()))
+            "truncated":self.sequence>TRACE_LIMIT,
+        });
+        trace["events"] = Value::Array(self.events);
+        (trace, format!("{:x}", self.source_digest.finalize()))
     }
 }

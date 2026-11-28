@@ -1,5 +1,6 @@
 use super::super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END, HORIZONS, PREPARED_SOURCE, sample_indices};
 use super::utc_z;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -9,13 +10,66 @@ use super::{
 };
 use crate::{Result, plan::POINT_VALUE};
 
+#[derive(Serialize)]
+pub(super) struct Report {
+    #[serde(flatten)]
+    pub(super) fields: serde_json::Map<String, Value>,
+    curves: Curves,
+    chart: Chart,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Curves {
+    equity: Vec<Point>,
+    buy_and_hold: Vec<Point>,
+    drawdown: Vec<Point>,
+    daily_pnl: Vec<Value>,
+    data_day_equity: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct Point {
+    time: String,
+    value: f64,
+}
+
+#[derive(Serialize)]
+struct Chart {
+    bars: Vec<ChartBar>,
+    markers: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct ChartBar {
+    timestamp: String,
+    symbol: &'static str,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeframe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<String>,
+    #[serde(rename = "isClosed", skip_serializing_if = "Option::is_none")]
+    camel_closed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_closed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: Option<bool>,
+}
+
 pub(super) fn build(
     input: &ReportInput,
     trades: &[Trade<'_>],
     data: &Data,
     request: &Value,
     window: Value,
-) -> Result<Value> {
+) -> Result<Report> {
     let native = &input.facts.execution;
     let total_pnl = data.ending - input.spec.initial_cash;
     let (avg, dev) = moments(&data.returns);
@@ -106,8 +160,8 @@ pub(super) fn build(
     for index in sample_indices(native.extrema.len(), points) {
         let (epoch, value, drop) = native.extrema[index];
         let time = utc_clock(epoch);
-        equity.push(json!({"time":time,"value":value}));
-        drawdown.push(json!({"time":time,"value":drop}));
+        equity.push(Point { time: time.clone(), value });
+        drawdown.push(Point { time, value: drop });
     }
     let daily_pnl = data
         .days
@@ -122,31 +176,21 @@ pub(super) fn build(
         for index in sample_indices(display.sampled.len(), display.points) {
             let bar = &display.sampled[index];
             let stamp = utc_z(bar.start);
-            let mut row = json!({"timestamp":stamp,"symbol":SYMBOL,
-                "open":bar.open,"high":bar.high,"low":bar.low,"close":bar.close,"volume":bar.volume});
             let local_single_clock = matches!(input.replay, ReportReplay::SingleClock(_))
                 && bar.source_flags & PREPARED_SOURCE == 0;
-            if local_single_clock {
-                row["timeframe"] = request["timeframe"].clone();
-            } else {
-                row["time"] = json!(stamp);
-            }
-            if bar.source_flags & EXPLICIT_END != 0 {
-                row["end"] = json!(utc_z(bar.end));
-            }
-            if bar.source_flags & CLOSED != 0 {
-                let key = if local_single_clock { "is_closed" } else { "isClosed" };
-                row[key] = json!(true);
-            }
-            if bar.source_flags & CLOSED_SNAKE_CASE != 0 {
-                row["is_closed"] = json!(true);
-            }
-            if bar.source_flags & CLOSED_PLAIN != 0 {
-                row["closed"] = json!(true);
-            }
-            chart.push(row);
-            buy_and_hold.push(json!({"time":utc_clock(bar.start),
-                "value":input.spec.initial_cash + (bar.close - initial.close) * POINT_VALUE}));
+            let closed = bar.source_flags & CLOSED != 0;
+            chart.push(ChartBar {
+                time: (!local_single_clock).then(|| stamp.clone()),
+                timestamp: stamp, symbol: SYMBOL, open: bar.open, high: bar.high, low: bar.low,
+                close: bar.close, volume: bar.volume,
+                timeframe: local_single_clock.then(|| request["timeframe"].as_str().expect("validated timeframe").to_owned()),
+                end: (bar.source_flags & EXPLICIT_END != 0).then(|| utc_z(bar.end)),
+                camel_closed: (closed && !local_single_clock).then_some(true),
+                is_closed: ((closed && local_single_clock) || bar.source_flags & CLOSED_SNAKE_CASE != 0).then_some(true),
+                closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
+            });
+            buy_and_hold.push(Point { time: utc_clock(bar.start),
+                value: input.spec.initial_cash + (bar.close - initial.close) * POINT_VALUE });
         }
         for trade in trades {
             let closes = if display.virtual_windows {
@@ -178,19 +222,22 @@ pub(super) fn build(
         ),
     };
     let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
-    Ok(
-        json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
+    let fields = json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
         "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":0,
           "evaluatedBars":native.bars,"firstSignalTime":first.map(utc_clock),"lastSignalTime":last.map(utc_clock),"entryRows":entry_rows},
         "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":metadata["eeVariantId"],"triggerCounts":data.trigger_counts,
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
-        "request":request,"curves":{"equity":equity,"buyAndHold":buy_and_hold,"drawdown":drawdown,"dailyPnl":daily_pnl,"dataDayEquity":data.days},
-        "chart":{"bars":chart,"markers":markers},"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
+        "request":request,"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
         "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":FEE},
-        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"dataDayEquityContract":data.day_contract}),
-    )
+        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"dataDayEquityContract":data.day_contract});
+    let Value::Object(fields) = fields else { unreachable!("backtest report fields") };
+    Ok(Report {
+        fields,
+        curves: Curves { equity, buy_and_hold, drawdown, daily_pnl, data_day_equity: data.days.clone() },
+        chart: Chart { bars: chart, markers },
+    })
 }
 
 pub(super) fn engineering_performance(native: f64, report: f64) -> Value {

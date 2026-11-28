@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use super::{
     ReportInput, ReportReplay, SYMBOL, Source, Trade, decorate, digest, take_fields, utc_clock,
 };
-use crate::{Result, invalid, recorded::account::Step};
+use crate::{Result, invalid, recorded::{account::Step, single_clock::lifecycle::time_window_metrics}};
 
 const VERSION: &str = "simulation-account-rule-evidence.v2";
 const SCOPE: &str = "SHARED_REPLAY_ACCOUNT_DECISIONS";
@@ -63,6 +63,7 @@ pub(super) struct Audit {
     pub causal: Value,
     pub checked: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
+    pub verified_window_blocks: usize,
 }
 
 impl Audit {
@@ -97,6 +98,8 @@ impl Audit {
         let settlements: BTreeMap<_, _> = trades.iter().map(|t| (t.exit.time, t)).collect();
         let mut journal = Vec::new();
         let mut risk_block_reasons = BTreeMap::new();
+        let mut window_checks = BTreeMap::new();
+        let mut verified_window_rules = BTreeSet::new();
         let (mut sequence, mut checked, mut blocked, mut advances) = (0, 0, 0, 0);
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
@@ -172,11 +175,32 @@ impl Audit {
                     proof["riskDecision"] = json!({"allowed":allowed,"rules":source.risk_decisions});
                     proof["riskCheckClock"] = json!({"evaluatedAt":utc_clock(*time),"tradingTimezone":"UTC","journalSequence":sequence});
                     if !allowed {
-                        let rule = source.risk_decisions.last().map(|rule| &rule["result"])
-                            .filter(|rule| rule["decision"] == "block" && rule["type"] == "max_notional")
-                            .ok_or_else(|| invalid("missing native maximum-notional rejection"))?;
-                        let reason = rule["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
-                        *risk_block_reasons.entry(("max_notional".to_owned(), reason.to_owned())).or_insert(0) += 1;
+                        let decision = source.risk_decisions.last().filter(|rule| rule["result"]["decision"] == "block")
+                            .ok_or_else(|| invalid("missing native risk rejection"))?;
+                        let result = &decision["result"];
+                        match result["type"].as_str() {
+                            Some("max_notional") => {
+                                let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
+                                *risk_block_reasons.entry(("max_notional".to_owned(), reason.to_owned())).or_insert(0) += 1;
+                            }
+                            Some("time_window_gate") => {
+                                let rules = config["riskSpec"]["rules"]["preEntry"].as_array()
+                                    .ok_or_else(|| invalid("missing frozen trading windows"))?;
+                                let rule = rules.iter().find(|rule| rule["ruleId"] == result["ruleId"] && rule["enabled"] != false)
+                                    .ok_or_else(|| invalid("missing frozen trading window rule"))?;
+                                let rule_digest = digest(rule);
+                                let daylight = result["metrics"]["daylightSaving"].as_bool()
+                                    .ok_or_else(|| invalid("missing trading window clock offset"))?;
+                                let (allowed, metrics) = time_window_metrics(&rule["params"], *time, daylight)?;
+                                require(!allowed && result["scope"] == "preEntry" && decision["ruleDigest"] == rule_digest
+                                    && result["metrics"] == metrics, "trading window rejection differs from frozen rules")?;
+                                window_checks.insert(key, json!([{"status":"VERIFIED","reason":"risk_rule_enforced",
+                                    "evaluatedAt":utc_clock(*time),"ruleId":rule["ruleId"],"scope":"preEntry","ruleType":"time_window_gate",
+                                    "decision":"block","ruleDigest":rule_digest,"window":metrics,"journalSequence":sequence}]));
+                                verified_window_rules.insert(rule_digest);
+                            }
+                            _ => return Err(invalid("unsupported native risk rejection")),
+                        }
                         sequence += 1;
                         let row = event(sequence,"disposition","shared_entry_policy",close,
                             json!({"sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":"risk_blocked"}));
@@ -341,7 +365,8 @@ impl Audit {
                 }
             }
         }
-        let risk_blocked: usize = risk_block_reasons.values().sum();
+        let verified_window_blocks = window_checks.len();
+        let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_window_blocks;
         require(
             sequence <= receipt.final_sequence
                 && active.is_none()
@@ -359,10 +384,19 @@ impl Audit {
 
         let population = json!({"entrySourceCount":sources.len(),"nonEntrySourceCount":non_entry,"sourcePopulation":"ENTRY_CANDIDATES_ONLY"});
         let journal_digest = digest(&json!(journal));
-        let account = json!({"schemaVersion":VERSION,"scope":SCOPE,"source":"native_account_rule_state","configuration":config,
+        let mut account = json!({"schemaVersion":VERSION,"scope":SCOPE,"source":"native_account_rule_state","configuration":config,
             "configurationDigest":config_digest,"sources":proofs,"journal":journal,"journalDigest":journal_digest,
             "capturePolicy":"all_state_changes_settlements_source_decisions_and_first_post_fill",
             "coverage":decorate(&population,json!({"advanceCount":receipt.advance_count,"advanceDigest":receipt.advance_digest,"retainedAdvanceCount":advances}))});
+        if verified_window_blocks > 0 {
+            let rules: Vec<_> = config["riskSpec"]["rules"]["preEntry"].as_array().expect("verified rule group")
+                .iter().filter_map(|rule| {
+                    let rule_digest = digest(rule);
+                    verified_window_rules.contains(&rule_digest).then(|| json!({"scope":"preEntry","rule":rule,"ruleDigest":rule_digest}))
+                }).collect();
+            account["entryRiskVerification"] = json!({"schemaVersion":"entry-risk-verification.v1",
+                "configurationDigest":config_digest,"checks":window_checks,"rules":rules,"entryFills":[]});
+        }
         let mut economic = Sha256::new();
         for trade in trades {
             economic.update(
@@ -422,6 +456,7 @@ impl Audit {
             causal,
             checked,
             risk_block_reasons,
+            verified_window_blocks,
         })
     }
 }

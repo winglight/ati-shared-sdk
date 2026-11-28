@@ -1,7 +1,7 @@
 //! Local evidence for single-clock historical workflow decisions.
 
 mod decision;
-mod lifecycle;
+pub(super) mod lifecycle;
 mod machine;
 pub(super) mod report;
 
@@ -348,7 +348,7 @@ fn execute(
             "features": values, "transitions": transitions, "signals": signals,
         });
         if let Some(ledger) = &mut ledger {
-            let lifecycle = ledger.step(bar, &signals, index + 1 == count)?;
+            let lifecycle = ledger.step(bar, signals, index + 1 == count)?;
             receipt["events"] = serde_json::json!(lifecycle.events);
             receipt["trades"] = serde_json::json!(lifecycle.trades);
             if let Some(observations) = lifecycle.observations {
@@ -403,11 +403,11 @@ impl Program<'_> {
             let mut row = self.features.step(bar, &clock, index)?;
             self.machines.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
             if bar.start < score_start {
-                ledger.step(bar, &[], false)?;
+                ledger.step(bar, Vec::new(), false)?;
                 continue;
             }
             let signals = self.rules.signals(&row, &clock, bar.close, index);
-            let step = ledger.step(bar, &signals, bars.peek().is_none())?;
+            let step = ledger.step(bar, signals, bars.peek().is_none())?;
             capture.observe(bar, scored, step)?;
             scored += 1;
         }

@@ -31,6 +31,11 @@ class PreparedData(studio.HistoricalMarketDataPipeline):
             yield batch
 
 
+class ReportJournal(studio.BacktestJournal):
+    async def save_report(self, run_id, report, **options):
+        self.report = report
+
+
 async def execute(args, implementation, kind, service, market, packet, locator):
     payload = packet["request"] | {"marketDataSnapshotLocator": locator}
     request = studio.KIND_REQUESTS[kind].model_validate(payload)
@@ -40,7 +45,7 @@ async def execute(args, implementation, kind, service, market, packet, locator):
     adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root) if implementation == "rust" else None
     if adapter:
         await adapter.check_request(kind, service.workflow, request)
-    journal = studio.BacktestJournal() if kind == "backtest" else None
+    journal = ReportJournal() if kind == "backtest" else None
     backtest = studio.StudioBacktestRunner(service, repository=journal, historical_market_data=market,
                                           rust_historical_worker=adapter)
     start = perf_counter()
@@ -57,7 +62,10 @@ async def execute(args, implementation, kind, service, market, packet, locator):
     if summary.status not in {"completed", "passed"} or journal.report is None:
         raise ValueError(f"{implementation} {kind} {summary.status}: {summary.error or summary.status_message}")
     destination = args.output / f"{kind}-{implementation}.json"
-    destination.write_text(json.dumps(studio.json_value(journal.report), allow_nan=False))
+    if hasattr(journal.report, "model_dump_json"):
+        destination.write_text(journal.report.model_dump_json(by_alias=True))
+    else:
+        destination.write_text(json.dumps(journal.report, allow_nan=False))
     report = json.loads(destination.read_text())
     return report, perf_counter() - start
 

@@ -60,15 +60,21 @@ fn signals(sources: &BTreeMap<i64, Source>, days: f64, non_entry: usize) -> Valu
 }
 
 fn risk(audit: &Audit) -> Value {
-    let blocked: usize = audit.risk_block_reasons.values().sum();
+    let blocked = audit.risk_block_reasons.values().sum::<usize>() + audit.verified_window_blocks;
     let count = audit.checked + blocked;
     let mut blocked_by_rule = BTreeMap::new();
     let reasons: Vec<_> = audit.risk_block_reasons.iter().map(|((kind, reason), count)| {
-        *blocked_by_rule.entry(kind).or_insert(0) += count;
+        *blocked_by_rule.entry(kind.as_str()).or_insert(0) += count;
         json!({"ruleType":kind,"reason":reason,"count":count})
     }).collect();
+    let mut verified_by_rule = BTreeMap::new();
+    if audit.verified_window_blocks > 0 {
+        blocked_by_rule.insert("time_window_gate", audit.verified_window_blocks);
+        verified_by_rule.insert("time_window_gate", audit.verified_window_blocks);
+    }
     json!({"riskEvents":count,"evaluatedEvents":count,"blocked":blocked,"allowed":audit.checked,"degraded":0,"coverage":if count>0 {1.0} else {0.0},
-        "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":0,"verifiedBlocksByRuleType":{},"verifiedCooldownBlocks":0,
+        "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":audit.verified_window_blocks,
+        "verifiedBlocksByRuleType":verified_by_rule,"verifiedCooldownBlocks":0,
         "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
 }
 
@@ -400,8 +406,7 @@ pub(super) fn build(
            json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
         "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
-    Ok(
-        json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
+    Ok(json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
         "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
           "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
@@ -423,6 +428,5 @@ pub(super) fn build(
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
         "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},
         "dataDayEquityContract":data.day_contract,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
-        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"propFirmOptimization":null}),
-    )
+        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"propFirmOptimization":null}))
 }

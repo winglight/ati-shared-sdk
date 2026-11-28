@@ -296,10 +296,21 @@ fn take_fields(value: &Value, keys: &[&str]) -> Value {
     )
 }
 
-fn write_json(output: &Path, name: &str, value: &Value) -> Result<()> {
-    let mut stream = BufWriter::new(File::create_new(output.join(name))?);
+fn write_json(output: &Path, name: &str, value: &impl serde::Serialize) -> Result<()> {
+    let mut stream = BufWriter::with_capacity(128 * 1024, File::create_new(output.join(name))?);
     json_line(&mut stream, value)?;
     stream.flush()?;
+    Ok(())
+}
+
+fn write_report(output: &Path, report: &impl serde::Serialize, verify_readback: bool) -> Result<()> {
+    write_json(output, "studio-report.json", report)?;
+    if verify_readback {
+        let readback: Value = serde_json::from_slice(&fs::read(output.join("studio-report.json"))?)?;
+        if readback != serde_json::to_value(report)? {
+            return Err(invalid("Studio report readback differs from constructed result"));
+        }
+    }
     Ok(())
 }
 
@@ -317,12 +328,16 @@ pub fn run(
 }
 
 pub(super) fn build(
-    input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant, verify_readback: bool,
+    mut input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant, verify_readback: bool,
 ) -> Result<()> {
     let native = clock.elapsed().as_secs_f64();
     let report_started = Instant::now();
     let simulation = matches!(task, Task::Simulation);
     let request = request(&input, simulation)?;
+    let single_clock_trace = match &mut input.replay {
+        ReportReplay::SingleClock(report) => Some(std::mem::take(&mut report.trace)),
+        ReportReplay::MarketMomentum { .. } => None,
+    };
     let generated;
     let sources = match &input.replay {
         ReportReplay::MarketMomentum { decisions, .. } => {
@@ -334,40 +349,41 @@ pub(super) fn build(
     let trades = trades(&input, sources, simulation)?;
     let trace = match &input.replay {
         ReportReplay::MarketMomentum { economics, .. } => trace::build(&input, economics, sources, &trades, output, report_only)?,
-        ReportReplay::SingleClock(report) => report.trace.clone(),
+        ReportReplay::SingleClock(_) => single_clock_trace.expect("captured single-clock trace"),
     };
     let window = json!({"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),
         "requestedStartTime":utc_clock(input.spec.start),"executionStartTime":utc_clock(input.spec.start),"warmupSkippedInterval":null});
     let data = metrics::Data::new(&input, &trades)?;
-    let mut report = if simulation {
-        simulation::build(&input, sources, &trades, &data, &request, window, &trace)?
+    let generated_at = || json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
+    let fields = if simulation {
+        let mut report = simulation::build(&input, sources, &trades, &data, &request, window, &trace)?;
+        report["executionTrace"] = trace;
+        report["generatedAt"] = generated_at();
+        if matches!(input.replay, ReportReplay::SingleClock(_)) {
+            report["runtimeBaseline"] = simulation::runtime_baseline(&report);
+        }
+        write_report(output, &report, verify_readback)?;
+        report.as_object().expect("Studio report object").keys().cloned().collect::<Vec<_>>()
     } else {
-        backtest::build(&input, &trades, &data, &request, window)?
+        let mut report = backtest::build(&input, &trades, &data, &request, window)?;
+        report.fields.insert("engineeringPerformance".into(),
+            backtest::engineering_performance(native, report_started.elapsed().as_secs_f64()));
+        report.fields.insert("executionTrace".into(), trace);
+        report.fields.insert("generatedAt".into(), generated_at());
+        write_report(output, &report, verify_readback)?;
+        let mut fields = report.fields.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        fields.extend(["chart".into(), "curves".into()]);
+        fields.sort_unstable();
+        fields
     };
-    if !simulation {
-        report["engineeringPerformance"] =
-            backtest::engineering_performance(native, report_started.elapsed().as_secs_f64());
-    }
-    report["executionTrace"] = trace;
-    report["generatedAt"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
-    if simulation && matches!(input.replay, ReportReplay::SingleClock(_)) {
-        report["runtimeBaseline"] = simulation::runtime_baseline(&report);
-    }
     let rows = json!(trades.iter().map(|trade| &trade.row).collect::<Vec<_>>());
-    write_json(output, "studio-report.json", &report)?;
     write_json(output, "trades.json", &rows)?;
     if verify_readback {
-        let readback: Value = serde_json::from_slice(&fs::read(output.join("studio-report.json"))?)?;
         let trade_readback: Value = serde_json::from_slice(&fs::read(output.join("trades.json"))?)?;
-        if readback != report || trade_readback != rows {
-            return Err(invalid("Studio report readback differs from constructed result"));
+        if trade_readback != rows {
+            return Err(invalid("Studio trade readback differs from constructed result"));
         }
     }
-    let fields = report
-        .as_object()
-        .expect("Studio report object")
-        .keys()
-        .collect::<Vec<_>>();
     write_json(
         output,
         "measurement.json",

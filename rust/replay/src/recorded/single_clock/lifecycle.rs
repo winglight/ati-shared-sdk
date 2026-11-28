@@ -1,6 +1,6 @@
 //! Local single-lot lifecycle for the Studio next-observed-open contract.
 
-use std::{collections::{BTreeMap, VecDeque}, io::Write};
+use std::{borrow::Cow, collections::{BTreeMap, VecDeque}, io::Write};
 
 use chrono::NaiveTime;
 use serde::Serialize;
@@ -12,7 +12,7 @@ use crate::{
     plan::{POINT_VALUE, TICK_SIZE},
 };
 
-use super::Execution;
+use super::{Execution, decision::Signal};
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
@@ -78,13 +78,40 @@ impl TradingWindow {
     fn contains(&self, bar: Bar) -> bool {
         let hour = bar.start.rem_euclid(86400) as u32;
         let clock = NaiveTime::from_num_seconds_from_midnight_opt(hour, 0).expect("UTC day clock");
-        let (start, end) = if Self::daylight(bar) { self.daylight } else { self.standard };
+        self.contains_at(clock, Self::daylight(bar))
+    }
+
+    fn contains_at(&self, clock: NaiveTime, daylight: bool) -> bool {
+        let (start, end) = if daylight { self.daylight } else { self.standard };
         if start <= end {
             (start..=end).contains(&clock)
         } else {
             clock >= start || clock <= end
         }
     }
+}
+
+pub(in crate::recorded) fn time_window_metrics(params: &Value, stamp: i64, daylight: bool) -> Result<(bool, Value)> {
+    let second = stamp.rem_euclid(86_400) as u32;
+    let clock = NaiveTime::from_num_seconds_from_midnight_opt(second, 0).expect("UTC day clock");
+    let mut metrics = json!({"timeUtc":clock.format("%H:%M").to_string(),"timezone":params["timezone"],"daylightSaving":daylight});
+    let windows = params["windows"].as_array().ok_or_else(|| invalid("missing Studio risk windows"))?;
+    let mut labels = Vec::with_capacity(windows.len());
+    for window in windows {
+        let parsed = TradingWindow::parse(window)?;
+        let label = field(window, "label")?;
+        if parsed.contains_at(clock, daylight) {
+            metrics["matchedWindow"] = json!(label);
+            return Ok((true, metrics));
+        }
+        let (start, end) = if daylight { parsed.daylight } else { parsed.standard };
+        labels.push(format!("{label}:{}-{}Z", start.format("%H:%M"), end.format("%H:%M")));
+    }
+    if labels.is_empty() {
+        return Err(invalid("Studio trading window rule requires a frozen window"));
+    }
+    metrics["windowsUtc"] = json!(labels);
+    Ok((false, metrics))
 }
 
 enum Risk {
@@ -165,25 +192,33 @@ struct EntryOrder {
     id: String,
 }
 
-struct SourceSignal {
+struct SourceSignal<'a> {
     row: Value,
     key: String,
+    action: &'static str,
+    symbol: &'a str,
 }
 
-impl SourceSignal {
-    fn new(signal: &Value, run_id: Option<&str>) -> Result<Self> {
-        let timestamp = field(signal, "timestamp")?.replace('T', " ");
-        let mut row = signal.clone();
-        row["timestamp"] = json!(timestamp);
-        let key = if let Some(run_id) = run_id {
-            let payload = json!({"runId": run_id, "signal": row});
-            let mut bytes = Vec::new();
-            payload.serialize(&mut serde_json::Serializer::with_formatter(&mut bytes, SpacedJson))?;
-            format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(&bytes)?)))
+impl<'a> SourceSignal<'a> {
+    fn new(mut signal: Signal<'a>, run_id: Option<&str>, bytes: &mut Vec<u8>) -> Result<Self> {
+        signal.timestamp = Cow::Owned(signal.timestamp.replace('T', " "));
+        bytes.clear();
+        if let Some(run_id) = run_id {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Identity<'a> {
+                run_id: &'a str,
+                signal: &'a Signal<'a>,
+            }
+            let payload = Identity { run_id, signal: &signal };
+            payload.serialize(&mut serde_json::Serializer::with_formatter(&mut *bytes, SpacedJson))?;
         } else {
-            format!("{:x}", Sha256::digest(ascii_json(&format!("{row}:0"))))
-        };
-        Ok(Self { row, key })
+            serde_json::to_writer(&mut *bytes, &signal)?;
+            bytes.extend_from_slice(b":0");
+        }
+        let key = format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes()));
+        let row = if matches!(signal.action, "BUY" | "SELL") { serde_json::to_value(&signal)? } else { Value::Null };
+        Ok(Self { row, key, action: signal.action, symbol: signal.symbol })
     }
 
     fn order(mut self, source_time: i64, index: usize, simulation: bool) -> EntryOrder {
@@ -216,11 +251,11 @@ impl serde_json::ser::Formatter for SpacedJson {
     }
 }
 
-fn ascii_json(value: &str) -> String {
+fn ascii_json(value: &str) -> Cow<'_, str> {
     use std::fmt::Write as _;
 
     if value.is_ascii() {
-        return value.to_owned();
+        return Cow::Borrowed(value);
     }
     let mut output = String::with_capacity(value.len());
     for character in value.chars() {
@@ -232,7 +267,7 @@ fn ascii_json(value: &str) -> String {
             }
         }
     }
-    output
+    Cow::Owned(output)
 }
 
 struct Lot {
@@ -272,6 +307,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     cash: f64,
     account: Option<Account>,
     days: BTreeMap<i64, (usize, f64)>,
+    identity_json: Vec<u8>,
     pub(super) execution: Option<ReportExecution>,
     pub(super) report_risk: Option<&'a Value>,
 }
@@ -332,6 +368,7 @@ impl<'a> Ledger<'a> {
             cash: terms.initial_cash,
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
             days: BTreeMap::new(),
+            identity_json: Vec::new(),
             execution: None,
             report_risk: None,
         })
@@ -365,7 +402,7 @@ impl<'a> Ledger<'a> {
                 let kind = field(rule, "type")?;
                 let params = &rule["params"];
                 let blocked = rejected_by == Some(id);
-                if blocked && kind != "max_notional" {
+                if blocked && !matches!(kind, "max_notional" | "time_window_gate") {
                     return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
                 }
                 let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":if blocked {"block"} else {"allow"}});
@@ -380,19 +417,14 @@ impl<'a> Ledger<'a> {
                         }))
                     }
                     "time_window_gate" => {
-                        let windows = params["windows"].as_array().ok_or_else(|| invalid("missing Studio account risk windows"))?;
-                        let mut label = None;
-                        for window in windows {
-                            if TradingWindow::parse(window)?.contains(bar) {
-                                label = Some(field(window, "label")?);
-                                break;
-                            }
+                        let (allowed, metrics) = time_window_metrics(params, bar.start, TradingWindow::daylight(bar))?;
+                        if allowed == blocked {
+                            return Err(invalid("Studio trading window evidence differs from the rejection decision"));
                         }
-                        let label = label.ok_or_else(|| invalid("admitted entry has no matching risk window"))?;
-                        ("signal timestamp is inside an allowed trading window", json!({
-                            "timeUtc": &utc_clock(bar.start)[11..16], "timezone": params["timezone"],
-                            "daylightSaving": TradingWindow::daylight(bar), "matchedWindow": label,
-                        }))
+                        if blocked {
+                            result["reason"] = json!("signal timestamp is outside allowed trading windows");
+                        }
+                        ("signal timestamp is inside an allowed trading window", metrics)
                     }
                     "max_notional" => {
                         let maximum = positive_number(params, "maxNotional")?;
@@ -427,7 +459,7 @@ impl<'a> Ledger<'a> {
         Ok(decisions)
     }
 
-    pub(super) fn step(&mut self, bar: Bar, signals: &[Value], last: bool) -> Result<Events> {
+    pub(super) fn step(&mut self, bar: Bar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
         let mut result = Events {
             events: Vec::new(), trades: Vec::new(), observations: None, days: None,
             filled: false, sources: Vec::new(),
@@ -458,9 +490,10 @@ impl<'a> Ledger<'a> {
                 account.event(Step::Fill { time: bar.start });
             }
         }
-        let sources = signals.iter().map(|signal| SourceSignal::new(signal, self.run_id)).collect::<Result<Vec<_>>>()?;
+        let sources = signals.into_iter().map(|signal| SourceSignal::new(signal, self.run_id, &mut self.identity_json))
+            .collect::<Result<Vec<_>>>()?;
         for source in &sources {
-            result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.row["action"], source.row["symbol"], source.key]));
+            result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
         }
         let protection = self.lot.as_ref().and_then(|lot| lot.stop)
             .and_then(|stop| stop_fill(bar, Side::Long, stop));
@@ -470,7 +503,7 @@ impl<'a> Ledger<'a> {
                 let price = protection.as_ref().map_or(bar.low, |fill| fill.raw_price);
                 self.cash + (price - lot.entry_price) * POINT_VALUE
             });
-            let referenced = sources.iter().any(|source| source.row["action"] == "BUY");
+            let referenced = sources.iter().any(|source| source.action == "BUY");
             account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled, referenced)?;
         }
         if let Some(lot) = self.lot.as_mut() {
@@ -493,7 +526,7 @@ impl<'a> Ledger<'a> {
                 } else if lot.bars >= self.exit.holding_bars || bar.end - lot.entry >= self.exit.holding_seconds {
                     self.pending_exit = Some(("time_stop_max_holding", self.exit.holding_rule.clone()));
                     ("EXIT_POSITION", Some(self.exit.holding_rule.as_str()))
-                } else if signals.iter().any(|signal| signal["action"] == "EXIT_LONG") {
+                } else if sources.iter().any(|signal| signal.action == "EXIT_LONG") {
                     self.pending_exit = Some(("reverse_signal", self.exit.reverse_rule.clone()));
                     ("EXIT_POSITION", Some(self.exit.reverse_rule.as_str()))
                 } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| stop > &current)) {
@@ -506,7 +539,7 @@ impl<'a> Ledger<'a> {
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
             }
         }
-        if let Some(entry) = sources.into_iter().find(|signal| signal.row["action"] == "BUY") {
+        if let Some(entry) = sources.into_iter().find(|signal| signal.action == "BUY") {
             result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), false, self.pending_exit.is_some(), true, entry.key]));
             if self.lot.is_none() && self.pending_exit.is_none() {
                 let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;

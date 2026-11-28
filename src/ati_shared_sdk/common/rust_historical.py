@@ -12,7 +12,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from struct import Struct
-from typing import Any
+from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
@@ -25,6 +25,7 @@ _BAR = Struct("<qi5dB")
 _MAX_BATCH = 8192
 _MAX_PLAN_BYTES = 512 * 1024
 _ZONE = ZoneInfo("America/New_York")
+_Report = TypeVar("_Report")
 
 
 def _epoch(clock: datetime) -> int:
@@ -133,7 +134,8 @@ async def run_historical_studio(
     chart: Mapping[str, Any] | None = None,
     backtest_metadata: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
-) -> dict[str, Any]:
+    report_decoder: Callable[[bytes], _Report] | None = None,
+) -> dict[str, Any] | _Report:
     """Submit one prepared task and read the native report after successful exit.
 
     The caller owns source binding and output storage. Each iterator is fully
@@ -204,7 +206,7 @@ async def run_historical_studio(
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)
-        return await asyncio.to_thread(_read_report, output, run_id)
+        return await asyncio.to_thread(_read_report, output, run_id, report_decoder)
     except (BrokenPipeError, ConnectionResetError) as error:
         await process.wait()
         raise _failure(await stderr) from error
@@ -248,10 +250,18 @@ def _failure(stderr: bytes) -> ValueError:
     return ValueError(detail or "RUST_STUDIO_PROCESS_FAILED")
 
 
-def _read_report(output: Path, run_id: str) -> dict[str, Any]:
-    from pydantic_core import from_json
+def _read_report(
+    output: Path, run_id: str, decoder: Callable[[bytes], _Report] | None = None,
+) -> dict[str, Any] | _Report:
+    payload = (output / "studio-report.json").read_bytes()
+    if decoder is None:
+        from pydantic_core import from_json
 
-    report = from_json((output / "studio-report.json").read_bytes(), allow_inf_nan=False)
-    if not isinstance(report, dict) or report.get("runId") != run_id:
+        report = from_json(payload, allow_inf_nan=False)
+        report_run_id = report.get("runId") if isinstance(report, dict) else None
+    else:
+        report = decoder(payload)
+        report_run_id = getattr(report, "run_id", None)
+    if report_run_id != run_id:
         raise ValueError("RUST_STUDIO_REPORT_IDENTITY_MISMATCH")
     return report
