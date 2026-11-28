@@ -10,36 +10,30 @@ use crate::{Result, invalid};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Input {
-    analysis_id: String,
-    source: Value,
-    generated_at: String,
-    seed: Value,
-    iteration_count: usize,
-    methods: Vec<String>,
-    constraints: Value,
-    stress: Value,
-    orders: Vec<Value>,
-    risks: Vec<RiskEvent>,
-    signal_days: Vec<String>,
-    diagnostics: Value,
+    pub(crate) analysis_id: String,
+    pub(crate) source: Value,
+    pub(crate) generated_at: String,
+    pub(crate) seed: Value,
+    pub(crate) iteration_count: usize,
+    pub(crate) methods: Vec<String>,
+    pub(crate) constraints: Value,
+    pub(crate) stress: Value,
+    pub(crate) orders: Vec<Value>,
+    pub(crate) risks: Vec<RiskEvent>,
+    pub(crate) signal_days: Vec<String>,
+    pub(crate) diagnostics: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RiskEvent {
-    row: Value,
-    new_york_date: Option<String>,
+pub(crate) struct RiskEvent {
+    pub(crate) row: Value,
+    pub(crate) new_york_date: Option<String>,
 }
 
 pub(crate) fn run(reader: impl Read, mut writer: impl Write) -> Result<()> {
     let input: Input = serde_json::from_reader(reader)?;
-    if !(100..=20_000).contains(&input.iteration_count)
-        || !matches!(input.source["type"].as_str(), Some("studio_simulation" | "local_simulation"))
-        || input.analysis_id.is_empty()
-    {
-        return Err(invalid("invalid simulation stress input"));
-    }
-    serde_json::to_writer(&mut writer, &input.report())?;
+    serde_json::to_writer(&mut writer, &input.evaluate()?)?;
     writer.flush()?;
     Ok(())
 }
@@ -297,6 +291,16 @@ fn parameter_fragility(diagnostics: &Value, metrics: Value) -> Value {
 }
 
 impl Input {
+    pub(crate) fn evaluate(&self) -> Result<Value> {
+        if !(100..=20_000).contains(&self.iteration_count)
+            || !matches!(self.source["type"].as_str(), Some("studio_simulation" | "local_simulation"))
+            || self.analysis_id.is_empty()
+        {
+            return Err(invalid("invalid simulation stress input"));
+        }
+        Ok(self.report())
+    }
+
     fn report(&self) -> Value {
         let mut report = json!({"analysisId":self.analysis_id, "source":self.source, "generatedAt":self.generated_at,
             "config":{"seed":self.seed,"iterationCount":self.iteration_count,"algorithmVersion":"mc.v6","methods":self.methods},

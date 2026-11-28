@@ -44,7 +44,18 @@ fn process_cpu_seconds() -> Result<f64> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    if let [command, job, socket, output] = args.as_slice()
+        && command == "historical-studio-local-redis"
+    {
+        return recorded::run_historical_local_redis(&PathBuf::from(job), &PathBuf::from(socket), &PathBuf::from(output));
+    }
     if let [command] = args.as_slice() {
+        #[cfg(unix)]
+        if command == "historical-studio-source-order" {
+            let order = recorded::historical_source_order(io::stdin().lock())?;
+            return json_line(&mut io::stdout().lock(), order);
+        }
         if command == "historical-studio-version" {
             println!("{}", recorded::HISTORICAL_PLAN_VERSION);
             return Ok(());

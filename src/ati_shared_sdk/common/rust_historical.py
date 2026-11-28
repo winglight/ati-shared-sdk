@@ -96,7 +96,7 @@ def _ny_offset_at_hour(hour: int) -> int:
     return int(local.utcoffset().total_seconds())
 
 
-def _encode_columns(batch: HistoricalBarColumns, width: int) -> bytes:
+def _encode_columns(batch: HistoricalBarColumns, width: int, flags: int = 0) -> bytes:
     import numpy as np
 
     fields = ("open", "high", "low", "close", "volume")
@@ -112,7 +112,7 @@ def _encode_columns(batch: HistoricalBarColumns, width: int) -> bytes:
     offsets = np.fromiter((_ny_offset_at_hour(int(hour)) for hour in hours), dtype=np.int32, count=len(hours))
     packet["timestamp"] = labels
     packet["clock"] = (closes + offsets[index]) % 86_400
-    packet["flags"] = 0
+    packet["flags"] = flags
     for field in fields:
         column = batch.rows.column(field)
         if column.null_count:
@@ -121,7 +121,7 @@ def _encode_columns(batch: HistoricalBarColumns, width: int) -> bytes:
     return _LENGTH.pack(len(batch)) + packet.tobytes()
 
 
-async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None):
+async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0):
     previous_hour = None
     offset = 0
     async with aclosing(bars) as batches:
@@ -129,7 +129,7 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
             if not 0 < len(batch) <= _MAX_BATCH:
                 raise ValueError("RUST_STUDIO_BATCH_SIZE_INVALID")
             if isinstance(batch, HistoricalBarColumns):
-                writer.write(_encode_columns(batch, width))
+                writer.write(_encode_columns(batch, width, columnar_flag))
                 await writer.drain()
                 continue
             packet = bytearray(_LENGTH.size + len(batch) * _BAR.size)
@@ -353,7 +353,7 @@ async def run_prepared_portfolio(
             raise ValueError("RUST_PORTFOLIO_SOURCE_RECEIPT_MISMATCH")
         for symbol, timeframe in pairs:
             await _write_series(process.stdin, read_batches(symbol, timeframe), widths[timeframe],
-                                preserve_close_aliases=True, named_source=(symbol, timeframe))
+                                preserve_close_aliases=True, named_source=(symbol, timeframe), columnar_flag=32)
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)

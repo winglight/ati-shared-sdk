@@ -665,7 +665,7 @@ fn execute(
     let digest = format!("{:x}", Sha256::digest(manifest_bytes));
     if let Some((plan, report_only, started)) = report {
         let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled())?;
-        let capture = report::Capture::new(output, plan, score_start, input_end, report_only)?;
+        let capture = report::Capture::new(output, plan, score_start, input_end, report_only, super::studio::trace::DEFAULT_LIMIT)?;
         let input = program.replay_report(&workflow, bars.into_iter().map(Ok), ledger, capture, plan, score_start, digest)?;
         return studio::build(input, output, plan.task()?, report_only, started, true);
     }

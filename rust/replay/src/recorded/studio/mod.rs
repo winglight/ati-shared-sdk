@@ -2,8 +2,8 @@
 
 mod audit;
 mod backtest;
-mod metrics;
-mod simulation;
+pub(super) mod metrics;
+pub(super) mod simulation;
 pub(super) mod trace;
 
 use std::{
@@ -30,13 +30,13 @@ use crate::{
 };
 
 const SYMBOL: &str = "MNQ";
-const PRICE_VERSION: &str = "historical-execution-prices.v2";
+pub(super) const PRICE_VERSION: &str = "historical-execution-prices.v2";
 
 pub(super) struct DayEquity {
     pub(super) rows: Vec<Value>,
     pub(super) contract: Value,
     ending: f64,
-    returns: Vec<f64>,
+    pub(super) returns: Vec<f64>,
 }
 
 pub(super) fn observed_data_days(
@@ -193,7 +193,7 @@ fn spaced_digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(spaced))
 }
 
-fn decorate(base: &Value, fields: Value) -> Value {
+pub(super) fn decorate(base: &Value, fields: Value) -> Value {
     let mut base = base.as_object().expect("report object").clone();
     base.extend(fields.as_object().expect("report fields").clone());
     Value::Object(base)
@@ -291,7 +291,7 @@ fn request(input: &ReportInput, simulation: bool) -> Result<Value> {
     ))
 }
 
-fn take_fields(value: &Value, keys: &[&str]) -> Value {
+pub(super) fn take_fields(value: &Value, keys: &[&str]) -> Value {
     Value::Object(
         keys.iter()
             .map(|key| ((*key).to_owned(), value[*key].clone()))
@@ -362,7 +362,7 @@ pub(super) fn build(
         let mut report = simulation::build(&input, sources, &trades, &data, &request, window, &trace)?;
         report["executionTrace"] = trace;
         report["generatedAt"] = generated_at();
-        if matches!(input.replay, ReportReplay::SingleClock(_)) {
+        if input.spec.request.is_some() {
             report["runtimeBaseline"] = simulation::runtime_baseline(&report);
         }
         write_report(output, &report, verify_readback)?;

@@ -5,6 +5,7 @@ import asyncio
 from datetime import UTC, datetime
 import hashlib
 import json
+from math import ceil
 from pathlib import Path
 from statistics import median
 import sys
@@ -145,6 +146,15 @@ def transport_receipt(market, sources):
 
 async def frozen_worker(frozen, output, implementation, binary, socket):
     task = json.loads(frozen.read_text())
+    if implementation == "python" and (trace_limit := task.get("traceLimit")) is not None:
+        from ati_shared_sdk.common.historical_runtime.event_trace import NativeExecutionTrace
+
+        original_init = NativeExecutionTrace.__init__
+
+        def capture_complete_trace(self, run_id, *, limit=5000, timeframe="5m"):
+            original_init(self, run_id, limit=max(limit, trace_limit), timeframe=timeframe)
+
+        NativeExecutionTrace.__init__ = capture_complete_trace
     args = argparse.Namespace(rust_bin=binary, output=output, report_only=True)
     output.mkdir()
     async with Redis(unix_socket_path=str(socket)) as redis:
@@ -157,11 +167,54 @@ async def frozen_worker(frozen, output, implementation, binary, socket):
         (output / "worker-receipt.json").write_text(json.dumps(receipt))
 
 
+async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
+    from ati_shared_sdk.common.market_data.references import freeze_native_redis_bar_reads
+    from ati_shared_sdk.common.rust_historical import _encode_plan
+    from strategy_studio_service.simulation_run_evidence import expected_request_identity
+
+    request = studio.KIND_REQUESTS[kind].model_validate(packet["request"] | {"marketDataSnapshotLocator": locator})
+    service = studio.FrozenStudioContext(workflow)
+    runner = studio.StudioBacktestRunner(service)
+    definition = service.workflow
+    chart = metadata = identity = None
+    if kind == "backtest":
+        definition = runner._apply_node_overrides(definition, request.parameters.node_overrides)
+        definition = runner._project_workflow_symbols_for_backtest(definition, request)
+        width = runner._timeframe_seconds(request.timeframe)
+        estimate = ceil((request.end_time - request.start_time).total_seconds() / width) + 1
+        limit = runner._configured_full_workflow_signal_max_bars()
+        windows = (runner._virtual_chunk_windows(request, runner._derive_bar_subscriptions(definition, request), limit=limit)
+                   if estimate > limit > 0 else ())
+        chart = {"points": runner._max_report_series_points(),
+                 "windowEnds": [int(end.timestamp()) for _, end in windows], "estimatedBars": estimate if windows else None}
+        metadata = {key: packet["summary"].get(key) for key in ("specHash", "eeVariantId")}
+    payload = request.model_dump(mode="json", by_alias=True)
+    if kind == "simulation":
+        identity = expected_request_identity(payload)
+    framed = _encode_plan(kind=kind, run_id=packet["runId"],
+                          workflow=definition.model_dump(mode="json", by_alias=True, exclude_none=True), request=payload,
+                          start=request.start_time, end=request.end_time, report_only=True, chart=chart,
+                          request_identity=identity, backtest_metadata=metadata)
+    process = await asyncio.create_subprocess_exec(str(args.rust_bin.resolve()), "historical-studio-source-order",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    observed, failure = await process.communicate(framed)
+    if process.returncode != 0:
+        raise ValueError(f"native source-order admission failed: {failure.decode(errors='replace')}")
+    sources = json.loads(observed)
+    reads = freeze_native_redis_bar_reads(locator, sources=sources, end=request.end_time,
+                                         bindings=getattr(request, "market_data_source_bindings", None))
+    output = args.output / f"{kind}-native-redis-task.json"
+    output.write_text(json.dumps({"schema":"ati-studio-redis-bars.v1", "task":json.loads(framed[4:]),
+                                  "sources":reads, "ttlSeconds":30*86400, "traceLimit":args.trace_limit}, allow_nan=False))
+    return output, sources
+
+
 async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources):
     frozen = args.output / f"{kind}-frozen-task.json"
     frozen.write_text(json.dumps({"kind": kind, "workflow": workflow, "packet": packet, "locator": locator,
                                  "timeframe": timeframe, "sources": sources,
-                                 "columnar": not args.row_transport}, allow_nan=False))
+                                 "columnar": not args.row_transport, "traceLimit":args.trace_limit}, allow_nan=False))
+    native = await freeze_native_redis_worker(args, kind, workflow, packet, locator) if args.native_redis_cold else None
     samples = []
     for index in range(args.cold_repeats):
         order = ("python", "rust") if index % 2 == 0 else ("rust", "python")
@@ -169,20 +222,27 @@ async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources
         for implementation in order:
             target = args.output / f"{kind}-{index + 1}-{implementation}"
             started = perf_counter()
+            direct = native is not None and implementation == "rust"
+            command = ([str(args.rust_bin.resolve()), "historical-studio-local-redis", str(native[0]),
+                        str(args.redis_socket), str(target)] if direct else
+                       [sys.executable, __file__, "_frozen-worker", str(frozen), str(target), implementation,
+                        str(args.rust_bin.resolve()), str(args.redis_socket)])
             process = await asyncio.create_subprocess_exec(
-                sys.executable, __file__, "_frozen-worker", str(frozen), str(target), implementation,
-                str(args.rust_bin.resolve()), str(args.redis_socket),
+                *command,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             )
             _, stderr = await process.communicate()
             if process.returncode:
                 raise RuntimeError(f"{kind} {implementation} exited {process.returncode}: {stderr.decode(errors='replace')}")
-            reports[implementation] = json.loads((target / f"{kind}-{implementation}.json").read_bytes())
+            report_name = "studio-report.json" if direct else f"{kind}-{implementation}.json"
+            reports[implementation] = json.loads((target / report_name).read_bytes())
             timings[implementation] = perf_counter() - started
-            receipts[implementation] = json.loads((target / "worker-receipt.json").read_bytes())
+            receipts[implementation] = ({"nativeRedis": True, "preparedSources": native[1]} if direct else
+                                        json.loads((target / "worker-receipt.json").read_bytes()))
         candidate = reports["rust"]
         proof = compare(reports["python"], candidate, candidate["tradeList"])
-        inner_timings = {lane: receipt.pop("executeAndWriteSeconds") for lane, receipt in receipts.items()}
+        inner_timings = {lane: receipt.pop("executeAndWriteSeconds") for lane, receipt in receipts.items()
+                         if "executeAndWriteSeconds" in receipt}
         sample = {"order": order, "pythonSeconds": timings["python"], "rustSeconds": timings["rust"],
                   "workerExecuteAndWriteSeconds": inner_timings, **proof, **receipts["rust"]}
         samples.append(sample)
@@ -320,7 +380,7 @@ async def verify(args):
             (args.output / f"{kind}-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
             print(json.dumps({"kind": kind, **proof}), flush=True)
     if measurements:
-        benchmark = {"freshProcess": True, "preparedRedis": True, "reportOnly": True,
+        benchmark = {"freshProcess": True, "preparedRedis": True, "reportOnly": True, "nativeRedis": args.native_redis_cold,
                      "sourceSha256": manifest["sources"][timeframe]["sha256"],
                      "rustSha256": hashlib.sha256(args.rust_bin.read_bytes()).hexdigest(), "modes": measurements}
         (args.output / "benchmark.json").write_text(json.dumps(benchmark, indent=2) + "\n")
@@ -356,9 +416,16 @@ def main():
     parser.add_argument("--acceptance", type=json.loads, help="Override simulation task acceptance requirements")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
+    parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")
+    parser.add_argument("--trace-limit", type=int, metavar="5000..10000",
+                        help="Retain a larger event trace for direct Redis parity checks")
     args = parser.parse_args()
+    if args.native_redis_cold and (args.cold_repeats <= 0 or args.row_transport):
+        parser.error("--native-redis-cold requires cold repetitions and the prepared Redis schema")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
+    if args.trace_limit is not None and (not args.native_redis_cold or not 5_000 <= args.trace_limit <= 10_000):
+        parser.error("--trace-limit must be between 5000 and 10000 and requires --native-redis-cold")
     asyncio.run(verify(args))
 
 

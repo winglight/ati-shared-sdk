@@ -22,6 +22,8 @@ use crate::{Result, invalid, json_line};
 const SCHEMA: &str = "ati-prepared-shared-account.v1";
 
 mod account_risk;
+mod backtest_report;
+mod simulation_report;
 mod studio_projection;
 use account_risk::Action as Liquidation;
 
@@ -42,6 +44,8 @@ struct Plan {
     account_rules: Option<account_risk::Rules>,
     studio_run_id: Option<String>,
     studio_chart_points: Option<usize>,
+    studio_backtest: Option<backtest_report::Envelope>,
+    studio_simulation: Option<simulation_report::Envelope>,
     #[serde(default)]
     context_sources: Vec<ContextSource>,
     sources: Vec<Source>,
@@ -184,6 +188,8 @@ impl Plan {
             || self.sources.is_empty() || self.max_open_positions == 0 || self.max_daily_entries == Some(0)
             || self.studio_run_id.as_ref().is_some_and(|id| id.is_empty() || id.chars().any(char::is_control))
             || self.studio_chart_points.is_some_and(|n| self.studio_run_id.is_none() || !(100..=50_000).contains(&n))
+            || self.studio_backtest.is_some() && self.studio_chart_points.is_none()
+            || self.studio_simulation.is_some() && (self.studio_run_id.is_none() || self.studio_backtest.is_some())
             || !self.slippage_ticks.is_finite() || self.slippage_ticks < 0.0
             || [self.hard_limits.max_gross_leverage, self.hard_limits.max_position_fraction].into_iter()
                 .flatten().any(|limit| !positive(limit))
@@ -767,8 +773,7 @@ impl<'a> Account<'a> {
             report["accountRisk"] = risk.evidence();
         }
         if let Some(studio) = self.studio {
-            report["studioProjection"] = studio.finish(self.plan, &self.markets,
-                &report["events"], &report["tradeList"])?;
+            report["studioProjection"] = studio.finish(self.plan, &self.markets, &report)?;
         }
         Ok(report)
     }

@@ -25,6 +25,8 @@ mod account;
 mod ledger;
 mod historical;
 mod portfolio;
+#[cfg(unix)]
+mod redis_bars;
 mod single_clock;
 mod studio;
 
@@ -33,6 +35,10 @@ pub use historical::{
 };
 pub use studio::run as run_studio;
 pub use portfolio::{run as run_portfolio, run_stream as run_portfolio_stream};
+#[cfg(unix)]
+pub(crate) use redis_bars::run as run_historical_local_redis;
+#[cfg(unix)]
+pub(crate) use historical::source_order as historical_source_order;
 pub use single_clock::{SignalTraceTask, run as run_single_clock_signals, run_studio as run_single_clock_studio};
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
@@ -103,6 +109,7 @@ struct ReportSpec {
     request_identity: Option<Value>,
     backtest_metadata: Option<Value>,
     record_account: bool,
+    trace_limit: usize,
     manifest_digest: String,
     workflow: serde_json::Value,
 }
@@ -124,6 +131,7 @@ const CLOSED: u8 = 2;
 const CLOSED_SNAKE_CASE: u8 = 4;
 const CLOSED_PLAIN: u8 = 8;
 const PREPARED_SOURCE: u8 = 16;
+const COLUMNAR_SOURCE: u8 = 32;
 const HORIZONS: [usize; 4] = [1, 3, 6, 12];
 
 struct Display {
@@ -552,6 +560,7 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
             start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
             quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0,
             request: None, request_identity: None, backtest_metadata: None, record_account: true,
+            trace_limit: studio::trace::DEFAULT_LIMIT,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,
         },

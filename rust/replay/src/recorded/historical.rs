@@ -21,8 +21,8 @@ use crate::{Result, formula::ScalarFormula, invalid, plan::Task, workflow::Workf
 pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v2";
 const MAX_PLAN_BYTES: usize = 512 * 1024;
 pub(super) const MAX_BATCH: usize = 8192;
-const MAX_ROWS: usize = 2_000_000;
-const BAR_BYTES: usize = 53;
+pub(super) const MAX_ROWS: usize = 2_000_000;
+pub(super) const BAR_BYTES: usize = 53;
 const GRAPH: &str = "82317208905ea353bf111bced44ff2e40c0221feb62ccc8a5e0e7224c1e714c0";
 const PRESENTATION_FIELDS: &[&str] = &[
     "workflowId", "name", "category", "description", "tags", "status", "rate",
@@ -381,7 +381,7 @@ impl<'a, R: Read> Bars<'a, R> {
         let mut source_flags = bytes[52];
         let mut allowed_flags = EXPLICIT_END | CLOSED;
         if self.preserve_close_aliases {
-            allowed_flags |= CLOSED_SNAKE_CASE | CLOSED_PLAIN;
+            allowed_flags |= CLOSED_SNAKE_CASE | CLOSED_PLAIN | super::COLUMNAR_SOURCE;
         }
         let end = time.checked_add(self.step).ok_or_else(|| invalid("RUST_STUDIO_BAR_INVALID"))?;
         if time % self.step != 0
@@ -456,6 +456,24 @@ fn native_workflow_width(plan: &Plan) -> Option<i64> {
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)>> {
+    let (plan, _) = read_plan::<Plan>(&mut source)?;
+    check_envelope(&plan)?;
+    if native_workflow_width(&plan).is_some() {
+        let program = single_clock::compile(&plan.workflow)?;
+        let primary = program.source();
+        let contexts = program.context_sources();
+        let include_primary = !contexts.contains(&primary);
+        Ok(contexts.into_iter().chain(include_primary.then_some(primary))
+            .map(|(symbol, frame)| (symbol.to_owned(), frame.to_owned())).collect())
+    } else {
+        check_request(&plan, Task::parse(&plan.kind)?)?;
+        compile(&plan.workflow)?;
+        Ok(["15m", "5m", "1m"].into_iter().map(|frame| ("MNQ".to_owned(), frame.to_owned())).collect())
+    }
+}
+
 pub fn check(mut source: impl Read) -> Result<()> {
     let (plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
@@ -491,6 +509,10 @@ pub(super) fn ready(receipt: &[u8]) -> Result<()> {
 }
 
 pub fn run(output: &Path, source: impl Read) -> Result<()> {
+    run_with_trace_limit(output, source, studio::trace::DEFAULT_LIMIT)
+}
+
+pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit: usize) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (plan, plan_digest) = read_plan::<Plan>(&mut source)?;
@@ -501,7 +523,7 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
         let mut program = single_clock::compile(&workflow)?;
         plan.check_timeframe(program.timeframe)?;
         let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
-        let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only)?;
+        let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
         let mut buffered_primary = None;
         if program.requires_context() {
@@ -576,6 +598,7 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
             quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
+            trace_limit,
             manifest_digest: plan_digest, workflow: plan.workflow,
         },
         Bars::new(&mut source, 60, plan.end),

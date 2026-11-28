@@ -7,10 +7,21 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
 
-use super::{Market, Plan, super::{HORIZONS, account::utc_clock, sample_indices,
+use super::{Market, Plan, backtest_report, simulation_report, super::{COLUMNAR_SOURCE, HORIZONS, account::utc_clock, sample_indices,
     single_clock::lifecycle::ascii_json, studio::observed_data_days}};
 
 const TRACE_LIMIT: usize = 10_000;
+
+pub(super) fn account_risk(risk: &Value, events: &[Value]) -> Value {
+    let mut result = risk.clone();
+    result["transitions"] = json!(events.iter().filter(|row| row["kind"] == "ACCOUNT_RISK").map(|row| {
+        let mut facts = row["facts"].clone();
+        facts["timestamp"] = json!(utc_clock(row["time"].as_i64().expect("account risk clock")));
+        facts["symbol"] = row["symbol"].clone();
+        facts
+    }).collect::<Vec<_>>());
+    result
+}
 
 pub(super) struct Capture<'a> {
     run_id: &'a str,
@@ -37,11 +48,12 @@ impl<'a> Capture<'a> {
         observations.1 = equity;
     }
 
-    pub(super) fn finish(self, plan: &Plan, markets: &[Market<'_>], events: &Value, trades: &Value) -> Result<Value> {
+    pub(super) fn finish(self, plan: &Plan, markets: &[Market<'_>], ledger: &Value) -> Result<Value> {
+        let events = ledger["events"].as_array().expect("captured native event list");
         let data_days = observed_data_days(&self.dates, plan.initial_cash, self.equity.len())?;
         let bars: BTreeMap<_, _> = markets.iter().map(|market| (market.source.symbol.as_str(), &market.bars)).collect();
         let mut forward = Vec::new();
-        let trades = trades.as_array().expect("captured native trade list").iter().enumerate().map(|(index, trade)| {
+        let trades = ledger["tradeList"].as_array().expect("captured native trade list").iter().enumerate().map(|(index, trade)| {
             let symbol = trade["symbol"].as_str().expect("native trade instrument");
             let opened = trade["entryTime"].as_i64().expect("native trade entry clock");
             let closed = trade["exitTime"].as_i64().expect("native trade exit clock");
@@ -66,12 +78,19 @@ impl<'a> Capture<'a> {
             Ok(trade)
         }).collect::<Result<Vec<_>>>()?;
         let count = bars.values().map(|rows| rows.len()).sum::<usize>();
-        let trace = self.trace(events.as_array().expect("captured native event list"), count)?;
+        let trace = self.trace(events, count)?;
         let symbols: BTreeMap<_, _> = bars.iter().map(|(&symbol, rows)| (symbol, rows.len())).collect();
         let mut projection = json!({"schemaVersion":"shared-account-studio-projection.v1", "tradeList":trades,
             "curves":{"equity":self.equity,"drawdown":self.drawdown,"dataDayEquity":data_days.rows},
             "maxDrawdownPct":self.max_fraction,"dataDayEquityContract":data_days.contract,"executionTrace":trace,
             "marketBarCounts":symbols,"forwardEntryRows":forward});
+        if let Some(envelope) = &plan.studio_simulation {
+            let (report,stress) = simulation_report::build(envelope, plan, markets, ledger, &projection)?;
+            projection["simulationReport"] = report;
+            if let Some(stress) = stress {
+                projection["simulationStress"] = stress;
+            }
+        }
         if let Some(points) = plan.studio_chart_points {
             let charts: BTreeMap<_, _> = markets.iter().map(|market| {
                 let symbol = market.source.symbol.as_str();
@@ -85,6 +104,11 @@ impl<'a> Capture<'a> {
                 (symbol, rows)
             }).collect();
             projection["chartBarsBySymbol"] = json!(charts);
+            if let Some(envelope) = &plan.studio_backtest {
+                if markets.iter().flat_map(|market| &market.bars).all(|bar| bar.source_flags & COLUMNAR_SOURCE != 0) {
+                    return backtest_report::build(envelope, plan, markets, points, ledger, projection, &data_days.returns);
+                }
+            }
         }
         Ok(projection)
     }

@@ -255,7 +255,7 @@ pub(in crate::recorded) struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     pub(in crate::recorded) fn new(
-        output: &Path, plan: &'a Plan, start: i64, end: i64, report_only: bool,
+        output: &Path, plan: &'a Plan, start: i64, end: i64, report_only: bool, trace_limit: usize,
     ) -> Result<Self> {
         let (display, stride) = if let Some(chart) = &plan.chart {
             if !(100..=50_000).contains(&chart.points) || chart.estimated_bars == 0
@@ -274,7 +274,7 @@ impl<'a> Capture<'a> {
         Ok(Self {
             plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
-            trace: Trace::default(), account: None,
+            trace: Trace { limit: trace_limit, ..Trace::default() }, account: None,
         })
     }
 
@@ -350,6 +350,7 @@ impl<'a> Capture<'a> {
         if self.account.is_some() && self.signals.buys + self.signals.sells != self.sources.len() {
             return Err(invalid("single-clock simulation has unsupported entry opportunity dispositions"));
         }
+        let trace_limit = self.trace.limit;
         let (trace, source_digest) = self.trace.finish(&self.plan.run_id, execution.bars);
         Ok(ReportInput {
             spec: ReportSpec {
@@ -358,7 +359,7 @@ impl<'a> Capture<'a> {
                 quantity: self.plan.execution.quantity, round_trip_fee: self.plan.execution.round_trip_fee,
                 request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
-                record_account: false, manifest_digest, workflow,
+                record_account: false, trace_limit, manifest_digest, workflow,
             },
             facts: ReportFacts { schema: "ati-local-single-clock-studio.v1", execution, account: self.account },
             display: self.display,
@@ -370,8 +371,6 @@ impl<'a> Capture<'a> {
     }
 }
 
-const TRACE_LIMIT: usize = 5000;
-
 #[derive(Default)]
 struct Trace {
     events: Vec<Value>,
@@ -380,6 +379,7 @@ struct Trace {
     source_digest: Sha256,
     canonical_event: Vec<u8>,
     sequence: usize,
+    limit: usize,
 }
 
 impl Trace {
@@ -433,7 +433,7 @@ impl Trace {
         serde_json::to_writer(&mut self.canonical_event, &event)?;
         self.canonical_event.push(b'\n');
         self.digest.update(&self.canonical_event);
-        if self.events.len() < TRACE_LIMIT {
+        if self.events.len() < self.limit {
             self.events.push(event);
         }
         Ok(())
@@ -444,8 +444,8 @@ impl Trace {
             "schemaVersion":"native-execution-trace.v1","runId":run_id,"coverage":"ACTUAL_SHARED_KERNEL_OBSERVATIONS",
             "observedBars":bars,"sourceWindowCompleteness":"OWNED_BY_HISTORICAL_DATA_ADMISSION","finalChunkObserved":true,
             "eventCount":self.sequence,"counts":self.counts,"computationMetrics":trace::computation(),
-            "eventStreamHash":format!("{:x}",self.digest.finalize()),"limit":TRACE_LIMIT,
-            "truncated":self.sequence>TRACE_LIMIT,
+            "eventStreamHash":format!("{:x}",self.digest.finalize()),"limit":self.limit,
+            "truncated":self.sequence>self.limit,
         });
         trace["events"] = Value::Array(self.events);
         (trace, format!("{:x}", self.source_digest.finalize()))

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::{ReportInput, SYMBOL, Sources, Trade, utc_clock};
 use crate::{Result, invalid, json_line};
 
-const LIMIT: usize = 5000;
+pub(in crate::recorded) const DEFAULT_LIMIT: usize = 5000;
 
 pub(in crate::recorded) fn computation() -> Value {
     json!({"basis":"ACTUAL_KERNEL_AND_FORMULA_EVALUATOR_INPUT_ROWS","numericOperations":"NOT_COUNTED","invocations":{},"inputRows":{}})
@@ -43,7 +43,8 @@ pub(super) fn build(
         .iter()
         .map(|trade| (trade.fill.time, trade))
         .collect();
-    let mut retained = Vec::with_capacity(LIMIT);
+    let limit = input.spec.trace_limit;
+    let mut retained = Vec::with_capacity(limit);
     let mut digest = Sha256::new();
     let mut counts = BTreeMap::<_, usize>::new();
     let mut filled_days = BTreeMap::<String, usize>::new();
@@ -160,7 +161,7 @@ pub(super) fn build(
         digest.update(event.to_string());
         digest.update(b"\n");
         *counts.entry(kind.to_owned()).or_default() += 1;
-        if retained.len() < LIMIT {
+        if retained.len() < limit {
             retained.push(event);
         }
     }
@@ -177,6 +178,6 @@ pub(super) fn build(
         json!({"schemaVersion":"native-execution-trace.v1","runId":input.spec.run_id,"coverage":"ACTUAL_SHARED_KERNEL_OBSERVATIONS",
         "observedBars":observed,"sourceWindowCompleteness":"OWNED_BY_HISTORICAL_DATA_ADMISSION","finalChunkObserved":true,
         "eventCount":sequence,"counts":counts,"computationMetrics":computation(),"eventStreamHash":format!("{:x}",digest.finalize()),
-        "limit":LIMIT,"truncated":sequence>LIMIT,"events":retained}),
+        "limit":limit,"truncated":sequence>limit,"events":retained}),
     )
 }

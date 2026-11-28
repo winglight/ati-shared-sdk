@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import AsyncIterator, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Any
 
@@ -889,6 +889,64 @@ def _coverage_references(
             if _coverage_timestamp(left["metadata"]["chunkEndTime"]) >= _coverage_timestamp(right["metadata"]["chunkStartTime"]):
                 raise ValueError("prepared reference chunks overlap")
     return selected
+
+
+def freeze_native_redis_bar_reads(locator, *, sources, end, bindings=None):
+    """Freeze this reader's selected immutable Redis payloads for the native worker."""
+    from zoneinfo import ZoneInfo
+    from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
+
+    manifest = _decode_locator(locator)
+    _validate_manifest_read_semantics(manifest, required_version=BAR_READ_SEMANTICS_VERSION)
+    if not all(manifest.get(key) is True for key in ("referencePreparationComplete", "sourceIdentityPinned", "endExclusive")):
+        raise ValueError("native Redis reads require pinned end-exclusive source coverage")
+    end = _coverage_timestamp(end)
+    market_zone = ZoneInfo("America/New_York")
+
+    def seconds(stamp):
+        value = _coverage_timestamp(stamp)
+        if value.microsecond:
+            raise ValueError("native Redis read requires whole-second source bounds")
+        return int(value.timestamp())
+
+    result = []
+    for symbol, timeframe in sources:
+        key = f"{symbol}|{timeframe}"
+        if (manifest.get("datasetEndExclusive") or {}).get(key, True) is not True:
+            raise ValueError("native Redis reads require an end-exclusive dataset")
+        start = max(_coverage_timestamp(manifest["startTime"]), _coverage_timestamp(manifest["datasetStartTimes"][key]))
+        upper = min(end + timedelta(microseconds=1), _coverage_timestamp(manifest["endTime"]),
+                    _coverage_timestamp(manifest["datasetEndTimes"][key]))
+        version, checksum = manifest["sourceDatasetVersions"][key], manifest["sourceManifestHashes"][key]
+        binding = (bindings or {}).get(key, {})
+        profile = (manifest.get("datasetProfiles") or {}).get(key, {})
+        if not version or not checksum or binding.get("sourceVersionId") not in (None, version) or (
+            binding.get("datasetId") not in (None, profile.get("datasetId"))
+        ):
+            raise ValueError("native Redis read binding differs from the prepared source")
+        if sum(reference["rowCount"] for reference in manifest["references"] if reference["datasetKey"] == key) != manifest["datasetRowCounts"][key]:
+            raise ValueError("native Redis read source row count mismatch")
+        references = _coverage_references(manifest, dataset_key=key, start=start, end=upper,
+                                          source_version=version, source_manifest=checksum)
+        chunks = []
+        for reference in references:
+            metadata = reference["metadata"]
+            if (metadata.get("sourceDatasetVersion"), metadata.get("sourceManifestHash")) != (version, checksum):
+                raise ValueError("native Redis chunk source identity mismatch")
+            chunks.append({"key": reference["redisKey"], "checksum": reference["checksum"], "rows": reference["rowCount"],
+                           "first": seconds(metadata["chunkStartTime"]), "last": seconds(metadata["chunkEndTime"])})
+        start_epoch = seconds(start)
+        inclusive = upper - timedelta(microseconds=1) - datetime(1970, 1, 1, tzinfo=UTC)
+        end_epoch = inclusive.days * 86_400 + inclusive.seconds
+        offsets = []
+        width = require_fixed_bar_timeframe_seconds(timeframe)
+        for hour in range(start_epoch // 3600, (end_epoch + width) // 3600 + 1):
+            shift = int(datetime.fromtimestamp(hour * 3600, market_zone).utcoffset().total_seconds())
+            if not offsets or offsets[-1][1] != shift:
+                offsets.append((hour * 3600, shift))
+        result.append({"symbol": symbol, "timeframe": timeframe, "start": start_epoch, "end": end_epoch,
+                       "newYorkOffsets": offsets, "chunks": chunks})
+    return result
 
 
 

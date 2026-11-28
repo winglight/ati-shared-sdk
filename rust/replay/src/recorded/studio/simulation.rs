@@ -93,7 +93,7 @@ fn orders(count: usize, not_filled: usize, days: f64, quantity: f64) -> Value {
         "referenceOrdersSource":"not_configured","referenceComparable":true,"referenceCompatibility":"comparable"})
 }
 
-fn accept(
+pub(in crate::recorded) fn accept(
     requirements: &Value,
     evaluated: usize,
     exits: usize,
@@ -190,7 +190,7 @@ fn suggested_next_sweep(input: &ReportInput) -> Value {
     json!({"available":!candidates.is_empty(),"selectionPolicy":"comparable_sample_first","source":"simulation_runner","candidates":candidates})
 }
 
-pub(super) fn runtime_baseline(report: &Value) -> Value {
+pub(in crate::recorded) fn runtime_baseline(report: &Value) -> Value {
     let signal = &report["signalDiagnostics"]["metrics"];
     let order = &report["orderDiagnostics"];
     let trade = &report["tradeDiagnostics"]["baseline"];
@@ -213,7 +213,7 @@ pub(super) fn runtime_baseline(report: &Value) -> Value {
     })
 }
 
-fn conclusions(
+pub(in crate::recorded) fn conclusions(
     signal: &Value,
     orders: &Value,
     trades: &Value,

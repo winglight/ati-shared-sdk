@@ -65,16 +65,7 @@ impl Data {
                 "settled cash does not reconcile with last data day",
             ));
         }
-        let (annualized, annualized_reason) = if ending > 0.0 {
-            let value = ((ending / input.spec.initial_cash).ln() * (252.0 / days.len() as f64)).exp_m1();
-            if value.is_finite() {
-                (Some(value), None)
-            } else {
-                (None, Some("ANNUALIZED_RETURN_NOT_REPRESENTABLE"))
-            }
-        } else {
-            (Some((ending - input.spec.initial_cash) / input.spec.initial_cash), None)
-        };
+        let (annualized, annualized_reason) = annualized_growth(input.spec.initial_cash, ending, days.len());
         Ok(Self {
             days,
             day_contract,
@@ -130,7 +121,7 @@ impl Stats {
 }
 
 #[derive(Default)]
-struct Bucket {
+pub(in crate::recorded) struct Bucket {
     all: Stats,
     buy: Stats,
     sell: Stats,
@@ -138,15 +129,19 @@ struct Bucket {
 
 impl Bucket {
     fn trade(&mut self, trade: &Trade<'_>) {
-        self.all.add(trade.exit.net);
-        let side = match trade.fill.side {
+        self.add(trade.fill.side, trade.exit.net);
+    }
+
+    pub(in crate::recorded) fn add(&mut self, side: Side, pnl: f64) {
+        self.all.add(pnl);
+        let side = match side {
             Side::Long => &mut self.buy,
             Side::Short => &mut self.sell,
         };
-        side.add(trade.exit.net);
+        side.add(pnl);
     }
 
-    fn report(&self) -> Value {
+    pub(in crate::recorded) fn report(&self) -> Value {
         decorate(
             &self.all.report(),
             json!({"sideStats":{"buy":self.buy.report(),"sell":self.sell.report()}}),
@@ -154,18 +149,27 @@ impl Bucket {
     }
 }
 
-pub(super) fn mean(sum: f64, count: usize) -> f64 {
+pub(in crate::recorded) fn annualized_growth(initial: f64, ending: f64, days: usize) -> (Option<f64>, Option<&'static str>) {
+    if days == 0 { return (Some(0.0), None); }
+    if ending <= 0.0 { return (Some((ending - initial) / initial), None); }
+    let ratio = ending / initial;
+    let growth = if ratio.is_finite() && ratio > 0.0 { ratio.ln() } else { ending.ln() - initial.ln() };
+    let value = (growth * (252.0 / days as f64)).exp_m1();
+    if value.is_finite() { (Some(value), None) } else { (None, Some("ANNUALIZED_RETURN_NOT_REPRESENTABLE")) }
+}
+
+pub(in crate::recorded) fn mean(sum: f64, count: usize) -> f64 {
     if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
-pub(super) fn round(value: f64, places: usize) -> f64 {
+pub(in crate::recorded) fn round(value: f64, places: usize) -> f64 {
     // Decimal-place rounding, including binary values next to a halfway tie.
     format!("{value:.places$}")
         .parse()
         .expect("finite rounded metric")
 }
 
-pub(super) fn moments(returns: &[f64]) -> (f64, f64) {
+pub(in crate::recorded) fn moments(returns: &[f64]) -> (f64, f64) {
     let avg = mean(returns.iter().sum(), returns.len());
     let variance = if returns.len() < 2 {
         0.0
