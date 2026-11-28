@@ -132,9 +132,10 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     return report, perf_counter() - start
 
 
-def transport_receipt(market, timeframe):
-    if market.sources != [("MNQ", timeframe)] or len(market.batch_sizes) < 2 or max(market.batch_sizes) > 8192:
-        raise ValueError(f"Rust worker did not use the bounded independent {timeframe} source")
+def transport_receipt(market, sources):
+    if (len(market.sources) != len(sources) or set(market.sources) != set(map(tuple, sources))
+            or len(market.batch_sizes) < 2 or max(market.batch_sizes) > 8192):
+        raise ValueError(f"Rust worker did not use the bounded independent sources {sources!r}")
     return {
         "preparedSources": market.sources,
         "preparedBatchSizes": market.batch_sizes,
@@ -152,14 +153,15 @@ async def frozen_worker(frozen, output, implementation, binary, socket):
                                    market, task["packet"], task["locator"], readback=False)
         receipt = {"executeAndWriteSeconds": elapsed}
         if implementation == "rust":
-            receipt.update(transport_receipt(market, task["timeframe"]))
+            receipt.update(transport_receipt(market, task.get("sources", [["MNQ", task["timeframe"]]])))
         (output / "worker-receipt.json").write_text(json.dumps(receipt))
 
 
-async def compare_cold(args, kind, workflow, packet, locator, timeframe):
+async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources):
     frozen = args.output / f"{kind}-frozen-task.json"
     frozen.write_text(json.dumps({"kind": kind, "workflow": workflow, "packet": packet, "locator": locator,
-                                 "timeframe": timeframe, "columnar": not args.row_transport}, allow_nan=False))
+                                 "timeframe": timeframe, "sources": sources,
+                                 "columnar": not args.row_transport}, allow_nan=False))
     samples = []
     for index in range(args.cold_repeats):
         order = ("python", "rust") if index % 2 == 0 else ("rust", "python")
@@ -199,21 +201,42 @@ async def verify(args):
         rule["params"]["maxNotional"] = args.max_notional
     service = studio.FrozenStudioContext(workflow)
     manifest = json.loads((args.fixture / "manifest.json").read_text())
-    [source] = [node["config"] for node in workflow["nodes"] if node["type"] == "source.market_bars"]
-    timeframe = source["timeframe"]
+    sources = list(dict.fromkeys((node["config"]["symbol"], node["config"]["timeframe"])
+                                for node in workflow["nodes"] if node["type"] == "source.market_bars"))
+    timeframe = workflow["executionProfile"]["timeframe"]
+    frames = list(dict.fromkeys([timeframe, *(frame for _, frame in sources)]))
     bars = read_bars(args.fixture, "MNQ", timeframe)
     if args.scored_bars is not None:
         score_start = datetime.fromtimestamp(manifest["scoreStart"], UTC)
         warmup = sum(bar["timestamp"] < score_start for bar in bars)
         bars = bars[:warmup + args.scored_bars]
-    studio.FRAMES = (timeframe,)
     measurements = {}
     async with Redis(unix_socket_path=str(args.redis_socket)) as redis:
         end_exclusive = int(bars[-1]["end"].timestamp())
-        base = await studio.seed(redis, args.fixture, manifest, end_exclusive)
+        fixtures = {"MNQ": args.fixture}
+        for item in args.extra_fixture:
+            symbol, separator, directory = item.partition("=")
+            if not separator or symbol in fixtures:
+                raise ValueError("--extra-fixture requires a distinct SYMBOL=PATH")
+            fixtures[symbol] = Path(directory)
+        base = None
+        for symbol in dict.fromkeys(symbol for symbol, _ in sources):
+            fixture = fixtures[symbol]
+            spec = json.loads((fixture / "manifest.json").read_text())
+            reference = studio.decode_reference_locator(await studio.seed(redis, fixture, spec, end_exclusive,
+                symbol=symbol, frames=[frame for asset, frame in sources if asset == symbol],
+                explicit_closure=args.explicit_closure))
+            if base is None:
+                base = reference
+                continue
+            for key in ("datasetStartTimes", "datasetEndTimes", "sourceDatasetVersions", "sourceManifestHashes", "datasetRowCounts"):
+                base[key].update(reference[key])
+            for key in ("datasets", "references"):
+                base[key].extend(reference[key])
         for kind in ("backtest", "simulation"):
             market = PreparedData(redis, columnar=not args.row_transport)
             packet = packet_for(args.fixture, workflow, bars, kind)
+            packet["request"]["timeframes"] = packet["summary"]["timeframes"] = frames
             packet["request"]["execution"]["initialCash"] = args.initial_cash
             packet["request"]["execution"]["slippageModel"]["ticks"] = args.slippage_ticks
             packet["request"]["execution"]["defaultQuantity"] = args.quantity
@@ -238,21 +261,22 @@ async def verify(args):
             request = studio.KIND_REQUESTS[kind].model_validate(packet["request"])
             if kind == "simulation":
                 runner = studio.StudioSimulationRunner(service, None)
-                [subscription] = runner._derive_bar_subscriptions(service.workflow, request)
-                lower = runner._subscription_history_start(subscription, request, service.workflow)
+                lower_for = lambda subscription: runner._subscription_history_start(subscription, request, service.workflow)
             else:
                 runner = studio.StudioBacktestRunner(service)
-                [subscription] = runner._derive_bar_subscriptions(service.workflow, request)
-                lower = runner._subscription_history_start(
+                lower_for = lambda subscription: runner._subscription_history_start(
                     subscription, request, service.workflow,
                     warmup_bars=runner._resolve_workflow_lookback(service.workflow),
                     requirement=runner._source_history_requirement(service.workflow, subscription.node_id),
                 )
-            sources = studio.decode_reference_locator(base)
-            sources["datasetStartTimes"][f"MNQ|{timeframe}"] = lower.astimezone(UTC).isoformat()
-            locator = studio.encode_reference_locator(sources)
+            locator = studio.decode_reference_locator(studio.encode_reference_locator(base))
+            for subscription in runner._derive_bar_subscriptions(service.workflow, request):
+                key = f"{subscription.symbol}|{subscription.timeframe}"
+                if key in locator["datasetStartTimes"]:
+                    locator["datasetStartTimes"][key] = lower_for(subscription).astimezone(UTC).isoformat()
+            locator = studio.encode_reference_locator(locator)
             if args.cold_repeats:
-                measurements[kind] = await compare_cold(args, kind, workflow, packet, locator, timeframe)
+                measurements[kind] = await compare_cold(args, kind, workflow, packet, locator, timeframe, sources)
                 continue
             compare_analysis = kind == "backtest" and args.backtest_monte_carlo
             python_analysis = {} if compare_analysis else None
@@ -268,12 +292,21 @@ async def verify(args):
             trades = candidate["tradeList"] if args.report_only else json.loads(
                 (args.output / packet["runId"] / "trades.json").read_text()
             )
-            proof = compare(reference, candidate, trades) | transport_receipt(market, timeframe) | {
+            proof = compare(reference, candidate, trades) | transport_receipt(market, sources) | {
                 "workerAlreadyRunning": True,
                 "reportOnly": args.report_only,
                 "pythonSeconds": python_seconds,
                 "rustSeconds": rust_seconds,
             }
+            if args.check_feature_observations:
+                observations = [[{key: value for key, value in event.items() if key != "sequence"}
+                                 for event in report["executionTrace"]["events"] if event["kind"] == "FEATURE_OBSERVATION"]
+                                for report in (reference, candidate)]
+                if not observations[0]:
+                    raise ValueError("Python emitted no feature observations")
+                if difference := first_diff(*observations):
+                    raise ValueError(f"Studio feature observations differ: {difference}")
+                proof["featureObservations"] = len(observations[0])
             if compare_analysis:
                 for implementation, analysis in (("python", python_analysis), ("rust", rust_analysis)):
                     if "report" not in analysis:
@@ -305,6 +338,9 @@ def main():
     parser.add_argument("--row-transport", action="store_true", help="Use row packing for a transport baseline")
     parser.add_argument("--initial-cash", type=float, default=100_000)
     parser.add_argument("--scored-bars", type=int, help="Cap the observed bars to keep the complete trace")
+    parser.add_argument("--extra-fixture", action="append", default=[], help="Additional independently observed SYMBOL=PATH")
+    parser.add_argument("--check-feature-observations", action="store_true", help="Compare bounded state-machine observations")
+    parser.add_argument("--explicit-closure", action="store_true", help="Preserve observed closed intervals in the Redis fixture")
     parser.add_argument("--slippage-ticks", type=float, default=1)
     parser.add_argument("--quantity", type=int, default=1)
     fees = parser.add_mutually_exclusive_group()

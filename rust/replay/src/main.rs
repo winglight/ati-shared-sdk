@@ -3,6 +3,7 @@ mod indicators;
 mod plan;
 mod recorded;
 mod replay;
+mod simulation_stress;
 mod source;
 mod workflow;
 
@@ -50,6 +51,9 @@ fn run() -> Result<()> {
         }
         if command == "historical-studio-check" {
             return recorded::check_historical(io::stdin().lock());
+        }
+        if command == "historical-studio-simulation-stress" {
+            return simulation_stress::run(io::stdin().lock(), BufWriter::new(io::stdout().lock()));
         }
     }
     if let [command, output] = args.as_slice()

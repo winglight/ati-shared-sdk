@@ -114,7 +114,7 @@ impl Audit {
         let mut session = "";
         let mut session_balance = input.spec.initial_cash;
         let mut settled = BTreeSet::new();
-        let mut unfilled = None;
+        let mut unfilled = BTreeSet::new();
         for (before, step) in &receipt.steps {
             require(
                 *before >= sequence,
@@ -383,14 +383,16 @@ impl Audit {
                         "journalSequence":sequence,"tradingDay":date(day),"tradingTimezone":"UTC"}));
                     active = Some(lot);
                 }
-                Step::EntryEndOfWindow => {
+                Step::EntryExpired { .. } | Step::EntryEndOfWindow => {
                     let (key, submission) = pending_entry.take()
                         .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
-                    require(active.is_none() && unfilled.is_none(), "invalid terminal entry with exposure")?;
-                    unfilled = Some(key);
+                    require(active.is_none() && unfilled.insert(key), "invalid terminal entry with exposure")?;
+                    let (time, state, quantity) = match step {
+                        Step::EntryExpired { time } => (utc_clock(*time), "EXPIRED", json!(1.0)),
+                        _ => (utc_clock(input.spec.end), "END_OF_WINDOW", json!(0)),
+                    };
                     sequence += 1;
-                    journal.push(pending(sequence, utc_clock(input.spec.end),
-                        key, "END_OF_WINDOW", Some(submission), json!(0)));
+                    journal.push(pending(sequence, time, key, state, Some(submission), quantity));
                 }
                 Step::Settlement { time } => {
                     let lot = active
@@ -426,7 +428,7 @@ impl Audit {
             }
         }
         let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_checks.len();
-        let not_filled = usize::from(unfilled.is_some());
+        let not_filled = unfilled.len();
         require(
             sequence <= receipt.final_sequence
                 && active.is_none()
@@ -437,7 +439,7 @@ impl Audit {
                 && proofs.iter().all(|(&key, proof)| {
                     !proof["disposition"].is_null()
                         && (proof["orderIdentity"].is_null()
-                            || unfilled == Some(key)
+                            || unfilled.contains(key)
                             || !proof["firstPostFillSequence"].is_null())
                 }),
             "incomplete account lifecycle",

@@ -24,7 +24,7 @@ use super::{
 pub(in crate::recorded) struct Plan {
     schema: String,
     kind: String,
-    run_id: String,
+    pub(super) run_id: String,
     pub(super) input_start: Option<i64>,
     pub(super) request: Value,
     request_identity: Option<Value>,
@@ -136,8 +136,13 @@ impl Plan {
         {
             return Err(invalid("RUST_STUDIO_EXIT_ENGINE_OVERRIDE_UNSUPPORTED"));
         }
+        let timeframes = &request["timeframes"];
+        let valid_frames = timeframes == &json!([timeframe]) || prepared && timeframes.as_array().is_some_and(|frames| {
+            frames.iter().any(|frame| frame == timeframe)
+                && frames.iter().all(|frame| frame.as_str().and_then(timeframe_width).is_some())
+        });
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
-            || request["symbols"] != json!(["MNQ"]) || request["timeframes"] != json!([timeframe])
+            || request["symbols"] != json!(["MNQ"]) || !valid_frames
             || execution["flattenAtEnd"] != true
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw")
@@ -319,16 +324,21 @@ impl<'a> Capture<'a> {
         Ok(())
     }
 
+    pub(super) fn feature_observation(&mut self, timestamp: Option<i64>, facts: Value) -> Result<()> {
+        self.trace.record(&self.plan.run_id, "FEATURE_OBSERVATION", timestamp.map(utc_clock), None, facts)
+    }
+
     pub(super) fn finish(
         mut self, mut execution: ReportExecution, workflow: Value, manifest_digest: String,
     ) -> Result<ReportInput> {
         if let Some(display) = &mut self.display {
             display.flush_window();
+            let stride = if display.virtual_windows { self.stride } else { execution.bars.div_ceil(display.points).max(1) };
             let last = execution.extrema.len();
             let mut index = 0;
             execution.extrema.retain(|_| {
                 index += 1;
-                (index - 1) % self.stride == 0 || index == last
+                (index - 1) % stride == 0 || index == last
             });
         }
         if let Some(mut stream) = self.stream.take() {
@@ -384,6 +394,8 @@ impl Trace {
                 json!({"barIndex":row[2],"action":row[3],"symbol":row[4]})
             }
             "OPPORTUNITY" => json!({"positionOpen":row[2],"pendingEntry":row[3],"pendingExit":row[4],"accountAllowed":row[5]}),
+            "EXECUTION_GATE" => json!({"contract":"flat_no_pending.v1", "positionQuantity":row[2],
+                "pendingEntry":row[3],"pendingExit":row[4]}),
             "RISK" if row[2] == false => json!({"allowed":false,"ruleId":row[3],"decision":row[4]}),
             "RISK" => json!({"allowed":row[2]}),
             "ORDER" => json!({"state":row[2],"quantity":row[3].as_f64().ok_or_else(|| invalid("missing submitted quantity"))?,"orderId":row[4]}),
@@ -408,6 +420,10 @@ impl Trace {
         } else {
             at
         };
+        self.record(run_id, kind, Some(time), Some(source), facts)
+    }
+
+    fn record(&mut self, run_id: &str, kind: &str, time: Option<String>, source: Option<&str>, facts: Value) -> Result<()> {
         self.sequence += 1;
         *self.counts.entry(kind.to_owned()).or_default() += 1;
         let event = json!({

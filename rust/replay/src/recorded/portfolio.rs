@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::DateTime;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Bar, Fingerprint, Side, account::date, historical::{Bars, read_plan, ready},
+    Bar, Fingerprint, Side, account::{date, market_close_day, market_day}, historical::{Bars, read_plan, ready},
     read_market_series, single_clock::{self, lifecycle::TradingWindow, timeframe_width},
 };
 use crate::{Result, invalid, json_line};
@@ -21,6 +22,7 @@ use crate::{Result, invalid, json_line};
 const SCHEMA: &str = "ati-prepared-shared-account.v1";
 
 mod account_risk;
+mod studio_projection;
 use account_risk::Action as Liquidation;
 
 #[derive(Deserialize)]
@@ -38,7 +40,18 @@ struct Plan {
     #[serde(default)]
     entry_rules: Vec<EntryRule>,
     account_rules: Option<account_risk::Rules>,
+    studio_run_id: Option<String>,
+    studio_chart_points: Option<usize>,
+    #[serde(default)]
+    context_sources: Vec<ContextSource>,
     sources: Vec<Source>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContextSource {
+    symbol: String,
+    timeframe: String,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +182,8 @@ impl Plan {
         if self.schema != SCHEMA || !positive(self.initial_cash) || self.start >= self.end
             || [self.start, self.end].iter().any(|&time| DateTime::from_timestamp(time, 0).is_none())
             || self.sources.is_empty() || self.max_open_positions == 0 || self.max_daily_entries == Some(0)
+            || self.studio_run_id.as_ref().is_some_and(|id| id.is_empty() || id.chars().any(char::is_control))
+            || self.studio_chart_points.is_some_and(|n| self.studio_run_id.is_none() || !(100..=50_000).contains(&n))
             || !self.slippage_ticks.is_finite() || self.slippage_ticks < 0.0
             || [self.hard_limits.max_gross_leverage, self.hard_limits.max_position_fraction].into_iter()
                 .flatten().any(|limit| !positive(limit))
@@ -204,6 +219,15 @@ impl Plan {
                 {
                     return Err(invalid("invalid or repeated portfolio signal"));
                 }
+            }
+        }
+        let mut series: BTreeSet<_> = self.sources.iter().map(|source| (source.symbol.as_str(), source.timeframe.as_str())).collect();
+        for source in &self.context_sources {
+            if source.symbol.is_empty() || source.symbol.trim() != source.symbol
+                || timeframe_width(&source.timeframe).is_none()
+                || !series.insert((source.symbol.as_str(), source.timeframe.as_str()))
+            {
+                return Err(invalid("invalid or repeated frozen portfolio context source"));
             }
         }
         Ok(())
@@ -342,6 +366,7 @@ struct Account<'a> {
     event_counts: BTreeMap<&'static str, usize>,
     trades: Vec<Value>,
     equity: Vec<Value>,
+    studio: Option<studio_projection::Capture<'a>>,
     gross: f64,
     fees: f64,
     peak: f64,
@@ -355,6 +380,7 @@ impl<'a> Account<'a> {
             plan, markets, states, entry_rules, positions: BTreeMap::new(), cash: plan.initial_cash, occupied: 0, confirmed: BTreeMap::new(),
             risk: plan.account_rules.as_ref().map(|rules| account_risk::State::new(rules, plan.initial_cash)),
             events: Vec::new(), event_counts: BTreeMap::new(), trades: Vec::new(), equity: Vec::new(),
+            studio: plan.studio_run_id.as_deref().map(studio_projection::Capture::new),
             gross: 0.0, fees: 0.0, peak: plan.initial_cash, max_drawdown: 0.0,
         }
     }
@@ -635,11 +661,15 @@ impl<'a> Account<'a> {
         self.check_marked_risk(Some(slot), bar, true, "close")
     }
 
-    fn observe(&mut self, time: i64) -> Result<()> {
+    fn observe(&mut self, time: i64, day: i64) -> Result<()> {
         let (marked, gross) = self.mark_to_market()?;
         self.peak = self.peak.max(marked);
         self.max_drawdown = self.max_drawdown.max(self.peak - marked);
-        self.equity.push(json!({"time":time,"equity":marked,"balance":self.cash,"grossExposure":gross}));
+        if let Some(studio) = &mut self.studio {
+            studio.observe(time, day, marked, self.peak);
+        } else {
+            self.equity.push(json!({"time":time,"equity":marked,"balance":self.cash,"grossExposure":gross}));
+        }
         Ok(())
     }
 
@@ -714,7 +744,10 @@ impl<'a> Account<'a> {
             for &(slot, bar) in &opens {
                 self.on_open(slot, bar)?;
             }
-            self.observe(time)?;
+            let day = opens.first().map(|(_, bar)| market_day(*bar))
+                .or_else(|| closes.first().map(|(_, _, bar)| market_close_day(*bar)))
+                .expect("an account clock has an observed market phase");
+            self.observe(time, day)?;
         }
         for slot in 0..self.states.len() {
             if let Some(signal) = self.states[slot].pending.take() {
@@ -733,6 +766,10 @@ impl<'a> Account<'a> {
         if let Some(risk) = &self.risk {
             report["accountRisk"] = risk.evidence();
         }
+        if let Some(studio) = self.studio {
+            report["studioProjection"] = studio.finish(self.plan, &self.markets,
+                &report["events"], &report["tradeList"])?;
+        }
         Ok(report)
     }
 }
@@ -740,11 +777,14 @@ impl<'a> Account<'a> {
 pub fn run(manifest: &Path, output: &Path) -> Result<()> {
     let plan: Plan = serde_json::from_slice(&fs::read(manifest)?)?;
     plan.validate()?;
+    if !plan.context_sources.is_empty() {
+        return Err(invalid("independent portfolio context sources require prepared data streams"));
+    }
     let programs = plan.programs()?;
     let rules = plan.compile_entry_rules()?;
     let directory = manifest.parent().unwrap_or_else(|| Path::new("."));
     let rows = plan.read_files(directory)?;
-    write_report(&plan, programs, rules, rows, output)
+    write_report(&plan, programs, rules, rows, BTreeMap::new(), output)
 }
 
 pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
@@ -756,23 +796,42 @@ pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
     }
     let programs = plan.programs()?;
     let rules = plan.compile_entry_rules()?;
-    let pairs: Vec<_> = plan.sources.iter().map(|source| (&source.symbol, &source.timeframe)).collect();
+    let pairs: Vec<_> = plan.sources.iter().map(|source| (&source.symbol, &source.timeframe))
+        .chain(plan.context_sources.iter().map(|source| (&source.symbol, &source.timeframe))).collect();
     ready(format!("{}\n", json!({"schema":SCHEMA,"sources":pairs})).as_bytes())?;
     let rows = plan.sources.iter().map(|source| {
         let width = source.width();
         let latest_open = plan.end.checked_sub(width).ok_or_else(|| invalid("invalid portfolio window"))?;
         Bars::instrument(&mut wire, width, latest_open, source.tick_size).collect::<Result<Vec<_>>>()
     }).collect::<Result<Vec<_>>>()?;
+    let contexts = plan.context_sources.iter().map(|source| {
+        let width = timeframe_width(&source.timeframe).expect("validated context timeframe");
+        let values = Bars::context(&mut wire, width, plan.end - 1).collect::<Result<Vec<_>>>()?;
+        Ok(((source.symbol.as_str(), source.timeframe.as_str()), Arc::from(values)))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
     if wire.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    write_report(&plan, programs, rules, rows, output)
+    write_report(&plan, programs, rules, rows, contexts, output)
 }
 
-fn write_report(plan: &Plan, programs: Vec<Option<single_clock::Program<'_>>>, rules: Vec<CompiledRule<'_>>,
-                rows: Vec<Vec<Bar>>, output: &Path) -> Result<()> {
+fn write_report<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'a>>>, rules: Vec<CompiledRule<'a>>,
+                rows: Vec<Vec<Bar>>, mut contexts: BTreeMap<(&'a str, &'a str), Arc<[Bar]>>, output: &Path) -> Result<()> {
+    let needed: BTreeSet<_> = programs.iter().flatten().flat_map(single_clock::Program::context_sources).collect();
+    for (source, bars) in plan.sources.iter().zip(&rows) {
+        let key = (source.symbol.as_str(), source.timeframe.as_str());
+        if needed.contains(&key) {
+            contexts.insert(key, Arc::from(bars.as_slice()));
+        }
+    }
     let generated = plan.sources.iter().zip(&rows).zip(programs).map(|((source, bars), program)| {
-        program.map(|program| source.generate(program, bars, plan.start)).transpose()
+        program.map(|mut program| {
+            for key in program.context_sources() {
+                let data = contexts.get(&key).ok_or_else(|| invalid("missing independent portfolio ASOF source"))?;
+                program.bind_context(key, data);
+            }
+            source.generate(program, bars, plan.start)
+        }).transpose()
     }).collect::<Result<Vec<_>>>()?;
     let mut keys = BTreeSet::new();
     let markets = plan.sources.iter().zip(rows).zip(&generated).map(|((source, bars), signals)| {

@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, BufReader, Read, Write},
     path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -246,7 +247,12 @@ fn check_envelope(plan: &Plan) -> Result<()> {
 }
 
 fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
-    if plan.risk_spec.is_some() {
+    if plan.risk_spec.as_ref().is_some_and(|risk| {
+        risk["schemaVersion"] != "strategy-risk-runtime.v3"
+            || risk["rules"].as_object().is_none_or(|groups| {
+                groups.values().any(|rules| rules.as_array().is_none_or(|rules| !rules.is_empty()))
+            })
+    }) {
         return Err(invalid("RUST_STUDIO_UNEXPECTED_RISK_PLAN"));
     }
     let cash = plan.request["execution"]["initialCash"].as_f64()
@@ -344,6 +350,10 @@ impl<'a, R: Read> Bars<'a, R> {
         Self { tick_size, preserve_close_aliases: true, ..Self::new(source, step, upper) }
     }
 
+    pub(super) fn context(source: &'a mut R, step: i64, upper: i64) -> Self {
+        Self { tick_size: 0.0, preserve_close_aliases: true, ..Self::new(source, step, upper) }
+    }
+
     fn read(&mut self) -> Result<Option<Bar>> {
         if self.index == self.batch.len() {
             let rows = length(self.source)?;
@@ -385,7 +395,8 @@ impl<'a, R: Read> Bars<'a, R> {
             || volume < 0.0
             || low > open.min(close)
             || high < open.max(close)
-            || [open, high, low, close].into_iter().any(|price| !valid_market_price(price, self.tick_size))
+            || [open, high, low, close].into_iter().any(|price| !price.is_finite() || price <= 0.0
+                || self.tick_size > 0.0 && !valid_market_price(price, self.tick_size))
         {
             return Err(invalid("RUST_STUDIO_BAR_INVALID"));
         }
@@ -438,11 +449,18 @@ fn single_clock_width(request: &Value) -> Option<i64> {
     single_clock::timeframe_width(timeframe)
 }
 
+fn native_workflow_width(plan: &Plan) -> Option<i64> {
+    single_clock_width(&plan.request).or_else(|| {
+        let program = single_clock::compile(&plan.workflow).ok()?;
+        program.requires_context().then(|| single_clock::timeframe_width(program.timeframe)).flatten()
+    })
+}
+
 pub fn check(mut source: impl Read) -> Result<()> {
     let (plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
-    if let Some(width) = single_clock_width(&plan.request) {
+    if let Some(width) = native_workflow_width(&plan) {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width)?;
         let program = single_clock::compile(&workflow)?;
         plan.check_timeframe(program.timeframe)?;
@@ -478,18 +496,43 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
     let (plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
-    if let Some(width) = single_clock_width(&plan.request) {
+    if let Some(width) = native_workflow_width(&plan) {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width)?;
-        let program = single_clock::compile(&workflow)?;
+        let mut program = single_clock::compile(&workflow)?;
         plan.check_timeframe(program.timeframe)?;
         let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only)?;
-        ready(format!("READY {}\n", program.timeframe).as_bytes())?;
-        let mut bars = Bars::new(&mut source, width, end);
-        bars.preserve_close_aliases = true;
-        let input = program.replay_report(
-            &workflow, bars, ledger, capture, &plan, start, plan_digest,
-        )?;
+        let primary = program.source();
+        let mut buffered_primary = None;
+        if program.requires_context() {
+            let contexts = program.context_sources();
+            let mut series: Vec<_> = contexts.iter().copied().collect();
+            if !contexts.contains(&primary) { series.push(primary); }
+            let catalog = serde_json::to_string(&series)?;
+            ready(format!("READY SOURCES {catalog}\n").as_bytes())?;
+            for (symbol, frame) in contexts {
+                let context_width = single_clock::timeframe_width(frame).expect("validated ASOF timeframe");
+                let rows = if (symbol, frame) == primary {
+                    let mut input = Bars::new(&mut source, context_width, end);
+                    input.preserve_close_aliases = true;
+                    input.collect::<Result<Vec<_>>>()?
+                } else {
+                    Bars::context(&mut source, context_width, end).collect::<Result<Vec<_>>>()?
+                };
+                let rows = Arc::from(rows);
+                program.bind_context((symbol, frame), &rows);
+                if (symbol, frame) == primary { buffered_primary = Some(rows); }
+            }
+        } else {
+            ready(format!("READY {}\n", program.timeframe).as_bytes())?;
+        }
+        let input = if let Some(rows) = buffered_primary {
+            program.replay_report(&workflow, rows.iter().copied().map(Ok), ledger, capture, &plan, start, plan_digest)?
+        } else {
+            let mut bars = Bars::new(&mut source, width, end);
+            bars.preserve_close_aliases = true;
+            program.replay_report(&workflow, bars, ledger, capture, &plan, start, plan_digest)?
+        };
         if source.read(&mut [0])? != 0 {
             return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
         }

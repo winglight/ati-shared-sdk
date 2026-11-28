@@ -348,16 +348,17 @@ pub(super) fn build(
         .as_f64()
         .expect("slippage pressure");
     let pressure = flip + (slippage / 10.0).min(1.0);
+    let no_signals = signal["signalCount"] == 0;
     let diagnostic_verdict = if pressure >= 1.0 {
         "not_ready"
-    } else if pressure >= 0.35 || sources.is_empty() {
+    } else if pressure >= 0.35 || no_signals {
         "watch"
     } else {
         "ready"
     };
     let raw_confidence = 0.86 - pressure * 0.16;
     let mut confidence = round(raw_confidence.clamp(0.45, 0.92), 2);
-    if sources.is_empty() {
+    if no_signals {
         confidence = confidence.min(0.58);
     }
     let confidence_model = json!({"meaning":"confidence_in_verdict_not_deployment_probability","formula":"clamp(0.86 - readinessPressure * 0.16, 0.45, 0.92)",

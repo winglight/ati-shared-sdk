@@ -74,6 +74,10 @@ impl<'a> WorkflowGraph<'a> {
         self.nodes[id]
     }
 
+    pub(crate) fn incoming(&self, id: &str) -> &[&'a Value] {
+        &self.inputs[id]
+    }
+
     pub(crate) fn sole_edge(&self, node: &str, port: &str, path: &str) -> Result<&'a Value> {
         let edges = &self.inputs[node];
         let [edge] = edges.as_slice() else {

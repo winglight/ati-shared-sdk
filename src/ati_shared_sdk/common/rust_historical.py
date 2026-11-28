@@ -8,7 +8,7 @@ import math
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, suppress
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from struct import Struct
@@ -21,6 +21,7 @@ HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v2"
 PREPARED_PORTFOLIO_PLAN_VERSION = "ati-prepared-shared-account.v1"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
+_FRAME_WIDTHS = dict(_FRAMES)
 _SINGLE_FRAME_HEADERS = {f"READY {frame}\n".encode(): (frame, width) for frame, width in _FRAMES}
 _LENGTH = Struct("<I")
 _BAR = Struct("<qi5dB")
@@ -28,6 +29,58 @@ _MAX_BATCH = 8192
 _MAX_PLAN_BYTES = 512 * 1024
 _ZONE = ZoneInfo("America/New_York")
 _Report = TypeVar("_Report")
+
+
+def _stress_timestamp(event):
+    raw = event.get("eventTime")
+    if isinstance(raw, str):
+        try:
+            raw = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(raw, datetime):
+        return None
+    return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+
+
+async def run_simulation_stress(executable, analysis_id, input_set, config, *, generated_at=None):
+    """Pass frozen event evidence to the native simulation analysis kernel."""
+    from .monte_carlo.inputs import stable_input_hash
+    from .monte_carlo.schemas import MonteCarloReport
+
+    generated_at = generated_at or datetime.now(UTC)
+    risk_rows = []
+    for row in input_set.risk_events:
+        clock = _stress_timestamp(row)
+        risk_rows.append({"row": row, "newYorkDate": clock.astimezone(_ZONE).date().isoformat() if clock else None})
+    payload = {
+        "analysisId": analysis_id,
+        "source": {"type": input_set.source_type, "runId": input_set.source_run_id,
+                   "workflowId": input_set.workflow_id, "workflowVersion": input_set.workflow_version,
+                   "inputHash": stable_input_hash(input_set)},
+        "generatedAt": generated_at.isoformat(), "seed": config.seed,
+        "iterationCount": config.iteration_count, "methods": config.methods,
+        "constraints": config.constraints, "stress": config.stress,
+        "orders": input_set.order_events,
+        "risks": risk_rows,
+        "signalDays": [(_stress_timestamp(row) or generated_at).date().isoformat() for row in input_set.signal_events],
+        "diagnostics": input_set.simulation_report.get("signalDiagnostics"),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=str).encode()
+    process = await asyncio.create_subprocess_exec(
+        str(executable), "historical-studio-simulation-stress", stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        report, error = await process.communicate(encoded)
+        if process.returncode != 0:
+            raise _failure(error)
+        return MonteCarloReport.model_validate_json(report)
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
 
 
 def _epoch(clock: datetime) -> int:
@@ -88,7 +141,7 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                         raise ValueError("RUST_PORTFOLIO_SOURCE_IDENTITY_MISMATCH")
                 label = _epoch(row["timestamp"])
                 close_epoch = label + width
-                for field in ("end", "availableAt", "available_at"):
+                for field in ("end", "availableAt", "available_at", "revisionAvailableAt", "revision_available_at"):
                     if row.get(field) is not None and _epoch(row[field]) != close_epoch:
                         raise ValueError("RUST_STUDIO_BAR_CLOCK_UNSUPPORTED")
                 if row.get("closed") is False or row.get("is_closed") is False or row.get("isClosed") is False:
@@ -138,7 +191,7 @@ def _encode_plan(
         "backtestMetadata": backtest_metadata,
     }
     timeframe = request.get("timeframe")
-    if request.get("timeframes") == [timeframe] and timeframe in dict(_FRAMES) and (
+    if timeframe in _FRAME_WIDTHS and (
         kind == "simulation" or (request.get("risk") or {}).get("enabled") is True
     ):
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
@@ -181,6 +234,7 @@ async def run_historical_studio(
     start: datetime,
     end: datetime,
     read_batches: Callable[[str], AsyncIterator[list[dict[str, Any]] | HistoricalBarColumns]],
+    read_named_batches: Callable[[str, str], AsyncIterator[list[dict[str, Any]] | HistoricalBarColumns]] | None = None,
     request_identity: Mapping[str, Any] | None = None,
     report_only: bool = False,
     chart: Mapping[str, Any] | None = None,
@@ -210,7 +264,29 @@ async def run_historical_studio(
         await process.stdin.drain()
         header = await process.stdout.readline()
         single_frame = _SINGLE_FRAME_HEADERS.get(header)
-        if header == b"READY\n" and request.get("timeframe") == "1m":
+        named_prefix = b"READY SOURCES "
+        if header.startswith(named_prefix):
+            primary = (request["symbols"][0], request["timeframe"])
+            received = json.loads(header[len(named_prefix):])
+            if not isinstance(received, list) or not received or any(
+                not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
+                or not isinstance(item[1], str) or item[1] not in _FRAME_WIDTHS for item in received
+            ):
+                raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
+            named = [tuple(item) for item in received]
+            if len(set(named)) != len(named) or primary not in named:
+                raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
+            for symbol, timeframe in named:
+                if read_named_batches is not None:
+                    bars = read_named_batches(symbol, timeframe)
+                elif symbol == primary[0]:
+                    bars = read_batches(timeframe)
+                else:
+                    raise ValueError("RUST_STUDIO_NAMED_MARKET_SOURCE_REQUIRED")
+                await _write_series(process.stdin, bars, _FRAME_WIDTHS[timeframe],
+                                    preserve_close_aliases=True, named_source=(symbol, timeframe))
+            frames = ()
+        elif header == b"READY\n" and request.get("timeframe") == "1m":
             frames = _FRAMES
         elif single_frame is not None and request.get("timeframe") == single_frame[0]:
             frames = (single_frame,)
@@ -256,7 +332,8 @@ async def run_prepared_portfolio(
     widths = dict(_FRAMES)
     if plan.get("schema") != PREPARED_PORTFOLIO_PLAN_VERSION:
         raise ValueError("RUST_PORTFOLIO_PLAN_VERSION_MISMATCH")
-    pairs = [(source["symbol"], source["timeframe"]) for source in plan["sources"]]
+    traded = [(source["symbol"], source["timeframe"]) for source in plan["sources"]]
+    pairs = traded + [(source["symbol"], source["timeframe"]) for source in plan.get("contextSources", [])]
     if not pairs or any(timeframe not in widths for _, timeframe in pairs):
         raise ValueError("RUST_PORTFOLIO_UNSUPPORTED_SOURCES")
     packet = _pack_plan(plan)
@@ -282,7 +359,7 @@ async def run_prepared_portfolio(
             raise _failure(await stderr)
         payload = await asyncio.to_thread(output.read_bytes)
         report = json.loads(payload)
-        if report["schema"] != "ati-prepared-shared-account-report.v1" or report["symbols"] != [symbol for symbol, _ in pairs]:
+        if report["schema"] != "ati-prepared-shared-account-report.v1" or report["symbols"] != [symbol for symbol, _ in traded]:
             raise ValueError("RUST_PORTFOLIO_REPORT_IDENTITY_MISMATCH")
         return report
     except (BrokenPipeError, ConnectionResetError) as error:

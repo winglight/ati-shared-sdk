@@ -4,7 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Result, formula::ScalarFormula, invalid};
 
-use super::{ScalarValue, field_slot};
+use super::{Bar, Clock, ScalarValue, field_slot, lifecycle::PositionSnapshot, super::account};
+
+const MARKET_FIELDS: [&str; 6] = ["marketLocalDate", "marketBarStartTime", "marketBarCloseTime",
+    "marketTimestampEpoch", "marketBarEndEpoch", "marketLocalWeekday"];
+const POSITION_FIELDS: [&str; 9] = ["executionIsFlat", "executionQuantity", "executionPendingEntry",
+    "executionPendingExit", "executionLocalDate", "executionBarStartTime", "executionBarCloseTime",
+    "executionTimestampEpoch", "executionBarEndEpoch"];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -17,6 +23,8 @@ struct Config {
     parameters: BTreeMap<String, ScalarValue>,
     machines: Vec<Definition>,
     exports: BTreeMap<String, String>,
+    market_clock_context: Option<Value>,
+    execution_position_context: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,12 +84,16 @@ pub(super) struct Machines {
     machines: Vec<Machine>,
     parameters: Vec<ScalarValue>,
     exports: Vec<(String, ScalarFormula)>,
+    market_clock: bool,
+    pub(super) position_context: bool,
+    input_slots: BTreeSet<usize>,
 }
 
 impl Machines {
     pub(super) fn compile(config: &Value, features: &[String]) -> Result<Self> {
         let Config {
-            version, partition_by, order_by, evaluation, parameters, machines, exports,
+            version, partition_by, order_by, evaluation, parameters, machines, exports, market_clock_context,
+            execution_position_context,
         } = serde_json::from_value(config.clone())?;
         let expected = [
             ("trigger", "bar_close"),
@@ -95,6 +107,21 @@ impl Machines {
         {
             return Err(invalid("unsupported single-clock state machine evaluation"));
         }
+        let market_clock = match market_clock_context {
+            None => false,
+            Some(config) if config == serde_json::json!({"version":"bar_clock.v1", "timezone":"America/New_York"}) => true,
+            _ => return Err(invalid("unsupported historical market clock context")),
+        };
+        let position_context = match execution_position_context.as_deref() {
+            None => false,
+            Some("native_flat_pending.v1") => true,
+            _ => return Err(invalid("unsupported historical execution position context")),
+        };
+        if features.iter().any(|field| market_clock && MARKET_FIELDS.contains(&field.as_str())
+            || position_context && POSITION_FIELDS.contains(&field.as_str()))
+        {
+            return Err(invalid("historical machine context field collision"));
+        }
         let mut ids = BTreeSet::new();
         let parameter_names: Vec<_> = parameters.keys().map(|name| format!("parameters.{name}")).collect();
         let mut machine_fields = Vec::new();
@@ -104,9 +131,12 @@ impl Machines {
             }
             machine_fields.extend(machine.variables.keys().map(|name| format!("machine.{}.variables.{name}", machine.id)));
         }
-        let global_names: Vec<_> = features.iter().chain(&parameter_names).chain(&machine_fields)
-            .map(String::as_str).collect();
+        let global_names: Vec<_> = features.iter().map(String::as_str)
+            .chain(MARKET_FIELDS.into_iter().filter(|_| market_clock))
+            .chain(POSITION_FIELDS.into_iter().filter(|_| position_context))
+            .chain(parameter_names.iter().chain(&machine_fields).map(String::as_str)).collect();
         let mut programs = Vec::new();
+        let mut input_slots = BTreeSet::new();
         for machine in machines {
             let mut transition_ids = BTreeSet::new();
             let fields: Vec<_> = machine.variables.keys().map(String::as_str).collect();
@@ -136,7 +166,7 @@ impl Machines {
                     SourceStates::Many(states) => states.clone(),
                 };
                 let when = compile_expression(&transition.when, &local_names)?;
-                let assignments = transition.set.iter().map(|(name, source)| {
+                let assignments: Vec<_> = transition.set.iter().map(|(name, source)| {
                     let source = match source {
                         Value::String(value) => value.clone(),
                         Value::Bool(true) => "True".into(),
@@ -146,17 +176,30 @@ impl Machines {
                     };
                     Ok((field_slot(&fields, name)?, compile_expression(&source, &local_names)?))
                 }).collect::<Result<_>>()?;
+                for formula in std::iter::once(&when).chain(assignments.iter().map(|(_, formula)| formula)) {
+                    input_slots.extend(formula.input_dependencies().into_iter()
+                        .filter_map(|slot| slot.checked_sub(fields.len()).filter(|&slot| slot < features.len())));
+                }
                 transitions.push(Transition { id: transition.id.clone(), from, to: transition.to.clone(), when, assignments });
             }
             programs.push(Machine { id: machine.id, state: machine.initial_state, variables, transitions, sequence: 0 });
         }
-        let exports = exports.into_iter().map(|(name, source)| {
+        let exports: Vec<_> = exports.into_iter().map(|(name, source)| {
             if global_names.contains(&name.as_str()) {
                 return Err(invalid(format!("state machine export collides with field {name}")));
             }
             Ok((name, compile_expression(&source, &global_names)?))
         }).collect::<Result<_>>()?;
-        Ok(Self { machines: programs, parameters: parameters.into_values().collect(), exports })
+        input_slots.extend(exports.iter().flat_map(|(_, formula)| formula.input_dependencies())
+            .filter(|&slot| slot < features.len()));
+        Ok(Self { machines: programs, parameters: parameters.into_values().collect(), exports, market_clock, position_context, input_slots })
+    }
+
+    pub(super) fn input_slots(&self) -> &BTreeSet<usize> { &self.input_slots }
+
+    pub(super) fn context_fields(&self) -> impl Iterator<Item = &str> {
+        MARKET_FIELDS.into_iter().filter(|_| self.market_clock)
+            .chain(POSITION_FIELDS.into_iter().filter(|_| self.position_context))
     }
 
     pub(super) fn export_names(&self) -> impl Iterator<Item = &str> {
@@ -164,10 +207,29 @@ impl Machines {
     }
 
     pub(super) fn step(
-        &mut self, features: &mut Vec<ScalarValue>, symbol: &str, timestamp: &str, index: usize,
-        record_transitions: bool,
+        &mut self, features: &mut Vec<ScalarValue>, bar: Bar, clock: &Clock<'_>, index: usize,
+        position: Option<PositionSnapshot>, record_transitions: bool,
     ) -> Result<Vec<Value>> {
         let mut trace = Vec::new();
+        if self.market_clock {
+            let day = account::market_day(bar);
+            features.extend([
+                ScalarValue::Text(account::date(day)), ScalarValue::Text(clock.local_time.clone()),
+                ScalarValue::Text(super::clock_of_day(i64::from(bar.ny_close_second))),
+                ScalarValue::Number(bar.start as f64), ScalarValue::Number(bar.end as f64),
+                ScalarValue::Number(((day + 3).rem_euclid(7) + 1) as f64),
+            ]);
+        }
+        if self.position_context {
+            let position = position.ok_or_else(|| invalid("execution_position_provider_unavailable"))?;
+            features.extend([
+                ScalarValue::Bool(position.quantity == 0.0), ScalarValue::Number(position.quantity),
+                ScalarValue::Bool(position.pending_entry), ScalarValue::Bool(position.pending_exit),
+                ScalarValue::Text(account::date(account::market_day(bar))), ScalarValue::Text(clock.local_time.clone()),
+                ScalarValue::Text(super::clock_of_day(i64::from(bar.ny_close_second))),
+                ScalarValue::Number(bar.start as f64), ScalarValue::Number(bar.end as f64),
+            ]);
+        }
         let before: Vec<_> = self.machines.iter().flat_map(|machine| machine.variables.iter().cloned()).collect();
         for machine in &mut self.machines {
             let inputs: Vec<_> = machine.variables.iter().chain(features.iter()).chain(&self.parameters)
@@ -187,7 +249,7 @@ impl Machines {
                 machine.sequence += 1;
                 if record_transitions {
                     trace.push(serde_json::json!({
-                        "partitionKey": symbol, "timestamp": timestamp, "barIndex": index,
+                        "partitionKey": clock.symbol, "timestamp": clock.timestamp, "barIndex": index,
                         "machineId": machine.id, "transitionId": transition.id,
                         "from": machine.state, "to": transition.to, "sequence": machine.sequence,
                     }));

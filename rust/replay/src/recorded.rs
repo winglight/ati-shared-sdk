@@ -166,9 +166,6 @@ impl Display {
                 return Err(invalid("RUST_STUDIO_CHART_WINDOW_MISMATCH"));
             }
         }
-        if self.window.len() >= historical::MAX_BATCH {
-            return Err(invalid("RUST_STUDIO_CHART_WINDOW_LIMIT"));
-        }
         self.window.push(bar);
         if self.virtual_windows {
             return Ok(());
@@ -664,6 +661,19 @@ mod tests {
             volume: 0.0,
             source_flags: EXPLICIT_END | CLOSED,
         }
+    }
+
+    #[test]
+    fn chart_sampling_keeps_endpoints_across_transport_batches() {
+        let count = historical::MAX_BATCH + 137;
+        let mut display = Display::new(500, Vec::new());
+        for index in 0..count {
+            display.observe(index, bar((index as i64 + 1) * 60, 101.0, 99.0, 100.0), false).unwrap();
+        }
+        display.flush_window();
+        assert_eq!(display.sampled.len(), 500);
+        assert_eq!(display.sampled.first().unwrap().start, 0);
+        assert_eq!(display.sampled.last().unwrap().end, count as i64 * 60);
     }
 
     #[test]

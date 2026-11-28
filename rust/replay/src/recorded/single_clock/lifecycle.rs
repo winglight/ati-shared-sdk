@@ -72,8 +72,7 @@ impl HardStop {
 }
 
 struct ExitRules {
-    stop: HardStop,
-    stop_rule: String,
+    stop: Option<(String, HardStop)>,
     holding_rule: Option<(String, u64, i64)>,
     task_holding: Option<(u64, String)>,
     reverse_rule: Option<String>,
@@ -210,12 +209,46 @@ pub(super) struct Events {
     pub(super) sources: Vec<(usize, Source)>,
 }
 
+pub(super) struct OpenBar {
+    events: Events,
+    filled: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PositionSnapshot {
+    pub(super) quantity: f64,
+    pub(super) pending_entry: bool,
+    pub(super) pending_exit: bool,
+}
+
 struct EntryOrder {
     source_time: i64,
     source_occurrence: usize,
     source_key: String,
     id: String,
     side: Side,
+    feedback_reference: Option<String>,
+    next_open: Option<NextOpen>,
+}
+
+#[derive(Clone, Copy)]
+struct NextOpen { epoch: f64, exact: bool }
+
+impl NextOpen {
+    fn parse(metadata: Option<&BTreeMap<&str, &super::ScalarValue>>, time: i64) -> Result<Option<Self>> {
+        let Some(metadata) = metadata else { return Ok(None) };
+        let exact = match metadata.get("nextBarOpenContract").map(|value| value.as_scalar()) {
+            None | Some(crate::formula::Scalar::Null) => return Ok(None),
+            Some(crate::formula::Scalar::Text("exact_next_open.v1")) => true,
+            Some(crate::formula::Scalar::Text("next_observed_open.v1")) => false,
+            _ => return Err(invalid("exact_next_bar_open_contract_invalid")),
+        };
+        let epoch = match metadata.get("expectedNextBarOpenEpoch").map(|value| value.as_scalar()) {
+            Some(crate::formula::Scalar::Number(epoch)) if epoch.is_finite() && epoch >= time as f64 => epoch,
+            _ => return Err(invalid("exact_next_bar_open_clock_invalid")),
+        };
+        Ok(Some(Self { epoch, exact }))
+    }
 }
 
 struct SourceSignal<'a> {
@@ -223,28 +256,36 @@ struct SourceSignal<'a> {
     key: String,
     action: &'static str,
     symbol: &'a str,
+    next_open: Option<NextOpen>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignalIdentity<'a> {
+    run_id: &'a str,
+    signal: &'a Signal<'a>,
+}
+
+fn serialize_signal_key(run_id: &str, signal: &Signal<'_>, bytes: &mut Vec<u8>) -> Result<()> {
+    SignalIdentity { run_id, signal }.serialize(
+        &mut serde_json::Serializer::with_formatter(bytes, SpacedJson))?;
+    Ok(())
 }
 
 impl<'a> SourceSignal<'a> {
-    fn new(mut signal: Signal<'a>, run_id: Option<&str>, bytes: &mut Vec<u8>) -> Result<Self> {
+    fn new(mut signal: Signal<'a>, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>) -> Result<Self> {
+        let next_open = NextOpen::parse(signal.metadata.as_ref(), time)?;
         signal.timestamp = Cow::Owned(signal.timestamp.replace('T', " "));
         bytes.clear();
         if let Some(run_id) = run_id {
-            #[derive(Serialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Identity<'a> {
-                run_id: &'a str,
-                signal: &'a Signal<'a>,
-            }
-            let payload = Identity { run_id, signal: &signal };
-            payload.serialize(&mut serde_json::Serializer::with_formatter(&mut *bytes, SpacedJson))?;
+            serialize_signal_key(run_id, &signal, bytes)?;
         } else {
             serde_json::to_writer(&mut *bytes, &signal)?;
             bytes.extend_from_slice(b":0");
         }
         let key = format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes()));
         let row = if matches!(signal.action, "BUY" | "SELL") { serde_json::to_value(&signal)? } else { Value::Null };
-        Ok(Self { row, key, action: signal.action, symbol: signal.symbol })
+        Ok(Self { row, key, action: signal.action, symbol: signal.symbol, next_open })
     }
 
     fn entry_side(&self) -> Option<Side> {
@@ -255,7 +296,15 @@ impl<'a> SourceSignal<'a> {
         }
     }
 
-    fn order(mut self, source_time: i64, source_occurrence: usize, index: usize, simulation: bool, side: Side) -> EntryOrder {
+    fn order(mut self, source_time: i64, source_occurrence: usize, index: usize,
+             simulation: bool, side: Side, requires_feedback: bool) -> Result<EntryOrder> {
+        let feedback_reference = if requires_feedback {
+            Some(self.row["metadata"]["executionFeedbackRef"].as_str()
+                .filter(|reference| super::feedback::valid_reference(reference))
+                .ok_or_else(|| invalid("execution_feedback_ref_invalid"))?.to_owned())
+        } else {
+            None
+        };
         if simulation {
             self.row["sourceSignalKey"] = json!(self.key);
             self.row["barIndex"] = json!(index);
@@ -265,7 +314,10 @@ impl<'a> SourceSignal<'a> {
             "timestamp": utc_clock(source_time).replace("+00:00", "Z"),
         });
         let digest = format!("{:x}", Sha256::digest(payload.to_string()));
-        EntryOrder { source_time, source_occurrence, source_key: self.key, id: format!("pending-entry-{}", &digest[..16]), side }
+        Ok(EntryOrder {
+            source_time, source_occurrence, source_key: self.key,
+            id: format!("pending-entry-{}", &digest[..16]), side, feedback_reference, next_open: self.next_open,
+        })
     }
 }
 
@@ -285,7 +337,7 @@ impl serde_json::ser::Formatter for SpacedJson {
     }
 }
 
-fn ascii_json(value: &str) -> Cow<'_, str> {
+pub(in crate::recorded) fn ascii_json(value: &str) -> Cow<'_, str> {
     use std::fmt::Write as _;
 
     if value.is_ascii() {
@@ -342,7 +394,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     counts: BTreeMap<i64, u32>,
     lot: Option<Lot>,
     pending_entry: Option<EntryOrder>,
-    pending_exit: Option<(&'static str, String)>,
+    pending_exit: Option<(&'static str, String, Option<NextOpen>)>,
     score_start: i64,
     closed_trades: usize,
     run_id: Option<&'a str>,
@@ -350,6 +402,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     terms: Execution,
     cash: f64,
     account: Option<Account>,
+    feedback: Option<super::feedback::Ledger>,
     days: BTreeMap<i64, (usize, f64)>,
     identity_json: Vec<u8>,
     pub(super) execution: Option<ReportExecution>,
@@ -358,7 +411,8 @@ pub(in crate::recorded) struct Ledger<'a> {
 
 impl<'a> Ledger<'a> {
     pub(super) fn compile(
-        workflow: &Value, score_start: i64, run_id: Option<&'a str>, terms: Execution, risk_enabled: bool,
+        workflow: &Value, score_start: i64, run_id: Option<&'a str>, terms: Execution,
+        risk_enabled: bool, feedback_enabled: bool,
     ) -> Result<Self> {
         let config = &workflow["runtimeSpecs"]["eeSpec"];
         if config["schemaVersion"] != "strategy-exit-lifecycle.v3" {
@@ -382,8 +436,9 @@ impl<'a> Ledger<'a> {
                     stop = Some((id, HardStop::Atr { period: period as usize, multiplier: positive_number(params, "value")? }));
                 }
                 ("hard_stop.fixed_points", "risk") if stop.is_none() && rule["enabled"] == true
-                    && params["mode"] == "fixed_points" && params["unit"] == "points"
-                    && keys(params, &["mode", "unit", "value"]) => {
+                    && params["mode"] == "fixed_points"
+                    && (keys(params, &["mode", "value"])
+                        || (params["unit"] == "points" && keys(params, &["mode", "unit", "value"]))) => {
                     stop = Some((id, HardStop::Fixed(positive_number(params, "value")?)));
                 }
                 ("hard_stop.percent", "risk") if stop.is_none() && rule["enabled"] == true
@@ -400,13 +455,13 @@ impl<'a> Ledger<'a> {
                 }
                 ("reverse_signal.reduce_then_close", "state") if reverse_rule.is_none()
                     && rule["enabled"] == true
-                    && params == &json!({"mode":"close_immediately","ownershipScope":"any_route","policy":"close_only"}) => {
+                    && (params == &json!({"mode":"close_immediately","ownershipScope":"any_route","policy":"close_only"})
+                        || params == &json!({"ownershipScope":"any_route","policy":"close_only"})) => {
                     reverse_rule = Some(id);
                 }
                 _ => return Err(invalid("unsupported single-clock exit rule")),
             }
         }
-        let (stop_rule, stop) = stop.ok_or_else(|| invalid("missing single-clock hard stop"))?;
         let task_holding = (terms.max_holding_bars > 0).then(|| {
             let mut id = String::from("backtest.max_holding");
             while rules.iter().any(|rule| rule["ruleId"] == id) {
@@ -415,14 +470,14 @@ impl<'a> Ledger<'a> {
             (terms.max_holding_bars, id)
         });
         let risk = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
-        let atr = match stop {
-            HardStop::Atr { period, .. } => Some(RollingTrueRange {
-                period, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None,
+        let atr = match stop.as_ref() {
+            Some((_, HardStop::Atr { period, .. })) => Some(RollingTrueRange {
+                period: *period, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None,
             }),
             _ => None,
         };
         Ok(Self {
-            exit: ExitRules { stop, stop_rule, holding_rule, task_holding, reverse_rule },
+            exit: ExitRules { stop, holding_rule, task_holding, reverse_rule },
             risk,
             atr,
             counts: BTreeMap::new(),
@@ -436,11 +491,16 @@ impl<'a> Ledger<'a> {
             terms,
             cash: terms.initial_cash,
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
+            feedback: feedback_enabled.then(super::feedback::Ledger::default),
             days: BTreeMap::new(),
             identity_json: Vec::new(),
             execution: None,
             report_risk: None,
         })
+    }
+
+    pub(super) fn feedback_snapshot(&mut self) -> Option<super::feedback::Snapshot> {
+        self.feedback.as_mut().map(super::feedback::Ledger::begin_bar)
     }
 
     fn risk_rejection(&self, bar: Bar, price: f64) -> Option<&str> {
@@ -543,7 +603,7 @@ impl<'a> Ledger<'a> {
         };
         let side = order.side;
         let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
-        let initial_risk = self.exit.stop.distance(price, atr);
+        let initial_risk = self.exit.stop.as_ref().and_then(|(_, stop)| stop.distance(price, atr));
         let stop = initial_risk.map(|risk| on_grid(price - side.direction() * risk, side == Side::Short));
         result.filled = true;
         result.events.push(json!(["FILL", time, price, self.terms.quantity, order.id, order.source_key]));
@@ -554,13 +614,18 @@ impl<'a> Ledger<'a> {
             index: self.scored_bars + usize::from(at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
         });
+        if let Some(feedback) = &mut self.feedback {
+            let order = &self.lot.as_ref().expect("applied entry owns the lot").order;
+            let reference = order.feedback_reference.as_deref().expect("admitted entry owns the feedback reference");
+            feedback.applied_entry(&order.id, reference);
+        }
         *self.counts.entry(time.div_euclid(86400)).or_default() += 1;
         if let Some(account) = &mut self.account {
             account.event(Step::Fill { time });
         }
     }
 
-    pub(super) fn step(&mut self, bar: Bar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
+    pub(super) fn open_bar(&mut self, bar: Bar) -> Result<OpenBar> {
         let mut result = Events {
             events: Vec::new(), trades: Vec::new(), observations: None, days: None,
             filled: false, sources: Vec::new(),
@@ -571,18 +636,69 @@ impl<'a> Ledger<'a> {
             previous
         });
         if bar.start < self.score_start {
+            return Ok(OpenBar { events: result, filled: false });
+        }
+        if let Some((reason, rule, next_open)) = self.pending_exit.take() {
+            if next_open.is_some_and(|next| (bar.start as f64) < next.epoch) {
+                self.pending_exit = Some((reason, rule, next_open));
+            } else {
+                if next_open.is_some_and(|next| next.exact && bar.start as f64 > next.epoch) {
+                    return Err(invalid("exact_next_bar_open_exit_unavailable"));
+                }
+                self.settle(&mut result, bar, bar.start, bar.open, reason, Some(&rule), None)?;
+            }
+        }
+        let mut filled_on_open = false;
+        if let Some(order) = self.pending_entry.take() {
+            if order.next_open.is_some_and(|next| (bar.start as f64) < next.epoch) {
+                self.pending_entry = Some(order);
+            } else if order.next_open.is_some_and(|next| next.exact && bar.start as f64 > next.epoch) {
+                result.events.push(json!(["ORDER_TERMINAL", bar.start, "EXPIRED", false,
+                    "exact_next_bar_open_unavailable", order.id, order.source_key]));
+                if let Some(account) = &mut self.account {
+                    account.event(Step::EntryExpired { time: bar.start });
+                }
+            } else {
+                self.fill(&mut result, order, bar, previous_atr);
+                filled_on_open = true;
+            }
+        }
+        Ok(OpenBar { events: result, filled: filled_on_open })
+    }
+
+    pub(super) fn gate_blocked(&self) -> bool {
+        self.lot.is_some() || self.pending_entry.is_some() || self.pending_exit.is_some()
+    }
+
+    pub(super) fn position_snapshot(&self) -> PositionSnapshot {
+        PositionSnapshot {
+            quantity: self.lot.as_ref().map_or(0.0, |lot| lot.quantity),
+            pending_entry: self.pending_entry.is_some(), pending_exit: self.pending_exit.is_some(),
+        }
+    }
+
+    pub(super) fn record_entry_gate(&mut self, bar: Bar, open: &mut OpenBar, run_id: &str, candidates: Vec<Signal<'_>>) -> Result<()> {
+        let quantity = self.lot.as_ref().map_or(0.0, |lot| lot.quantity);
+        for candidate in candidates.iter().filter(|signal| matches!(signal.action, "BUY" | "SELL")) {
+            self.identity_json.clear();
+            serialize_signal_key(run_id, candidate, &mut self.identity_json)?;
+            let key = format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(&self.identity_json)?).as_bytes()));
+            open.events.events.push(json!(["EXECUTION_GATE", bar.start, quantity,
+                self.pending_entry.is_some(), self.pending_exit.is_some(), key]));
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_bar(&mut self, bar: Bar, open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
+        let OpenBar { events: mut result, filled: filled_on_open } = open;
+        if bar.start < self.score_start {
             return Ok(result);
         }
-        if let Some((reason, rule)) = self.pending_exit.take() {
-            self.settle(&mut result, bar, bar.start, bar.open, reason, Some(&rule), None)?;
-        }
-        let filled_on_open = self.pending_entry.is_some();
         let at_close = matches!(self.terms.fill, FillModel::BarClose);
-        if let Some(order) = self.pending_entry.take() {
-            self.fill(&mut result, order, bar, previous_atr);
+        let mut sources = Vec::with_capacity(signals.len());
+        for signal in signals {
+            sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json)?);
         }
-        let sources = signals.into_iter().map(|signal| SourceSignal::new(signal, self.run_id, &mut self.identity_json))
-            .collect::<Result<Vec<_>>>()?;
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
         }
@@ -619,38 +735,43 @@ impl<'a> Ledger<'a> {
                 self.settle(&mut result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
             } else {
                 lot.bars += 1;
-                let risk = self.exit.stop.distance(lot.entry_price, self.atr.as_ref().and_then(|atr| atr.value));
+                let risk = self.exit.stop.as_ref().and_then(|(_, stop)| {
+                    stop.distance(lot.entry_price, self.atr.as_ref().and_then(|atr| atr.value))
+                });
                 let stop = risk.map(|points| on_grid(lot.entry_price - direction * points, lot.side == Side::Short));
                 if lot.initial_risk.is_none() {
                     lot.initial_risk = risk;
                     lot.initial_stop = stop;
                 }
                 let (action, rule) = if stop.is_some_and(|stop| (bar.close - stop) * direction <= 0.0) {
-                    self.pending_exit = Some((self.exit.stop.crossed_reason(), self.exit.stop_rule.clone()));
-                    ("EXIT_POSITION", Some(self.exit.stop_rule.as_str()))
+                    let (id, rule) = self.exit.stop.as_ref().expect("observed stop has a rule");
+                    self.pending_exit = Some((rule.crossed_reason(), id.clone(), None));
+                    ("EXIT_POSITION", Some(id.as_str()))
                 } else if let Some((rule, _, _)) = self.exit.holding_rule.as_ref()
                     .filter(|(_, bars, seconds)| lot.bars >= *bars || bar.end - lot.entry >= *seconds)
                 {
-                    self.pending_exit = Some(("time_stop_max_holding", rule.clone()));
+                    self.pending_exit = Some(("time_stop_max_holding", rule.clone(), None));
                     ("EXIT_POSITION", Some(rule.as_str()))
                 } else if let Some((_, rule)) = self.exit.task_holding.as_ref().filter(|(bars, _)| lot.bars >= *bars) {
-                    self.pending_exit = Some(("time_stop_max_holding", rule.clone()));
+                    self.pending_exit = Some(("time_stop_max_holding", rule.clone(), None));
                     ("EXIT_POSITION", Some(rule.as_str()))
-                } else if let Some(rule) = self.exit.reverse_rule.as_ref().filter(|_| sources.iter().any(|signal| match lot.side {
+                } else if let Some((rule, signal)) = self.exit.reverse_rule.as_ref().zip(sources.iter().find(|signal| match lot.side {
                     Side::Long => matches!(signal.action, "SELL" | "EXIT_LONG"),
                     Side::Short => matches!(signal.action, "BUY" | "EXIT_SHORT"),
                 })) {
-                    self.pending_exit = Some(("reverse_signal", rule.clone()));
+                    if self.pending_exit.is_none() {
+                        self.pending_exit = Some(("reverse_signal", rule.clone(), signal.next_open));
+                    }
                     ("EXIT_POSITION", Some(rule.as_str()))
                 } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| (stop - current) * direction > 0.0)) {
                     let action = if lot.stop.is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
                     lot.stop = Some(stop);
-                    (action, Some(self.exit.stop_rule.as_str()))
+                    (action, self.exit.stop.as_ref().map(|(id, _)| id.as_str()))
                 } else {
                     ("NO_ACTION", None)
                 };
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
-                if at_close && let Some((reason, rule)) = self.pending_exit.take() {
+                if at_close && let Some((reason, rule, _)) = self.pending_exit.take() {
                     self.settle(&mut result, bar, bar.end, bar.close, reason, Some(&rule), None)?;
                 }
             }
@@ -702,7 +823,8 @@ impl<'a> Ledger<'a> {
                     }
                     None => {
                         let source_row = self.execution.is_some().then(|| entry.row.clone());
-                        let order = entry.order(bar.start, occurrence, self.scored_bars, self.run_id.is_none(), side);
+                        let order = entry.order(bar.start, occurrence, self.scored_bars,
+                                                self.run_id.is_none(), side, self.feedback.is_some())?;
                         if let Some(signal) = source_row {
                             result.sources.push((occurrence, Source {
                                 key: order.source_key.clone(), signal, index: self.scored_bars,
@@ -728,6 +850,9 @@ impl<'a> Ledger<'a> {
             let filled_at_close = at_close && result.filled;
             let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, if filled_at_close { bar.close } else { lot.adverse_price(bar) }));
             account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled_at_close, false)?;
+        }
+        if last && self.pending_exit.as_ref().and_then(|(_, _, next_open)| *next_open).is_some_and(|next| next.exact) {
+            return Err(invalid("exact_next_bar_open_exit_unavailable"));
         }
         if last && self.lot.is_some() {
             self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
@@ -796,6 +921,9 @@ impl<'a> Ledger<'a> {
                 "quantity": lot.quantity, "filledEntryQuantity": lot.quantity, "timestamp": utc_clock(lot.order.source_time),
                 "sourceSignalKey": lot.order.source_key, "nativeOrderId": lot.order.id,
             });
+            if let Some(reference) = lot.order.feedback_reference {
+                trade["entryOrder"]["executionFeedbackRef"] = json!(reference);
+            }
             trade["experimentId"] = json!("baseline");
             trade["maePoints"] = json!(-lot.mae.abs());
             trade["mfePoints"] = json!(lot.mfe);

@@ -1,15 +1,17 @@
 //! Local evidence for single-clock historical workflow decisions.
 
+mod asof;
 mod decision;
+mod feedback;
 pub(super) mod lifecycle;
 mod machine;
 pub(super) mod report;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    path::Path, sync::Arc,
     time::Instant,
 };
 
@@ -23,12 +25,12 @@ use crate::{
     workflow::WorkflowGraph,
 };
 
-use super::{Bar, Manifest, ReportInput, read, studio};
+use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Manifest, ReportInput, read, studio};
 use decision::DecisionRules;
 use machine::Machines;
 
-const RAW_FIELDS: [&str; 10] = [
-    "symbol", "timeframe", "timestamp", "time", "barIndex", "open", "high", "low", "close", "volume",
+const RAW_FIELDS: [&str; 11] = [
+    "symbol", "timeframe", "timestamp", "time", "barIndex", "open", "high", "low", "close", "volume", "is_closed",
 ];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -38,6 +40,8 @@ enum ScalarValue {
     Bool(bool),
     Number(f64),
     Text(String),
+    TextList(Vec<String>),
+    TextMap(BTreeMap<String, String>),
 }
 
 impl ScalarValue {
@@ -47,6 +51,8 @@ impl ScalarValue {
             Self::Bool(value) => Scalar::Bool(*value),
             Self::Number(value) => Scalar::Number(*value),
             Self::Text(value) => Scalar::Text(value),
+            Self::TextList(values) => Scalar::TextList(values),
+            Self::TextMap(values) => Scalar::TextMap(values),
         }
     }
 }
@@ -58,6 +64,8 @@ impl From<Scalar<'_>> for ScalarValue {
             Scalar::Bool(value) => Self::Bool(value),
             Scalar::Number(value) => Self::Number(value),
             Scalar::Text(value) => Self::Text(value.to_owned()),
+            Scalar::TextList(values) => Self::TextList(values.to_vec()),
+            Scalar::TextMap(values) => Self::TextMap(values.clone()),
         }
     }
 }
@@ -144,12 +152,42 @@ struct Features {
     indicators: Vec<IndicatorKernel>,
     formulas: Vec<(usize, ScalarFormula)>,
     formula_slots: Vec<usize>,
+    computations: Vec<FeatureComputation>,
     capacity: usize,
     history: VecDeque<Vec<ScalarValue>>,
 }
 
+enum FeatureComputation {
+    Indicator { kernel: IndicatorKernel, close: usize, outputs: usize },
+    Formula { inputs: Vec<usize>, program: ScalarFormula },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V3Pack {
+    version: String,
+    computations: Vec<V3Computation>,
+    #[serde(default, rename = "preserveSourceAvailability")]
+    _preserve_source_availability: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V3Computation {
+    id: String,
+    kind: String,
+    implementation: Value,
+    inputs: BTreeMap<String, Value>,
+    parameters: Value,
+    outputs: BTreeMap<String, String>,
+    condition: Value,
+}
+
 impl Features {
     fn compile(config: &Value, width: i64) -> Result<Self> {
+        if config["version"] == "indicator_pack.v3" {
+            return Self::compile_v3(config, width);
+        }
         let config: IndicatorPack = serde_json::from_value(config.clone())?;
         if config.version != "indicator_pack.v2" {
             return Err(invalid("unsupported single-clock indicator pack version"));
@@ -185,7 +223,101 @@ impl Features {
             capacity = capacity.max(formula.lookback() + 1);
             formulas.push((slot, formula));
         }
-        Ok(Self { names, indicators, formulas, formula_slots, capacity, history: VecDeque::new() })
+        Ok(Self { names, indicators, formulas, formula_slots, computations: Vec::new(), capacity, history: VecDeque::new() })
+    }
+
+    fn compile_v3(config: &Value, width: i64) -> Result<Self> {
+        Self::compile_computations(config, width, RAW_FIELDS.into_iter().map(str::to_owned).collect(), false)
+    }
+
+    fn compile_computations(config: &Value, width: i64, mut names: Vec<String>, transform: bool) -> Result<Self> {
+        let V3Pack { version, computations, .. } = serde_json::from_value(config.clone())?;
+        let expected = if transform { "computation_transform.v1" } else { "indicator_pack.v3" };
+        if version != expected { return Err(invalid("unsupported historical computation stage version")); }
+        let mut compiled = Vec::with_capacity(computations.len());
+        let mut ids = std::collections::BTreeSet::new();
+        let mut capacity = 1;
+        for computation in computations {
+            if computation.id.is_empty() || !ids.insert(computation.id)
+                || computation.condition != serde_json::json!({"type":"always"})
+            {
+                return Err(invalid("unsupported v3 historical computation condition or identity"));
+            }
+            let fields: Vec<_> = names.iter().map(String::as_str).collect();
+            let slot = |operand: &Value| -> Result<usize> {
+                let reference = operand["ref"].as_str()
+                    .ok_or_else(|| invalid("historical v3 computation requires a series reference"))?;
+                if operand["type"] != "series" {
+                    return Err(invalid("unsupported historical computation input type"));
+                }
+                let source = if transform { "source." } else { "bar." };
+                let field = reference.strip_prefix(source).or_else(|| reference.strip_prefix("feature."))
+                    .ok_or_else(|| invalid("unsupported historical computation reference"))?;
+                field_slot(&fields, field)
+            };
+            let implementation = computation.implementation["name"].as_str()
+                .ok_or_else(|| invalid("missing historical v3 implementation name"))?;
+            let (step, outputs) = if computation.kind == "formula"
+                && implementation == "feature_formula" && computation.implementation["version"] == "2.0.0"
+                && computation.parameters["language"] == "feature_formula.v2"
+            {
+                let aliases: Vec<_> = computation.inputs.keys().map(|name| format!("input.{name}")).collect();
+                let arguments: Vec<_> = aliases.iter().map(String::as_str).collect();
+                let expression = computation.parameters["expression"].as_str()
+                    .ok_or_else(|| invalid("historical v3 formula has no expression"))?;
+                let program = ScalarFormula::compile(expression, &arguments)?;
+                capacity = capacity.max(program.lookback() + 1);
+                let output = computation.outputs.get("value").ok_or_else(|| invalid("historical v3 formula requires one output"))?;
+                if computation.outputs.len() != 1 {
+                    return Err(invalid("historical v3 formula requires one output"));
+                }
+                let inputs = computation.inputs.values().map(slot).collect::<Result<_>>()?;
+                (FeatureComputation::Formula { inputs, program }, vec![output.clone()])
+            } else if !transform && computation.kind == "indicator" && computation.implementation["version"] == "1.0.0" {
+                let outputs = if implementation == "macd" {
+                    ["line", "signal", "histogram"].into_iter().map(|name| {
+                        computation.outputs.get(name).cloned().ok_or_else(|| invalid("missing historical MACD output"))
+                    }).collect::<Result<Vec<_>>>()?
+                } else {
+                    vec![computation.outputs.get("value").cloned().ok_or_else(|| invalid("missing historical indicator value"))?]
+                };
+                if computation.outputs.len() != outputs.len() {
+                    return Err(invalid("historical indicator output mapping is invalid"));
+                }
+                let close = if implementation == "atr" {
+                    if computation.inputs.len() != 3
+                        || [("high", "bar.high"), ("low", "bar.low"), ("close", "bar.close")]
+                            .iter().any(|(name, reference)| computation.inputs[*name]["type"] != "series"
+                                || computation.inputs[*name]["ref"] != *reference)
+                    {
+                        return Err(invalid("historical v3 ATR requires observed high, low and close"));
+                    }
+                    field_slot(&fields, "close")?
+                } else {
+                    if computation.inputs.len() != 1 {
+                        return Err(invalid("historical v3 indicator requires one source"));
+                    }
+                    slot(computation.inputs.get("source").ok_or_else(|| invalid("historical indicator source is missing"))?)?
+                };
+                let spec = Indicator {
+                    kind: implementation.into(), outputs: outputs.clone(),
+                    params: serde_json::from_value(computation.parameters)?,
+                };
+                let kernel = IndicatorKernel::compile(&spec, width)?;
+                (FeatureComputation::Indicator { kernel, close, outputs: outputs.len() }, outputs)
+            } else {
+                return Err(invalid("unsupported historical v3 computation implementation"));
+            };
+            for output in outputs {
+                if output.is_empty() || names.contains(&output) {
+                    return Err(invalid("duplicate historical v3 computation field"));
+                }
+                names.push(output);
+            }
+            compiled.push(step);
+        }
+        Ok(Self { names, indicators: Vec::new(), formulas: Vec::new(), formula_slots: Vec::new(),
+            computations: compiled, capacity, history: VecDeque::new() })
     }
 
     fn step(&mut self, bar: Bar, clock: &Clock<'_>, index: usize) -> Result<Vec<ScalarValue>> {
@@ -200,9 +332,38 @@ impl Features {
             ScalarValue::Number(bar.low),
             ScalarValue::Number(bar.close),
             ScalarValue::Number(bar.volume),
+            // Historical admission rejects open or conflicting rows. The feature
+            // frame exposes closed intervals even for the bare OHLCV schema.
+            ScalarValue::Bool(true),
         ];
         for indicator in &mut self.indicators {
             indicator.append(bar, &mut row);
+        }
+        self.compute(bar, row)
+    }
+
+    fn compute(&mut self, bar: Bar, mut row: Vec<ScalarValue>) -> Result<Vec<ScalarValue>> {
+        for computation in &mut self.computations {
+            match computation {
+                FeatureComputation::Indicator { kernel, close, outputs } => {
+                    if let Scalar::Number(close) = row[*close].as_scalar() {
+                        kernel.append(Bar { close, ..bar }, &mut row);
+                    } else {
+                        row.resize(row.len() + *outputs, ScalarValue::Null);
+                    }
+                }
+                FeatureComputation::Formula { inputs, program } => {
+                    let value = program.evaluate_with_history(|slot, age| {
+                        let slot = inputs[slot];
+                        if age == 0 {
+                            row[slot].as_scalar()
+                        } else {
+                            self.history.get(age - 1).map_or(Scalar::Null, |past| past[slot].as_scalar())
+                        }
+                    })?;
+                    row.push(value.into());
+                }
+            }
         }
         row.resize(self.names.len(), ScalarValue::Null);
         for (slot, formula) in &self.formulas {
@@ -230,12 +391,16 @@ struct Clock<'a> {
     local_time: String,
 }
 
+fn clock_of_day(seconds: i64) -> String {
+    format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
 impl<'a> Clock<'a> {
     fn new(bar: Bar, symbol: &'a str, timeframe: &'a str) -> Result<Self> {
         let timestamp = DateTime::from_timestamp(bar.start, 0)
             .ok_or_else(|| invalid("invalid single-clock timestamp"))?;
         let local = (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86_400);
-        let local_time = format!("{:02}:{:02}:{:02}", local / 3600, local / 60 % 60, local % 60);
+        let local_time = clock_of_day(local);
         Ok(Self {
             symbol, timeframe, local_time,
             timestamp: timestamp.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -289,10 +454,26 @@ pub(super) struct Program<'a> {
     pub(super) timeframe: &'a str,
     width: i64,
     features: Features,
-    machines: Vec<Machines>,
+    steps: Vec<FeatureStep<'a>>,
     names: Vec<String>,
     rules: DecisionRules,
     lifecycle: bool,
+    feedback: bool,
+    stateful: bool,
+}
+
+enum FeatureStep<'a> {
+    Machine { machine: Machines, observation: Option<feedback::Observation<'a>>, warmup: bool },
+    Feedback(feedback::MergeProjection),
+    AsOf(asof::Join<'a>),
+    Transform { features: Features, warmup: bool },
+}
+
+enum FeatureStage<'a> {
+    Machine(&'a str, &'a Value),
+    Feedback(feedback::Merge),
+    AsOf(asof::Definition<'a>),
+    Transform(&'a Value),
 }
 
 pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
@@ -326,49 +507,126 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
     let decision_config = config(decision, "decision.signal_rule_engine")?;
     let decision_alias = graph.sole_edge(decision, "features", "$")?["toInputAlias"].as_str();
     let mut upstream = graph.single_input(decision, "features")?;
-    let mut machine_configs = Vec::new();
-    while graph.node_type(upstream) == "feature.state_machine" {
-        machine_configs.push(config(upstream, "feature.state_machine")?);
-        upstream = input(upstream, "features", "$")?;
+    let mut stages = Vec::new();
+    let mut feedback = false;
+    let mut stage_nodes = BTreeSet::new();
+    let mut extra_edges = 0;
+    loop {
+        match graph.node_type(upstream) {
+            "feature.state_machine" => {
+                stage_nodes.insert(upstream);
+                stages.push(FeatureStage::Machine(upstream, config(upstream, "feature.state_machine")?));
+                upstream = input(upstream, "features", "$")?;
+            }
+            "feature.row_merge" if !feedback => {
+                config(upstream, "feature.row_merge")?;
+                stage_nodes.insert(upstream);
+                let (primary, merge) = feedback::Merge::compile_node(&graph, upstream)?;
+                stages.push(FeatureStage::Feedback(merge));
+                upstream = primary;
+                feedback = true;
+            }
+            "feature.asof_join" => {
+                config(upstream, "feature.asof_join")?;
+                stage_nodes.insert(upstream);
+                let (primary, definition, sources) = asof::Definition::compile(&graph, upstream)?;
+                extra_edges += sources.len() / 2;
+                extra_edges += sources.iter().step_by(2).filter(|id| !stage_nodes.contains(**id)).count();
+                stage_nodes.extend(sources);
+                stages.push(FeatureStage::AsOf(definition));
+                upstream = primary;
+            }
+            "feature.computation_transform" => {
+                stage_nodes.insert(upstream);
+                stages.push(FeatureStage::Transform(config(upstream, "feature.computation_transform")?));
+                upstream = input(upstream, "features", "$")?;
+            }
+            _ => break,
+        }
     }
     let feature_config = config(upstream, "feature.indicator_pack")?;
     let source_node = input(upstream, "bars", "$.data.bars")?;
     let source_config = config(source_node, "source.market_bars")?;
-    let node_count = 4 + machine_configs.len();
+    let shared_source = usize::from(stage_nodes.contains(source_node));
+    let shared_features = usize::from(stage_nodes.contains(upstream));
+    let node_count = 4 + stage_nodes.len() + usize::from(feedback) - shared_source - shared_features;
+    let evaluation = &workflow["workflowConfig"];
+    let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
+    let evaluation_supported = if stateful {
+        !matches!(evaluation["runtimeMode"].as_str(), Some("live" | "paper"))
+            && !matches!(workflow["executionProfile"]["mode"].as_str(), Some("live" | "paper"))
+    } else {
+        !feedback && evaluation["evaluationMode"] == "vectorized"
+    };
     if workflow["nodes"].as_array().map(Vec::len) != Some(node_count)
-        || workflow["edges"].as_array().map(Vec::len) != Some(node_count - 1)
-        || workflow["workflowConfig"]["evaluationMode"] != "vectorized"
+        || workflow["edges"].as_array().map(Vec::len) != Some(3 + stages.len() + usize::from(feedback) + extra_edges - shared_features)
+        || !graph.incoming(source_node).is_empty()
+        || !evaluation_supported
         || workflow["executionProfile"]["timezone"] != "America/New_York"
         || output_config.as_object().is_none_or(|config| !config.is_empty())
     {
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
 
-    let source = source_config.as_object()
-        .ok_or_else(|| invalid("missing single-clock source"))?;
-    let symbol = source.get("symbol").and_then(Value::as_str)
-        .ok_or_else(|| invalid("missing single-clock symbol"))?;
-    let timeframe = source.get("timeframe").and_then(Value::as_str)
-        .ok_or_else(|| invalid("missing single-clock timeframe"))?;
-    let width = timeframe_width(timeframe).ok_or_else(|| invalid("unsupported single-clock recorded timeframe"))?;
-    if source.keys().any(|key| !matches!(key.as_str(), "symbol" | "timeframe" | "lookbackBars")) {
-        return Err(invalid("unsupported single-clock source configuration"));
-    }
+    let (symbol, timeframe) = asof::source_identity(source_config)?;
+    let width = timeframe_width(timeframe).expect("validated native market resolution");
     let features = Features::compile(feature_config, width)?;
     let mut names = features.names.clone();
-    let mut machines = Vec::with_capacity(machine_configs.len());
-    for machine_config in machine_configs.into_iter().rev() {
-        let machine = Machines::compile(machine_config, &names)?;
-        names.extend(machine.export_names().map(str::to_owned));
-        machines.push(machine);
+    let mut steps = Vec::with_capacity(stages.len());
+    let mut warmup = true;
+    for stage in stages.into_iter().rev() {
+        steps.push(match stage {
+            FeatureStage::Machine(id, config) => {
+                let machine = Machines::compile(config, &names)?;
+                if let Some(FeatureStep::Feedback(projection)) = steps.last() {
+                    warmup = steps.len() == 1 && projection.supports_warmup(machine.input_slots());
+                }
+                if machine.position_context && !stateful {
+                    return Err(invalid("execution position context requires stateful historical evaluation"));
+                }
+                warmup &= !machine.position_context;
+                names.extend(machine.context_fields().map(str::to_owned));
+                let first_export = names.len();
+                names.extend(machine.export_names().map(str::to_owned));
+                let observation = stateful.then(|| feedback::Observation::new(id, first_export, &names)).flatten();
+                FeatureStep::Machine { machine, observation, warmup }
+            }
+            FeatureStage::Feedback(merge) => {
+                let (selected, projection) = merge.project(&names)?;
+                names = selected;
+                FeatureStep::Feedback(projection)
+            }
+            FeatureStage::AsOf(definition) => {
+                let (joined, projection) = definition.bind((symbol, timeframe), &names)?;
+                names = joined;
+                FeatureStep::AsOf(projection)
+            }
+            FeatureStage::Transform(config) => {
+                warmup &= !matches!(steps.last(), Some(FeatureStep::Feedback(_)));
+                let transform = Features::compile_computations(config, width, names, true)?;
+                names = transform.names.clone();
+                FeatureStep::Transform { features: transform, warmup }
+            }
+        });
     }
-    let rules = DecisionRules::compile(decision_config, &names, decision_alias)?;
+    let causal_source = source_config["requireCausalSourceClocks"] == true;
+    let causal_availability = causal_source && feature_config["preserveSourceAvailability"] == true;
+    let rules = DecisionRules::compile(decision_config, &names, decision_alias, stateful, causal_availability)?;
+    if feedback {
+        rules.check_feedback_identity()?;
+    }
     let lifecycle = symbol == "MNQ"
         && workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
             specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
         });
-    Ok(Program { symbol, timeframe, width, features, machines, names, rules, lifecycle })
+    let program = Program { symbol, timeframe, width, features, steps, names, rules, lifecycle, feedback, stateful };
+    if let Some(universe) = workflow["universeSpec"]["symbols"].as_array()
+        && program.context_sources().iter().any(|(symbol, _)| !universe.iter().any(|asset| asset == symbol))
+    {
+        return Err(invalid("historical observation source is outside the workflow universe"));
+    }
+    Ok(program)
 }
 
 fn execute(
@@ -381,7 +639,7 @@ fn execute(
     if manifest.schema != "ati-recorded-mtf-replay.v1" {
         return Err(invalid("unexpected single-clock recorded manifest version"));
     }
-    let program = compile(&workflow)?;
+    let mut program = compile(&workflow)?;
     if program.symbol != manifest.symbol {
         return Err(invalid("single-clock source differs from recorded market data"));
     }
@@ -393,6 +651,17 @@ fn execute(
         plan.window(&manifest, &workflow)
     })?;
     let bars = read(&fixture.join(format!("{}.arrow", program.timeframe)), fingerprint, width, input_end + width)?;
+    for (symbol, timeframe) in program.context_sources() {
+        if symbol != manifest.symbol {
+            return Err(invalid("this recorded fixture contains only one symbol"));
+        }
+        let fingerprint = manifest.sources.get(timeframe)
+            .ok_or_else(|| invalid("independent recorded ASOF timeframe is missing"))?;
+        let width = timeframe_width(timeframe).expect("validated ASOF timeframe");
+        let rows = read(&fixture.join(format!("{timeframe}.arrow")), fingerprint, width,
+            (input_end + width).min(fingerprint.end_exclusive))?;
+        program.bind_context((symbol, timeframe), &Arc::from(rows));
+    }
     let digest = format!("{:x}", Sha256::digest(manifest_bytes));
     if let Some((plan, report_only, started)) = report {
         let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled())?;
@@ -408,22 +677,42 @@ fn execute(
     let mut writer = BufWriter::new(File::options().write(true).create_new(true).open(output)?);
     let bars: Vec<_> = bars.into_iter().filter(|bar| lower.is_none_or(|start| bar.start >= start)).collect();
     let count = bars.len();
-    let Program { symbol, timeframe, mut features, mut machines, names, rules, .. } = program;
+    if program.stateful && ledger.is_none() {
+        return Err(invalid("stateful replay requires a native historical execution owner"));
+    }
+    let mut scored = 0;
+    let mut history = VecDeque::new();
+    let history_capacity = program.rules.history_capacity(program.stateful);
     for (index, bar) in bars.into_iter().enumerate() {
-        let clock = Clock::new(bar, symbol, timeframe)?;
-        let mut row = features.step(bar, &clock, index)?;
-        let mut transitions = Vec::new();
-        for machine in &mut machines {
-            transitions.extend(machine.step(&mut row, symbol, &clock.timestamp, index, true)?);
-        }
-        let signals = rules.signals(&row, &clock, bar.close, index);
-        let values: BTreeMap<_, _> = names.iter().zip(&row).skip(RAW_FIELDS.len()).collect();
+        let clock = Clock::new(bar, program.symbol, program.timeframe)?;
+        let warmup = bar.start < score_start;
+        let snapshot = (!warmup).then(|| ledger.as_mut().and_then(lifecycle::Ledger::feedback_snapshot)).flatten();
+        let opened = ledger.as_mut().map(|ledger| ledger.open_bar(bar)).transpose()?;
+        let position = (!warmup && program.stateful).then(|| ledger.as_ref().map(lifecycle::Ledger::position_snapshot)).flatten();
+        let (row, transitions) = program.features_at(bar, &clock, index, snapshot.as_ref(), position, true)?;
+        let signals = if program.stateful && warmup {
+            Vec::new()
+        } else {
+            let signal_index = program.signal_index(index, scored);
+            program.rules.signals(&row, &clock, bar.close, signal_index, &history)
+        };
+        let values: BTreeMap<_, _> = if program.stateful && warmup {
+            BTreeMap::new()
+        } else {
+            program.names.iter().zip(&row).skip(RAW_FIELDS.len()).collect()
+        };
         let mut receipt = serde_json::json!({
             "timestamp": clock.timestamp, "time": clock.local_time, "barIndex": index,
             "features": values, "transitions": transitions, "signals": signals,
         });
-        if let Some(ledger) = &mut ledger {
-            let lifecycle = ledger.step(bar, signals, index + 1 == count)?;
+        if let Some(snapshot) = &snapshot {
+            receipt["executionFeedback"] = snapshot.evidence();
+        }
+        if let Some((ledger, open)) = ledger.as_mut().zip(opened) {
+            let admitted = if program.rules.flat_gate && ledger.gate_blocked() {
+                signals.into_iter().filter(|signal| !matches!(signal.action, "BUY" | "SELL")).collect()
+            } else { signals };
+            let lifecycle = ledger.close_bar(bar, open, admitted, index + 1 == count)?;
             receipt["events"] = serde_json::json!(lifecycle.events);
             receipt["trades"] = serde_json::json!(lifecycle.trades);
             if let Some(observations) = lifecycle.observations {
@@ -435,31 +724,110 @@ fn execute(
             }
         }
         json_line(&mut writer, receipt)?;
+        program.retain_decision_row(&mut history, history_capacity, bar, row, warmup);
+        scored += usize::from(!warmup);
     }
     writer.flush()?;
     Ok(())
 }
 
-impl Program<'_> {
+impl<'workflow> Program<'workflow> {
+    fn retain_decision_row(&self, history: &mut VecDeque<(Bar, Vec<ScalarValue>)>, capacity: usize,
+                           bar: Bar, row: Vec<ScalarValue>, warmup: bool) {
+        if capacity > 0 && (!warmup || !self.stateful
+            || matches!(self.steps.last(), Some(FeatureStep::Machine { warmup: true, .. })))
+            && row.len() == self.names.len()
+        {
+            if history.len() == capacity { history.pop_back(); }
+            history.push_front((bar, row));
+        }
+    }
+
+    pub(super) fn context_sources(&self) -> BTreeSet<asof::Source<'workflow>> {
+        self.steps.iter().filter_map(|step| match step {
+            FeatureStep::AsOf(join) => Some(join.sources()),
+            _ => None,
+        }).flatten().collect()
+    }
+
+    pub(super) fn requires_context(&self) -> bool {
+        self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_)))
+    }
+
+    pub(super) fn bind_context(&mut self, source: asof::Source<'_>, rows: &Arc<[Bar]>) {
+        for step in &mut self.steps {
+            if let FeatureStep::AsOf(join) = step {
+                join.bind_source(source, rows);
+            }
+        }
+    }
+
+    fn signal_index(&self, input_index: usize, scored: usize) -> usize {
+        match self.steps.last() {
+            Some(FeatureStep::Machine { warmup, .. }) if self.stateful => {
+                usize::from(scored > 0 || *warmup && input_index > 0)
+            }
+            _ if self.stateful => 0,
+            _ => input_index,
+        }
+    }
+
+    fn features_at(&mut self, bar: Bar, clock: &Clock<'_>, index: usize,
+                   feedback: Option<&feedback::Snapshot>, position: Option<lifecycle::PositionSnapshot>,
+                   trace: bool) -> Result<(Vec<ScalarValue>, Vec<Value>)> {
+        let mut row = self.features.step(bar, clock, index)?;
+        let mut transitions = Vec::new();
+        let empty_feedback = feedback::Snapshot::default();
+        for step in &mut self.steps {
+            match step {
+                FeatureStep::Machine { machine, observation, warmup } => {
+                    if self.stateful && position.is_none() && !*warmup {
+                        break;
+                    }
+                    transitions.extend(machine.step(&mut row, bar, clock, index, position, trace)?);
+                    if let Some(observation) = observation {
+                        observation.observe(&row, bar.start, position.is_some());
+                    }
+                }
+                FeatureStep::Feedback(merge) => {
+                    row = merge.apply(&row, feedback.unwrap_or(&empty_feedback));
+                }
+                FeatureStep::AsOf(join) => {
+                    row = join.step(&row, bar)?;
+                }
+                FeatureStep::Transform { features, warmup } => {
+                    if self.stateful && position.is_none() && !*warmup {
+                        break;
+                    }
+                    row = features.compute(bar, row)?;
+                }
+            }
+        }
+        Ok((row, transitions))
+    }
+
     pub(super) fn portfolio_signals(
         mut self, bars: &[Bar], start: i64, mut emit: impl FnMut(Bar, usize, &str, f64) -> Result<()>,
     ) -> Result<()> {
+        if self.stateful {
+            return Err(invalid("stateful decisions cannot use precomputed portfolio signals"));
+        }
+        let mut history = VecDeque::new();
+        let history_capacity = self.rules.history_capacity(false);
         for (index, &bar) in bars.iter().enumerate() {
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
-            let mut row = self.features.step(bar, &clock, index)?;
-            for machine in &mut self.machines {
-                machine.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
-            }
+            let (row, _) = self.features_at(bar, &clock, index, None, None, false)?;
             if bar.start >= start {
-                for (occurrence, signal) in self.rules.signals(&row, &clock, bar.close, index).iter().enumerate() {
+                for (occurrence, signal) in self.rules.signals(&row, &clock, bar.close, index, &history).iter().enumerate() {
                     emit(bar, occurrence, signal.action, signal.entry_price)?;
                 }
             }
+            self.retain_decision_row(&mut history, history_capacity, bar, row, bar.start < start);
         }
         Ok(())
     }
 
-    pub(super) fn source(&self) -> (&str, &str) {
+    pub(super) fn source(&self) -> asof::Source<'workflow> {
         (self.symbol, self.timeframe)
     }
 
@@ -479,7 +847,7 @@ impl Program<'_> {
                 None
             }
         };
-        lifecycle::Ledger::compile(workflow, score_start, run_id, execution, risk_enabled)
+        lifecycle::Ledger::compile(workflow, score_start, run_id, execution, risk_enabled, self.feedback)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -494,21 +862,66 @@ impl Program<'_> {
             plan.input_start.is_none_or(|lower| bar.start >= lower)
         })).enumerate().peekable();
         let mut scored = 0;
+        let mut history = VecDeque::new();
+        let history_capacity = self.rules.history_capacity(self.stateful);
+        let empty_history = VecDeque::new();
+        let needs_position = self.steps.iter().any(|step| matches!(step,
+            FeatureStep::Machine { machine, .. } if machine.position_context));
         while let Some((index, bar)) = bars.next() {
             let bar = bar?;
-            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
-            let mut row = self.features.step(bar, &clock, index)?;
-            for machine in &mut self.machines {
-                machine.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
+            let last = bars.peek().is_none();
+            if bar.start >= score_start && last && needs_position
+                && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0
+            {
+                return Err(invalid("execution_position_closed_bar_required"));
             }
+            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
+            let snapshot = (bar.start >= score_start).then(|| ledger.feedback_snapshot()).flatten();
+            let mut open = ledger.open_bar(bar)?;
+            let position = (bar.start >= score_start && self.stateful).then(|| ledger.position_snapshot());
+            let (row, _) = self.features_at(bar, &clock, index, snapshot.as_ref(), position, false)?;
             if bar.start < score_start {
-                ledger.step(bar, Vec::new(), false)?;
+                self.retain_decision_row(&mut history, history_capacity, bar, row, true);
                 continue;
             }
-            let signals = self.rules.signals(&row, &clock, bar.close, index);
-            let step = ledger.step(bar, signals, bars.peek().is_none())?;
+            let signal_index = self.signal_index(index, scored);
+            let mut signals = self.rules.signals(&row, &clock, bar.close, signal_index, &history);
+            if self.rules.flat_gate && ledger.gate_blocked() {
+                // The stateful DSL evaluates the previous carry row together
+                // with the current row. The gate records both pre-admission
+                // candidates using their local frame indices and ISO labels.
+                if let Some((previous, features)) = history.front() {
+                    let previous_clock = Clock::new(*previous, self.symbol, self.timeframe)?;
+                    let raw = self.rules.signals(features, &previous_clock, previous.close, 0, &empty_history);
+                    ledger.record_entry_gate(bar, &mut open, &plan.run_id, raw)?;
+                }
+                let raw = self.rules.signals(&row, &clock, bar.close, usize::from(!history.is_empty()), &history);
+                ledger.record_entry_gate(bar, &mut open, &plan.run_id, raw)?;
+                signals.retain(|signal| !matches!(signal.action, "BUY" | "SELL"));
+            }
+            let step = ledger.close_bar(bar, open, signals, last)?;
             capture.observe(bar, scored, step)?;
             scored += 1;
+            self.retain_decision_row(&mut history, history_capacity, bar, row, false);
+        }
+        if self.stateful {
+            let mut observed = 0;
+            let mut truncated = false;
+            for step in &self.steps {
+                if let FeatureStep::Machine { observation: Some(observation), .. } = step {
+                    if observed == 64 {
+                        truncated = true;
+                        break;
+                    }
+                    if observation.emit(&mut capture)? {
+                        observed += 1;
+                        truncated |= observation.truncated();
+                    }
+                }
+            }
+            capture.feature_observation(None, serde_json::json!({
+                "observation":"coverage", "truncated":truncated, "observedNodeCount":observed,
+            }))?;
         }
         let execution = ledger.execution.ok_or_else(|| invalid("missing Studio execution facts"))?;
         capture.finish(execution, workflow.clone(), digest)

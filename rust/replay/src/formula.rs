@@ -1,6 +1,6 @@
 //! Scalar feature formula expressions with Studio's null and boolean semantics.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use crate::{Result, invalid};
 
@@ -12,6 +12,8 @@ pub(crate) enum Scalar<'a> {
     Bool(bool),
     Number(f64),
     Text(&'a str),
+    TextList(&'a [String]),
+    TextMap(&'a BTreeMap<String, String>),
 }
 
 impl Scalar<'_> {
@@ -21,6 +23,8 @@ impl Scalar<'_> {
             Self::Bool(value) => value,
             Self::Number(value) => value != 0.0,
             Self::Text(value) => !value.is_empty(),
+            Self::TextList(value) => !value.is_empty(),
+            Self::TextMap(value) => !value.is_empty(),
         }
     }
 
@@ -41,10 +45,23 @@ enum Compare {
     LessEqual,
     Greater,
     GreaterEqual,
+    In,
+    NotIn,
 }
 
 impl Compare {
     fn apply(self, left: Scalar<'_>, right: Scalar<'_>, explicit_null: bool) -> Result<bool> {
+        if matches!(self, Self::In | Self::NotIn) {
+            let present = match (left, right) {
+                (Scalar::Text(item), Scalar::TextList(items)) => items.iter().any(|value| value == item),
+                (Scalar::Text(item), Scalar::TextMap(items)) => items.contains_key(item),
+                (Scalar::Text(item), Scalar::Text(text)) => text.contains(item),
+                (Scalar::Null, _) | (_, Scalar::Null) => return Ok(false),
+                (_, Scalar::TextList(_)) => false,
+                _ => return Err(invalid("historical formula membership requires text or a text list")),
+            };
+            return Ok(present == matches!(self, Self::In));
+        }
         if left == Scalar::Null || right == Scalar::Null {
             return Ok(explicit_null && match self {
                 Self::Equal => left == right,
@@ -54,6 +71,7 @@ impl Compare {
         }
         let ordering = match (left, right) {
             (Scalar::Text(left), Scalar::Text(right)) => Some(left.cmp(right)),
+            (Scalar::TextList(left), Scalar::TextList(right)) => Some(left.cmp(right)),
             (left, right) => left.number().zip(right.number())
                 .and_then(|(left, right)| left.partial_cmp(&right)),
         };
@@ -65,12 +83,13 @@ impl Compare {
             Self::LessEqual => Ok(ordering != Some(Ordering::Greater)),
             Self::Greater => Ok(ordering == Some(Ordering::Greater)),
             Self::GreaterEqual => Ok(ordering != Some(Ordering::Less)),
+            Self::In | Self::NotIn => unreachable!("membership already evaluated"),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Arithmetic { Add, Subtract, Multiply, Divide }
+enum Arithmetic { Add, Subtract, Multiply, Divide, Power }
 
 #[derive(Clone, Copy, Debug)]
 enum ScalarFunction { Min, Max, CountTrue, Abs, Floor, Ceil, Clamp }
@@ -134,12 +153,14 @@ enum Expression {
     Input(usize),
     Call(ScalarFunction, Vec<Self>),
     Lag(Box<Self>, usize),
+    Lookup { map: Box<Self>, key: Box<Self> },
     Window { function: WindowFunction, input: usize, length: usize },
     Not(Box<Self>),
     Minus(Box<Self>),
     BooleanPair { left: Box<Self>, right: Box<Self>, conjunction: bool },
     Arithmetic { left: Box<Self>, right: Box<Self>, operator: Arithmetic },
     Comparison { left: Box<Self>, tail: Vec<(Compare, Self)> },
+    Conditional { when: Box<Self>, yes: Box<Self>, no: Box<Self> },
 }
 
 #[derive(Debug)]
@@ -211,12 +232,16 @@ impl Expression {
                     && args.iter().all(Self::supports_bounded_transform)
             }
             Self::Not(operand) | Self::Minus(operand) => operand.supports_bounded_transform(),
-            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. } => {
+            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. }
+            | Self::Lookup { map: left, key: right } => {
                 left.supports_bounded_transform() && right.supports_bounded_transform()
             }
             Self::Comparison { left, tail } => {
                 left.supports_bounded_transform()
                     && tail.iter().all(|(_, right)| right.supports_bounded_transform())
+            }
+            Self::Conditional { when, yes, no } => {
+                when.supports_bounded_transform() && yes.supports_bounded_transform() && no.supports_bounded_transform()
             }
             Self::Lag(..) | Self::Window { .. } => false,
             _ => true,
@@ -229,12 +254,14 @@ impl Expression {
             Self::Window { length, .. } => length - 1,
             Self::Call(_, arguments) => arguments.iter().map(Self::lookback).max().unwrap_or(0),
             Self::Not(value) | Self::Minus(value) => value.lookback(),
-            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. } => {
+            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. }
+            | Self::Lookup { map: left, key: right } => {
                 left.lookback().max(right.lookback())
             }
             Self::Comparison { left, tail } => tail.iter().fold(left.lookback(), |limit, (_, right)| {
                 limit.max(right.lookback())
             }),
+            Self::Conditional { when, yes, no } => when.lookback().max(yes.lookback()).max(no.lookback()),
             _ => 0,
         }
     }
@@ -248,7 +275,8 @@ impl Expression {
                     argument.collect_inputs(slots);
                 }
             }
-            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. } => {
+            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. }
+            | Self::Lookup { map: left, key: right } => {
                 left.collect_inputs(slots);
                 right.collect_inputs(slots);
             }
@@ -257,6 +285,11 @@ impl Expression {
                 for (_, right) in tail {
                     right.collect_inputs(slots);
                 }
+            }
+            Self::Conditional { when, yes, no } => {
+                when.collect_inputs(slots);
+                yes.collect_inputs(slots);
+                no.collect_inputs(slots);
             }
             _ => (),
         }
@@ -275,14 +308,18 @@ impl Expression {
                 function.evaluate(&values)?
             }
             Self::Lag(expression, offset) => expression.evaluate(lookup, age + offset)?,
+            Self::Lookup { map, key } => match (map.evaluate(lookup, age)?, key.evaluate(lookup, age)?) {
+                (Scalar::TextMap(values), Scalar::Text(key)) => values.get(key).map_or(Scalar::Null, |value| Scalar::Text(value)),
+                (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
+                _ => return Err(invalid("historical formula lookup requires a named map key")),
+            },
             Self::Window { function, input, length } => function.evaluate(lookup, *input, age, *length),
             Self::Not(operand) => Scalar::Bool(!operand.evaluate(lookup, age)?.truth()),
             Self::Minus(operand) => operand.evaluate(lookup, age)?.number()
                 .map_or(Scalar::Null, |value| Scalar::Number(-value)),
             Self::BooleanPair { left, right, conjunction } => {
                 let left = left.evaluate(lookup, age)?.truth();
-                let right = right.evaluate(lookup, age)?.truth();
-                Scalar::Bool(if *conjunction { left && right } else { left || right })
+                Scalar::Bool(if *conjunction == left { right.evaluate(lookup, age)?.truth() } else { left })
             }
             Self::Arithmetic { left, right, operator } => {
                 let left = left.evaluate(lookup, age)?;
@@ -296,6 +333,11 @@ impl Expression {
                     Arithmetic::Multiply => left * right,
                     Arithmetic::Divide if right != 0.0 => left / right,
                     Arithmetic::Divide => return Ok(Scalar::Null),
+                    Arithmetic::Power => {
+                        let value = left.powf(right);
+                        if !value.is_finite() { return Ok(Scalar::Null); }
+                        value
+                    }
                 })
             }
             Self::Comparison { left, tail } => {
@@ -310,6 +352,9 @@ impl Expression {
                     value = next;
                 }
                 Scalar::Bool(true)
+            }
+            Self::Conditional { when, yes, no } => {
+                if when.evaluate(lookup, age)?.truth() { yes } else { no }.evaluate(lookup, age)?
             }
         })
     }
@@ -426,7 +471,21 @@ fn tokenize(mut source: &str) -> Result<Vec<Token<'_>>> {
                 }).count();
                 let name = &source[..length];
                 source = &source[length..];
-                Token::Identifier(name)
+                if name == "in" {
+                    Token::Compare(Compare::In)
+                } else if name == "not"
+                    && let Some(after) = source.trim_start().strip_prefix("in")
+                    && after.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                {
+                    source = after;
+                    Token::Compare(Compare::NotIn)
+                } else {
+                    Token::Identifier(name)
+                }
+            }
+            b'*' if source.starts_with("**") => {
+                source = &source[2..];
+                Token::Arithmetic(Arithmetic::Power)
             }
             b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b'[' | b']' | b',' => {
                 source = &source[1..];
@@ -508,8 +567,8 @@ impl Parser<'_, '_> {
         let mut left = match self.tokens.next() {
             Some(Token::Identifier("not")) => Expression::Not(Box::new(self.expression(3, depth + 1)?)),
             Some(Token::Identifier("None" | "null")) => Expression::Null,
-            Some(Token::Identifier("True")) => Expression::Boolean(true),
-            Some(Token::Identifier("False")) => Expression::Boolean(false),
+            Some(Token::Identifier("True" | "true")) => Expression::Boolean(true),
+            Some(Token::Identifier("False" | "false")) => Expression::Boolean(false),
             Some(Token::Identifier(name)) if matches!(self.tokens.peek(), Some(Token::Left)) => {
                 self.call(name, depth)?
             }
@@ -530,6 +589,14 @@ impl Parser<'_, '_> {
         };
         while matches!(self.tokens.peek(), Some(Token::OpenBracket)) {
             self.tokens.next();
+            if matches!(self.tokens.peek(), Some(Token::Identifier(_) | Token::Text(_))) {
+                let key = self.expression(0, depth + 1)?;
+                if !matches!(self.tokens.next(), Some(Token::CloseBracket)) {
+                    return Err(invalid("missing closing bracket in historical formula"));
+                }
+                left = Expression::Lookup { map: Box::new(left), key: Box::new(key) };
+                continue;
+            }
             let age = match self.tokens.next() {
                 Some(Token::Number(0.0, true)) => 0,
                 Some(Token::Arithmetic(Arithmetic::Subtract)) => match self.tokens.next() {
@@ -546,10 +613,12 @@ impl Parser<'_, '_> {
         loop {
             let rank = match self.tokens.peek() {
                 Some(Token::Identifier("or")) => 1,
+                Some(Token::Identifier("if")) => 0,
                 Some(Token::Identifier("and")) => 2,
                 Some(Token::Compare(_)) => 4,
                 Some(Token::Arithmetic(Arithmetic::Add | Arithmetic::Subtract)) => 5,
                 Some(Token::Arithmetic(Arithmetic::Multiply | Arithmetic::Divide)) => 6,
+                Some(Token::Arithmetic(Arithmetic::Power)) => 8,
                 _ => break,
             };
             if rank < precedence {
@@ -567,8 +636,18 @@ impl Parser<'_, '_> {
                     Expression::Comparison { left: Box::new(left), tail }
                 }
                 Token::Arithmetic(operator) => Expression::Arithmetic {
-                    left: Box::new(left), right: Box::new(self.expression(rank + 1, depth + 1)?), operator,
+                    left: Box::new(left), right: Box::new(self.expression(
+                        if matches!(operator, Arithmetic::Power) { rank } else { rank + 1 }, depth + 1)?), operator,
                 },
+                Token::Identifier("if") => {
+                    let when = self.expression(1, depth + 1)?;
+                    if !matches!(self.tokens.next(), Some(Token::Identifier("else"))) {
+                        return Err(invalid("historical conditional expression requires else"));
+                    }
+                    Expression::Conditional {
+                        when: Box::new(when), yes: Box::new(left), no: Box::new(self.expression(0, depth + 1)?),
+                    }
+                }
                 Token::Identifier(name) => Expression::BooleanPair {
                     left: Box::new(left), right: Box::new(self.expression(rank + 1, depth + 1)?),
                     conjunction: name == "and",
@@ -611,6 +690,18 @@ mod tests {
         assert_eq!(formula.evaluate(&[Scalar::Number(4.0), Scalar::Number(2.0)]).unwrap(), Scalar::Bool(true));
         assert_eq!(formula.evaluate(&[Scalar::Number(4.0), Scalar::Number(0.0)]).unwrap(), Scalar::Bool(false));
         assert_eq!(formula.evaluate(&[Scalar::Null, Scalar::Number(2.0)]).unwrap(), Scalar::Bool(false));
+    }
+
+    #[test]
+    fn execution_feedback_membership_and_conditional_keep_scalar_types() {
+        let formula = ScalarFormula::compile(
+            "'filled' if reference in refs and 'rejected' not in refs else ('waiting' if not refs else 'other')",
+            &["reference", "refs"],
+        ).unwrap();
+        let received = vec![String::from("entry:filled")];
+        assert_eq!(formula.evaluate(&[Scalar::Text("entry:filled"), Scalar::TextList(&received)]).unwrap(), Scalar::Text("filled"));
+        assert_eq!(formula.evaluate(&[Scalar::Text("entry:missing"), Scalar::TextList(&received)]).unwrap(), Scalar::Text("other"));
+        assert_eq!(formula.evaluate(&[Scalar::Text("entry:filled"), Scalar::TextList(&[])]).unwrap(), Scalar::Text("waiting"));
     }
 
     #[test]
