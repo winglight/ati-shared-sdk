@@ -79,7 +79,7 @@ divergence if present, and a summary.
 ## Prepared Studio tasks
 
 `historical-studio OUTPUT` accepts the versioned
-`ati-studio-historical-plan.v1` contract. The SDK Python package includes
+`ati-studio-historical-plan.v2` contract. The SDK Python package includes
 `ati_shared_sdk.common.rust_historical.run_historical_studio` for subprocess
 lifecycle, bar framing, cancellation, and report readback. Its normal Python
 package installation supplies the adapter. Build and provision the Rust

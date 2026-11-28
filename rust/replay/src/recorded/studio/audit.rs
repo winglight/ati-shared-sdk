@@ -62,6 +62,7 @@ pub(super) struct Audit {
     pub account: Value,
     pub causal: Value,
     pub checked: usize,
+    pub risk_block_reasons: BTreeMap<(String, String), usize>,
 }
 
 impl Audit {
@@ -95,6 +96,7 @@ impl Audit {
         let fills: BTreeMap<_, _> = trades.iter().map(|t| (t.fill.time, t)).collect();
         let settlements: BTreeMap<_, _> = trades.iter().map(|t| (t.exit.time, t)).collect();
         let mut journal = Vec::new();
+        let mut risk_block_reasons = BTreeMap::new();
         let (mut sequence, mut checked, mut blocked, mut advances) = (0, 0, 0, 0);
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
@@ -148,7 +150,8 @@ impl Audit {
                     journal.push(row.clone());
                     advances += 1;
                 }
-                Step::Admission { time } => {
+                Step::Admission { time } | Step::RiskBlocked { time } => {
+                    let allowed = matches!(step, Step::Admission { .. });
                     let source = sources
                         .get(time)
                         .ok_or_else(|| invalid("admission has no source"))?;
@@ -166,8 +169,21 @@ impl Audit {
                             }),
                         "invalid account admission context",
                     )?;
-                    proof["riskDecision"] = json!({"allowed":true,"rules":source.risk_decisions});
+                    proof["riskDecision"] = json!({"allowed":allowed,"rules":source.risk_decisions});
                     proof["riskCheckClock"] = json!({"evaluatedAt":utc_clock(*time),"tradingTimezone":"UTC","journalSequence":sequence});
+                    if !allowed {
+                        let rule = source.risk_decisions.last().map(|rule| &rule["result"])
+                            .filter(|rule| rule["decision"] == "block" && rule["type"] == "max_notional")
+                            .ok_or_else(|| invalid("missing native maximum-notional rejection"))?;
+                        let reason = rule["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
+                        *risk_block_reasons.entry(("max_notional".to_owned(), reason.to_owned())).or_insert(0) += 1;
+                        sequence += 1;
+                        let row = event(sequence,"disposition","shared_entry_policy",close,
+                            json!({"sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":"risk_blocked"}));
+                        proof["disposition"] = disposition(&row);
+                        journal.push(row);
+                        continue;
+                    }
                     let observation = sequence;
                     sequence += 1;
                     let row = event(
@@ -325,13 +341,14 @@ impl Audit {
                 }
             }
         }
+        let risk_blocked: usize = risk_block_reasons.values().sum();
         require(
             sequence <= receipt.final_sequence
                 && active.is_none()
                 && pending_entry.is_none()
                 && settled.len() == trades.len()
                 && checked == trades.len()
-                && blocked + checked == sources.len()
+                && blocked + checked + risk_blocked == sources.len()
                 && proofs.values().all(|proof| {
                     !proof["disposition"].is_null()
                         && (proof["orderIdentity"].is_null()
@@ -374,8 +391,8 @@ impl Audit {
         let replay = json!({"schemaVersion":"shared-replay-proof.v1","runId":input.spec.run_id,"workflowId":request["workflowId"],
             "startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),"timeframe":request["timeframe"],"observedBars":bars,"expectedBars":bars,
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
-        let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked,"orderEvents":checked,"tradeEvents":trades.len(),
-            "riskBlocked":0,"nonEntrySignals":non_entry,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":0,"rejectedOrders":0});
+        let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked+risk_blocked,"orderEvents":checked,"tradeEvents":trades.len(),
+            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":0,"rejectedOrders":0});
         let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
             "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":true,"filledEntryConservation":true});
@@ -404,6 +421,7 @@ impl Audit {
             account,
             causal,
             checked,
+            risk_block_reasons,
         })
     }
 }

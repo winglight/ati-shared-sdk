@@ -9,12 +9,15 @@ import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, suppress
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from struct import Struct
 from typing import Any
 from zoneinfo import ZoneInfo
 
-HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v1"
+from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
+
+HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v2"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
 _LENGTH = Struct("<I")
@@ -28,6 +31,38 @@ def _epoch(clock: datetime) -> int:
     if clock.utcoffset() is None or clock.microsecond:
         raise ValueError("RUST_STUDIO_CLOCK_INVALID")
     return int(clock.timestamp())
+
+
+@lru_cache(maxsize=4096)
+def _ny_offset_at_hour(hour: int) -> int:
+    # New York changes its offset on whole UTC hours over the supported history.
+    local = datetime.fromtimestamp(hour * 3600, tz=_ZONE)
+    return int(local.utcoffset().total_seconds())
+
+
+def _encode_columns(batch: HistoricalBarColumns, width: int) -> bytes:
+    import numpy as np
+
+    fields = ("open", "high", "low", "close", "volume")
+    packet = np.empty(len(batch), dtype=[("timestamp", "<i8"), ("clock", "<i4"),
+                                        *((field, "<f8") for field in fields), ("flags", "u1")])
+    times = batch.rows.column("timestamp").to_numpy(zero_copy_only=True)
+    seconds = times.astype("datetime64[s]")
+    if np.any(times != seconds):
+        raise ValueError("RUST_STUDIO_CLOCK_INVALID")
+    labels = seconds.view(np.int64)
+    closes = labels + width
+    hours, index = np.unique(closes // 3600, return_inverse=True)
+    offsets = np.fromiter((_ny_offset_at_hour(int(hour)) for hour in hours), dtype=np.int32, count=len(hours))
+    packet["timestamp"] = labels
+    packet["clock"] = (closes + offsets[index]) % 86_400
+    packet["flags"] = 0
+    for field in fields:
+        column = batch.rows.column(field)
+        if column.null_count:
+            raise ValueError("RUST_STUDIO_BAR_INVALID")
+        packet[field] = column.to_numpy(zero_copy_only=True)
+    return _LENGTH.pack(len(batch)) + packet.tobytes()
 
 
 def _encode_plan(
@@ -49,7 +84,7 @@ def _encode_plan(
         "chart": chart,
         "backtestMetadata": backtest_metadata,
     }
-    if kind == "simulation" and request.get("timeframe") == "5m":
+    if request.get("timeframe") == "5m" and (kind == "simulation" or (request.get("risk") or {}).get("enabled") is True):
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
 
         payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
@@ -92,7 +127,7 @@ async def run_historical_studio(
     request: Mapping[str, Any],
     start: datetime,
     end: datetime,
-    read_batches: Callable[[str], AsyncIterator[list[dict[str, Any]]]],
+    read_batches: Callable[[str], AsyncIterator[list[dict[str, Any]] | HistoricalBarColumns]],
     request_identity: Mapping[str, Any] | None = None,
     report_only: bool = False,
     chart: Mapping[str, Any] | None = None,
@@ -136,6 +171,10 @@ async def run_historical_studio(
                 async for batch in batches:
                     if not 0 < len(batch) <= _MAX_BATCH:
                         raise ValueError("RUST_STUDIO_BATCH_SIZE_INVALID")
+                    if isinstance(batch, HistoricalBarColumns):
+                        process.stdin.write(_encode_columns(batch, width))
+                        await process.stdin.drain()
+                        continue
                     packet = bytearray(_LENGTH.size + len(batch) * _BAR.size)
                     _LENGTH.pack_into(packet, 0, len(batch))
                     for index, row in enumerate(batch):
@@ -146,12 +185,9 @@ async def run_historical_studio(
                                 raise ValueError("RUST_STUDIO_BAR_CLOCK_UNSUPPORTED")
                         if row.get("closed") is False or row.get("is_closed") is False or row.get("isClosed") is False:
                             raise ValueError("RUST_STUDIO_UNCLOSED_BAR")
-                        # New York changes its UTC offset at whole-hour UTC
-                        # boundaries over the supported minute-bar history.
                         hour = close_epoch // 3600
                         if hour != previous_hour:
-                            local = datetime.fromtimestamp(close_epoch, tz=_ZONE)
-                            offset = int(local.utcoffset().total_seconds())
+                            offset = _ny_offset_at_hour(hour)
                             previous_hour = hour
                         seconds = (close_epoch + offset) % 86_400
                         flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
@@ -213,8 +249,9 @@ def _failure(stderr: bytes) -> ValueError:
 
 
 def _read_report(output: Path, run_id: str) -> dict[str, Any]:
-    with (output / "studio-report.json").open() as stream:
-        report = json.load(stream)
+    from pydantic_core import from_json
+
+    report = from_json((output / "studio-report.json").read_bytes(), allow_inf_nan=False)
     if not isinstance(report, dict) or report.get("runId") != run_id:
         raise ValueError("RUST_STUDIO_REPORT_IDENTITY_MISMATCH")
     return report

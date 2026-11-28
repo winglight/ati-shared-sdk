@@ -1,0 +1,99 @@
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+import json
+from struct import Struct
+from unittest.mock import AsyncMock, Mock
+
+import pyarrow as pa
+import pytest
+
+from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
+from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
+from ati_shared_sdk.common.market_data.references import MarketDataReferenceError, StudioMarketDataReferenceReader, encode_reference_locator
+from ati_shared_sdk.common.rust_historical import _encode_columns, _read_report
+
+
+def columns(*labels: datetime, null_price: bool = False) -> HistoricalBarColumns:
+    marks = pa.array(labels, type=pa.timestamp("us", tz="UTC"))
+    opening = pa.array([None if null_price else 100.25] * len(labels), type=pa.float64())
+    rest = [pa.array([value] * len(labels)) for value in (101.0, 100.0, 100.5, 60)]
+    return HistoricalBarColumns(pa.record_batch([marks, opening, *rest],
+        names=["timestamp", "open", "high", "low", "close", "volume"]), labels[0], labels[-1])
+
+
+def test_column_packing_preserves_dst_at_the_bar_close():
+    before = datetime(2025, 3, 9, 6, 50, tzinfo=UTC)
+    after = before + timedelta(minutes=5)
+    length = Struct("<I")
+    row = Struct("<qi5dB")
+    assert _encode_columns(columns(before, after), 300) == (
+        length.pack(2)
+        + row.pack(int(before.timestamp()), 6900, 100.25, 101.0, 100.0, 100.5, 60.0, 0)
+        + row.pack(int(after.timestamp()), 10800, 100.25, 101.0, 100.0, 100.5, 60.0, 0)
+    )
+
+
+def test_column_packing_rejects_subsecond_and_null_values():
+    clock = datetime(2025, 3, 9, 6, 50, tzinfo=UTC)
+    with pytest.raises(ValueError, match="RUST_STUDIO_CLOCK_INVALID"):
+        _encode_columns(columns(clock + timedelta(microseconds=1)), 300)
+    with pytest.raises(ValueError, match="RUST_STUDIO_BAR_INVALID"):
+        _encode_columns(columns(clock, null_price=True), 300)
+
+
+def test_report_readback_requires_the_requested_identity(tmp_path):
+    destination = tmp_path / "studio-report.json"
+    destination.write_text('{"runId":"different","netPnl":123.45}')
+    with pytest.raises(ValueError, match="RUST_STUDIO_REPORT_IDENTITY_MISMATCH"):
+        _read_report(tmp_path, "task")
+    destination.write_text('{"runId":"task","netPnl":123.45}')
+    assert _read_report(tmp_path, "task") == {"runId": "task", "netPnl": 123.45}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corruption", [None, "count", "order"])
+async def test_packed_reader_keeps_window_order_and_reference_validation(corruption):
+    start = datetime(2025, 3, 9, 6, 50, tzinfo=UTC)
+    middle, end = (start + timedelta(minutes=minutes) for minutes in (5, 10))
+    labels = (start, middle, end) if corruption != "order" else (start, end, middle)
+    batch = columns(*labels).rows
+    fields = [*batch.schema.names, *BAR_TIMING_FIELDS, *BAR_CONTEXT_SOURCE_FIELDS]
+    batch = batch.replace_schema_metadata({b"ati.read_semantics": BAR_READ_SEMANTICS_VERSION.encode(),
+                                          b"ati.requested_fields": json.dumps(fields).encode()})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    payload = sink.getvalue().to_pybytes()
+    checksum = sha256(payload).hexdigest()
+    manifest = {
+        "startTime": start.isoformat(), "endTime": (end + timedelta(minutes=5)).isoformat(),
+        "endExclusive": True, "readSemanticsVersion": BAR_READ_SEMANTICS_VERSION,
+        "sourceDatasetVersions": {"MNQ|5m": "v1"}, "sourceManifestHashes": {"MNQ|5m": "source"},
+        "references": [{
+            "datasetKey": "MNQ|5m", "redisKey": "cloud:studio-md:query:payload:" + checksum,
+            "checksum": checksum, "rowCount": 2 if corruption == "count" else 3,
+            "metadata": {"chunkStartTime": start.isoformat(), "chunkEndTime": end.isoformat(),
+                         "sourceDatasetVersion": "v1", "sourceManifestHash": "source",
+                         "readSemanticsVersion": BAR_READ_SEMANTICS_VERSION},
+        }],
+    }
+    pipeline = Mock(execute=AsyncMock())
+    client = Mock(mget=AsyncMock(return_value=[payload]), pipeline=Mock(return_value=pipeline))
+    reader = StudioMarketDataReferenceReader(Mock(get_client=AsyncMock(return_value=client)))
+
+    async def selected():
+        return [item async for item in reader.iter_bar_batches(
+            encode_reference_locator(manifest), symbol="MNQ", timeframe="5m", start=middle,
+            end=middle + timedelta(microseconds=1), source_version="v1", source_manifest="source", columnar=True,
+        )]
+
+    if corruption:
+        with pytest.raises(MarketDataReferenceError, match="row count|unordered"):
+            await selected()
+        pipeline.execute.assert_not_awaited()
+    else:
+        [packed] = await selected()
+        assert isinstance(packed, HistoricalBarColumns)
+        assert packed.first == packed.last == middle
+        assert len(packed) == 1
+        pipeline.execute.assert_awaited_once()

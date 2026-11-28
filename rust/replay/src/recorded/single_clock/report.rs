@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid, json_line, plan::Task};
 
 use super::{
-    Manifest, SignalTraceTask, lifecycle::Events,
+    Execution, Manifest, SignalTraceTask, lifecycle::Events,
     super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
@@ -32,6 +32,8 @@ pub(in crate::recorded) struct Plan {
     chart: Option<Chart>,
     #[serde(skip)]
     backtest_metadata: Option<Value>,
+    #[serde(skip)]
+    pub(in crate::recorded) execution: Execution,
 }
 
 #[derive(Deserialize)]
@@ -54,11 +56,11 @@ impl Plan {
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
-            request, request_identity, risk_spec, chart, backtest_metadata,
+            request, request_identity, risk_spec, chart, backtest_metadata, execution: Execution::default(),
         }.validate(true)
     }
 
-    fn validate(self, prepared: bool) -> Result<Self> {
+    fn validate(mut self, prepared: bool) -> Result<Self> {
         let plan = &self;
         let task = plan.task()?;
         let request = &plan.request;
@@ -66,12 +68,17 @@ impl Plan {
         let execution = &request["execution"];
         let fill = &execution["fillModel"];
         let analyses = &request["postRunAnalyses"];
+        let initial_cash = execution["initialCash"].as_f64()
+            .filter(|cash| cash.is_finite() && *cash > 0.0).ok_or_else(|| invalid("RUST_STUDIO_CASH_INVALID"))?;
+        let slippage = &execution["slippageModel"];
+        let slippage_ticks = slippage["ticks"].as_f64().filter(|ticks| matches!(*ticks, 0.0 | 1.0 | 2.0))
+            .filter(|_| slippage["type"] == "fixed_ticks" && slippage["tickSize"] == 0.25)
+            .ok_or_else(|| invalid("RUST_STUDIO_SLIPPAGE_UNSUPPORTED"))?;
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
             || request["symbols"] != json!(["MNQ"]) || request["timeframe"] != "5m"
             || request["timeframes"] != json!(["5m"]) || execution["defaultQuantity"] != 1.0
-            || execution["initialCash"] != 100_000.0 || execution["flattenAtEnd"] != true
+            || execution["flattenAtEnd"] != true
             || execution["feeProfileId"] != "fee_profile.ibkr_default.v2"
-            || execution["slippageModel"] != json!({"type":"fixed_ticks","ticks":1.0,"tickSize":0.25})
             || execution["commissionModel"] != "ibkr"
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw")
@@ -110,7 +117,12 @@ impl Plan {
             {
                 return Err(invalid("unsupported single-clock Studio simulation configuration"));
             }
-        } else if fill != &json!({"type":"next_bar_open"}) || plan.input_start.is_some() || plan.risk_spec.is_some()
+        } else if fill != &json!({"type":"next_bar_open"}) || plan.input_start.is_some()
+            || !request["risk"]["spec"].is_null()
+            || !matches!((request["risk"]["mode"].as_str(), request["risk"]["enabled"].as_bool()),
+                (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
+            || plan.risk_spec.as_ref().is_some_and(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
+            || (prepared && plan.risk_enabled() != plan.risk_spec.is_some())
             || analyses["monteCarlo"]["enabled"] != false
             || request["exitEngine"]["source"] != "spec"
             || request["exitEngine"]["evaluationFrequency"] != "on_bar_close"
@@ -122,11 +134,16 @@ impl Plan {
         {
             return Err(invalid("unsupported single-clock Studio backtest configuration"));
         }
+        self.execution = Execution { initial_cash, slippage_ticks };
         Ok(self)
     }
 
     pub(in crate::recorded) fn task(&self) -> Result<Task> {
         Task::parse(&self.kind)
+    }
+
+    pub(in crate::recorded) fn risk_enabled(&self) -> bool {
+        self.kind == "simulation" || self.request["risk"]["enabled"] == true
     }
 
     pub(in crate::recorded) fn mode(&self) -> SignalTraceTask<'_> {
@@ -257,7 +274,8 @@ impl<'a> Capture<'a> {
         Ok(ReportInput {
             spec: ReportSpec {
                 start: self.start, end: self.end, primary_bar_seconds: 300, run_id: self.plan.run_id.clone(),
-                initial_cash: 100_000.0, slippage_ticks: 1.0, request: Some(self.plan.request.clone()),
+                initial_cash: self.plan.execution.initial_cash, slippage_ticks: self.plan.execution.slippage_ticks,
+                request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
                 record_account: false, manifest_digest, workflow,
             },
@@ -294,6 +312,7 @@ impl Trace {
                 json!({"barIndex":row[2],"action":row[3],"symbol":row[4]})
             }
             "OPPORTUNITY" => json!({"positionOpen":row[2],"pendingEntry":row[3],"pendingExit":row[4],"accountAllowed":row[5]}),
+            "RISK" if row[2] == false => json!({"allowed":false,"ruleId":row[3],"decision":row[4]}),
             "RISK" => json!({"allowed":row[2]}),
             "ORDER" => json!({"state":row[2],"quantity":1.0,"orderId":row[4]}),
             "FILL" => json!({"price":row[2],"quantity":1.0,"orderId":row[4]}),

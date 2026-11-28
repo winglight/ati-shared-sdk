@@ -59,10 +59,17 @@ fn signals(sources: &BTreeMap<i64, Source>, days: f64, non_entry: usize) -> Valu
         "buySignals":buys,"sellSignals":raw.len()-buys,"countBasis":"complete_source_occurrences"})
 }
 
-fn risk(count: usize) -> Value {
-    json!({"riskEvents":count,"evaluatedEvents":count,"blocked":0,"allowed":count,"degraded":0,"coverage":if count>0 {1.0} else {0.0},
-        "countBasis":"native_entry_admission_checks","blockedByRuleType":{},"verifiedBlocks":0,"verifiedBlocksByRuleType":{},"verifiedCooldownBlocks":0,
-        "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":[]})
+fn risk(audit: &Audit) -> Value {
+    let blocked: usize = audit.risk_block_reasons.values().sum();
+    let count = audit.checked + blocked;
+    let mut blocked_by_rule = BTreeMap::new();
+    let reasons: Vec<_> = audit.risk_block_reasons.iter().map(|((kind, reason), count)| {
+        *blocked_by_rule.entry(kind).or_insert(0) += count;
+        json!({"ruleType":kind,"reason":reason,"count":count})
+    }).collect();
+    json!({"riskEvents":count,"evaluatedEvents":count,"blocked":blocked,"allowed":audit.checked,"degraded":0,"coverage":if count>0 {1.0} else {0.0},
+        "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":0,"verifiedBlocksByRuleType":{},"verifiedCooldownBlocks":0,
+        "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
 }
 
 fn orders(count: usize, days: f64, quantity: f64) -> Value {
@@ -85,29 +92,53 @@ fn accept(
     evaluated: usize,
     exits: usize,
     ledger: &str,
-    trades: usize,
+    trades: &Value,
+    orders: &Value,
     verdict: &str,
 ) -> Value {
-    let minimum = requirements["minimumClosedTrades"]
-        .as_u64()
-        .expect("frozen minimum trades");
-    let count_check = |key, actual: Option<u64>, expected| {
-        json!({"key":key,"actual":actual,"expected":expected,"comparison":"minimum",
-        "status":if actual.is_some_and(|count|count>=expected) {"PASS"} else {"INSUFFICIENT"}})
+    let coverage = &requirements["coverage"];
+    let mut checks = Vec::new();
+    let check = |key, actual: &Value, expected: &Value, comparison| {
+        let status = match actual.as_f64().zip(expected.as_f64()) {
+            Some((actual, expected)) if (comparison == "minimum" && actual >= expected)
+                || (comparison == "maximum" && actual <= expected) => "PASS",
+            Some(_) if key != "closedTrades" => "FAIL",
+            _ => "INSUFFICIENT",
+        };
+        json!({"key":key,"actual":actual,"expected":expected,"comparison":comparison,"status":status})
     };
-    let checks = [
-        count_check(
-            "riskEvaluations",
-            (evaluated > 0).then_some(evaluated as u64),
-            1,
-        ),
-        count_check("exitEvents", (exits > 0).then_some(exits as u64), 1),
-        json!({"key":"fillsAndFees","actual":ledger,"expected":"PASS","comparison":"equals","status":if ledger=="PASS" {"PASS"} else {"INSUFFICIENT"}}),
-        count_check("closedTrades", Some(trades as u64), minimum),
-    ];
-    let passed = checks.iter().all(|check| check["status"] == "PASS");
-    json!({"requirements":requirements,"status":if passed{"PASS"}else{"INSUFFICIENT"},"checks":checks,"diagnosticOnly":false,
-        "completeExecutionAcceptance":passed,"scope":"SIMULATION_TASK_ONLY","diagnosticVerdict":verdict})
+    if coverage["risk"] == true {
+        checks.push(check("riskEvaluations", &json!((evaluated > 0).then_some(evaluated)), &json!(1), "minimum"));
+    }
+    if coverage["exits"] == true {
+        checks.push(check("exitEvents", &json!((exits > 0).then_some(exits)), &json!(1), "minimum"));
+    }
+    if coverage["fillsAndFees"] == true {
+        checks.push(json!({"key":"fillsAndFees","actual":ledger,"expected":"PASS","comparison":"equals",
+            "status":if ledger=="PASS" {"PASS"} else {"INSUFFICIENT"}}));
+    }
+    checks.push(check("closedTrades", &trades["closedTrades"], &requirements["minimumClosedTrades"], "minimum"));
+    if let Some(expected) = requirements.get("maximumDrawdownRatio").filter(|value| !value.is_null()) {
+        checks.push(check("maximumDrawdownRatio", &trades["maxDrawdownPct"], expected, "maximum"));
+    }
+    if let Some(expected) = requirements.get("minimumNetPnl").filter(|value| !value.is_null()) {
+        checks.push(check("netPnl", &trades["totalPnl"], expected, "minimum"));
+    }
+    if let Some(expected) = requirements.get("maximumRejectionRatio").filter(|value| !value.is_null()) {
+        let ratio = orders["orderEvents"].as_f64().filter(|count| *count > 0.0)
+            .zip(orders["rejectedOrderEvents"].as_f64()).map(|(count, rejected)| rejected / count);
+        checks.push(check("rejectionRatio", &json!(ratio), expected, "maximum"));
+    }
+    let status = if checks.iter().any(|check| check["status"] == "FAIL") {
+        "FAIL"
+    } else if checks.iter().any(|check| check["status"] == "INSUFFICIENT") {
+        "INSUFFICIENT"
+    } else {
+        "PASS"
+    };
+    let diagnostic_only = ["risk", "exits", "fillsAndFees"].iter().any(|&key| coverage[key] != true);
+    json!({"requirements":requirements,"status":status,"checks":checks,"diagnosticOnly":diagnostic_only,
+        "completeExecutionAcceptance":status=="PASS" && !diagnostic_only,"scope":"SIMULATION_TASK_ONLY","diagnosticVerdict":verdict})
 }
 
 fn decimal(value: &Value) -> String {
@@ -264,7 +295,8 @@ pub(super) fn build(
         ReportReplay::SingleClock(report) => report.signals.exits,
     };
     let signal = signals(sources, days, non_entry);
-    let risk = risk(audit.checked);
+    let risk = risk(&audit);
+    let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
     let order = orders(
         audit.checked,
         days,
@@ -326,18 +358,20 @@ pub(super) fn build(
             {"key":"execution_slippage_pressure","value":round((slippage/10.0).min(1.0),4),"reason":format!("avgExpectedSlippage {} divided by 10.0",json!(round(slippage,4)))}]});
     let acceptance = accept(
         acceptance_req,
-        audit.checked,
+        evaluated,
         exit_count,
         reconciliation,
-        n,
+        &trade,
+        &order,
         diagnostic_verdict,
     );
-    let verdict =
-        if diagnostic_verdict == "ready" && acceptance["completeExecutionAcceptance"] != true {
-            "watch"
-        } else {
-            diagnostic_verdict
-        };
+    let verdict = if acceptance["status"] == "FAIL" {
+        "not_ready"
+    } else if diagnostic_verdict == "ready" && acceptance["completeExecutionAcceptance"] != true {
+        "watch"
+    } else {
+        diagnostic_verdict
+    };
     let (summary, recommendations) = conclusions(
         &signal,
         &order,
@@ -376,7 +410,7 @@ pub(super) fn build(
           "baseline":{"experimentId":"baseline","label":if input.spec.request.is_some() {"Current configuration baseline"} else {"Baseline"},"kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
           "candidateComparisons":[],"suggestedNextSweep":suggested_next_sweep(input),
           "confidenceModel":confidence_model,"trackedMetrics":["signalCount","avgSignalsPerDay","targetSignalsPerDay","excessSignalRatio","directionAlternationRate","directionRepeatRate","trendStabilityAssessment"]},
-        "riskDiagnostics":decorate(&risk,json!({"status":if audit.checked>0 {"completed"}else{"incomplete_evaluator_coverage"}})),
+        "riskDiagnostics":decorate(&risk,json!({"status":if evaluated>0 {"completed"}else{"incomplete_evaluator_coverage"}})),
         "exitDiagnostics":decorate(&exit,json!({"status":"observed_from_signals"})),"orderDiagnostics":decorate(&order,json!({"status":"completed","model":"sim_service.estimate"})),
         "tradeDiagnostics":{"status":trade["status"],"baseline":trade,"candidateComparisons":[],"sampleTrades":&trade_rows[..n.min(20)],"source":"simulation_trade_ledger","pricingModel":"bar_close_exit_ledger"},
         "recommendations":recommendations,"runtimeParityShadow":null,"executionLedgerEvidence":{"schemaVersion":"simulation-execution-ledger.v2", "status":if passed || !has_fills {"PASS"} else {"FAIL"},

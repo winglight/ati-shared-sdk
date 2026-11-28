@@ -1,6 +1,6 @@
 //! Studio account observations for the fixed, rule-free BBE75 account.
 
-use chrono::DateTime;
+use chrono::{DateTime, SecondsFormat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -12,8 +12,7 @@ const DAY: i64 = 86_400;
 pub(super) fn utc_clock(epoch: i64) -> String {
     DateTime::from_timestamp(epoch, 0)
         .expect("validated recorded clock")
-        .format("%Y-%m-%dT%H:%M:%S+00:00")
-        .to_string()
+        .to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
 pub(super) fn market_day(bar: Bar) -> i64 {
@@ -115,6 +114,7 @@ pub(super) enum Step {
     Fill { time: i64 },
     Settlement { time: i64 },
     Admission { time: i64 },
+    RiskBlocked { time: i64 },
     Blocked { time: i64, blocker: String },
 }
 
@@ -181,7 +181,7 @@ impl Account {
         self.sequence += match event {
             Step::Fill { .. } => 2,
             Step::Admission { .. } => 3,
-            Step::Settlement { .. } | Step::Blocked { .. } => 1,
+            Step::Settlement { .. } | Step::Blocked { .. } | Step::RiskBlocked { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));

@@ -12,6 +12,7 @@ use crate::{
     plan::{POINT_VALUE, TICK_SIZE},
 };
 
+use super::Execution;
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
@@ -97,9 +98,15 @@ impl Risk {
         if config["schemaVersion"] != "strategy-risk-overlay.v3" {
             return Err(invalid("unsupported single-clock risk version"));
         }
+        if config["enabled"] == false {
+            return Ok(Vec::new());
+        }
         let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock risk rules"))?;
         let mut result = Vec::new();
         for rule in rules {
+            if rule["enabled"] == false {
+                continue;
+            }
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["params"];
             if rule["phase"] != "pre_trade" || rule["action"] != "block" || rule["hardConstraint"] != true {
@@ -137,6 +144,8 @@ impl Risk {
             };
             result.push(compiled);
         }
+        // Strategy portfolio rules are evaluated before order-intent rules.
+        result.sort_by_key(|risk| matches!(risk, Self::Notional { .. }));
         Ok(result)
     }
 }
@@ -259,6 +268,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     closed_trades: usize,
     run_id: Option<&'a str>,
     scored_bars: usize,
+    terms: Execution,
     cash: f64,
     account: Option<Account>,
     days: BTreeMap<i64, (usize, f64)>,
@@ -267,7 +277,9 @@ pub(in crate::recorded) struct Ledger<'a> {
 }
 
 impl<'a> Ledger<'a> {
-    pub(super) fn compile(workflow: &Value, score_start: i64, run_id: Option<&'a str>) -> Result<Self> {
+    pub(super) fn compile(
+        workflow: &Value, score_start: i64, run_id: Option<&'a str>, terms: Execution, risk_enabled: bool,
+    ) -> Result<Self> {
         let config = &workflow["runtimeSpecs"]["eeSpec"];
         if config["schemaVersion"] != "strategy-exit-lifecycle.v3" {
             return Err(invalid("single-clock lifecycle requires exit lifecycle v3"));
@@ -303,7 +315,7 @@ impl<'a> Ledger<'a> {
         if !(1..=10_000).contains(&period) {
             return Err(invalid("single-clock ATR period exceeds retained bar limit"));
         }
-        let risk = if run_id.is_none() { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
+        let risk = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
         Ok(Self {
             exit: ExitRules { multiplier, atr_rule, holding_rule, holding_bars, holding_seconds: holding_seconds.try_into()?, reverse_rule },
             risk,
@@ -316,8 +328,9 @@ impl<'a> Ledger<'a> {
             closed_trades: 0,
             run_id,
             scored_bars: 0,
-            cash: 100_000.0,
-            account: run_id.is_none().then(|| Account::new(100_000.0)),
+            terms,
+            cash: terms.initial_cash,
+            account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
             days: BTreeMap::new(),
             execution: None,
             report_risk: None,
@@ -336,8 +349,11 @@ impl<'a> Ledger<'a> {
         })
     }
 
-    fn admitted_risk_decisions(&self, bar: Bar, price: f64) -> Result<Vec<Value>> {
+    fn risk_decisions(&self, bar: Bar, price: f64, rejected_by: Option<&str>) -> Result<Vec<Value>> {
         let Some(spec) = self.report_risk else { return Ok(Vec::new()) };
+        if spec["enabled"] == false {
+            return Ok(Vec::new());
+        }
         let mut decisions = Vec::new();
         for scope in ["preEntry", "order", "position"] {
             let rules = spec["rules"][scope].as_array().ok_or_else(|| invalid("missing Studio account risk group"))?;
@@ -348,6 +364,11 @@ impl<'a> Ledger<'a> {
                 let id = field(rule, "ruleId")?;
                 let kind = field(rule, "type")?;
                 let params = &rule["params"];
+                let blocked = rejected_by == Some(id);
+                if blocked && kind != "max_notional" {
+                    return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
+                }
+                let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":if blocked {"block"} else {"allow"}});
                 let (reason, metrics) = match kind {
                     "daily_trade_limit" => {
                         let day = bar.start.div_euclid(86_400);
@@ -373,22 +394,34 @@ impl<'a> Ledger<'a> {
                             "daylightSaving": TradingWindow::daylight(bar), "matchedWindow": label,
                         }))
                     }
-                    "max_notional" => ("max notional passed", json!({
-                        "quantity":1.0,"entryPrice":price,"notional":price.abs(),"maxNotional":positive_number(params,"maxNotional")?
-                    })),
+                    "max_notional" => {
+                        let maximum = positive_number(params, "maxNotional")?;
+                        if blocked {
+                            result["reason"] = json!(format!("order notional {} exceeds max {}", risk_amount(price.abs()), risk_amount(maximum)));
+                        }
+                        ("max notional passed", json!({
+                            "quantity":1.0,"entryPrice":price,"notional":price.abs(),"maxNotional":maximum
+                        }))
+                    }
                     "max_open_positions" => ("max open positions passed", json!({
                         "currentOpenPositions":0,"proposedOpenPositions":1,"maxOpenPositions":1.0,
                         "currentSymbolPosition":0.0,"isReducingExistingPosition":false,
                     })),
                     _ => return Err(invalid(format!("unsupported Studio account risk evidence rule {kind}"))),
                 };
-                let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":"allow","reason":reason,"metrics":metrics});
+                if !blocked {
+                    result["reason"] = json!(reason);
+                }
+                result["metrics"] = metrics;
                 if kind == "daily_trade_limit" {
                     result["reasonCode"] = json!("DAILY_ENTRY_FILL_ALLOWED");
                 }
                 decisions.push(json!({
                     "ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result,
                 }));
+                if blocked {
+                    return Ok(decisions);
+                }
             }
         }
         Ok(decisions)
@@ -410,7 +443,7 @@ impl<'a> Ledger<'a> {
         let filled = self.pending_entry.is_some();
         if let Some(order) = self.pending_entry.take() {
             result.filled = true;
-            let price = bar.open + TICK_SIZE;
+            let price = bar.open + self.terms.slippage_ticks * TICK_SIZE;
             let initial_risk = previous_atr.map(|atr| atr * self.exit.multiplier);
             let stop = initial_risk.map(|risk| on_grid(price - risk, false));
             result.events.push(json!(["FILL", bar.start, price, 1, order.id, order.source_key]));
@@ -478,14 +511,30 @@ impl<'a> Ledger<'a> {
             if self.lot.is_none() && self.pending_exit.is_none() {
                 let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
                 match self.risk_rejection(bar, price) {
-                    Some(rule) => result.events.push(json!(["RISK", bar.start, false, rule, entry.key])),
+                    Some(rule) => {
+                        if self.execution.is_some() {
+                            let decisions = self.risk_decisions(bar, price, Some(rule))?;
+                            let decision = decisions.last().ok_or_else(|| invalid("missing Studio risk rejection evidence"))?;
+                            if decision["ruleId"] != rule || decision["result"]["decision"] != "block" {
+                                return Err(invalid("Studio risk rejection differs from evaluated rule"));
+                            }
+                            result.events.push(json!(["RISK", bar.start, false, rule, decision["result"], entry.key]));
+                            result.sources.push(Source { key: entry.key, signal: entry.row, index: self.scored_bars,
+                                order_id: String::new(), risk_decisions: decisions });
+                            if let Some(account) = &mut self.account {
+                                account.event(Step::RiskBlocked { time: bar.start });
+                            }
+                        } else {
+                            result.events.push(json!(["RISK", bar.start, false, rule, entry.key]));
+                        }
+                    }
                     None => {
                         let source_row = self.execution.is_some().then(|| entry.row.clone());
                         let order = entry.order(bar.start, self.scored_bars, self.run_id.is_none());
                         if let Some(signal) = source_row {
                             result.sources.push(Source {
                                 key: order.source_key.clone(), signal, index: self.scored_bars,
-                                order_id: order.id.clone(), risk_decisions: self.admitted_risk_decisions(bar, price)?,
+                                order_id: order.id.clone(), risk_decisions: self.risk_decisions(bar, price, None)?,
                             });
                         }
                         result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
@@ -514,7 +563,7 @@ impl<'a> Ledger<'a> {
         }
         self.scored_bars += 1;
         if last {
-            result.days = Some(observed_data_days(&self.days, 100_000.0, self.scored_bars)?);
+            result.days = Some(observed_data_days(&self.days, self.terms.initial_cash, self.scored_bars)?);
             result.observations = self.account.take().map(|account| account.finish(self.scored_bars)).transpose()?;
         }
         Ok(result)
@@ -528,7 +577,7 @@ impl<'a> Ledger<'a> {
         if time <= lot.entry {
             return Err(invalid("single-clock settlement must follow entry"));
         }
-        let price = raw - TICK_SIZE;
+        let price = raw - self.terms.slippage_ticks * TICK_SIZE;
         let gross = (price - lot.entry_price) * POINT_VALUE;
         let fee = FEE_PER_SIDE * 2.0;
         let net = gross - fee;
@@ -551,7 +600,7 @@ impl<'a> Ledger<'a> {
         let mut trade = trade_row(TradeExecution {
             index: self.closed_trades, side: Side::Long, entry_time: lot.entry, exit_time: time,
             entry_price: lot.entry_price, exit_price: price, raw_entry: lot.entry_raw, raw_exit: raw,
-            slippage_ticks: 1.0, net, gross, fee, mae: lot.mae, mfe: lot.mfe, reason, rule,
+            slippage_ticks: self.terms.slippage_ticks, net, gross, fee, mae: lot.mae, mfe: lot.mfe, reason, rule,
             initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,
         });
         output.events.push(json!([kind, time, reason, rule, price, gross, fee, net, lot.order.id, trade["tradeId"], lot.order.source_key]));
@@ -585,6 +634,19 @@ fn positive_integer(value: &Value, key: &str) -> Result<u64> {
 
 fn positive_number(value: &Value, key: &str) -> Result<f64> {
     value[key].as_f64().filter(|&value| value.is_finite() && value > 0.0).ok_or_else(|| invalid(format!("invalid single-clock number {key}")))
+}
+
+fn risk_amount(value: f64) -> String {
+    // Match Python's six-significant-digit general format in risk evidence.
+    let scientific = format!("{value:.5e}");
+    let (mantissa, power) = scientific.split_once('e').expect("formatted exponent");
+    let exponent = power.parse::<i32>().expect("numeric exponent");
+    if !(-4..6).contains(&exponent) {
+        return format!("{}e{exponent:+03}", mantissa.trim_end_matches('0').trim_end_matches('.'));
+    }
+    let places = (5 - exponent) as usize;
+    let fixed = format!("{value:.places$}");
+    if places == 0 { fixed } else { fixed.trim_end_matches('0').trim_end_matches('.').to_owned() }
 }
 
 fn parse_clock(value: &str) -> Result<NaiveTime> {

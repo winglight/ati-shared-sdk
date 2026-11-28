@@ -80,13 +80,14 @@ def prepare_report_plan(args, packet, service):
         "runId": packet["runId"],
         "request": normalized,
     }
+    if simulation or normalized.get("risk", {}).get("enabled") is True:
+        plan["riskSpec"] = compile_strategy_v3_risk(service.workflow.runtime_specs.risk_spec)
     if simulation:
         runner = StudioSimulationRunner(service, None)
         [subscription] = runner._derive_bar_subscriptions(service.workflow, request)
         source_start = runner._subscription_history_start(subscription, request, service.workflow)
         plan["inputStart"] = int(source_start.timestamp())
         plan["requestIdentity"] = expected_request_identity(normalized)
-        plan["riskSpec"] = compile_strategy_v3_risk(service.workflow.runtime_specs.risk_spec)
     else:
         runner = StudioBacktestRunner(service)
         limit = runner._configured_full_workflow_signal_max_bars()

@@ -13,6 +13,7 @@ from itertools import pairwise
 from typing import Any
 
 from ati_shared_sdk.redis_client.manager import RedisClientManager
+from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 from ati_shared_sdk.common.market_data.immutable_redis_read import read_immutable_payloads
 from ati_shared_sdk.common.market_data.redis_operation_diagnostics import observe_redis_operation
 
@@ -311,12 +312,15 @@ class StudioMarketDataReferenceReader:
         strict_event_evidence: bool = False,
         microstructure_adapter: Any = None,
         daily_clock_owner_ref: str | None = None,
-    ) -> AsyncIterator[list[dict[str, Any]]]:
+        columnar: bool = False,
+    ) -> AsyncIterator[list[dict[str, Any]] | HistoricalBarColumns]:
         """Pinned, complete, end-exclusive OHLCV reads; exhaust before certifying.
 
         At most four shared payloads per MGET and 8192 decoded rows per batch.
         Transport retries repeat only the same pinned keys; no fallback, new cache
         keys, or prefix replay between batches.
+
+        The columnar option returns bounded Arrow slices for plain OHLCV sources.
         """
         previous = None
         async for batch in self._iter_coverage_batches(
@@ -324,7 +328,14 @@ class StudioMarketDataReferenceReader:
             source_version=source_version, source_manifest=source_manifest,
             daily_clock_owner_ref=daily_clock_owner_ref,
             batch_size=batch_size, include_bars=True, microstructure_adapter=microstructure_adapter, historical_bar_model=historical_bar_model, resolved_evidence=resolved_evidence,
+            columnar=columnar and not strict_event_evidence,
         ):
+            if isinstance(batch, HistoricalBarColumns):
+                if previous is not None and batch.first <= previous:
+                    raise MarketDataReferenceError("prepared bars are duplicated or unordered across chunks")
+                previous = batch.last
+                yield batch
+                continue
             for row in batch:
                 if microstructure_adapter is not None:
                     from ati_shared_sdk.common.microstructure_features import MicrostructureAdapter, validate_source_bar, required_source_fields
@@ -409,7 +420,8 @@ class StudioMarketDataReferenceReader:
         require_context_source: bool = True, historical_bar_model: Any = None, resolved_evidence: Any = None,
         microstructure_adapter: Any = None,
         daily_clock_owner_ref: str | None = None,
-    ) -> AsyncIterator[list[Any]]:
+        columnar: bool = False,
+    ) -> AsyncIterator[list[Any] | HistoricalBarColumns]:
         import pyarrow as pa
 
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
@@ -497,6 +509,17 @@ class StudioMarketDataReferenceReader:
                         if not isinstance(fields,list) or not set(DAILY_CLOCK_FIELDS).issubset(fields) or not set(DAILY_CLOCK_FIELDS).issubset(schema.names):
                             raise ValueError("daily_clock_checksum_covered_projection_missing")
                     options = pa.ipc.IpcReadOptions(included_fields=None if include_bars or daily_owner is not None else selected_indices)
+                    numeric_fields = ("open", "high", "low", "close", "volume")
+                    bare_columns = (
+                        columnar and include_bars and daily_owner is None and not model_attestations
+                        and microstructure_adapter is None and set(schema.names) == {"timestamp", *numeric_fields}
+                        and all(pa.types.is_float64(schema.field(name).type) for name in numeric_fields[:-1])
+                        and (pa.types.is_float64(schema.field("volume").type) or pa.types.is_integer(schema.field("volume").type))
+                    )
+                    if bare_columns:
+                        import numpy as np
+
+                        bounds = np.array([start_utc.replace(tzinfo=None), end_utc.replace(tzinfo=None)], dtype="datetime64[us]")
                     count = 0
                     previous = None
                     minimum = maximum = None
@@ -507,6 +530,23 @@ class StudioMarketDataReferenceReader:
                             if column.null_count:
                                 raise ValueError("payload contains null timestamps")
                             for first in range(0, len(column), batch_size):
+                                if bare_columns:
+                                    record_slice = record_batch.slice(first, batch_size)
+                                    stamps = column.slice(first, batch_size)
+                                    labels = stamps.to_numpy(zero_copy_only=True)
+                                    lower, upper = _utc(stamps[0].as_py()), _utc(stamps[-1].as_py())
+                                    if ((previous is not None and lower <= previous)
+                                            or np.any(labels[1:] <= labels[:-1])):
+                                        raise ValueError("payload labels are duplicated or unordered")
+                                    previous = maximum = upper
+                                    minimum = lower if minimum is None else minimum
+                                    left, right = labels.searchsorted(bounds)
+                                    if right > left:
+                                        yield HistoricalBarColumns(
+                                            record_slice.slice(int(left), int(right - left)),
+                                            _utc(stamps[int(left)].as_py()), _utc(stamps[int(right) - 1].as_py()),
+                                        )
+                                    continue
                                 values = [_utc(stamp) for stamp in column.slice(first, batch_size).to_pylist()]
                                 if include_bars:
                                     for stamp in values:

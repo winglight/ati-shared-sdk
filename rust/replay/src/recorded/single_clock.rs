@@ -204,6 +204,18 @@ pub enum SignalTraceTask<'a> {
     Simulation { input_start: Option<i64> },
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Execution {
+    initial_cash: f64,
+    slippage_ticks: f64,
+}
+
+impl Default for Execution {
+    fn default() -> Self {
+        Self { initial_cash: 100_000.0, slippage_ticks: 1.0 }
+    }
+}
+
 pub fn run(fixture: &Path, workflow: &Path, output: &Path, mode: Option<SignalTraceTask<'_>>) -> Result<()> {
     execute(fixture, workflow, output, mode, None)
 }
@@ -311,7 +323,7 @@ fn execute(
     let bars = read(&fixture.join(format!("{}.arrow", program.timeframe)), fingerprint, width, input_end + width)?;
     let digest = format!("{:x}", Sha256::digest(manifest_bytes));
     if let Some((plan, report_only, started)) = report {
-        let ledger = program.ledger(&workflow, score_start, plan.mode())?;
+        let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = report::Capture::new(output, plan, score_start, input_end, report_only)?;
         let input = program.replay_report(&workflow, bars.into_iter().map(Ok), ledger, capture, plan, score_start, digest)?;
         return studio::build(input, output, plan.task()?, report_only, started, true);
@@ -320,7 +332,7 @@ fn execute(
         Some(SignalTraceTask::Simulation { input_start }) => input_start,
         _ => None,
     };
-    let mut ledger = mode.map(|task| program.ledger(&workflow, score_start, task)).transpose()?;
+    let mut ledger = mode.map(|task| program.ledger(&workflow, score_start, task, Execution::default(), true)).transpose()?;
     let mut writer = BufWriter::new(File::options().write(true).create_new(true).open(output)?);
     let bars: Vec<_> = bars.into_iter().filter(|bar| lower.is_none_or(|start| bar.start >= start)).collect();
     let count = bars.len();
@@ -355,7 +367,8 @@ fn execute(
 
 impl Program<'_> {
     pub(super) fn ledger<'a>(
-        &self, workflow: &Value, score_start: i64, task: SignalTraceTask<'a>,
+        &self, workflow: &Value, score_start: i64, task: SignalTraceTask<'a>, execution: Execution,
+        risk_enabled: bool,
     ) -> Result<lifecycle::Ledger<'a>> {
         if !self.lifecycle {
             return Err(invalid("single-clock lifecycle requires a long-only MNQ 5m workflow"));
@@ -369,7 +382,7 @@ impl Program<'_> {
                 None
             }
         };
-        lifecycle::Ledger::compile(workflow, score_start, run_id)
+        lifecycle::Ledger::compile(workflow, score_start, run_id, execution, risk_enabled)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -378,7 +391,7 @@ impl Program<'_> {
         mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
         plan: &'a report::Plan, score_start: i64, digest: String,
     ) -> Result<ReportInput> {
-        ledger.execution = Some(super::ledger::ReportExecution::new(100_000.0));
+        ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.report_risk = plan.risk_spec.as_ref();
         let mut bars = bars.filter(|row| row.as_ref().map_or(true, |bar| {
             plan.input_start.is_none_or(|lower| bar.start >= lower)

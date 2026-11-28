@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Display, EXPLICIT_END, ExitPlan, Momentum, PREPARED_SOURCE, ReportSpec, SIGNAL_INPUTS, SignalConditions, record_features, replay_bars, single_clock, studio, trend_features};
 use crate::{Result, formula::ScalarFormula, invalid, plan::Task, workflow::WorkflowGraph};
 
-pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v1";
+pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v2";
 const MAX_PLAN_BYTES: usize = 512 * 1024;
 pub(super) const MAX_BATCH: usize = 8192;
 const MAX_ROWS: usize = 2_000_000;
@@ -434,7 +434,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
     if plan.request["timeframe"] == "5m" {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan)?;
         let program = single_clock::compile(&workflow)?;
-        program.ledger(&workflow, start, plan.mode())?;
+        program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
     } else {
         check_request(&plan, task)?;
         compile(&plan.workflow)?;
@@ -469,7 +469,7 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
     if plan.request["timeframe"] == "5m" {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan)?;
         let program = single_clock::compile(&workflow)?;
-        let ledger = program.ledger(&workflow, start, plan.mode())?;
+        let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only)?;
         ready(b"READY 5m\n")?;
         let mut bars = Bars::new(&mut source, 300, end);

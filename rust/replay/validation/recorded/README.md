@@ -182,3 +182,14 @@ This check includes the worker's Redis reads and report readback. The worker
 host is already running. Use `benchmark_single_clock.py` for fresh-process
 timings. Both comparators require the complete business event population to
 fit within the report's trace retention limit for the chosen fixture.
+
+The prepared transport keeps bare UTC OHLCV Arrow payloads columnar through
+window clipping and bounded wire encoding. Payloads carrying additional
+fields follow the existing row reader. Both routes use the same checksummed
+Redis references and the same Rust wire protocol. Use `--row-transport` with
+the worker check to compare the two routes on the same input.
+
+The opening-range comparison also accepts `--initial-cash`,
+`--slippage-ticks` for zero, one or two fixed ticks, and `--max-notional` to
+exercise rejected entries when strategy risk is enabled. Use `--acceptance`
+to compare historical simulation coverage flags and thresholds with Python.

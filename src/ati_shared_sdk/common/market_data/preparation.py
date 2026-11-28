@@ -420,7 +420,7 @@ def _set_study_simulation_sessions(request):
 
 
 class HistoricalMarketDataPipeline:
-    async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str):
+    async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str, *, columnar: bool = True):
         """Stream the existing prepared source, including its frozen warmup prefix."""
         locator = request.market_data_snapshot_locator
         manifest = decode_reference_locator(locator)
@@ -452,7 +452,7 @@ class HistoricalMarketDataPipeline:
             raise ValueError("RUST_STUDIO_REFERENCE_COUNT_MISMATCH")
         async for batch in self._cache_reader.iter_bar_batches(
             locator, symbol=symbol, timeframe=timeframe, start=start, end=end,
-            source_version=version, source_manifest=checksum,
+            source_version=version, source_manifest=checksum, columnar=columnar,
             **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request)),
         ):
             yield batch
