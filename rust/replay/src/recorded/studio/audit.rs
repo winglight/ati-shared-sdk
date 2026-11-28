@@ -4,9 +4,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ReportInput, ReportReplay, SYMBOL, Source, Trade, decorate, digest, take_fields, utc_clock,
+    ReportInput, ReportReplay, SYMBOL, Sources, Trade, decorate, digest, take_fields, utc_clock,
 };
-use crate::{Result, invalid, recorded::{account::Step, single_clock::lifecycle::time_window_metrics}};
+use crate::{Result, invalid, recorded::{account::{Step, date}, single_clock::lifecycle::time_window_metrics}};
 
 const VERSION: &str = "simulation-account-rule-evidence.v2";
 const SCOPE: &str = "SHARED_REPLAY_ACCOUNT_DECISIONS";
@@ -37,7 +37,7 @@ fn pending(
     key: &str,
     state: &str,
     submission: Option<usize>,
-    quantity: f64,
+    quantity: Value,
 ) -> Value {
     event(
         sequence,
@@ -63,14 +63,15 @@ pub(super) struct Audit {
     pub account: Value,
     pub causal: Value,
     pub checked: usize,
+    pub not_filled: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
-    pub verified_window_blocks: usize,
+    pub verified_blocks: BTreeMap<&'static str, usize>,
 }
 
 impl Audit {
     pub fn build(
         input: &ReportInput,
-        sources: &BTreeMap<i64, Source>,
+        sources: &Sources,
         trades: &[Trade<'_>],
         request: &Value,
         execution: &Value,
@@ -89,7 +90,7 @@ impl Audit {
         let config_digest = digest(&config);
         let mut proofs = BTreeMap::new();
         let mut source_stream = Sha256::new();
-        for (&time, source) in sources {
+        for (&(time, _), source) in sources {
             let identity = json!({"sourceSignalKey":source.key,"timestamp":utc_clock(time),"symbol":SYMBOL,"side":source.signal["action"]});
             source_stream.update(source.key.as_bytes());
             require(proofs.insert(source.key.as_str(), json!({"schemaVersion":VERSION,"sourceSignalKey":source.key,
@@ -99,8 +100,12 @@ impl Audit {
         let settlements: BTreeMap<_, _> = trades.iter().map(|t| (t.exit.time, t)).collect();
         let mut journal = Vec::new();
         let mut risk_block_reasons = BTreeMap::new();
-        let mut window_checks = BTreeMap::new();
-        let mut verified_window_rules = BTreeSet::new();
+        let mut verified_checks = BTreeMap::new();
+        let mut verified_rules = BTreeSet::new();
+        let mut verified_blocks = BTreeMap::new();
+        let mut filled_entries = Vec::new();
+        let mut fill_counts = BTreeMap::<i64, usize>::new();
+        let mut last_risk_fill_prefix = 0;
         let (mut sequence, mut checked, mut blocked, mut advances) = (0, 0, 0, 0);
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
@@ -109,6 +114,7 @@ impl Audit {
         let mut session = "";
         let mut session_balance = input.spec.initial_cash;
         let mut settled = BTreeSet::new();
+        let mut unfilled = None;
         for (before, step) in &receipt.steps {
             require(
                 *before >= sequence,
@@ -154,10 +160,10 @@ impl Audit {
                     journal.push(row.clone());
                     advances += 1;
                 }
-                Step::Admission { time } | Step::RiskBlocked { time } => {
+                Step::Admission { time, occurrence } | Step::RiskBlocked { time, occurrence } => {
                     let allowed = matches!(step, Step::Admission { .. });
                     let source = sources
-                        .get(time)
+                        .get(&(*time, *occurrence))
                         .ok_or_else(|| invalid("admission has no source"))?;
                     let key = source.key.as_str();
                     let proof = proofs
@@ -168,11 +174,10 @@ impl Audit {
                         active.is_none()
                             && pending_entry.is_none()
                             && proof["disposition"].is_null()
-                            && prior_observation.is_some_and(|row| {
-                                row["sequence"] == sequence && row["eventTime"] == close
-                            }),
+                            && prior_observation.is_some_and(|row| row["eventTime"] == close),
                         "invalid account admission context",
                     )?;
+                    last_risk_fill_prefix = filled_entries.len();
                     proof["riskDecision"] = json!({"allowed":allowed,"rules":source.risk_decisions});
                     proof["riskCheckClock"] = json!({"evaluatedAt":utc_clock(*time),"tradingTimezone":"UTC","journalSequence":sequence});
                     if !allowed {
@@ -184,21 +189,40 @@ impl Audit {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry(("max_notional".to_owned(), reason.to_owned())).or_insert(0) += 1;
                             }
-                            Some("time_window_gate") => {
+                            Some(kind @ ("daily_trade_limit" | "time_window_gate")) => {
                                 let rules = config["riskSpec"]["rules"]["preEntry"].as_array()
-                                    .ok_or_else(|| invalid("missing frozen trading windows"))?;
+                                    .ok_or_else(|| invalid("missing frozen pre-entry rules"))?;
                                 let rule = rules.iter().find(|rule| rule["ruleId"] == result["ruleId"] && rule["enabled"] != false)
-                                    .ok_or_else(|| invalid("missing frozen trading window rule"))?;
+                                    .ok_or_else(|| invalid("missing frozen pre-entry rule"))?;
                                 let rule_digest = digest(rule);
-                                let daylight = result["metrics"]["daylightSaving"].as_bool()
-                                    .ok_or_else(|| invalid("missing trading window clock offset"))?;
-                                let (allowed, metrics) = time_window_metrics(&rule["params"], *time, daylight)?;
-                                require(!allowed && result["scope"] == "preEntry" && decision["ruleDigest"] == rule_digest
-                                    && result["metrics"] == metrics, "trading window rejection differs from frozen rules")?;
-                                window_checks.insert(key, json!([{"status":"VERIFIED","reason":"risk_rule_enforced",
-                                    "evaluatedAt":utc_clock(*time),"ruleId":rule["ruleId"],"scope":"preEntry","ruleType":"time_window_gate",
-                                    "decision":"block","ruleDigest":rule_digest,"window":metrics,"journalSequence":sequence}]));
-                                verified_window_rules.insert(rule_digest);
+                                require(result["scope"] == "preEntry" && decision["ruleDigest"] == rule_digest,
+                                    "risk rejection differs from frozen rule binding")?;
+                                let mut receipt = json!({"status":"VERIFIED","reason":"risk_rule_enforced",
+                                    "evaluatedAt":utc_clock(*time),"ruleId":rule["ruleId"],"scope":"preEntry","ruleType":kind,
+                                    "decision":"block","ruleDigest":rule_digest,"journalSequence":sequence});
+                                if kind == "time_window_gate" {
+                                    let daylight = result["metrics"]["daylightSaving"].as_bool()
+                                        .ok_or_else(|| invalid("missing trading window clock offset"))?;
+                                    let (allowed, metrics) = time_window_metrics(&rule["params"], *time, daylight)?;
+                                    require(!allowed && result["metrics"] == metrics, "trading window rejection differs from frozen rules")?;
+                                    receipt["window"] = metrics;
+                                    *verified_blocks.entry("time_window_gate").or_insert(0) += 1;
+                                } else {
+                                    let day = time.div_euclid(86400);
+                                    let day_label = date(day);
+                                    let count = fill_counts.get(&day).copied().unwrap_or(0);
+                                    let limit = rule["params"]["maxTradesPerDay"].as_f64()
+                                        .ok_or_else(|| invalid("missing daily fill limit"))?;
+                                    require(count as f64 >= limit && result["reasonCode"] == "DAILY_ENTRY_FILL_LIMIT"
+                                        && result["metrics"] == json!({"currentTradesForDay":count,"maxTradesPerDay":limit,
+                                            "day":day_label,"reservedEntrySlots":0,"countBasis":"CONFIRMED_ENTRY_FILLS"}),
+                                        "daily limit rejection differs from confirmed fills")?;
+                                    receipt = decorate(&receipt, json!({"tradingDay":day_label,"tradingTimezone":"UTC",
+                                        "observedFillCount":count,"confirmedFillCount":count,"maximumEntries":limit,"reservedEntrySlots":0}));
+                                    *verified_blocks.entry("daily_trade_limit").or_insert(0) += 1;
+                                }
+                                verified_checks.insert(key, vec![receipt]);
+                                verified_rules.insert(rule_digest);
                             }
                             _ => return Err(invalid("unsupported native risk rejection")),
                         }
@@ -209,7 +233,8 @@ impl Audit {
                         journal.push(row);
                         continue;
                     }
-                    let observation = sequence;
+                    let observation = prior_observation.and_then(|row| row["sequence"].as_u64())
+                        .ok_or_else(|| invalid("admission observation has no sequence"))?;
                     sequence += 1;
                     let row = event(
                         sequence,
@@ -230,6 +255,7 @@ impl Audit {
                             "stateSequence",
                         ],
                     );
+                    proof["orderIdentity"] = proof["sourceIdentity"].clone();
                     journal.push(row);
                     sequence += 1;
                     let row = event(
@@ -249,13 +275,13 @@ impl Audit {
                         key,
                         "SUBMITTED",
                         None,
-                        1.0,
+                        json!(1.0),
                     ));
                     checked += 1;
                 }
-                Step::Blocked { time, blocker } => {
+                Step::Blocked { time, occurrence, blocker, after_close_fill } => {
                     let source = sources
-                        .get(time)
+                        .get(&(*time, *occurrence))
                         .ok_or_else(|| invalid("blocked source missing"))?;
                     let key = source.key.as_str();
                     let proof = proofs
@@ -265,13 +291,11 @@ impl Audit {
                     require(
                         active.is_some_and(|trade| trade.source.key == *blocker)
                             && proof["disposition"].is_null()
-                            && prior_observation.is_some_and(|row| {
-                                row["sequence"] == sequence && row["eventTime"] == close
-                            }),
+                            && prior_observation.is_some_and(|row| row["eventTime"] == close),
                         "blocked entry does not have its referenced lot",
                     )?;
                     sequence += 1;
-                    let row = event(
+                    let mut row = event(
                         sequence,
                         "disposition",
                         "source_context",
@@ -279,6 +303,32 @@ impl Audit {
                         json!({"sourceSignalKey":key,"disposition":"SHORT_CIRCUITED",
                         "reason":"position_already_open","blockingSourceSignalKey":blocker}),
                     );
+                    if *after_close_fill {
+                        row["pendingSequence"] = Value::Null;
+                    }
+                    proof["disposition"] = disposition(&row);
+                    journal.push(row);
+                    blocked += 1;
+                }
+                Step::PendingBlocked { time, occurrence } => {
+                    let source = sources.get(&(*time, *occurrence))
+                        .ok_or_else(|| invalid("pending-blocked source missing"))?;
+                    let key = source.key.as_str();
+                    let proof = proofs.get_mut(key).ok_or_else(|| invalid("pending-blocked proof missing"))?;
+                    let (blocker, submission) = pending_entry.ok_or_else(|| invalid("blocking order missing"))?;
+                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    require(
+                        active.is_none()
+                            && blocker != key
+                            && proof["disposition"].is_null()
+                            && prior_observation.is_some_and(|row| row["eventTime"] == close),
+                        "blocked entry does not have its referenced pending order",
+                    )?;
+                    sequence += 1;
+                    let row = event(sequence, "disposition", "source_context", close, json!({
+                        "sourceSignalKey":key, "disposition":"SHORT_CIRCUITED", "reason":"pending_order",
+                        "blockingSourceSignalKey":blocker, "pendingSequence":submission,
+                    }));
                     proof["disposition"] = disposition(&row);
                     journal.push(row);
                     blocked += 1;
@@ -314,12 +364,11 @@ impl Audit {
                         key,
                         "FILLED",
                         Some(submission),
-                        input.spec.quantity,
+                        json!(input.spec.quantity),
                     ));
                     sequence += 1;
-                    let identity = proof["sourceIdentity"].clone();
-                    proof["orderIdentity"] = identity.clone();
                     proof["fillSequence"] = json!(sequence);
+                    let identity = &proof["orderIdentity"];
                     journal.push(event(
                         sequence,
                         "fill",
@@ -328,7 +377,20 @@ impl Audit {
                         json!({"sourceSignalKey":key,"quantity":input.spec.quantity,
                         "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":"UTC"}),
                     ));
+                    let day = time.div_euclid(86400);
+                    *fill_counts.entry(day).or_insert(0) += 1;
+                    filled_entries.push(json!({"orderId":key,"sourceSignalKey":key,"filledAt":at,
+                        "journalSequence":sequence,"tradingDay":date(day),"tradingTimezone":"UTC"}));
                     active = Some(lot);
+                }
+                Step::EntryEndOfWindow => {
+                    let (key, submission) = pending_entry.take()
+                        .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
+                    require(active.is_none() && unfilled.is_none(), "invalid terminal entry with exposure")?;
+                    unfilled = Some(key);
+                    sequence += 1;
+                    journal.push(pending(sequence, utc_clock(input.spec.end),
+                        key, "END_OF_WINDOW", Some(submission), json!(0)));
                 }
                 Step::Settlement { time } => {
                     let lot = active
@@ -363,18 +425,19 @@ impl Audit {
                 }
             }
         }
-        let verified_window_blocks = window_checks.len();
-        let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_window_blocks;
+        let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_checks.len();
+        let not_filled = usize::from(unfilled.is_some());
         require(
             sequence <= receipt.final_sequence
                 && active.is_none()
                 && pending_entry.is_none()
                 && settled.len() == trades.len()
-                && checked == trades.len()
+                && checked == trades.len() + not_filled
                 && blocked + checked + risk_blocked == sources.len()
-                && proofs.values().all(|proof| {
+                && proofs.iter().all(|(&key, proof)| {
                     !proof["disposition"].is_null()
                         && (proof["orderIdentity"].is_null()
+                            || unfilled == Some(key)
                             || !proof["firstPostFillSequence"].is_null())
                 }),
             "incomplete account lifecycle",
@@ -386,14 +449,16 @@ impl Audit {
             "configurationDigest":config_digest,"sources":proofs,"journal":journal,"journalDigest":journal_digest,
             "capturePolicy":"all_state_changes_settlements_source_decisions_and_first_post_fill",
             "coverage":decorate(&population,json!({"advanceCount":receipt.advance_count,"advanceDigest":receipt.advance_digest,"retainedAdvanceCount":advances}))});
-        if verified_window_blocks > 0 {
+        if !verified_checks.is_empty() {
+            let has_daily = verified_blocks.contains_key("daily_trade_limit");
             let rules: Vec<_> = config["riskSpec"]["rules"]["preEntry"].as_array().expect("verified rule group")
                 .iter().filter_map(|rule| {
                     let rule_digest = digest(rule);
-                    verified_window_rules.contains(&rule_digest).then(|| json!({"scope":"preEntry","rule":rule,"ruleDigest":rule_digest}))
+                    verified_rules.contains(&rule_digest).then(|| json!({"scope":"preEntry","rule":rule,"ruleDigest":rule_digest}))
                 }).collect();
             account["entryRiskVerification"] = json!({"schemaVersion":"entry-risk-verification.v1",
-                "configurationDigest":config_digest,"checks":window_checks,"rules":rules,"entryFills":[]});
+                "configurationDigest":config_digest,"checks":verified_checks,"rules":rules,
+                "entryFills":if has_daily { &filled_entries[..last_risk_fill_prefix] } else { &[] }});
         }
         let mut economic = Sha256::new();
         for trade in trades {
@@ -424,7 +489,7 @@ impl Audit {
             "startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),"timeframe":request["timeframe"],"observedBars":bars,"expectedBars":bars,
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
         let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked+risk_blocked,"orderEvents":checked,"tradeEvents":trades.len(),
-            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":0,"rejectedOrders":0});
+            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":not_filled,"rejectedOrders":0});
         let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
             "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":true,"filledEntryConservation":true});
@@ -453,8 +518,9 @@ impl Audit {
             account,
             causal,
             checked,
+            not_filled,
             risk_block_reasons,
-            verified_window_blocks,
+            verified_blocks,
         })
     }
 }

@@ -19,7 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Result, formula::{Scalar, ScalarFormula}, indicators::Atr, invalid, json_line,
+    Result, formula::{Scalar, ScalarFormula}, indicators::{Atr, Ema, Macd, Rsi}, invalid, json_line,
     workflow::WorkflowGraph,
 };
 
@@ -82,13 +82,66 @@ struct IndicatorPack {
 struct Indicator {
     #[serde(rename = "type")]
     kind: String,
-    outputs: [String; 1],
+    outputs: Vec<String>,
     params: BTreeMap<String, u32>,
+}
+
+enum IndicatorKernel {
+    Atr(Atr),
+    Ema(Ema),
+    Rsi(Rsi),
+    Sma { length: usize, window: VecDeque<f64> },
+    Macd(Macd),
+}
+
+impl IndicatorKernel {
+    fn compile(indicator: &Indicator, width: i64) -> Result<Self> {
+        let params = &indicator.params;
+        let length = |key: &str| -> Result<u32> {
+            params.get(key).copied().filter(|value| *value > 0)
+                .ok_or_else(|| invalid(format!("invalid single-clock indicator {key}")))
+        };
+        if indicator.kind == "macd" && indicator.outputs.len() == 3 && params.len() == 3 {
+            return Ok(Self::Macd(Macd::new(length("fastLength")?, length("slowLength")?, length("signalLength")?)));
+        }
+        if indicator.outputs.len() != 1 || params.len() != 1 {
+            return Err(invalid("unsupported single-clock indicator configuration"));
+        }
+        let length = length("length")?;
+        match indicator.kind.as_str() {
+            "atr" => Ok(Self::Atr(Atr::new(length, width))),
+            "ema" => Ok(Self::Ema(Ema::new(length))),
+            "rsi" => Ok(Self::Rsi(Rsi::new(length))),
+            "sma" => Ok(Self::Sma { length: length as usize, window: VecDeque::new() }),
+            _ => Err(invalid(format!("unsupported single-clock indicator {}", indicator.kind))),
+        }
+    }
+
+    fn append(&mut self, bar: Bar, row: &mut Vec<ScalarValue>) {
+        let value = match self {
+            Self::Atr(atr) => atr.update(bar.start, bar.high, bar.low, bar.close),
+            Self::Ema(ema) => Some(ema.update(bar.close)),
+            Self::Rsi(rsi) => rsi.update(bar.close),
+            Self::Sma { length, window } => {
+                if window.len() == *length {
+                    window.pop_front();
+                }
+                window.push_back(bar.close);
+                (window.len() == *length).then(|| window.iter().sum::<f64>() / *length as f64)
+            }
+            Self::Macd(macd) => {
+                let (line, signal) = macd.update(bar.close);
+                row.extend([line, signal, line - signal].map(ScalarValue::Number));
+                return;
+            }
+        };
+        row.push(value.map_or(ScalarValue::Null, ScalarValue::Number));
+    }
 }
 
 struct Features {
     names: Vec<String>,
-    indicators: Vec<Atr>,
+    indicators: Vec<IndicatorKernel>,
     formulas: Vec<(usize, ScalarFormula)>,
     formula_slots: Vec<usize>,
     capacity: usize,
@@ -104,15 +157,8 @@ impl Features {
         let mut names: Vec<_> = RAW_FIELDS.into_iter().map(str::to_owned).collect();
         let mut indicators = Vec::with_capacity(config.features.len());
         for indicator in config.features {
-            let Some(&length) = indicator.params.get("length") else {
-                return Err(invalid("single-clock ATR requires a length"));
-            };
-            if indicator.kind != "atr" || indicator.params.len() != 1 || length == 0 {
-                return Err(invalid("unsupported single-clock indicator"));
-            }
-            let [name] = indicator.outputs;
-            names.push(name);
-            indicators.push(Atr::new(length, width));
+            indicators.push(IndicatorKernel::compile(&indicator, width)?);
+            names.extend(indicator.outputs);
         }
         let first_formula = names.len();
         names.extend(config.derived_features.keys().cloned());
@@ -155,10 +201,9 @@ impl Features {
             ScalarValue::Number(bar.close),
             ScalarValue::Number(bar.volume),
         ];
-        row.extend(self.indicators.iter_mut().map(|indicator| {
-            indicator.update(bar.start, bar.high, bar.low, bar.close)
-                .map_or(ScalarValue::Null, ScalarValue::Number)
-        }));
+        for indicator in &mut self.indicators {
+            indicator.append(bar, &mut row);
+        }
         row.resize(self.names.len(), ScalarValue::Null);
         for (slot, formula) in &self.formulas {
             let value = formula.evaluate_with_history(|slot, age| {
@@ -205,19 +250,26 @@ pub enum SignalTraceTask<'a> {
 }
 
 #[derive(Clone, Copy)]
+enum FillModel {
+    NextOpen,
+    BarClose,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Execution {
     initial_cash: f64,
     slippage_ticks: f64,
     quantity: f64,
     round_trip_fee: f64,
     max_holding_bars: u64,
+    fill: FillModel,
 }
 
 impl Default for Execution {
     fn default() -> Self {
         Self {
             initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0,
-            round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, max_holding_bars: 0,
+            round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, max_holding_bars: 0, fill: FillModel::NextOpen,
         }
     }
 }
@@ -237,7 +289,7 @@ pub(super) struct Program<'a> {
     pub(super) timeframe: &'a str,
     width: i64,
     features: Features,
-    machines: Machines,
+    machines: Vec<Machines>,
     names: Vec<String>,
     rules: DecisionRules,
     lifecycle: bool,
@@ -254,42 +306,45 @@ pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
 
 pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
     let graph = WorkflowGraph::compile(workflow)?;
-    let mut node = graph.output();
-    let mut by_type = BTreeMap::new();
-    let connections = [
-        ("execution.trade_signal_batch", Some(("decision", "$"))),
-        ("decision.signal_rule_engine", Some(("features", "$"))),
-        ("feature.state_machine", Some(("features", "$"))),
-        ("feature.indicator_pack", Some(("bars", "$.data.bars"))),
-        ("source.market_bars", None),
-    ];
-    let mut decision_alias = None;
-    for (kind, input) in connections {
-        let definition = graph.node(node);
-        if graph.node_type(node) != kind || definition["enabled"] != true {
+    let config = |id: &str, kind: &str| -> Result<&Value> {
+        let definition = graph.node(id);
+        if graph.node_type(id) != kind || definition["enabled"] != true {
             return Err(invalid(format!("expected enabled single-clock node {kind}")));
         }
-        by_type.insert(kind, &definition["config"]);
-        if let Some((port, path)) = input {
-            let edge = graph.sole_edge(node, port, path)?;
-            if kind == "decision.signal_rule_engine" {
-                decision_alias = edge["toInputAlias"].as_str();
-            } else if !edge["toInputAlias"].is_null() {
-                return Err(invalid("unexpected single-clock input alias"));
-            }
-            node = graph.single_input(node, port)?;
+        Ok(&definition["config"])
+    };
+    let input = |id: &str, port, path| -> Result<&str> {
+        let edge = graph.sole_edge(id, port, path)?;
+        if !edge["toInputAlias"].is_null() {
+            return Err(invalid("unexpected single-clock input alias"));
         }
+        graph.single_input(id, port)
+    };
+    let output = graph.output();
+    let output_config = config(output, "execution.trade_signal_batch")?;
+    let decision = input(output, "decision", "$")?;
+    let decision_config = config(decision, "decision.signal_rule_engine")?;
+    let decision_alias = graph.sole_edge(decision, "features", "$")?["toInputAlias"].as_str();
+    let mut upstream = graph.single_input(decision, "features")?;
+    let mut machine_configs = Vec::new();
+    while graph.node_type(upstream) == "feature.state_machine" {
+        machine_configs.push(config(upstream, "feature.state_machine")?);
+        upstream = input(upstream, "features", "$")?;
     }
-    if workflow["nodes"].as_array().map(Vec::len) != Some(connections.len())
-        || workflow["edges"].as_array().map(Vec::len) != Some(connections.len() - 1)
+    let feature_config = config(upstream, "feature.indicator_pack")?;
+    let source_node = input(upstream, "bars", "$.data.bars")?;
+    let source_config = config(source_node, "source.market_bars")?;
+    let node_count = 4 + machine_configs.len();
+    if workflow["nodes"].as_array().map(Vec::len) != Some(node_count)
+        || workflow["edges"].as_array().map(Vec::len) != Some(node_count - 1)
         || workflow["workflowConfig"]["evaluationMode"] != "vectorized"
         || workflow["executionProfile"]["timezone"] != "America/New_York"
-        || by_type["execution.trade_signal_batch"].as_object().is_none_or(|config| !config.is_empty())
+        || output_config.as_object().is_none_or(|config| !config.is_empty())
     {
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
 
-    let source = by_type["source.market_bars"].as_object()
+    let source = source_config.as_object()
         .ok_or_else(|| invalid("missing single-clock source"))?;
     let symbol = source.get("symbol").and_then(Value::as_str)
         .ok_or_else(|| invalid("missing single-clock symbol"))?;
@@ -299,10 +354,15 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
     if source.keys().any(|key| !matches!(key.as_str(), "symbol" | "timeframe" | "lookbackBars")) {
         return Err(invalid("unsupported single-clock source configuration"));
     }
-    let features = Features::compile(by_type["feature.indicator_pack"], width)?;
-    let machines = Machines::compile(by_type["feature.state_machine"], &features.names)?;
-    let names: Vec<_> = features.names.iter().map(String::as_str).chain(machines.export_names()).map(str::to_owned).collect();
-    let rules = DecisionRules::compile(by_type["decision.signal_rule_engine"], &names, decision_alias)?;
+    let features = Features::compile(feature_config, width)?;
+    let mut names = features.names.clone();
+    let mut machines = Vec::with_capacity(machine_configs.len());
+    for machine_config in machine_configs.into_iter().rev() {
+        let machine = Machines::compile(machine_config, &names)?;
+        names.extend(machine.export_names().map(str::to_owned));
+        machines.push(machine);
+    }
+    let rules = DecisionRules::compile(decision_config, &names, decision_alias)?;
     let lifecycle = symbol == "MNQ"
         && workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
@@ -352,7 +412,10 @@ fn execute(
     for (index, bar) in bars.into_iter().enumerate() {
         let clock = Clock::new(bar, symbol, timeframe)?;
         let mut row = features.step(bar, &clock, index)?;
-        let transitions = machines.step(&mut row, symbol, &clock.timestamp, index, true)?;
+        let mut transitions = Vec::new();
+        for machine in &mut machines {
+            transitions.extend(machine.step(&mut row, symbol, &clock.timestamp, index, true)?);
+        }
         let signals = rules.signals(&row, &clock, bar.close, index);
         let values: BTreeMap<_, _> = names.iter().zip(&row).skip(RAW_FIELDS.len()).collect();
         let mut receipt = serde_json::json!({
@@ -413,7 +476,9 @@ impl Program<'_> {
             let bar = bar?;
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
             let mut row = self.features.step(bar, &clock, index)?;
-            self.machines.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
+            for machine in &mut self.machines {
+                machine.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
+            }
             if bar.start < score_start {
                 ledger.step(bar, Vec::new(), false)?;
                 continue;

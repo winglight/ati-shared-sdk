@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{
-    ReportInput, ReportReplay, Source, Trade,
+    ReportInput, ReportReplay, Sources, Trade,
     audit::Audit,
     decorate,
     metrics::{Data, mean, round, trade_metrics},
@@ -34,7 +34,7 @@ fn window_days(input: &ReportInput) -> f64 {
     ((input.spec.end - input.spec.start) as f64 / 86400.0).max(1.0 / 86400.0)
 }
 
-fn signals(sources: &BTreeMap<i64, Source>, days: f64, non_entry: usize) -> Value {
+fn signals(sources: &Sources, days: f64, non_entry: usize) -> Value {
     let n = sources.len() + non_entry;
     let raw: Vec<_> = sources
         .values()
@@ -60,25 +60,25 @@ fn signals(sources: &BTreeMap<i64, Source>, days: f64, non_entry: usize) -> Valu
 }
 
 fn risk(audit: &Audit) -> Value {
-    let blocked = audit.risk_block_reasons.values().sum::<usize>() + audit.verified_window_blocks;
+    let verified = audit.verified_blocks.values().sum::<usize>();
+    let blocked = audit.risk_block_reasons.values().sum::<usize>() + verified;
     let count = audit.checked + blocked;
     let mut blocked_by_rule = BTreeMap::new();
     let reasons: Vec<_> = audit.risk_block_reasons.iter().map(|((kind, reason), count)| {
         *blocked_by_rule.entry(kind.as_str()).or_insert(0) += count;
         json!({"ruleType":kind,"reason":reason,"count":count})
     }).collect();
-    let mut verified_by_rule = BTreeMap::new();
-    if audit.verified_window_blocks > 0 {
-        blocked_by_rule.insert("time_window_gate", audit.verified_window_blocks);
-        verified_by_rule.insert("time_window_gate", audit.verified_window_blocks);
+    for (&kind, &count) in &audit.verified_blocks {
+        *blocked_by_rule.entry(kind).or_insert(0) += count;
     }
     json!({"riskEvents":count,"evaluatedEvents":count,"blocked":blocked,"allowed":audit.checked,"degraded":0,"coverage":if count>0 {1.0} else {0.0},
-        "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":audit.verified_window_blocks,
-        "verifiedBlocksByRuleType":verified_by_rule,"verifiedCooldownBlocks":0,
+        "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":verified,
+        "verifiedBlocksByRuleType":audit.verified_blocks,"verifiedCooldownBlocks":0,
         "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
 }
 
-fn orders(count: usize, days: f64, quantity: f64) -> Value {
+fn orders(count: usize, not_filled: usize, days: f64, quantity: f64) -> Value {
+    let filled = count - not_filled;
     let annual = (count as f64 / days) * YEAR;
     // SDK asset preview for a market order at the signal mark, without calibration.
     let slippage = round(0.25 + quantity * 0.5, 2).max(1.0);
@@ -87,9 +87,9 @@ fn orders(count: usize, days: f64, quantity: f64) -> Value {
     let aggregate = |value| mean(std::iter::repeat_n(value, count).sum(), count);
     json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/TRADING_YEAR,4),
         "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":aggregate(slippage),
-        "avgFillProbability":aggregate(fill),"avgPLoss":aggregate(p_loss),"filledEntryOrders":count,"notFilledEntryOrders":0,
+        "avgFillProbability":aggregate(fill),"avgPLoss":aggregate(p_loss),"filledEntryOrders":filled,"notFilledEntryOrders":not_filled,
         "source":"shared_historical_order_lifecycle","countBasis":"native_admitted_entry_intents","previewEstimatesComputed":true,
-        "previewAggregation":"native_sdk_summary_only","observedEntryFillRate":mean(count as f64,count),"referenceOrdersPerDay":null,
+        "previewAggregation":"native_sdk_summary_only","observedEntryFillRate":mean(filled as f64,count),"referenceOrdersPerDay":null,
         "referenceOrdersSource":"not_configured","referenceComparable":true,"referenceCompatibility":"comparable"})
 }
 
@@ -158,10 +158,10 @@ fn suggested_next_sweep(input: &ReportInput) -> Value {
         let mut risk = input.spec.workflow["runtimeSpecs"]["riskSpec"].clone();
         if let Some(rule) = risk["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
             rule["ruleType"] == "daily_trade_limit" && rule["enabled"] != false
-                && rule["params"]["maxTradesPerDay"].as_i64().is_some_and(|limit| limit > 1)
+                && rule["params"]["maxTradesPerDay"].as_i64().is_some_and(|limit| limit > 0)
         })) {
             let limit = rule["params"]["maxTradesPerDay"].as_i64().expect("validated daily limit");
-            rule["params"]["maxTradesPerDay"] = json!(limit - 1);
+            rule["params"]["maxTradesPerDay"] = json!((limit - 1).max(1));
             candidates.push(json!({
                 "id":"suggested_system_risk_lower_daily_trade_limit",
                 "description":"System-generated: lower the Risk daily trade limit by one to measure sensitivity to trade-frequency control.",
@@ -170,7 +170,8 @@ fn suggested_next_sweep(input: &ReportInput) -> Value {
         }
         let mut exit = input.spec.workflow["runtimeSpecs"]["eeSpec"].clone();
         if let Some(rule) = exit["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
-            rule["semantic"] == "hard_stop.atr_multiple" && rule["enabled"] != false
+            matches!(rule["semantic"].as_str(), Some("hard_stop.atr_multiple" | "hard_stop.fixed_points" | "hard_stop.percent"))
+                && rule["enabled"] != false
                 && rule["triggerParams"]["value"].as_f64().is_some_and(|value| value > 0.0)
         })) {
             let value = rule["triggerParams"]["value"].as_f64().expect("validated ATR stop");
@@ -277,7 +278,7 @@ fn conclusions(
 
 pub(super) fn build(
     input: &ReportInput,
-    sources: &BTreeMap<i64, Source>,
+    sources: &Sources,
     trades: &[Trade<'_>],
     data: &Data,
     request: &Value,
@@ -305,6 +306,7 @@ pub(super) fn build(
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
     let order = orders(
         audit.checked,
+        audit.not_filled,
         days,
         execution["defaultQuantity"]
             .as_f64()
@@ -422,8 +424,8 @@ pub(super) fn build(
             "checks":ledger_checks,"missing":[],"reasons":if passed || !has_fills {json!([])} else {json!(["native_ledger_conservation_or_economics_mismatch"])},"emptyExecution":!has_fills,
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
-        "fillDiagnostics":{"fillProfileId":null,"fillModel":"next_bar_open","minFillQuantity":has_fills.then_some(input.spec.quantity),"maxFillQuantity":has_fills.then_some(input.spec.quantity),
-             "closedPositions":n,"orderCount":audit.checked,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":0,"partialExitCount":0,"calibrated":false},
+        "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":has_fills.then_some(input.spec.quantity),"maxFillQuantity":has_fills.then_some(input.spec.quantity),
+             "closedPositions":n,"orderCount":n,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled,"partialExitCount":0,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
         "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},

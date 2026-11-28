@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid, json_line, plan::Task};
 
 use super::{
-    Execution, Manifest, SignalTraceTask, lifecycle::Events, timeframe_width,
+    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::Events, timeframe_width,
     super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
         ledger::{ReportExecution, ReportFacts},
-        studio::{SignalSummary, SingleClockReport, Source, trace},
+        studio::{SignalSummary, SingleClockReport, Sources, trace},
     },
 };
 
@@ -95,6 +95,13 @@ impl Plan {
         let simulation = matches!(task, Task::Simulation);
         let execution = &request["execution"];
         let fill = &execution["fillModel"];
+        let fill = match (simulation, fill) {
+            (true, value) if value == "next_bar_open" => FillModel::NextOpen,
+            (true, value) if value == "bar_close" => FillModel::BarClose,
+            (false, value) if value == &json!({"type":"next_bar_open"}) => FillModel::NextOpen,
+            (false, value) if value == &json!({"type":"bar_close"}) => FillModel::BarClose,
+            _ => return Err(invalid("unsupported single-clock Studio fill model")),
+        };
         let analyses = &request["postRunAnalyses"];
         let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
@@ -151,7 +158,7 @@ impl Plan {
             return Err(invalid("unsupported single-clock Studio request"));
         }
         if simulation {
-            if fill != "next_bar_open" || (!prepared && plan.input_start.is_none()) || plan.chart.is_some()
+            if (!prepared && plan.input_start.is_none()) || plan.chart.is_some()
                 || plan.backtest_metadata.is_some()
                 || plan.risk_spec.as_ref().is_none_or(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
                 || request["template"]["templateId"] != "deployment_readiness"
@@ -166,7 +173,7 @@ impl Plan {
             {
                 return Err(invalid("unsupported single-clock Studio simulation configuration"));
             }
-        } else if fill != &json!({"type":"next_bar_open"}) || plan.input_start.is_some()
+        } else if plan.input_start.is_some()
             || !request["risk"]["spec"].is_null()
             || !matches!((request["risk"]["mode"].as_str(), request["risk"]["enabled"].as_bool()),
                 (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
@@ -181,7 +188,7 @@ impl Plan {
         // Simulation's implicit workflow exit engine has no task-local holding rule.
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         self.width = width;
-        self.execution = Execution { initial_cash, slippage_ticks, quantity, round_trip_fee, max_holding_bars };
+        self.execution = Execution { initial_cash, slippage_ticks, quantity, round_trip_fee, max_holding_bars, fill };
         Ok(self)
     }
 
@@ -232,7 +239,8 @@ pub(in crate::recorded) struct Capture<'a> {
     end: i64,
     stride: usize,
     display: Option<Display>,
-    sources: BTreeMap<i64, Source>,
+    chart_entry_close: Option<i64>,
+    sources: Sources,
     trades: Vec<Value>,
     signals: SignalSummary,
     trace: Trace,
@@ -259,7 +267,7 @@ impl<'a> Capture<'a> {
         std::fs::create_dir(output)?;
         let stream = (!report_only).then(|| File::create_new(output.join("events.jsonl")).map(BufWriter::new)).transpose()?;
         Ok(Self {
-            plan, start, end, stride, display, stream,
+            plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
             trace: Trace::default(), account: None,
         })
@@ -267,7 +275,15 @@ impl<'a> Capture<'a> {
 
     pub(super) fn observe(&mut self, bar: Bar, index: usize, step: Events) -> Result<()> {
         if let Some(display) = &mut self.display {
-            display.observe(index, bar, step.filled)?;
+            let chart_entry = match self.plan.execution.fill {
+                FillModel::NextOpen => step.filled,
+                FillModel::BarClose => {
+                    let prior = self.chart_entry_close.take();
+                    self.chart_entry_close = step.filled.then_some(bar.end);
+                    prior == Some(bar.start)
+                }
+            };
+            display.observe(index, bar, chart_entry)?;
         }
         let (mut buys, mut sells, mut exits) = (0, 0, 0);
         for row in step.events {
@@ -291,9 +307,9 @@ impl<'a> Capture<'a> {
             self.signals.sells += sells;
             self.signals.exits += exits;
         }
-        for source in step.sources {
-            if self.sources.insert(bar.start, source).is_some() {
-                return Err(invalid("duplicate Studio entry intent on the primary clock"));
+        for (occurrence, source) in step.sources {
+            if self.sources.insert((bar.start, occurrence), source).is_some() {
+                return Err(invalid("duplicate Studio entry occurrence on the primary clock"));
             }
         }
         self.trades.extend(step.trades);
@@ -372,7 +388,13 @@ impl Trace {
             "RISK" => json!({"allowed":row[2]}),
             "ORDER" => json!({"state":row[2],"quantity":row[3].as_f64().ok_or_else(|| invalid("missing submitted quantity"))?,"orderId":row[4]}),
             "FILL" => json!({"price":row[2],"quantity":quantity,"orderId":row[4]}),
-            "ORDER_TERMINAL" => json!({"lifecycleState":row[2],"appliedEntry":row[3],"reason":row[4],"orderId":row[5]}),
+            "ORDER_TERMINAL" => {
+                let mut facts = json!({"lifecycleState":row[2],"appliedEntry":row[3],"orderId":row[5]});
+                if !row[4].is_null() {
+                    facts["reason"] = row[4].clone();
+                }
+                facts
+            }
             "EE_DECISION" => json!({"action":row[2],"ruleId":row[3]}),
             "EE" | "EXIT" => json!({
                 "reason":row[2],"ruleId":row[3],"price":row[4],"grossPnl":row[5],"commission":row[6],

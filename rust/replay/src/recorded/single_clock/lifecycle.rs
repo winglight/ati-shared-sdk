@@ -1,4 +1,4 @@
-//! Local single-lot lifecycle for the Studio next-observed-open contract.
+//! Single-lot lifecycle for Studio market orders.
 
 use std::{borrow::Cow, collections::{BTreeMap, VecDeque}, io::Write};
 
@@ -12,7 +12,7 @@ use crate::{
     plan::{POINT_VALUE, TICK_SIZE},
 };
 
-use super::{Execution, decision::Signal};
+use super::{Execution, FillModel, decision::Signal};
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
@@ -47,14 +47,36 @@ impl RollingTrueRange {
     }
 }
 
+enum HardStop {
+    Atr { period: usize, multiplier: f64 },
+    Fixed(f64),
+    Percent(f64),
+}
+
+impl HardStop {
+    fn distance(&self, price: f64, atr: Option<f64>) -> Option<f64> {
+        match self {
+            Self::Atr { multiplier, .. } => atr.map(|value| value * multiplier),
+            Self::Fixed(points) => Some(*points),
+            Self::Percent(fraction) => Some((price * fraction).abs()),
+        }
+    }
+
+    fn crossed_reason(&self) -> &'static str {
+        match self {
+            Self::Atr { .. } => "atr_hard_stop_crossed",
+            Self::Fixed(_) => "hard_stop_crossed",
+            Self::Percent(_) => "percent_hard_stop_crossed",
+        }
+    }
+}
+
 struct ExitRules {
-    multiplier: f64,
-    atr_rule: String,
-    holding_rule: String,
-    holding_bars: u64,
-    holding_seconds: i64,
+    stop: HardStop,
+    stop_rule: String,
+    holding_rule: Option<(String, u64, i64)>,
     task_holding: Option<(u64, String)>,
-    reverse_rule: String,
+    reverse_rule: Option<String>,
 }
 
 struct TradingWindow {
@@ -141,8 +163,9 @@ impl Risk {
                 return Err(invalid("unsupported single-clock risk phase"));
             }
             let compiled = match (field(rule, "ruleType")?, field(rule, "subjectScope")?) {
-                ("max_open_positions", "position_group") if params == &json!({"maxOpenPositions": 1}) => {
+                ("max_open_positions", "position_group") if keys(params, &["maxOpenPositions"]) => {
                     // The ledger owns one lot and one pending entry.
+                    positive_integer(params, "maxOpenPositions")?;
                     continue;
                 }
                 ("daily_trade_limit", "strategy_portfolio") if keys(params, &["maxTradesPerDay"]) => {
@@ -184,11 +207,12 @@ pub(super) struct Events {
     pub(super) observations: Option<AccountReceipt>,
     pub(super) days: Option<DayEquity>,
     pub(super) filled: bool,
-    pub(super) sources: Vec<Source>,
+    pub(super) sources: Vec<(usize, Source)>,
 }
 
 struct EntryOrder {
     source_time: i64,
+    source_occurrence: usize,
     source_key: String,
     id: String,
     side: Side,
@@ -231,7 +255,7 @@ impl<'a> SourceSignal<'a> {
         }
     }
 
-    fn order(mut self, source_time: i64, index: usize, simulation: bool, side: Side) -> EntryOrder {
+    fn order(mut self, source_time: i64, source_occurrence: usize, index: usize, simulation: bool, side: Side) -> EntryOrder {
         if simulation {
             self.row["sourceSignalKey"] = json!(self.key);
             self.row["barIndex"] = json!(index);
@@ -241,7 +265,7 @@ impl<'a> SourceSignal<'a> {
             "timestamp": utc_clock(source_time).replace("+00:00", "Z"),
         });
         let digest = format!("{:x}", Sha256::digest(payload.to_string()));
-        EntryOrder { source_time, source_key: self.key, id: format!("pending-entry-{}", &digest[..16]), side }
+        EntryOrder { source_time, source_occurrence, source_key: self.key, id: format!("pending-entry-{}", &digest[..16]), side }
     }
 }
 
@@ -314,7 +338,7 @@ impl Lot {
 pub(in crate::recorded) struct Ledger<'a> {
     exit: ExitRules,
     risk: Vec<Risk>,
-    atr: RollingTrueRange,
+    atr: Option<RollingTrueRange>,
     counts: BTreeMap<i64, u32>,
     lot: Option<Lot>,
     pending_entry: Option<EntryOrder>,
@@ -341,21 +365,38 @@ impl<'a> Ledger<'a> {
             return Err(invalid("single-clock lifecycle requires exit lifecycle v3"));
         }
         let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock exit rules"))?;
-        let mut atr_rule = None;
+        let mut stop = None;
         let mut holding_rule = None;
         let mut reverse_rule = None;
         for rule in rules {
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["triggerParams"];
             match (field(rule, "semantic")?, field(rule, "layer")?) {
-                ("hard_stop.atr_multiple", "risk") if atr_rule.is_none() && rule["enabled"] == true
+                ("hard_stop.atr_multiple", "risk") if stop.is_none() && rule["enabled"] == true
                     && params["mode"] == "atr_multiple" && params["unit"] == "atr"
                     && keys(params, &["atrPeriod", "mode", "unit", "value"]) => {
-                    atr_rule = Some((id, positive_integer(params, "atrPeriod")?, positive_number(params, "value")?));
+                    let period = positive_integer(params, "atrPeriod")?;
+                    if period > 10_000 {
+                        return Err(invalid("single-clock ATR period exceeds retained bar limit"));
+                    }
+                    stop = Some((id, HardStop::Atr { period: period as usize, multiplier: positive_number(params, "value")? }));
+                }
+                ("hard_stop.fixed_points", "risk") if stop.is_none() && rule["enabled"] == true
+                    && params["mode"] == "fixed_points" && params["unit"] == "points"
+                    && keys(params, &["mode", "unit", "value"]) => {
+                    stop = Some((id, HardStop::Fixed(positive_number(params, "value")?)));
+                }
+                ("hard_stop.percent", "risk") if stop.is_none() && rule["enabled"] == true
+                    && params["mode"] == "percent" && params["unit"] == "percent"
+                    && keys(params, &["mode", "unit", "value"]) => {
+                    stop = Some((id, HardStop::Percent(positive_number(params, "value")?)));
                 }
                 ("time_stop.max_holding", "risk") if holding_rule.is_none() && rule["enabled"] == true
-                    && keys(params, &["maxHoldingBars", "maxHoldingSeconds"]) => {
-                    holding_rule = Some((id, positive_integer(params, "maxHoldingBars")?, positive_integer(params, "maxHoldingSeconds")?));
+                    && params.as_object().is_some_and(|values| !values.is_empty()
+                        && values.keys().all(|key| matches!(key.as_str(), "maxHoldingBars" | "maxHoldingSeconds"))) => {
+                    let bars = params.get("maxHoldingBars").map(|_| positive_integer(params, "maxHoldingBars")).transpose()?;
+                    let seconds = params.get("maxHoldingSeconds").map(|_| positive_integer(params, "maxHoldingSeconds")).transpose()?;
+                    holding_rule = Some((id, bars.unwrap_or(u64::MAX), seconds.map(i64::try_from).transpose()?.unwrap_or(i64::MAX)));
                 }
                 ("reverse_signal.reduce_then_close", "state") if reverse_rule.is_none()
                     && rule["enabled"] == true
@@ -365,9 +406,7 @@ impl<'a> Ledger<'a> {
                 _ => return Err(invalid("unsupported single-clock exit rule")),
             }
         }
-        let (atr_rule, period, multiplier) = atr_rule.ok_or_else(|| invalid("missing single-clock ATR stop"))?;
-        let (holding_rule, holding_bars, holding_seconds) = holding_rule.ok_or_else(|| invalid("missing single-clock time stop"))?;
-        let reverse_rule = reverse_rule.ok_or_else(|| invalid("missing single-clock reverse signal rule"))?;
+        let (stop_rule, stop) = stop.ok_or_else(|| invalid("missing single-clock hard stop"))?;
         let task_holding = (terms.max_holding_bars > 0).then(|| {
             let mut id = String::from("backtest.max_holding");
             while rules.iter().any(|rule| rule["ruleId"] == id) {
@@ -375,17 +414,17 @@ impl<'a> Ledger<'a> {
             }
             (terms.max_holding_bars, id)
         });
-        if !(1..=10_000).contains(&period) {
-            return Err(invalid("single-clock ATR period exceeds retained bar limit"));
-        }
         let risk = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
+        let atr = match stop {
+            HardStop::Atr { period, .. } => Some(RollingTrueRange {
+                period, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None,
+            }),
+            _ => None,
+        };
         Ok(Self {
-            exit: ExitRules {
-                multiplier, atr_rule, holding_rule, holding_bars, holding_seconds: holding_seconds.try_into()?,
-                task_holding, reverse_rule,
-            },
+            exit: ExitRules { stop, stop_rule, holding_rule, task_holding, reverse_rule },
             risk,
-            atr: RollingTrueRange { period: period as usize, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None },
+            atr,
             counts: BTreeMap::new(),
             lot: None,
             pending_entry: None,
@@ -432,16 +471,21 @@ impl<'a> Ledger<'a> {
                 let kind = field(rule, "type")?;
                 let params = &rule["params"];
                 let blocked = rejected_by == Some(id);
-                if blocked && !matches!(kind, "max_notional" | "time_window_gate") {
+                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate") {
                     return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
                 }
                 let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":if blocked {"block"} else {"allow"}});
                 let (reason, metrics) = match kind {
                     "daily_trade_limit" => {
                         let day = bar.start.div_euclid(86_400);
+                        let fills = self.counts.get(&day).copied().unwrap_or(0);
+                        let maximum = positive_number(params, "maxTradesPerDay")?;
+                        if blocked {
+                            result["reason"] = json!(format!("filled entry count {fills} reached max {maximum}"));
+                        }
                         ("daily trade limit passed", json!({
-                            "currentTradesForDay": self.counts.get(&day).copied().unwrap_or(0),
-                            "maxTradesPerDay": positive_number(params, "maxTradesPerDay")?,
+                            "currentTradesForDay": fills,
+                            "maxTradesPerDay": maximum,
                             "day": super::super::account::date(day), "reservedEntrySlots": 0,
                             "countBasis": "CONFIRMED_ENTRY_FILLS",
                         }))
@@ -467,7 +511,7 @@ impl<'a> Ledger<'a> {
                         }))
                     }
                     "max_open_positions" => ("max open positions passed", json!({
-                        "currentOpenPositions":0,"proposedOpenPositions":1,"maxOpenPositions":1.0,
+                        "currentOpenPositions":0,"proposedOpenPositions":1,"maxOpenPositions":positive_number(params, "maxOpenPositions")?,
                         "currentSymbolPosition":0.0,"isReducingExistingPosition":false,
                     })),
                     _ => return Err(invalid(format!("unsupported Studio account risk evidence rule {kind}"))),
@@ -477,7 +521,7 @@ impl<'a> Ledger<'a> {
                 }
                 result["metrics"] = metrics;
                 if kind == "daily_trade_limit" {
-                    result["reasonCode"] = json!("DAILY_ENTRY_FILL_ALLOWED");
+                    result["reasonCode"] = json!(if blocked { "DAILY_ENTRY_FILL_LIMIT" } else { "DAILY_ENTRY_FILL_ALLOWED" });
                 }
                 decisions.push(json!({
                     "ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result,
@@ -490,47 +534,60 @@ impl<'a> Ledger<'a> {
         Ok(decisions)
     }
 
+    fn fill(&mut self, result: &mut Events, order: EntryOrder, bar: Bar, atr: Option<f64>) {
+        let at_close = matches!(self.terms.fill, FillModel::BarClose);
+        let (time, raw, reason) = if at_close {
+            (bar.end, bar.close, None)
+        } else {
+            (bar.start, bar.open, Some("entry_price_touched"))
+        };
+        let side = order.side;
+        let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
+        let initial_risk = self.exit.stop.distance(price, atr);
+        let stop = initial_risk.map(|risk| on_grid(price - side.direction() * risk, side == Side::Short));
+        result.filled = true;
+        result.events.push(json!(["FILL", time, price, self.terms.quantity, order.id, order.source_key]));
+        result.events.push(json!(["ORDER_TERMINAL", time, "FILLED", true, reason, order.id, order.source_key]));
+        self.lot = Some(Lot {
+            entry: time, entry_raw: raw, entry_price: price, quantity: self.terms.quantity, side,
+            initial_stop: stop, initial_risk, stop, mae: 0.0, mfe: 0.0, bars: 0, order,
+            index: self.scored_bars + usize::from(at_close),
+            regular_hours: regular_hours(Bar { start: time, ..bar }),
+        });
+        *self.counts.entry(time.div_euclid(86400)).or_default() += 1;
+        if let Some(account) = &mut self.account {
+            account.event(Step::Fill { time });
+        }
+    }
+
     pub(super) fn step(&mut self, bar: Bar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
         let mut result = Events {
             events: Vec::new(), trades: Vec::new(), observations: None, days: None,
             filled: false, sources: Vec::new(),
         };
-        let previous_atr = self.atr.value;
-        self.atr.step(bar);
+        let previous_atr = self.atr.as_mut().and_then(|atr| {
+            let previous = atr.value;
+            atr.step(bar);
+            previous
+        });
         if bar.start < self.score_start {
             return Ok(result);
         }
         if let Some((reason, rule)) = self.pending_exit.take() {
             self.settle(&mut result, bar, bar.start, bar.open, reason, Some(&rule), None)?;
         }
-        let filled = self.pending_entry.is_some();
+        let filled_on_open = self.pending_entry.is_some();
+        let at_close = matches!(self.terms.fill, FillModel::BarClose);
         if let Some(order) = self.pending_entry.take() {
-            result.filled = true;
-            let side = order.side;
-            let price = bar.open + side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
-            let initial_risk = previous_atr.map(|atr| atr * self.exit.multiplier);
-            let stop = initial_risk.map(|risk| on_grid(price - side.direction() * risk, side == Side::Short));
-            result.events.push(json!(["FILL", bar.start, price, self.terms.quantity, order.id, order.source_key]));
-            result.events.push(json!(["ORDER_TERMINAL", bar.start, "FILLED", true, "entry_price_touched", order.id, order.source_key]));
-            self.lot = Some(Lot {
-                entry: bar.start, entry_raw: bar.open, entry_price: price, quantity: self.terms.quantity, side,
-                initial_stop: stop, initial_risk, stop, mae: 0.0, mfe: 0.0, bars: 0, order,
-                index: self.scored_bars, regular_hours: regular_hours(bar),
-            });
-            *self.counts.entry(bar.start.div_euclid(86400)).or_default() += 1;
-            if let Some(account) = &mut self.account {
-                account.event(Step::Fill { time: bar.start });
-            }
+            self.fill(&mut result, order, bar, previous_atr);
         }
         let sources = signals.into_iter().map(|signal| SourceSignal::new(signal, self.run_id, &mut self.identity_json))
             .collect::<Result<Vec<_>>>()?;
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
         }
-        let entries = sources.iter().filter(|source| source.entry_side().is_some()).count();
-        if entries > 1 || (entries == 1 && self.lot.is_some()) {
-            return Err(invalid("single-clock lifecycle does not support competing or overlapping entry signals"));
-        }
+        let was_flat = self.lot.is_none();
+        let has_entry = sources.iter().any(|source| source.entry_side().is_some());
         let protection = self.lot.as_ref().and_then(|lot| {
             lot.stop.and_then(|stop| stop_fill(bar, lot.side, stop))
         });
@@ -540,7 +597,18 @@ impl<'a> Ledger<'a> {
                 let price = protection.as_ref().map_or(lot.adverse_price(bar), |fill| fill.raw_price);
                 lot.mark(self.cash, price)
             });
-            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled, entries > 0)?;
+            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled_on_open, has_entry)?;
+        }
+        if let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
+            for (occurrence, entry) in sources.iter().filter(|source| source.entry_side().is_some()).enumerate() {
+                result.sources.push((occurrence, Source {
+                    key: entry.key.clone(), signal: entry.row.clone(), index: self.scored_bars,
+                    order_id: String::new(), risk_decisions: Vec::new(),
+                }));
+                account.event(Step::Blocked {
+                    time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: false,
+                });
+            }
         }
         if let Some(lot) = self.lot.as_mut() {
             let direction = lot.side.direction();
@@ -551,37 +619,68 @@ impl<'a> Ledger<'a> {
                 self.settle(&mut result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
             } else {
                 lot.bars += 1;
-                let risk = self.atr.value.map(|atr| self.exit.multiplier * atr);
+                let risk = self.exit.stop.distance(lot.entry_price, self.atr.as_ref().and_then(|atr| atr.value));
                 let stop = risk.map(|points| on_grid(lot.entry_price - direction * points, lot.side == Side::Short));
                 if lot.initial_risk.is_none() {
                     lot.initial_risk = risk;
                     lot.initial_stop = stop;
                 }
                 let (action, rule) = if stop.is_some_and(|stop| (bar.close - stop) * direction <= 0.0) {
-                    self.pending_exit = Some(("atr_hard_stop_crossed", self.exit.atr_rule.clone()));
-                    ("EXIT_POSITION", Some(self.exit.atr_rule.as_str()))
-                } else if lot.bars >= self.exit.holding_bars || bar.end - lot.entry >= self.exit.holding_seconds {
-                    self.pending_exit = Some(("time_stop_max_holding", self.exit.holding_rule.clone()));
-                    ("EXIT_POSITION", Some(self.exit.holding_rule.as_str()))
+                    self.pending_exit = Some((self.exit.stop.crossed_reason(), self.exit.stop_rule.clone()));
+                    ("EXIT_POSITION", Some(self.exit.stop_rule.as_str()))
+                } else if let Some((rule, _, _)) = self.exit.holding_rule.as_ref()
+                    .filter(|(_, bars, seconds)| lot.bars >= *bars || bar.end - lot.entry >= *seconds)
+                {
+                    self.pending_exit = Some(("time_stop_max_holding", rule.clone()));
+                    ("EXIT_POSITION", Some(rule.as_str()))
                 } else if let Some((_, rule)) = self.exit.task_holding.as_ref().filter(|(bars, _)| lot.bars >= *bars) {
                     self.pending_exit = Some(("time_stop_max_holding", rule.clone()));
                     ("EXIT_POSITION", Some(rule.as_str()))
-                } else if sources.iter().any(|signal| signal.action == if lot.side == Side::Long { "EXIT_LONG" } else { "EXIT_SHORT" }) {
-                    self.pending_exit = Some(("reverse_signal", self.exit.reverse_rule.clone()));
-                    ("EXIT_POSITION", Some(self.exit.reverse_rule.as_str()))
+                } else if let Some(rule) = self.exit.reverse_rule.as_ref().filter(|_| sources.iter().any(|signal| match lot.side {
+                    Side::Long => matches!(signal.action, "SELL" | "EXIT_LONG"),
+                    Side::Short => matches!(signal.action, "BUY" | "EXIT_SHORT"),
+                })) {
+                    self.pending_exit = Some(("reverse_signal", rule.clone()));
+                    ("EXIT_POSITION", Some(rule.as_str()))
                 } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| (stop - current) * direction > 0.0)) {
                     let action = if lot.stop.is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
                     lot.stop = Some(stop);
-                    (action, Some(self.exit.atr_rule.as_str()))
+                    (action, Some(self.exit.stop_rule.as_str()))
                 } else {
                     ("NO_ACTION", None)
                 };
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
+                if at_close && let Some((reason, rule)) = self.pending_exit.take() {
+                    self.settle(&mut result, bar, bar.end, bar.close, reason, Some(&rule), None)?;
+                }
             }
         }
-        if let Some((entry, side)) = sources.into_iter().find_map(|source| source.entry_side().map(|side| (source, side))) {
-            result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), false, self.pending_exit.is_some(), true, entry.key]));
-            if self.lot.is_none() && self.pending_exit.is_none() {
+        if was_flat {
+            let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
+            for (occurrence, (entry, side)) in entries.enumerate() {
+                result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), self.pending_entry.is_some(), false, true, entry.key]));
+                if let Some(lot) = &self.lot {
+                    if let Some(account) = &mut self.account {
+                        result.sources.push((occurrence, Source {
+                            key: entry.key, signal: entry.row, index: self.scored_bars,
+                            order_id: String::new(), risk_decisions: Vec::new(),
+                        }));
+                        account.event(Step::Blocked {
+                            time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: true,
+                        });
+                    }
+                    continue;
+                }
+                if self.pending_entry.is_some() {
+                    if let Some(account) = &mut self.account {
+                        result.sources.push((occurrence, Source {
+                            key: entry.key, signal: entry.row, index: self.scored_bars,
+                            order_id: String::new(), risk_decisions: Vec::new(),
+                        }));
+                        account.event(Step::PendingBlocked { time: bar.start, occurrence });
+                    }
+                    continue;
+                }
                 let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
                 match self.risk_rejection(bar, price) {
                     Some(rule) => {
@@ -592,10 +691,10 @@ impl<'a> Ledger<'a> {
                                 return Err(invalid("Studio risk rejection differs from evaluated rule"));
                             }
                             result.events.push(json!(["RISK", bar.start, false, rule, decision["result"], entry.key]));
-                            result.sources.push(Source { key: entry.key, signal: entry.row, index: self.scored_bars,
-                                order_id: String::new(), risk_decisions: decisions });
+                            result.sources.push((occurrence, Source { key: entry.key, signal: entry.row, index: self.scored_bars,
+                                order_id: String::new(), risk_decisions: decisions }));
                             if let Some(account) = &mut self.account {
-                                account.event(Step::RiskBlocked { time: bar.start });
+                                account.event(Step::RiskBlocked { time: bar.start, occurrence });
                             }
                         } else {
                             result.events.push(json!(["RISK", bar.start, false, rule, entry.key]));
@@ -603,27 +702,32 @@ impl<'a> Ledger<'a> {
                     }
                     None => {
                         let source_row = self.execution.is_some().then(|| entry.row.clone());
-                        let order = entry.order(bar.start, self.scored_bars, self.run_id.is_none(), side);
+                        let order = entry.order(bar.start, occurrence, self.scored_bars, self.run_id.is_none(), side);
                         if let Some(signal) = source_row {
-                            result.sources.push(Source {
+                            result.sources.push((occurrence, Source {
                                 key: order.source_key.clone(), signal, index: self.scored_bars,
                                 order_id: order.id.clone(), risk_decisions: self.risk_decisions(bar, price, None)?,
-                            });
+                            }));
                         }
                         result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
                         // The signal intent is submitted with one unit; task sizing applies at the fill.
                         result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
-                        self.pending_entry = Some(order);
                         if let Some(account) = &mut self.account {
-                            account.event(Step::Admission { time: bar.start });
+                            account.event(Step::Admission { time: bar.start, occurrence });
+                        }
+                        if at_close {
+                            self.fill(&mut result, order, bar, self.atr.as_ref().and_then(|atr| atr.value));
+                        } else {
+                            self.pending_entry = Some(order);
                         }
                     }
                 }
             }
         }
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
-            let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, lot.adverse_price(bar)));
-            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, false, false)?;
+            let filled_at_close = at_close && result.filled;
+            let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, if filled_at_close { bar.close } else { lot.adverse_price(bar) }));
+            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled_at_close, false)?;
         }
         if last && self.lot.is_some() {
             self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
@@ -637,6 +741,12 @@ impl<'a> Ledger<'a> {
         }
         self.scored_bars += 1;
         if last {
+            if let Some(account) = &mut self.account
+                && self.pending_entry.take().is_some()
+            {
+                // The simulation host finalizes an observed order with no following bar.
+                account.event(Step::EntryEndOfWindow);
+            }
             result.days = Some(observed_data_days(&self.days, self.terms.initial_cash, self.scored_bars)?);
             result.observations = self.account.take().map(|account| account.finish(self.scored_bars)).transpose()?;
         }
@@ -649,7 +759,7 @@ impl<'a> Ledger<'a> {
     ) -> Result<()> {
         let lot = self.lot.take().ok_or_else(|| invalid("single-clock settlement has no lot"))?;
         if time <= lot.entry {
-            return Err(invalid("single-clock settlement must follow entry"));
+            return Err(invalid("Historical position exit must be later than its entry."));
         }
         let price = raw - lot.side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
         let gross = (price - lot.entry_price) * lot.quantity * lot.side.direction() * POINT_VALUE;
@@ -659,6 +769,7 @@ impl<'a> Ledger<'a> {
         if let Some(execution) = &mut self.execution {
             execution.entries.push(Entry {
                 time: lot.entry, source: lot.order.source_time, index: lot.index, raw_price: lot.entry_raw,
+                source_occurrence: lot.order.source_occurrence,
                 price: lot.entry_price, side: lot.side, initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
             });
             execution.exits.push(Exit {

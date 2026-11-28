@@ -202,7 +202,10 @@ pub(super) fn build(
                 };
                 HORIZONS.map(|offset| display.sampled.get(index + offset).map(|bar| bar.close))
             } else {
-                display.closes[&trade.fill.index]
+                let Some(&closes) = display.closes.get(&trade.fill.index) else {
+                    continue;
+                };
+                closes
             };
             let horizons: Vec<_> = HORIZONS.into_iter().zip(closes).map(|(horizon, close)| {
                 let pnl = close.map(|close| trade.fill.side.direction() * (close - trade.fill.price));

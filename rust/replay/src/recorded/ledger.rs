@@ -154,6 +154,7 @@ pub(super) struct Ledger<'a, W> {
 pub(super) struct Entry {
     pub(super) time: i64,
     pub(super) source: i64,
+    pub(super) source_occurrence: usize,
     pub(super) index: usize,
     pub(super) raw_price: f64,
     pub(super) price: f64,
@@ -294,6 +295,7 @@ impl<'a, W: Write> Ledger<'a, W> {
             self.execution.entries.push(Entry {
                 time,
                 source,
+                source_occurrence: 0,
                 side,
                 index: self.execution.bars,
                 raw_price: bar.open,
@@ -340,7 +342,9 @@ impl<'a, W: Write> Ledger<'a, W> {
             if let Some((account, position)) = self.account.as_mut().zip(self.position.as_ref()) {
                 account.event(Step::Blocked {
                     time,
+                    occurrence: 0,
                     blocker: position.account_key.clone(),
+                    after_close_fill: false,
                 });
             }
             json_line(
@@ -379,7 +383,7 @@ impl<'a, W: Write> Ledger<'a, W> {
         }
         if let Some((side, reference)) = signal.filter(|_| was_flat) {
             if let Some(account) = &mut self.account {
-                account.event(Step::Admission { time });
+                account.event(Step::Admission { time, occurrence: 0 });
             }
             json_line(
                 self.out,

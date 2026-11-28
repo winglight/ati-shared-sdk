@@ -154,6 +154,7 @@ async def verify(args):
             packet["request"]["execution"]["initialCash"] = args.initial_cash
             packet["request"]["execution"]["slippageModel"]["ticks"] = args.slippage_ticks
             packet["request"]["execution"]["defaultQuantity"] = args.quantity
+            packet["request"]["execution"]["fillModel"] = {"type": args.fill_model} if kind == "backtest" else args.fill_model
             packet["request"]["execution"]["feeProfileId"] = args.fee_profile if args.commission_model is None else None
             if args.commission_model is not None:
                 packet["request"]["execution"]["commissionModel"] = args.commission_model
@@ -242,6 +243,7 @@ def main():
     parser.add_argument("--commission-per-contract", type=float)
     parser.add_argument("--commission-multiplier", type=float, default=1)
     parser.add_argument("--max-holding-bars", type=int)
+    parser.add_argument("--fill-model", choices=("next_bar_open", "bar_close"), default="next_bar_open")
     parser.add_argument("--simulation-workflow-exits", action="store_true", help="Explicitly select the workflow exit engine in simulation")
     parser.add_argument("--backtest-monte-carlo", action="store_true", help="Compare the existing post-run analysis on each replay's persisted output")
     parser.add_argument("--max-notional", type=float)

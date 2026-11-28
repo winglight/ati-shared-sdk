@@ -75,8 +75,10 @@ pub(super) struct Source {
     pub(super) risk_decisions: Vec<Value>,
 }
 
+pub(super) type Sources = BTreeMap<(i64, usize), Source>;
+
 pub(super) struct SingleClockReport {
-    pub(super) sources: BTreeMap<i64, Source>,
+    pub(super) sources: Sources,
     pub(super) trades: Vec<Value>,
     pub(super) trace: Value,
     pub(super) signals: SignalSummary,
@@ -209,7 +211,7 @@ fn signal(decision: Decision, timestamp: String) -> Value {
         "referenceLevels":{"structureExtreme":decision.structure_extreme}})
 }
 
-fn sources(input: &ReportInput, decisions: &[Decision], simulation: bool) -> BTreeMap<i64, Source> {
+fn sources(input: &ReportInput, decisions: &[Decision], simulation: bool) -> Sources {
     decisions.iter().copied().map(|d| {
         let index = input.facts.execution.signals[&d.time];
         let raw = signal(d, utc_clock(d.time));
@@ -223,14 +225,14 @@ fn sources(input: &ReportInput, decisions: &[Decision], simulation: bool) -> BTr
             spaced_digest(&json!({"runId":input.spec.run_id,"signal":identity}))
         };
         let order_id = digest(&json!({"kind":"entry","signal":identity,"barIndex":index,"timestamp":utc_z(d.time)}));
-        (d.time, Source { key, signal: raw, index, order_id: format!("pending-entry-{}", &order_id[..16]),
+        ((d.time, 0), Source { key, signal: raw, index, order_id: format!("pending-entry-{}", &order_id[..16]),
             risk_decisions: Vec::new() })
     }).collect()
 }
 
 fn trades<'a>(
     input: &'a ReportInput,
-    sources: &'a BTreeMap<i64, Source>,
+    sources: &'a Sources,
     simulation: bool,
 ) -> Result<Vec<Trade<'a>>> {
     let entries: BTreeMap<_, _> = input
@@ -249,7 +251,7 @@ fn trades<'a>(
         if !consumed.insert(exit.entry_time) || exit.time <= fill.time {
             return Err(invalid("invalid or repeated report settlement"));
         }
-        let source = sources.get(&fill.source).ok_or_else(|| invalid("missing report source"))?;
+        let source = sources.get(&(fill.source, fill.source_occurrence)).ok_or_else(|| invalid("missing report source"))?;
         if let ReportReplay::SingleClock(report) = &input.replay {
             let row = report.trades.get(index).ok_or_else(|| invalid("missing native trade detail"))?;
             return Ok(Trade { fill, exit, source, row: row.clone() });

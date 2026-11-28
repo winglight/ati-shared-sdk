@@ -114,9 +114,11 @@ pub(super) enum Step {
     Advance { row: serde_json::Value },
     Fill { time: i64 },
     Settlement { time: i64 },
-    Admission { time: i64 },
-    RiskBlocked { time: i64 },
-    Blocked { time: i64, blocker: String },
+    Admission { time: i64, occurrence: usize },
+    RiskBlocked { time: i64, occurrence: usize },
+    Blocked { time: i64, occurrence: usize, blocker: String, after_close_fill: bool },
+    PendingBlocked { time: i64, occurrence: usize },
+    EntryEndOfWindow,
 }
 
 #[derive(Serialize)]
@@ -182,7 +184,8 @@ impl Account {
         self.sequence += match event {
             Step::Fill { .. } => 2,
             Step::Admission { .. } => 3,
-            Step::Settlement { .. } | Step::Blocked { .. } | Step::RiskBlocked { .. } => 1,
+            Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
+            | Step::RiskBlocked { .. } | Step::EntryEndOfWindow => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));

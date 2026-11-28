@@ -8,7 +8,7 @@ use std::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{ReportInput, SYMBOL, Source, Trade, utc_clock};
+use super::{ReportInput, SYMBOL, Sources, Trade, utc_clock};
 use crate::{Result, invalid, json_line};
 
 const LIMIT: usize = 5000;
@@ -20,7 +20,7 @@ pub(in crate::recorded) fn computation() -> Value {
 pub(super) fn build(
     input: &ReportInput,
     economics: &Path,
-    sources: &BTreeMap<i64, Source>,
+    sources: &Sources,
     trades: &[Trade<'_>],
     output: &Path,
     report_only: bool,
@@ -102,7 +102,7 @@ pub(super) fn build(
                 let source_at =
                     signal_epoch.ok_or_else(|| invalid("missing trace source clock"))?;
                 let source = sources
-                    .get(&source_at)
+                    .get(&(source_at, 0))
                     .ok_or_else(|| invalid("unbound trace source"))?;
                 key = &source.key;
                 facts = match kind {

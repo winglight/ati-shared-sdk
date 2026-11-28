@@ -120,9 +120,15 @@ Use the cloud fixture `tests/strategy_studio_service/fixtures/mnq_opening_range_
 This workflow reads the independent `5m.arrow` stream. The state machine
 uses the bar's New York label time. The default fixture uses one MNQ contract,
 IBKR fees, one tick of slippage and next-observed-open market orders. Both
-task modes use the manifest's scoring start. The lifecycle supports long,
-short and mixed-direction signals when entries occur on separate bars and
-there is no open position at the entry decision.
+task modes use the manifest's scoring start. The lifecycle evaluates entry
+candidates in workflow order. A pending entry blocks later candidates on
+the same bar. Signals observed during a held position can drive a reverse
+exit without creating a new entry on that bar. Simulation records submitted
+entries without a following bar as `END_OF_WINDOW`.
+
+The single-clock graph accepts an indicator pack feeding the decision node
+directly or through a chain of state-machine nodes. The verified indicator
+pack kernels include ATR, EMA, RSI, SMA and the three MACD outputs.
 
 Run these commands from the Rust crate with the Studio Python runtime on
 `PYTHONPATH`. Set `MODE` to `backtest` or `simulation`. Use a fresh reference
@@ -205,10 +211,15 @@ whole futures contracts, `--slippage-ticks` for nonnegative fixed ticks,
 `--commission-model` exercises model-only IBKR, fixed-rate or no-fee tasks.
 Use `--max-holding-bars` for the task-level exit rule and
 `--simulation-workflow-exits` to select it through Simulation's explicit
-workflow exit configuration. Use `--max-notional` to exercise rejected
-entries and `--acceptance` to compare historical simulation thresholds.
-An opening-range workflow with narrowed trading windows can exercise
-verified time-window rejections and their retained account evidence.
+workflow exit configuration. The workflow can also use a fixed-point or
+percentage stop and a holding limit defined in bars or seconds. Use
+`--fill-model bar_close` to compare market fills at the observed close,
+`--max-notional` to exercise rejected entries, and `--acceptance` to compare
+historical simulation thresholds.
+Narrowed trading windows exercise time-window rejections. Repeated daily
+entries with `maxTradesPerDay` set to one verify that the next candidate is
+blocked using the confirmed fill count. The simulation report connects the
+risk check to the journal prefix used to count those fills.
 
 Use `--backtest-monte-carlo` to compare the existing Studio post-run
 Monte Carlo analysis using each lane's persisted run summary, curves and
