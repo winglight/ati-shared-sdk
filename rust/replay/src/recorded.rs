@@ -105,6 +105,8 @@ struct ReportSpec {
     slippage_ticks: f64,
     quantity: f64,
     round_trip_fee: f64,
+    point_value: f64,
+    tick_size: f64,
     request: Option<Value>,
     request_identity: Option<Value>,
     backtest_metadata: Option<Value>,
@@ -112,6 +114,12 @@ struct ReportSpec {
     trace_limit: usize,
     manifest_digest: String,
     workflow: serde_json::Value,
+}
+
+impl ReportSpec {
+    fn symbol(&self) -> &str {
+        self.request.as_ref().and_then(|request| request["symbols"][0].as_str()).unwrap_or("MNQ")
+    }
 }
 
 struct ReportInput {
@@ -559,6 +567,7 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
         ReportSpec {
             start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
             quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0,
+            point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: None, request_identity: None, backtest_metadata: None, record_account: true,
             trace_limit: studio::trace::DEFAULT_LIMIT,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),

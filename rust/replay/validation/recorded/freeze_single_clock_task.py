@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from ati_shared_sdk.common.historical_runtime.event_trace import NativeExecutionTrace
+from ati_shared_sdk.common.pricing_defaults import resolve_min_price_increment
 from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
 from strategy_studio_service.backtest_runner import StudioBacktestRunner
 from strategy_studio_service.backtest_schemas import StudioBacktestRunCreateRequest
@@ -28,18 +29,20 @@ def packet_for(fixture, workflow, bars, mode):
     end = bars[-1]["timestamp"].isoformat()
     run_id = f"local-orb-{mode}"
     timeframe = bars[0]["timeframe"]
+    symbol = bars[0]["symbol"]
+    tick_size = resolve_min_price_increment(symbol, sec_type="FUT")
     execution = {
         "defaultQuantity": 1,
         "initialCash": 100000,
         "feeProfileId": "fee_profile.ibkr_default.v2",
         "commissionModel": "ibkr",
-        "slippageModel": {"type": "fixed_ticks", "ticks": 1, "tickSize": 0.25},
+        "slippageModel": {"type": "fixed_ticks", "ticks": 1, "tickSize": tick_size},
         "flattenAtEnd": True,
         "fillModel": {"type": "next_bar_open"} if mode == "backtest" else "next_bar_open",
     }
     request = {
         "workflowId": workflow["workflowId"], "workflowSnapshot": workflow,
-        "symbols": ["MNQ"], "timeframe": timeframe, "timeframes": [timeframe],
+        "symbols": [symbol], "timeframe": timeframe, "timeframes": [timeframe],
         "startTime": start, "endTime": end, "execution": execution,
     }
     summary = {

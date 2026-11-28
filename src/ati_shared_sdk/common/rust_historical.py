@@ -191,6 +191,9 @@ def _encode_plan(
         "backtestMetadata": backtest_metadata,
     }
     timeframe = request.get("timeframe")
+    instrument = _freeze_futures_execution(kind, request)
+    if instrument is not None:
+        payload["instrument"] = instrument
     if timeframe in _FRAME_WIDTHS and (
         kind == "simulation" or (request.get("risk") or {}).get("enabled") is True
     ):
@@ -198,6 +201,54 @@ def _encode_plan(
 
         payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
     return _pack_plan(payload)
+
+
+def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str, Any] | None:
+    from .execution_templates import FeeFill, calculate_fill_fees, resolve_fee_profile
+    from .pricing_defaults import resolve_index_future_point_value, resolve_min_price_increment
+
+    symbols = request.get("symbols")
+    if not isinstance(symbols, (list, tuple)) or len(symbols) != 1:
+        return None
+    symbol = symbols[0]
+    # The recorded MNQ contract keeps its legacy economics for archived plans.
+    if symbol == "MNQ":
+        return None
+    point = resolve_index_future_point_value(symbol)
+    tick = resolve_min_price_increment(symbol, sec_type="FUT")
+    if point is None or tick is None:
+        return None
+    execution = request.get("execution") or {}
+    quantity = execution.get("defaultQuantity")
+    if not isinstance(quantity, (int, float)) or isinstance(quantity, bool) or not math.isfinite(quantity) or quantity <= 0:
+        raise ValueError("RUST_STUDIO_FUTURES_QUANTITY_INVALID")
+    override = execution.get("commissionPerContract")
+    profile_id = execution.get("feeProfileId")
+    if override is not None:
+        if not isinstance(override, (int, float)) or not math.isfinite(override):
+            raise ValueError("RUST_STUDIO_COMMISSION_INVALID")
+        fee = quantity * max(override, 0)
+    elif profile_id:
+        profile = resolve_fee_profile(profile_id)
+        components = [component for component in profile.components if not component.asset_classes or "FUT" in component.asset_classes]
+        if any(component.type not in {"product_round_turn", "per_contract_per_side", "monthly_fixed_cost", "profit_split"}
+               for component in components):
+            raise ValueError("RUST_STUDIO_FEE_PROFILE_UNSUPPORTED")
+        fee = float(calculate_fill_fees(
+            profile, FeeFill(product=symbol, assetClass="FUT", side="buy", quantity=quantity, price=1)).total)
+    else:
+        model = str(execution.get("commissionModel") or "none").strip().lower()
+        if kind == "simulation" and model in {"ibkr_default", "ibkr", "interactive_brokers"}:
+            legacy_product = "".join(character for character in symbol.upper() if character.isalpha())
+            fee = quantity * (0.62 if legacy_product in {"MES", "MNQ", "MYM", "M2K"} else 0.85)
+        else:
+            from types import SimpleNamespace
+            from .historical_runtime.economics import HistoricalEconomicsMixin
+
+            _, rate = HistoricalEconomicsMixin._commission_rate(
+                SimpleNamespace(commission_per_contract=None, commission_model=model), symbol)
+            fee = quantity * rate
+    return {"symbol": symbol, "pointValue": point, "tickSize": tick, "feePerFill": fee}
 
 
 async def check_historical_studio(

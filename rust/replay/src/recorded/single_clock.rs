@@ -426,6 +426,8 @@ pub(super) struct Execution {
     slippage_ticks: f64,
     quantity: f64,
     round_trip_fee: f64,
+    point_value: f64,
+    tick_size: f64,
     max_holding_bars: u64,
     fill: FillModel,
 }
@@ -434,6 +436,7 @@ impl Default for Execution {
     fn default() -> Self {
         Self {
             initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0,
+            point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, max_holding_bars: 0, fill: FillModel::NextOpen,
         }
     }
@@ -615,8 +618,7 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
     if feedback {
         rules.check_feedback_identity()?;
     }
-    let lifecycle = symbol == "MNQ"
-        && workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
+    let lifecycle = workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
             specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
         });
@@ -647,7 +649,7 @@ fn execute(
         .ok_or_else(|| invalid("independent recorded timeframe is missing"))?;
     let width = program.width;
     let (score_start, input_end) = report.map_or(Ok((manifest.score_start, fingerprint.end_exclusive - width)), |(plan, _, _)| {
-        plan.check_timeframe(program.timeframe)?;
+        plan.check_source(program.source())?;
         plan.window(&manifest, &workflow)
     })?;
     let bars = read(&fixture.join(format!("{}.arrow", program.timeframe)), fingerprint, width, input_end + width)?;
@@ -836,7 +838,7 @@ impl<'workflow> Program<'workflow> {
         risk_enabled: bool,
     ) -> Result<lifecycle::Ledger<'a>> {
         if !self.lifecycle {
-            return Err(invalid("single-clock lifecycle requires an MNQ workflow"));
+            return Err(invalid("single-clock lifecycle requires the native strategy exit and risk contracts"));
         }
         let run_id = match task {
             SignalTraceTask::Backtest { run_id } => Some(run_id),

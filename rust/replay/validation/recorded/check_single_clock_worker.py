@@ -100,7 +100,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     payload = packet["request"] | {"marketDataSnapshotLocator": locator}
     request = studio.KIND_REQUESTS[kind].model_validate(payload)
     run_id = packet["runId"]
-    held = packet["summary"] | {"symbols": ["MNQ"], "startTime": request.start_time, "endTime": request.end_time}
+    held = packet["summary"] | {"symbols": request.symbols, "startTime": request.start_time, "endTime": request.end_time}
     evidence_root = None if args.report_only else args.output
     adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root) if implementation == "rust" else None
     if adapter:
@@ -163,7 +163,7 @@ async def frozen_worker(frozen, output, implementation, binary, socket):
                                    market, task["packet"], task["locator"], readback=False)
         receipt = {"executeAndWriteSeconds": elapsed}
         if implementation == "rust":
-            receipt.update(transport_receipt(market, task.get("sources", [["MNQ", task["timeframe"]]])))
+            receipt.update(transport_receipt(market, task["sources"]))
         (output / "worker-receipt.json").write_text(json.dumps(receipt))
 
 
@@ -265,7 +265,8 @@ async def verify(args):
                                 for node in workflow["nodes"] if node["type"] == "source.market_bars"))
     timeframe = workflow["executionProfile"]["timeframe"]
     frames = list(dict.fromkeys([timeframe, *(frame for _, frame in sources)]))
-    bars = read_bars(args.fixture, "MNQ", timeframe)
+    primary_symbol = workflow["executionProfile"]["symbol"]
+    bars = read_bars(args.fixture, primary_symbol, timeframe)
     if args.scored_bars is not None:
         score_start = datetime.fromtimestamp(manifest["scoreStart"], UTC)
         warmup = sum(bar["timestamp"] < score_start for bar in bars)
@@ -273,7 +274,7 @@ async def verify(args):
     measurements = {}
     async with Redis(unix_socket_path=str(args.redis_socket)) as redis:
         end_exclusive = int(bars[-1]["end"].timestamp())
-        fixtures = {"MNQ": args.fixture}
+        fixtures = {primary_symbol: args.fixture}
         for item in args.extra_fixture:
             symbol, separator, directory = item.partition("=")
             if not separator or symbol in fixtures:

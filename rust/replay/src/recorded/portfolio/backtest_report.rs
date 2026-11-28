@@ -194,10 +194,19 @@ pub(super) fn build(
             "dailyPnl":daily_pnl,"dataDayEquity":daily_equity},
         "chart":{"bars":primary_chart,"markers":primary_markers,"primarySymbol":primary_symbol,"symbols":ledger["symbols"],
             "barsBySymbol":chart_bars,"markersBySymbol":markers},
-        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"notes":envelope.fomc_omission_note.iter().collect::<Vec<_>>(),
+        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"logs":[],"runtimeParityShadow":null,
+        "notes":envelope.fomc_omission_note.iter().collect::<Vec<_>>(),
         "executionTrace":projection["executionTrace"],"dataDayEquityContract":projection["dataDayEquityContract"],
         "generatedAt":Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true)});
     report.as_object_mut().expect("Studio report object").extend(envelope.historical_model.clone());
+    for row in report["tradeList"].as_array_mut().expect("Studio trade list") {
+        for field in ["mae","mfe","eeRuleId","riskTrigger","initialStopRisk"] {
+            row[field] = Value::Null;
+        }
+        for field in ["entryTime","exitTime"] {
+            row[field] = json!(row[field].as_str().expect("trade clock").replace("+00:00","Z"));
+        }
+    }
     projection["backtestReport"] = report;
     projection["lastPrimaryBarTime"] = json!(utc_clock(primary.bars.last().expect("primary bars").start));
     Ok(projection)

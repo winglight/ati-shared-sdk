@@ -28,6 +28,17 @@ pub(super) struct Envelope {
     risk_enabled: bool,
     generated_at: Option<String>,
     inline_stress: Option<InlineStress>,
+    signal_target: Option<Comparison>,
+    order_reference: Option<Comparison>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+struct Comparison {
+    value: f64,
+    source: String,
+    comparable: bool,
+    compatibility: String,
 }
 
 #[derive(Deserialize)]
@@ -293,23 +304,46 @@ pub(super) fn build(envelope: &Envelope, plan: &Plan, markets: &[Market<'_>], le
     let annual_signals = n as f64*365.25/days.max(1.0);
     let buys = sides.iter().filter(|&&side| side=="BUY").count();
     let sources = if n == 0 {json!({})} else {json!({"shared_account_workflow":n})};
-    let signal = json!({"signalCount":n,"replaySources":sources,"windowDays":round(days.max(1.0),2),"calendarDaysPerYear":365.25,
+    let mut signal = json!({"signalCount":n,"replaySources":sources,"windowDays":round(days.max(1.0),2),"calendarDaysPerYear":365.25,
         "tradingDaysPerYear":250.0,"annualizedSignals":round(annual_signals,4),"avgSignalsPerDay":round(annual_signals/250.0,4),
         "targetSignalsPerDay":null,"targetSignalsSource":"not_configured","targetSignalsComparable":true,"targetSignalsCompatibility":"comparable",
         "optimizationObjective":envelope.template["optimizationObjective"],"primaryObjective":envelope.template["primaryObjective"],
         "signalTargetDeviationRatio":null,"excessSignalRatio":null,"signalShortfallRatio":null,"directionAlternationRate":flip,
         "directionRepeatRate":repeat,"trendFlipRate":flip,"sameDirectionRepeatRate":repeat,"directionSequencePolicy":"raw_signal_sequence",
         "trendStabilityAssessment":"direction_sequence_diagnostic","buySignals":buys,"sellSignals":sides.len()-buys});
+    if let Some(target) = &envelope.signal_target {
+        signal["targetSignalsPerDay"] = json!(target.value);
+        signal["targetSignalsSource"] = json!(target.source);
+        signal["targetSignalsComparable"] = json!(target.comparable);
+        signal["targetSignalsCompatibility"] = json!(target.compatibility);
+        if target.comparable && target.value > 0.0 {
+            let avg = annual_signals / 250.0;
+            signal["signalTargetDeviationRatio"] = json!(round((avg-target.value).abs()/target.value,4));
+            signal["excessSignalRatio"] = json!(round((avg/target.value-1.0).max(0.0),4));
+            signal["signalShortfallRatio"] = json!(round((1.0-avg/target.value).max(0.0),4));
+        }
+    }
     let order_count = book.orders.len();
     let evaluated = n-sides.len()+order_count+book.blocked;
     let risk = json!({"riskEvents":evaluated,"evaluatedEvents":evaluated,"allowed":evaluated-book.blocked,"degraded":0,
         "blocked":book.blocked,"coverage":if evaluated>0 {1.0}else{0.0}});
     let annual_orders = order_count as f64/days*365.25;
-    let order = json!({"orderEvents":order_count,"windowDays":round(days,2),"annualizedOrders":round(annual_orders,4),
+    let mut order = json!({"orderEvents":order_count,"windowDays":round(days,2),"annualizedOrders":round(annual_orders,4),
         "avgOrdersPerDay":round(annual_orders/250.0,4),"simulatedOrderEvents":order_count,"rejectedOrderEvents":0,
         "assetSimulationTimeouts":0,"avgExpectedSlippage":0.0,"avgFillProbability":0.0,"avgPLoss":0.0,
         "historicalFilledOrders":book.fills.len(),"referenceOrdersPerDay":null,"referenceOrdersSource":"not_configured",
         "referenceComparable":true,"referenceCompatibility":"comparable"});
+    let mut order_gap = None;
+    let mut order_gap_ratio = None;
+    if let Some(reference) = &envelope.order_reference {
+        order["referenceOrdersPerDay"] = json!(reference.value);
+        order["referenceOrdersSource"] = json!(reference.source);
+        order["referenceComparable"] = json!(reference.comparable);
+        order["referenceCompatibility"] = json!(reference.compatibility);
+        let gap = round(amount(&order,"avgOrdersPerDay")-reference.value,4);
+        order_gap = Some(gap);
+        order_gap_ratio = (reference.value>0.0).then(||round(gap/reference.value,4));
+    }
     let mut execution = envelope.execution.clone();
     execution["accountMode"] = json!("shared_account");
     execution["filledEntriesByUtcDate"] = ledger["filledEntriesByUtcDate"].clone();
@@ -317,14 +351,30 @@ pub(super) fn build(envelope: &Envelope, plan: &Plan, markets: &[Market<'_>], le
         execution["accountRisk"] = super::studio_projection::account_risk(account, events);
     }
     let mut result = evidence(plan, &book, &trades, ledger, &execution, &trade);
-    let diagnostic = if n==0 {"watch"} else if flip>=1.0 {"not_ready"} else if flip>=0.35 {"watch"} else {"ready"};
-    let raw_confidence = 0.86 - flip*0.16;
+    let mut components = Vec::new();
+    let mut pressure = 0.0;
+    for (comparison, average, key, left, right) in [
+        (&envelope.signal_target,amount(&signal,"avgSignalsPerDay"),"signal_target_deviation_pressure","avgSignalsPerDay","target"),
+        (&envelope.order_reference,amount(&order,"avgOrdersPerDay"),"order_frequency_pressure","avgOrdersPerDay","backtestOrdersPerDay"),
+    ] {
+        if let Some(target) = comparison.as_ref().filter(|target| target.comparable && target.value>0.0) {
+            let deviation = (average-target.value).abs()/target.value;
+            pressure += deviation;
+            components.push(json!({"key":key,"value":round(deviation,4),
+                "reason":format!("{left} {} versus {right} {}",json!(round(average,4)),json!(round(target.value,4)))}));
+        }
+    }
+    pressure += flip;
+    components.extend([
+        json!({"key":"direction_alternation_pressure","value":round(flip,4),"reason":"direction alternation is counted only for raw signal sequences"}),
+        json!({"key":"execution_slippage_pressure","value":0.0,"reason":"avgExpectedSlippage 0.0 divided by 10.0"}),
+    ]);
+    let diagnostic = if n==0 {"watch"} else if pressure>=1.0 {"not_ready"} else if pressure>=0.35 {"watch"} else {"ready"};
+    let raw_confidence = 0.86 - pressure*0.16;
     let confidence = round(raw_confidence.clamp(0.45,0.92),2).min(if n==0 {0.58} else {0.92});
     let confidence_model = json!({"meaning":"confidence_in_verdict_not_deployment_probability",
-        "formula":"clamp(0.86 - readinessPressure * 0.16, 0.45, 0.92)","readinessPressure":round(flip,4),
-        "rawConfidence":round(raw_confidence,4),"finalConfidence":confidence,"components":[
-            {"key":"direction_alternation_pressure","value":round(flip,4),"reason":"direction alternation is counted only for raw signal sequences"},
-            {"key":"execution_slippage_pressure","value":0.0,"reason":"avgExpectedSlippage 0.0 divided by 10.0"}]});
+        "formula":"clamp(0.86 - readinessPressure * 0.16, 0.45, 0.92)","readinessPressure":round(pressure,4),
+        "rawConfidence":round(raw_confidence,4),"finalConfidence":confidence,"components":components});
     let accepted = accept(&envelope.acceptance,evaluated,book.exits,result["eventReconciliation"]["status"].as_str().expect("reconciliation status"),
         &trade,&order,diagnostic);
     let verdict = if accepted["status"]=="FAIL" {"not_ready"}
@@ -333,7 +383,8 @@ pub(super) fn build(envelope: &Envelope, plan: &Plan, markets: &[Market<'_>], le
     let activity = json!({"signalActivity":take_fields(&signal,&["signalCount","avgSignalsPerDay","targetSignalsPerDay","targetSignalsSource",
         "optimizationObjective","primaryObjective"]),
         "orderActivity":decorate(&take_fields(&order,&["orderEvents","avgOrdersPerDay","annualizedOrders","referenceOrdersPerDay",
-            "referenceOrdersSource","referenceComparable","referenceCompatibility"]),json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
+            "referenceOrdersSource","referenceComparable","referenceCompatibility"]),
+            json!({"ordersPerDayDelta":order_gap,"ordersPerDayDeltaRatio":order_gap_ratio})),
         "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
             json!({"avgClosedTradesPerDay":round(amount(&trade,"tradesPerYear")/250.0,4)})),"candidateComparisons":[]});
     let observed_equity = projection["curves"]["dataDayEquity"].as_array().expect("observed data days");

@@ -4,11 +4,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    PRICE_VERSION, ReportInput, ReportReplay, SYMBOL, Trade, decorate,
+    PRICE_VERSION, ReportInput, ReportReplay, Trade, decorate,
     metrics::{DAY_BASIS, DAY_VERSION, Data, MARKET_ZONE, mean, moments},
     trace, utc_clock,
 };
-use crate::{Result, plan::POINT_VALUE};
+use crate::Result;
 
 #[derive(Serialize)]
 pub(super) struct Report {
@@ -43,7 +43,7 @@ struct Chart {
 #[derive(Serialize)]
 struct ChartBar {
     timestamp: String,
-    symbol: &'static str,
+    symbol: String,
     open: f64,
     high: f64,
     low: f64,
@@ -184,7 +184,7 @@ pub(super) fn build(
             let closed = bar.source_flags & CLOSED != 0;
             chart.push(ChartBar {
                 time: (!local_single_clock).then(|| stamp.clone()),
-                timestamp: stamp, symbol: SYMBOL, open: bar.open, high: bar.high, low: bar.low,
+                timestamp: stamp, symbol: input.spec.symbol().to_owned(), open: bar.open, high: bar.high, low: bar.low,
                 close: bar.close, volume: bar.volume,
                 timeframe: local_single_clock.then(|| request["timeframe"].as_str().expect("validated timeframe").to_owned()),
                 end: (bar.source_flags & EXPLICIT_END != 0).then(|| utc_z(bar.end)),
@@ -193,7 +193,7 @@ pub(super) fn build(
                 closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
             });
             buy_and_hold.push(Point { time: utc_clock(bar.start),
-                value: input.spec.initial_cash + (bar.close - initial.close) * quantity * POINT_VALUE });
+                value: input.spec.initial_cash + (bar.close - initial.close) * quantity * input.spec.point_value });
         }
         for trade in trades {
             let closes = if display.virtual_windows {

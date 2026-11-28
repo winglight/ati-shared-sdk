@@ -227,16 +227,32 @@ pub(in crate::recorded) fn conclusions(
         "watch" => "needs monitoring before deployment",
         _ => "not ready for deployment",
     };
+    let target = signal["targetSignalsPerDay"].as_f64().filter(|target| *target > 0.0);
+    let target_text = match target {
+        Some(_) if signal["targetSignalsComparable"] == true => {
+            format!(" versus configured signal target {}", decimal(&signal["targetSignalsPerDay"]))
+        }
+        Some(_) => format!("; reference {} is informational only because {}", decimal(&signal["targetSignalsPerDay"]),
+            signal["targetSignalsCompatibility"].as_str().unwrap_or_default()),
+        None => "; no explicit signal-frequency target is configured".to_owned(),
+    };
+    let reference = orders["referenceOrdersPerDay"].as_f64().filter(|value| *value > 0.0);
+    let order_reference_text = if reference.is_some() {
+        format!(" versus backtest order reference {} orders/day", decimal(&orders["referenceOrdersPerDay"]))
+    } else {
+        " with no matched backtest order reference".to_owned()
+    };
     let summary = json!([
         format!(
-            "Deployment-readiness verdict is {label}; the replay emitted {} actual signal event(s), averaging {} per day; no explicit signal-frequency target is configured.",
+            "Deployment-readiness verdict is {label}; the replay emitted {} actual signal event(s), averaging {} per day{target_text}.",
             signal["signalCount"],
             decimal(&signal["avgSignalsPerDay"])
         ),
         format!(
-            "Order simulation produced {} order candidate(s): {} simulated and 0 rejected, averaging {} candidates/day with no matched backtest order reference.",
+            "Order simulation produced {} order candidate(s): {} simulated and {} rejected, averaging {} candidates/day{order_reference_text}.",
             orders["orderEvents"],
             orders["simulatedOrderEvents"],
+            orders["rejectedOrderEvents"],
             decimal(&orders["avgOrdersPerDay"])
         ),
         format!(
@@ -248,6 +264,35 @@ pub(in crate::recorded) fn conclusions(
         "No parameter candidates were configured, so unselected parameter suggestions are next experiments rather than verified conclusions."
     ]);
     let mut recommendations = Vec::new();
+    let priority = if verdict == "not_ready" {"high"} else {"medium"};
+    let more_trades = signal["optimizationObjective"] == "increase_trade_count";
+    if let Some((avg, reference)) = orders["avgOrdersPerDay"].as_f64().zip(reference) {
+        let ratio = avg / reference;
+        let avg = json!(round(avg,4));
+        let reference = json!(round(reference,4));
+        if (more_trades && ratio < 0.95) || ratio > 1.25 {
+            let change = if ratio > 1.25 {
+                "Reduce executable order frequency only through candidates that preserve closed-trade quality."
+            } else {
+                "Increase executable order frequency only through replay-verified signal, Risk, EE, or Order candidates."
+            };
+            recommendations.push(json!({"scope":"strategy.orderActivity","priority":priority,"change":change,
+                "reason":format!("Simulation produced {avg} orders/day versus backtest reference {reference} orders/day. No parameter candidates were verified in this run."),
+                "recommendationType":"verified_or_next_experiment"}));
+        } else if ratio < 0.75 {
+            recommendations.push(json!({"scope":"simulation.riskExitOrderFlow","priority":priority,
+                "change":"Inspect Risk, flat-position gating, and EE state handling before treating low simulated PnL as a strategy conclusion.",
+                "reason":format!("Simulation produced only {avg} orders/day versus backtest reference {reference} orders/day."),
+                "recommendationType":"diagnostic_required"}));
+        }
+    }
+    if signal["targetSignalsComparable"] == true && signal["excessSignalRatio"].as_f64().is_some_and(|ratio| ratio > 0.25) {
+        recommendations.push(json!({"scope":"strategy.signalPolicy","priority":priority,
+            "change":"Reduce signal frequency, but do not directly apply unbalanced strict-score candidates without additional sweep points.",
+            "reason":format!("Baseline replay produced {} signals/day versus target {}. No parameter candidates were verified in this run.",
+                decimal(&signal["avgSignalsPerDay"]),decimal(&signal["targetSignalsPerDay"])),
+            "recommendationType":"next_experiment_recommendation"}));
+    }
     if signal["directionAlternationRate"].as_f64().unwrap_or(0.0) >= 0.28 {
         recommendations.push(json!({"scope":"strategy.trendFilter","priority":"high",
             "change":"Test ADX threshold, minBarsConfirm, slopeLookback, and multi-timeframe confirmation candidates.",

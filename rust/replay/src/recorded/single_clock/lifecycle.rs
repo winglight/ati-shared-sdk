@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Result, invalid,
-    plan::{POINT_VALUE, TICK_SIZE},
 };
 
 use super::{Execution, FillModel, decision::Signal};
@@ -227,6 +226,7 @@ struct EntryOrder {
     source_key: String,
     id: String,
     side: Side,
+    symbol: String,
     feedback_reference: Option<String>,
     next_open: Option<NextOpen>,
 }
@@ -316,7 +316,8 @@ impl<'a> SourceSignal<'a> {
         let digest = format!("{:x}", Sha256::digest(payload.to_string()));
         Ok(EntryOrder {
             source_time, source_occurrence, source_key: self.key,
-            id: format!("pending-entry-{}", &digest[..16]), side, feedback_reference, next_open: self.next_open,
+            id: format!("pending-entry-{}", &digest[..16]), side, symbol: self.symbol.to_owned(),
+            feedback_reference, next_open: self.next_open,
         })
     }
 }
@@ -374,12 +375,13 @@ struct Lot {
 }
 
 impl Lot {
-    fn observation(&self) -> PositionObservation<'_> {
-        PositionObservation { side: self.side, entry_price: self.entry_price, quantity: self.quantity, source_key: &self.order.source_key }
+    fn observation(&self, point_value: f64) -> PositionObservation<'_> {
+        PositionObservation { side: self.side, entry_price: self.entry_price, quantity: self.quantity, point_value,
+            source_key: &self.order.source_key }
     }
 
-    fn mark(&self, cash: f64, price: f64) -> f64 {
-        cash + (price - self.entry_price) * self.quantity * self.side.direction() * POINT_VALUE
+    fn mark(&self, cash: f64, price: f64, point_value: f64) -> f64 {
+        cash + (price - self.entry_price) * self.quantity * self.side.direction() * point_value
     }
 
     fn adverse_price(&self, bar: Bar) -> f64 {
@@ -602,7 +604,7 @@ impl<'a> Ledger<'a> {
             (bar.start, bar.open, Some("entry_price_touched"))
         };
         let side = order.side;
-        let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
+        let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
         let initial_risk = self.exit.stop.as_ref().and_then(|(_, stop)| stop.distance(price, atr));
         let stop = initial_risk.map(|risk| on_grid(price - side.direction() * risk, side == Side::Short));
         result.filled = true;
@@ -711,9 +713,10 @@ impl<'a> Ledger<'a> {
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
             let equity = self.lot.as_ref().map_or(self.cash, |lot| {
                 let price = protection.as_ref().map_or(lot.adverse_price(bar), |fill| fill.raw_price);
-                lot.mark(self.cash, price)
+                lot.mark(self.cash, price, self.terms.point_value)
             });
-            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled_on_open, has_entry)?;
+            account.observe(clock, self.lot.as_ref().map(|lot| lot.observation(self.terms.point_value)),
+                self.cash, equity, filled_on_open, has_entry)?;
         }
         if let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
             for (occurrence, entry) in sources.iter().filter(|source| source.entry_side().is_some()).enumerate() {
@@ -848,8 +851,11 @@ impl<'a> Ledger<'a> {
         }
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
             let filled_at_close = at_close && result.filled;
-            let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, if filled_at_close { bar.close } else { lot.adverse_price(bar) }));
-            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled_at_close, false)?;
+            let equity = self.lot.as_ref().map_or(self.cash, |lot| {
+                lot.mark(self.cash, if filled_at_close { bar.close } else { lot.adverse_price(bar) }, self.terms.point_value)
+            });
+            account.observe(clock, self.lot.as_ref().map(|lot| lot.observation(self.terms.point_value)),
+                self.cash, equity, filled_at_close, false)?;
         }
         if last && self.pending_exit.as_ref().and_then(|(_, _, next_open)| *next_open).is_some_and(|next| next.exact) {
             return Err(invalid("exact_next_bar_open_exit_unavailable"));
@@ -857,7 +863,7 @@ impl<'a> Ledger<'a> {
         if last && self.lot.is_some() {
             self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
         }
-        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close));
+        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
         let day = self.days.entry(market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;
@@ -886,8 +892,8 @@ impl<'a> Ledger<'a> {
         if time <= lot.entry {
             return Err(invalid("Historical position exit must be later than its entry."));
         }
-        let price = raw - lot.side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
-        let gross = (price - lot.entry_price) * lot.quantity * lot.side.direction() * POINT_VALUE;
+        let price = raw - lot.side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
+        let gross = (price - lot.entry_price) * lot.quantity * lot.side.direction() * self.terms.point_value;
         let fee = self.terms.round_trip_fee;
         let net = gross - fee;
         self.cash += net;
@@ -910,6 +916,7 @@ impl<'a> Ledger<'a> {
         let mut trade = trade_row(TradeExecution {
             index: self.closed_trades, side: lot.side, entry_time: lot.entry, exit_time: time,
             quantity: lot.quantity,
+            symbol: &lot.order.symbol, point_value: self.terms.point_value, tick_size: self.terms.tick_size,
             entry_price: lot.entry_price, exit_price: price, raw_entry: lot.entry_raw, raw_exit: raw,
             slippage_ticks: self.terms.slippage_ticks, net, gross, fee, mae: lot.mae, mfe: lot.mfe, reason, rule,
             initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,

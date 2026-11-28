@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ReportInput, ReportReplay, SYMBOL, Sources, Trade, decorate, digest, take_fields, utc_clock,
+    ReportInput, ReportReplay, Sources, Trade, decorate, digest, take_fields, utc_clock,
 };
 use crate::{Result, invalid, recorded::{account::{Step, date}, single_clock::lifecycle::time_window_metrics}};
 
@@ -91,7 +91,7 @@ impl Audit {
         let mut proofs = BTreeMap::new();
         let mut source_stream = Sha256::new();
         for (&(time, _), source) in sources {
-            let identity = json!({"sourceSignalKey":source.key,"timestamp":utc_clock(time),"symbol":SYMBOL,"side":source.signal["action"]});
+            let identity = json!({"sourceSignalKey":source.key,"timestamp":utc_clock(time),"symbol":input.spec.symbol(),"side":source.signal["action"]});
             source_stream.update(source.key.as_bytes());
             require(proofs.insert(source.key.as_str(), json!({"schemaVersion":VERSION,"sourceSignalKey":source.key,
                 "sourceIdentity":identity,"configurationDigest":config_digest,"orderIdentity":null})).is_none(),"duplicate source occurrence")?;
@@ -408,7 +408,7 @@ impl Audit {
                         "settlement failed causal identity or chronology",
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
-                    let gross = price_delta * input.spec.quantity * lot.fill.side.direction() * crate::plan::POINT_VALUE;
+                    let gross = price_delta * input.spec.quantity * lot.fill.side.direction() * input.spec.point_value;
                     require(
                         lot.exit.price > 0.0
                             && lot.exit.gross == gross

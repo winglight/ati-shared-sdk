@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     Result, invalid, json_line,
-    plan::{POINT_VALUE, TICK_SIZE, Task},
+    plan::Task,
 };
 
 const SYMBOL: &str = "MNQ";
@@ -106,7 +106,7 @@ struct Trade<'a> {
 impl Trade<'_> {
     fn position(&self) -> Value {
         json!({"sourceSignalKey":self.source.key,"side":self.fill.side.position(),"quantity":self.row["quantity"],
-               "entryPrice":self.fill.price,"pointValue":POINT_VALUE})
+               "entryPrice":self.fill.price,"pointValue":self.row["pointValue"]})
     }
 }
 
@@ -120,6 +120,9 @@ pub(super) struct TradeExecution<'a> {
     pub(super) index: usize,
     pub(super) side: Side,
     pub(super) quantity: f64,
+    pub(super) symbol: &'a str,
+    pub(super) point_value: f64,
+    pub(super) tick_size: f64,
     pub(super) entry_time: i64,
     pub(super) exit_time: i64,
     pub(super) entry_price: f64,
@@ -141,7 +144,7 @@ pub(super) struct TradeExecution<'a> {
 
 pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
     let mut slippage = json!({
-        "model": "fixed_ticks", "ticksPerFill": trade.slippage_ticks, "tickSize": TICK_SIZE,
+        "model": "fixed_ticks", "ticksPerFill": trade.slippage_ticks, "tickSize": trade.tick_size,
         "entryRawPrice": trade.raw_entry, "entryPriceImpact": (trade.entry_price - trade.raw_entry).abs(),
         "exitRawPrice": trade.raw_exit, "exitPriceImpact": (trade.exit_price - trade.raw_exit).abs(),
         "executionPriceVersion": PRICE_VERSION,
@@ -150,11 +153,11 @@ pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
         slippage = decorate(&slippage, json!({
             "theoreticalTriggerPrice": protection.theoretical_price, "executableOrderPrice": protection.order_price,
             "orderType": if protection.reason == "stop_loss" { "STP" } else { "LMT" },
-            "priceIncrement": TICK_SIZE,
+            "priceIncrement": trade.tick_size,
         }));
     }
     json!({
-        "tradeId": format!("trade_{:04}", trade.index + 1), "symbol": SYMBOL, "side": trade.side.position(),
+        "tradeId": format!("trade_{:04}", trade.index + 1), "symbol": trade.symbol, "side": trade.side.position(),
         "quantity": trade.quantity, "entryTime": utc_z(trade.entry_time), "entryPrice": trade.entry_price,
         "exitTime": utc_z(trade.exit_time), "exitPrice": trade.exit_price,
         "pnl": trade.net, "exitReason": trade.reason, "holdingSeconds": (trade.exit_time - trade.entry_time) as f64,
@@ -163,9 +166,9 @@ pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
             "schemaVersion": "initial-stop-risk.v1", "basis": "CLOSED_LOT_QUANTITY",
             "state": if trade.initial_risk.is_some() { "OBSERVED" } else { "UNKNOWN" },
             "initialStopPrice": trade.initial_stop, "initialRiskPoints": trade.initial_risk,
-            "initialRiskAmount": trade.initial_risk.map(|points| points * trade.quantity * POINT_VALUE),
+            "initialRiskAmount": trade.initial_risk.map(|points| points * trade.quantity * trade.point_value),
         },
-        "pointValue": POINT_VALUE, "grossPnl": trade.gross, "commission": trade.fee,
+        "pointValue": trade.point_value, "grossPnl": trade.gross, "commission": trade.fee,
         "slippageEvidence": slippage, "orderRunnerPlan": null,
     })
 }
@@ -260,6 +263,7 @@ fn trades<'a>(
         let mut row = trade_row(TradeExecution {
             index, side: fill.side, entry_time: fill.time, exit_time: exit.time,
             quantity: input.spec.quantity,
+            symbol: input.spec.symbol(), point_value: input.spec.point_value, tick_size: input.spec.tick_size,
             entry_price: fill.price, exit_price: exit.price, raw_entry: fill.raw_price, raw_exit: exit.raw_price,
             slippage_ticks: input.spec.slippage_ticks, net: exit.net, gross: exit.gross, fee: exit.fee,
             mae: exit.mae, mfe: exit.mfe, reason: exit.reason, rule,

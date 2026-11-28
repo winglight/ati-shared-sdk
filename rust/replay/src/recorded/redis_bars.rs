@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
-use super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END,
+use super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, COLUMNAR_SOURCE, EXPLICIT_END, portfolio,
     historical::{self, BAR_BYTES, MAX_BATCH, MAX_ROWS}, single_clock::timeframe_width};
 
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
@@ -63,17 +63,20 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
         || !(super::studio::trace::DEFAULT_LIMIT..=10_000).contains(&trace_limit) {
         return Err(invalid("invalid frozen Studio Redis job"));
     }
-    let task = serde_json::to_vec(&task)?;
-    let size = u32::try_from(task.len())?;
-    let framed = size.to_le_bytes().into_iter().chain(task.iter().copied()).collect::<Vec<_>>();
-    let order = historical::source_order(Cursor::new(&framed))?;
+    let is_portfolio = task["schema"] == "ati-prepared-shared-account.v1";
+    let packet = serde_json::to_vec(&task)?;
+    let size = u32::try_from(packet.len())?;
+    let framed = size.to_le_bytes().into_iter().chain(packet).collect::<Vec<_>>();
+    let order = if is_portfolio { portfolio::source_order(&task)? } else { historical::source_order(Cursor::new(&framed))? };
     if !order.iter().map(|(symbol, timeframe)| (symbol.as_str(), timeframe.as_str()))
         .eq(sources.iter().map(|source| (source.symbol.as_str(), source.timeframe.as_str()))) {
         return Err(invalid("frozen Redis source order does not match the historical plan"));
     }
     for source in &sources { source.validate()?; }
-    let transport = RedisBars::new(socket, sources, ttl_seconds)?;
-    historical::run_with_trace_limit(output, Cursor::new(framed).chain(transport), trace_limit)
+    let transport = RedisBars::new(socket, sources, ttl_seconds, is_portfolio)?;
+    let source = Cursor::new(framed).chain(transport);
+    if is_portfolio { portfolio::run_studio_stream(output, source) }
+    else { historical::run_with_trace_limit(output, source, trace_limit) }
 }
 
 impl Source {
@@ -100,7 +103,7 @@ impl Source {
         Ok(())
     }
 
-    fn decode(&self, chunk: &Chunk, payload: Vec<u8>) -> Result<Vec<u8>> {
+    fn decode(&self, chunk: &Chunk, payload: Vec<u8>, portfolio: bool) -> Result<Vec<u8>> {
         if format!("{:x}", Sha256::digest(&payload)) != chunk.checksum {
             return Err(invalid("prepared Redis bar payload checksum mismatch"));
         }
@@ -121,6 +124,7 @@ impl Source {
         if CLOCK_FIELDS.iter().any(|field| !projected.iter().any(|name| name == field)) {
             return Err(invalid("incomplete Redis bar-clock projection evidence"));
         }
+        let columnar = if portfolio && schema.fields().len() == 6 { COLUMNAR_SOURCE } else { 0 };
         let width = timeframe_width(&self.timeframe).expect("validated frozen source");
         let mut output = Vec::with_capacity(chunk.rows.min(MAX_BATCH) * BAR_BYTES + 4);
         let mut count = 0;
@@ -148,7 +152,7 @@ impl Source {
                     output.extend_from_slice(&clock.to_le_bytes());
                     for price in columns.prices { output.extend_from_slice(&price.value(index).to_le_bytes()); }
                     output.extend_from_slice(&columns.volume(index).to_le_bytes());
-                    output.push(columns.flags(index, close)?);
+                    output.push(columns.flags(index, close)? | columnar);
                     emitted += 1;
                 }
                 if emitted == 0 { output.truncate(offset); }
@@ -329,12 +333,13 @@ struct RedisBars {
     group_start: usize,
     blobs: VecDeque<Vec<u8>>,
     wire: Cursor<Vec<u8>>,
+    portfolio: bool,
 }
 
 impl RedisBars {
-    fn new(socket: &Path, sources: Vec<Source>, ttl: u64) -> Result<Self> {
+    fn new(socket: &Path, sources: Vec<Source>, ttl: u64, portfolio: bool) -> Result<Self> {
         Ok(Self { client: Redis::connect(socket)?, sources: sources.into(), ttl: ttl.to_string(), cursor: 0,
-            group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()) })
+            group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()), portfolio })
     }
 
     fn next_bytes(&mut self) -> Result<Option<Vec<u8>>> {
@@ -350,7 +355,7 @@ impl RedisBars {
                 self.blobs = self.client.get(&source.chunks[self.cursor..until])?;
             }
             let payload = self.blobs.pop_front().expect("complete Redis MGET group");
-            let bytes = source.decode(&source.chunks[self.cursor], payload)?;
+            let bytes = source.decode(&source.chunks[self.cursor], payload, self.portfolio)?;
             self.cursor += 1;
             if self.blobs.is_empty() {
                 self.client.renew(&source.chunks[self.group_start..self.cursor], &self.ttl)?;

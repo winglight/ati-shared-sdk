@@ -258,6 +258,11 @@ impl Plan {
         }).collect()
     }
 
+    fn source_order(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.sources.iter().map(|source| (source.symbol.as_str(), source.timeframe.as_str()))
+            .chain(self.context_sources.iter().map(|source| (source.symbol.as_str(), source.timeframe.as_str())))
+    }
+
     fn read_files(&self, directory: &Path) -> Result<Vec<Vec<Bar>>> {
         let mut paths = BTreeSet::new();
         self.sources.iter().map(|source| {
@@ -789,10 +794,40 @@ pub fn run(manifest: &Path, output: &Path) -> Result<()> {
     let rules = plan.compile_entry_rules()?;
     let directory = manifest.parent().unwrap_or_else(|| Path::new("."));
     let rows = plan.read_files(directory)?;
-    write_report(&plan, programs, rules, rows, BTreeMap::new(), output)
+    write_json(output, replay(&plan, programs, rules, rows, BTreeMap::new())?)
 }
 
 pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
+    write_json(output, read_stream(source)?)
+}
+
+#[cfg(unix)]
+pub(super) fn source_order(task: &Value) -> Result<Vec<(String, String)>> {
+    let plan: Plan = serde_json::from_value(task.clone())?;
+    plan.validate()?;
+    Ok(plan.source_order().map(|(symbol, frame)| (symbol.to_owned(), frame.to_owned())).collect())
+}
+
+#[cfg(unix)]
+pub(super) fn run_studio_stream(output: &Path, source: impl Read) -> Result<()> {
+    let mut ledger = read_stream(source)?;
+    let projection = &mut ledger["studioProjection"];
+    let report = match projection.get_mut("backtestReport") {
+        Some(report) => report.take(),
+        None => projection["simulationReport"].take(),
+    };
+    if !report.is_object() {
+        return Err(invalid("frozen portfolio task lacks a complete native Studio report"));
+    }
+    fs::create_dir(output)?;
+    write_json(&output.join("studio-report.json"), report)?;
+    if let Some(stress) = projection.get_mut("simulationStress") {
+        write_json(&output.join("simulation-stress.json"), stress.take())?;
+    }
+    Ok(())
+}
+
+fn read_stream(source: impl Read) -> Result<Value> {
     let mut wire = BufReader::new(source);
     let (plan, _) = read_plan::<Plan>(&mut wire)?;
     plan.validate()?;
@@ -801,8 +836,7 @@ pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
     }
     let programs = plan.programs()?;
     let rules = plan.compile_entry_rules()?;
-    let pairs: Vec<_> = plan.sources.iter().map(|source| (&source.symbol, &source.timeframe))
-        .chain(plan.context_sources.iter().map(|source| (&source.symbol, &source.timeframe))).collect();
+    let pairs: Vec<_> = plan.source_order().collect();
     ready(format!("{}\n", json!({"schema":SCHEMA,"sources":pairs})).as_bytes())?;
     let rows = plan.sources.iter().map(|source| {
         let width = source.width();
@@ -817,11 +851,11 @@ pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
     if wire.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    write_report(&plan, programs, rules, rows, contexts, output)
+    replay(&plan, programs, rules, rows, contexts)
 }
 
-fn write_report<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'a>>>, rules: Vec<CompiledRule<'a>>,
-                rows: Vec<Vec<Bar>>, mut contexts: BTreeMap<(&'a str, &'a str), Arc<[Bar]>>, output: &Path) -> Result<()> {
+fn replay<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'a>>>, rules: Vec<CompiledRule<'a>>,
+             rows: Vec<Vec<Bar>>, mut contexts: BTreeMap<(&'a str, &'a str), Arc<[Bar]>>) -> Result<Value> {
     let needed: BTreeSet<_> = programs.iter().flatten().flat_map(single_clock::Program::context_sources).collect();
     for (source, bars) in plan.sources.iter().zip(&rows) {
         let key = (source.symbol.as_str(), source.timeframe.as_str());
@@ -846,7 +880,10 @@ fn write_report<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'
         }
         plan.bind_market(source, signals, bars)
     }).collect::<Result<Vec<_>>>()?;
-    let report = Account::new(plan, markets, rules).replay()?;
+    Account::new(plan, markets, rules).replay()
+}
+
+fn write_json(output: &Path, report: Value) -> Result<()> {
     let mut writer = BufWriter::new(File::create_new(output)?);
     json_line(&mut writer, report)?;
     writer.flush()?;

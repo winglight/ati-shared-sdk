@@ -61,6 +61,7 @@ pub(super) struct Protection {
 impl Position {
     fn account_observation(&self) -> account::PositionObservation<'_> {
         account::PositionObservation {
+            point_value: POINT_VALUE,
             side: self.side,
             entry_price: self.entry_price,
             quantity: 1.0,

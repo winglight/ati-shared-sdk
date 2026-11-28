@@ -5,7 +5,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{Bar, Side};
-use crate::{Result, invalid, plan::POINT_VALUE};
+use crate::{Result, invalid};
 
 const DAY: i64 = 86_400;
 
@@ -78,6 +78,7 @@ struct Held<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct PositionObservation<'a> {
+    pub(super) point_value: f64,
     pub(super) side: Side,
     pub(super) entry_price: f64,
     pub(super) quantity: f64,
@@ -232,7 +233,7 @@ impl Account {
             },
             position: position.zip(source).map(|(lot, key)| Held {
                 entry_price: lot.entry_price,
-                point_value: POINT_VALUE,
+                point_value: lot.point_value,
                 quantity: lot.quantity,
                 side: lot.side.position(),
                 source_signal_key: key,

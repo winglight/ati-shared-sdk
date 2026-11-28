@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Result, invalid, json_line, plan::Task};
+use crate::{Result, invalid, json_line, plan::{POINT_VALUE, TICK_SIZE, Task}};
 
 use super::{
     Execution, FillModel, Manifest, SignalTraceTask, lifecycle::Events, timeframe_width,
@@ -36,6 +36,17 @@ pub(in crate::recorded) struct Plan {
     backtest_metadata: Option<Value>,
     #[serde(skip)]
     pub(in crate::recorded) execution: Execution,
+    #[serde(skip)]
+    instrument: Option<Instrument>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::recorded) struct Instrument {
+    symbol: String,
+    point_value: f64,
+    tick_size: f64,
+    fee_per_fill: f64,
 }
 
 #[derive(Deserialize)]
@@ -78,11 +89,11 @@ impl Plan {
 
     pub(in crate::recorded) fn prepared(
         kind: String, run_id: String, request: Value, request_identity: Option<Value>,
-        risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>,
+        risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>, instrument: Option<Instrument>,
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
-            request, request_identity, risk_spec, chart, backtest_metadata, width: 0, execution: Execution::default(),
+            request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
         }.validate(true)
     }
 
@@ -94,6 +105,17 @@ impl Plan {
         let width = timeframe_width(timeframe).ok_or_else(|| invalid("unsupported single-clock Studio timeframe"))?;
         let simulation = matches!(task, Task::Simulation);
         let execution = &request["execution"];
+        let symbol = request["symbols"][0].as_str().ok_or_else(|| invalid("missing Studio instrument"))?;
+        let (point_value, tick_size) = match &self.instrument {
+            Some(instrument) if instrument.symbol == symbol
+                && instrument.point_value.is_finite() && instrument.point_value > 0.0
+                && instrument.tick_size.is_finite() && instrument.tick_size > 0.0
+                && instrument.fee_per_fill.is_finite() && instrument.fee_per_fill >= 0.0 => {
+                (instrument.point_value, instrument.tick_size)
+            }
+            None if symbol == "MNQ" => (POINT_VALUE,TICK_SIZE),
+            _ => return Err(invalid("missing or invalid frozen Studio instrument economics")),
+        };
         let fill = &execution["fillModel"];
         let fill = match (simulation, fill) {
             (true, value) if value == "next_bar_open" => FillModel::NextOpen,
@@ -108,7 +130,7 @@ impl Plan {
             .filter(|cash| cash.is_finite() && *cash > 0.0).ok_or_else(|| invalid("RUST_STUDIO_CASH_INVALID"))?;
         let slippage = &execution["slippageModel"];
         let slippage_ticks = slippage["ticks"].as_f64().filter(|ticks| ticks.is_finite() && *ticks >= 0.0)
-            .filter(|_| slippage["type"] == "fixed_ticks" && slippage["tickSize"] == 0.25)
+            .filter(|_| slippage["type"] == "fixed_ticks" && slippage["tickSize"].as_f64() == Some(tick_size))
             .ok_or_else(|| invalid("RUST_STUDIO_SLIPPAGE_UNSUPPORTED"))?;
         let quantity = execution["defaultQuantity"].as_f64()
             .filter(|value| *value > 0.0 && value.is_finite() && value.fract() == 0.0)
@@ -119,7 +141,10 @@ impl Plan {
         } else {
             1.0
         };
-        let commission = mnq_commission(execution, quantity)?;
+        let commission = match &self.instrument {
+            Some(instrument) => instrument.fee_per_fill,
+            None => mnq_commission(execution, quantity)?,
+        };
         let round_trip_fee = (commission * multiplier) * 2.0;
         if !round_trip_fee.is_finite() {
             return Err(invalid("RUST_STUDIO_COMMISSION_INVALID"));
@@ -142,7 +167,7 @@ impl Plan {
                 && frames.iter().all(|frame| frame.as_str().and_then(timeframe_width).is_some())
         });
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
-            || request["symbols"] != json!(["MNQ"]) || !valid_frames
+            || request["symbols"] != json!([symbol]) || !valid_frames
             || execution["flattenAtEnd"] != true
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw")
@@ -193,7 +218,7 @@ impl Plan {
         // Simulation's implicit workflow exit engine has no task-local holding rule.
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         self.width = width;
-        self.execution = Execution { initial_cash, slippage_ticks, quantity, round_trip_fee, max_holding_bars, fill };
+        self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee, max_holding_bars, fill };
         Ok(self)
     }
 
@@ -201,12 +226,14 @@ impl Plan {
         Task::parse(&self.kind)
     }
 
-    pub(in crate::recorded) fn check_timeframe(&self, input: &str) -> Result<()> {
-        if self.request["timeframe"] != input {
-            return Err(invalid("single-clock Studio request timeframe differs from the workflow source"));
+    pub(in crate::recorded) fn check_source(&self, (symbol, timeframe): (&str, &str)) -> Result<()> {
+        if self.request["timeframe"] != timeframe || self.request["symbols"][0] != symbol {
+            return Err(invalid("single-clock Studio request source differs from the workflow source"));
         }
         Ok(())
     }
+
+    pub(in crate::recorded) fn tick_size(&self) -> f64 { self.execution.tick_size }
 
     pub(in crate::recorded) fn risk_enabled(&self) -> bool {
         self.kind == "simulation" || self.request["risk"]["enabled"] == true
@@ -357,6 +384,7 @@ impl<'a> Capture<'a> {
                 start: self.start, end: self.end, primary_bar_seconds: self.plan.width, run_id: self.plan.run_id.clone(),
                 initial_cash: self.plan.execution.initial_cash, slippage_ticks: self.plan.execution.slippage_ticks,
                 quantity: self.plan.execution.quantity, round_trip_fee: self.plan.execution.round_trip_fee,
+                point_value: self.plan.execution.point_value, tick_size: self.plan.execution.tick_size,
                 request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
                 record_account: false, trace_limit, manifest_digest, workflow,

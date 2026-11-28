@@ -44,6 +44,7 @@ struct Plan {
     chart: Option<Chart>,
     backtest_metadata: Option<Value>,
     risk_spec: Option<Value>,
+    instrument: Option<single_clock::report::Instrument>,
 }
 
 #[derive(Deserialize)]
@@ -481,7 +482,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
     if let Some(width) = native_workflow_width(&plan) {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width)?;
         let program = single_clock::compile(&workflow)?;
-        plan.check_timeframe(program.timeframe)?;
+        plan.check_source(program.source())?;
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
     } else {
         check_request(&plan, task)?;
@@ -496,7 +497,7 @@ fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value
         estimated_bars: chart.estimated_bars.unwrap_or_else(|| ((plan.end - plan.start + width - 1) / width + 1) as usize),
     });
     let report = single_clock::report::Plan::prepared(
-        plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata,
+        plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
     )?;
     Ok((plan.start, plan.end, plan.report_only, plan.workflow, report))
 }
@@ -521,7 +522,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     if let Some(width) = native_workflow_width(&plan) {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width)?;
         let mut program = single_clock::compile(&workflow)?;
-        plan.check_timeframe(program.timeframe)?;
+        plan.check_source(program.source())?;
         let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
@@ -535,8 +536,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             for (symbol, frame) in contexts {
                 let context_width = single_clock::timeframe_width(frame).expect("validated ASOF timeframe");
                 let rows = if (symbol, frame) == primary {
-                    let mut input = Bars::new(&mut source, context_width, end);
-                    input.preserve_close_aliases = true;
+                    let input = Bars::instrument(&mut source, context_width, end, plan.tick_size());
                     input.collect::<Result<Vec<_>>>()?
                 } else {
                     Bars::context(&mut source, context_width, end).collect::<Result<Vec<_>>>()?
@@ -551,8 +551,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         let input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.iter().copied().map(Ok), ledger, capture, &plan, start, plan_digest)?
         } else {
-            let mut bars = Bars::new(&mut source, width, end);
-            bars.preserve_close_aliases = true;
+            let bars = Bars::instrument(&mut source, width, end, plan.tick_size());
             program.replay_report(&workflow, bars, ledger, capture, &plan, start, plan_digest)?
         };
         if source.read(&mut [0])? != 0 {
@@ -596,6 +595,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         ReportSpec {
             start: plan.start, end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
             quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0,
+            point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
             trace_limit,
