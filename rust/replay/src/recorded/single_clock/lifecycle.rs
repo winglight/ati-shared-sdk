@@ -1,0 +1,531 @@
+//! Local single-lot lifecycle for the Studio next-observed-open contract.
+
+use std::{collections::{BTreeMap, VecDeque}, io::Write};
+
+use chrono::NaiveTime;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    Result, invalid,
+    plan::{POINT_VALUE, TICK_SIZE},
+};
+
+use super::super::{
+    Bar, Side,
+    account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, utc_clock},
+    ledger::{FEE_PER_SIDE, Protection, on_grid, stop_fill},
+    studio::{DayEquity, TradeExecution, observed_data_days, trade_row},
+};
+
+struct RollingTrueRange {
+    period: usize,
+    sums: VecDeque<f64>,
+    previous: Option<Bar>,
+    running: f64,
+    value: Option<f64>,
+}
+
+impl RollingTrueRange {
+    fn step(&mut self, bar: Bar) {
+        // The exit engine uses a rolling mean of true range, seeded after the
+        // first close. User-facing indicator ATR uses Wilder smoothing.
+        if let Some(previous) = self.previous.replace(bar) {
+            let mut range = bar.high - bar.low;
+            if bar.start - previous.start <= 2 * (bar.end - bar.start) {
+                range = range.max((bar.high - previous.close).abs()).max((bar.low - previous.close).abs());
+            }
+            self.running += range;
+            self.sums.push_back(self.running);
+            if self.sums.len() > self.period + 1 {
+                self.sums.pop_front();
+            }
+            self.value = Some((self.running - self.sums[0]) / (self.sums.len() - 1) as f64);
+        }
+    }
+}
+
+struct ExitRules {
+    multiplier: f64,
+    atr_rule: String,
+    holding_rule: String,
+    holding_bars: u64,
+    holding_seconds: i64,
+    reverse_rule: String,
+}
+
+struct TradingWindow {
+    standard: (NaiveTime, NaiveTime),
+    daylight: (NaiveTime, NaiveTime),
+}
+
+impl TradingWindow {
+    fn contains(&self, bar: Bar) -> bool {
+        let hour = bar.start.rem_euclid(86400) as u32;
+        let local = (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86400) as u32;
+        let daylight = (hour as i64 - local as i64).rem_euclid(86400) == 4 * 3600;
+        let clock = NaiveTime::from_num_seconds_from_midnight_opt(hour, 0).expect("UTC day clock");
+        let (start, end) = if daylight { self.daylight } else { self.standard };
+        if start <= end {
+            (start..=end).contains(&clock)
+        } else {
+            clock >= start || clock <= end
+        }
+    }
+}
+
+enum Risk {
+    Daily { rule: String, maximum: u32 },
+    Notional { rule: String, maximum: f64 },
+    Window { rule: String, windows: Vec<TradingWindow> },
+}
+
+impl Risk {
+    fn compile(config: &Value) -> Result<Vec<Self>> {
+        if config["schemaVersion"] != "strategy-risk-overlay.v3" {
+            return Err(invalid("unsupported single-clock risk version"));
+        }
+        let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock risk rules"))?;
+        let mut result = Vec::new();
+        for rule in rules {
+            let id = field(rule, "ruleId")?.to_owned();
+            let params = &rule["params"];
+            if rule["phase"] != "pre_trade" || rule["action"] != "block" || rule["hardConstraint"] != true {
+                return Err(invalid("unsupported single-clock risk phase"));
+            }
+            let compiled = match (field(rule, "ruleType")?, field(rule, "subjectScope")?) {
+                ("max_open_positions", "position_group") if params == &json!({"maxOpenPositions": 1}) => {
+                    // The ledger owns one lot and one pending entry.
+                    continue;
+                }
+                ("daily_trade_limit", "strategy_portfolio") if keys(params, &["maxTradesPerDay"]) => {
+                    let maximum = positive_integer(params, "maxTradesPerDay")?;
+                    Self::Daily { rule: id, maximum: maximum.try_into()? }
+                }
+                ("max_notional", "order_intent") if keys(params, &["maxNotional"]) => {
+                    Self::Notional { rule: id, maximum: positive_number(params, "maxNotional")? }
+                }
+                ("time_window_gate", "strategy_portfolio") if params["timezone"] == "America/New_York"
+                    && keys(params, &["timezone", "sessions", "windows"]) => {
+                    let mut windows = Vec::new();
+                    match &params["sessions"] {
+                        value if value == &json!(["RTH"]) => windows.push(TradingWindow {
+                            standard: (parse_clock("14:30")?, parse_clock("21:00")?),
+                            daylight: (parse_clock("13:30")?, parse_clock("20:00")?),
+                        }),
+                        value if value == &json!([]) => (),
+                        _ => return Err(invalid("unsupported single-clock trading session")),
+                    }
+                    for window in params["windows"].as_array().ok_or_else(|| invalid("missing UTC risk windows"))? {
+                        windows.push(TradingWindow {
+                            standard: (parse_clock(field(window, "startUtcStandard")?)?, parse_clock(field(window, "endUtcStandard")?)?),
+                            daylight: (parse_clock(field(window, "startUtcDaylight")?)?, parse_clock(field(window, "endUtcDaylight")?)?),
+                        });
+                    }
+                    Self::Window { rule: id, windows }
+                }
+                _ => return Err(invalid(format!("unsupported single-clock risk rule {id}"))),
+            };
+            result.push(compiled);
+        }
+        Ok(result)
+    }
+}
+
+pub(super) struct Events {
+    pub(super) events: Vec<Value>,
+    pub(super) trades: Vec<Value>,
+    pub(super) observations: Option<AccountReceipt>,
+    pub(super) days: Option<DayEquity>,
+}
+
+struct EntryOrder {
+    source_time: i64,
+    source_key: String,
+    id: String,
+}
+
+struct SourceSignal {
+    row: Value,
+    key: String,
+}
+
+impl SourceSignal {
+    fn new(signal: &Value, run_id: Option<&str>) -> Result<Self> {
+        let timestamp = field(signal, "timestamp")?.replace('T', " ");
+        let mut row = signal.clone();
+        row["timestamp"] = json!(timestamp);
+        let key = if let Some(run_id) = run_id {
+            let payload = json!({"runId": run_id, "signal": row});
+            let mut bytes = Vec::new();
+            payload.serialize(&mut serde_json::Serializer::with_formatter(&mut bytes, SpacedJson))?;
+            format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(&bytes)?)))
+        } else {
+            format!("{:x}", Sha256::digest(ascii_json(&format!("{row}:0"))))
+        };
+        Ok(Self { row, key })
+    }
+
+    fn order(mut self, source_time: i64, index: usize, simulation: bool) -> EntryOrder {
+        if simulation {
+            self.row["sourceSignalKey"] = json!(self.key);
+            self.row["barIndex"] = json!(index);
+        }
+        let payload = json!({
+            "kind": "entry", "signal": self.row, "barIndex": index,
+            "timestamp": utc_clock(source_time).replace("+00:00", "Z"),
+        });
+        let digest = format!("{:x}", Sha256::digest(payload.to_string()));
+        EntryOrder { source_time, source_key: self.key, id: format!("pending-entry-{}", &digest[..16]) }
+    }
+}
+
+struct SpacedJson;
+
+impl serde_json::ser::Formatter for SpacedJson {
+    fn begin_array_value<W: ?Sized + Write>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        if first { Ok(()) } else { writer.write_all(b", ") }
+    }
+
+    fn begin_object_key<W: ?Sized + Write>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        self.begin_array_value(writer, first)
+    }
+
+    fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+fn ascii_json(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    if value.is_ascii() {
+        return value.to_owned();
+    }
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii() {
+            output.push(character);
+        } else {
+            for part in character.encode_utf16(&mut [0; 2]) {
+                write!(output, "\\u{part:04x}").expect("write to string");
+            }
+        }
+    }
+    output
+}
+
+struct Lot {
+    entry: i64,
+    entry_raw: f64,
+    entry_price: f64,
+    initial_stop: Option<f64>,
+    initial_risk: Option<f64>,
+    stop: Option<f64>,
+    mae: f64,
+    mfe: f64,
+    bars: u64,
+    order: EntryOrder,
+}
+
+impl Lot {
+    fn observation(&self) -> PositionObservation<'_> {
+        PositionObservation { side: Side::Long, entry_price: self.entry_price, source_key: &self.order.source_key }
+    }
+}
+
+pub(super) struct Ledger<'a> {
+    exit: ExitRules,
+    risk: Vec<Risk>,
+    atr: RollingTrueRange,
+    counts: BTreeMap<i64, u32>,
+    lot: Option<Lot>,
+    pending_entry: Option<EntryOrder>,
+    pending_exit: Option<(&'static str, String)>,
+    score_start: i64,
+    closed_trades: usize,
+    run_id: Option<&'a str>,
+    scored_bars: usize,
+    cash: f64,
+    account: Option<Account>,
+    days: BTreeMap<i64, (usize, f64)>,
+}
+
+impl<'a> Ledger<'a> {
+    pub(super) fn compile(workflow: &Value, score_start: i64, run_id: Option<&'a str>) -> Result<Self> {
+        let config = &workflow["runtimeSpecs"]["eeSpec"];
+        if config["schemaVersion"] != "strategy-exit-lifecycle.v3" {
+            return Err(invalid("single-clock lifecycle requires exit lifecycle v3"));
+        }
+        let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock exit rules"))?;
+        let mut atr_rule = None;
+        let mut holding_rule = None;
+        let mut reverse_rule = None;
+        for rule in rules {
+            let id = field(rule, "ruleId")?.to_owned();
+            let params = &rule["triggerParams"];
+            match (field(rule, "semantic")?, field(rule, "layer")?) {
+                ("hard_stop.atr_multiple", "risk") if atr_rule.is_none() && rule["enabled"] == true
+                    && params["mode"] == "atr_multiple" && params["unit"] == "atr"
+                    && keys(params, &["atrPeriod", "mode", "unit", "value"]) => {
+                    atr_rule = Some((id, positive_integer(params, "atrPeriod")?, positive_number(params, "value")?));
+                }
+                ("time_stop.max_holding", "risk") if holding_rule.is_none() && rule["enabled"] == true
+                    && keys(params, &["maxHoldingBars", "maxHoldingSeconds"]) => {
+                    holding_rule = Some((id, positive_integer(params, "maxHoldingBars")?, positive_integer(params, "maxHoldingSeconds")?));
+                }
+                ("reverse_signal.reduce_then_close", "state") if reverse_rule.is_none()
+                    && rule["enabled"] == true
+                    && params == &json!({"mode":"close_immediately","ownershipScope":"any_route","policy":"close_only"}) => {
+                    reverse_rule = Some(id);
+                }
+                _ => return Err(invalid("unsupported single-clock exit rule")),
+            }
+        }
+        let (atr_rule, period, multiplier) = atr_rule.ok_or_else(|| invalid("missing single-clock ATR stop"))?;
+        let (holding_rule, holding_bars, holding_seconds) = holding_rule.ok_or_else(|| invalid("missing single-clock time stop"))?;
+        let reverse_rule = reverse_rule.ok_or_else(|| invalid("missing single-clock reverse signal rule"))?;
+        if !(1..=10_000).contains(&period) {
+            return Err(invalid("single-clock ATR period exceeds retained bar limit"));
+        }
+        let risk = if run_id.is_none() { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
+        Ok(Self {
+            exit: ExitRules { multiplier, atr_rule, holding_rule, holding_bars, holding_seconds: holding_seconds.try_into()?, reverse_rule },
+            risk,
+            atr: RollingTrueRange { period: period as usize, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None },
+            counts: BTreeMap::new(),
+            lot: None,
+            pending_entry: None,
+            pending_exit: None,
+            score_start,
+            closed_trades: 0,
+            run_id,
+            scored_bars: 0,
+            cash: 100_000.0,
+            account: run_id.is_none().then(|| Account::new(100_000.0)),
+            days: BTreeMap::new(),
+        })
+    }
+
+    fn risk_rejection(&self, bar: Bar, price: f64) -> Option<&str> {
+        let day = bar.start.div_euclid(86400);
+        self.risk.iter().find_map(|risk| {
+            let (rule, blocked) = match risk {
+                Risk::Daily { rule, maximum } => (rule, self.counts.get(&day).copied().unwrap_or(0) >= *maximum),
+                Risk::Notional { rule, maximum } => (rule, price.abs() > *maximum),
+                Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
+            };
+            blocked.then_some(rule.as_str())
+        })
+    }
+
+    pub(super) fn step(&mut self, bar: Bar, signals: &[Value], last: bool) -> Result<Events> {
+        let mut result = Events { events: Vec::new(), trades: Vec::new(), observations: None, days: None };
+        let previous_atr = self.atr.value;
+        self.atr.step(bar);
+        if bar.start < self.score_start {
+            return Ok(result);
+        }
+        if let Some((reason, rule)) = self.pending_exit.take() {
+            self.settle(&mut result, bar.start, bar.open, reason, Some(&rule), None)?;
+        }
+        let filled = self.pending_entry.is_some();
+        if let Some(order) = self.pending_entry.take() {
+            let price = bar.open + TICK_SIZE;
+            let initial_risk = previous_atr.map(|atr| atr * self.exit.multiplier);
+            let stop = initial_risk.map(|risk| on_grid(price - risk, false));
+            result.events.push(json!(["FILL", bar.start, price, 1, order.id, order.source_key]));
+            result.events.push(json!(["ORDER_TERMINAL", bar.start, "FILLED", true, "entry_price_touched", order.id, order.source_key]));
+            self.lot = Some(Lot {
+                entry: bar.start, entry_raw: bar.open, entry_price: price,
+                initial_stop: stop, initial_risk, stop, mae: 0.0, mfe: 0.0, bars: 0, order,
+            });
+            *self.counts.entry(bar.start.div_euclid(86400)).or_default() += 1;
+            if let Some(account) = &mut self.account {
+                account.event(Step::Fill { time: bar.start });
+            }
+        }
+        let sources = signals.iter().map(|signal| SourceSignal::new(signal, self.run_id)).collect::<Result<Vec<_>>>()?;
+        for source in &sources {
+            result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.row["action"], source.row["symbol"], source.key]));
+        }
+        let protection = self.lot.as_ref().and_then(|lot| lot.stop)
+            .and_then(|stop| stop_fill(bar, Side::Long, stop));
+        let clock = self.account.as_ref().map(|_| Clock::new(bar));
+        if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
+            let equity = self.lot.as_ref().map_or(self.cash, |lot| {
+                let price = protection.as_ref().map_or(bar.low, |fill| fill.raw_price);
+                self.cash + (price - lot.entry_price) * POINT_VALUE
+            });
+            let referenced = sources.iter().any(|source| source.row["action"] == "BUY");
+            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled, referenced)?;
+        }
+        if let Some(lot) = self.lot.as_mut() {
+            let movement = bar.close - lot.entry_price;
+            lot.mae = lot.mae.max(-movement);
+            lot.mfe = lot.mfe.max(movement);
+            if let Some(fill) = protection {
+                self.settle(&mut result, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
+            } else {
+                lot.bars += 1;
+                let risk = self.atr.value.map(|atr| self.exit.multiplier * atr);
+                let stop = risk.map(|points| on_grid(lot.entry_price - points, false));
+                if lot.initial_risk.is_none() {
+                    lot.initial_risk = risk;
+                    lot.initial_stop = stop;
+                }
+                let (action, rule) = if stop.is_some_and(|stop| bar.close <= stop) {
+                    self.pending_exit = Some(("atr_hard_stop_crossed", self.exit.atr_rule.clone()));
+                    ("EXIT_POSITION", Some(self.exit.atr_rule.as_str()))
+                } else if lot.bars >= self.exit.holding_bars || bar.end - lot.entry >= self.exit.holding_seconds {
+                    self.pending_exit = Some(("time_stop_max_holding", self.exit.holding_rule.clone()));
+                    ("EXIT_POSITION", Some(self.exit.holding_rule.as_str()))
+                } else if signals.iter().any(|signal| signal["action"] == "EXIT_LONG") {
+                    self.pending_exit = Some(("reverse_signal", self.exit.reverse_rule.clone()));
+                    ("EXIT_POSITION", Some(self.exit.reverse_rule.as_str()))
+                } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| stop > &current)) {
+                    let action = if lot.stop.is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
+                    lot.stop = Some(stop);
+                    (action, Some(self.exit.atr_rule.as_str()))
+                } else {
+                    ("NO_ACTION", None)
+                };
+                result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
+            }
+        }
+        if let Some(entry) = sources.into_iter().find(|signal| signal.row["action"] == "BUY") {
+            result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), false, self.pending_exit.is_some(), true, entry.key]));
+            if self.lot.is_none() && self.pending_exit.is_none() {
+                let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
+                match self.risk_rejection(bar, price) {
+                    Some(rule) => result.events.push(json!(["RISK", bar.start, false, rule, entry.key])),
+                    None => {
+                        let order = entry.order(bar.start, self.scored_bars, self.run_id.is_none());
+                        result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
+                        result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
+                        self.pending_entry = Some(order);
+                        if let Some(account) = &mut self.account {
+                            account.event(Step::Admission { time: bar.start });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
+            let equity = self.lot.as_ref().map_or(self.cash, |lot| self.cash + (bar.low - lot.entry_price) * POINT_VALUE);
+            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, false, false)?;
+        }
+        if last && self.lot.is_some() {
+            self.settle(&mut result, bar.end, bar.close, "flatten_at_end", None, None)?;
+        }
+        let equity = self.lot.as_ref().map_or(self.cash, |lot| self.cash + (bar.close - lot.entry_price) * POINT_VALUE);
+        let day = self.days.entry(market_day(bar)).or_default();
+        day.0 += 1;
+        day.1 = equity;
+        self.scored_bars += 1;
+        if last {
+            result.days = Some(observed_data_days(&self.days, 100_000.0, self.scored_bars)?);
+            result.observations = self.account.take().map(|account| account.finish(self.scored_bars)).transpose()?;
+        }
+        Ok(result)
+    }
+
+    fn settle(
+        &mut self, output: &mut Events, time: i64, raw: f64, reason: &str, rule: Option<&str>,
+        protection: Option<&Protection>,
+    ) -> Result<()> {
+        let lot = self.lot.take().ok_or_else(|| invalid("single-clock settlement has no lot"))?;
+        if time <= lot.entry {
+            return Err(invalid("single-clock settlement must follow entry"));
+        }
+        let price = raw - TICK_SIZE;
+        let gross = (price - lot.entry_price) * POINT_VALUE;
+        let fee = FEE_PER_SIDE * 2.0;
+        let net = gross - fee;
+        self.cash += net;
+        if let Some(account) = &mut self.account {
+            account.event(Step::Settlement { time });
+        }
+        let kind = if reason == "flatten_at_end" { "EXIT" } else { "EE" };
+        let mut trade = trade_row(TradeExecution {
+            index: self.closed_trades, side: Side::Long, entry_time: lot.entry, exit_time: time,
+            entry_price: lot.entry_price, exit_price: price, raw_entry: lot.entry_raw, raw_exit: raw,
+            slippage_ticks: 1.0, net, gross, fee, mae: lot.mae, mfe: lot.mfe, reason, rule,
+            initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,
+        });
+        output.events.push(json!([kind, time, reason, rule, price, gross, fee, net, lot.order.id, trade["tradeId"], lot.order.source_key]));
+        if self.run_id.is_none() {
+            trade["holdingBars"] = json!(lot.bars);
+            trade["entryOrder"] = json!({
+                "quantity": 1.0, "filledEntryQuantity": 1.0, "timestamp": utc_clock(lot.order.source_time),
+                "sourceSignalKey": lot.order.source_key, "nativeOrderId": lot.order.id,
+            });
+            trade["experimentId"] = json!("baseline");
+            trade["maePoints"] = json!(-lot.mae.abs());
+            trade["mfePoints"] = json!(lot.mfe);
+        }
+        self.closed_trades += 1;
+        output.trades.push(trade);
+        Ok(())
+    }
+}
+
+fn keys(value: &Value, expected: &[&str]) -> bool {
+    value.as_object().is_some_and(|keys| keys.len() == expected.len() && expected.iter().all(|key| keys.contains_key(*key)))
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key].as_str().filter(|value| !value.is_empty()).ok_or_else(|| invalid(format!("missing single-clock field {key}")))
+}
+
+fn positive_integer(value: &Value, key: &str) -> Result<u64> {
+    value[key].as_u64().filter(|&value| value > 0).ok_or_else(|| invalid(format!("invalid single-clock integer {key}")))
+}
+
+fn positive_number(value: &Value, key: &str) -> Result<f64> {
+    value[key].as_f64().filter(|&value| value.is_finite() && value > 0.0).ok_or_else(|| invalid(format!("invalid single-clock number {key}")))
+}
+
+fn parse_clock(value: &str) -> Result<NaiveTime> {
+    Ok(NaiveTime::parse_from_str(value, "%H:%M")?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar(start: i64, ny_close_second: i32, high: f64, low: f64) -> Bar {
+        Bar {
+            start, end: start + 300, open: high, close: high, high, low,
+            ny_close_second, volume: 1.0, source_flags: 0,
+        }
+    }
+
+    #[test]
+    fn exit_atr_uses_partial_rolling_windows_and_ignores_the_reopening_gap() {
+        let mut rolling = RollingTrueRange {
+            period: 2, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None,
+        };
+        for (bar, expected) in [
+            (bar(0, 300, 12.0, 10.0), None),
+            (bar(300, 600, 16.0, 15.0), Some(4.0)),
+            (bar(1200, 1500, 22.0, 20.0), Some(3.0)),
+            (bar(1500, 1800, 25.0, 23.0), Some(2.5)),
+        ] {
+            rolling.step(bar);
+            assert_eq!(rolling.value, expected);
+        }
+    }
+
+    #[test]
+    fn risk_window_selects_the_dst_bound_and_includes_the_endpoint() {
+        let window = TradingWindow {
+            standard: (parse_clock("15:10").unwrap(), parse_clock("16:05").unwrap()),
+            daylight: (parse_clock("14:10").unwrap(), parse_clock("15:05").unwrap()),
+        };
+        assert!(window.contains(bar(16 * 3600 + 300, 11 * 3600 + 600, 10.0, 9.0)));
+        assert!(window.contains(bar(15 * 3600 + 300, 11 * 3600 + 600, 10.0, 9.0)));
+        assert!(!window.contains(bar(15 * 3600 + 600, 11 * 3600 + 900, 10.0, 9.0)));
+    }
+}

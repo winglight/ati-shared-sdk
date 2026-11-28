@@ -150,7 +150,7 @@ pub(super) fn build(
         }
         let event_time = if matches!(kind, "SIGNAL" | "OPPORTUNITY" | "RISK" | "ORDER") {
             facts["sourceTimestamp"] = json!(at);
-            utc_clock(signal_epoch.expect("bound source") + 60)
+            utc_clock(signal_epoch.expect("bound source") + input.spec.primary_bar_seconds)
         } else {
             at
         };

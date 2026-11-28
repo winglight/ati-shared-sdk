@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{ReportInput, Trade, decorate};
+use super::{DayEquity, ReportInput, Trade, decorate, observed_data_days};
 use crate::{
     Result, invalid,
-    recorded::{Side, account::date},
+    recorded::Side,
 };
 
 pub(super) const DAY_BASIS: &str = "OBSERVED_PRIMARY_BAR_LOCAL_DATES";
@@ -33,24 +33,9 @@ pub(super) struct Data {
 
 impl Data {
     pub fn new(input: &ReportInput, trades: &[Trade<'_>]) -> Result<Self> {
-        let mut days = Vec::new();
-        let mut returns = Vec::new();
-        let mut equity = input.spec.initial_cash;
-        let mut observed = 0;
-        for (&day, &(count, mark)) in &input.facts.execution.days {
-            let pnl = mark - equity;
-            days.push(json!({"date":date(day),"observedBarCount":count,"equity":mark,"pnl":pnl}));
-            if equity > 0.0 {
-                returns.push(pnl / equity);
-            }
-            equity = mark;
-            observed += count;
-        }
-        if observed != input.facts.execution.bars || observed == 0 {
-            return Err(invalid("incomplete Studio data-day equity"));
-        }
-        let day_contract = json!({"schemaVersion":DAY_VERSION,"status":"OBSERVED","observationBasis":DAY_BASIS,"timezone":MARKET_ZONE,
-            "sessionCount":days.len(),"observedBarCount":observed,"accountingBasis":"OBSERVED_LAST_BAR_MTM_WITH_TERMINAL_SETTLEMENT"});
+        let DayEquity { rows: days, contract: day_contract, ending: equity, returns } = observed_data_days(
+            &input.facts.execution.days, input.spec.initial_cash, input.facts.execution.bars,
+        )?;
         let mut ending = input.spec.initial_cash;
         let mut peak = input.spec.initial_cash;
         let mut closed_drawdown: f64 = 0.0;

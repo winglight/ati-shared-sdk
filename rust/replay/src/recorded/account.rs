@@ -4,7 +4,7 @@ use chrono::DateTime;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{Bar, Side, ledger::Position};
+use super::{Bar, Side};
 use crate::{Result, invalid, plan::POINT_VALUE};
 
 const DAY: i64 = 86_400;
@@ -21,7 +21,7 @@ pub(super) fn market_day(bar: Bar) -> i64 {
 }
 
 pub(super) fn market_close_day(bar: Bar) -> i64 {
-    (local_open_clock(bar) + 60).div_euclid(DAY)
+    (local_open_clock(bar) + bar.end - bar.start).div_euclid(DAY)
 }
 
 pub(super) fn regular_hours(bar: Bar) -> bool {
@@ -32,7 +32,7 @@ pub(super) fn regular_hours(bar: Bar) -> bool {
 
 fn local_open_clock(bar: Bar) -> i64 {
     let offset = (bar.end.rem_euclid(DAY) - i64::from(bar.ny_close_second)).rem_euclid(DAY);
-    bar.end - offset - 60
+    bar.start - offset
 }
 
 pub(super) fn date(day: i64) -> String {
@@ -75,6 +75,13 @@ struct Held<'a> {
     quantity: f64,
     side: &'static str,
     source_signal_key: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PositionObservation<'a> {
+    pub(super) side: Side,
+    pub(super) entry_price: f64,
+    pub(super) source_key: &'a str,
 }
 
 #[derive(Serialize)]
@@ -142,7 +149,7 @@ pub(super) struct Clock {
 
 impl Clock {
     pub fn new(bar: Bar) -> Self {
-        let open_iso = utc_clock(bar.end - 60);
+        let open_iso = utc_clock(bar.start);
         Self {
             // The Chicago 17:00 reopen is New York 18:00 for this calendar.
             day: (local_open_clock(bar) + 6 * 3600).div_euclid(DAY),
@@ -183,7 +190,7 @@ impl Account {
     pub fn observe(
         &mut self,
         clock: &Clock,
-        position: Option<&Position>,
+        position: Option<PositionObservation<'_>>,
         balance: f64,
         equity: f64,
         first_post_fill: bool,
@@ -197,7 +204,7 @@ impl Account {
         }
         self.sequence += 1;
         self.count += 1;
-        let source = position.map(|lot| lot.account_key.as_str());
+        let source = position.map(|lot| lot.source_key);
         let row = Advance {
             action: "allow",
             balance,

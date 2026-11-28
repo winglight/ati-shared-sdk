@@ -109,3 +109,38 @@ This launches a new CLI process for every timed task, alternates order, and
 times through report and trade file readback. It checks all business fields
 and the complete report trace of each hybrid/native pair. The reports retain
 their measured engineering fields and generation time.
+
+Use `python benchmark.py FIXTURE OUTPUT RUST_BIN --native --repeats 3`
+to compare the frozen Python runtime directly with the single-process Rust
+report command. Both lanes start a new process and include report readback.
+
+## Single-clock opening-range workflow
+
+Use the cloud fixture `tests/strategy_studio_service/fixtures/mnq_opening_range_state_machine.json`.
+This workflow reads the independent `5m.arrow` stream. The state machine
+uses the bar's New York label time. The local lifecycle uses one MNQ contract,
+IBKR fees, one tick of slippage and next-observed-open market orders. Both
+task modes use the manifest's scoring start.
+
+Run these commands from the Rust crate with the Studio Python runtime on
+`PYTHONPATH`. Set `MODE` to `backtest` or `simulation`. Use a fresh reference
+directory and trace file for each mode.
+
+```sh
+python validation/recorded/freeze_single_clock_task.py "$FIXTURE" "$WORKFLOW" "$REFERENCE" "$MODE"
+if [ "$MODE" = simulation ]; then
+    "$RUST_BIN" historical-studio-signal-trace "$FIXTURE" "$WORKFLOW" "$TRACE" "$MODE" "$(cat "$REFERENCE/source-start.txt")"
+else
+    "$RUST_BIN" historical-studio-signal-trace "$FIXTURE" "$WORKFLOW" "$TRACE" "$MODE" "$(jq -r .runId "$REFERENCE/request.json")"
+fi
+python validation/recorded/check_single_clock_signals.py "$FIXTURE" "$WORKFLOW" "$TRACE" --mode "$MODE" --python-task "$REFERENCE"
+```
+
+The reference includes the complete Python Studio report and the observed
+worker events. The comparator checks each computed feature row, transition
+and signal against the Python graph. It checks the scored signals, lifecycle
+event order, identities and economic fields against each task. It compares
+all trade rows and data-day equity with the corresponding report. It also
+checks the full simulation account observation digest and retained
+observations. Building the remaining opening-range report sections and
+connecting the workflow to the worker entry point are separate work.

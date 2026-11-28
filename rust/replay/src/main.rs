@@ -97,6 +97,25 @@ fn run() -> Result<()> {
         };
         return recorded::run(&PathBuf::from(fixture), &PathBuf::from(output), smoke);
     }
+    if let [command, fixture, workflow, output, mode @ ..] = args.as_slice()
+        && command == "historical-studio-signal-trace"
+    {
+        let mode = match mode {
+            [] => None,
+            [mode, run_id] if mode == "backtest" => {
+                let run_id = run_id.to_str().ok_or_else(|| invalid("invalid backtest run identity"))?;
+                Some(recorded::SignalTraceTask::Backtest { run_id })
+            }
+            [mode, start] if mode == "simulation" => {
+                let start = start.to_str().ok_or_else(|| invalid("invalid simulation input start"))?;
+                Some(recorded::SignalTraceTask::Simulation { input_start: start.parse()? })
+            }
+            _ => return Err(invalid("expected backtest RUN_ID or simulation INPUT_START_EPOCH")),
+        };
+        return recorded::run_single_clock_signals(
+            &PathBuf::from(fixture), &PathBuf::from(workflow), &PathBuf::from(output), mode,
+        );
+    }
     let [fixture, output, mode] = args.as_slice() else {
         return Err(invalid(
             "usage: ati-replay-prototype FIXTURE OUTPUT backtest|simulation",

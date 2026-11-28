@@ -120,7 +120,7 @@ pub(super) fn build(
         let initial = display.sampled.first().expect("validated chart");
         for index in sample_indices(display.sampled.len(), display.points) {
             let bar = &display.sampled[index];
-            let stamp = utc_z(bar.end - 60);
+            let stamp = utc_z(bar.start);
             let mut row = json!({"timestamp":stamp,"time":stamp,"symbol":SYMBOL,
                 "open":bar.open,"high":bar.high,"low":bar.low,"close":bar.close,"volume":bar.volume});
             if bar.source_flags & EXPLICIT_END != 0 {
@@ -130,12 +130,12 @@ pub(super) fn build(
                 row["isClosed"] = json!(true);
             }
             chart.push(row);
-            buy_and_hold.push(json!({"time":utc_clock(bar.end-60),
+            buy_and_hold.push(json!({"time":utc_clock(bar.start),
                 "value":input.spec.initial_cash + (bar.close - initial.close) * POINT_VALUE}));
         }
         for trade in trades {
             let closes = if display.virtual_windows {
-                let Ok(index) = display.sampled.binary_search_by_key(&trade.fill.time, |bar|bar.end-60) else {
+                let Ok(index) = display.sampled.binary_search_by_key(&trade.fill.time, |bar|bar.start) else {
                     continue;
                 };
                 HORIZONS.map(|offset| display.sampled.get(index + offset).map(|bar| bar.close))

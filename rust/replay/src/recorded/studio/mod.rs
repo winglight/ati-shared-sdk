@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Decision, ReportInput,
+    Decision, ReportInput, Side,
     account::{source_key, utc_clock},
     execute,
     ledger::{Entry, Exit},
@@ -33,6 +33,41 @@ const SYMBOL: &str = "MNQ";
 const FEE: &str = "fee_profile.ibkr_default.v2";
 const PRICE_VERSION: &str = "historical-execution-prices.v2";
 const FRAMES: [&str; 3] = ["1m", "5m", "15m"];
+
+pub(super) struct DayEquity {
+    pub(super) rows: Vec<Value>,
+    pub(super) contract: Value,
+    ending: f64,
+    returns: Vec<f64>,
+}
+
+pub(super) fn observed_data_days(
+    days: &BTreeMap<i64, (usize, f64)>, initial: f64, expected: usize,
+) -> Result<DayEquity> {
+    let mut rows = Vec::new();
+    let mut returns = Vec::new();
+    let mut equity = initial;
+    let mut observed = 0;
+    for (&day, &(count, mark)) in days {
+        let pnl = mark - equity;
+        rows.push(json!({"date": super::account::date(day), "observedBarCount": count, "equity": mark, "pnl": pnl}));
+        if equity > 0.0 {
+            returns.push(pnl / equity);
+        }
+        equity = mark;
+        observed += count;
+    }
+    if observed != expected || observed == 0 {
+        return Err(invalid("incomplete Studio data-day equity"));
+    }
+    let contract = json!({
+        "schemaVersion": metrics::DAY_VERSION, "status": "OBSERVED",
+        "observationBasis": metrics::DAY_BASIS, "timezone": metrics::MARKET_ZONE,
+        "sessionCount": rows.len(), "observedBarCount": observed,
+        "accountingBasis": "OBSERVED_LAST_BAR_MTM_WITH_TERMINAL_SETTLEMENT",
+    });
+    Ok(DayEquity { rows, contract, ending: equity, returns })
+}
 
 struct Source {
     key: String,
@@ -59,6 +94,59 @@ fn utc_z(epoch: i64) -> String {
     DateTime::from_timestamp(epoch, 0)
         .expect("validated report clock")
         .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub(super) struct TradeExecution<'a> {
+    pub(super) index: usize,
+    pub(super) side: Side,
+    pub(super) entry_time: i64,
+    pub(super) exit_time: i64,
+    pub(super) entry_price: f64,
+    pub(super) exit_price: f64,
+    pub(super) raw_entry: f64,
+    pub(super) raw_exit: f64,
+    pub(super) slippage_ticks: f64,
+    pub(super) net: f64,
+    pub(super) gross: f64,
+    pub(super) fee: f64,
+    pub(super) mae: f64,
+    pub(super) mfe: f64,
+    pub(super) reason: &'a str,
+    pub(super) rule: Option<&'a str>,
+    pub(super) initial_stop: Option<f64>,
+    pub(super) initial_risk: Option<f64>,
+    pub(super) protection: Option<&'a super::ledger::Protection>,
+}
+
+pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
+    let mut slippage = json!({
+        "model": "fixed_ticks", "ticksPerFill": trade.slippage_ticks, "tickSize": TICK_SIZE,
+        "entryRawPrice": trade.raw_entry, "entryPriceImpact": (trade.entry_price - trade.raw_entry).abs(),
+        "exitRawPrice": trade.raw_exit, "exitPriceImpact": (trade.exit_price - trade.raw_exit).abs(),
+        "executionPriceVersion": PRICE_VERSION,
+    });
+    if let Some(protection) = trade.protection {
+        slippage = decorate(&slippage, json!({
+            "theoreticalTriggerPrice": protection.theoretical_price, "executableOrderPrice": protection.order_price,
+            "orderType": if protection.reason == "stop_loss" { "STP" } else { "LMT" },
+            "priceIncrement": TICK_SIZE,
+        }));
+    }
+    json!({
+        "tradeId": format!("trade_{:04}", trade.index + 1), "symbol": SYMBOL, "side": trade.side.position(),
+        "quantity": 1.0, "entryTime": utc_z(trade.entry_time), "entryPrice": trade.entry_price,
+        "exitTime": utc_z(trade.exit_time), "exitPrice": trade.exit_price,
+        "pnl": trade.net, "exitReason": trade.reason, "holdingSeconds": (trade.exit_time - trade.entry_time) as f64,
+        "mae": trade.mae, "mfe": trade.mfe, "eeRuleId": trade.rule, "riskTrigger": null,
+        "initialStopRisk": {
+            "schemaVersion": "initial-stop-risk.v1", "basis": "CLOSED_LOT_QUANTITY",
+            "state": if trade.initial_risk.is_some() { "OBSERVED" } else { "UNKNOWN" },
+            "initialStopPrice": trade.initial_stop, "initialRiskPoints": trade.initial_risk,
+            "initialRiskAmount": trade.initial_risk.map(|points| points * POINT_VALUE),
+        },
+        "pointValue": POINT_VALUE, "grossPnl": trade.gross, "commission": trade.fee,
+        "slippageEvidence": slippage, "orderRunnerPlan": null,
+    })
 }
 
 fn digest(value: &Value) -> String {
@@ -142,23 +230,15 @@ fn trades<'a>(
             return Err(invalid("invalid or repeated report settlement"));
         }
         let source = sources.get(&fill.source).ok_or_else(|| invalid("missing report source"))?;
-        let points = (fill.price - fill.initial_stop).abs();
         let rule = exit.protection.as_ref().map(|_| exit.reason);
-        let mut slippage = json!({"model":"fixed_ticks","ticksPerFill":input.spec.slippage_ticks,"tickSize":TICK_SIZE,
-            "entryRawPrice":fill.raw_price,"entryPriceImpact":(fill.price-fill.raw_price).abs(),
-            "exitRawPrice":exit.raw_price,"exitPriceImpact":(exit.price-exit.raw_price).abs(),
-            "executionPriceVersion":PRICE_VERSION});
-        if let Some(p) = &exit.protection {
-            slippage = decorate(&slippage, json!({"theoreticalTriggerPrice":p.theoretical_price,"executableOrderPrice":p.order_price,
-                "orderType":if p.reason == "stop_loss" {"STP"} else {"LMT"},"priceIncrement":TICK_SIZE}));
-        }
-        let mut row = json!({"tradeId":format!("trade_{:04}",index+1),"symbol":SYMBOL,"side":fill.side.position(),
-            "quantity":1.0,"entryTime":utc_z(fill.time),"entryPrice":fill.price,"exitTime":utc_z(exit.time),"exitPrice":exit.price,
-            "pnl":exit.net,"exitReason":exit.reason,"holdingSeconds":(exit.time-fill.time) as f64,
-            "mae":exit.mae,"mfe":exit.mfe,"eeRuleId":rule,"riskTrigger":null,
-            "initialStopRisk":{"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":"OBSERVED",
-                               "initialStopPrice":fill.initial_stop,"initialRiskPoints":points,"initialRiskAmount":points*POINT_VALUE},
-            "pointValue":POINT_VALUE,"grossPnl":exit.gross,"commission":exit.fee,"slippageEvidence":slippage,"orderRunnerPlan":null});
+        let mut row = trade_row(TradeExecution {
+            index, side: fill.side, entry_time: fill.time, exit_time: exit.time,
+            entry_price: fill.price, exit_price: exit.price, raw_entry: fill.raw_price, raw_exit: exit.raw_price,
+            slippage_ticks: input.spec.slippage_ticks, net: exit.net, gross: exit.gross, fee: exit.fee,
+            mae: exit.mae, mfe: exit.mfe, reason: exit.reason, rule,
+            initial_stop: Some(fill.initial_stop), initial_risk: Some((fill.price - fill.initial_stop).abs()),
+            protection: exit.protection.as_ref(),
+        });
         if simulation {
             row = decorate(&row, json!({"holdingBars":exit.holding_bars,"entryOrder":{
                 "quantity":1.0,"filledEntryQuantity":1.0,"timestamp":utc_clock(fill.source),"sourceSignalKey":source.key,"nativeOrderId":source.order_id},

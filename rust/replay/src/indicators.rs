@@ -87,6 +87,42 @@ impl Rsi {
     }
 }
 
+/// Wilder ATR using the bar range alone across intraday feed gaps.
+pub(crate) struct Atr {
+    length: u32,
+    interval: i64,
+    previous: Option<(i64, f64)>,
+    count: u32,
+    range_sum: f64,
+    running: Option<f64>,
+}
+
+impl Atr {
+    pub(crate) fn new(length: u32, interval: i64) -> Self {
+        Self { length, interval, previous: None, count: 0, range_sum: 0.0, running: None }
+    }
+
+    pub(crate) fn update(&mut self, timestamp: i64, high: f64, low: f64, close: f64) -> Option<f64> {
+        let mut range = high - low;
+        if let Some((last_timestamp, last_close)) = self.previous.replace((timestamp, close))
+            && (!(1..86400).contains(&self.interval) || timestamp - last_timestamp <= self.interval * 2)
+        {
+            range = range.max((high - last_close).abs()).max((low - last_close).abs());
+        }
+        let length = f64::from(self.length);
+        if let Some(running) = self.running {
+            self.running = Some((running * (length - 1.0) + range) / length);
+        } else {
+            self.count += 1;
+            self.range_sum += range;
+            if self.count == self.length {
+                self.running = Some(self.range_sum / length);
+            }
+        }
+        self.running
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +141,13 @@ mod tests {
         assert_eq!(rsi.update(12.0), None);
         assert_eq!(rsi.update(11.0), Some(100.0 - 100.0 / 3.0));
         assert_eq!(rsi.update(12.0), Some(80.0));
+    }
+
+    #[test]
+    fn wilder_atr_keeps_its_average_but_excludes_reopening_gap() {
+        let mut atr = Atr::new(2, 300);
+        assert_eq!(atr.update(0, 12.0, 10.0, 11.0), None);
+        assert_eq!(atr.update(600, 17.0, 16.0, 16.0), Some(4.0));
+        assert_eq!(atr.update(1500, 30.0, 28.0, 29.0), Some(3.0));
     }
 }

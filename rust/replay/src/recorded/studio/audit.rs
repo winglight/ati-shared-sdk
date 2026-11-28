@@ -152,7 +152,7 @@ impl Audit {
                     let proof = proofs
                         .get_mut(key)
                         .ok_or_else(|| invalid("admission has no proof"))?;
-                    let close = utc_clock(time + 60).replace('T', " ");
+                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
                     require(
                         active.is_none()
                             && pending_entry.is_none()
@@ -215,7 +215,7 @@ impl Audit {
                     let proof = proofs
                         .get_mut(key)
                         .ok_or_else(|| invalid("blocked proof missing"))?;
-                    let close = utc_clock(time + 60).replace('T', " ");
+                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
                     require(
                         active.is_some_and(|trade| trade.source.key == *blocker)
                             && proof["disposition"].is_null()
@@ -292,7 +292,7 @@ impl Audit {
                             && lot.exit.time == *time
                             && settled.insert(key)
                             && lot.fill.time >= input.spec.start
-                            && *time <= input.facts.execution.last_bar + 60,
+                            && *time <= input.facts.execution.last_bar + input.spec.primary_bar_seconds,
                         "settlement failed causal identity or chronology",
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
@@ -390,7 +390,7 @@ impl Audit {
         attestation["receiptDigest"] = json!(digest(&attestation));
         let causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":"PASS","scope":"SHARED_HISTORICAL_REPLAY_STREAM",
             "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":[],"reasons":[],"issueCounts":{},
-            "sourceStreamDigest":attestation["sourceStreamDigest"],"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+60),
+            "sourceStreamDigest":attestation["sourceStreamDigest"],"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+input.spec.primary_bar_seconds),
             "counts":counts,"accountRuleEvidence":summary,"accountAuditReceipt":attestation});
         Ok(Self {
             account,

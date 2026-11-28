@@ -372,7 +372,7 @@ impl<'a, R: Read> Bars<'a, R> {
         }
         self.previous = Some(time);
         self.count += 1;
-        Ok(Some(Bar { end, open, high, low, close, ny_close_second: clock, volume, source_flags }))
+        Ok(Some(Bar { start: time, end, open, high, low, close, ny_close_second: clock, volume, source_flags }))
     }
 }
 
@@ -457,7 +457,7 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
     let input = replay_bars(
         &evidence,
         ReportSpec {
-            start: plan.start, end: plan.end, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
+            start: plan.start, end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
             exit_plan: params.exits,

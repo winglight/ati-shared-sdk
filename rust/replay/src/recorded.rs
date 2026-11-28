@@ -24,12 +24,14 @@ use crate::{
 mod account;
 mod ledger;
 mod historical;
+mod single_clock;
 mod studio;
 
 pub use historical::{
     PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
 };
 pub use studio::run as run_studio;
+pub use single_clock::{SignalTraceTask, run as run_single_clock_signals};
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
 
@@ -59,6 +61,7 @@ struct Fingerprint {
 
 #[derive(Clone, Copy, Debug)]
 struct Bar {
+    start: i64,
     end: i64,
     open: f64,
     high: f64,
@@ -88,6 +91,7 @@ struct Decision {
 struct ReportSpec {
     start: i64,
     end: i64,
+    primary_bar_seconds: i64,
     run_id: String,
     initial_cash: f64,
     slippage_ticks: f64,
@@ -144,7 +148,7 @@ impl Display {
 
     fn observe(&mut self, index: usize, bar: Bar, filled: bool) -> Result<()> {
         if self.virtual_windows {
-            while self.window_ends.front().is_some_and(|end| bar.end - 60 > *end) {
+            while self.window_ends.front().is_some_and(|end| bar.start > *end) {
                 self.flush_window();
                 self.window_ends.pop_front();
             }
@@ -439,6 +443,8 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
                 || previous.is_none() && t != fingerprint.start
                 || !(0..86_400).contains(&ny)
                 || ny % 60 != 0
+                || !volume.is_finite()
+                || volume < 0.0
                 || [open, high, low, close]
                     .iter()
                     .any(|p| !p.is_finite() || *p <= 0.0 || p % 0.25 != 0.0)
@@ -454,6 +460,7 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
                 <= end
             {
                 rows.push(Bar {
+                    start: t,
                     end: t + width,
                     open,
                     high,
@@ -514,13 +521,13 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
     let primary = gather("1m", 60)?;
     let signal = gather("5m", 300)?;
     let trend = trend_features(gather("15m", 900)?.into_iter().map(Ok), BBE75.ema)?;
-    let count = primary.iter().filter(|bar| bar.end - 60 >= start).count();
+    let count = primary.iter().filter(|bar| bar.start >= start).count();
     fs::create_dir(output)?;
     let signals = record_features(output, signal.into_iter().map(Ok), &trend, BBE75, None, true)?;
     replay_bars(
         output,
         ReportSpec {
-            start, end, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
+            start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
             request: None, request_identity: None, backtest_metadata: None, record_account: true, exit_plan: BBE75_EXITS,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,
@@ -560,7 +567,7 @@ fn replay_bars(
     let mut index = 0;
     for row in primary {
         let row = row?;
-        let time = row.end - 60;
+        let time = row.start;
         let mut latest = None;
         while let Some(next) = cursor.next_if(|next| next.end <= row.end) {
             latest = Some(next);
@@ -618,6 +625,7 @@ mod tests {
 
     fn bar(end: i64, high: f64, low: f64, close: f64) -> Bar {
         Bar {
+            start: end - 60,
             end,
             open: close,
             high,

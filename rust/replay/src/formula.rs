@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 
 use crate::{Result, invalid};
 
+const MAX_FORMULA_BARS: usize = 10_000;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Scalar<'a> {
     Null,
@@ -131,11 +133,74 @@ enum Expression {
     String(String),
     Input(usize),
     Call(ScalarFunction, Vec<Self>),
+    Lag(Box<Self>, usize),
+    Window { function: WindowFunction, input: usize, length: usize },
     Not(Box<Self>),
     Minus(Box<Self>),
     BooleanPair { left: Box<Self>, right: Box<Self>, conjunction: bool },
     Arithmetic { left: Box<Self>, right: Box<Self>, operator: Arithmetic },
     Comparison { left: Box<Self>, tail: Vec<(Compare, Self)> },
+}
+
+#[derive(Debug)]
+enum WindowFunction {
+    Highest,
+    Lowest,
+    Sum,
+    Mean,
+    Std,
+    Wma,
+}
+
+impl WindowFunction {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "highest" => Self::Highest,
+            "lowest" => Self::Lowest,
+            "rolling_sum" => Self::Sum,
+            "rolling_mean" => Self::Mean,
+            "rolling_std" => Self::Std,
+            "rolling_wma" => Self::Wma,
+            _ => return None,
+        })
+    }
+
+    fn evaluate<'a>(
+        &self, lookup: &impl Fn(usize, usize) -> Scalar<'a>, input: usize, age: usize, length: usize,
+    ) -> Scalar<'a> {
+        let values = || (age..age + length).rev().filter_map(|row| match lookup(input, row) {
+            Scalar::Number(number) => Some(number),
+            _ => None,
+        });
+        let value = match self {
+            Self::Highest => values().reduce(f64::max),
+            Self::Lowest => values().reduce(f64::min),
+            _ => {
+                let mut sum = 0.0;
+                let mut count = 0;
+                for value in values() {
+                    count += 1;
+                    sum += if matches!(self, Self::Wma) { value * count as f64 } else { value };
+                }
+                if count != length {
+                    return Scalar::Null;
+                }
+                let length = length as f64;
+                let mean = sum / length;
+                Some(match self {
+                    Self::Sum => sum,
+                    Self::Mean => mean,
+                    Self::Std => (values().map(|value| {
+                        let deviation = value - mean;
+                        deviation * deviation
+                    }).sum::<f64>() / length).sqrt(),
+                    Self::Wma => sum / (length * (length + 1.0) / 2.0),
+                    _ => unreachable!("extrema are handled separately"),
+                })
+            }
+        };
+        value.map_or(Scalar::Null, Scalar::Number)
+    }
 }
 
 impl Expression {
@@ -153,33 +218,75 @@ impl Expression {
                 left.supports_bounded_transform()
                     && tail.iter().all(|(_, right)| right.supports_bounded_transform())
             }
+            Self::Lag(..) | Self::Window { .. } => false,
             _ => true,
         }
     }
 
-    fn evaluate<'a>(&'a self, inputs: &[Scalar<'a>]) -> Result<Scalar<'a>> {
+    fn lookback(&self) -> usize {
+        match self {
+            Self::Lag(expression, age) => expression.lookback() + age,
+            Self::Window { length, .. } => length - 1,
+            Self::Call(_, arguments) => arguments.iter().map(Self::lookback).max().unwrap_or(0),
+            Self::Not(value) | Self::Minus(value) => value.lookback(),
+            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. } => {
+                left.lookback().max(right.lookback())
+            }
+            Self::Comparison { left, tail } => tail.iter().fold(left.lookback(), |limit, (_, right)| {
+                limit.max(right.lookback())
+            }),
+            _ => 0,
+        }
+    }
+
+    fn collect_inputs(&self, slots: &mut Vec<usize>) {
+        match self {
+            Self::Input(slot) | Self::Window { input: slot, .. } => slots.push(*slot),
+            Self::Lag(value, _) | Self::Not(value) | Self::Minus(value) => value.collect_inputs(slots),
+            Self::Call(_, arguments) => {
+                for argument in arguments {
+                    argument.collect_inputs(slots);
+                }
+            }
+            Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. } => {
+                left.collect_inputs(slots);
+                right.collect_inputs(slots);
+            }
+            Self::Comparison { left, tail } => {
+                left.collect_inputs(slots);
+                for (_, right) in tail {
+                    right.collect_inputs(slots);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn evaluate<'a>(&'a self, lookup: &impl Fn(usize, usize) -> Scalar<'a>, age: usize) -> Result<Scalar<'a>> {
         Ok(match self {
             Self::Null => Scalar::Null,
             Self::Boolean(value) => Scalar::Bool(*value),
             Self::Number(value) => Scalar::Number(*value),
             Self::String(value) => Scalar::Text(value),
-            Self::Input(index) => inputs[*index],
+            Self::Input(index) => lookup(*index, age),
             Self::Call(function, arguments) => {
-                let values = arguments.iter().map(|arg| arg.evaluate(inputs))
+                let values = arguments.iter().map(|arg| arg.evaluate(lookup, age))
                     .collect::<Result<Vec<_>>>()?;
                 function.evaluate(&values)?
             }
-            Self::Not(operand) => Scalar::Bool(!operand.evaluate(inputs)?.truth()),
-            Self::Minus(operand) => operand.evaluate(inputs)?.number()
+            Self::Lag(expression, offset) => expression.evaluate(lookup, age + offset)?,
+            Self::Window { function, input, length } => function.evaluate(lookup, *input, age, *length),
+            Self::Not(operand) => Scalar::Bool(!operand.evaluate(lookup, age)?.truth()),
+            Self::Minus(operand) => operand.evaluate(lookup, age)?.number()
                 .map_or(Scalar::Null, |value| Scalar::Number(-value)),
             Self::BooleanPair { left, right, conjunction } => {
-                let left = left.evaluate(inputs)?.truth();
-                let right = right.evaluate(inputs)?.truth();
+                let left = left.evaluate(lookup, age)?.truth();
+                let right = right.evaluate(lookup, age)?.truth();
                 Scalar::Bool(if *conjunction { left && right } else { left || right })
             }
             Self::Arithmetic { left, right, operator } => {
-                let left = left.evaluate(inputs)?;
-                let right = right.evaluate(inputs)?;
+                let left = left.evaluate(lookup, age)?;
+                let right = right.evaluate(lookup, age)?;
                 let Some((left, right)) = left.number().zip(right.number()) else {
                     return Ok(Scalar::Null);
                 };
@@ -192,9 +299,9 @@ impl Expression {
                 })
             }
             Self::Comparison { left, tail } => {
-                let mut value = left.evaluate(inputs)?;
+                let mut value = left.evaluate(lookup, age)?;
                 for (operator, right) in tail {
-                    let next = right.evaluate(inputs)?;
+                    let next = right.evaluate(lookup, age)?;
                     let presence_test = tail.len() == 1
                         && (matches!(left.as_ref(), Self::Null) || matches!(right, Self::Null));
                     if !operator.apply(value, next, presence_test)? {
@@ -212,6 +319,7 @@ impl Expression {
 pub(crate) struct ScalarFormula {
     expression: Expression,
     inputs: usize,
+    lookback: usize,
 }
 
 impl ScalarFormula {
@@ -224,7 +332,11 @@ impl ScalarFormula {
         if parser.tokens.peek().is_some() {
             return Err(invalid("unexpected syntax after historical formula"));
         }
-        Ok(Self { expression, inputs: inputs.len() })
+        let lookback = expression.lookback();
+        if lookback >= MAX_FORMULA_BARS {
+            return Err(invalid("historical formula exceeds the retained bar limit"));
+        }
+        Ok(Self { expression, inputs: inputs.len(), lookback })
     }
 
     pub(crate) fn supports_bounded_transform(&self) -> bool {
@@ -244,7 +356,27 @@ impl ScalarFormula {
         if values.len() != self.inputs {
             return Err(invalid("missing historical formula input slots"));
         }
-        self.expression.evaluate(values)
+        self.evaluate_with_history(|slot, age| {
+            if age == 0 { values[slot] } else { Scalar::Null }
+        })
+    }
+
+    pub(crate) fn lookback(&self) -> usize {
+        self.lookback
+    }
+
+    pub(crate) fn input_dependencies(&self) -> Vec<usize> {
+        let mut slots = Vec::new();
+        self.expression.collect_inputs(&mut slots);
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    pub(crate) fn evaluate_with_history<'a>(
+        &'a self, lookup: impl Fn(usize, usize) -> Scalar<'a>,
+    ) -> Result<Scalar<'a>> {
+        self.expression.evaluate(&lookup, 0)
     }
 }
 
@@ -252,11 +384,13 @@ impl ScalarFormula {
 enum Token<'a> {
     Identifier(&'a str),
     Text(&'a str),
-    Number(f64),
+    Number(f64, bool),
     Arithmetic(Arithmetic),
     Compare(Compare),
     Left,
     Right,
+    OpenBracket,
+    CloseBracket,
     Comma,
 }
 
@@ -278,12 +412,13 @@ fn tokenize(mut source: &str) -> Result<Vec<Token<'_>>> {
             }
             b'0'..=b'9' => {
                 let length = source.bytes().take_while(|byte| byte.is_ascii_digit() || *byte == b'.').count();
-                let parsed = source[..length].parse::<f64>()?;
+                let literal = &source[..length];
+                let parsed = literal.parse::<f64>()?;
                 if !parsed.is_finite() {
                     return Err(invalid("nonfinite historical formula literal"));
                 }
                 source = &source[length..];
-                Token::Number(parsed)
+                Token::Number(parsed, !literal.contains('.'))
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let length = source.bytes().take_while(|byte| {
@@ -293,7 +428,7 @@ fn tokenize(mut source: &str) -> Result<Vec<Token<'_>>> {
                 source = &source[length..];
                 Token::Identifier(name)
             }
-            b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' => {
+            b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b'[' | b']' | b',' => {
                 source = &source[1..];
                 match current {
                     b'+' => Token::Arithmetic(Arithmetic::Add),
@@ -302,6 +437,8 @@ fn tokenize(mut source: &str) -> Result<Vec<Token<'_>>> {
                     b'/' => Token::Arithmetic(Arithmetic::Divide),
                     b'(' => Token::Left,
                     b')' => Token::Right,
+                    b'[' => Token::OpenBracket,
+                    b']' => Token::CloseBracket,
                     _ => Token::Comma,
                 }
             }
@@ -330,10 +467,27 @@ struct Parser<'a, 'b> {
 }
 
 impl Parser<'_, '_> {
+    fn input(&self, name: &str) -> Result<usize> {
+        self.inputs.iter().position(|&slot| slot == name)
+            .ok_or_else(|| invalid(format!("unknown historical formula input {name}")))
+    }
+
     fn call(&mut self, name: &str, depth: usize) -> Result<Expression> {
+        self.tokens.next();
+        if let Some(function) = WindowFunction::parse(name) {
+            let (
+                Some(Token::Identifier(input)), Some(Token::Comma),
+                Some(Token::Number(length, true)), Some(Token::Right),
+            ) = (self.tokens.next(), self.tokens.next(), self.tokens.next(), self.tokens.next()) else {
+                return Err(invalid("historical windows require a feature name and literal length"));
+            };
+            if !(1.0..=MAX_FORMULA_BARS as f64).contains(&length) {
+                return Err(invalid("invalid historical window length"));
+            }
+            return Ok(Expression::Window { function, input: self.input(input)?, length: length as usize });
+        }
         let function = ScalarFunction::parse(name)
             .ok_or_else(|| invalid(format!("historical scalar formula function unsupported: {name}")))?;
-        self.tokens.next();
         let mut arguments = Vec::new();
         loop {
             arguments.push(self.expression(0, depth + 1)?);
@@ -359,12 +513,8 @@ impl Parser<'_, '_> {
             Some(Token::Identifier(name)) if matches!(self.tokens.peek(), Some(Token::Left)) => {
                 self.call(name, depth)?
             }
-            Some(Token::Identifier(name)) => {
-                let index = self.inputs.iter().position(|&slot| slot == name)
-                    .ok_or_else(|| invalid(format!("unknown historical formula input {name}")))?;
-                Expression::Input(index)
-            }
-            Some(Token::Number(value)) => Expression::Number(value),
+            Some(Token::Identifier(name)) => Expression::Input(self.input(name)?),
+            Some(Token::Number(value, _)) => Expression::Number(value),
             Some(Token::Text(value)) => Expression::String(value.to_owned()),
             Some(Token::Arithmetic(Arithmetic::Add)) => self.expression(7, depth + 1)?,
             Some(Token::Arithmetic(Arithmetic::Subtract)) =>
@@ -378,6 +528,21 @@ impl Parser<'_, '_> {
             }
             _ => return Err(invalid("missing historical formula operand")),
         };
+        while matches!(self.tokens.peek(), Some(Token::OpenBracket)) {
+            self.tokens.next();
+            let age = match self.tokens.next() {
+                Some(Token::Number(0.0, true)) => 0,
+                Some(Token::Arithmetic(Arithmetic::Subtract)) => match self.tokens.next() {
+                    Some(Token::Number(value, true)) if (1.0..MAX_FORMULA_BARS as f64).contains(&value) => value as usize,
+                    _ => return Err(invalid("invalid historical formula lag")),
+                },
+                _ => return Err(invalid("historical formula requires a causal literal offset")),
+            };
+            if !matches!(self.tokens.next(), Some(Token::CloseBracket)) {
+                return Err(invalid("missing closing bracket in historical formula"));
+            }
+            left = Expression::Lag(Box::new(left), age);
+        }
         loop {
             let rank = match self.tokens.peek() {
                 Some(Token::Identifier("or")) => 1,
@@ -446,5 +611,30 @@ mod tests {
         assert_eq!(formula.evaluate(&[Scalar::Number(4.0), Scalar::Number(2.0)]).unwrap(), Scalar::Bool(true));
         assert_eq!(formula.evaluate(&[Scalar::Number(4.0), Scalar::Number(0.0)]).unwrap(), Scalar::Bool(false));
         assert_eq!(formula.evaluate(&[Scalar::Null, Scalar::Number(2.0)]).unwrap(), Scalar::Bool(false));
+    }
+
+    #[test]
+    fn offsets_completed_windows_and_preserves_incomplete_window_rules() {
+        let evaluate = |source, through| {
+            let formula = ScalarFormula::compile(source, &["volume"]).unwrap();
+            let data = [2.0, 6.0, 10.0];
+            formula.evaluate_with_history(|_, age| {
+                (through as usize).checked_sub(age)
+                    .map_or(Scalar::Null, |index| Scalar::Number(data[index]))
+            }).unwrap().number()
+        };
+        assert_eq!(evaluate("highest(volume, 7)", 0), Some(2.0));
+        assert_eq!(evaluate("lowest(volume, 7)[-1]", 2), Some(2.0));
+        assert_eq!(evaluate("volume / rolling_mean(volume, 2)[-1]", 1), None);
+        assert_eq!(evaluate("volume / rolling_mean(volume, 2)[-1]", 2), Some(2.5));
+        assert_eq!(evaluate("rolling_sum(volume, 3)", 2), Some(18.0));
+        assert_eq!(evaluate("rolling_std(volume, 2)", 2), Some(2.0));
+        assert_eq!(evaluate("rolling_wma(volume, 2)", 2), Some(26.0 / 3.0));
+        let formula = ScalarFormula::compile("rolling_mean(volume, 20)[-1]", &["volume"]).unwrap();
+        assert_eq!(formula.lookback(), 20);
+        assert!(!formula.supports_bounded_transform());
+        for invalid in ["volume[1]", "volume[-1.0]", "highest(volume[-1], 5)", "highest(volume, 2.0)"] {
+            assert!(ScalarFormula::compile(invalid, &["volume"]).is_err(), "{invalid}");
+        }
     }
 }

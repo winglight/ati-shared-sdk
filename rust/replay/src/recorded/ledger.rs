@@ -15,7 +15,7 @@ use crate::{
     plan::{POINT_VALUE, TICK_SIZE},
 };
 
-const FEE_PER_SIDE: f64 = 0.61;
+pub(super) const FEE_PER_SIDE: f64 = 0.61;
 
 impl Side {
     pub(super) fn direction(self) -> f64 {
@@ -59,27 +59,20 @@ pub(super) struct Protection {
 }
 
 impl Position {
+    fn account_observation(&self) -> account::PositionObservation<'_> {
+        account::PositionObservation {
+            side: self.side,
+            entry_price: self.entry_price,
+            source_key: &self.account_key,
+        }
+    }
+
     fn protective_fill(&self, bar: Bar) -> Option<Protection> {
         let is_short = self.side == Side::Short;
-        let stop = on_grid(self.stop, is_short);
-        let target = on_grid(self.target, !is_short);
-        if if is_short {
-            bar.high >= stop
-        } else {
-            bar.low <= stop
-        } {
-            let raw = if is_short {
-                stop.max(bar.open)
-            } else {
-                stop.min(bar.open)
-            };
-            return Some(Protection {
-                raw_price: raw.clamp(bar.low, bar.high),
-                theoretical_price: self.stop,
-                order_price: stop,
-                reason: "stop_loss",
-            });
+        if let Some(stop) = stop_fill(bar, self.side, self.stop) {
+            return Some(stop);
         }
+        let target = on_grid(self.target, !is_short);
         if if is_short {
             bar.low <= target
         } else {
@@ -116,7 +109,23 @@ impl Position {
     }
 }
 
-fn on_grid(price: f64, up: bool) -> f64 {
+pub(super) fn stop_fill(bar: Bar, side: Side, theoretical_price: f64) -> Option<Protection> {
+    let short = side == Side::Short;
+    let stop = on_grid(theoretical_price, short);
+    let touched = if short { bar.high >= stop } else { bar.low <= stop };
+    if !touched {
+        return None;
+    }
+    let raw = if short { stop.max(bar.open) } else { stop.min(bar.open) };
+    Some(Protection {
+        raw_price: raw.clamp(bar.low, bar.high),
+        theoretical_price,
+        order_price: stop,
+        reason: "stop_loss",
+    })
+}
+
+pub(super) fn on_grid(price: f64, up: bool) -> f64 {
     let ticks = price / TICK_SIZE;
     if up {
         ticks.ceil() * TICK_SIZE
@@ -202,7 +211,7 @@ impl ReportExecution {
         day.0 += 1;
         day.1 = equity;
         let drawdown = self.update_equity(equity);
-        let time = bar.end - 60;
+        let time = bar.start;
         self.last_equity = (time, equity, drawdown);
         if stride.is_none_or(|stride| self.bars % stride == 0) || total == Some(self.bars + 1) {
             self.extrema.push(self.last_equity);
@@ -252,7 +261,7 @@ impl<'a, W: Write> Ledger<'a, W> {
     }
 
     pub fn step(&mut self, bar: Bar, signal: Option<(Side, f64)>) -> Result<bool> {
-        let time = bar.end - 60;
+        let time = bar.start;
         let mut filled = false;
         if let Some((source, side, reference, account_key)) = self.pending.take() {
             let direction = side.direction();
@@ -311,7 +320,7 @@ impl<'a, W: Write> Ledger<'a, W> {
             });
             account.observe(
                 clock,
-                self.position.as_ref(),
+                self.position.as_ref().map(Position::account_observation),
                 self.cash,
                 pre_equity,
                 filled,
@@ -382,7 +391,14 @@ impl<'a, W: Write> Ledger<'a, W> {
             .as_ref()
             .map_or(self.cash, |position| position.adverse_mark(self.cash, bar));
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
-            account.observe(clock, self.position.as_ref(), self.cash, post_equity, false, false)?;
+            account.observe(
+                clock,
+                self.position.as_ref().map(Position::account_observation),
+                self.cash,
+                post_equity,
+                false,
+                false,
+            )?;
         }
         let held = self.position.as_ref().map(|position| {
             (
@@ -491,7 +507,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 .execution
                 .extrema
                 .last_mut()
-                .expect("observed terminal curve sample") = (bar.end - 60, self.cash, drawdown);
+                .expect("observed terminal curve sample") = (bar.start, self.cash, drawdown);
         }
         if self.total.is_some_and(|expected| self.execution.bars != expected) || self.pending.is_some() {
             return Err(invalid("incomplete BBE75 report facts"));

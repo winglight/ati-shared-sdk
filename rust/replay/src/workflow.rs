@@ -70,6 +70,23 @@ impl<'a> WorkflowGraph<'a> {
         self.nodes[id]["type"].as_str().expect("validated node type")
     }
 
+    pub(crate) fn node(&self, id: &str) -> &'a Value {
+        self.nodes[id]
+    }
+
+    pub(crate) fn sole_edge(&self, node: &str, port: &str, path: &str) -> Result<&'a Value> {
+        let edges = &self.inputs[node];
+        let [edge] = edges.as_slice() else {
+            return Err(invalid(format!("expected one incoming edge for {node}")));
+        };
+        if edge["toInputKey"] != port || edge["fromPath"] != path || !edge["when"].is_null()
+            || !edge["toInputHandle"].is_null()
+        {
+            return Err(invalid(format!("unsupported historical workflow edge for {node}.{port}")));
+        }
+        Ok(edge)
+    }
+
     pub(crate) fn single_input(&self, node: &str, port: &str) -> Result<&'a str> {
         let mut matches = self.inputs[node].iter().filter(|edge| edge["toInputKey"] == port);
         let Some(edge) = matches.next() else {
