@@ -16,6 +16,7 @@ from .spec_layering import StrategyRiskOverlayV3, StrategyExitLifecycleV3
 
 _EE_TYPES_BY_SEMANTIC = {
     "source_execution.pine_atr_bracket.v1": "sourceExecution",
+    "source_execution.next_cash_close.v1": "sourceCashSessionHold",
     "hard_stop.fixed_points": "hardStop",
     "hard_stop.percent": "hardStop",
     "hard_stop.atr_multiple": "hardStop",

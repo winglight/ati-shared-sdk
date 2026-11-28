@@ -405,7 +405,7 @@ def evaluate_ee(spec: ExitEngineSpec, context: EEContext, market: EEMarketSnapsh
     # Direct consumers may supply a V2 spec or mutate params after validation.
     # Reject invalid enabled rules before changing position state or taking an action.
     layers = spec.strategy_ee_spec.layers
-    if any(rule.enabled and str(rule.type).strip().replace("_", "").lower() == "sourceexecution"
+    if any(rule.enabled and str(rule.type).strip().replace("_", "").lower() in {"sourceexecution", "sourcecashsessionhold"}
            for rule in (*layers.risk, *layers.profit, *layers.state)):
         raise ValueError("source_execution_owner_required")
     if sum(rule.enabled and resolve_ee_rule_semantic(rule.type, rule.params) == "take_profit.reference_price" for rule in layers.profit) > 1:

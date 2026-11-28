@@ -35,6 +35,27 @@ def _schedule(year):
     return schedule
 
 
+@lru_cache(maxsize=2048)
+def next_cash_close_after_session(day):
+    """Return the next actual cash close for an exchange session date."""
+    sessions = _schedule(day.year)
+    if day not in sessions:
+        return None
+    next_day = min((item for item in sessions if item > day), default=None)
+    if next_day is not None:
+        return sessions[next_day][1]
+    following = _schedule(day.year + 1)
+    return following[min(following)][1]
+
+
+def next_cash_close_after_entry(entered):
+    day = entered.astimezone(NEW_YORK).date()
+    session = _schedule(day.year).get(day)
+    if session is None or entered != session[1]:
+        return None
+    return next_cash_close_after_session(day)
+
+
 def _minutes(context, state):
     for row in context.rows:
         if (row.get('timeframe') or row.get('interval') or context.variables.get('timeframe')) != '1m':

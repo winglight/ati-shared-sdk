@@ -27,9 +27,11 @@ def _spec_identity(kind: str, workflow_id: str | None, strategy_id: str | None =
 
 
 SOURCE_EXECUTION_EE_SEMANTIC = "source_execution.pine_atr_bracket.v1"
+CASH_SESSION_HOLD_EE_SEMANTIC = "source_execution.next_cash_close.v1"
 
 _EE_RULES: dict[str, dict[str, Any]] = {
     SOURCE_EXECUTION_EE_SEMANTIC: {"layer": "state", "type": "sourceExecution"},
+    CASH_SESSION_HOLD_EE_SEMANTIC: {"layer": "state", "type": "sourceCashSessionHold"},
     "hard_stop.fixed_points": {"layer": "risk", "type": "hardStop"},
     "hard_stop.percent": {"layer": "risk", "type": "hardStop"},
     "hard_stop.atr_multiple": {"layer": "risk", "type": "hardStop"},
@@ -400,6 +402,8 @@ def resolve_ee_rule_semantic(
     unit = str(values.get("unit") or "").strip().lower()
     if type_token == "sourceexecution":
         return SOURCE_EXECUTION_EE_SEMANTIC if values.get("schemaVersion") == "pine-ema-reclaim.v1" else None
+    if type_token == "sourcecashsessionhold":
+        return CASH_SESSION_HOLD_EE_SEMANTIC if not values else None
     if type_token == "hardstop":
         candidates = {
             candidate
@@ -595,7 +599,8 @@ def require_executable_exit_engine_spec(
                 rule.type, rule.params, rule_id=rule.rule_id, layer=rule.layer
             )
             executable.append(rule)
-    if any(resolve_ee_rule_semantic(rule.type, rule.params) == SOURCE_EXECUTION_EE_SEMANTIC for rule in executable) and len(executable) != 1:
+    if any(resolve_ee_rule_semantic(rule.type, rule.params) in {
+            SOURCE_EXECUTION_EE_SEMANTIC, CASH_SESSION_HOLD_EE_SEMANTIC} for rule in executable) and len(executable) != 1:
         raise ValueError("source_execution_ee_must_be_exclusive")
     if not executable:
         raise ValueError(

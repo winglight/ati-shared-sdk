@@ -111,3 +111,44 @@ def test_minute_replay_builds_2r_from_observed_open_and_favors_stop(dual_touch):
     assert trade.entry_time == rows[1]['timestamp']
     assert trade.entry_price == 102.
     assert trade.exit_price == (99.75 if dual_touch else 106.5)
+
+
+@pytest.mark.parametrize("missing_exit_minute", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_cash_session_hold_uses_calendar_and_charges_both_same_open_fills(missing_exit_minute, split):
+    args = fixture()
+    workflow = json.loads(json.dumps(args["workflow"]).replace("QQQ", "MNQ").replace("5m", "1m"))
+    workflow["workflowConfig"].update(stateful=False, evaluationMode="vectorized")
+    workflow["runtimeSpecs"]["eeSpec"]["rules"] = [
+        {"ruleId": "source-cash-session-hold", "layer": "state", "semantic": "source_execution.next_cash_close.v1",
+         "enabled": True, "triggerParams": {}}]
+    friday = datetime.fromisoformat("2024-11-29T18:00:00+00:00")
+    monday = datetime.fromisoformat("2024-12-02T21:00:00+00:00")
+    tuesday = datetime.fromisoformat("2024-12-03T21:00:00+00:00")
+    minute = timedelta(minutes=1)
+    prices = [(friday - minute, 100), (friday, 100), (friday + minute, 80)]
+    if not missing_exit_minute:
+        prices.extend([(monday - minute, 105), (monday, 106)])
+    prices.extend([(monday + minute, 107), (tuesday - minute, 110), (tuesday, 111)])
+    rows = [dict(timestamp=stamp, symbol="MNQ", timeframe="1m",
+                 open=price, high=price + 1, low=price - 1, close=price, volume=100., is_closed=True)
+            for stamp, price in prices]
+    signals = [dict(symbol="MNQ", timestamp=stamp - minute, action="BUY", intent="OPEN", quantity=1, orderType="MKT")
+               for stamp in ([friday] if missing_exit_minute else [friday, monday])]
+    execution = {**args["execution"], "flattenAtEnd": False,
+        "cashSessionHold": "next_cash_close_next_open.v1",
+        "fillModel": {"type": "next_bar_open", "sameOpenReentry": True}}
+    runner = HistoricalReplayRunner(run_id="cash-session-hold", workflow=workflow, execution=execution,
+        start=friday - minute, end=tuesday + minute, signals=signals)
+    asyncio.run(runner.run([rows[:4], rows[4:]] if split else [rows], total_bars=len(rows)))
+    trades = runner.state.trades
+    assert len(trades) == (1 if missing_exit_minute else 2)
+    assert trades[0].entry_time == friday
+    assert trades[0].exit_time == (monday + minute if missing_exit_minute else monday)
+    assert trades[0].exit_reason == "next_cash_session_close"
+    assert trades[0].commission > 0
+    if not missing_exit_minute:
+        assert trades[1].entry_time == trades[0].exit_time
+        assert trades[1].entry_price == trades[0].exit_price == 106
+        assert trades[1].exit_time == tuesday
+        assert trades[1].commission == trades[0].commission

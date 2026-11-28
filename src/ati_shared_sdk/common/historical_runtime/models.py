@@ -80,12 +80,13 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategyEntryCountLimit: StrategyEntryCountLimit | None = None
     strategySessionEntryLimit: StrategySessionEntryPolicy | None = None
     strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
+    cashSessionHold: Literal["next_cash_close_next_open.v1"] | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
         result = handler(self)
-        for key in ("sourceExecutionFeeOverride", "sourceExecutionContract", "sourceExecutionHistoryBinding", "sourceScoringContract", "sourceSelectionBinding", "strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec"):
+        for key in ("sourceExecutionFeeOverride", "sourceExecutionContract", "sourceExecutionHistoryBinding", "sourceScoringContract", "sourceSelectionBinding", "strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec", "cashSessionHold"):
             if getattr(self, key) is None:
                 result.pop(key, None)
         return result
@@ -124,6 +125,11 @@ class StudioBacktestExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_strategy_entry_fill(self):
+        if self.cashSessionHold is not None and (
+                not self.fill_model.sameOpenReentry or self.flatten_at_end or self.max_holding_bars
+                or self.strategyNextOpenSchedule is not None or self.strategySessionClose is not None
+                or self.dailyExecutionClock is not None or self.sourceExecutionContract is not None):
+            raise ValueError("cash session hold requires one next-open lot with no competing schedule")
         if self.fill_model.sameOpenReentry and (self.fill_model.type != "next_bar_open"
                 or self.entryCapacitySpec is not None or self.allow_pyramiding):
             raise ValueError("sameOpenReentry requires single-position next_bar_open replay")

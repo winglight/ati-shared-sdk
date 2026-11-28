@@ -45,6 +45,7 @@ class StudioSimulationExecutionConfig(BaseModel):
     strategySessionEntryLimit: StrategySessionEntryPolicy | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
     sameOpenReentry: StrictBool | None = None
+    cashSessionHold: Literal["next_cash_close_next_open.v1"] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_schedule_absence(self, handler):
@@ -59,6 +60,8 @@ class StudioSimulationExecutionConfig(BaseModel):
             result.pop("entryCapacitySpec", None)
         if self.sameOpenReentry is None:
             result.pop("sameOpenReentry", None)
+        if self.cashSessionHold is None:
+            result.pop("cashSessionHold", None)
         return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(

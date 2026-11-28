@@ -44,10 +44,12 @@ from .entry_geometry import entry_geometry_rejection
 from .execution_feedback import bind_execution_feedback
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
 from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
+from ati_shared_sdk.common.strategy_semantics.indicator_kernels.cash_session import next_cash_close_after_entry
 from zoneinfo import ZoneInfo
 
 HISTORICAL_REPLAY_VERSION = "shared-historical-replay.v2-whole-futures-contracts"
 _BACKTEST_MARKET_ZONE = ZoneInfo("America/New_York")
+CASH_SESSION_EXIT = "next_cash_session_close"
 
 
 def evaluate_exit_batch(ee_spec, context, market, signals):
@@ -131,6 +133,14 @@ def _advance_lot_open(
                 observer.pending_terminal(pending_order, current_time)
             pending_order = None
             pending_exit_order = None
+    if (getattr(request.execution, "cashSessionHold", None) and position is not None and pending_exit_order is None
+            and (deadline := next_cash_close_after_entry(position.entry_time)) is not None and current_time >= deadline):
+        # A missing closing bar supplies no decision or fill. Use the first
+        # observed open at or after the already contracted calendar boundary.
+        self._update_excursion(position, float(bar["open"]))
+        position, cash = self._apply_exit_fill(state=state, position=position, bar=bar,
+            fill_price=float(bar["open"]), fill_quantity=position.quantity, cash=cash, point_value=point_value,
+            reason=CASH_SESSION_EXIT, ee_rule_id=None, exit_time=current_time)
     completed_exit_id = None
     if pending_exit_order is not None:
         pending_exit_order, lifecycle_event = advance_pending_exit_order(
@@ -557,6 +567,15 @@ def _advance_lot_exits(
                         position.stop_loss = float(decision.action.target_price)
                     elif action in {"PLACE_TAKE_PROFIT", "MOVE_TAKE_PROFIT"}:
                         position.take_profit = float(decision.action.target_price)
+    if (getattr(request.execution, "cashSessionHold", None) and position is not None and pending_exit_order is None
+            and (deadline := next_cash_close_after_entry(position.entry_time)) == self._bar_close_timestamp(bar, request.timeframe)):
+        pending_exit_order, _ = create_pending_exit_order(
+            {"symbol": position.symbol, "side": position.side, "quantity": position.quantity},
+            {"reason": CASH_SESSION_EXIT, "metadata": {"nextBarOpenContract": "next_observed_open.v1",
+                "expectedNextBarOpenEpoch": deadline.timestamp()}},
+            order_spec={"defaults": {"orderType": "MKT"}}, bar_index=session.processed_bars + index,
+            timestamp=deadline, quantity=position.quantity,
+        )
     return position, cash, pending_order, pending_exit_order, signal
 
 
@@ -569,6 +588,16 @@ async def _advance_entry(
 ):
     """Canonical entry admission/order/fill phase used by every holding policy."""
     account_risk_bar = None
+    cash_session_hold = getattr(request.execution, "cashSessionHold", None)
+    if cash_session_hold and signal is not None and self._is_entry_signal(signal):
+        close_time = self._bar_close_timestamp(bar, request.timeframe)
+        deadline = next_cash_close_after_entry(close_time)
+        if deadline is None or deadline >= request.end_time:
+            return position, cash, pending_order, pending_exit_order, account_risk_bar
+        if str(signal.get("orderType") or "MKT").upper() not in {"MKT", "MARKET"}:
+            raise ValueError("cash_session_hold_requires_market_entry")
+        signal = {**signal, "metadata": {**(signal.get("metadata") or {}),
+            "nextBarOpenContract": "exact_next_open.v1", "expectedNextBarOpenEpoch": close_time.timestamp()}}
     if "_dailyClock" in bar:
         current_time = bar["end"]
         signal = bind_daily_signal(signal, bar, require_expected=self._is_entry_signal(signal))
@@ -588,7 +617,10 @@ async def _advance_entry(
         and pending_exit_order.order_type == "MKT" and pending_exit_order.remaining_quantity == position.quantity
         and pending_exit_order.symbol == str(signal.get("symbol") or request.symbols[0]).strip().upper()
         and str(signal.get("orderType") or "MKT").upper() in {"MKT", "MARKET"}
-        and _next_open_clock(signal, current_time) == _next_open_clock(pending_exit_order.signal, pending_exit_order.created_at))
+        and (_next_open_clock(signal, current_time) == _next_open_clock(pending_exit_order.signal, pending_exit_order.created_at)
+             or (cash_session_hold and pending_exit_order.signal.get("reason") == CASH_SESSION_EXIT
+                 and _exact_next_open_epoch(signal, current_time) ==
+                 _next_open_clock(pending_exit_order.signal, pending_exit_order.created_at)[1])))
     entry_position_clear = paired_exit or (position is None and pending_exit_order is None)
     observed_entry = (signal is not None and self._is_entry_signal(signal)
         and request.execution.fill_model.type == "next_bar_open"
@@ -945,6 +977,15 @@ async def replay_history_batch(
         ee_spec = None
         if source_execution.accounting is not None:
             state.source_execution_accounting = dict(source_execution.accounting)
+    cash_session_hold = getattr(request.execution, "cashSessionHold", None)
+    cash_session_rule = bool(ee_spec is not None and ee_spec.strategy_ee_spec is not None and any(
+        rule.enabled and rule.type == "sourceCashSessionHold" for rule in ee_spec.strategy_ee_spec.layers.state))
+    if bool(cash_session_hold) != cash_session_rule:
+        raise ValueError("cash_session_hold_requires_matching_execution_and_exit_spec")
+    if cash_session_hold:
+        if request.timeframe != "1m" or len(request.symbols) != 1:
+            raise ValueError("cash_session_hold_requires_single_symbol_minute_replay")
+        ee_spec = None
     source_session_policy = getattr(request.execution, "strategySessionEntryLimit", None)
     if source_session_policy is not None:
         if request.execution.fill_model.type != "next_bar_open" or request.execution.entryCapacitySpec is not None:
@@ -1685,6 +1726,8 @@ async def replay_history_batch(
             session.execution_feedback.commit_bar(session.processed_bars + index)
     terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
     if position is not None and final_chunk:
+        if cash_session_hold:
+            raise ValueError("cash_session_hold_exit_open_not_observed")
         assert_terminal_exit_open_available(pending_exit_order)
         session_policy.assert_complete(
             request.execution,
