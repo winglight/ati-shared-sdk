@@ -19,6 +19,33 @@ HISTORICAL_BAR_SIGNAL_SELECTION_VERSION = "position-aware-candidates.v1"
 StudioBacktestRunCreateRequest = Any
 _BacktestMarketData = Any
 
+
+def record_historical_signal_batch(state, raw_signal, timestamp_of):
+    if not isinstance(raw_signal, Mapping):
+        return
+    state.emitted_signal_count += 1
+    timestamp = timestamp_of(raw_signal)
+    if timestamp:
+        text = timestamp.isoformat() if isinstance(timestamp, datetime) else str(timestamp)
+        state.first_signal_time = state.first_signal_time or text
+        state.last_signal_time = text
+    counts = getattr(state, "emitted_signal_types", None)
+    if counts is None:
+        return
+    for signal in raw_signal.get("_backtestCandidates", [raw_signal]):
+        if not isinstance(signal, Mapping):
+            continue
+        intent = str(signal.get("intent") or signal.get("action") or signal.get("side") or "").strip().upper()
+        if intent == "REVERSE":
+            counts["reverseCount"] += 1
+        elif intent in {"EXIT", "EXIT_LONG", "EXIT_SHORT", "CLOSE", "CLOSE_LONG", "CLOSE_SHORT", "REDUCE", "REDUCE_ONLY"}:
+            counts["exitCount"] += 1
+        elif intent in {"OPEN", "ENTRY", "BUY", "SELL", "LONG", "SHORT"}:
+            counts["entryCount"] += 1
+        else:
+            counts["unclassifiedCount"] += 1
+
+
 class HistoricalWorkflowSignalsMixin:
     def _try_compute_full_workflow_signal_rows(
         self,

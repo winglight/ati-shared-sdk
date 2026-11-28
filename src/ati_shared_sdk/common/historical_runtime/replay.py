@@ -38,6 +38,7 @@ from ati_shared_sdk.common.schemas.strategy_spec import ExitEngineSpec
 from .daily_clock import daily_clock_for_request, opening_view, bind_daily_signal, require_daily_execution_capabilities
 from .feature_observation import persist_feature_observation
 from .state import _OpenPosition, _ReplaySession
+from .signals import record_historical_signal_batch
 from .ee_context_copy import clone_ee_context
 from .contracts import HistoricalReplayPolicies
 from .entry_geometry import entry_geometry_rejection
@@ -1354,17 +1355,7 @@ async def replay_history_batch(
         source_signal_identity = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
                                   if source_execution is not None and raw_signal is not None else None)
         raw_signal = bind_daily_signal(raw_signal, bar)
-        if isinstance(raw_signal, Mapping):
-            state.emitted_signal_count += 1
-            signal_time = self._signal_timestamp_value(raw_signal)
-            if signal_time:
-                signal_time_text = (
-                    signal_time.isoformat()
-                    if isinstance(signal_time, datetime)
-                    else str(signal_time)
-                )
-                state.first_signal_time = state.first_signal_time or signal_time_text
-                state.last_signal_time = signal_time_text
+        record_historical_signal_batch(state, raw_signal, self._signal_timestamp_value)
         raw_signal = frozen_entry_quantities(request.execution, raw_signal)
         if request.unified_runtime_shadow is not None:
             self._record_runtime_shadow_signals(state, raw_signal)

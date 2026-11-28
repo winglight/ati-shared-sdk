@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 from .session_profiles import exact_session_profile, exact_session_schedule
 
 VERSION = 'bbe73-nyse-full-sessions.2019-2025.v1'
+VERSION_2026 = 'bbe73-nyse-full-sessions.2019-2026.v1'
+SOURCE_2026 = 'https://ir.theice.com/press/news-details/2025/NYSE-Group-Announces-2026-2027-and-2028-Holiday-and-Early-Closings-Calendar/default.aspx'
 SOURCES = (
  'https://ir.theice.com/press/news-details/2018/NYSE-Group-Announces-2019-2020-and-2021-Holiday-and-Early-Closings-Calendar/default.aspx',
  'https://ir.theice.com/press/news-details/2021/NYSE-Group-Announces-2022-2023-and-2024-Holiday-and-Early-Closings-Calendar/default.aspx',
@@ -27,9 +29,11 @@ _CLOSED = {
  2023:'01-02 01-16 02-20 04-07 05-29 06-19 07-04 09-04 11-23 12-25',
  2024:'01-01 01-15 02-19 03-29 05-27 06-19 07-04 09-02 11-28 12-25',
  2025:'01-01 01-09 01-20 02-17 04-18 05-26 06-19 07-04 09-01 11-27 12-25',
+ 2026:'01-01 01-19 02-16 04-03 05-25 06-19 07-03 09-07 11-26 12-25',
 }
 _EARLY = {2019:'07-03 11-29 12-24',2020:'11-27 12-24',2021:'11-26',
-          2022:'11-25',2023:'07-03 11-24',2024:'07-03 11-29 12-24',2025:'07-03 11-28 12-24'}
+          2022:'11-25',2023:'07-03 11-24',2024:'07-03 11-29 12-24',2025:'07-03 11-28 12-24',
+          2026:'11-27 12-24'}
 ZONE = ZoneInfo('America/New_York')
 OLD = "marketLocalDate >= '2025-01-01' and marketLocalDate <= '2025-12-31' and marketLocalWeekday <= 5 and marketLocalDate not in parameters.closedDates and marketLocalDate not in parameters.earlyDates"
 NEW = 'marketLocalDate in parameters.fullSessionDates'
@@ -39,20 +43,22 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
-def _bounds(start_date, end_date):
+def _bounds(start_date, end_date, version):
     lower, upper = date.fromisoformat(start_date), date.fromisoformat(end_date)
-    if str(lower) != start_date or str(upper) != end_date or not date(2019,5,6) <= lower <= upper <= date(2025,12,31):
-        raise ValueError('bbe73_calendar_outside_verified_development_bounds')
+    last_year = {VERSION: 2025, VERSION_2026: 2026}.get(version)
+    if (last_year is None or str(lower) != start_date or str(upper) != end_date
+            or not date(2019,5,6) <= lower <= upper <= date(last_year,12,31)):
+        raise ValueError('bbe73_calendar_outside_verified_bounds')
     return lower, upper
 
 
-def build_bbe73_calendar_snapshot(start_date='2019-05-06', end_date='2025-12-31'):
+def build_bbe73_calendar_snapshot(start_date='2019-05-06', end_date='2025-12-31', *, version=VERSION):
     """Bind inclusive local dates; never assert physical coverage or warmup.
 
-    No 2026 data is read. Schedule dates are public metadata, not price data.
+    Schedule dates are public metadata. The DEV default retains its original digest.
     """
+    lower, upper = _bounds(start_date, end_date, version)
     import exchange_calendars
-    lower, upper = _bounds(start_date, end_date)
     # Calendar prefix is explicit and unscored. Physical source readiness remains
     # a separate gate; never consume the first six scoring days as warmup.
     prefix = lower
@@ -66,7 +72,7 @@ def build_bbe73_calendar_snapshot(start_date='2019-05-06', end_date='2025-12-31'
             completed += 1
     start = datetime.combine(prefix, time(), ZONE).astimezone(UTC)
     end = datetime.combine(upper + timedelta(days=1), time(), ZONE).astimezone(UTC)
-    # Keep the requested calendar year below 2026 even at the exclusive boundary.
+    # Keep the local calendar date within the requested inclusive boundary.
     schedule = exact_session_schedule(exact_session_profile('US_EQUITIES','RTH','etf.SPY','5m'),
                                       'etf.SPY', start, end - timedelta(microseconds=1))
     actual = {row['date']: row for row in schedule['sessions'] if str(prefix) <= row['date'] <= end_date}
@@ -84,9 +90,10 @@ def build_bbe73_calendar_snapshot(start_date='2019-05-06', end_date='2025-12-31'
     sessions = [{'date':d,'sessionOpen':opened.isoformat(),'sessionClose':closed.isoformat(),
                  'fullSession':closed-opened == timedelta(hours=6,minutes=30)}
                 for d,(opened,closed) in sorted(expected.items())]
-    value = {'schemaVersion':VERSION,'calendar':'XNYS','timezone':str(ZONE),
+    sources = (*SOURCES, SOURCE_2026) if version == VERSION_2026 else SOURCES
+    value = {'schemaVersion':version,'calendar':'XNYS','timezone':str(ZONE),
              'startDate':start_date,'endDate':end_date,'warmupStartDate':str(prefix),
-             'warmupScored':False,'minimumCompletePriorSessions':6,'sources':list(SOURCES),
+             'warmupScored':False,'minimumCompletePriorSessions':6,'sources':list(sources),
              'implementation':{'name':'exchange_calendars','version':exchange_calendars.__version__},
              'sessions':sessions,'fullSessionDates':[s['date'] for s in sessions if s['fullSession']],
              'coverageValidated':False,'warmupValidated':False,'executionReady':False}
@@ -99,7 +106,7 @@ def patch_bbe73_calendar(workflow, snapshot):
     Regenerate evidence, reject all noncanonical snapshots, and replace only the
     three known calendar predicates. Never mutate a frozen source or dataset.
     """
-    canonical = build_bbe73_calendar_snapshot(snapshot['startDate'],snapshot['endDate'])
+    canonical = build_bbe73_calendar_snapshot(snapshot['startDate'], snapshot['endDate'], version=snapshot['schemaVersion'])
     if snapshot != canonical:
         raise ValueError('bbe73_calendar_snapshot_mismatch')
     result = deepcopy(workflow)
@@ -129,6 +136,45 @@ def patch_bbe73_calendar(workflow, snapshot):
     config['parameters'] = {'fullSessionDates':canonical['fullSessionDates']}
     metadata = result.setdefault('metadata',{})
     metadata['calendarScope'] = f"{snapshot['startDate']}..{snapshot['endDate']} full NYSE sessions; unscored calendar prefix from {snapshot['warmupStartDate']}; out-of-scope is technical missing"
-    metadata['calendarSources'] = list(SOURCES)
+    metadata['calendarSources'] = canonical['sources']
     metadata['calendarBinding'] = canonical
     return result
+
+
+def require_bbe73_calendar_coverage(config, binding, start, end):
+    """Reject an out-of-calendar evaluation without inspecting market bars."""
+    if config.get('marketClockContext') != {'version': 'bar_clock.v1', 'timezone': str(ZONE)}:
+        return
+    predicate = (config.get('exports') or {}).get('fullSessionKnown')
+    if predicate == OLD:
+        lower, upper = date(2025, 1, 1), date(2025, 12, 31)
+    elif predicate == NEW:
+        if not isinstance(binding, dict):
+            raise ValueError('The frozen XNYS calendar binding is missing.')
+        try:
+            lower, upper = _bounds(binding['startDate'], binding['endDate'], binding['schemaVersion'])
+            canonical = build_bbe73_calendar_snapshot(binding['startDate'], binding['endDate'],
+                                                       version=binding['schemaVersion'])
+            recorded = {k: v for k, v in binding.items() if k != 'snapshotHash'}
+            comparable = {**recorded, 'implementation': canonical['implementation']}
+            if (binding.get('snapshotHash') != digest(recorded)
+                    or digest(comparable) != canonical['snapshotHash']
+                    or (config.get('parameters') or {}).get('fullSessionDates') != canonical['fullSessionDates']):
+                raise ValueError('calendar binding mismatch')
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError('The frozen XNYS calendar binding could not be verified.') from error
+    else:
+        return
+    first = start.astimezone(ZONE).date()
+    last = end.astimezone(ZONE).date()
+    for day in (first + timedelta(days=offset) for offset in range((last-first).days + 1)):
+        if lower <= day <= upper or day.weekday() >= 5:
+            continue
+        non_full = (_CLOSED.get(day.year, '') + ' ' + _EARLY.get(day.year, '')).split()
+        if (day.strftime('%m-%d') not in non_full
+                and start < datetime.combine(day, time(16), ZONE)
+                and end > datetime.combine(day, time(9, 30), ZONE)):
+            raise ValueError(
+                f'The frozen XNYS calendar covers {lower} through {upper}. '
+                f'The requested window {first} through {last} includes an uncovered session on {day} (New York time).'
+            )

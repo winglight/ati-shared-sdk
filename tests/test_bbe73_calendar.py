@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import pytest
 
-from ati_shared_sdk.common.market_data.bbe73_calendar import build_bbe73_calendar_snapshot, patch_bbe73_calendar, OLD
+from ati_shared_sdk.common.market_data.bbe73_calendar import (
+    build_bbe73_calendar_snapshot, patch_bbe73_calendar, require_bbe73_calendar_coverage, OLD, VERSION_2026,
+)
 
 @pytest.fixture(scope='module')
 def snapshot(): return build_bbe73_calendar_snapshot()
@@ -83,3 +85,31 @@ def test_prefix_skips_holiday_and_early_close():
     assert len(prefix)==6
     assert '2025-07-03' not in prefix and '2025-07-04' not in prefix
     assert snapshot['startDate']=='2025-07-07'
+
+
+def test_versioned_2026_calendar_covers_original_window_with_public_schedule_only(workflow):
+    snapshot = build_bbe73_calendar_snapshot('2025-01-01', '2026-12-31', version=VERSION_2026)
+    patched = patch_bbe73_calendar(workflow, snapshot)
+    days = {row['date']: row for row in snapshot['sessions']}
+    assert '2026-07-03' not in days
+    assert days['2026-11-27']['fullSession'] is False
+    assert days['2026-12-24']['fullSession'] is False
+    assert days['2026-03-06']['sessionOpen'].endswith('14:30:00+00:00')
+    assert days['2026-03-09']['sessionOpen'].endswith('13:30:00+00:00')
+    start, end = map(datetime.fromisoformat, ('2026-01-01T00:00:00+00:00', '2026-11-12T04:59:59+00:00'))
+    config = next(n['config'] for n in workflow['nodes'] if n['nodeId'] == 'rth')
+    with pytest.raises(ValueError, match='uncovered session on 2026-01-02'):
+        require_bbe73_calendar_coverage(config, None, start, end)
+    config = next(n['config'] for n in patched['nodes'] if n['nodeId'] == 'rth')
+    require_bbe73_calendar_coverage(config, snapshot, start, end)
+    config['parameters']['fullSessionDates'].remove('2026-01-02')
+    with pytest.raises(ValueError, match='could not be verified'):
+        require_bbe73_calendar_coverage(config, snapshot, start, end)
+
+
+def test_legacy_partial_gap_only_blocks_uncovered_full_sessions(workflow):
+    config = next(n['config'] for n in workflow['nodes'] if n['nodeId'] == 'rth')
+    start, end = map(datetime.fromisoformat, ('2025-12-31T13:00:00+00:00', '2026-01-02T05:00:00+00:00'))
+    require_bbe73_calendar_coverage(config, None, start, end)
+    with pytest.raises(ValueError, match='uncovered session on 2026-01-02'):
+        require_bbe73_calendar_coverage(config, None, start, datetime.fromisoformat('2026-01-02T20:00:00+00:00'))

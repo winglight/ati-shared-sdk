@@ -21,6 +21,7 @@ from ati_shared_sdk.common.prop_evaluation import (
 )
 from .entry_capacity import EntryCapacityLedger, EntryCapacityScope
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
+from .signals import record_historical_signal_batch
 
 
 def _assert_terminal_exit_opens(book):
@@ -526,17 +527,7 @@ async def replay_portfolio_batch(
                 dict(source_bar), owner._step_snapshot(bar, None, cash, point_value, session, None)
             )
         raw_signal = bind_daily_signal(raw_signal, bar)
-        if isinstance(raw_signal, Mapping):
-            state.emitted_signal_count += 1
-            signal_time = owner._signal_timestamp_value(raw_signal)
-            if signal_time:
-                text = (
-                    signal_time.isoformat()
-                    if isinstance(signal_time, datetime)
-                    else str(signal_time)
-                )
-                state.first_signal_time = state.first_signal_time or text
-                state.last_signal_time = text
+        record_historical_signal_batch(state, raw_signal, owner._signal_timestamp_value)
         raw_signal = policies.frozen_entry_quantities(request.execution, raw_signal)
         if observer is not None:
             raw_signal = observer.source_batch(
