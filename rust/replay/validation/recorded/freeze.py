@@ -8,23 +8,23 @@ import math
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 WORKFLOW_DIGEST = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31"
 MONTHS = ("202503", "202504")
 SYMBOL = "MNQ"
 CONTRACT = "MNQM5"
 NY = ZoneInfo("America/New_York")
-SCHEMA = pa.schema([
-    ("time", pa.int64()),
-    ("open", pa.float64()),
-    ("high", pa.float64()),
-    ("low", pa.float64()),
-    ("close", pa.float64()),
-    ("volume", pa.float64()),
-    ("nyCloseSecond", pa.int32()),
-])
+
+
+def arrow_schema(pa):
+    return pa.schema([
+        ("time", pa.int64()),
+        ("open", pa.float64()),
+        ("high", pa.float64()),
+        ("low", pa.float64()),
+        ("close", pa.float64()),
+        ("volume", pa.float64()),
+        ("nyCloseSecond", pa.int32()),
+    ])
 
 
 def digest(path):
@@ -44,6 +44,8 @@ def seconds_at_close(timestamp, width):
 
 
 def read_source(folder, timeframe, width):
+    import pyarrow.parquet as pq
+
     records, files = [], []
     for month in MONTHS:
         path = folder / f"bar_{timeframe}" / f"{month}_{SYMBOL}_{timeframe}.parquet"
@@ -72,17 +74,20 @@ def read_source(folder, timeframe, width):
 
 
 def write_source(path, rows, width):
+    import pyarrow as pa
+
+    schema = arrow_schema(pa)
     count = 0
     batch = []
-    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_stream(sink, SCHEMA) as writer:
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
         for row in rows:
             batch.append((*row, seconds_at_close(row[0], width)))
             count += 1
             if len(batch) == 2048:
-                writer.write_batch(pa.RecordBatch.from_arrays(list(map(list, zip(*batch))), schema=SCHEMA))
+                writer.write_batch(pa.RecordBatch.from_arrays(list(map(list, zip(*batch))), schema=schema))
                 batch.clear()
         if batch:
-            writer.write_batch(pa.RecordBatch.from_arrays(list(map(list, zip(*batch))), schema=SCHEMA))
+            writer.write_batch(pa.RecordBatch.from_arrays(list(map(list, zip(*batch))), schema=schema))
     return {"sha256": digest(path), "rowCount": count}
 
 

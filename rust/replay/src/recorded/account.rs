@@ -1,0 +1,249 @@
+//! Studio account observations for the fixed, rule-free BBE75 account.
+
+use chrono::DateTime;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::{Bar, Side, ledger::Position};
+use crate::{Result, invalid, plan::POINT_VALUE};
+
+const DAY: i64 = 86_400;
+
+pub(super) fn utc_clock(epoch: i64) -> String {
+    DateTime::from_timestamp(epoch, 0)
+        .expect("validated recorded clock")
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string()
+}
+
+pub(super) fn market_day(bar: Bar) -> i64 {
+    local_open_clock(bar).div_euclid(DAY)
+}
+
+fn local_open_clock(bar: Bar) -> i64 {
+    let offset = (bar.end.rem_euclid(DAY) - i64::from(bar.ny_close_second)).rem_euclid(DAY);
+    bar.end - offset - 60
+}
+
+pub(super) fn date(day: i64) -> String {
+    DateTime::from_timestamp(day * DAY, 0)
+        .expect("validated recorded day")
+        .date_naive()
+        .to_string()
+}
+
+pub(super) fn source_key(time: i64, side: Side, price: f64, reference: f64) -> String {
+    let rule = if side == Side::Long {
+        "main:long"
+    } else {
+        "main:short"
+    };
+    let identity = serde_json::json!({
+        "action": side.action(), "barIndex": 1, "confidence": 1,
+        "entryPrice": price, "matchedRuleIds": [rule], "price": price,
+        "reason": rule, "referenceLevels": {"structureExtreme": reference},
+        "replaySource": "signal_rule_engine_dsl_v3", "side": side, "symbol": "MNQ",
+        "timeframe": "1m", "timestamp": utc_clock(time).replace('T', " "),
+    });
+    format!("{:x}", Sha256::digest(format!("{identity}:0")))
+}
+
+// Field order is the canonical sorted-key Studio journal encoding.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BarClock<'a> {
+    end: &'a str,
+    timestamp: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Held<'a> {
+    entry_price: f64,
+    point_value: f64,
+    quantity: f64,
+    side: &'static str,
+    source_signal_key: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Advance<'a> {
+    action: &'static str,
+    balance: f64,
+    bar_clock: BarClock<'a>,
+    effective_daily_loss_amount: Option<f64>,
+    equity: f64,
+    equity_floor: Option<f64>,
+    event_time: &'a str,
+    hard_breach: bool,
+    kind: &'static str,
+    new_hard_breach: bool,
+    new_session_lock: bool,
+    phase: &'static str,
+    position: Option<Held<'a>>,
+    sequence: usize,
+    session_date: &'a str,
+    session_locked: bool,
+    session_start_balance: f64,
+    source_signal_key: Option<&'a str>,
+    timestamp: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(super) enum Step {
+    Advance { row: serde_json::Value },
+    Fill { time: i64 },
+    Settlement { time: i64 },
+    Admission { time: i64 },
+    Blocked { time: i64, blocker: String },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AccountReceipt {
+    advance_count: usize,
+    advance_digest: String,
+    final_sequence: usize,
+    steps: Vec<(usize, Step)>,
+}
+
+pub(super) struct Account {
+    sequence: usize,
+    count: usize,
+    digest: Sha256,
+    canonical: Vec<u8>,
+    steps: Vec<(usize, Step)>,
+    day: Option<i64>,
+    day_label: String,
+    start_balance: f64,
+    last_balance: f64,
+}
+
+pub(super) struct Clock {
+    day: i64,
+    open_iso: String,
+    open_text: String,
+    close_text: String,
+}
+
+impl Clock {
+    pub fn new(bar: Bar) -> Self {
+        let open_iso = utc_clock(bar.end - 60);
+        Self {
+            // The Chicago 17:00 reopen is New York 18:00 for this calendar.
+            day: (local_open_clock(bar) + 6 * 3600).div_euclid(DAY),
+            open_text: open_iso.replace('T', " "),
+            close_text: utc_clock(bar.end).replace('T', " "),
+            open_iso,
+        }
+    }
+}
+
+impl Account {
+    pub fn new(cash: f64) -> Self {
+        Self {
+            sequence: 0,
+            count: 0,
+            digest: Sha256::new(),
+            canonical: Vec::with_capacity(1024),
+            steps: Vec::new(),
+            day: None,
+            day_label: String::new(),
+            start_balance: cash,
+            last_balance: cash,
+        }
+    }
+
+    pub fn event(&mut self, event: Step) {
+        let before = self.sequence;
+        self.sequence += match event {
+            Step::Fill { .. } => 2,
+            Step::Admission { .. } => 3,
+            Step::Settlement { .. } | Step::Blocked { .. } => 1,
+            Step::Advance { .. } => unreachable!("use observation to bind an advance"),
+        };
+        self.steps.push((before, event));
+    }
+
+    pub fn observe(
+        &mut self,
+        clock: &Clock,
+        position: Option<&Position>,
+        balance: f64,
+        equity: f64,
+        first_post_fill: bool,
+        referenced: bool,
+    ) -> Result<()> {
+        let new_session = self.day != Some(clock.day);
+        if new_session {
+            self.day = Some(clock.day);
+            self.day_label = date(clock.day);
+            self.start_balance = self.last_balance;
+        }
+        self.sequence += 1;
+        self.count += 1;
+        let source = position.map(|lot| lot.account_key.as_str());
+        let row = Advance {
+            action: "allow",
+            balance,
+            bar_clock: BarClock {
+                end: &clock.close_text,
+                timestamp: &clock.open_text,
+            },
+            effective_daily_loss_amount: None,
+            equity,
+            equity_floor: None,
+            event_time: &clock.close_text,
+            hard_breach: false,
+            kind: "advance",
+            new_hard_breach: false,
+            new_session_lock: false,
+            phase: if first_post_fill {
+                "post_fill_account_observation"
+            } else {
+                "bar_account_observation"
+            },
+            position: position.zip(source).map(|(lot, key)| Held {
+                entry_price: lot.entry_price,
+                point_value: POINT_VALUE,
+                quantity: 1.0,
+                side: lot.side.position(),
+                source_signal_key: key,
+            }),
+            sequence: self.sequence,
+            session_date: &self.day_label,
+            session_locked: false,
+            session_start_balance: self.start_balance,
+            source_signal_key: source,
+            timestamp: &clock.open_iso,
+        };
+        self.canonical.clear();
+        serde_json::to_writer(&mut self.canonical, &row)?;
+        self.digest.update(&self.canonical);
+        self.digest.update(b"\n");
+        if new_session || self.last_balance != balance || first_post_fill || referenced {
+            self.steps.push((
+                self.sequence - 1,
+                Step::Advance {
+                    row: serde_json::to_value(row)?,
+                },
+            ));
+        }
+        self.last_balance = balance;
+        Ok(())
+    }
+
+    pub fn finish(self, expected: usize) -> Result<AccountReceipt> {
+        if self.count != 2 * expected {
+            return Err(invalid("incomplete recorded account observations"));
+        }
+        Ok(AccountReceipt {
+            advance_count: self.count,
+            advance_digest: format!("{:x}", self.digest.finalize()),
+            final_sequence: self.sequence,
+            steps: self.steps,
+        })
+    }
+}

@@ -30,7 +30,8 @@ def task(fixture, parent, mode, rust_bin, *, cold):
         run_case(fixture, parent, mode, rust_bin=rust_bin, report_only=True)
     report, trades = accepted_report(parent)
     duration = time.perf_counter() - timer
-    return duration, report, trades
+    measurement = json.loads((parent / "measurement.json").read_text())
+    return duration, report, trades, measurement
 
 
 def benchmark(fixture, output, rust_bin, *, repeats, cold):
@@ -45,8 +46,8 @@ def benchmark(fixture, output, rust_bin, *, repeats, cold):
             outcomes = {engine: task(fixture, output / f"{mode}-{repetition+1}-{engine}",
                                      mode, rust_bin if engine == "rust" else None, cold=cold)
                         for engine in order}
-            python_seconds, python_report, python_trades = outcomes["python"]
-            rust_seconds, rust_report, rust_trades = outcomes["rust"]
+            python_seconds, python_report, python_trades, _ = outcomes["python"]
+            rust_seconds, rust_report, rust_trades, rust_measurement = outcomes["rust"]
             check_report_trace(python_report["executionTrace"], rust_report["executionTrace"], 51_058)
             for key in REPORT_OBSERVABILITY:
                 python_report.pop(key, None)
@@ -55,7 +56,9 @@ def benchmark(fixture, output, rust_bin, *, repeats, cold):
             if diff:
                 raise ValueError(f"{mode} report mismatch: {diff}")
             sample = {"order": order, "python": python_seconds, "rust": rust_seconds,
-                      "reportParity": True, "closedTrades": len(rust_trades)}
+                      "reportParity": True, "closedTrades": len(rust_trades),
+                      "rustAfterImports": rust_measurement["elapsedAfterImports"],
+                      "rustReportPhases": rust_measurement["rustReportPhases"]}
             timings.append(sample)
             print(json.dumps(dict(sample, mode=mode, cold=cold, repetition=repetition+1)), flush=True)
         baseline = median(sample["python"] for sample in timings)
@@ -65,6 +68,7 @@ def benchmark(fixture, output, rust_bin, *, repeats, cold):
     with (output / "benchmark.json").open("x") as stream:
         json.dump({"cold": cold, "inputDigest": digest(fixture / "manifest.json"),
                    "rustSha256": digest(rust_bin), "adapterSha256": digest(Path(__file__).with_name("studio.py")),
+                   "projectorSha256": digest(Path(__file__).with_name("project.py")),
                    "modes": aggregate}, stream, indent=2)
     return aggregate
 

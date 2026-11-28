@@ -19,6 +19,7 @@ use crate::{
     invalid, json_line,
 };
 
+mod account;
 mod ledger;
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
@@ -327,7 +328,8 @@ pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {
     let mut cursor = signals.iter().peekable();
     let mut consumed = None;
     let mut economics = BufWriter::new(File::create_new(output.join("economics.jsonl"))?);
-    let mut ledger = ledger::Ledger::new(&mut economics);
+    let count = primary.iter().filter(|bar| bar.end - 60 >= start).count();
+    let mut ledger = ledger::Ledger::new(&mut economics, count);
     let mut last_scored = None;
     for row in primary {
         let time = row.end - 60;
@@ -359,7 +361,10 @@ pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {
             last_scored = Some(row);
         }
     }
-    ledger.finish(last_scored.ok_or_else(|| invalid("empty scored window"))?)?;
+    let facts = ledger.finish(last_scored.ok_or_else(|| invalid("empty scored window"))?)?;
+    let mut facts_file = BufWriter::new(File::create_new(output.join("report-facts.json"))?);
+    serde_json::to_writer(&mut facts_file, &facts)?;
+    facts_file.flush()?;
     economics.flush()?;
     trace.flush()?;
     decisions.flush()?;

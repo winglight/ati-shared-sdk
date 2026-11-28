@@ -12,14 +12,20 @@ typed EMA200, MACD, RSI, crossings, pivot confirmation, close-time alignment
 and one-time event consumption. A restricted native ledger produces the
 orders, protective exits, fees, position marks and settlement evidence. It is
 bound to the pinned single-position, one-contract, next-observed-open BBE75
-case. The local Studio adapter uses the compiled graph and native holding
-decisions. It still uses Python for Studio settlement replay and the complete
-report, including charts, diagnostics, trading history and simulation account
-evidence. The comparator checks the independent Rust ledger against the Python
+case. Rust emits `report-facts.json` with entry and settlement receipts, sampled
+equity curves, observed data days, and the sparse account journal alongside a
+digest over every account observation. The report projector binds those facts
+to the existing Studio trade, account evidence, and report models. It calls the
+Studio report builders and acceptance checks directly. The Python historical
+execution loop, matching, and settlement are bypassed in the Rust lane.
+
+The comparator checks the independent Rust ledger against the frozen Python
 economic events. It also checks the full Studio event stream, trade details,
 report business fields, and the business events and coverage inside the bounded
-report trace. It keeps the original generated time and computation telemetry in
-the reports and identifies those differences in the comparison.
+report trace. This includes the complete account-observation digest and the
+retained audit journal in Simulation. It keeps the original generated time and
+computation telemetry in the reports and identifies those differences in the
+comparison.
 
 ## Reproduce
 
@@ -47,12 +53,18 @@ with `cargo build --locked --release`.
    process and add `--cold` for fresh CLI processes inside the same container.
    The pinned runtime image sets `PYTHONDONTWRITEBYTECODE=1`. Keep the same
    bytecode policy and package installation for both lanes in each comparison.
+   To measure a preinstalled runtime, copy both frozen source archives to the
+   container filesystem and use their paths in `PYTHONPATH`. Set
+   `PYTHONDONTWRITEBYTECODE=` and `PYTHONPYCACHEPREFIX=/tmp/ati-pycache` so that
+   the benchmark driver can cache its imports before either timed CLI starts.
+   Each cold task still launches a new process and imports its own dependencies.
    Give both lanes the same one-CPU, 2-GiB container. Every timed task reads
    and checks the input again, executes and writes the complete Studio report
    and trade details, and reads both files back. The event-parity run emits
    extra diagnostic verification streams. Both benchmark lanes turn off
    those streams in the Python report adapter. Rust still emits its native
-   facts.
+   facts. The candidate records native execution, receipt decoding, Studio fact
+   projection, and Studio report construction times in `measurement.json`.
 
 Real OHLCV and report artifacts are local. The checked-in harness contains
 only the workflow hash, input contract and executable validation code.

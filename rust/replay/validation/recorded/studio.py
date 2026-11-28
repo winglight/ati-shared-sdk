@@ -3,35 +3,28 @@
 import argparse
 import asyncio
 from bisect import bisect_left, bisect_right
-from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from contextlib import ExitStack
 from datetime import UTC, datetime
-from functools import lru_cache
 import json
-import subprocess
 from pathlib import Path
 import time
 from unittest.mock import patch
 
-import pyarrow as pa
-from pydantic_core import to_json
-
-from ati_shared_sdk.common.historical_runtime import account_evidence, prepared, replay as sdk_replay
-from ati_shared_sdk.common.historical_runtime.event_trace import NativeExecutionTrace, emit_trace, trace_scope
+from ati_shared_sdk.common.historical_runtime import prepared
+from ati_shared_sdk.common.historical_runtime.event_trace import NativeExecutionTrace, trace_scope
 from ati_shared_sdk.common.prop_evaluation import historical_position_equity_observation
 from ati_shared_sdk.common.workflow_runtime.computation_runtime_cache import computation_plan_scope
 from strategy_studio_service import historical_simulation
 from strategy_studio_service.backtest_runner import (
-    StudioBacktestRunner, _BacktestMarketData, _RunState, _StatefulWorkflowReplayContext,
+    StudioBacktestRunner, _BacktestMarketData, _RunState,
 )
 from strategy_studio_service.backtest_schemas import StudioBacktestRunCreateRequest, StudioBacktestRunSummary
-from strategy_studio_service.historical_replay import replay_history_batch
 from strategy_studio_service.local_native_worker import FrozenStudioContext, SimulationJournal
 from strategy_studio_service.replay_pages import ReplayPages
 from strategy_studio_service.simulation_runner import StudioSimulationRunner, _BarSubscription, _ReplayData
 from strategy_studio_service.simulation_schemas import StudioSimulationRunCreateRequest, StudioSimulationRunSummary
 
-from freeze import CONTRACT, SCHEMA, SYMBOL, WORKFLOW_DIGEST, digest
+from freeze import CONTRACT, SYMBOL, WORKFLOW_DIGEST, arrow_schema, digest
 
 RUN_ID = "local-recorded-bbe75"
 SOURCES = {"source_main": ("1m", 60), "source_signal": ("5m", 300), "source_trend": ("15m", 900)}
@@ -63,8 +56,8 @@ class Trace(NativeExecutionTrace):
                                "sourceKey": source_key, "facts": facts})
 
 
-class Corpus:
-    def __init__(self, root, *, smoke, native_graph=False):
+class Window:
+    def __init__(self, root, *, smoke):
         self.root = root
         self.manifest = json.loads((root / "manifest.json").read_text())
         if (self.manifest["schema"], self.manifest["contract"], self.manifest["workflowSha256"]) != (
@@ -73,9 +66,13 @@ class Corpus:
             raise ValueError("unexpected BBE75 fixture identity")
         self.start = stamp(self.manifest["smokeStart" if smoke else "scoreStart"])
         self.end = stamp(self.manifest["smokeEnd" if smoke else "endExclusive"])
+
+
+class Corpus(Window):
+    def __init__(self, root, *, smoke):
+        super().__init__(root, smoke=smoke)
         self.subscriptions = [_BarSubscription(name, SYMBOL, tf) for name, (tf, _) in SOURCES.items()]
-        self.sources = {name: self._read(tf, width) for name, (tf, width) in SOURCES.items()
-                        if not native_graph or name == "source_main"}
+        self.sources = {name: self._read(tf, width) for name, (tf, width) in SOURCES.items()}
         self.timestamps = {name: [row["timestamp"] for row in rows] for name, rows in self.sources.items()}
         primary = self.sources["source_main"]
         start = bisect_left(self.timestamps["source_main"], self.start)
@@ -86,6 +83,8 @@ class Corpus:
         self.counts = [min(self.size, len(self.primary) - offset) for offset in range(0, len(self.primary), self.size)]
 
     def _read(self, timeframe, width):
+        import pyarrow as pa
+
         path = self.root / (timeframe + ".arrow")
         source = self.manifest["sources"][timeframe]
         if digest(path) != source["sha256"]:
@@ -95,7 +94,7 @@ class Corpus:
         rows = []
         minute_seconds = int(self.end.timestamp())
         with pa.memory_map(str(path)) as mapped, pa.ipc.open_stream(mapped) as reader:
-            if reader.schema != SCHEMA:
+            if reader.schema != arrow_schema(pa):
                 raise ValueError("unexpected Arrow schema")
             for batch in reader:
                 for row in batch.to_pylist():
@@ -131,7 +130,7 @@ async def quiet(*_args, **_kwargs):
     pass
 
 
-def observe(runner, trace, signals, *, substitute=None):
+def observe(runner, trace, signals):
     # Keep the native report's trace and stream the observations past its display cap.
     state = runner._state(RUN_ID)
     state.stateful_computation_replay_states = {}
@@ -140,21 +139,13 @@ def observe(runner, trace, signals, *, substitute=None):
 
     async def replay(run_id, workflow, market, ee, previous=None, *, total_bars=None, final_chunk=True):
         with trace_scope(trace):
-            if substitute is None:
-                session = await runner._replay_certified(run_id, workflow, market, ee, previous,
-                                                         total_bars=total_bars, final_chunk=final_chunk)
-            else:
-                # The isolated Rust executor has already checked all three source
-                # schemas, windows and checksums and supplied the whole decision graph.
-                session = await replay_history_batch(runner, run_id, workflow, market, ee, previous,
+            session = await runner._replay_certified(run_id, workflow, market, ee, previous,
                                                      total_bars=total_bars, final_chunk=final_chunk)
         trace.final = final_chunk
         return session
 
     async def signal(workflow, bars, index, request, market, position, **kwargs):
-        bar = bars[index]
-        result = (await original(workflow, bars, index, request, market, position, **kwargs)
-                  if substitute is None else substitute.signals.get(bar["timestamp"]))
+        result = await original(workflow, bars, index, request, market, position, **kwargs)
         if signals is not None and result is not None:
             dump(signals, result)
         return result
@@ -172,11 +163,6 @@ def observe(runner, trace, signals, *, substitute=None):
                     position.entry_time, position.stop_loss, position.take_profit]
         return [bar["timestamp"], cash, equity, held, pending is not None, dict(session.risk_trade_count_by_day)]
 
-    if substitute is not None:
-        async def prepare_for_native_signals(*_args, previous=None, **_kwargs):
-            return previous or _StatefulWorkflowReplayContext({}, {}, {}, {})
-
-        runner._prepare_stateful_workflow_replay = prepare_for_native_signals
     runner._replay = replay
     runner._run_stateful_workflow_bar = signal
     if trace.stream is not None:
@@ -184,7 +170,7 @@ def observe(runner, trace, signals, *, substitute=None):
         runner._step_observer = lambda _bar, row: dump(trace.stream, {"kind": "BAR", "state": row})
 
 
-async def run(corpus, mode, stream, signals, *, substitute=None):
+async def run(corpus, mode, stream, signals, *, receipt=None):
     raw_workflow = json.loads((corpus.root / "workflow.json").read_text())
     workflow = prepared._workflow(raw_workflow)
     service = FrozenStudioContext(workflow.model_dump(by_alias=True))
@@ -208,13 +194,16 @@ async def run(corpus, mode, stream, signals, *, substitute=None):
             **request_base, "execution": {**execution, "fillModel": {"type": "next_bar_open"}},
             "risk": {"enabled": True, "mode": "strategy_spec"},
         })
+        if receipt is not None:
+            from project import project_backtest
+            return project_backtest(receipt, trace, signals, dump, backtest, workflow, request, fields)
         state = _RunState(request=request, summary=StudioBacktestRunSummary(**fields))
         backtest._runs[RUN_ID] = state
         backtest._notify = backtest._persist_run_now = backtest._persist_pending_trades = backtest._append_log = quiet
-        observe(backtest, trace, signals, substitute=substitute)
+        observe(backtest, trace, signals)
         ee = backtest._resolve_ee_spec(workflow, request)
         session = None
-        with computation_plan_scope(), native_exits(substitute):
+        with computation_plan_scope():
             for i in range(len(corpus.counts)):
                 primary, by_node, by_key = corpus.market(i)
                 market = _BacktestMarketData(SYMBOL, "1m", primary, by_node, corpus.subscriptions, bars_by_key=by_key)
@@ -230,17 +219,18 @@ async def run(corpus, mode, stream, signals, *, substitute=None):
     repository = SimulationJournal(request, StudioSimulationRunSummary(**fields, templateId="deployment_readiness"))
     runner = StudioSimulationRunner(service, repository)
     runner._log = runner._notify = quiet
+    if receipt is not None:
+        from project import project_simulation
+        return await project_simulation(receipt, trace, signals, dump, runner, workflow, request, fields)
     data = _ReplayData(SYMBOL, "1m", ReplayPages(corpus.counts, corpus.simulation_page), corpus.subscriptions)
 
     class ObservedAdapter(historical_simulation.HistoricalSimulationAdapter):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            observe(self, trace, signals, substitute=substitute)
+            observe(self, trace, signals)
 
     try:
-        encode_account_evidence = (patch.object(account_evidence, "json", AccountEvidenceJSON)
-                                   if substitute is not None else nullcontext())
-        with (computation_plan_scope(), native_exits(substitute), encode_account_evidence,
+        with (computation_plan_scope(),
               patch.object(historical_simulation, "HistoricalSimulationAdapter", ObservedAdapter)):
             experiment = await runner._run_experiment(
                 run_id=RUN_ID, request=request, workflow=workflow, replay_data=data,
@@ -253,126 +243,37 @@ async def run(corpus, mode, stream, signals, *, substitute=None):
         runner._shutdown_replay_executor(terminate=True)
 
 
-@dataclass
-class NativeDecisions:
-    signals: dict
-    noop_exit_clocks: set
-
-
-def native_exits(decisions):
-    if decisions is None:
-        return nullcontext()
-    settle_with_studio = sdk_replay._advance_lot_exits
-
-    def apply_exit(owner, *, bar, position, cash, pending_order, pending_exit_order, signal, observer, **context):
-        if position is None:
-            return position, cash, pending_order, pending_exit_order, signal
-        clock = bar["end"]
-        if clock not in decisions.noop_exit_clocks:
-            result = settle_with_studio(
-                owner, bar=bar, position=position, cash=cash, pending_order=pending_order,
-                pending_exit_order=pending_exit_order, signal=signal, observer=observer, **context,
-            )
-            if result[0] is not None:
-                raise ValueError(f"missing native exit decision at {clock}")
-            return result
-
-        decisions.noop_exit_clocks.remove(clock)
-        owner._update_excursion(position, bar["close"])
-        metrics = position.ee_context.state_metrics
-        metrics.holding_bars += 1
-        metrics.holding_seconds = int((clock - position.entry_time).total_seconds())
-        emit_trace("EE_DECISION", timestamp=clock, source_key=position.entry_order.get("sourceSignalKey"),
-                   action="NO_ACTION", ruleId=None)
-        if observer is not None:
-            observer.exit_checks += 1
-        return position, cash, pending_order, pending_exit_order, None
-
-    # Consume verified native holding decisions. Use Studio's settlement path
-    # so the existing report owner can attach its protection and audit evidence.
-    return patch.object(sdk_replay, "_advance_lot_exits", apply_exit)
-
-
-@lru_cache(maxsize=16)
-def sorted_keys(keys):
-    return sorted(keys)
-
-
-def ordered_fields(row):
-    return {key: ordered_fields(row[key]) if isinstance(row[key], dict) else row[key]
-            for key in sorted_keys(tuple(row))}
-
-
-class AccountEvidenceJSON:
-    @staticmethod
-    def dumps(value, **options):
-        # These advance entries contain ASCII clocks and finite decimal
-        # amounts. Full report parity also checks the digest of every advance.
-        if isinstance(value, dict) and value.get("kind") == "advance":
-            return to_json(ordered_fields(value)).decode()
-        return json.dumps(value, **options)
-
-
-def evaluate_rust(rust, corpus, output, *, smoke):
-    computed = output / "rust-features"
-    subprocess.run([str(rust), "bbe75-features", str(corpus.root), str(computed),
-                    "smoke" if smoke else "long"], check=True)
-    ticks = {row["timestamp"]: row["close"] for row in corpus.primary}
-    rows = {}
-    previous = None
-    with (computed / "decisions.jsonl").open() as stream:
-        for line in stream:
-            record = json.loads(line)
-            timestamp = stamp(record["time"])
-            side = record["side"]
-            price = record["price"]
-            if side not in {"long", "short"} or ticks.get(timestamp) != price or (
-                previous is not None and previous >= timestamp
-            ):
-                raise ValueError("invalid decision from BBE75 Rust executor")
-            previous = timestamp
-            rule = f"main:{side}"
-            # Adapt the native decision to the existing Studio signal contract.
-            rows[timestamp] = {
-                "timestamp": timestamp, "barIndex": 1, "symbol": SYMBOL,
-                "timeframe": "1m", "action": "BUY" if side == "long" else "SELL", "side": side,
-                "price": price, "entryPrice": price, "confidence": 1,
-                "reason": rule, "matchedRuleIds": [rule], "replaySource": "signal_rule_engine_dsl_v3",
-                "referenceLevels": {"structureExtreme": record["structureExtreme"]},
-            }
-    exit_clocks = set()
-    with (computed / "economics.jsonl").open() as stream:
-        for line in stream:
-            if line.startswith('["EE_DECISION",'):
-                _, epoch, action = json.loads(line)
-                clock = stamp(epoch)
-                if action != "NO_ACTION" or clock in exit_clocks:
-                    raise ValueError("unsupported or duplicate native exit decision")
-                exit_clocks.add(clock)
-    return NativeDecisions(rows, exit_clocks)
-
-
 def run_case(fixture, output, mode, *, smoke=False, rust_bin=None, report_only=False):
     start = time.perf_counter()
-    corpus = Corpus(fixture, smoke=smoke, native_graph=rust_bin is not None)
     output.mkdir(parents=True, exist_ok=False)
-    substitute = evaluate_rust(rust_bin, corpus, output, smoke=smoke) if rust_bin else None
+    receipt = None
+    if rust_bin is None:
+        corpus = Corpus(fixture, smoke=smoke)
+        bars = len(corpus.primary)
+    else:
+        from project import Receipt
+        corpus = Window(fixture, smoke=smoke)
+        receipt = Receipt.execute(rust_bin, fixture, output, smoke)
+        bars = receipt.bars
     with ExitStack() as stack:
         events, signals = None, None
         if not report_only:
             events = stack.enter_context((output / "events.jsonl").open("x"))
             signals = stack.enter_context((output / "signals.jsonl").open("x"))
-        report, trades = asyncio.run(run(corpus, mode, events, signals, substitute=substitute))
-        if substitute is not None and substitute.noop_exit_clocks:
-            raise ValueError("unused native exit decisions")
+        projection_started = time.perf_counter()
+        report, trades = asyncio.run(run(corpus, mode, events, signals, receipt=receipt))
+        if receipt is not None:
+            receipt.timing["studioProjection"] = time.perf_counter() - projection_started - receipt.timing["studioReportBuilder"]
     for name, contents in (("studio-report.json", report), ("trades.json", trades)):
         with (output / name).open("x") as stream:
             dump(stream, contents)
     report = json.loads((output / "studio-report.json").read_text())
     json.loads((output / "trades.json").read_text())
     measurement = {"elapsedAfterImports": time.perf_counter()-start, "inputDigest": digest(fixture / "manifest.json"),
-                   "mode": mode, "graphExecutor": "rust" if rust_bin else "python", "scoredBars": len(corpus.primary),
+                   "mode": mode, "graphExecutor": "rust" if rust_bin else "python", "scoredBars": bars,
                    "closedTrades": len(trades), "reportFields": sorted(report)}
+    if receipt is not None:
+        measurement["rustReportPhases"] = receipt.timing
     with (output / "measurement.json").open("x") as stream:
         dump(stream, measurement)
     return measurement
@@ -384,7 +285,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("mode", choices=("backtest", "simulation"))
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--rust-bin", type=Path, help="Use Rust for the frozen market-only graph")
+    parser.add_argument("--rust-bin", type=Path, help="Project native Rust execution facts into the complete Studio report")
     parser.add_argument("--report-only", action="store_true", help="Skip extra verification streams, retain the full Studio report")
     args = parser.parse_args()
     result = run_case(args.fixture, args.output, args.mode, smoke=args.smoke, rust_bin=args.rust_bin,
