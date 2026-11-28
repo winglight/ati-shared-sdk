@@ -10,11 +10,11 @@ use std::{
 };
 
 use chrono::DateTime;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Display, EXPLICIT_END, ExitPlan, Momentum, PREPARED_SOURCE, ReportSpec, SIGNAL_INPUTS, SignalConditions, record_features, replay_bars, single_clock, studio, trend_features};
+use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Display, EXPLICIT_END, ExitPlan, Momentum, PREPARED_SOURCE, ReportSpec, SIGNAL_INPUTS, SignalConditions, record_features, replay_bars, single_clock, studio, trend_features, valid_market_price};
 use crate::{Result, formula::ScalarFormula, invalid, plan::Task, workflow::WorkflowGraph};
 
 pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v2";
@@ -319,7 +319,7 @@ fn length(input: &mut impl Read) -> Result<usize> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
-struct Bars<'a, R> {
+pub(super) struct Bars<'a, R> {
     source: &'a mut R,
     step: i64,
     upper: i64,
@@ -329,14 +329,19 @@ struct Bars<'a, R> {
     index: usize,
     complete: bool,
     preserve_close_aliases: bool,
+    tick_size: f64,
 }
 
 impl<'a, R: Read> Bars<'a, R> {
     fn new(source: &'a mut R, step: i64, upper: i64) -> Self {
         Self {
             source, step, upper, previous: None, count: 0, batch: Vec::new(), index: 0,
-            complete: false, preserve_close_aliases: false,
+            complete: false, preserve_close_aliases: false, tick_size: 0.25,
         }
+    }
+
+    pub(super) fn instrument(source: &'a mut R, step: i64, upper: i64, tick_size: f64) -> Self {
+        Self { tick_size, preserve_close_aliases: true, ..Self::new(source, step, upper) }
     }
 
     fn read(&mut self) -> Result<Option<Bar>> {
@@ -380,9 +385,7 @@ impl<'a, R: Read> Bars<'a, R> {
             || volume < 0.0
             || low > open.min(close)
             || high < open.max(close)
-            || [open, high, low, close].iter().any(|price| {
-                !price.is_finite() || *price <= 0.0 || price % 0.25 != 0.0
-            })
+            || [open, high, low, close].into_iter().any(|price| !valid_market_price(price, self.tick_size))
         {
             return Err(invalid("RUST_STUDIO_BAR_INVALID"));
         }
@@ -416,7 +419,7 @@ impl<R: Read> Iterator for Bars<'_, R> {
     }
 }
 
-fn read_plan(source: &mut impl Read) -> Result<(Plan, String)> {
+pub(super) fn read_plan<T: DeserializeOwned>(source: &mut impl Read) -> Result<(T, String)> {
     let plan_size = length(source)?;
     if !(1..=MAX_PLAN_BYTES).contains(&plan_size) {
         return Err(invalid("RUST_STUDIO_PLAN_SIZE_INVALID"));
@@ -436,7 +439,7 @@ fn single_clock_width(request: &Value) -> Option<i64> {
 }
 
 pub fn check(mut source: impl Read) -> Result<()> {
-    let (plan, _) = read_plan(&mut source)?;
+    let (plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
     if let Some(width) = single_clock_width(&plan.request) {
@@ -462,7 +465,7 @@ fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value
     Ok((plan.start, plan.end, plan.report_only, plan.workflow, report))
 }
 
-fn ready(receipt: &[u8]) -> Result<()> {
+pub(super) fn ready(receipt: &[u8]) -> Result<()> {
     let mut output = io::stdout().lock();
     output.write_all(receipt)?;
     output.flush()?;
@@ -472,7 +475,7 @@ fn ready(receipt: &[u8]) -> Result<()> {
 pub fn run(output: &Path, source: impl Read) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
-    let (plan, plan_digest) = read_plan(&mut source)?;
+    let (plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
     if let Some(width) = single_clock_width(&plan.request) {

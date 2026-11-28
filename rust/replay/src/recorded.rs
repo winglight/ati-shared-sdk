@@ -24,6 +24,7 @@ use crate::{
 mod account;
 mod ledger;
 mod historical;
+mod portfolio;
 mod single_clock;
 mod studio;
 
@@ -31,6 +32,7 @@ pub use historical::{
     PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
 };
 pub use studio::run as run_studio;
+pub use portfolio::{run as run_portfolio, run_stream as run_portfolio_stream};
 pub use single_clock::{SignalTraceTask, run as run_single_clock_signals, run_studio as run_single_clock_studio};
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
@@ -383,6 +385,12 @@ fn signal_bars(
 }
 
 fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<Vec<Bar>> {
+    read_market_series(path, fingerprint, width, end, 0.25)
+}
+
+fn read_market_series(
+    path: &Path, fingerprint: &Fingerprint, width: i64, end: i64, increment: f64,
+) -> Result<Vec<Bar>> {
     let mut file = BufReader::new(File::open(path)?);
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher)?;
@@ -453,9 +461,7 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
                 || ny % 60 != 0
                 || !volume.is_finite()
                 || volume < 0.0
-                || [open, high, low, close]
-                    .iter()
-                    .any(|p| !p.is_finite() || *p <= 0.0 || p % 0.25 != 0.0)
+                || [open, high, low, close].into_iter().any(|price| !valid_market_price(price, increment))
                 || low > open.min(close)
                 || open.max(close) > high
             {
@@ -487,6 +493,17 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
         return Err(invalid("incomplete recorded source"));
     }
     Ok(rows)
+}
+
+fn valid_market_price(price: f64, increment: f64) -> bool {
+    if !price.is_finite() || price <= 0.0 {
+        return false;
+    }
+    if increment == 0.25 {
+        return price % increment == 0.0;
+    }
+    let units = price / increment;
+    units.is_finite() && (units - units.round()).abs() <= 1e-9
 }
 
 pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {

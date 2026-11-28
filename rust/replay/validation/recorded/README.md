@@ -226,3 +226,34 @@ Monte Carlo analysis using each lane's persisted run summary, curves and
 trades. The verifier runs the same analysis on both outputs with 200
 iterations. Historical simulation's inline stress analysis remains outside
 this Rust path.
+
+## Prepared shared account
+
+`prepared-portfolio` reads independently fingerprinted Arrow files and
+prepared signal occurrences from a local manifest. `run_prepared_portfolio`
+requests the same streams by symbol and timeframe through the SDK subprocess
+transport. Each instrument carries its own tick size, point value and
+per-contract fee. The ledger uses one balance, one position capacity and
+one daily confirmed-entry count across the instruments.
+Frozen execution limits can constrain shared gross leverage, exposure per
+instrument and short entries. The fill check uses each held instrument's
+latest observed mark and its own point value.
+
+The event clock processes completed bars before opens at the same timestamp.
+Opening gap checks use the opening quote. Source order in the manifest
+breaks ties between signals on simultaneous bars. A pending entry reserves
+capacity and fills at the next observed open of its instrument. The UTC
+entry limit is checked again on the fill day. Each held instrument settles
+on its own standing protection, next observed open, or last observed close.
+The report contains the full event sequence, trades, balance, equity and
+confirmed daily entry counts.
+
+```sh
+python validation/recorded/check_prepared_portfolio.py "$RUST_BIN" "$RESULT" --redis-socket "$REDIS_SOCKET"
+```
+
+The verifier uses deterministic MNQ, MES and M2K fixtures on independent
+5m and 1m clocks. Its Python reference uses the SDK price, fee, exposure
+and daily-entry rules. It checks the shared-account report through Arrow and Redis, including
+overlapping holdings, ambiguity between stop and target, shared capacity,
+day rollover on a pending order, a decimal tick and a corrupted source checksum.

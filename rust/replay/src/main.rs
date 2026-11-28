@@ -62,6 +62,16 @@ fn run() -> Result<()> {
         }
         return result;
     }
+    if let [command, manifest, output] = args.as_slice()
+        && command == "prepared-portfolio"
+    {
+        return recorded::run_portfolio(&PathBuf::from(manifest), &PathBuf::from(output));
+    }
+    if let [command, output] = args.as_slice()
+        && command == "prepared-portfolio-stream"
+    {
+        return recorded::run_portfolio_stream(&PathBuf::from(output), io::stdin().lock());
+    }
     if let [command, fixture, output, mode, scope, detail @ ..] = args.as_slice()
         && command == "bbe75-studio"
     {

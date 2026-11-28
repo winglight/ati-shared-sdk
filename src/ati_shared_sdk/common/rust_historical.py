@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 
 HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v2"
+PREPARED_PORTFOLIO_PLAN_VERSION = "ati-prepared-shared-account.v1"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
 _SINGLE_FRAME_HEADERS = {f"READY {frame}\n".encode(): (frame, width) for frame, width in _FRAMES}
@@ -67,6 +68,56 @@ def _encode_columns(batch: HistoricalBarColumns, width: int) -> bytes:
     return _LENGTH.pack(len(batch)) + packet.tobytes()
 
 
+async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None):
+    previous_hour = None
+    offset = 0
+    async with aclosing(bars) as batches:
+        async for batch in batches:
+            if not 0 < len(batch) <= _MAX_BATCH:
+                raise ValueError("RUST_STUDIO_BATCH_SIZE_INVALID")
+            if isinstance(batch, HistoricalBarColumns):
+                writer.write(_encode_columns(batch, width))
+                await writer.drain()
+                continue
+            packet = bytearray(_LENGTH.size + len(batch) * _BAR.size)
+            _LENGTH.pack_into(packet, 0, len(batch))
+            for index, row in enumerate(batch):
+                if named_source is not None:
+                    symbol, timeframe = named_source
+                    if row.get("symbol", symbol) != symbol or row.get("timeframe", timeframe) != timeframe:
+                        raise ValueError("RUST_PORTFOLIO_SOURCE_IDENTITY_MISMATCH")
+                label = _epoch(row["timestamp"])
+                close_epoch = label + width
+                for field in ("end", "availableAt", "available_at"):
+                    if row.get(field) is not None and _epoch(row[field]) != close_epoch:
+                        raise ValueError("RUST_STUDIO_BAR_CLOCK_UNSUPPORTED")
+                if row.get("closed") is False or row.get("is_closed") is False or row.get("isClosed") is False:
+                    raise ValueError("RUST_STUDIO_UNCLOSED_BAR")
+                hour = close_epoch // 3600
+                if hour != previous_hour:
+                    offset = _ny_offset_at_hour(hour)
+                    previous_hour = hour
+                seconds = (close_epoch + offset) % 86_400
+                flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
+                if preserve_close_aliases:
+                    flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
+                _BAR.pack_into(
+                    packet, _LENGTH.size + index * _BAR.size, label, seconds,
+                    row["open"], row["high"], row["low"], row["close"], row["volume"], flags,
+                )
+            writer.write(packet)
+            await writer.drain()
+    writer.write(_LENGTH.pack(0))
+    await writer.drain()
+
+
+def _pack_plan(payload: Mapping[str, Any]) -> bytes:
+    plan = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    if len(plan) > _MAX_PLAN_BYTES:
+        raise ValueError("RUST_STUDIO_PLAN_SIZE_INVALID")
+    return _LENGTH.pack(len(plan)) + plan
+
+
 def _encode_plan(
     *, kind: str, run_id: str, workflow: Mapping[str, Any], request: Mapping[str, Any],
     start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
@@ -93,10 +144,7 @@ def _encode_plan(
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
 
         payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
-    plan = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-    if len(plan) > _MAX_PLAN_BYTES:
-        raise ValueError("RUST_STUDIO_PLAN_SIZE_INVALID")
-    return _LENGTH.pack(len(plan)) + plan
+    return _pack_plan(payload)
 
 
 async def check_historical_studio(
@@ -172,42 +220,8 @@ async def run_historical_studio(
         else:
             raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
         for timeframe, width in frames:
-            previous_hour = None
-            offset = 0
-            async with aclosing(read_batches(timeframe)) as batches:
-                async for batch in batches:
-                    if not 0 < len(batch) <= _MAX_BATCH:
-                        raise ValueError("RUST_STUDIO_BATCH_SIZE_INVALID")
-                    if isinstance(batch, HistoricalBarColumns):
-                        process.stdin.write(_encode_columns(batch, width))
-                        await process.stdin.drain()
-                        continue
-                    packet = bytearray(_LENGTH.size + len(batch) * _BAR.size)
-                    _LENGTH.pack_into(packet, 0, len(batch))
-                    for index, row in enumerate(batch):
-                        label = _epoch(row["timestamp"])
-                        close_epoch = label + width
-                        for field in ("end", "availableAt", "available_at"):
-                            if row.get(field) is not None and _epoch(row[field]) != close_epoch:
-                                raise ValueError("RUST_STUDIO_BAR_CLOCK_UNSUPPORTED")
-                        if row.get("closed") is False or row.get("is_closed") is False or row.get("isClosed") is False:
-                            raise ValueError("RUST_STUDIO_UNCLOSED_BAR")
-                        hour = close_epoch // 3600
-                        if hour != previous_hour:
-                            offset = _ny_offset_at_hour(hour)
-                            previous_hour = hour
-                        seconds = (close_epoch + offset) % 86_400
-                        flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
-                        if single_frame is not None:
-                            flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
-                        _BAR.pack_into(
-                            packet, _LENGTH.size + index * _BAR.size, label, seconds,
-                            row["open"], row["high"], row["low"], row["close"], row["volume"], flags,
-                        )
-                    process.stdin.write(packet)
-                    await process.stdin.drain()
-            process.stdin.write(_LENGTH.pack(0))
-            await process.stdin.drain()
+            await _write_series(process.stdin, read_batches(timeframe), width,
+                                preserve_close_aliases=single_frame is not None)
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)
@@ -228,6 +242,58 @@ async def run_historical_studio(
         if on_cpu_seconds is not None:
             receipt = header + await process.stdout.read()
             on_cpu_seconds(_reported_cpu_seconds(receipt, cpu_at_interrupt))
+
+
+async def run_prepared_portfolio(
+    executable: Path,
+    output: Path,
+    *,
+    plan: Mapping[str, Any],
+    read_batches: Callable[[str, str], AsyncIterator[list[dict[str, Any]] | HistoricalBarColumns]],
+) -> dict[str, Any]:
+    """Run the shared-account ledger on prepared signals and named, frozen market streams."""
+    widths = dict(_FRAMES)
+    if plan.get("schema") != PREPARED_PORTFOLIO_PLAN_VERSION:
+        raise ValueError("RUST_PORTFOLIO_PLAN_VERSION_MISMATCH")
+    pairs = [(source["symbol"], source["timeframe"]) for source in plan["sources"]]
+    if not pairs or any(timeframe not in widths for _, timeframe in pairs):
+        raise ValueError("RUST_PORTFOLIO_UNSUPPORTED_SOURCES")
+    packet = _pack_plan(plan)
+    process = await asyncio.create_subprocess_exec(
+        str(executable), "prepared-portfolio-stream", str(output),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stderr = asyncio.create_task(process.stderr.read())
+    try:
+        process.stdin.write(packet)
+        await process.stdin.drain()
+        header = await process.stdout.readline()
+        if not header:
+            await process.wait()
+            raise _failure(await stderr)
+        if json.loads(header) != {"schema": PREPARED_PORTFOLIO_PLAN_VERSION, "sources": [list(pair) for pair in pairs]}:
+            raise ValueError("RUST_PORTFOLIO_SOURCE_RECEIPT_MISMATCH")
+        for symbol, timeframe in pairs:
+            await _write_series(process.stdin, read_batches(symbol, timeframe), widths[timeframe],
+                                preserve_close_aliases=True, named_source=(symbol, timeframe))
+        process.stdin.close()
+        if await process.wait() != 0:
+            raise _failure(await stderr)
+        payload = await asyncio.to_thread(output.read_bytes)
+        report = json.loads(payload)
+        if report["schema"] != "ati-prepared-shared-account-report.v1" or report["symbols"] != [symbol for symbol, _ in pairs]:
+            raise ValueError("RUST_PORTFOLIO_REPORT_IDENTITY_MISMATCH")
+        return report
+    except (BrokenPipeError, ConnectionResetError) as error:
+        await process.wait()
+        raise _failure(await stderr) from error
+    finally:
+        process.stdin.close()
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        await process.wait()
+        await stderr
 
 
 def _reported_cpu_seconds(receipt: bytes, interrupted: float) -> float:
