@@ -189,10 +189,18 @@ a disposable local Redis Unix socket and a fresh output directory.
 python validation/recorded/check_single_clock_worker.py "$FIXTURE" "$WORKFLOW" "$RUST_BIN" "$REDIS_SOCKET" "$RESULT"
 ```
 
-This check includes the worker's Redis reads and report readback. The worker
-host is already running. Use `benchmark_single_clock.py` for fresh-process
-timings. Both comparators require the complete business event population to
-fit within the report's trace retention limit for the chosen fixture.
+This check includes the worker's Redis reads and report readback with an
+already running worker host. Add `--cold-repeats 3` to launch a fresh worker
+process for each timed task. Redis preparation happens once before timing.
+The cold samples include Python imports, worker validation, any Rust child
+startup, Redis reads, report generation, and JSON report readback. Both lanes
+use the same frozen request and write the report to the same type of local
+filesystem. The verifier compares each pair and records separate medians
+for backtest and simulation in `benchmark.json`.
+`benchmark_single_clock.py` instead times the standalone Rust command from
+Arrow and the standalone Python task from its fixture database. Both worker
+modes require the complete business event population to fit within the
+report's trace retention limit for the chosen fixture.
 Use `--scored-bars` to select a shorter admissible window for a dense trace.
 The local worker check writes the full report once and reads it once in each
 lane. Reuse the same container resources and install timed binaries into its

@@ -3,8 +3,11 @@
 import argparse
 import asyncio
 from datetime import UTC, datetime
+import hashlib
 import json
 from pathlib import Path
+from statistics import median
+import sys
 from time import perf_counter
 
 from redis.asyncio import Redis
@@ -92,7 +95,7 @@ def observe_monte_carlo(runner, output):
     runner.set_completion_callback(after_completion)
 
 
-async def execute(args, implementation, kind, service, market, packet, locator, *, monte_carlo=None):
+async def execute(args, implementation, kind, service, market, packet, locator, *, monte_carlo=None, readback=True):
     payload = packet["request"] | {"marketDataSnapshotLocator": locator}
     request = studio.KIND_REQUESTS[kind].model_validate(payload)
     run_id = packet["runId"]
@@ -125,8 +128,67 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         destination.write_text(journal.report.model_dump_json(by_alias=True))
     else:
         destination.write_text(json.dumps(journal.report, allow_nan=False))
-    report = json.loads(destination.read_text())
+    report = json.loads(destination.read_text()) if readback else None
     return report, perf_counter() - start
+
+
+def transport_receipt(market, timeframe):
+    if market.sources != [("MNQ", timeframe)] or len(market.batch_sizes) < 2 or max(market.batch_sizes) > 8192:
+        raise ValueError(f"Rust worker did not use the bounded independent {timeframe} source")
+    return {
+        "preparedSources": market.sources,
+        "preparedBatchSizes": market.batch_sizes,
+        "columnarBatchCount": market.columnar_batches,
+    }
+
+
+async def frozen_worker(frozen, output, implementation, binary, socket):
+    task = json.loads(frozen.read_text())
+    args = argparse.Namespace(rust_bin=binary, output=output, report_only=True)
+    output.mkdir()
+    async with Redis(unix_socket_path=str(socket)) as redis:
+        market = PreparedData(redis, columnar=task["columnar"])
+        _, elapsed = await execute(args, implementation, task["kind"], studio.FrozenStudioContext(task["workflow"]),
+                                   market, task["packet"], task["locator"], readback=False)
+        receipt = {"executeAndWriteSeconds": elapsed}
+        if implementation == "rust":
+            receipt.update(transport_receipt(market, task["timeframe"]))
+        (output / "worker-receipt.json").write_text(json.dumps(receipt))
+
+
+async def compare_cold(args, kind, workflow, packet, locator, timeframe):
+    frozen = args.output / f"{kind}-frozen-task.json"
+    frozen.write_text(json.dumps({"kind": kind, "workflow": workflow, "packet": packet, "locator": locator,
+                                 "timeframe": timeframe, "columnar": not args.row_transport}, allow_nan=False))
+    samples = []
+    for index in range(args.cold_repeats):
+        order = ("python", "rust") if index % 2 == 0 else ("rust", "python")
+        reports, timings, receipts = {}, {}, {}
+        for implementation in order:
+            target = args.output / f"{kind}-{index + 1}-{implementation}"
+            started = perf_counter()
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, __file__, "_frozen-worker", str(frozen), str(target), implementation,
+                str(args.rust_bin.resolve()), str(args.redis_socket),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await process.communicate()
+            if process.returncode:
+                raise RuntimeError(f"{kind} {implementation} exited {process.returncode}: {stderr.decode(errors='replace')}")
+            reports[implementation] = json.loads((target / f"{kind}-{implementation}.json").read_bytes())
+            timings[implementation] = perf_counter() - started
+            receipts[implementation] = json.loads((target / "worker-receipt.json").read_bytes())
+        candidate = reports["rust"]
+        proof = compare(reports["python"], candidate, candidate["tradeList"])
+        inner_timings = {lane: receipt.pop("executeAndWriteSeconds") for lane, receipt in receipts.items()}
+        sample = {"order": order, "pythonSeconds": timings["python"], "rustSeconds": timings["rust"],
+                  "workerExecuteAndWriteSeconds": inner_timings, **proof, **receipts["rust"]}
+        samples.append(sample)
+        print(json.dumps({"kind": kind, "freshProcess": True, "repetition": index + 1, **sample}), flush=True)
+    baseline = median(sample["pythonSeconds"] for sample in samples)
+    rust = median(sample["rustSeconds"] for sample in samples)
+    return {"samples": samples, "pythonMedian": baseline, "rustMedian": rust,
+            "speedup": baseline / rust, "targetMet": baseline / rust >= 10}
 
 
 async def verify(args):
@@ -145,6 +207,7 @@ async def verify(args):
         warmup = sum(bar["timestamp"] < score_start for bar in bars)
         bars = bars[:warmup + args.scored_bars]
     studio.FRAMES = (timeframe,)
+    measurements = {}
     async with Redis(unix_socket_path=str(args.redis_socket)) as redis:
         end_exclusive = int(bars[-1]["end"].timestamp())
         base = await studio.seed(redis, args.fixture, manifest, end_exclusive)
@@ -188,6 +251,9 @@ async def verify(args):
             sources = studio.decode_reference_locator(base)
             sources["datasetStartTimes"][f"MNQ|{timeframe}"] = lower.astimezone(UTC).isoformat()
             locator = studio.encode_reference_locator(sources)
+            if args.cold_repeats:
+                measurements[kind] = await compare_cold(args, kind, workflow, packet, locator, timeframe)
+                continue
             compare_analysis = kind == "backtest" and args.backtest_monte_carlo
             python_analysis = {} if compare_analysis else None
             rust_analysis = {} if compare_analysis else None
@@ -199,15 +265,10 @@ async def verify(args):
             candidate, rust_seconds = await execute(
                 args, "rust", kind, service, market, packet, locator, monte_carlo=rust_analysis,
             )
-            if market.sources != [("MNQ", timeframe)] or len(market.batch_sizes) < 2 or max(market.batch_sizes) > 8192:
-                raise ValueError(f"Rust worker did not use the bounded independent {timeframe} source")
             trades = candidate["tradeList"] if args.report_only else json.loads(
                 (args.output / packet["runId"] / "trades.json").read_text()
             )
-            proof = compare(reference, candidate, trades) | {
-                "preparedSources": market.sources,
-                "preparedBatchSizes": market.batch_sizes,
-                "columnarBatchCount": market.columnar_batches,
+            proof = compare(reference, candidate, trades) | transport_receipt(market, timeframe) | {
                 "workerAlreadyRunning": True,
                 "reportOnly": args.report_only,
                 "pythonSeconds": python_seconds,
@@ -225,9 +286,18 @@ async def verify(args):
                 proof["backtestMonteCarlo"] = {"completeAnalysis": True, "iterations": 200}
             (args.output / f"{kind}-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
             print(json.dumps({"kind": kind, **proof}), flush=True)
+    if measurements:
+        benchmark = {"freshProcess": True, "preparedRedis": True, "reportOnly": True,
+                     "sourceSha256": manifest["sources"][timeframe]["sha256"],
+                     "rustSha256": hashlib.sha256(args.rust_bin.read_bytes()).hexdigest(), "modes": measurements}
+        (args.output / "benchmark.json").write_text(json.dumps(benchmark, indent=2) + "\n")
 
 
 def main():
+    if len(sys.argv) == 7 and sys.argv[1] == "_frozen-worker":
+        _, _, frozen, output, implementation, binary, socket = sys.argv
+        asyncio.run(frozen_worker(Path(frozen), Path(output), implementation, Path(binary), Path(socket)))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("fixture", "workflow", "rust_bin", "redis_socket", "output"):
         parser.add_argument(field, type=Path)
@@ -249,7 +319,11 @@ def main():
     parser.add_argument("--max-notional", type=float)
     parser.add_argument("--acceptance", type=json.loads, help="Override simulation task acceptance requirements")
     parser.add_argument("--python-only", action="store_true")
-    asyncio.run(verify(parser.parse_args()))
+    parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
+    args = parser.parse_args()
+    if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
+        parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
+    asyncio.run(verify(args))
 
 
 if __name__ == "__main__":
