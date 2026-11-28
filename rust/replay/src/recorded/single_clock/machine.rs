@@ -165,6 +165,7 @@ impl Machines {
 
     pub(super) fn step(
         &mut self, features: &mut Vec<ScalarValue>, symbol: &str, timestamp: &str, index: usize,
+        record_transitions: bool,
     ) -> Result<Vec<Value>> {
         let mut trace = Vec::new();
         let before: Vec<_> = self.machines.iter().flat_map(|machine| machine.variables.iter().cloned()).collect();
@@ -184,11 +185,13 @@ impl Machines {
                     machine.variables[slot] = value;
                 }
                 machine.sequence += 1;
-                trace.push(serde_json::json!({
-                    "partitionKey": symbol, "timestamp": timestamp, "barIndex": index,
-                    "machineId": machine.id, "transitionId": transition.id,
-                    "from": machine.state, "to": transition.to, "sequence": machine.sequence,
-                }));
+                if record_transitions {
+                    trace.push(serde_json::json!({
+                        "partitionKey": symbol, "timestamp": timestamp, "barIndex": index,
+                        "machineId": machine.id, "transitionId": transition.id,
+                        "from": machine.state, "to": transition.to, "sequence": machine.sequence,
+                    }));
+                }
                 machine.state.clone_from(&transition.to);
                 break;
             }

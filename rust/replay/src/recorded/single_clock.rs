@@ -3,24 +3,27 @@
 mod decision;
 mod lifecycle;
 mod machine;
+pub(super) mod report;
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
+    time::Instant,
 };
 
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     Result, formula::{Scalar, ScalarFormula}, indicators::Atr, invalid, json_line,
     workflow::WorkflowGraph,
 };
 
-use super::{Bar, Manifest, read};
+use super::{Bar, Manifest, ReportInput, read, studio};
 use decision::DecisionRules;
 use machine::Machines;
 
@@ -198,16 +201,32 @@ impl<'a> Clock<'a> {
 
 pub enum SignalTraceTask<'a> {
     Backtest { run_id: &'a str },
-    Simulation { input_start: i64 },
+    Simulation { input_start: Option<i64> },
 }
 
 pub fn run(fixture: &Path, workflow: &Path, output: &Path, mode: Option<SignalTraceTask<'_>>) -> Result<()> {
-    let workflow: Value = serde_json::from_slice(&fs::read(workflow)?)?;
-    let manifest: Manifest = serde_json::from_slice(&fs::read(fixture.join("manifest.json"))?)?;
-    if manifest.schema != "ati-recorded-mtf-replay.v1" {
-        return Err(invalid("unexpected single-clock recorded manifest version"));
-    }
-    let graph = WorkflowGraph::compile(&workflow)?;
+    execute(fixture, workflow, output, mode, None)
+}
+
+pub fn run_studio(fixture: &Path, workflow: &Path, plan: &Path, output: &Path, report_only: bool) -> Result<()> {
+    let started = Instant::now();
+    let plan = report::Plan::load(plan)?;
+    execute(fixture, workflow, output, Some(plan.mode()), Some((&plan, report_only, started)))
+}
+
+pub(super) struct Program<'a> {
+    symbol: &'a str,
+    timeframe: &'a str,
+    width: i64,
+    features: Features,
+    machines: Machines,
+    names: Vec<String>,
+    rules: DecisionRules,
+    lifecycle: bool,
+}
+
+pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
+    let graph = WorkflowGraph::compile(workflow)?;
     let mut node = graph.output();
     let mut by_type = BTreeMap::new();
     let connections = [
@@ -253,50 +272,63 @@ pub fn run(fixture: &Path, workflow: &Path, output: &Path, mode: Option<SignalTr
         "1m" => 60, "5m" => 300, "15m" => 900,
         _ => return Err(invalid("unsupported single-clock recorded timeframe")),
     };
-    if symbol != manifest.symbol
-        || source.keys().any(|key| !matches!(key.as_str(), "symbol" | "timeframe" | "lookbackBars"))
-    {
-        return Err(invalid("single-clock source differs from recorded market data"));
+    if source.keys().any(|key| !matches!(key.as_str(), "symbol" | "timeframe" | "lookbackBars")) {
+        return Err(invalid("unsupported single-clock source configuration"));
     }
-    let fingerprint = manifest.sources.get(timeframe)
-        .ok_or_else(|| invalid("independent recorded timeframe is missing"))?;
-    let mut features = Features::compile(by_type["feature.indicator_pack"], width)?;
-    let mut machines = Machines::compile(by_type["feature.state_machine"], &features.names)?;
+    let features = Features::compile(by_type["feature.indicator_pack"], width)?;
+    let machines = Machines::compile(by_type["feature.state_machine"], &features.names)?;
     let names: Vec<_> = features.names.iter().map(String::as_str).chain(machines.export_names()).map(str::to_owned).collect();
     let rules = DecisionRules::compile(by_type["decision.signal_rule_engine"], &names, decision_alias)?;
-    let mut bars = read(&fixture.join(format!("{timeframe}.arrow")), fingerprint, width, fingerprint.end_exclusive)?;
-    let mut ledger = mode.map(|task| {
-        if symbol != "MNQ" || timeframe != "5m"
-            || by_type["decision.signal_rule_engine"]["direction"] != "long_only"
-            || workflow["tradePlan"].as_object().is_some_and(|plan| !plan.is_empty())
-            || workflow["runtimeSpecs"].as_object().is_none_or(|specs| {
-                specs.keys().any(|key| !matches!(key.as_str(), "riskSpec" | "eeSpec"))
-            })
-        {
-            return Err(invalid("local lifecycle requires the recorded long-only MNQ 5m contract"));
-        }
-        let run_id = match task {
-            SignalTraceTask::Backtest { run_id } => Some(run_id),
-            SignalTraceTask::Simulation { input_start } => {
-                if input_start > manifest.score_start {
-                    return Err(invalid("simulation input starts after its scoring window"));
-                }
-                let first = bars.partition_point(|bar| bar.start < input_start);
-                bars.drain(..first);
-                None
-            }
-        };
-        lifecycle::Ledger::compile(&workflow, manifest.score_start, run_id)
-    }).transpose()?;
-    if bars.is_empty() {
-        return Err(invalid("no recorded bars cover the single-clock source"));
+    let lifecycle = symbol == "MNQ" && timeframe == "5m"
+        && by_type["decision.signal_rule_engine"]["direction"] == "long_only"
+        && workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
+        && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
+            specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
+        });
+    Ok(Program { symbol, timeframe, width, features, machines, names, rules, lifecycle })
+}
+
+fn execute(
+    fixture: &Path, workflow: &Path, output: &Path, mode: Option<SignalTraceTask<'_>>,
+    report: Option<(&report::Plan, bool, Instant)>,
+) -> Result<()> {
+    let workflow: Value = serde_json::from_slice(&fs::read(workflow)?)?;
+    let manifest_bytes = fs::read(fixture.join("manifest.json"))?;
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.schema != "ati-recorded-mtf-replay.v1" {
+        return Err(invalid("unexpected single-clock recorded manifest version"));
     }
+    let program = compile(&workflow)?;
+    if program.symbol != manifest.symbol {
+        return Err(invalid("single-clock source differs from recorded market data"));
+    }
+    let fingerprint = manifest.sources.get(program.timeframe)
+        .ok_or_else(|| invalid("independent recorded timeframe is missing"))?;
+    let width = program.width;
+    let (score_start, input_end) = report.map_or(Ok((manifest.score_start, fingerprint.end_exclusive - width)), |(plan, _, _)| {
+        plan.window(&manifest, &workflow)
+    })?;
+    let bars = read(&fixture.join(format!("{}.arrow", program.timeframe)), fingerprint, width, input_end + width)?;
+    let digest = format!("{:x}", Sha256::digest(manifest_bytes));
+    if let Some((plan, report_only, started)) = report {
+        let ledger = program.ledger(&workflow, score_start, plan.mode())?;
+        let capture = report::Capture::new(output, plan, score_start, input_end, report_only)?;
+        let input = program.replay_report(&workflow, bars.into_iter().map(Ok), ledger, capture, plan, score_start, digest)?;
+        return studio::build(input, output, plan.task()?, report_only, started, true);
+    }
+    let lower = match mode {
+        Some(SignalTraceTask::Simulation { input_start }) => input_start,
+        _ => None,
+    };
+    let mut ledger = mode.map(|task| program.ledger(&workflow, score_start, task)).transpose()?;
     let mut writer = BufWriter::new(File::options().write(true).create_new(true).open(output)?);
+    let bars: Vec<_> = bars.into_iter().filter(|bar| lower.is_none_or(|start| bar.start >= start)).collect();
     let count = bars.len();
+    let Program { symbol, timeframe, mut features, mut machines, names, rules, .. } = program;
     for (index, bar) in bars.into_iter().enumerate() {
         let clock = Clock::new(bar, symbol, timeframe)?;
         let mut row = features.step(bar, &clock, index)?;
-        let transitions = machines.step(&mut row, symbol, &clock.timestamp, index)?;
+        let transitions = machines.step(&mut row, symbol, &clock.timestamp, index, true)?;
         let signals = rules.signals(&row, &clock, bar.close, index);
         let values: BTreeMap<_, _> = names.iter().zip(&row).skip(RAW_FIELDS.len()).collect();
         let mut receipt = serde_json::json!({
@@ -319,4 +351,54 @@ pub fn run(fixture: &Path, workflow: &Path, output: &Path, mode: Option<SignalTr
     }
     writer.flush()?;
     Ok(())
+}
+
+impl Program<'_> {
+    pub(super) fn ledger<'a>(
+        &self, workflow: &Value, score_start: i64, task: SignalTraceTask<'a>,
+    ) -> Result<lifecycle::Ledger<'a>> {
+        if !self.lifecycle {
+            return Err(invalid("single-clock lifecycle requires a long-only MNQ 5m workflow"));
+        }
+        let run_id = match task {
+            SignalTraceTask::Backtest { run_id } => Some(run_id),
+            SignalTraceTask::Simulation { input_start } => {
+                if input_start.is_some_and(|start| start > score_start) {
+                    return Err(invalid("simulation input starts after its scoring window"));
+                }
+                None
+            }
+        };
+        lifecycle::Ledger::compile(workflow, score_start, run_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replay_report<'a>(
+        mut self, workflow: &Value, bars: impl Iterator<Item = Result<Bar>>,
+        mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
+        plan: &'a report::Plan, score_start: i64, digest: String,
+    ) -> Result<ReportInput> {
+        ledger.execution = Some(super::ledger::ReportExecution::new(100_000.0));
+        ledger.report_risk = plan.risk_spec.as_ref();
+        let mut bars = bars.filter(|row| row.as_ref().map_or(true, |bar| {
+            plan.input_start.is_none_or(|lower| bar.start >= lower)
+        })).enumerate().peekable();
+        let mut scored = 0;
+        while let Some((index, bar)) = bars.next() {
+            let bar = bar?;
+            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
+            let mut row = self.features.step(bar, &clock, index)?;
+            self.machines.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
+            if bar.start < score_start {
+                ledger.step(bar, &[], false)?;
+                continue;
+            }
+            let signals = self.rules.signals(&row, &clock, bar.close, index);
+            let step = ledger.step(bar, &signals, bars.peek().is_none())?;
+            capture.observe(bar, scored, step)?;
+            scored += 1;
+        }
+        let execution = ledger.execution.ok_or_else(|| invalid("missing Studio execution facts"))?;
+        capture.finish(execution, workflow.clone(), digest)
+    }
 }

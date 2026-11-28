@@ -49,7 +49,7 @@ pub(super) struct Position {
     holding_bars: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Protection {
     pub(super) raw_price: f64,
@@ -157,7 +157,7 @@ pub(super) struct Entry {
     pub(super) raw_price: f64,
     pub(super) price: f64,
     pub(super) side: Side,
-    pub(super) initial_stop: f64,
+    pub(super) initial_stop: Option<f64>,
     pub(super) regular_hours: bool,
 }
 
@@ -198,6 +198,22 @@ pub(super) struct ReportExecution {
 }
 
 impl ReportExecution {
+    pub(super) fn new(initial_cash: f64) -> Self {
+        Self {
+            bars: 0,
+            last_bar: 0,
+            last_equity: (0, initial_cash, 0.0),
+            peak: initial_cash,
+            max_drawdown: 0.0,
+            max_drawdown_pct: 0.0,
+            days: BTreeMap::new(),
+            extrema: Vec::new(),
+            signals: BTreeMap::new(),
+            entries: Vec::new(),
+            exits: Vec::new(),
+        }
+    }
+
     fn update_equity(&mut self, equity: f64) -> f64 {
         self.peak = self.peak.max(equity);
         let drawdown = self.peak - equity;
@@ -206,7 +222,7 @@ impl ReportExecution {
         drawdown
     }
 
-    fn observe(&mut self, bar: Bar, equity: f64, total: Option<usize>, stride: Option<usize>) {
+    pub(super) fn observe(&mut self, bar: Bar, equity: f64, total: Option<usize>, stride: Option<usize>) {
         let day = self.days.entry(account::market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;
@@ -231,7 +247,10 @@ pub(super) struct ReportFacts {
 }
 
 impl<'a, W: Write> Ledger<'a, W> {
-    pub fn new(out: &'a mut W, total: Option<usize>, stride: Option<usize>, report_points: usize, spec: &ReportSpec) -> Self {
+    pub fn new(
+        out: &'a mut W, total: Option<usize>, stride: Option<usize>, report_points: usize,
+        spec: &ReportSpec, exit_plan: ExitPlan,
+    ) -> Self {
         let initial_cash = spec.initial_cash;
         Self {
             out,
@@ -239,24 +258,12 @@ impl<'a, W: Write> Ledger<'a, W> {
             position: None,
             cash: initial_cash,
             account: spec.record_account.then(|| Account::new(initial_cash)),
-            execution: ReportExecution {
-                bars: 0,
-                last_bar: 0,
-                last_equity: (0, initial_cash, 0.0),
-                peak: initial_cash,
-                max_drawdown: 0.0,
-                max_drawdown_pct: 0.0,
-                days: BTreeMap::new(),
-                extrema: Vec::new(),
-                signals: BTreeMap::new(),
-                entries: Vec::new(),
-                exits: Vec::new(),
-            },
+            execution: ReportExecution::new(initial_cash),
             total,
             stride,
             report_points,
             slippage: spec.slippage_ticks * TICK_SIZE,
-            exit_plan: spec.exit_plan,
+            exit_plan,
         }
     }
 
@@ -290,7 +297,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 index: self.execution.bars,
                 raw_price: bar.open,
                 price,
-                initial_stop: stop,
+                initial_stop: Some(stop),
                 regular_hours: account::regular_hours(bar),
             });
             if let Some(account) = &mut self.account {

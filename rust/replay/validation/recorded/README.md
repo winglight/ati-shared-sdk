@@ -142,5 +142,43 @@ and signal against the Python graph. It checks the scored signals, lifecycle
 event order, identities and economic fields against each task. It compares
 all trade rows and data-day equity with the corresponding report. It also
 checks the full simulation account observation digest and retained
-observations. Building the remaining opening-range report sections and
-connecting the workflow to the worker entry point are separate work.
+observations.
+
+The local `single-clock-studio` command runs the graph, lifecycle and report
+builder in one Rust process. Prepare a normalized Studio request, inclusive
+report window, and the acquisition or chart sampling plan before starting
+the replay. Use the same plans with the Python reference and the native run.
+The report comparison includes trade and market charts, daily equity,
+simulation audit and rule evidence, and every retained business event.
+It checks the native trace digest independently. Generation timestamps,
+worker logs, and per-engine computation measurements describe the runtime
+that generated each report.
+
+```sh
+python validation/recorded/freeze_single_clock_task.py "$FIXTURE" "$WORKFLOW" "$REFERENCE" "$MODE" --studio-plan
+"$RUST_BIN" single-clock-studio "$FIXTURE" "$WORKFLOW" "$REFERENCE/studio-plan.json" "$RESULT"
+python validation/recorded/check_single_clock_report.py "$REFERENCE/report.json" "$RESULT"
+```
+
+Run both modes and pass their reference directories to
+`benchmark_single_clock.py`. It stages the same independent 5m bars in the
+Python local worker's fixture database before timing. The Rust process
+reads the recorded Arrow stream, and the Python process reads that prepared
+fixture database. Every timed sample launches a new process and reads back
+both the report and trade list. The plans cover the default task template
+and deployment-readiness baseline execution.
+
+The prepared worker also accepts this baseline through `historical-studio`.
+The binary asks for only the independent 5m series. The existing SDK reader
+streams its pinned Redis batches. To compare the reports persisted by the
+Studio worker bodies, add the Cloud `scripts` directory to `PYTHONPATH` and
+use a disposable local Redis Unix socket and a fresh output directory.
+
+```sh
+python validation/recorded/check_single_clock_worker.py "$FIXTURE" "$WORKFLOW" "$RUST_BIN" "$REDIS_SOCKET" "$RESULT"
+```
+
+This check includes the worker's Redis reads and report readback. The worker
+host is already running. Use `benchmark_single_clock.py` for fresh-process
+timings. Both comparators require the complete business event population to
+fit within the report's trace retention limit for the chosen fixture.

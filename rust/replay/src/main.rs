@@ -97,6 +97,19 @@ fn run() -> Result<()> {
         };
         return recorded::run(&PathBuf::from(fixture), &PathBuf::from(output), smoke);
     }
+    if let [command, fixture, workflow, plan, output, detail @ ..] = args.as_slice()
+        && command == "single-clock-studio"
+    {
+        let report_only = match detail {
+            [] => false,
+            [option] if option == "--report-only" => true,
+            _ => return Err(invalid("expected optional --report-only")),
+        };
+        return recorded::run_single_clock_studio(
+            &PathBuf::from(fixture), &PathBuf::from(workflow), &PathBuf::from(plan),
+            &PathBuf::from(output), report_only,
+        );
+    }
     if let [command, fixture, workflow, output, mode @ ..] = args.as_slice()
         && command == "historical-studio-signal-trace"
     {
@@ -108,7 +121,7 @@ fn run() -> Result<()> {
             }
             [mode, start] if mode == "simulation" => {
                 let start = start.to_str().ok_or_else(|| invalid("invalid simulation input start"))?;
-                Some(recorded::SignalTraceTask::Simulation { input_start: start.parse()? })
+                Some(recorded::SignalTraceTask::Simulation { input_start: Some(start.parse()?) })
             }
             _ => return Err(invalid("expected backtest RUN_ID or simulation INPUT_START_EPOCH")),
         };

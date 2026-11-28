@@ -36,7 +36,7 @@ def _encode_plan(
     report_only: bool = False, chart: Mapping[str, Any] | None = None,
     backtest_metadata: Mapping[str, Any] | None = None,
 ) -> bytes:
-    plan = json.dumps({
+    payload = {
         "schemaVersion": HISTORICAL_PLAN_VERSION,
         "kind": kind,
         "runId": run_id,
@@ -48,7 +48,12 @@ def _encode_plan(
         "reportOnly": report_only,
         "chart": chart,
         "backtestMetadata": backtest_metadata,
-    }, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    }
+    if kind == "simulation" and request.get("timeframe") == "5m":
+        from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
+
+        payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
+    plan = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
     if len(plan) > _MAX_PLAN_BYTES:
         raise ValueError("RUST_STUDIO_PLAN_SIZE_INVALID")
     return _LENGTH.pack(len(plan)) + plan
@@ -115,10 +120,16 @@ async def run_historical_studio(
         process.stdin.write(plan)
         await process.stdin.drain()
         header = await process.stdout.readline()
-        if header != b"READY\n":
+        if header == b"READY\n" and request.get("timeframe") == "1m":
+            frames = _FRAMES
+        elif header == b"READY 5m\n" and request.get("timeframe") == "5m":
+            frames = (("5m", 300),)
+        elif not header:
             await process.wait()
             raise _failure(await stderr)
-        for timeframe, width in _FRAMES:
+        else:
+            raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
+        for timeframe, width in frames:
             previous_hour = None
             offset = 0
             async with aclosing(read_batches(timeframe)) as batches:
@@ -144,6 +155,8 @@ async def run_historical_studio(
                             previous_hour = hour
                         seconds = (close_epoch + offset) % 86_400
                         flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
+                        if header == b"READY 5m\n":
+                            flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
                         _BAR.pack_into(
                             packet, _LENGTH.size + index * _BAR.size, label, seconds,
                             row["open"], row["high"], row["low"], row["close"], row["volume"], flags,

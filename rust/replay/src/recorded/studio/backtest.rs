@@ -1,9 +1,9 @@
-use super::super::{CLOSED, EXPLICIT_END, HORIZONS, sample_indices};
+use super::super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END, HORIZONS, PREPARED_SOURCE, sample_indices};
 use super::utc_z;
 use serde_json::{Value, json};
 
 use super::{
-    FEE, FRAMES, PRICE_VERSION, ReportInput, SYMBOL, Trade, decorate,
+    FEE, PRICE_VERSION, ReportInput, ReportReplay, SYMBOL, Trade, decorate,
     metrics::{DAY_BASIS, DAY_VERSION, Data, MARKET_ZONE, mean, moments},
     trace, utc_clock,
 };
@@ -68,12 +68,13 @@ pub(super) fn build(
     let count = trades.len();
     let risk: Vec<_> = trades
         .iter()
-        .map(|trade| (trade.fill.price - trade.fill.initial_stop).abs())
+        .filter_map(|trade| trade.row["initialStopRisk"]["initialRiskPoints"].as_f64())
         .collect();
+    let observed = risk.len();
     let total_risk: f64 = risk.iter().sum();
-    let risk_summary = json!({"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":if count>0 {"COMPLETE"} else {"UNKNOWN"},
-        "closedLots":count,"observedLots":count,"unknownLots":0,"meanInitialRiskPoints":(count>0).then(||mean(total_risk,count)),
-        "meanInitialRiskAmount":(count>0).then(||mean(total_risk*POINT_VALUE,count)),"maxInitialRiskAmount":risk.into_iter().reduce(f64::max).map(|x|x*POINT_VALUE),
+    let risk_summary = json!({"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":if observed == 0 {"UNKNOWN"} else if observed == count {"COMPLETE"} else {"PARTIAL"},
+        "closedLots":count,"observedLots":observed,"unknownLots":count-observed,"meanInitialRiskPoints":(observed>0).then(||mean(total_risk,observed)),
+        "meanInitialRiskAmount":(observed>0).then(||mean(total_risk*POINT_VALUE,observed)),"maxInitialRiskAmount":risk.into_iter().reduce(f64::max).map(|x|x*POINT_VALUE),
         "interpretation":"DESCRIPTIVE_NOT_PAIRED_ENTRIES_OR_PORTFOLIO_RISK","includesGapSlippageAndFees":false});
     let profit: f64 = data.wins.iter().sum();
     let loss: f64 = data.losses.iter().sum();
@@ -121,13 +122,27 @@ pub(super) fn build(
         for index in sample_indices(display.sampled.len(), display.points) {
             let bar = &display.sampled[index];
             let stamp = utc_z(bar.start);
-            let mut row = json!({"timestamp":stamp,"time":stamp,"symbol":SYMBOL,
+            let mut row = json!({"timestamp":stamp,"symbol":SYMBOL,
                 "open":bar.open,"high":bar.high,"low":bar.low,"close":bar.close,"volume":bar.volume});
+            let local_single_clock = matches!(input.replay, ReportReplay::SingleClock(_))
+                && bar.source_flags & PREPARED_SOURCE == 0;
+            if local_single_clock {
+                row["timeframe"] = request["timeframe"].clone();
+            } else {
+                row["time"] = json!(stamp);
+            }
             if bar.source_flags & EXPLICIT_END != 0 {
                 row["end"] = json!(utc_z(bar.end));
             }
             if bar.source_flags & CLOSED != 0 {
-                row["isClosed"] = json!(true);
+                let key = if local_single_clock { "is_closed" } else { "isClosed" };
+                row[key] = json!(true);
+            }
+            if bar.source_flags & CLOSED_SNAKE_CASE != 0 {
+                row["is_closed"] = json!(true);
+            }
+            if bar.source_flags & CLOSED_PLAIN != 0 {
+                row["closed"] = json!(true);
             }
             chart.push(row);
             buy_and_hold.push(json!({"time":utc_clock(bar.start),
@@ -151,14 +166,24 @@ pub(super) fn build(
                 "horizons":horizons}));
         }
     }
-    let signals = input.decisions.len();
+    let (signal_count, entries, exits, first, last) = match &input.replay {
+        ReportReplay::MarketMomentum { decisions, .. } => (
+            decisions.len(), decisions.len(), 0,
+            decisions.first().map(|decision| decision.time),
+            decisions.last().map(|decision| decision.time),
+        ),
+        ReportReplay::SingleClock(report) => (
+            report.signals.bars, report.signals.buys + report.signals.sells, report.signals.exits,
+            report.signals.first, report.signals.last,
+        ),
+    };
     let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
     Ok(
         json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
-        "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":[SYMBOL],"timeframe":"1m","timeframes":FRAMES},
-        "execution":execution,"signals":{"count":signals,"entryCount":signals,"exitCount":0,"reverseCount":0,"unclassifiedCount":0,
-          "evaluatedBars":native.bars,"firstSignalTime":input.decisions.first().map(|d|utc_clock(d.time)),"lastSignalTime":input.decisions.last().map(|d|utc_clock(d.time)),"entryRows":entry_rows},
+        "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
+        "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":0,
+          "evaluatedBars":native.bars,"firstSignalTime":first.map(utc_clock),"lastSignalTime":last.map(utc_clock),"entryRows":entry_rows},
         "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":metadata["eeVariantId"],"triggerCounts":data.trigger_counts,
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
         "request":request,"curves":{"equity":equity,"buyAndHold":buy_and_hold,"drawdown":drawdown,"dailyPnl":daily_pnl,"dataDayEquity":data.days},

@@ -1,5 +1,5 @@
-//! Versioned prepared Study execution. Raw bar streams follow the plan in
-//! independent 15m, 5m, 1m order. Each series ends with a zero-row frame.
+//! Versioned prepared Study execution. Only the independent series named by
+//! the readiness receipt follow the plan. A zero-row frame terminates each series.
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Bar, CLOSED, Display, EXPLICIT_END, ExitPlan, Momentum, ReportSpec, SIGNAL_INPUTS, SignalConditions, record_features, replay_bars, studio, trend_features};
+use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Display, EXPLICIT_END, ExitPlan, Momentum, PREPARED_SOURCE, ReportSpec, SIGNAL_INPUTS, SignalConditions, record_features, replay_bars, single_clock, studio, trend_features};
 use crate::{Result, formula::ScalarFormula, invalid, plan::Task, workflow::WorkflowGraph};
 
 pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v1";
@@ -42,6 +42,7 @@ struct Plan {
     report_only: bool,
     chart: Option<Chart>,
     backtest_metadata: Option<Value>,
+    risk_spec: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -222,7 +223,7 @@ fn strip_nulls(value: &mut Value) {
     }
 }
 
-fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
+fn check_envelope(plan: &Plan) -> Result<()> {
     if plan.schema_version != PLAN_VERSION
         || plan.run_id.is_empty()
         || plan.run_id.len() > 128
@@ -240,6 +241,13 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
         {
             return Err(invalid("RUST_STUDIO_PLAN_WINDOW_MISMATCH"));
         }
+    }
+    Ok(())
+}
+
+fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
+    if plan.risk_spec.is_some() {
+        return Err(invalid("RUST_STUDIO_UNEXPECTED_RISK_PLAN"));
     }
     let cash = plan.request["execution"]["initialCash"].as_f64()
         .filter(|cash| cash.is_finite() && *cash > 0.0)
@@ -320,11 +328,15 @@ struct Bars<'a, R> {
     batch: Vec<u8>,
     index: usize,
     complete: bool,
+    preserve_close_aliases: bool,
 }
 
 impl<'a, R: Read> Bars<'a, R> {
     fn new(source: &'a mut R, step: i64, upper: i64) -> Self {
-        Self { source, step, upper, previous: None, count: 0, batch: Vec::new(), index: 0, complete: false }
+        Self {
+            source, step, upper, previous: None, count: 0, batch: Vec::new(), index: 0,
+            complete: false, preserve_close_aliases: false,
+        }
     }
 
     fn read(&mut self) -> Result<Option<Bar>> {
@@ -351,7 +363,11 @@ impl<'a, R: Read> Bars<'a, R> {
             let start = 12 + index * 8;
             f64::from_le_bytes(bytes[start..start + 8].try_into().expect("bar value"))
         });
-        let source_flags = bytes[52];
+        let mut source_flags = bytes[52];
+        let mut allowed_flags = EXPLICIT_END | CLOSED;
+        if self.preserve_close_aliases {
+            allowed_flags |= CLOSED_SNAKE_CASE | CLOSED_PLAIN;
+        }
         let end = time.checked_add(self.step).ok_or_else(|| invalid("RUST_STUDIO_BAR_INVALID"))?;
         if time % self.step != 0
             || self.previous.is_some_and(|previous| previous >= time)
@@ -359,7 +375,7 @@ impl<'a, R: Read> Bars<'a, R> {
             || DateTime::from_timestamp(time, 0).is_none()
             || !(0..86_400).contains(&clock)
             || clock % 60 != 0
-            || source_flags & !(EXPLICIT_END | CLOSED) != 0
+            || source_flags & !allowed_flags != 0
             || !volume.is_finite()
             || volume < 0.0
             || low > open.min(close)
@@ -369,6 +385,9 @@ impl<'a, R: Read> Bars<'a, R> {
             })
         {
             return Err(invalid("RUST_STUDIO_BAR_INVALID"));
+        }
+        if self.preserve_close_aliases {
+            source_flags |= PREPARED_SOURCE;
         }
         self.previous = Some(time);
         self.count += 1;
@@ -410,9 +429,34 @@ fn read_plan(source: &mut impl Read) -> Result<(Plan, String)> {
 
 pub fn check(mut source: impl Read) -> Result<()> {
     let (plan, _) = read_plan(&mut source)?;
+    check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
-    check_request(&plan, task)?;
-    compile(&plan.workflow)?;
+    if plan.request["timeframe"] == "5m" {
+        let (start, _, _, workflow, plan) = prepare_single_clock(plan)?;
+        let program = single_clock::compile(&workflow)?;
+        program.ledger(&workflow, start, plan.mode())?;
+    } else {
+        check_request(&plan, task)?;
+        compile(&plan.workflow)?;
+    }
+    Ok(())
+}
+
+fn prepare_single_clock(plan: Plan) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
+    let chart = plan.chart.map(|chart| single_clock::report::Chart {
+        points: chart.points, window_ends: chart.window_ends,
+        estimated_bars: chart.estimated_bars.unwrap_or_else(|| ((plan.end - plan.start + 299) / 300 + 1) as usize),
+    });
+    let report = single_clock::report::Plan::prepared(
+        plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata,
+    )?;
+    Ok((plan.start, plan.end, plan.report_only, plan.workflow, report))
+}
+
+fn ready(receipt: &[u8]) -> Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(receipt)?;
+    output.flush()?;
     Ok(())
 }
 
@@ -420,7 +464,25 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (plan, plan_digest) = read_plan(&mut source)?;
+    check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
+    if plan.request["timeframe"] == "5m" {
+        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan)?;
+        let program = single_clock::compile(&workflow)?;
+        let ledger = program.ledger(&workflow, start, plan.mode())?;
+        let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only)?;
+        ready(b"READY 5m\n")?;
+        let mut bars = Bars::new(&mut source, 300, end);
+        bars.preserve_close_aliases = true;
+        let input = program.replay_report(
+            &workflow, bars, ledger, capture, &plan, start, plan_digest,
+        )?;
+        if source.read(&mut [0])? != 0 {
+            return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
+        }
+        // The worker transport owns the report readback after successful exit.
+        return studio::build(input, output, task, report_only, clock, false);
+    }
     let (cash, slippage_ticks) = check_request(&plan, task)?;
     if plan.backtest_metadata.is_some() && !matches!(task, Task::Backtest) {
         return Err(invalid("RUST_STUDIO_BACKTEST_METADATA_INVALID"));
@@ -442,10 +504,7 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
         None => (None, None),
         _ => return Err(invalid("RUST_STUDIO_CHART_PLAN_INVALID")),
     };
-    let mut ready = io::stdout().lock();
-    ready.write_all(b"READY\n")?;
-    ready.flush()?;
-    drop(ready);
+    ready(b"READY\n")?;
     let trend = trend_features(Bars::new(&mut source, 900, plan.end), params.indicators.ema)?;
     fs::create_dir(output)?;
     let evidence = output.join("rust-features");
@@ -460,16 +519,15 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
             start: plan.start, end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
-            exit_plan: params.exits,
             manifest_digest: plan_digest, workflow: plan.workflow,
         },
         Bars::new(&mut source, 60, plan.end),
-        &signals, None, stride, true, display,
+        &signals, None, stride, true, display, params.exits,
     )?;
     if source.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    studio::build(input, output, task, plan.report_only, clock)
+    studio::build(input, output, task, plan.report_only, clock, false)
 }
 
 #[cfg(test)]

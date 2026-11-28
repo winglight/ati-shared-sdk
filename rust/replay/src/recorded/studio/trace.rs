@@ -13,12 +13,13 @@ use crate::{Result, invalid, json_line};
 
 const LIMIT: usize = 5000;
 
-pub(super) fn computation() -> Value {
+pub(in crate::recorded) fn computation() -> Value {
     json!({"basis":"ACTUAL_KERNEL_AND_FORMULA_EVALUATOR_INPUT_ROWS","numericOperations":"NOT_COUNTED","invocations":{},"inputRows":{}})
 }
 
 pub(super) fn build(
     input: &ReportInput,
+    economics: &Path,
     sources: &BTreeMap<i64, Source>,
     trades: &[Trade<'_>],
     output: &Path,
@@ -49,7 +50,7 @@ pub(super) fn build(
     let (mut observed, mut sequence) = (0, 0);
     let mut active: Option<&Trade> = None;
     let mut signal_epoch = None;
-    let mut evidence = BufReader::new(File::open(&input.economics)?);
+    let mut evidence = BufReader::new(File::open(economics)?);
     let mut line = Vec::new();
     loop {
         line.clear();

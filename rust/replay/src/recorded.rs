@@ -31,7 +31,7 @@ pub use historical::{
     PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
 };
 pub use studio::run as run_studio;
-pub use single_clock::{SignalTraceTask, run as run_single_clock_signals};
+pub use single_clock::{SignalTraceTask, run as run_single_clock_signals, run_studio as run_single_clock_studio};
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
 
@@ -99,7 +99,6 @@ struct ReportSpec {
     request_identity: Option<Value>,
     backtest_metadata: Option<Value>,
     record_account: bool,
-    exit_plan: ExitPlan,
     manifest_digest: String,
     workflow: serde_json::Value,
 }
@@ -107,13 +106,20 @@ struct ReportSpec {
 struct ReportInput {
     spec: ReportSpec,
     facts: ledger::ReportFacts,
-    decisions: Vec<Decision>,
-    economics: std::path::PathBuf,
+    replay: ReportReplay,
     display: Option<Display>,
+}
+
+enum ReportReplay {
+    MarketMomentum { decisions: Vec<Decision>, economics: std::path::PathBuf },
+    SingleClock(studio::SingleClockReport),
 }
 
 const EXPLICIT_END: u8 = 1;
 const CLOSED: u8 = 2;
+const CLOSED_SNAKE_CASE: u8 = 4;
+const CLOSED_PLAIN: u8 = 8;
+const PREPARED_SOURCE: u8 = 16;
 const HORIZONS: [usize; 4] = [1, 3, 6, 12];
 
 struct Display {
@@ -528,11 +534,12 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
         output,
         ReportSpec {
             start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
-            request: None, request_identity: None, backtest_metadata: None, record_account: true, exit_plan: BBE75_EXITS,
+            request: None, request_identity: None, backtest_metadata: None, record_account: true,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,
         },
         primary.into_iter().map(Ok), &signals, Some(count), Some(count.div_ceil(5000)), build_report, None,
+        BBE75_EXITS,
     )
 }
 
@@ -554,7 +561,7 @@ fn record_features(
 fn replay_bars(
     output: &Path, spec: ReportSpec, primary: impl Iterator<Item = Result<Bar>>,
     signals: &[SignalBar], count: Option<usize>, stride: Option<usize>, build_report: bool,
-    mut display: Option<Display>,
+    mut display: Option<Display>, exit_plan: ExitPlan,
 ) -> Result<ReportInput> {
     let mut decisions = BufWriter::new(File::create_new(output.join("decisions.jsonl"))?);
     let mut cursor = signals.iter().peekable();
@@ -562,7 +569,7 @@ fn replay_bars(
     let mut economics = BufWriter::new(File::create_new(output.join("economics.jsonl"))?);
     let mut decisions_for_report = Vec::new();
     let mut ledger = ledger::Ledger::new(&mut economics, count, stride, display.as_ref().map_or(5000, |chart| chart.points),
-        &spec);
+        &spec, exit_plan);
     let mut last_scored = None;
     let mut index = 0;
     for row in primary {
@@ -613,8 +620,10 @@ fn replay_bars(
     Ok(ReportInput {
         spec,
         facts,
-        decisions: decisions_for_report,
-        economics: output.join("economics.jsonl"),
+        replay: ReportReplay::MarketMomentum {
+            decisions: decisions_for_report,
+            economics: output.join("economics.jsonl"),
+        },
         display,
     })
 }

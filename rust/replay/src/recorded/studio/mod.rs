@@ -4,7 +4,7 @@ mod audit;
 mod backtest;
 mod metrics;
 mod simulation;
-mod trace;
+pub(super) mod trace;
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Decision, ReportInput, Side,
+    Decision, ReportInput, ReportReplay, Side,
     account::{source_key, utc_clock},
     execute,
     ledger::{Entry, Exit},
@@ -32,7 +32,6 @@ use crate::{
 const SYMBOL: &str = "MNQ";
 const FEE: &str = "fee_profile.ibkr_default.v2";
 const PRICE_VERSION: &str = "historical-execution-prices.v2";
-const FRAMES: [&str; 3] = ["1m", "5m", "15m"];
 
 pub(super) struct DayEquity {
     pub(super) rows: Vec<Value>,
@@ -69,11 +68,31 @@ pub(super) fn observed_data_days(
     Ok(DayEquity { rows, contract, ending: equity, returns })
 }
 
-struct Source {
-    key: String,
-    signal: Value,
-    index: usize,
-    order_id: String,
+pub(super) struct Source {
+    pub(super) key: String,
+    pub(super) signal: Value,
+    pub(super) index: usize,
+    pub(super) order_id: String,
+    pub(super) risk_decisions: Vec<Value>,
+}
+
+pub(super) struct SingleClockReport {
+    pub(super) sources: BTreeMap<i64, Source>,
+    pub(super) trades: Vec<Value>,
+    pub(super) trace: Value,
+    pub(super) signals: SignalSummary,
+    pub(super) source_digest: String,
+    pub(super) risk_spec: Option<Value>,
+}
+
+#[derive(Default)]
+pub(super) struct SignalSummary {
+    pub(super) bars: usize,
+    pub(super) buys: usize,
+    pub(super) sells: usize,
+    pub(super) exits: usize,
+    pub(super) first: Option<i64>,
+    pub(super) last: Option<i64>,
 }
 
 struct Trade<'a> {
@@ -190,8 +209,8 @@ fn signal(decision: Decision, timestamp: String) -> Value {
         "referenceLevels":{"structureExtreme":decision.structure_extreme}})
 }
 
-fn sources(input: &ReportInput, simulation: bool) -> BTreeMap<i64, Source> {
-    input.decisions.iter().copied().map(|d| {
+fn sources(input: &ReportInput, decisions: &[Decision], simulation: bool) -> BTreeMap<i64, Source> {
+    decisions.iter().copied().map(|d| {
         let index = input.facts.execution.signals[&d.time];
         let raw = signal(d, utc_clock(d.time));
         let mut identity = signal(d, utc_clock(d.time).replace('T', " "));
@@ -204,7 +223,8 @@ fn sources(input: &ReportInput, simulation: bool) -> BTreeMap<i64, Source> {
             spaced_digest(&json!({"runId":input.spec.run_id,"signal":identity}))
         };
         let order_id = digest(&json!({"kind":"entry","signal":identity,"barIndex":index,"timestamp":utc_z(d.time)}));
-        (d.time, Source { key, signal: raw, index, order_id: format!("pending-entry-{}", &order_id[..16]) })
+        (d.time, Source { key, signal: raw, index, order_id: format!("pending-entry-{}", &order_id[..16]),
+            risk_decisions: Vec::new() })
     }).collect()
 }
 
@@ -230,13 +250,17 @@ fn trades<'a>(
             return Err(invalid("invalid or repeated report settlement"));
         }
         let source = sources.get(&fill.source).ok_or_else(|| invalid("missing report source"))?;
+        if let ReportReplay::SingleClock(report) = &input.replay {
+            let row = report.trades.get(index).ok_or_else(|| invalid("missing native trade detail"))?;
+            return Ok(Trade { fill, exit, source, row: row.clone() });
+        }
         let rule = exit.protection.as_ref().map(|_| exit.reason);
         let mut row = trade_row(TradeExecution {
             index, side: fill.side, entry_time: fill.time, exit_time: exit.time,
             entry_price: fill.price, exit_price: exit.price, raw_entry: fill.raw_price, raw_exit: exit.raw_price,
             slippage_ticks: input.spec.slippage_ticks, net: exit.net, gross: exit.gross, fee: exit.fee,
             mae: exit.mae, mfe: exit.mfe, reason: exit.reason, rule,
-            initial_stop: Some(fill.initial_stop), initial_risk: Some((fill.price - fill.initial_stop).abs()),
+            initial_stop: fill.initial_stop, initial_risk: fill.initial_stop.map(|stop| (fill.price - stop).abs()),
             protection: exit.protection.as_ref(),
         });
         if simulation {
@@ -289,24 +313,34 @@ pub fn run(
     let clock = Instant::now();
     fs::create_dir(output)?;
     let input = execute(fixture, &output.join("rust-features"), smoke, true)?;
-    build(input, output, task, report_only, clock)
+    build(input, output, task, report_only, clock, true)
 }
 
 pub(super) fn build(
-    input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant,
+    input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant, verify_readback: bool,
 ) -> Result<()> {
     let native = clock.elapsed().as_secs_f64();
     let report_started = Instant::now();
     let simulation = matches!(task, Task::Simulation);
     let request = request(&input, simulation)?;
-    let sources = sources(&input, simulation);
-    let trades = trades(&input, &sources, simulation)?;
-    let trace = trace::build(&input, &sources, &trades, output, report_only)?;
+    let generated;
+    let sources = match &input.replay {
+        ReportReplay::MarketMomentum { decisions, .. } => {
+            generated = self::sources(&input, decisions, simulation);
+            &generated
+        }
+        ReportReplay::SingleClock(report) => &report.sources,
+    };
+    let trades = trades(&input, sources, simulation)?;
+    let trace = match &input.replay {
+        ReportReplay::MarketMomentum { economics, .. } => trace::build(&input, economics, sources, &trades, output, report_only)?,
+        ReportReplay::SingleClock(report) => report.trace.clone(),
+    };
     let window = json!({"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),
         "requestedStartTime":utc_clock(input.spec.start),"executionStartTime":utc_clock(input.spec.start),"warmupSkippedInterval":null});
     let data = metrics::Data::new(&input, &trades)?;
     let mut report = if simulation {
-        simulation::build(&input, &sources, &trades, &data, &request, window, &trace)?
+        simulation::build(&input, sources, &trades, &data, &request, window, &trace)?
     } else {
         backtest::build(&input, &trades, &data, &request, window)?
     };
@@ -316,17 +350,18 @@ pub(super) fn build(
     }
     report["executionTrace"] = trace;
     report["generatedAt"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
+    if simulation && matches!(input.replay, ReportReplay::SingleClock(_)) {
+        report["runtimeBaseline"] = simulation::runtime_baseline(&report);
+    }
     let rows = json!(trades.iter().map(|trade| &trade.row).collect::<Vec<_>>());
     write_json(output, "studio-report.json", &report)?;
     write_json(output, "trades.json", &rows)?;
-    let readback: Value =
-        serde_json::from_reader(fs::File::open(output.join("studio-report.json"))?)?;
-    let trade_readback: Value =
-        serde_json::from_reader(fs::File::open(output.join("trades.json"))?)?;
-    if readback != report || trade_readback != rows {
-        return Err(invalid(
-            "Studio report readback differs from constructed result",
-        ));
+    if verify_readback {
+        let readback: Value = serde_json::from_slice(&fs::read(output.join("studio-report.json"))?)?;
+        let trade_readback: Value = serde_json::from_slice(&fs::read(output.join("trades.json"))?)?;
+        if readback != report || trade_readback != rows {
+            return Err(invalid("Studio report readback differs from constructed result"));
+        }
     }
     let fields = report
         .as_object()

@@ -26,7 +26,7 @@ pub(super) struct Data {
     pub losses: Vec<f64>,
     pub closed_drawdown: f64,
     pub exit_reasons: BTreeMap<&'static str, usize>,
-    pub trigger_counts: BTreeMap<&'static str, usize>,
+    pub trigger_counts: BTreeMap<String, usize>,
     pub exit_stats: Vec<Value>,
     pub session_stats: Vec<Value>,
 }
@@ -49,10 +49,11 @@ impl Data {
             closed_drawdown = closed_drawdown.max(peak - ending);
             let reason = trade.exit.reason;
             *exit_reasons.entry(reason).or_insert(0) += 1;
-            if trade.exit.protection.is_some() {
-                *trigger_counts.entry(reason).or_insert(0) += 1;
+            let rule = trade.row["eeRuleId"].as_str();
+            if let Some(rule) = rule {
+                *trigger_counts.entry(rule.to_owned()).or_insert(0) += 1;
             }
-            exit_buckets.entry(reason).or_default().trade(trade);
+            exit_buckets.entry(rule.unwrap_or(reason).to_owned()).or_default().trade(trade);
             sessions[usize::from(!trade.fill.regular_hours)].trade(trade);
         }
         if ending != equity {

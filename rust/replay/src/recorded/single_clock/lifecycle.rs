@@ -14,9 +14,9 @@ use crate::{
 
 use super::super::{
     Bar, Side,
-    account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, utc_clock},
-    ledger::{FEE_PER_SIDE, Protection, on_grid, stop_fill},
-    studio::{DayEquity, TradeExecution, observed_data_days, trade_row},
+    account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
+    ledger::{Entry, Exit, FEE_PER_SIDE, Protection, ReportExecution, on_grid, stop_fill},
+    studio::{DayEquity, Source, TradeExecution, observed_data_days, trade_row},
 };
 
 struct RollingTrueRange {
@@ -61,12 +61,23 @@ struct TradingWindow {
 }
 
 impl TradingWindow {
+    fn daylight(bar: Bar) -> bool {
+        let utc = bar.start.rem_euclid(86400);
+        let local = (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86400);
+        (utc - local).rem_euclid(86400) == 4 * 3600
+    }
+
+    fn parse(window: &Value) -> Result<Self> {
+        Ok(Self {
+            standard: (parse_clock(field(window, "startUtcStandard")?)?, parse_clock(field(window, "endUtcStandard")?)?),
+            daylight: (parse_clock(field(window, "startUtcDaylight")?)?, parse_clock(field(window, "endUtcDaylight")?)?),
+        })
+    }
+
     fn contains(&self, bar: Bar) -> bool {
         let hour = bar.start.rem_euclid(86400) as u32;
-        let local = (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86400) as u32;
-        let daylight = (hour as i64 - local as i64).rem_euclid(86400) == 4 * 3600;
         let clock = NaiveTime::from_num_seconds_from_midnight_opt(hour, 0).expect("UTC day clock");
-        let (start, end) = if daylight { self.daylight } else { self.standard };
+        let (start, end) = if Self::daylight(bar) { self.daylight } else { self.standard };
         if start <= end {
             (start..=end).contains(&clock)
         } else {
@@ -118,10 +129,7 @@ impl Risk {
                         _ => return Err(invalid("unsupported single-clock trading session")),
                     }
                     for window in params["windows"].as_array().ok_or_else(|| invalid("missing UTC risk windows"))? {
-                        windows.push(TradingWindow {
-                            standard: (parse_clock(field(window, "startUtcStandard")?)?, parse_clock(field(window, "endUtcStandard")?)?),
-                            daylight: (parse_clock(field(window, "startUtcDaylight")?)?, parse_clock(field(window, "endUtcDaylight")?)?),
-                        });
+                        windows.push(TradingWindow::parse(window)?);
                     }
                     Self::Window { rule: id, windows }
                 }
@@ -138,6 +146,8 @@ pub(super) struct Events {
     pub(super) trades: Vec<Value>,
     pub(super) observations: Option<AccountReceipt>,
     pub(super) days: Option<DayEquity>,
+    pub(super) filled: bool,
+    pub(super) sources: Vec<Source>,
 }
 
 struct EntryOrder {
@@ -227,6 +237,8 @@ struct Lot {
     mfe: f64,
     bars: u64,
     order: EntryOrder,
+    index: usize,
+    regular_hours: bool,
 }
 
 impl Lot {
@@ -235,7 +247,7 @@ impl Lot {
     }
 }
 
-pub(super) struct Ledger<'a> {
+pub(in crate::recorded) struct Ledger<'a> {
     exit: ExitRules,
     risk: Vec<Risk>,
     atr: RollingTrueRange,
@@ -250,6 +262,8 @@ pub(super) struct Ledger<'a> {
     cash: f64,
     account: Option<Account>,
     days: BTreeMap<i64, (usize, f64)>,
+    pub(super) execution: Option<ReportExecution>,
+    pub(super) report_risk: Option<&'a Value>,
 }
 
 impl<'a> Ledger<'a> {
@@ -305,6 +319,8 @@ impl<'a> Ledger<'a> {
             cash: 100_000.0,
             account: run_id.is_none().then(|| Account::new(100_000.0)),
             days: BTreeMap::new(),
+            execution: None,
+            report_risk: None,
         })
     }
 
@@ -320,18 +336,80 @@ impl<'a> Ledger<'a> {
         })
     }
 
+    fn admitted_risk_decisions(&self, bar: Bar, price: f64) -> Result<Vec<Value>> {
+        let Some(spec) = self.report_risk else { return Ok(Vec::new()) };
+        let mut decisions = Vec::new();
+        for scope in ["preEntry", "order", "position"] {
+            let rules = spec["rules"][scope].as_array().ok_or_else(|| invalid("missing Studio account risk group"))?;
+            for rule in rules {
+                if rule["enabled"] == false {
+                    continue;
+                }
+                let id = field(rule, "ruleId")?;
+                let kind = field(rule, "type")?;
+                let params = &rule["params"];
+                let (reason, metrics) = match kind {
+                    "daily_trade_limit" => {
+                        let day = bar.start.div_euclid(86_400);
+                        ("daily trade limit passed", json!({
+                            "currentTradesForDay": self.counts.get(&day).copied().unwrap_or(0),
+                            "maxTradesPerDay": positive_number(params, "maxTradesPerDay")?,
+                            "day": super::super::account::date(day), "reservedEntrySlots": 0,
+                            "countBasis": "CONFIRMED_ENTRY_FILLS",
+                        }))
+                    }
+                    "time_window_gate" => {
+                        let windows = params["windows"].as_array().ok_or_else(|| invalid("missing Studio account risk windows"))?;
+                        let mut label = None;
+                        for window in windows {
+                            if TradingWindow::parse(window)?.contains(bar) {
+                                label = Some(field(window, "label")?);
+                                break;
+                            }
+                        }
+                        let label = label.ok_or_else(|| invalid("admitted entry has no matching risk window"))?;
+                        ("signal timestamp is inside an allowed trading window", json!({
+                            "timeUtc": &utc_clock(bar.start)[11..16], "timezone": params["timezone"],
+                            "daylightSaving": TradingWindow::daylight(bar), "matchedWindow": label,
+                        }))
+                    }
+                    "max_notional" => ("max notional passed", json!({
+                        "quantity":1.0,"entryPrice":price,"notional":price.abs(),"maxNotional":positive_number(params,"maxNotional")?
+                    })),
+                    "max_open_positions" => ("max open positions passed", json!({
+                        "currentOpenPositions":0,"proposedOpenPositions":1,"maxOpenPositions":1.0,
+                        "currentSymbolPosition":0.0,"isReducingExistingPosition":false,
+                    })),
+                    _ => return Err(invalid(format!("unsupported Studio account risk evidence rule {kind}"))),
+                };
+                let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":"allow","reason":reason,"metrics":metrics});
+                if kind == "daily_trade_limit" {
+                    result["reasonCode"] = json!("DAILY_ENTRY_FILL_ALLOWED");
+                }
+                decisions.push(json!({
+                    "ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result,
+                }));
+            }
+        }
+        Ok(decisions)
+    }
+
     pub(super) fn step(&mut self, bar: Bar, signals: &[Value], last: bool) -> Result<Events> {
-        let mut result = Events { events: Vec::new(), trades: Vec::new(), observations: None, days: None };
+        let mut result = Events {
+            events: Vec::new(), trades: Vec::new(), observations: None, days: None,
+            filled: false, sources: Vec::new(),
+        };
         let previous_atr = self.atr.value;
         self.atr.step(bar);
         if bar.start < self.score_start {
             return Ok(result);
         }
         if let Some((reason, rule)) = self.pending_exit.take() {
-            self.settle(&mut result, bar.start, bar.open, reason, Some(&rule), None)?;
+            self.settle(&mut result, bar, bar.start, bar.open, reason, Some(&rule), None)?;
         }
         let filled = self.pending_entry.is_some();
         if let Some(order) = self.pending_entry.take() {
+            result.filled = true;
             let price = bar.open + TICK_SIZE;
             let initial_risk = previous_atr.map(|atr| atr * self.exit.multiplier);
             let stop = initial_risk.map(|risk| on_grid(price - risk, false));
@@ -340,6 +418,7 @@ impl<'a> Ledger<'a> {
             self.lot = Some(Lot {
                 entry: bar.start, entry_raw: bar.open, entry_price: price,
                 initial_stop: stop, initial_risk, stop, mae: 0.0, mfe: 0.0, bars: 0, order,
+                index: self.scored_bars, regular_hours: regular_hours(bar),
             });
             *self.counts.entry(bar.start.div_euclid(86400)).or_default() += 1;
             if let Some(account) = &mut self.account {
@@ -366,7 +445,7 @@ impl<'a> Ledger<'a> {
             lot.mae = lot.mae.max(-movement);
             lot.mfe = lot.mfe.max(movement);
             if let Some(fill) = protection {
-                self.settle(&mut result, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
+                self.settle(&mut result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
             } else {
                 lot.bars += 1;
                 let risk = self.atr.value.map(|atr| self.exit.multiplier * atr);
@@ -401,7 +480,14 @@ impl<'a> Ledger<'a> {
                 match self.risk_rejection(bar, price) {
                     Some(rule) => result.events.push(json!(["RISK", bar.start, false, rule, entry.key])),
                     None => {
+                        let source_row = self.execution.is_some().then(|| entry.row.clone());
                         let order = entry.order(bar.start, self.scored_bars, self.run_id.is_none());
+                        if let Some(signal) = source_row {
+                            result.sources.push(Source {
+                                key: order.source_key.clone(), signal, index: self.scored_bars,
+                                order_id: order.id.clone(), risk_decisions: self.admitted_risk_decisions(bar, price)?,
+                            });
+                        }
                         result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
                         result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
                         self.pending_entry = Some(order);
@@ -417,12 +503,15 @@ impl<'a> Ledger<'a> {
             account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, false, false)?;
         }
         if last && self.lot.is_some() {
-            self.settle(&mut result, bar.end, bar.close, "flatten_at_end", None, None)?;
+            self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
         }
         let equity = self.lot.as_ref().map_or(self.cash, |lot| self.cash + (bar.close - lot.entry_price) * POINT_VALUE);
         let day = self.days.entry(market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;
+        if let Some(execution) = &mut self.execution {
+            execution.observe(bar, equity, None, None);
+        }
         self.scored_bars += 1;
         if last {
             result.days = Some(observed_data_days(&self.days, 100_000.0, self.scored_bars)?);
@@ -432,8 +521,8 @@ impl<'a> Ledger<'a> {
     }
 
     fn settle(
-        &mut self, output: &mut Events, time: i64, raw: f64, reason: &str, rule: Option<&str>,
-        protection: Option<&Protection>,
+        &mut self, output: &mut Events, bar: Bar, time: i64, raw: f64, reason: &'static str,
+        rule: Option<&str>, protection: Option<&Protection>,
     ) -> Result<()> {
         let lot = self.lot.take().ok_or_else(|| invalid("single-clock settlement has no lot"))?;
         if time <= lot.entry {
@@ -444,6 +533,17 @@ impl<'a> Ledger<'a> {
         let fee = FEE_PER_SIDE * 2.0;
         let net = gross - fee;
         self.cash += net;
+        if let Some(execution) = &mut self.execution {
+            execution.entries.push(Entry {
+                time: lot.entry, source: lot.order.source_time, index: lot.index, raw_price: lot.entry_raw,
+                price: lot.entry_price, side: Side::Long, initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
+            });
+            execution.exits.push(Exit {
+                time, local_day: market_day(bar), entry_time: lot.entry, raw_price: raw, price,
+                reason, gross, fee, net, cash: self.cash, mae: lot.mae, mfe: lot.mfe,
+                holding_bars: lot.bars as usize, protection: protection.cloned(),
+            });
+        }
         if let Some(account) = &mut self.account {
             account.event(Step::Settlement { time });
         }

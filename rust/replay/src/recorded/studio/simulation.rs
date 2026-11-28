@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{
-    FEE, FRAMES, ReportInput, SYMBOL, Source, Trade,
+    FEE, ReportInput, ReportReplay, Source, Trade,
     audit::Audit,
     decorate,
     metrics::{Data, mean, round, trade_metrics},
@@ -34,8 +34,8 @@ fn window_days(input: &ReportInput) -> f64 {
     ((input.spec.end - input.spec.start) as f64 / 86400.0).max(1.0 / 86400.0)
 }
 
-fn signals(sources: &BTreeMap<i64, Source>, days: f64) -> Value {
-    let n = sources.len();
+fn signals(sources: &BTreeMap<i64, Source>, days: f64, non_entry: usize) -> Value {
+    let n = sources.len() + non_entry;
     let raw: Vec<_> = sources
         .values()
         .map(|source| &source.signal["action"])
@@ -45,7 +45,7 @@ fn signals(sources: &BTreeMap<i64, Source>, days: f64) -> Value {
         .windows(2)
         .filter(|window| window[0] != window[1])
         .count();
-    let adj = n.saturating_sub(1);
+    let adj = raw.len().saturating_sub(1);
     let denominator = adj.max(1) as f64;
     let flip_ratio = round(flips as f64 / denominator, 4);
     let repeat_ratio = round((adj - flips) as f64 / denominator, 4);
@@ -56,7 +56,7 @@ fn signals(sources: &BTreeMap<i64, Source>, days: f64) -> Value {
         "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"signalTargetDeviationRatio":null,"excessSignalRatio":null,"signalShortfallRatio":null,
         "directionAlternationRate":flip_ratio,"directionRepeatRate":repeat_ratio,"trendFlipRate":flip_ratio,"sameDirectionRepeatRate":repeat_ratio,
         "directionSequencePolicy":"raw_signal_sequence","trendStabilityAssessment":"direction_sequence_diagnostic",
-        "buySignals":buys,"sellSignals":n-buys,"countBasis":"complete_source_occurrences"})
+        "buySignals":buys,"sellSignals":raw.len()-buys,"countBasis":"complete_source_occurrences"})
 }
 
 fn risk(count: usize) -> Value {
@@ -113,6 +113,66 @@ fn accept(
 fn decimal(value: &Value) -> String {
     // Fixture report prose uses the shortest Python spelling of finite floats.
     value.to_string()
+}
+
+fn suggested_next_sweep(input: &ReportInput) -> Value {
+    let mut candidates = Vec::new();
+    if matches!(input.replay, ReportReplay::SingleClock(_)) {
+        let mut risk = input.spec.workflow["runtimeSpecs"]["riskSpec"].clone();
+        if let Some(rule) = risk["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
+            rule["ruleType"] == "daily_trade_limit" && rule["enabled"] != false
+                && rule["params"]["maxTradesPerDay"].as_i64().is_some_and(|limit| limit > 1)
+        })) {
+            let limit = rule["params"]["maxTradesPerDay"].as_i64().expect("validated daily limit");
+            rule["params"]["maxTradesPerDay"] = json!(limit - 1);
+            candidates.push(json!({
+                "id":"suggested_system_risk_lower_daily_trade_limit",
+                "description":"System-generated: lower the Risk daily trade limit by one to measure sensitivity to trade-frequency control.",
+                "runtimeSpecOverrides":{"riskSpec":risk},
+            }));
+        }
+        let mut exit = input.spec.workflow["runtimeSpecs"]["eeSpec"].clone();
+        if let Some(rule) = exit["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
+            rule["semantic"] == "hard_stop.atr_multiple" && rule["enabled"] != false
+                && rule["triggerParams"]["value"].as_f64().is_some_and(|value| value > 0.0)
+        })) {
+            let value = rule["triggerParams"]["value"].as_f64().expect("validated ATR stop");
+            rule["triggerParams"]["value"] = json!(value * 0.8);
+            candidates.push(json!({
+                "id":"suggested_system_ee_tighter_hard_stop",
+                "description":"System-generated: tighten the EE hard-stop distance by 20% to test downside-control sensitivity.",
+                "runtimeSpecOverrides":{"eeSpec":exit},
+            }));
+        }
+        for candidate in &mut candidates {
+            candidate["generatedBy"] = json!("simulation_runner.suggested_next_sweep");
+            candidate["rationale"] = json!("RuntimeSpec sensitivity candidate retained as execution/risk context, not as the primary signal-quality fix.");
+        }
+    }
+    json!({"available":!candidates.is_empty(),"selectionPolicy":"comparable_sample_first","source":"simulation_runner","candidates":candidates})
+}
+
+pub(super) fn runtime_baseline(report: &Value) -> Value {
+    let signal = &report["signalDiagnostics"]["metrics"];
+    let order = &report["orderDiagnostics"];
+    let trade = &report["tradeDiagnostics"]["baseline"];
+    let mut baseline = json!({
+        "tradeCount": trade["closedTrades"], "totalPnl": trade["totalPnl"], "netPnl": trade["totalPnl"],
+        "commission": trade["commission"], "signalCount": signal["signalCount"],
+        "signalFrequency": signal["avgSignalsPerDay"], "trendFlipRate": signal["trendFlipRate"],
+        "assumedSlippage": order["avgExpectedSlippage"], "orderEvents": order["orderEvents"],
+    });
+    if signal["targetSignalsPerDay"].is_number() {
+        baseline["targetSignalFrequency"] = signal["targetSignalsPerDay"].clone();
+    }
+    json!({
+        "sourceType":"simulation", "sourceId":report["runId"], "workflowId":report["workflow"]["workflowId"],
+        "workflowVersion":report["workflow"]["workflowVersion"], "generatedAt":report["generatedAt"],
+        "baseline":baseline, "summary":{
+            "window":report["window"], "verdict":report["verdict"], "confidenceScore":report["confidenceScore"],
+            "signalMetrics":signal, "orderMetrics":order, "tradeMetrics":trade,
+        },
+    })
 }
 
 fn conclusions(
@@ -199,7 +259,11 @@ pub(super) fn build(
     );
     let audit = Audit::build(input, sources, trades, request, &execution)?;
     let days = window_days(input);
-    let signal = signals(sources, days);
+    let non_entry = match &input.replay {
+        ReportReplay::MarketMomentum { .. } => 0,
+        ReportReplay::SingleClock(report) => report.signals.exits,
+    };
+    let signal = signals(sources, days, non_entry);
     let risk = risk(audit.checked);
     let order = orders(
         audit.checked,
@@ -304,13 +368,13 @@ pub(super) fn build(
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
     Ok(
         json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
-        "window":decorate(&window,json!({"symbols":[SYMBOL],"timeframes":FRAMES,"primaryBars":input.facts.execution.bars})),
+        "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
           "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
           "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":FEE},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
         "signalDiagnostics":{"status":"completed","summary":summary,"metrics":signal,
           "baseline":{"experimentId":"baseline","label":if input.spec.request.is_some() {"Current configuration baseline"} else {"Baseline"},"kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
-          "candidateComparisons":[],"suggestedNextSweep":{"available":false,"selectionPolicy":"comparable_sample_first","source":"simulation_runner","candidates":[]},
+          "candidateComparisons":[],"suggestedNextSweep":suggested_next_sweep(input),
           "confidenceModel":confidence_model,"trackedMetrics":["signalCount","avgSignalsPerDay","targetSignalsPerDay","excessSignalRatio","directionAlternationRate","directionRepeatRate","trendStabilityAssessment"]},
         "riskDiagnostics":decorate(&risk,json!({"status":if audit.checked>0 {"completed"}else{"incomplete_evaluator_coverage"}})),
         "exitDiagnostics":decorate(&exit,json!({"status":"observed_from_signals"})),"orderDiagnostics":decorate(&order,json!({"status":"completed","model":"sim_service.estimate"})),
