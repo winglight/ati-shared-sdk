@@ -2,6 +2,7 @@
 //! independent 15m, 5m, 1m order. Each series ends with a zero-row frame.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, BufReader, Read, Write},
     path::Path,
@@ -13,14 +14,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Bar, CLOSED, Display, EXPLICIT_END, Momentum, ReportSpec, record_features, replay_bars, studio, trend_features};
-use crate::{Result, invalid, plan::Task};
+use super::{Bar, CLOSED, Display, EXPLICIT_END, ExitPlan, Momentum, ReportSpec, SIGNAL_INPUTS, SignalConditions, record_features, replay_bars, studio, trend_features};
+use crate::{Result, formula::ScalarFormula, invalid, plan::Task, workflow::WorkflowGraph};
 
+pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v1";
 const MAX_PLAN_BYTES: usize = 512 * 1024;
 pub(super) const MAX_BATCH: usize = 8192;
 const MAX_ROWS: usize = 2_000_000;
 const BAR_BYTES: usize = 53;
-const GRAPH: &str = "2b3742018f5858adb67ce430c709b9d8a902720dde20a48daa9d34d7f5932ebc";
+const GRAPH: &str = "82317208905ea353bf111bced44ff2e40c0221feb62ccc8a5e0e7224c1e714c0";
 const PRESENTATION_FIELDS: &[&str] = &[
     "workflowId", "name", "category", "description", "tags", "status", "rate",
     "layout", "uiLayout", "origin", "metadata",
@@ -64,13 +66,117 @@ fn indicator_period(graph: &mut Value, node: &str, id: &str, key: &str) -> Resul
     Ok(value as u32)
 }
 
-fn compile(workflow: &Value) -> Result<Momentum> {
+fn compile_market_momentum_nodes(workflow: &Value) -> Result<Value> {
+    let graph = WorkflowGraph::compile(workflow)?;
+    let mut roles = BTreeMap::new();
+    roles.insert("output", graph.output());
+    for (parent, port, role, kind) in [
+        ("output", "decision", "decision", "decision.signal_rule_engine"),
+        ("decision", "features", "consume", "feature.state_machine"),
+        ("consume", "features", "signal_asof", "feature.asof_join"),
+        ("signal_asof", "primary", "main_features", "feature.indicator_pack"),
+        ("signal_asof", "contextFeatures", "signal_conditions", "feature.computation_transform"),
+        ("signal_conditions", "features", "trend_asof", "feature.asof_join"),
+        ("trend_asof", "primary", "pivot_select", "feature.state_machine"),
+        ("trend_asof", "contextFeatures", "trend_features", "feature.indicator_pack"),
+        ("pivot_select", "features", "signal_features", "feature.indicator_pack"),
+        ("main_features", "bars", "source_main", "source.market_bars"),
+        ("signal_features", "bars", "source_signal", "source.market_bars"),
+        ("trend_features", "bars", "source_trend", "source.market_bars"),
+    ] {
+        let node = graph.single_input(roles[parent], port)?;
+        if graph.node_type(node) != kind {
+            return Err(invalid(format!("RUST_STUDIO_NODE_UNSUPPORTED: {node} ({kind} required here)")));
+        }
+        roles.insert(role, node);
+    }
+    if graph.node_type(graph.output()) != "execution.trade_signal_batch" {
+        return Err(invalid("RUST_STUDIO_SIGNAL_OUTPUT_UNSUPPORTED"));
+    }
+    let aliases: BTreeMap<_, _> = roles.into_iter().map(|(role, id)| (id, role)).collect();
+    let resolve = |id: &mut Value| -> Result<()> {
+        let role = id.as_str().and_then(|id| aliases.get(id))
+            .ok_or_else(|| invalid("RUST_STUDIO_GRAPH_UNSUPPORTED"))?;
+        *id = json!(role);
+        Ok(())
+    };
+    let mut canonical = workflow.clone();
+    let nodes = canonical["nodes"].as_array_mut().expect("validated workflow nodes");
+    if nodes.len() != aliases.len() || aliases.len() != 13 {
+        return Err(invalid("RUST_STUDIO_GRAPH_UNSUPPORTED"));
+    }
+    for node in &mut *nodes {
+        resolve(&mut node["nodeId"])?;
+    }
+    nodes.sort_by(|left, right| left["nodeId"].as_str().cmp(&right["nodeId"].as_str()));
+    let edges = canonical["edges"].as_array_mut().expect("validated workflow edges");
+    for edge in &mut *edges {
+        resolve(&mut edge["fromNodeId"])?;
+        resolve(&mut edge["toNodeId"])?;
+    }
+    edges.sort_by_cached_key(Value::to_string);
+    resolve(&mut canonical["outputNodeId"])?;
+    for (group, field) in [
+        ("dataSubscriptionSpec", "subscriptions"),
+        ("executionProfile", "subscriptionTargets"),
+    ] {
+        if let Some(items) = canonical[group][field].as_array_mut() {
+            for item in items {
+                if let Some(source) = item.get_mut("metadata").and_then(|metadata| metadata.get_mut("source")) {
+                    resolve(source)?;
+                }
+            }
+        }
+    }
+    Ok(canonical)
+}
+
+struct MarketMomentumPlan {
+    indicators: Momentum,
+    conditions: SignalConditions,
+    exits: ExitPlan,
+}
+
+fn compile_signal_condition(graph: &mut Value, id: &str) -> Result<ScalarFormula> {
+    let nodes = graph["nodes"].as_array_mut().expect("validated nodes");
+    let condition = nodes.iter_mut().find(|node| node["nodeId"] == "signal_conditions")
+        .and_then(|node| node["config"]["computations"].as_array_mut())
+        .and_then(|computations| computations.iter_mut().find(|formula| formula["id"] == id))
+        .and_then(|formula| formula["parameters"].get_mut("expression"))
+        .ok_or_else(|| invalid("RUST_STUDIO_SIGNAL_FORMULA_MISSING"))?;
+    let formula = ScalarFormula::compile(
+        condition.as_str().ok_or_else(|| invalid("RUST_STUDIO_SIGNAL_FORMULA_INVALID"))?,
+        &SIGNAL_INPUTS,
+    )?;
+    if !formula.supports_bounded_transform() {
+        return Err(invalid("historical signal formula requires an unsupported bounded transform"));
+    }
+    // Only crossing and trend slots are boolean inputs in this feature contract.
+    if !formula.returns_boolean(&[1, 4]) {
+        return Err(invalid("historical entry formula must return a boolean"));
+    }
+    *condition = json!("");
+    Ok(formula)
+}
+
+fn exit_parameter(graph: &mut Value, semantic: &str, field: &str) -> Result<f64> {
+    let parameter = graph["runtimeSpecs"]["eeSpec"]["rules"].as_array_mut()
+        .and_then(|rules| rules.iter_mut().find(|rule| rule["semantic"] == semantic))
+        .and_then(|rule| rule["triggerParams"].get_mut(field))
+        .ok_or_else(|| invalid("RUST_STUDIO_EXIT_PARAM_MISSING"))?;
+    let value = parameter.as_f64().filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| invalid("RUST_STUDIO_EXIT_PARAM_INVALID"))?;
+    *parameter = json!(0);
+    Ok(value)
+}
+
+fn compile(workflow: &Value) -> Result<MarketMomentumPlan> {
     if workflow["metadata"].as_object().is_some_and(|metadata| {
         metadata.keys().any(|key| !matches!(key.as_str(), "researchDefinition" | "auditProvenance"))
     }) {
         return Err(invalid("RUST_STUDIO_GRAPH_METADATA_UNSUPPORTED"));
     }
-    let mut graph = workflow.clone();
+    let mut graph = compile_market_momentum_nodes(workflow)?;
     let object = graph.as_object_mut().ok_or_else(|| invalid("RUST_STUDIO_GRAPH_UNSUPPORTED"))?;
     for key in PRESENTATION_FIELDS {
         object.remove(*key);
@@ -80,6 +186,17 @@ fn compile(workflow: &Value) -> Result<Momentum> {
     let fast = indicator_period(&mut graph, "signal_features", "macd", "fastLength")?;
     let slow = indicator_period(&mut graph, "signal_features", "macd", "slowLength")?;
     let smoothing = indicator_period(&mut graph, "signal_features", "macd", "signalLength")?;
+    let conditions = SignalConditions {
+        long: compile_signal_condition(&mut graph, "long_condition")?,
+        short: compile_signal_condition(&mut graph, "short_condition")?,
+    };
+    let exits = ExitPlan {
+        reference_offset_ticks: exit_parameter(&mut graph, "hard_stop.reference_price", "offsetTicks")?,
+        reward_risk: exit_parameter(&mut graph, "take_profit.rr", "rr")?,
+    };
+    if exits.reference_offset_ticks.fract() != 0.0 {
+        return Err(invalid("historical reference stop offset must be an integer tick count"));
+    }
     let nodes = graph["nodes"].as_array_mut().expect("validated nodes");
     for node in nodes {
         let object = node.as_object_mut().ok_or_else(|| invalid("RUST_STUDIO_GRAPH_UNSUPPORTED"))?;
@@ -89,7 +206,9 @@ fn compile(workflow: &Value) -> Result<Momentum> {
     if fast >= slow || format!("{:x}", Sha256::digest(graph.to_string())) != GRAPH {
         return Err(invalid("RUST_STUDIO_GRAPH_UNSUPPORTED"));
     }
-    Ok(Momentum { ema, macd: [fast, slow, smoothing], rsi })
+    Ok(MarketMomentumPlan {
+        indicators: Momentum { ema, macd: [fast, slow, smoothing], rsi }, conditions, exits,
+    })
 }
 
 fn strip_nulls(value: &mut Value) {
@@ -104,7 +223,7 @@ fn strip_nulls(value: &mut Value) {
 }
 
 fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
-    if plan.schema_version != "ati-studio-historical-plan.v1"
+    if plan.schema_version != PLAN_VERSION
         || plan.run_id.is_empty()
         || plan.run_id.len() > 128
         || !plan.run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -139,7 +258,13 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
     }
     for value in [&mut defaults, &mut actual] {
         if let Some(context) = value.get_mut("workerContext").and_then(Value::as_object_mut) {
-            for key in ["__cloudTenantId__", "cloudTenantId", "tenantId", "__cloudUserId__", "cloudUserId", "userId"] {
+            for key in [
+                "__cloudTenantId__", "cloudTenantId", "tenantId", "__cloudUserId__", "cloudUserId", "userId",
+                "__cloudRoles__", "__cloudIsAdmin__", "__cloudCreditReferenceId__",
+                "__cloudCreditReason__", "__cloudCreditAmount__", "__cloudAsyncMaxConcurrentJobs__",
+                "__cloudAsyncPriority__", "__cloudBatchBacktestEnabled__", "__cloudUserLanguage__",
+                "__cloudExecutionResolution__",
+            ] {
                 context.remove(key);
             }
         }
@@ -272,16 +397,29 @@ impl<R: Read> Iterator for Bars<'_, R> {
     }
 }
 
-pub fn run(output: &Path, source: impl Read) -> Result<()> {
-    let clock = Instant::now();
-    let mut source = BufReader::new(source);
-    let plan_size = length(&mut source)?;
+fn read_plan(source: &mut impl Read) -> Result<(Plan, String)> {
+    let plan_size = length(source)?;
     if !(1..=MAX_PLAN_BYTES).contains(&plan_size) {
         return Err(invalid("RUST_STUDIO_PLAN_SIZE_INVALID"));
     }
     let mut bytes = vec![0; plan_size];
     source.read_exact(&mut bytes)?;
-    let plan: Plan = serde_json::from_slice(&bytes)?;
+    let plan = serde_json::from_slice(&bytes)?;
+    Ok((plan, format!("{:x}", Sha256::digest(bytes))))
+}
+
+pub fn check(mut source: impl Read) -> Result<()> {
+    let (plan, _) = read_plan(&mut source)?;
+    let task = Task::parse(&plan.kind)?;
+    check_request(&plan, task)?;
+    compile(&plan.workflow)?;
+    Ok(())
+}
+
+pub fn run(output: &Path, source: impl Read) -> Result<()> {
+    let clock = Instant::now();
+    let mut source = BufReader::new(source);
+    let (plan, plan_digest) = read_plan(&mut source)?;
     let task = Task::parse(&plan.kind)?;
     let (cash, slippage_ticks) = check_request(&plan, task)?;
     if plan.backtest_metadata.is_some() && !matches!(task, Task::Backtest) {
@@ -308,18 +446,22 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
     ready.write_all(b"READY\n")?;
     ready.flush()?;
     drop(ready);
-    let trend = trend_features(Bars::new(&mut source, 900, plan.end), params.ema)?;
+    let trend = trend_features(Bars::new(&mut source, 900, plan.end), params.indicators.ema)?;
     fs::create_dir(output)?;
     let evidence = output.join("rust-features");
     fs::create_dir(&evidence)?;
-    let signals = record_features(&evidence, Bars::new(&mut source, 300, plan.end), &trend, params, !plan.report_only)?;
+    let signals = record_features(
+        &evidence, Bars::new(&mut source, 300, plan.end), &trend,
+        params.indicators, Some(&params.conditions), !plan.report_only,
+    )?;
     let input = replay_bars(
         &evidence,
         ReportSpec {
             start: plan.start, end: plan.end, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
-            manifest_digest: format!("{:x}", Sha256::digest(bytes)), workflow: plan.workflow,
+            exit_plan: params.exits,
+            manifest_digest: plan_digest, workflow: plan.workflow,
         },
         Bars::new(&mut source, 60, plan.end),
         &signals, None, stride, true, display,

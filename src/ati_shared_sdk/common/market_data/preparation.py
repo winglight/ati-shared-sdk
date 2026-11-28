@@ -598,6 +598,7 @@ class HistoricalMarketDataPipeline:
         dataset_end_exclusive: Mapping[tuple[str, str], bool] | None = None,
         history_requirements: Mapping[tuple[str, str], HistoryRequirement] | None = None,
         allow_leading_warmup: bool = False,
+        rust_input: bool = False,
     ) -> str:
         historical_model = request_historical_bar_model(request)
         resolved_evidence = request_historical_source_evidence(request)
@@ -606,7 +607,7 @@ class HistoricalMarketDataPipeline:
         no_overnight_session = no_overnight_market_session(request) if no_overnight else None
         source_policy = request_source_identity_policy(request)
         source_bindings = validate_request_source_bindings(request)
-        pinned_read = getattr(request, "market_data_pinned_read", False) is True
+        pinned_read = rust_input or getattr(request, "market_data_pinned_read", False) is True
         # Original Audit legacy catalog pins require stable source files, NOT
         # a different inclusive/exclusive read clock or a registered route.
         legacy_catalog_pin = getattr(getattr(request, "execution", None), "legacyCatalogSourcePin", None)
@@ -664,6 +665,15 @@ class HistoricalMarketDataPipeline:
         for dataset, value in (dataset_end_times or {}).items():
             key = _dataset_key(*dataset)
             normalized_ends[key] = max(normalized_ends.get(key, value), value)
+        if rust_input and not source_bindings:
+            # The ordinary scoring endpoint accepts its final label. Freeze
+            # the same interval as a half-open transport window.
+            existing_exclusive = dataset_end_exclusive or {}
+            for dataset in unique:
+                if not existing_exclusive.get(dataset):
+                    normalized_ends[dataset] = (
+                        normalized_ends.get(dataset, request.end_time) + timedelta(microseconds=1)
+                    )
         if research_data_window is not None:
             for dataset in unique:
                 normalized_starts[dataset], normalized_ends[dataset] = _bounded_research_read(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, suppress
 from datetime import datetime
@@ -11,6 +13,8 @@ from pathlib import Path
 from struct import Struct
 from typing import Any
 from zoneinfo import ZoneInfo
+
+HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v1"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
 _LENGTH = Struct("<I")
@@ -24,6 +28,53 @@ def _epoch(clock: datetime) -> int:
     if clock.utcoffset() is None or clock.microsecond:
         raise ValueError("RUST_STUDIO_CLOCK_INVALID")
     return int(clock.timestamp())
+
+
+def _encode_plan(
+    *, kind: str, run_id: str, workflow: Mapping[str, Any], request: Mapping[str, Any],
+    start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
+    report_only: bool = False, chart: Mapping[str, Any] | None = None,
+    backtest_metadata: Mapping[str, Any] | None = None,
+) -> bytes:
+    plan = json.dumps({
+        "schemaVersion": HISTORICAL_PLAN_VERSION,
+        "kind": kind,
+        "runId": run_id,
+        "workflow": workflow,
+        "request": request,
+        "start": _epoch(start),
+        "end": _epoch(end),
+        "requestIdentity": request_identity,
+        "reportOnly": report_only,
+        "chart": chart,
+        "backtestMetadata": backtest_metadata,
+    }, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    if len(plan) > _MAX_PLAN_BYTES:
+        raise ValueError("RUST_STUDIO_PLAN_SIZE_INVALID")
+    return _LENGTH.pack(len(plan)) + plan
+
+
+async def check_historical_studio(
+    executable: Path, *, kind: str, workflow: Mapping[str, Any],
+    request: Mapping[str, Any], start: datetime, end: datetime,
+) -> None:
+    """Check task compatibility before queueing or preparing raw bars."""
+    plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
+                        start=start, end=end)
+    process = await asyncio.create_subprocess_exec(
+        str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(5):
+            _, stderr = await process.communicate(plan)
+        if process.returncode != 0:
+            raise _failure(stderr)
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
 
 
 async def run_historical_studio(
@@ -41,37 +92,30 @@ async def run_historical_studio(
     report_only: bool = False,
     chart: Mapping[str, Any] | None = None,
     backtest_metadata: Mapping[str, Any] | None = None,
+    on_cpu_seconds: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Submit one prepared task and read the native report after successful exit.
 
     The caller owns source binding and output storage. Each iterator is fully
     consumed before its end marker, and each write waits for pipe backpressure.
     """
-    plan = json.dumps({
-        "schemaVersion": "ati-studio-historical-plan.v1",
-        "kind": kind,
-        "runId": run_id,
-        "workflow": workflow,
-        "request": request,
-        "start": _epoch(start),
-        "end": _epoch(end),
-        "requestIdentity": request_identity,
-        "reportOnly": report_only,
-        "chart": chart,
-        "backtestMetadata": backtest_metadata,
-    }, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-    if len(plan) > _MAX_PLAN_BYTES:
-        raise ValueError("RUST_STUDIO_PLAN_SIZE_INVALID")
+    plan = _encode_plan(
+        kind=kind, run_id=run_id, workflow=workflow, request=request,
+        start=start, end=end, request_identity=request_identity, report_only=report_only,
+        chart=chart, backtest_metadata=backtest_metadata,
+    )
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio", str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     stderr = asyncio.create_task(process.stderr.read())
+    header = b""
     try:
-        process.stdin.write(_LENGTH.pack(len(plan)) + plan)
+        process.stdin.write(plan)
         await process.stdin.drain()
-        if await process.stdout.readline() != b"READY\n":
+        header = await process.stdout.readline()
+        if header != b"READY\n":
             await process.wait()
             raise _failure(await stderr)
         for timeframe, width in _FRAMES:
@@ -117,11 +161,37 @@ async def run_historical_studio(
         raise _failure(await stderr) from error
     finally:
         process.stdin.close()
+        cpu_at_interrupt = 0.0
         if process.returncode is None:
+            if on_cpu_seconds is not None:
+                cpu_at_interrupt = _running_cpu_seconds(process.pid)
             with suppress(ProcessLookupError):
                 process.kill()
         await process.wait()
         await stderr
+        if on_cpu_seconds is not None:
+            receipt = header + await process.stdout.read()
+            on_cpu_seconds(_reported_cpu_seconds(receipt, cpu_at_interrupt))
+
+
+def _reported_cpu_seconds(receipt: bytes, interrupted: float) -> float:
+    for line in receipt.splitlines():
+        if line.startswith(b"CPU_SECONDS "):
+            with suppress(ValueError):
+                seconds = float(line.removeprefix(b"CPU_SECONDS "))
+                if math.isfinite(seconds) and seconds >= 0:
+                    return seconds
+    return interrupted
+
+
+def _running_cpu_seconds(pid: int) -> float:
+    # A terminating child cannot issue its receipt when the worker cancels it.
+    # Sample its Linux user/system clock immediately before termination.
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return 0.0
 
 
 def _failure(stderr: bytes) -> ValueError:

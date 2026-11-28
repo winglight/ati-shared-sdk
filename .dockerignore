@@ -7,6 +7,12 @@
 !src/
 !src/ati_shared_sdk/
 !src/ati_shared_sdk/**
+!rust/
+!rust/replay/
+!rust/replay/Cargo.toml
+!rust/replay/Cargo.lock
+!rust/replay/src/
+!rust/replay/src/**
 src/**/__pycache__
 src/**/*.py[cod]
 src/**/*.egg-info

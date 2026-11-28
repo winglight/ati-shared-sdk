@@ -1,8 +1,10 @@
+mod formula;
 mod indicators;
 mod plan;
 mod recorded;
 mod replay;
 mod source;
+mod workflow;
 
 use std::{
     env, fs,
@@ -27,12 +29,38 @@ fn json_line(output: &mut impl Write, value: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn process_cpu_seconds() -> Result<f64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage initializes the supplied structure on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let usage = unsafe { usage.assume_init() };
+    let seconds = |clock: libc::timeval| clock.tv_sec as f64 + clock.tv_usec as f64 / 1_000_000.0;
+    Ok(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command] = args.as_slice() {
+        if command == "historical-studio-version" {
+            println!("{}", recorded::HISTORICAL_PLAN_VERSION);
+            return Ok(());
+        }
+        if command == "historical-studio-check" {
+            return recorded::check_historical(io::stdin().lock());
+        }
+    }
     if let [command, output] = args.as_slice()
         && command == "historical-studio"
     {
-        return recorded::run_historical(&PathBuf::from(output), io::stdin().lock());
+        let result = recorded::run_historical(&PathBuf::from(output), io::stdin().lock());
+        #[cfg(unix)]
+        if let Ok(seconds) = process_cpu_seconds() {
+            println!("CPU_SECONDS {seconds:.6}");
+        }
+        return result;
     }
     if let [command, fixture, output, mode, scope, detail @ ..] = args.as_slice()
         && command == "bbe75-studio"

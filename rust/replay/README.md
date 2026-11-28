@@ -100,8 +100,11 @@ encoding. A successful exit publishes `studio-report.json`, `trades.json`
 and `measurement.json` to the caller-owned output directory.
 
 Both task kinds currently accept the three-clock MACD/RSI/EMA/pivot workflow
-family. The compiler binds indicator periods from the workflow and checks
-the rest of its semantic structure against the validated graph. Execution
+family. The compiler resolves node
+roles through graph input ports. It binds indicator periods, supported scalar
+entry expressions, reference-stop offsets and reward/risk ratios from the
+workflow. Node IDs and array order can change within this compatible graph
+family. The other graph semantics still require the supported structure. Execution
 supports single-position MNQ baseline requests with the IBKR default fee
 profile, next observed open, configured fixed-tick slippage and the validated
 reference-price stop, reward/risk take-profit and terminal flatten policies.
@@ -111,3 +114,16 @@ are held in bounded windows, with 15m EMA and 5m signal context retained as
 derived values. Unsupported strategies, source models, task policies and
 post-run analysis requests return an error. The frozen `bbe75-studio`
 command is still available for offline comparison.
+
+
+The full Studio replacement requires parity with the existing task surface.
+The current executor covers the verified three-clock market-only workflow
+family. The remaining compatibility work includes other built-in workflow
+nodes and interpreters, windowed formulas, state machines and execution
+feedback, legacy user-authored coded signal nodes, asset and data-source
+variants, portfolio sizing and concurrent lots, the registered fee, Risk and
+Exit Engine policies, and the configured Simulation templates and post-run
+analyses. These contracts are exercised by the current Studio and SDK test
+suites. Run the same task inputs through both engines locally and compare
+ordered economic events and the full Studio business report for each path
+before adopting the worker in production.

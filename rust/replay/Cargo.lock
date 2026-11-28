@@ -110,6 +110,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

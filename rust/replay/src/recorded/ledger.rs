@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, io::Write};
 
-use super::ReportSpec;
+use super::{ExitPlan, ReportSpec};
 
 use serde::Serialize;
 
@@ -136,6 +136,7 @@ pub(super) struct Ledger<'a, W> {
     stride: Option<usize>,
     report_points: usize,
     slippage: f64,
+    exit_plan: ExitPlan,
 }
 
 #[derive(Serialize)]
@@ -246,6 +247,7 @@ impl<'a, W: Write> Ledger<'a, W> {
             stride,
             report_points,
             slippage: spec.slippage_ticks * TICK_SIZE,
+            exit_plan: spec.exit_plan,
         }
     }
 
@@ -255,7 +257,7 @@ impl<'a, W: Write> Ledger<'a, W> {
         if let Some((source, side, reference, account_key)) = self.pending.take() {
             let direction = side.direction();
             let price = bar.open + direction * self.slippage;
-            let stop = reference - direction * TICK_SIZE;
+            let stop = reference - direction * self.exit_plan.reference_offset_ticks * TICK_SIZE;
             let risk = (price - stop) * direction;
             if risk <= 0.0 {
                 return Err(invalid("reference stop crossed at observed entry open"));
@@ -266,7 +268,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 entry_price: price,
                 account_key,
                 stop,
-                target: price + direction * risk * 1.5,
+                target: price + direction * risk * self.exit_plan.reward_risk,
                 mae: 0.0,
                 mfe: 0.0,
                 holding_bars: 0,

@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Result,
+    formula::{Scalar, ScalarFormula},
     indicators::{Ema, Macd, Rsi},
     invalid, json_line,
 };
@@ -25,7 +26,9 @@ mod ledger;
 mod historical;
 mod studio;
 
-pub use historical::run as run_historical;
+pub use historical::{
+    PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
+};
 pub use studio::run as run_studio;
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
@@ -92,6 +95,7 @@ struct ReportSpec {
     request_identity: Option<Value>,
     backtest_metadata: Option<Value>,
     record_account: bool,
+    exit_plan: ExitPlan,
     manifest_digest: String,
     workflow: serde_json::Value,
 }
@@ -241,6 +245,46 @@ struct Momentum {
 
 const BBE75: Momentum = Momentum { ema: 200, macd: [12, 26, 9], rsi: 14 };
 
+
+#[derive(Clone, Copy)]
+struct ExitPlan {
+    reference_offset_ticks: f64,
+    reward_risk: f64,
+}
+
+const BBE75_EXITS: ExitPlan = ExitPlan { reference_offset_ticks: 1.0, reward_risk: 1.5 };
+
+const SIGNAL_INPUTS: [&str; 5] = ["input.clock", "input.cross", "input.pivot", "input.rsi", "input.trend"];
+
+struct SignalConditions {
+    long: ScalarFormula,
+    short: ScalarFormula,
+}
+
+impl SignalConditions {
+    fn evaluate(
+        &self, bar: Bar, crossings: (bool, bool), pivots: (Option<f64>, Option<f64>),
+        rsi: Option<f64>, trend: Option<(bool, bool)>,
+    ) -> Result<Option<(Side, f64)>> {
+        let seconds = bar.ny_close_second;
+        let clock = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        let inputs = |crossed: bool, pivot: Option<f64>, trend: Option<bool>| {
+            [Scalar::Text(&clock), Scalar::Bool(crossed), pivot.map_or(Scalar::Null, Scalar::Number),
+             rsi.map_or(Scalar::Null, Scalar::Number), trend.map_or(Scalar::Null, Scalar::Bool)]
+        };
+        let long = self.long.evaluate(&inputs(crossings.0, pivots.0, trend.map(|trend| trend.0)))?.truth();
+        let short = self.short.evaluate(&inputs(crossings.1, pivots.1, trend.map(|trend| trend.1)))?.truth();
+        match (long, short) {
+            (true, false) => Ok(Some((Side::Long,
+                pivots.0.ok_or_else(|| invalid("historical long signal missing structural stop input"))?))),
+            (false, true) => Ok(Some((Side::Short,
+                pivots.1.ok_or_else(|| invalid("historical short signal missing structural stop input"))?))),
+            (false, false) => Ok(None),
+            (true, true) => Err(invalid("historical momentum signal produced both entry sides")),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TrendFeature {
     end: i64,
@@ -259,7 +303,8 @@ fn trend_features(bars: impl Iterator<Item = Result<Bar>>, length: u32) -> Resul
 }
 
 fn signal_bars(
-    bars: impl Iterator<Item = Result<Bar>>, trend: &[TrendFeature], mut trace: Option<&mut dyn Write>, params: Momentum,
+    bars: impl Iterator<Item = Result<Bar>>, trend: &[TrendFeature], mut trace: Option<&mut dyn Write>,
+    params: Momentum, conditions: Option<&SignalConditions>,
 ) -> Result<Vec<SignalBar>> {
     let mut trend = trend.iter().copied().peekable();
     let mut last_trend = None;
@@ -289,16 +334,20 @@ fn signal_bars(
             previous = Some((line, signal));
             let ceiling = pivot_reference(&mut high_pivots, true, index, &recent);
             let floor = pivot_reference(&mut low_pivots, false, index, &recent);
-            let side = match (last_trend, relative) {
-                (Some((true, _)), Some(value)) if cross_long && value > 50.0 => {
-                    floor.map(|price| (Side::Long, price))
-                }
-                (Some((_, true)), Some(value)) if cross_short && value < 50.0 => {
-                    ceiling.map(|price| (Side::Short, price))
-                }
-                _ => None,
+            let side = if let Some(conditions) = conditions {
+                conditions.evaluate(bar, (cross_long, cross_short), (floor, ceiling), relative, last_trend)?
+            } else {
+                let side = match (last_trend, relative) {
+                    (Some((true, _)), Some(value)) if cross_long && value > 50.0 => {
+                        floor.map(|price| (Side::Long, price))
+                    }
+                    (Some((_, true)), Some(value)) if cross_short && value < 50.0 => {
+                        ceiling.map(|price| (Side::Short, price))
+                    }
+                    _ => None,
+                };
+                side.filter(|_| (34_500..=55_800).contains(&bar.ny_close_second))
             };
-            let side = side.filter(|_| (34_500..=55_800).contains(&bar.ny_close_second));
             if let Some(trace) = &mut trace {
                 json_line(
                     trace,
@@ -467,12 +516,12 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
     let trend = trend_features(gather("15m", 900)?.into_iter().map(Ok), BBE75.ema)?;
     let count = primary.iter().filter(|bar| bar.end - 60 >= start).count();
     fs::create_dir(output)?;
-    let signals = record_features(output, signal.into_iter().map(Ok), &trend, BBE75, true)?;
+    let signals = record_features(output, signal.into_iter().map(Ok), &trend, BBE75, None, true)?;
     replay_bars(
         output,
         ReportSpec {
             start, end, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
-            request: None, request_identity: None, backtest_metadata: None, record_account: true,
+            request: None, request_identity: None, backtest_metadata: None, record_account: true, exit_plan: BBE75_EXITS,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,
         },
@@ -482,15 +531,15 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
 
 fn record_features(
     output: &Path, signal: impl Iterator<Item = Result<Bar>>, trend: &[TrendFeature], params: Momentum,
-    emit: bool,
+    conditions: Option<&SignalConditions>, emit: bool,
 ) -> Result<Vec<SignalBar>> {
     if emit {
         let mut trace = BufWriter::new(File::create_new(output.join("features.jsonl"))?);
-        let features = signal_bars(signal, trend, Some(&mut trace), params)?;
+        let features = signal_bars(signal, trend, Some(&mut trace), params, conditions)?;
         trace.flush()?;
         Ok(features)
     } else {
-        signal_bars(signal, trend, None, params)
+        signal_bars(signal, trend, None, params, conditions)
     }
 }
 
@@ -586,7 +635,7 @@ mod tests {
         let trend = [bar(600, 102.0, 99.0, 101.0), bar(900, 105.0, 100.0, 104.0)];
         let mut evidence = Vec::new();
         let trend = trend_features(trend.into_iter().map(Ok), BBE75.ema).unwrap();
-        signal_bars(primary.into_iter().map(Ok), &trend, Some(&mut evidence), BBE75).unwrap();
+        signal_bars(primary.into_iter().map(Ok), &trend, Some(&mut evidence), BBE75, None).unwrap();
         let kinds: Vec<_> = std::str::from_utf8(&evidence)
             .unwrap()
             .lines()
