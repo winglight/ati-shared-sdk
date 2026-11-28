@@ -273,6 +273,15 @@ binds the generated signal to the close of its own source bar. The plan
 also accepts entry rules for fixed notional and canonical New York trading
 windows. The Python reference calls the SDK evaluators for both rules.
 
+Frozen account rules can lock entries for a Chicago trading session or halt
+them at a trailing equity floor. The session rolls at 17:00 Chicago time.
+Account checks use each observed instrument's adverse range and causal marks
+for other holdings. A standing stop caps that instrument's adverse exposure.
+An intrabar account liquidation resolves through the triggering instrument's
+executable stop tick. Remaining holdings settle on their own observed prints,
+and pending entries are canceled immediately. The report retains the rule
+identity, account transitions and the rule associated with each forced exit.
+
 The Studio adapter selects this path with `execution.sharedAccountReplay`.
 Each requested instrument evaluates its own projection of the same
 workflow. The current integration supports the next-observed-open market
@@ -281,5 +290,6 @@ ledger into its existing report and inline Simulation analysis builders.
 Run `cloud/scripts/check_local_shared_account_studio.py` with the recorded
 fixture, opening-range Workflow JSON, release binary, disposable Redis
 socket and a fresh output directory. Use `--max-positions 1` for a shared
-capacity block, `--inline-stress` for stress-report parity, or
+capacity block, `--account-loss session` or `--account-loss floor` for a
+frozen account-policy comparison, `--inline-stress` for stress-report parity, or
 `--cold-repeats 3` to start fresh processes and read each report back.

@@ -20,6 +20,9 @@ use crate::{Result, invalid, json_line};
 
 const SCHEMA: &str = "ati-prepared-shared-account.v1";
 
+mod account_risk;
+use account_risk::Action as Liquidation;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Plan {
@@ -34,6 +37,7 @@ struct Plan {
     hard_limits: HardLimits,
     #[serde(default)]
     entry_rules: Vec<EntryRule>,
+    account_rules: Option<account_risk::Rules>,
     sources: Vec<Source>,
 }
 
@@ -145,6 +149,7 @@ struct Position<'a> {
     quantity: u32,
     entry_time: i64,
     price: f64,
+    liquidation: Option<Liquidation>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -169,6 +174,9 @@ impl Plan {
                 .flatten().any(|limit| !positive(limit))
         {
             return Err(invalid("invalid prepared shared-account plan"));
+        }
+        if let Some(rules) = &self.account_rules {
+            rules.validate(self.initial_cash)?;
         }
         let (mut symbols, mut keys) = (BTreeSet::new(), BTreeSet::new());
         for source in &self.sources {
@@ -301,17 +309,23 @@ fn protection(position: &Position<'_>, bar: Bar, tick: f64) -> Option<(f64, Opti
     for (stop, level) in [(true, position.signal.stop_loss), (false, position.signal.take_profit)] {
         let Some(level) = level else { continue };
         let check_high = stop == short;
-        let units = grid_units(level, tick, check_high);
-        let touched = if check_high { (bar.high / tick).round() >= units } else { (bar.low / tick).round() <= units };
-        if touched {
-            let open = (bar.open / tick).round();
-            let crossed_on_open = if check_high { open >= units } else { open <= units };
-            let order = units * tick;
-            let raw = if crossed_on_open { bar.open } else { order };
+        if let Some((raw, order)) = touched_level(level, bar, tick, check_high) {
             return Some((raw, (!stop).then_some(order), if stop { "stop_loss" } else { "take_profit" }));
         }
     }
     None
+}
+
+fn touched_level(level: f64, bar: Bar, tick: f64, check_high: bool) -> Option<(f64, f64)> {
+    let units = grid_units(level, tick, check_high);
+    let touched = if check_high { (bar.high / tick).round() >= units } else { (bar.low / tick).round() <= units };
+    if !touched {
+        return None;
+    }
+    let open = (bar.open / tick).round();
+    let crossed_on_open = if check_high { open >= units } else { open <= units };
+    let order = units * tick;
+    Some((if crossed_on_open { bar.open } else { order }, order))
 }
 
 struct Account<'a> {
@@ -320,6 +334,7 @@ struct Account<'a> {
     states: Vec<State<'a>>,
     positions: BTreeMap<usize, Position<'a>>,
     entry_rules: Vec<CompiledRule<'a>>,
+    risk: Option<account_risk::State<'a>>,
     cash: f64,
     occupied: usize,
     confirmed: BTreeMap<i64, usize>,
@@ -338,15 +353,21 @@ impl<'a> Account<'a> {
         let states = (0..markets.len()).map(|_| State::default()).collect();
         Self {
             plan, markets, states, entry_rules, positions: BTreeMap::new(), cash: plan.initial_cash, occupied: 0, confirmed: BTreeMap::new(),
+            risk: plan.account_rules.as_ref().map(|rules| account_risk::State::new(rules, plan.initial_cash)),
             events: Vec::new(), event_counts: BTreeMap::new(), trades: Vec::new(), equity: Vec::new(),
             gross: 0.0, fees: 0.0, peak: plan.initial_cash, max_drawdown: 0.0,
         }
     }
 
     fn emit(&mut self, slot: usize, time: i64, kind: &'static str, signal: &Signal, facts: Value) {
+        self.record(Some(slot), time, kind, Some(signal.source_key.as_str()), facts);
+    }
+
+    fn record(&mut self, slot: Option<usize>, time: i64, kind: &'static str, source: Option<&str>, facts: Value) {
         *self.event_counts.entry(kind).or_default() += 1;
-        self.events.push(json!({"sequence":self.events.len()+1,"time":time,"symbol":self.markets[slot].source.symbol,
-            "kind":kind,"sourceSignalKey":signal.source_key,"facts":facts}));
+        self.events.push(json!({"sequence":self.events.len()+1,"time":time,
+            "symbol":slot.map(|s| self.markets[s].source.symbol.as_str()),
+            "kind":kind,"sourceSignalKey":source,"facts":facts}));
     }
 
     fn price(&self, slot: usize, raw: f64, buy: bool, limit: Option<f64>) -> Result<f64> {
@@ -383,11 +404,17 @@ impl<'a> Account<'a> {
         self.fees += fee;
         self.occupied -= 1;
         self.states[slot].exit_on_open = false;
-        self.trades.push(json!({"symbol":source.symbol,"sourceSignalKey":position.signal.source_key,"side":position.side.position(),
+        let mut trade = json!({"symbol":source.symbol,"sourceSignalKey":position.signal.source_key,"side":position.side.position(),
             "quantity":position.quantity,"entryTime":position.entry_time,"exitTime":time,"entryPrice":position.price,"exitPrice":price,
-            "pointValue":source.point_value,"grossPnl":gross,"commission":fee,"pnl":net,"exitReason":reason}));
-        self.emit(slot, time, "EXIT", position.signal, json!({"reason":reason,"price":price,
-            "quantity":position.quantity,"grossPnl":gross,"commission":fee,"netPnl":net,"balance":self.cash}));
+            "pointValue":source.point_value,"grossPnl":gross,"commission":fee,"pnl":net,"exitReason":reason});
+        let mut facts = json!({"reason":reason,"price":price,
+            "quantity":position.quantity,"grossPnl":gross,"commission":fee,"netPnl":net,"balance":self.cash});
+        if let (Some(action), Some(risk)) = (position.liquidation, &self.risk) {
+            trade["accountRiskRuleId"] = json!(risk.rule_id(action));
+            facts["accountRiskRuleId"] = json!(risk.rule_id(action));
+        }
+        self.trades.push(trade);
+        self.emit(slot, time, "EXIT", position.signal, facts);
         Ok(())
     }
 
@@ -400,6 +427,13 @@ impl<'a> Account<'a> {
     fn on_signal(&mut self, slot: usize, bar: Bar, signal: &'a Signal, observed_position: Option<Side>) {
         let time = bar.end;
         self.emit(slot, time, "SIGNAL", signal, json!({"action":signal.action.name()}));
+        if let Some(risk) = &self.risk
+            && let Some(action) = risk.action()
+            && signal.action.entry().is_some()
+        {
+            self.emit(slot, time, "BLOCK", signal, json!({"reason":action.entry_block(),"ruleId":risk.rule_id(action)}));
+            return;
+        }
         if let Some(side) = observed_position {
             if self.positions.contains_key(&slot) && signal.action.closes(side) {
                 self.states[slot].exit_on_open = true;
@@ -463,12 +497,15 @@ impl<'a> Account<'a> {
             self.occupied -= 1;
             self.emit(slot, bar.start, "ORDER_TERMINAL", signal, json!({"state":"REJECTED","reason":reason}));
         } else {
-            if self.positions.insert(slot, Position { signal, side, quantity, entry_time: bar.start, price }).is_some() {
+            if self.positions.insert(slot, Position {
+                signal, side, quantity, entry_time: bar.start, price, liquidation: None,
+            }).is_some() {
                 return Err(invalid("portfolio entry overlaps an existing instrument lot"));
             }
             *self.confirmed.entry(bar.start.div_euclid(86_400)).or_default() += 1;
             self.emit(slot, bar.start, "FILL", signal, json!({"price":price,"quantity":quantity}));
             self.emit(slot, bar.start, "ORDER_TERMINAL", signal, json!({"state":"FILLED","reason":"entry_price_touched"}));
+            self.check_marked_risk(Some(slot), bar, false, "post_fill")?;
         }
         Ok(())
     }
@@ -512,6 +549,92 @@ impl<'a> Account<'a> {
         Ok((marked, gross))
     }
 
+    fn assess_risk(&mut self, slot: Option<usize>, bar: Bar, at_close: bool,
+                   phase: &'static str, equity: f64) -> Option<(Liquidation, f64)> {
+        let risk = self.risk.as_mut()?;
+        let time = if at_close { bar.end } else { bar.start };
+        let observation = risk.advance(account_risk::session(bar, at_close), equity, self.cash);
+        if observation.changed {
+            let mut facts = risk.snapshot();
+            facts["balance"] = json!(self.cash);
+            facts["equity"] = json!(equity);
+            facts["phase"] = json!(phase);
+            if let Some((action, threshold)) = observation.breach {
+                facts["ruleId"] = json!(risk.rule_id(action));
+                facts["threshold"] = json!(threshold);
+            }
+            self.record(slot, time, "ACCOUNT_RISK", None, facts);
+        }
+        if let Some((action, _)) = observation.breach {
+            for position in self.positions.values_mut() {
+                position.liquidation = Some(action);
+            }
+            let rule_id = self.risk.as_ref().expect("risk owner").rule_id(action);
+            for symbol in 0..self.states.len() {
+                if let Some(signal) = self.states[symbol].pending.take() {
+                    self.occupied -= 1;
+                    self.emit(symbol, time, "ORDER_TERMINAL", signal,
+                        json!({"state":"REJECTED","reason":action.entry_block(),"ruleId":rule_id}));
+                }
+            }
+        }
+        observation.breach
+    }
+
+    fn check_marked_risk(&mut self, slot: Option<usize>, bar: Bar, at_close: bool, phase: &'static str) -> Result<()> {
+        if self.risk.is_some() {
+            self.assess_risk(slot, bar, at_close, phase, self.mark_to_market()?.0);
+        }
+        Ok(())
+    }
+
+    fn forced_exit(&mut self, slot: usize, time: i64, price: f64) -> Result<bool> {
+        let Some(position) = self.positions.get(&slot) else { return Ok(false) };
+        let Some(action) = position.liquidation else { return Ok(false) };
+        if time <= position.entry_time {
+            return Ok(false);
+        }
+        self.settle(slot, time, price, None, action.liquidation())?;
+        Ok(true)
+    }
+
+    fn on_close(&mut self, slot: usize, bar: Bar, last: bool) -> Result<()> {
+        self.states[slot].mark = Some(bar.close);
+        if !self.forced_exit(slot, bar.end, bar.close)?
+            && let Some(position) = self.positions.get(&slot)
+        {
+            let market = self.markets[slot].source;
+            let protection = protection(position, bar, market.tick_size);
+            if self.risk.is_some() {
+                // Observe one instrument's adverse range. Other lots keep the
+                // most recent price actually observed before this inspection.
+                let short = position.side == Side::Short;
+                let scale = f64::from(position.quantity) * market.point_value * position.side.direction();
+                let entry = position.price;
+                let marked = self.mark_to_market()?.0;
+                let other_equity = marked - (bar.close - entry) * scale;
+                let adverse = if short { bar.high } else { bar.low };
+                let mut equity = marked.min(other_equity + (adverse - entry) * scale);
+                if let Some((stop, _, "stop_loss")) = protection {
+                    equity = equity.max(other_equity + (stop - entry) * scale);
+                }
+                if let Some((action, threshold)) = self.assess_risk(Some(slot), bar, true, "intrabar", equity) {
+                    let level = entry + (threshold - other_equity) / scale;
+                    let (fill, _) = touched_level(level, bar, market.tick_size, short)
+                        .ok_or_else(|| invalid("account liquidation threshold has no reachable executable tick"))?;
+                    self.settle(slot, bar.end, fill, None, action.liquidation())?;
+                    return self.check_marked_risk(Some(slot), bar, true, "close");
+                }
+            }
+            if let Some((price, limit, reason)) = protection {
+                self.settle(slot, bar.end, price, limit, reason)?;
+            } else if last {
+                self.settle(slot, bar.end, bar.close, None, "flatten_at_end")?;
+            }
+        }
+        self.check_marked_risk(Some(slot), bar, true, "close")
+    }
+
     fn observe(&mut self, time: i64) -> Result<()> {
         let (marked, gross) = self.mark_to_market()?;
         self.peak = self.peak.max(marked);
@@ -535,17 +658,19 @@ impl<'a> Account<'a> {
                 let bar = self.markets[slot].bars[row];
                 let next = self.markets[slot].bars.get(row + 1).copied();
                 let side = self.positions.get(&slot).map(|position| position.side);
-                self.states[slot].mark = Some(bar.close);
-                if let Some(position) = self.positions.get(&slot) {
-                    if let Some((price, limit, reason)) = protection(position, bar, self.markets[slot].source.tick_size) {
-                        self.settle(slot, time, price, limit, reason)?;
-                    } else if next.is_none() {
-                        self.settle(slot, time, bar.close, None, "flatten_at_end")?;
-                    }
-                }
+                self.on_close(slot, bar, next.is_none())?;
                 closes.push((slot, side, bar));
                 if let Some(next) = next {
                     pending.push(Reverse((next.start, Phase::Open, slot, row + 1)));
+                }
+            }
+            // A newly locked lot can still close on another print available
+            // in this phase. Lots without a print keep the forced exit.
+            if self.risk.is_some() {
+                for &(slot, _, bar) in &closes {
+                    if self.forced_exit(slot, time, bar.close)? {
+                        self.check_marked_risk(Some(slot), bar, true, "close")?;
+                    }
                 }
             }
             for &(slot, side, bar) in &closes {
@@ -558,9 +683,18 @@ impl<'a> Account<'a> {
                 let Reverse((_, _, slot, row)) = pending.pop().expect("queued open");
                 let bar = self.markets[slot].bars[row];
                 self.states[slot].mark = Some(bar.open);
+                opens.push((slot, bar));
+                pending.push(Reverse((bar.end, Phase::Close, slot, row)));
+            }
+            if let Some(&(_, bar)) = opens.first() {
+                self.check_marked_risk(None, bar, false, "open")?;
+            }
+            for &(slot, bar) in &opens {
                 // Only the opening print is known now, even when the row
                 // contains the rest of the frozen bar.
-                if let Some(position) = self.positions.get(&slot) {
+                if !self.forced_exit(slot, time, bar.open)?
+                    && let Some(position) = self.positions.get(&slot)
+                {
                     let quote = Bar { high: bar.open, low: bar.open, ..bar };
                     if let Some((price, limit, reason)) = protection(position, quote, self.markets[slot].source.tick_size) {
                         self.settle(slot, time, price, limit, reason)?;
@@ -568,8 +702,14 @@ impl<'a> Account<'a> {
                         self.settle(slot, time, bar.open, None, "reverse_signal")?;
                     }
                 }
-                opens.push((slot, bar));
-                pending.push(Reverse((bar.end, Phase::Close, slot, row)));
+                self.check_marked_risk(Some(slot), bar, false, "open")?;
+            }
+            if self.risk.is_some() {
+                for &(slot, bar) in &opens {
+                    if self.forced_exit(slot, time, bar.open)? {
+                        self.check_marked_risk(Some(slot), bar, false, "open")?;
+                    }
+                }
             }
             for &(slot, bar) in &opens {
                 self.on_open(slot, bar)?;
@@ -586,10 +726,14 @@ impl<'a> Account<'a> {
             return Err(invalid("portfolio terminal reservations or positions did not reconcile"));
         }
         let daily: BTreeMap<_, _> = self.confirmed.iter().map(|(&day, &count)| (date(day), count)).collect();
-        Ok(json!({"schema":"ati-prepared-shared-account-report.v1","symbols":self.markets.iter().map(|market| &market.source.symbol).collect::<Vec<_>>(),
+        let mut report = json!({"schema":"ati-prepared-shared-account-report.v1","symbols":self.markets.iter().map(|market| &market.source.symbol).collect::<Vec<_>>(),
             "initialCash":self.plan.initial_cash,"endingCash":self.cash,"totalPnl":self.cash-self.plan.initial_cash,
             "grossPnl":self.gross,"commission":self.fees,"maxDrawdown":self.max_drawdown,"eventCounts":self.event_counts,
-            "filledEntriesByUtcDate":daily,"events":self.events,"tradeList":self.trades,"equityCurve":self.equity}))
+            "filledEntriesByUtcDate":daily,"events":self.events,"tradeList":self.trades,"equityCurve":self.equity});
+        if let Some(risk) = &self.risk {
+            report["accountRisk"] = risk.evidence();
+        }
+        Ok(report)
     }
 }
 

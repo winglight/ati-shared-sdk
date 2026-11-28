@@ -2,11 +2,42 @@
 
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from math import isfinite
 
+from ..prop_evaluation import AccountRuleState, historical_account_limit_fill, historical_position_equity_observation
 from ..risk_runtime import evaluate_daily_trade_limit_rule, evaluate_max_notional_rule, evaluate_time_window_gate_rule
 from .economics import frozen_entry_limit_reason
 from .models import StudioBacktestExecutionConfig
 from .prices import adverse_slippage_price, protective_bar_fill
+
+
+def _account_rule_state(config, initial_cash):
+    if not config:
+        return None
+    rules = []
+    if rule := config.get("sessionLoss"):
+        rules.append({"type": "period_loss_limit", "ruleId": rule["ruleId"],
+                      "params": {"window": "trading_session", "amount": rule["amount"]}})
+    if rule := config.get("equityFloor"):
+        rules.append({"type": "equity_floor", "ruleId": rule["ruleId"],
+                      "params": {"amount": rule["amount"], "upperLock": rule.get("upperLock")}})
+    return AccountRuleState(risk_spec={"rules": {"account": rules}}, initial_balance=initial_cash)
+
+
+def _account_action(state):
+    if state is not None and state.hard_breach:
+        return "flatten_and_halt"
+    if state is not None and state.session_locked:
+        return "flatten_and_lock_session"
+    return "allow"
+
+
+def _risk_snapshot(state):
+    return {"sessionDate": state.current_session.isoformat() if state.current_session else None,
+            "sessionStartBalance": state.session_start_balance,
+            "equityFloor": state.equity_floor if isfinite(state.equity_floor) else None,
+            "hardBreach": state.hard_breach, "sessionLocked": state.session_locked,
+            "action": _account_action(state)}
 
 
 def replay_prepared_portfolio(plan, bars):
@@ -25,6 +56,9 @@ def replay_prepared_portfolio(plan, bars):
     balance = peak = plan["initialCash"]
     max_drawdown = 0.0
     execution = StudioBacktestExecutionConfig.model_validate({"hardLimits": plan.get("hardLimits", {})})
+    risk_config = plan.get("accountRules")
+    risk = _account_rule_state(risk_config, balance)
+    liquidate = {}
 
     def entry_rule_block(row, signal):
         evidence = {"timestamp": datetime.fromtimestamp(row["time"], UTC),
@@ -44,7 +78,7 @@ def replay_prepared_portfolio(plan, bars):
 
     def emit(kind, time, symbol, signal, **facts):
         events.append(dict(sequence=len(events) + 1, time=time, symbol=symbol, kind=kind,
-                           sourceSignalKey=signal["sourceKey"], facts=facts))
+                           sourceSignalKey=signal["sourceKey"] if signal is not None else None, facts=facts))
 
     def fill_price(symbol, raw, action, limit):
         return adverse_slippage_price(raw, order_side=action, ticks=plan["slippageTicks"],
@@ -83,12 +117,82 @@ def replay_prepared_portfolio(plan, bars):
         net = gross - fees
         balance += net
         exit_next.discard(symbol)
+        evidence = {}
+        if forced := liquidate.pop(symbol, None):
+            evidence["accountRiskRuleId"] = risk_rule(forced)
         trades.append(dict(symbol=symbol, sourceSignalKey=signal["sourceKey"], side=side, quantity=quantity,
                            entryTime=entry_time, exitTime=time, entryPrice=entry, exitPrice=price,
                            pointValue=sources[symbol]["pointValue"], grossPnl=gross, commission=fees,
-                           pnl=net, exitReason=reason))
+                           pnl=net, exitReason=reason, **evidence))
         emit("EXIT", time, symbol, signal, reason=reason, price=price, quantity=quantity, grossPnl=gross,
-             commission=fees, netPnl=net, balance=balance)
+             commission=fees, netPnl=net, balance=balance, **evidence)
+
+    def risk_rule(action):
+        return risk_config["equityFloor" if action == "flatten_and_halt" else "sessionLoss"]["ruleId"]
+
+    def risk_entry(action):
+        return {"reason": "account_halted" if action == "flatten_and_halt" else "account_session_locked",
+                "ruleId": risk_rule(action)}
+
+    def account_observation(symbol, time, phase, observed=None):
+        if risk is None:
+            return None
+        marked = mark_to_market()[0] if observed is None else observed
+        # The completed interval ending at the reopen belongs to the outgoing
+        # session. Only actual opening observations can roll the boundary here.
+        clock = datetime.fromtimestamp(time - int(phase in {"intrabar", "close"}), UTC)
+        before = risk.current_session
+        state = risk.advance(timestamp=clock, equity=marked, balance=balance)
+        breach = None
+        if state.new_hard_breach:
+            breach = state.action, state.equity_floor
+        elif state.new_session_lock and not state.hard_breach:
+            breach = state.action, risk.session_start_balance - risk.daily_loss_amount
+        if before != risk.current_session or state.new_hard_breach or state.new_session_lock:
+            facts = _risk_snapshot(risk) | {"balance": balance, "equity": marked, "phase": phase}
+            if breach:
+                facts.update(ruleId=risk_rule(breach[0]), threshold=breach[1])
+            emit("ACCOUNT_RISK", time, symbol, None, **facts)
+        if breach:
+            liquidate.update(dict.fromkeys(active, breach[0]))
+            for pending in sources:
+                if pending in reserved:
+                    emit("ORDER_TERMINAL", time, pending, reserved.pop(pending), state="REJECTED",
+                         **risk_entry(breach[0]))
+        return breach
+
+    def forced_exit(symbol, time, quote):
+        action = liquidate.get(symbol)
+        if action is None or active[symbol][2] >= time:
+            return False
+        settle(symbol, time, quote, action)
+        return True
+
+    def close_bar(symbol, time, row):
+        marks[symbol] = row["close"]
+        if not forced_exit(symbol, time, row["close"]) and symbol in active:
+            holding = active[symbol]
+            fill = protective(symbol, holding, row)
+            if risk is not None:
+                signal, side, _, entry = holding
+                point_value = sources[symbol]["pointValue"]
+                other_equity = mark_to_market()[0] - pnl(symbol, holding, row["close"])
+                _, adverse = historical_position_equity_observation(cash=other_equity, entry_price=entry,
+                    side=side, quantity=signal["quantity"], point_value=point_value, bar=row,
+                    protective_stop=signal["stopLoss"], symbol=symbol)
+                if breach := account_observation(symbol, time, "intrabar", adverse):
+                    action, threshold = breach
+                    liquidation = historical_account_limit_fill(cash=other_equity, entry_price=entry,
+                        side=side, quantity=signal["quantity"], point_value=point_value,
+                        trigger_equity=threshold, bar=row, symbol=symbol)
+                    settle(symbol, time, liquidation.price, action)
+                    account_observation(symbol, time, "close")
+                    return
+            if fill:
+                settle(symbol, time, fill.price, fill.reason, fill.limit_price)
+            elif final[symbol] == time:
+                settle(symbol, time, row["close"], "flatten_at_end")
+        account_observation(symbol, time, "close")
 
     def day(time):
         return datetime.fromtimestamp(time, UTC).date().isoformat()
@@ -107,21 +211,20 @@ def replay_prepared_portfolio(plan, bars):
         opening = opens.get(time, {})
         observed_positions = {symbol: active[symbol][1] for symbol in closing if symbol in active}
         for symbol in sources:
-            if symbol not in closing:
-                continue
-            row = closing[symbol]
-            marks[symbol] = row["close"]
-            if symbol in active:
-                result = protective(symbol, active[symbol], row)
-                if result:
-                    settle(symbol, time, result.price, result.reason, result.limit_price)
-                elif final[symbol] == time:
-                    settle(symbol, time, row["close"], "flatten_at_end")
+            if symbol in closing:
+                close_bar(symbol, time, closing[symbol])
+        if risk is not None:
+            for symbol in sources:
+                if symbol in closing and forced_exit(symbol, time, closing[symbol]["close"]):
+                    account_observation(symbol, time, "close")
         for symbol in sources:
             for signal in signals[symbol, time]:
                 action = signal["action"]
                 emit("SIGNAL", time, symbol, signal, action=action)
                 entry = action in {"BUY", "SELL"}
+                if entry and (risk_action := _account_action(risk)) != "allow":
+                    emit("BLOCK", time, symbol, signal, **risk_entry(risk_action))
+                    continue
                 held = observed_positions.get(symbol)
                 if held == "LONG" and action in {"SELL", "EXIT_LONG"} or held == "SHORT" and action in {"BUY", "EXIT_SHORT"}:
                     if symbol in active:
@@ -145,17 +248,25 @@ def replay_prepared_portfolio(plan, bars):
                     emit("ORDER", time, symbol, signal, state="SUBMITTED", quantity=signal["quantity"])
                     continue
                 emit("BLOCK", time, symbol, signal, reason=reason)
+        for symbol, row in opening.items():
+            marks[symbol] = row["open"]
+        if opening:
+            account_observation(None, time, "open")
         for symbol in sources:
             if symbol not in opening:
                 continue
             row = opening[symbol]
-            marks[symbol] = row["open"]
-            if symbol in active:
+            if not forced_exit(symbol, time, row["open"]) and symbol in active:
                 result = protective(symbol, active[symbol], row, opening=True)
                 if result:
                     settle(symbol, time, result.price, result.reason, result.limit_price)
                 elif symbol in exit_next:
                     settle(symbol, time, row["open"], "reverse_signal")
+            account_observation(symbol, time, "open")
+        if risk is not None:
+            for symbol in sources:
+                if symbol in opening and forced_exit(symbol, time, opening[symbol]["open"]):
+                    account_observation(symbol, time, "open")
         for symbol in sources:
             if symbol not in opening or symbol not in reserved:
                 continue
@@ -177,6 +288,7 @@ def replay_prepared_portfolio(plan, bars):
                     confirmed[day(time)] += 1
                     emit("FILL", time, symbol, signal, price=price, quantity=signal["quantity"])
                     emit("ORDER_TERMINAL", time, symbol, signal, state="FILLED", reason="entry_price_touched")
+                    account_observation(symbol, time, "post_fill")
                     continue
             emit("ORDER_TERMINAL", time, symbol, signal, state="REJECTED", reason=reason)
         mark, gross = mark_to_market()
@@ -187,7 +299,11 @@ def replay_prepared_portfolio(plan, bars):
         if symbol in reserved:
             emit("ORDER_TERMINAL", plan["end"], symbol, reserved.pop(symbol), state="END_OF_WINDOW", reason="end_of_window")
     assert not active and not reserved
-    return dict(schema="ati-prepared-shared-account-report.v1", symbols=list(sources), initialCash=plan["initialCash"],
+    report = dict(schema="ati-prepared-shared-account-report.v1", symbols=list(sources), initialCash=plan["initialCash"],
                 endingCash=balance, totalPnl=balance - plan["initialCash"], grossPnl=sum(t["grossPnl"] for t in trades),
                 commission=sum(t["commission"] for t in trades), maxDrawdown=max_drawdown, filledEntriesByUtcDate=dict(confirmed),
                 eventCounts=dict(Counter(e["kind"] for e in events)), events=events, tradeList=trades, equityCurve=equity)
+    if risk is not None:
+        report["accountRisk"] = {"configuration": risk_config, "sessionTimezone": "America/Chicago",
+                                 "sessionReopenTime": "17:00", "state": _risk_snapshot(risk)}
+    return report

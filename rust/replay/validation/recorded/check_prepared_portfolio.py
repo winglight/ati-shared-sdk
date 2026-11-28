@@ -110,6 +110,86 @@ def decimal_tick_fixture(folder):
             {"MNQ": mnq_rows, "M2K": m2k_rows})
 
 
+def account_risk_fixture(folder, case):
+    start = int(datetime(2025, 3, 10, 21, 30, tzinfo=UTC).timestamp()) if case in {"floor-ratchet", "session-reset"} else START
+    rules = {"sessionLoss": {"ruleId": "account.daily_loss", "amount": 8.0}}
+    if case == "shared-loss":
+        mnq_data = [(0, (100, 101, 99, 100)), (5, (100, 101, 99, 100)), (10, (100, 101, 95, 100)),
+                    (15, (100, 101, 99, 100)), (20, (100, 101, 99, 100))]
+        mnq_signals = [signal("loss-driver", 5, "BUY", 1, start=start), signal("locked", 20, "BUY", 1, start=start)]
+        mes_data = [(minute, (220 if minute < 16 else 216,) * 4) for minute in (6, 7, 8, 12, 16, 17)]
+        mes_signals = [signal("other-held", 7, "BUY", 1, start=start)]
+    elif case == "protective-first":
+        mnq_data = [(0, (100, 101, 99, 100)), (5, (100, 101, 95, 100)), (10, (100, 101, 99, 100))]
+        mnq_signals = [signal("protected", 5, "BUY", 1, stop=98, start=start)]
+        mes_data, mes_signals = [(0, (220,) * 4), (12, (220,) * 4)], []
+    elif case == "gap-loss":
+        mnq_data = [(0, (100, 101, 99, 100)), (5, (100, 101, 99, 100)), (15, (91, 92, 90, 91)),
+                    (20, (91, 92, 90, 91))]
+        mnq_signals = [signal("held-across-gap", 5, "BUY", 1, start=start)]
+        mes_data, mes_signals = [(0, (220,) * 4), (15, (220,) * 4)], []
+    elif case == "floor-ratchet":
+        rules = {"equityFloor": {"ruleId": "account.equity_floor", "amount": 10.0, "upperLock": 1_005.0},
+                 "sessionLoss": {"ruleId": "account.daily_loss", "amount": 35.0}}
+        mnq_data = [(0, (100,) * 4), (5, (100, 105, 100, 105)), (10, (110,) * 4), (25, (100,) * 4),
+                    (30, (100,) * 4), (35, (100, 101, 85, 100)), (40, (100,) * 4),
+                    (1470, (100,) * 4), (1475, (100,) * 4), (1480, (100,) * 4)]
+        mnq_signals = [signal(key, minute, action, qty, start=start) for key, minute, action, qty in [
+            ("profitable", 5, "BUY", 1), ("profit-exit", 10, "EXIT_LONG", None), ("past-reopen", 35, "BUY", 1),
+            ("same-clock-halt", 40, "BUY", 1), ("future-session-still-halted", 1475, "BUY", 1)]]
+        mes_data, mes_signals = [(0, (220,) * 4), (29, (220,) * 4), (30, (220,) * 4), (1470, (220,) * 4)], []
+    else:
+        mnq_data = [(0, (100,) * 4), (5, (100, 100, 95, 100)), (25, (100,) * 4), (30, (100,) * 4),
+                    (35, (100,) * 4), (40, (102,) * 4)]
+        mnq_signals = [signal(key, minute, "BUY", 1, start=start) for key, minute in [
+            ("lose-before-reopen", 5), ("boundary-close-locked", 30), ("reopened-entry", 35)]]
+        mes_data, mes_signals = [(0, (220,) * 4), (29, (220,) * 4), (30, (220,) * 4)], []
+    mnq, mnq_rows = source(folder, "MNQ", "5m", mnq_data, mnq_signals, start=start)
+    mes, mes_rows = source(folder, "MES", "1m", mes_data, mes_signals, start=start)
+    plan = dict(schema="ati-prepared-shared-account.v1", start=start,
+                end=start + max(mnq_data[-1][0] + 5, mes_data[-1][0] + 1) * 60,
+                initialCash=1_000.0, maxOpenPositions=3, maxDailyEntries=None, slippageTicks=0.0,
+                sources=[mnq, mes], accountRules=rules)
+    bars = {"MNQ": mnq_rows, "MES": mes_rows}
+    if case == "shared-loss":
+        m2k, bars["M2K"] = source(folder, "M2K", "1m", [(11, (150,) * 4), (18, (152,) * 4)],
+                                  [signal("pending-till-after-breach", 12, "BUY", 1, start=start)], start=start)
+        plan["sources"].append(m2k)
+    return plan, bars
+
+
+def assert_account_risk(case, report, start):
+    trades = report["tradeList"]
+    triggers = [event for event in report["events"] if event["kind"] == "ACCOUNT_RISK" and "ruleId" in event["facts"]]
+    if case == "shared-loss":
+        assert [(trade["symbol"], trade["exitTime"], trade["exitPrice"]) for trade in trades] == [
+            ("MNQ", start + 15 * 60, 96), ("MES", start + 16 * 60, 216)]
+        assert all(trade["accountRiskRuleId"] == "account.daily_loss" for trade in trades)
+        [canceled] = [event for event in report["events"] if event["sourceSignalKey"] == "pending-till-after-breach"
+                      and event["kind"] == "ORDER_TERMINAL"]
+        assert canceled["time"] == start + 15 * 60 and canceled["facts"]["reason"] == "account_session_locked"
+        assert triggers[0]["facts"]["phase"] == "intrabar"
+    elif case == "protective-first":
+        assert not triggers
+        assert [(trade["exitReason"], trade["exitPrice"]) for trade in trades] == [("stop_loss", 98)]
+    elif case == "gap-loss":
+        [trigger] = triggers
+        assert trigger["facts"]["phase"] == "open" and trigger["time"] == start + 15 * 60
+        assert [(trade["exitReason"], trade["exitPrice"]) for trade in trades] == [("flatten_and_lock_session", 91)]
+    elif case == "floor-ratchet":
+        [trigger] = triggers
+        assert trigger["facts"]["ruleId"] == "account.equity_floor" and trigger["facts"]["equityFloor"] == 1_005
+        assert report["accountRisk"]["state"]["hardBreach"] is True
+        assert any(e["kind"] == "BLOCK" and e["sourceSignalKey"] == "future-session-still-halted"
+                   and e["facts"]["reason"] == "account_halted" for e in report["events"])
+    else:
+        [trigger] = triggers
+        assert trigger["facts"]["sessionDate"] == "2025-03-10"
+        assert [trade["sourceSignalKey"] for trade in trades] == ["lose-before-reopen", "reopened-entry"]
+        assert report["accountRisk"]["state"]["sessionDate"] == "2025-03-11"
+        assert report["accountRisk"]["state"]["sessionLocked"] is False
+
+
 def verify(reference, actual, path="$"):
     if isinstance(reference, dict) and isinstance(actual, dict):
         assert reference.keys() == actual.keys(), path
@@ -198,15 +278,19 @@ def main():
     parser.add_argument("--redis-socket", type=Path)
     args = parser.parse_args()
     args.output.mkdir()
+    account_risk_cases = ("shared-loss", "protective-first", "gap-loss", "floor-ratchet", "session-reset")
     for case, capacity, maximum in [
         ("shared-capacity", 1, None), ("concurrent-holdings", 2, None), ("daily-limit", 2, 2),
         ("gross-limit", 2, None), ("symbol-limit", 2, None), ("long-only", 2, None),
         ("notional-limit", 2, None), ("window-limit", 2, None),
         ("cross-date-fill", 2, 1), ("decimal-tick", 2, None),
+        *((name, 3, None) for name in account_risk_cases),
     ]:
         folder = args.output / case
         folder.mkdir()
-        if case == "cross-date-fill":
+        if case in account_risk_cases:
+            plan, bars = account_risk_fixture(folder, case)
+        elif case == "cross-date-fill":
             plan, bars = cross_date_fixture(folder)
         elif case == "decimal-tick":
             plan, bars = decimal_tick_fixture(folder)
@@ -233,7 +317,9 @@ def main():
         verify(expected, native)
         if args.redis_socket is not None:
             verify(expected, asyncio.run(run_with_redis(args.binary, folder, plan, bars, args.redis_socket)))
-        if case == "shared-capacity":
+        if case in account_risk_cases:
+            assert_account_risk(case, native, plan["start"])
+        elif case == "shared-capacity":
             block = next(event for event in native["events"] if event["sourceSignalKey"] == "mes-short" and event["kind"] == "BLOCK")
             assert block["facts"]["reason"] == "max_open_positions" and block["time"] == START + 360
             assert native["tradeList"][0]["exitReason"] == "stop_loss"
