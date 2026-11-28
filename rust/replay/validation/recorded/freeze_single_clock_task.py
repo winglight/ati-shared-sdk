@@ -27,6 +27,7 @@ def packet_for(fixture, workflow, bars, mode):
     start = datetime.fromtimestamp(manifest["scoreStart"], UTC).isoformat()
     end = bars[-1]["timestamp"].isoformat()
     run_id = f"local-orb-{mode}"
+    timeframe = bars[0]["timeframe"]
     execution = {
         "defaultQuantity": 1,
         "initialCash": 100000,
@@ -38,12 +39,12 @@ def packet_for(fixture, workflow, bars, mode):
     }
     request = {
         "workflowId": workflow["workflowId"], "workflowSnapshot": workflow,
-        "symbols": ["MNQ"], "timeframe": "5m", "timeframes": ["5m"],
+        "symbols": ["MNQ"], "timeframe": timeframe, "timeframes": [timeframe],
         "startTime": start, "endTime": end, "execution": execution,
     }
     summary = {
         "runId": run_id, "workflowId": workflow["workflowId"], "strategyName": workflow["name"],
-        "timeframe": "5m", "timeframes": ["5m"], "status": "running", "progress": 0,
+        "timeframe": timeframe, "timeframes": [timeframe], "status": "running", "progress": 0,
         "createdAt": start, "updatedAt": start,
     }
     if mode == "backtest":

@@ -63,6 +63,7 @@ impl Position {
         account::PositionObservation {
             side: self.side,
             entry_price: self.entry_price,
+            quantity: 1.0,
             source_key: &self.account_key,
         }
     }

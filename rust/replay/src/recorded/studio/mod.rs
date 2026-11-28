@@ -30,7 +30,6 @@ use crate::{
 };
 
 const SYMBOL: &str = "MNQ";
-const FEE: &str = "fee_profile.ibkr_default.v2";
 const PRICE_VERSION: &str = "historical-execution-prices.v2";
 
 pub(super) struct DayEquity {
@@ -104,7 +103,7 @@ struct Trade<'a> {
 
 impl Trade<'_> {
     fn position(&self) -> Value {
-        json!({"sourceSignalKey":self.source.key,"side":self.fill.side.position(),"quantity":1.0,
+        json!({"sourceSignalKey":self.source.key,"side":self.fill.side.position(),"quantity":self.row["quantity"],
                "entryPrice":self.fill.price,"pointValue":POINT_VALUE})
     }
 }
@@ -118,6 +117,7 @@ fn utc_z(epoch: i64) -> String {
 pub(super) struct TradeExecution<'a> {
     pub(super) index: usize,
     pub(super) side: Side,
+    pub(super) quantity: f64,
     pub(super) entry_time: i64,
     pub(super) exit_time: i64,
     pub(super) entry_price: f64,
@@ -153,7 +153,7 @@ pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
     }
     json!({
         "tradeId": format!("trade_{:04}", trade.index + 1), "symbol": SYMBOL, "side": trade.side.position(),
-        "quantity": 1.0, "entryTime": utc_z(trade.entry_time), "entryPrice": trade.entry_price,
+        "quantity": trade.quantity, "entryTime": utc_z(trade.entry_time), "entryPrice": trade.entry_price,
         "exitTime": utc_z(trade.exit_time), "exitPrice": trade.exit_price,
         "pnl": trade.net, "exitReason": trade.reason, "holdingSeconds": (trade.exit_time - trade.entry_time) as f64,
         "mae": trade.mae, "mfe": trade.mfe, "eeRuleId": trade.rule, "riskTrigger": null,
@@ -161,7 +161,7 @@ pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
             "schemaVersion": "initial-stop-risk.v1", "basis": "CLOSED_LOT_QUANTITY",
             "state": if trade.initial_risk.is_some() { "OBSERVED" } else { "UNKNOWN" },
             "initialStopPrice": trade.initial_stop, "initialRiskPoints": trade.initial_risk,
-            "initialRiskAmount": trade.initial_risk.map(|points| points * POINT_VALUE),
+            "initialRiskAmount": trade.initial_risk.map(|points| points * trade.quantity * POINT_VALUE),
         },
         "pointValue": POINT_VALUE, "grossPnl": trade.gross, "commission": trade.fee,
         "slippageEvidence": slippage, "orderRunnerPlan": null,
@@ -257,6 +257,7 @@ fn trades<'a>(
         let rule = exit.protection.as_ref().map(|_| exit.reason);
         let mut row = trade_row(TradeExecution {
             index, side: fill.side, entry_time: fill.time, exit_time: exit.time,
+            quantity: input.spec.quantity,
             entry_price: fill.price, exit_price: exit.price, raw_entry: fill.raw_price, raw_exit: exit.raw_price,
             slippage_ticks: input.spec.slippage_ticks, net: exit.net, gross: exit.gross, fee: exit.fee,
             mae: exit.mae, mfe: exit.mfe, reason: exit.reason, rule,

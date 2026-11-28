@@ -16,7 +16,7 @@ use super::{Execution, decision::Signal};
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
-    ledger::{Entry, Exit, FEE_PER_SIDE, Protection, ReportExecution, on_grid, stop_fill},
+    ledger::{Entry, Exit, Protection, ReportExecution, on_grid, stop_fill},
     studio::{DayEquity, Source, TradeExecution, observed_data_days, trade_row},
 };
 
@@ -53,6 +53,7 @@ struct ExitRules {
     holding_rule: String,
     holding_bars: u64,
     holding_seconds: i64,
+    task_holding: Option<(u64, String)>,
     reverse_rule: String,
 }
 
@@ -190,6 +191,7 @@ struct EntryOrder {
     source_time: i64,
     source_key: String,
     id: String,
+    side: Side,
 }
 
 struct SourceSignal<'a> {
@@ -221,7 +223,15 @@ impl<'a> SourceSignal<'a> {
         Ok(Self { row, key, action: signal.action, symbol: signal.symbol })
     }
 
-    fn order(mut self, source_time: i64, index: usize, simulation: bool) -> EntryOrder {
+    fn entry_side(&self) -> Option<Side> {
+        match self.action {
+            "BUY" => Some(Side::Long),
+            "SELL" => Some(Side::Short),
+            _ => None,
+        }
+    }
+
+    fn order(mut self, source_time: i64, index: usize, simulation: bool, side: Side) -> EntryOrder {
         if simulation {
             self.row["sourceSignalKey"] = json!(self.key);
             self.row["barIndex"] = json!(index);
@@ -231,7 +241,7 @@ impl<'a> SourceSignal<'a> {
             "timestamp": utc_clock(source_time).replace("+00:00", "Z"),
         });
         let digest = format!("{:x}", Sha256::digest(payload.to_string()));
-        EntryOrder { source_time, source_key: self.key, id: format!("pending-entry-{}", &digest[..16]) }
+        EntryOrder { source_time, source_key: self.key, id: format!("pending-entry-{}", &digest[..16]), side }
     }
 }
 
@@ -274,6 +284,8 @@ struct Lot {
     entry: i64,
     entry_raw: f64,
     entry_price: f64,
+    quantity: f64,
+    side: Side,
     initial_stop: Option<f64>,
     initial_risk: Option<f64>,
     stop: Option<f64>,
@@ -287,7 +299,15 @@ struct Lot {
 
 impl Lot {
     fn observation(&self) -> PositionObservation<'_> {
-        PositionObservation { side: Side::Long, entry_price: self.entry_price, source_key: &self.order.source_key }
+        PositionObservation { side: self.side, entry_price: self.entry_price, quantity: self.quantity, source_key: &self.order.source_key }
+    }
+
+    fn mark(&self, cash: f64, price: f64) -> f64 {
+        cash + (price - self.entry_price) * self.quantity * self.side.direction() * POINT_VALUE
+    }
+
+    fn adverse_price(&self, bar: Bar) -> f64 {
+        if self.side == Side::Long { bar.low } else { bar.high }
     }
 }
 
@@ -348,12 +368,22 @@ impl<'a> Ledger<'a> {
         let (atr_rule, period, multiplier) = atr_rule.ok_or_else(|| invalid("missing single-clock ATR stop"))?;
         let (holding_rule, holding_bars, holding_seconds) = holding_rule.ok_or_else(|| invalid("missing single-clock time stop"))?;
         let reverse_rule = reverse_rule.ok_or_else(|| invalid("missing single-clock reverse signal rule"))?;
+        let task_holding = (terms.max_holding_bars > 0).then(|| {
+            let mut id = String::from("backtest.max_holding");
+            while rules.iter().any(|rule| rule["ruleId"] == id) {
+                id.push_str(".task");
+            }
+            (terms.max_holding_bars, id)
+        });
         if !(1..=10_000).contains(&period) {
             return Err(invalid("single-clock ATR period exceeds retained bar limit"));
         }
         let risk = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
         Ok(Self {
-            exit: ExitRules { multiplier, atr_rule, holding_rule, holding_bars, holding_seconds: holding_seconds.try_into()?, reverse_rule },
+            exit: ExitRules {
+                multiplier, atr_rule, holding_rule, holding_bars, holding_seconds: holding_seconds.try_into()?,
+                task_holding, reverse_rule,
+            },
             risk,
             atr: RollingTrueRange { period: period as usize, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None },
             counts: BTreeMap::new(),
@@ -379,7 +409,7 @@ impl<'a> Ledger<'a> {
         self.risk.iter().find_map(|risk| {
             let (rule, blocked) = match risk {
                 Risk::Daily { rule, maximum } => (rule, self.counts.get(&day).copied().unwrap_or(0) >= *maximum),
-                Risk::Notional { rule, maximum } => (rule, price.abs() > *maximum),
+                Risk::Notional { rule, maximum } => (rule, price.abs() * self.terms.quantity > *maximum),
                 Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
             };
             blocked.then_some(rule.as_str())
@@ -428,11 +458,12 @@ impl<'a> Ledger<'a> {
                     }
                     "max_notional" => {
                         let maximum = positive_number(params, "maxNotional")?;
+                        let notional = price.abs() * self.terms.quantity;
                         if blocked {
-                            result["reason"] = json!(format!("order notional {} exceeds max {}", risk_amount(price.abs()), risk_amount(maximum)));
+                            result["reason"] = json!(format!("order notional {} exceeds max {}", risk_amount(notional), risk_amount(maximum)));
                         }
                         ("max notional passed", json!({
-                            "quantity":1.0,"entryPrice":price,"notional":price.abs(),"maxNotional":maximum
+                            "quantity":self.terms.quantity,"entryPrice":price,"notional":notional,"maxNotional":maximum
                         }))
                     }
                     "max_open_positions" => ("max open positions passed", json!({
@@ -475,13 +506,14 @@ impl<'a> Ledger<'a> {
         let filled = self.pending_entry.is_some();
         if let Some(order) = self.pending_entry.take() {
             result.filled = true;
-            let price = bar.open + self.terms.slippage_ticks * TICK_SIZE;
+            let side = order.side;
+            let price = bar.open + side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
             let initial_risk = previous_atr.map(|atr| atr * self.exit.multiplier);
-            let stop = initial_risk.map(|risk| on_grid(price - risk, false));
-            result.events.push(json!(["FILL", bar.start, price, 1, order.id, order.source_key]));
+            let stop = initial_risk.map(|risk| on_grid(price - side.direction() * risk, side == Side::Short));
+            result.events.push(json!(["FILL", bar.start, price, self.terms.quantity, order.id, order.source_key]));
             result.events.push(json!(["ORDER_TERMINAL", bar.start, "FILLED", true, "entry_price_touched", order.id, order.source_key]));
             self.lot = Some(Lot {
-                entry: bar.start, entry_raw: bar.open, entry_price: price,
+                entry: bar.start, entry_raw: bar.open, entry_price: price, quantity: self.terms.quantity, side,
                 initial_stop: stop, initial_risk, stop, mae: 0.0, mfe: 0.0, bars: 0, order,
                 index: self.scored_bars, regular_hours: regular_hours(bar),
             });
@@ -495,19 +527,24 @@ impl<'a> Ledger<'a> {
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
         }
-        let protection = self.lot.as_ref().and_then(|lot| lot.stop)
-            .and_then(|stop| stop_fill(bar, Side::Long, stop));
+        let entries = sources.iter().filter(|source| source.entry_side().is_some()).count();
+        if entries > 1 || (entries == 1 && self.lot.is_some()) {
+            return Err(invalid("single-clock lifecycle does not support competing or overlapping entry signals"));
+        }
+        let protection = self.lot.as_ref().and_then(|lot| {
+            lot.stop.and_then(|stop| stop_fill(bar, lot.side, stop))
+        });
         let clock = self.account.as_ref().map(|_| Clock::new(bar));
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
             let equity = self.lot.as_ref().map_or(self.cash, |lot| {
-                let price = protection.as_ref().map_or(bar.low, |fill| fill.raw_price);
-                self.cash + (price - lot.entry_price) * POINT_VALUE
+                let price = protection.as_ref().map_or(lot.adverse_price(bar), |fill| fill.raw_price);
+                lot.mark(self.cash, price)
             });
-            let referenced = sources.iter().any(|source| source.action == "BUY");
-            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled, referenced)?;
+            account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, filled, entries > 0)?;
         }
         if let Some(lot) = self.lot.as_mut() {
-            let movement = bar.close - lot.entry_price;
+            let direction = lot.side.direction();
+            let movement = (bar.close - lot.entry_price) * direction;
             lot.mae = lot.mae.max(-movement);
             lot.mfe = lot.mfe.max(movement);
             if let Some(fill) = protection {
@@ -515,21 +552,24 @@ impl<'a> Ledger<'a> {
             } else {
                 lot.bars += 1;
                 let risk = self.atr.value.map(|atr| self.exit.multiplier * atr);
-                let stop = risk.map(|points| on_grid(lot.entry_price - points, false));
+                let stop = risk.map(|points| on_grid(lot.entry_price - direction * points, lot.side == Side::Short));
                 if lot.initial_risk.is_none() {
                     lot.initial_risk = risk;
                     lot.initial_stop = stop;
                 }
-                let (action, rule) = if stop.is_some_and(|stop| bar.close <= stop) {
+                let (action, rule) = if stop.is_some_and(|stop| (bar.close - stop) * direction <= 0.0) {
                     self.pending_exit = Some(("atr_hard_stop_crossed", self.exit.atr_rule.clone()));
                     ("EXIT_POSITION", Some(self.exit.atr_rule.as_str()))
                 } else if lot.bars >= self.exit.holding_bars || bar.end - lot.entry >= self.exit.holding_seconds {
                     self.pending_exit = Some(("time_stop_max_holding", self.exit.holding_rule.clone()));
                     ("EXIT_POSITION", Some(self.exit.holding_rule.as_str()))
-                } else if sources.iter().any(|signal| signal.action == "EXIT_LONG") {
+                } else if let Some((_, rule)) = self.exit.task_holding.as_ref().filter(|(bars, _)| lot.bars >= *bars) {
+                    self.pending_exit = Some(("time_stop_max_holding", rule.clone()));
+                    ("EXIT_POSITION", Some(rule.as_str()))
+                } else if sources.iter().any(|signal| signal.action == if lot.side == Side::Long { "EXIT_LONG" } else { "EXIT_SHORT" }) {
                     self.pending_exit = Some(("reverse_signal", self.exit.reverse_rule.clone()));
                     ("EXIT_POSITION", Some(self.exit.reverse_rule.as_str()))
-                } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| stop > &current)) {
+                } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| (stop - current) * direction > 0.0)) {
                     let action = if lot.stop.is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
                     lot.stop = Some(stop);
                     (action, Some(self.exit.atr_rule.as_str()))
@@ -539,7 +579,7 @@ impl<'a> Ledger<'a> {
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
             }
         }
-        if let Some(entry) = sources.into_iter().find(|signal| signal.action == "BUY") {
+        if let Some((entry, side)) = sources.into_iter().find_map(|source| source.entry_side().map(|side| (source, side))) {
             result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), false, self.pending_exit.is_some(), true, entry.key]));
             if self.lot.is_none() && self.pending_exit.is_none() {
                 let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
@@ -563,7 +603,7 @@ impl<'a> Ledger<'a> {
                     }
                     None => {
                         let source_row = self.execution.is_some().then(|| entry.row.clone());
-                        let order = entry.order(bar.start, self.scored_bars, self.run_id.is_none());
+                        let order = entry.order(bar.start, self.scored_bars, self.run_id.is_none(), side);
                         if let Some(signal) = source_row {
                             result.sources.push(Source {
                                 key: order.source_key.clone(), signal, index: self.scored_bars,
@@ -571,6 +611,7 @@ impl<'a> Ledger<'a> {
                             });
                         }
                         result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
+                        // The signal intent is submitted with one unit; task sizing applies at the fill.
                         result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
                         self.pending_entry = Some(order);
                         if let Some(account) = &mut self.account {
@@ -581,13 +622,13 @@ impl<'a> Ledger<'a> {
             }
         }
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
-            let equity = self.lot.as_ref().map_or(self.cash, |lot| self.cash + (bar.low - lot.entry_price) * POINT_VALUE);
+            let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, lot.adverse_price(bar)));
             account.observe(clock, self.lot.as_ref().map(Lot::observation), self.cash, equity, false, false)?;
         }
         if last && self.lot.is_some() {
             self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
         }
-        let equity = self.lot.as_ref().map_or(self.cash, |lot| self.cash + (bar.close - lot.entry_price) * POINT_VALUE);
+        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close));
         let day = self.days.entry(market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;
@@ -610,15 +651,15 @@ impl<'a> Ledger<'a> {
         if time <= lot.entry {
             return Err(invalid("single-clock settlement must follow entry"));
         }
-        let price = raw - self.terms.slippage_ticks * TICK_SIZE;
-        let gross = (price - lot.entry_price) * POINT_VALUE;
-        let fee = FEE_PER_SIDE * 2.0;
+        let price = raw - lot.side.direction() * self.terms.slippage_ticks.ceil() * TICK_SIZE;
+        let gross = (price - lot.entry_price) * lot.quantity * lot.side.direction() * POINT_VALUE;
+        let fee = self.terms.round_trip_fee;
         let net = gross - fee;
         self.cash += net;
         if let Some(execution) = &mut self.execution {
             execution.entries.push(Entry {
                 time: lot.entry, source: lot.order.source_time, index: lot.index, raw_price: lot.entry_raw,
-                price: lot.entry_price, side: Side::Long, initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
+                price: lot.entry_price, side: lot.side, initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
             });
             execution.exits.push(Exit {
                 time, local_day: market_day(bar), entry_time: lot.entry, raw_price: raw, price,
@@ -631,7 +672,8 @@ impl<'a> Ledger<'a> {
         }
         let kind = if reason == "flatten_at_end" { "EXIT" } else { "EE" };
         let mut trade = trade_row(TradeExecution {
-            index: self.closed_trades, side: Side::Long, entry_time: lot.entry, exit_time: time,
+            index: self.closed_trades, side: lot.side, entry_time: lot.entry, exit_time: time,
+            quantity: lot.quantity,
             entry_price: lot.entry_price, exit_price: price, raw_entry: lot.entry_raw, raw_exit: raw,
             slippage_ticks: self.terms.slippage_ticks, net, gross, fee, mae: lot.mae, mfe: lot.mfe, reason, rule,
             initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,
@@ -640,7 +682,7 @@ impl<'a> Ledger<'a> {
         if self.run_id.is_none() {
             trade["holdingBars"] = json!(lot.bars);
             trade["entryOrder"] = json!({
-                "quantity": 1.0, "filledEntryQuantity": 1.0, "timestamp": utc_clock(lot.order.source_time),
+                "quantity": lot.quantity, "filledEntryQuantity": lot.quantity, "timestamp": utc_clock(lot.order.source_time),
                 "sourceSignalKey": lot.order.source_key, "nativeOrderId": lot.order.id,
             });
             trade["experimentId"] = json!("baseline");

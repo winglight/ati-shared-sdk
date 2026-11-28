@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    FEE, PRICE_VERSION, ReportInput, ReportReplay, SYMBOL, Trade, decorate,
+    PRICE_VERSION, ReportInput, ReportReplay, SYMBOL, Trade, decorate,
     metrics::{DAY_BASIS, DAY_VERSION, Data, MARKET_ZONE, mean, moments},
     trace, utc_clock,
 };
@@ -100,7 +100,7 @@ pub(super) fn build(
         "totalReturn":total_pnl/input.spec.initial_cash,"annualizedReturn":data.annualized,"calmarRatio":calmar,"sharpeRatio":adjusted(dev),"sortinoRatio":adjusted(downside_dev),
         "totalPnl":total_pnl,"commissionToPnlRatio":if total_pnl.abs()>1e-9 {data.fees/total_pnl.abs()} else {0.0},
         "maxDrawdown":native.max_drawdown,"maxDrawdownPct":native.max_drawdown_pct,"commission":data.fees,
-        "commissionModel":request["execution"]["commissionModel"],"feeProfileId":FEE,"slippage":input.spec.slippage_ticks});
+        "commissionModel":request["execution"]["commissionModel"],"feeProfileId":request["execution"]["feeProfileId"],"slippage":input.spec.slippage_ticks});
     let mut unavailable = serde_json::Map::new();
     if let Some(reason) = data.annualized_reason {
         unavailable.insert("annualizedReturn".into(), json!(reason));
@@ -120,15 +120,18 @@ pub(super) fn build(
     }
 
     let count = trades.len();
-    let risk: Vec<_> = trades
-        .iter()
-        .filter_map(|trade| trade.row["initialStopRisk"]["initialRiskPoints"].as_f64())
-        .collect();
+    let risk: Vec<_> = trades.iter().filter_map(|trade| {
+        let risk = &trade.row["initialStopRisk"];
+        risk["initialRiskPoints"].as_f64().filter(|points| *points > 0.0)
+            .zip(risk["initialRiskAmount"].as_f64().filter(|amount| *amount > 0.0))
+    }).collect();
     let observed = risk.len();
-    let total_risk: f64 = risk.iter().sum();
+    let quantity = input.spec.quantity;
+    let weighted_risk: f64 = risk.iter().map(|&(points, _)| points * quantity).sum();
+    let total_amount: f64 = risk.iter().map(|&(_, amount)| amount).sum();
     let risk_summary = json!({"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":if observed == 0 {"UNKNOWN"} else if observed == count {"COMPLETE"} else {"PARTIAL"},
-        "closedLots":count,"observedLots":observed,"unknownLots":count-observed,"meanInitialRiskPoints":(observed>0).then(||mean(total_risk,observed)),
-        "meanInitialRiskAmount":(observed>0).then(||mean(total_risk*POINT_VALUE,observed)),"maxInitialRiskAmount":risk.into_iter().reduce(f64::max).map(|x|x*POINT_VALUE),
+        "closedLots":count,"observedLots":observed,"unknownLots":count-observed,"meanInitialRiskPoints":(observed>0).then(||weighted_risk/(quantity * observed as f64)),
+        "meanInitialRiskAmount":(observed>0).then(||mean(total_amount,observed)),"maxInitialRiskAmount":risk.into_iter().map(|(_, amount)|amount).reduce(f64::max),
         "interpretation":"DESCRIPTIVE_NOT_PAIRED_ENTRIES_OR_PORTFOLIO_RISK","includesGapSlippageAndFees":false});
     let profit: f64 = data.wins.iter().sum();
     let loss: f64 = data.losses.iter().sum();
@@ -190,7 +193,7 @@ pub(super) fn build(
                 closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
             });
             buy_and_hold.push(Point { time: utc_clock(bar.start),
-                value: input.spec.initial_cash + (bar.close - initial.close) * POINT_VALUE });
+                value: input.spec.initial_cash + (bar.close - initial.close) * quantity * POINT_VALUE });
         }
         for trade in trades {
             let closes = if display.virtual_windows {
@@ -230,7 +233,7 @@ pub(super) fn build(
         "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":metadata["eeVariantId"],"triggerCounts":data.trigger_counts,
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
         "request":request,"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
-        "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":FEE},
+        "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":request["execution"]["feeProfileId"]},
         "propFirmEvaluation":null,"propFirmMonteCarlo":null,"dataDayEquityContract":data.day_contract});
     let Value::Object(fields) = fields else { unreachable!("backtest report fields") };
     Ok(Report {

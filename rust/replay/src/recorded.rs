@@ -95,6 +95,8 @@ struct ReportSpec {
     run_id: String,
     initial_cash: f64,
     slippage_ticks: f64,
+    quantity: f64,
+    round_trip_fee: f64,
     request: Option<Value>,
     request_identity: Option<Value>,
     backtest_metadata: Option<Value>,
@@ -534,6 +536,7 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
         output,
         ReportSpec {
             start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
+            quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0,
             request: None, request_identity: None, backtest_metadata: None, record_account: true,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{
-    FEE, ReportInput, ReportReplay, Source, Trade,
+    ReportInput, ReportReplay, Source, Trade,
     audit::Audit,
     decorate,
     metrics::{Data, mean, round, trade_metrics},
@@ -410,7 +410,7 @@ pub(super) fn build(
         "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
           "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
-          "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":FEE},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
+          "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":execution["feeProfileId"]},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
         "signalDiagnostics":{"status":"completed","summary":summary,"metrics":signal,
           "baseline":{"experimentId":"baseline","label":if input.spec.request.is_some() {"Current configuration baseline"} else {"Baseline"},"kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
           "candidateComparisons":[],"suggestedNextSweep":suggested_next_sweep(input),
@@ -421,8 +421,8 @@ pub(super) fn build(
         "recommendations":recommendations,"runtimeParityShadow":null,"executionLedgerEvidence":{"schemaVersion":"simulation-execution-ledger.v2", "status":if passed || !has_fills {"PASS"} else {"FAIL"},
             "checks":ledger_checks,"missing":[],"reasons":if passed || !has_fills {json!([])} else {json!(["native_ledger_conservation_or_economics_mismatch"])},"emptyExecution":!has_fills,
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
-        "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":FEE,"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
-        "fillDiagnostics":{"fillProfileId":null,"fillModel":"next_bar_open","minFillQuantity":has_fills.then_some(1.0),"maxFillQuantity":has_fills.then_some(1.0),
+        "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
+        "fillDiagnostics":{"fillProfileId":null,"fillModel":"next_bar_open","minFillQuantity":has_fills.then_some(input.spec.quantity),"maxFillQuantity":has_fills.then_some(input.spec.quantity),
              "closedPositions":n,"orderCount":audit.checked,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":0,"partialExitCount":0,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),

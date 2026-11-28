@@ -20,6 +20,7 @@ from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalB
 HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v2"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
+_SINGLE_FRAME_HEADERS = {f"READY {frame}\n".encode(): (frame, width) for frame, width in _FRAMES}
 _LENGTH = Struct("<I")
 _BAR = Struct("<qi5dB")
 _MAX_BATCH = 8192
@@ -85,7 +86,10 @@ def _encode_plan(
         "chart": chart,
         "backtestMetadata": backtest_metadata,
     }
-    if request.get("timeframe") == "5m" and (kind == "simulation" or (request.get("risk") or {}).get("enabled") is True):
+    timeframe = request.get("timeframe")
+    if request.get("timeframes") == [timeframe] and timeframe in dict(_FRAMES) and (
+        kind == "simulation" or (request.get("risk") or {}).get("enabled") is True
+    ):
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
 
         payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
@@ -157,10 +161,11 @@ async def run_historical_studio(
         process.stdin.write(plan)
         await process.stdin.drain()
         header = await process.stdout.readline()
+        single_frame = _SINGLE_FRAME_HEADERS.get(header)
         if header == b"READY\n" and request.get("timeframe") == "1m":
             frames = _FRAMES
-        elif header == b"READY 5m\n" and request.get("timeframe") == "5m":
-            frames = (("5m", 300),)
+        elif single_frame is not None and request.get("timeframe") == single_frame[0]:
+            frames = (single_frame,)
         elif not header:
             await process.wait()
             raise _failure(await stderr)
@@ -193,7 +198,7 @@ async def run_historical_studio(
                             previous_hour = hour
                         seconds = (close_epoch + offset) % 86_400
                         flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
-                        if header == b"READY 5m\n":
+                        if single_frame is not None:
                             flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
                         _BAR.pack_into(
                             packet, _LENGTH.size + index * _BAR.size, label, seconds,

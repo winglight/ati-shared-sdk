@@ -80,6 +80,7 @@ struct Held<'a> {
 pub(super) struct PositionObservation<'a> {
     pub(super) side: Side,
     pub(super) entry_price: f64,
+    pub(super) quantity: f64,
     pub(super) source_key: &'a str,
 }
 
@@ -228,7 +229,7 @@ impl Account {
             position: position.zip(source).map(|(lot, key)| Held {
                 entry_price: lot.entry_price,
                 point_value: POINT_VALUE,
-                quantity: 1.0,
+                quantity: lot.quantity,
                 side: lot.side.position(),
                 source_signal_key: key,
             }),

@@ -37,6 +37,7 @@ fn pending(
     key: &str,
     state: &str,
     submission: Option<usize>,
+    quantity: f64,
 ) -> Value {
     event(
         sequence,
@@ -44,7 +45,7 @@ fn pending(
         "pending_entry",
         at,
         json!({"sourceSignalKey":key,"state":state,
-        "pendingKind":"entry","quantity":1.0,"submissionSequence":submission}),
+        "pendingKind":"entry","quantity":quantity,"submissionSequence":submission}),
     )
 }
 
@@ -248,6 +249,7 @@ impl Audit {
                         key,
                         "SUBMITTED",
                         None,
+                        1.0,
                     ));
                     checked += 1;
                 }
@@ -293,7 +295,8 @@ impl Audit {
                         owner == key
                             && active.is_none()
                             && lot.fill.time > lot.fill.source
-                            && lot.fill.price > 0.0,
+                            && lot.fill.price > 0.0
+                            && lot.row["quantity"] == input.spec.quantity,
                         "invalid fill identity",
                     )?;
                     let proof = proofs
@@ -311,6 +314,7 @@ impl Audit {
                         key,
                         "FILLED",
                         Some(submission),
+                        input.spec.quantity,
                     ));
                     sequence += 1;
                     let identity = proof["sourceIdentity"].clone();
@@ -321,7 +325,7 @@ impl Audit {
                         "fill",
                         "entry_fill",
                         at.replace('T', " "),
-                        json!({"sourceSignalKey":key,"quantity":1.0,
+                        json!({"sourceSignalKey":key,"quantity":input.spec.quantity,
                         "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":"UTC"}),
                     ));
                     active = Some(lot);
@@ -340,17 +344,11 @@ impl Audit {
                         "settlement failed causal identity or chronology",
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
-                    let gross = price_delta
-                        * 2.0
-                        * if lot.fill.side.action() == "BUY" {
-                            1.0
-                        } else {
-                            -1.0
-                        };
+                    let gross = price_delta * input.spec.quantity * lot.fill.side.direction() * crate::plan::POINT_VALUE;
                     require(
                         lot.exit.price > 0.0
                             && lot.exit.gross == gross
-                            && lot.exit.fee == 1.22
+                            && lot.exit.fee == input.spec.round_trip_fee
                             && lot.exit.net == gross - lot.exit.fee,
                         "settlement economics do not reconcile",
                     )?;
@@ -361,7 +359,7 @@ impl Audit {
                     )?;
                     sequence += 1;
                     journal.push(event(sequence,"settlement","realized_settlement",lot.row["exitTime"].as_str().expect("native exit clock").to_owned(),
-                        json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":1.0,"balance":cash,"position":lot.position()})));
+                        json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":input.spec.quantity,"balance":cash,"position":lot.position()})));
                 }
             }
         }

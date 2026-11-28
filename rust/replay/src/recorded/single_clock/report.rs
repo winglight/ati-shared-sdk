@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid, json_line, plan::Task};
 
 use super::{
-    Execution, Manifest, SignalTraceTask, lifecycle::Events,
+    Execution, Manifest, SignalTraceTask, lifecycle::Events, timeframe_width,
     super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
@@ -31,6 +31,8 @@ pub(in crate::recorded) struct Plan {
     pub(super) risk_spec: Option<Value>,
     chart: Option<Chart>,
     #[serde(skip)]
+    pub(in crate::recorded) width: i64,
+    #[serde(skip)]
     backtest_metadata: Option<Value>,
     #[serde(skip)]
     pub(in crate::recorded) execution: Execution,
@@ -42,6 +44,30 @@ pub(in crate::recorded) struct Chart {
     pub(in crate::recorded) points: usize,
     pub(in crate::recorded) window_ends: Vec<i64>,
     pub(in crate::recorded) estimated_bars: usize,
+}
+
+fn mnq_commission(execution: &Value, quantity: f64) -> Result<f64> {
+    if !execution["commissionPerContract"].is_null() {
+        let rate = execution["commissionPerContract"].as_f64().filter(|value| value.is_finite())
+            .ok_or_else(|| invalid("RUST_STUDIO_COMMISSION_INVALID"))?;
+        return Ok(quantity * rate.max(0.0));
+    }
+    if let Some(profile) = execution["feeProfileId"].as_str().filter(|profile| !profile.is_empty()) {
+        let cents = match profile {
+            "fee_profile.ibkr_default.v1" => 62.0,
+            "fee_profile.ibkr_default.v2" => 61.0,
+            _ => return Err(invalid("RUST_STUDIO_FEE_PROFILE_UNSUPPORTED")),
+        };
+        return Ok(quantity * cents / 100.0);
+    }
+    let model = execution["commissionModel"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+    let rate = match model.as_str() {
+        "" | "none" | "zero" | "no_commission" => 0.0,
+        "ibkr" | "ibkr_default" | "interactive_brokers" => 0.62,
+        _ => model.strip_prefix("fixed:").and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite()).ok_or_else(|| invalid("RUST_STUDIO_COMMISSION_MODEL_UNSUPPORTED"))?,
+    };
+    Ok(quantity * rate.max(0.0))
 }
 
 impl Plan {
@@ -56,7 +82,7 @@ impl Plan {
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
-            request, request_identity, risk_spec, chart, backtest_metadata, execution: Execution::default(),
+            request, request_identity, risk_spec, chart, backtest_metadata, width: 0, execution: Execution::default(),
         }.validate(true)
     }
 
@@ -64,22 +90,48 @@ impl Plan {
         let plan = &self;
         let task = plan.task()?;
         let request = &plan.request;
+        let timeframe = request["timeframe"].as_str().ok_or_else(|| invalid("missing Studio timeframe"))?;
+        let width = timeframe_width(timeframe).ok_or_else(|| invalid("unsupported single-clock Studio timeframe"))?;
         let simulation = matches!(task, Task::Simulation);
         let execution = &request["execution"];
         let fill = &execution["fillModel"];
         let analyses = &request["postRunAnalyses"];
+        let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
             .filter(|cash| cash.is_finite() && *cash > 0.0).ok_or_else(|| invalid("RUST_STUDIO_CASH_INVALID"))?;
         let slippage = &execution["slippageModel"];
-        let slippage_ticks = slippage["ticks"].as_f64().filter(|ticks| matches!(*ticks, 0.0 | 1.0 | 2.0))
+        let slippage_ticks = slippage["ticks"].as_f64().filter(|ticks| ticks.is_finite() && *ticks >= 0.0)
             .filter(|_| slippage["type"] == "fixed_ticks" && slippage["tickSize"] == 0.25)
             .ok_or_else(|| invalid("RUST_STUDIO_SLIPPAGE_UNSUPPORTED"))?;
+        let quantity = execution["defaultQuantity"].as_f64()
+            .filter(|value| *value > 0.0 && value.is_finite() && value.fract() == 0.0)
+            .ok_or_else(|| invalid("RUST_STUDIO_FUTURES_QUANTITY_INVALID"))?;
+        let multiplier = if simulation {
+            execution["commissionMultiplier"].as_f64().filter(|value| (1.0..=10.0).contains(value))
+                .ok_or_else(|| invalid("RUST_STUDIO_COMMISSION_MULTIPLIER_INVALID"))?
+        } else {
+            1.0
+        };
+        let commission = mnq_commission(execution, quantity)?;
+        let round_trip_fee = (commission * multiplier) * 2.0;
+        if !round_trip_fee.is_finite() {
+            return Err(invalid("RUST_STUDIO_COMMISSION_INVALID"));
+        }
+        let max_holding_bars = if execution["maxHoldingBars"].is_null() {
+            0
+        } else {
+            execution["maxHoldingBars"].as_u64().ok_or_else(|| invalid("RUST_STUDIO_MAX_HOLDING_BARS_INVALID"))?
+        };
+        if !(simulation && exit_engine.is_null())
+            && (exit_engine["source"] != "spec" || exit_engine["evaluationFrequency"] != "on_bar_close"
+                || ["overrideId", "scenarioType", "scenarioParams", "compiledSpec"].iter()
+                    .any(|&key| !exit_engine[key].is_null()))
+        {
+            return Err(invalid("RUST_STUDIO_EXIT_ENGINE_OVERRIDE_UNSUPPORTED"));
+        }
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
-            || request["symbols"] != json!(["MNQ"]) || request["timeframe"] != "5m"
-            || request["timeframes"] != json!(["5m"]) || execution["defaultQuantity"] != 1.0
+            || request["symbols"] != json!(["MNQ"]) || request["timeframes"] != json!([timeframe])
             || execution["flattenAtEnd"] != true
-            || execution["feeProfileId"] != "fee_profile.ibkr_default.v2"
-            || execution["commissionModel"] != "ibkr"
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw")
             || request["taskTemplateId"] != "run_template.default"
@@ -92,10 +144,9 @@ impl Plan {
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
                 "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
-                "slippageTicks" | "commissionMultiplier"
+                "slippageTicks" | "commissionMultiplier" | "commissionPerContract"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
-            || execution["maxHoldingBars"].as_i64().is_some_and(|value| value != 0)
         {
             return Err(invalid("unsupported single-clock Studio request"));
         }
@@ -110,8 +161,6 @@ impl Plan {
                 || request["template"]["parameterSweep"]["enabled"] == true
                 || request["candidateLedgerCapture"]["enabled"] == true
                 || request["optimizationObjective"] != "balanced_activity"
-                || execution["slippageTicks"] != json!([0.0, 1.0, 2.0])
-                || execution["commissionMultiplier"] != 1.0
                 || analyses["monteCarloStress"]["enabled"] != false
                 || !request["accountRiskSpec"].is_null()
             {
@@ -123,23 +172,28 @@ impl Plan {
                 (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
             || plan.risk_spec.as_ref().is_some_and(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
             || (prepared && plan.risk_enabled() != plan.risk_spec.is_some())
-            || analyses["monteCarlo"]["enabled"] != false
-            || request["exitEngine"]["source"] != "spec"
-            || request["exitEngine"]["evaluationFrequency"] != "on_bar_close"
-            || ["overrideId", "scenarioType", "scenarioParams", "compiledSpec"].iter()
-                .any(|&key| !request["exitEngine"][key].is_null())
             || request["parameters"]["nodeOverrides"] != json!({})
             || request["parameters"]["workflowVariables"] != json!({})
             || request["parameters"]["strategyInputs"] != json!({})
         {
             return Err(invalid("unsupported single-clock Studio backtest configuration"));
         }
-        self.execution = Execution { initial_cash, slippage_ticks };
+        // Simulation's implicit workflow exit engine has no task-local holding rule.
+        let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
+        self.width = width;
+        self.execution = Execution { initial_cash, slippage_ticks, quantity, round_trip_fee, max_holding_bars };
         Ok(self)
     }
 
     pub(in crate::recorded) fn task(&self) -> Result<Task> {
         Task::parse(&self.kind)
+    }
+
+    pub(in crate::recorded) fn check_timeframe(&self, input: &str) -> Result<()> {
+        if self.request["timeframe"] != input {
+            return Err(invalid("single-clock Studio request timeframe differs from the workflow source"));
+        }
+        Ok(())
     }
 
     pub(in crate::recorded) fn risk_enabled(&self) -> bool {
@@ -224,7 +278,7 @@ impl<'a> Capture<'a> {
                     _ => exits += 1,
                 }
             }
-            self.trace.event(&self.plan.run_id, bar.end, &row)?;
+            self.trace.event(&self.plan.run_id, bar.end, &row, self.plan.execution.quantity)?;
             if let Some(stream) = &mut self.stream {
                 json_line(stream, row)?;
             }
@@ -273,8 +327,9 @@ impl<'a> Capture<'a> {
         let (trace, source_digest) = self.trace.finish(&self.plan.run_id, execution.bars);
         Ok(ReportInput {
             spec: ReportSpec {
-                start: self.start, end: self.end, primary_bar_seconds: 300, run_id: self.plan.run_id.clone(),
+                start: self.start, end: self.end, primary_bar_seconds: self.plan.width, run_id: self.plan.run_id.clone(),
                 initial_cash: self.plan.execution.initial_cash, slippage_ticks: self.plan.execution.slippage_ticks,
+                quantity: self.plan.execution.quantity, round_trip_fee: self.plan.execution.round_trip_fee,
                 request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
                 record_account: false, manifest_digest, workflow,
@@ -302,7 +357,7 @@ struct Trace {
 }
 
 impl Trace {
-    fn event(&mut self, run_id: &str, close: i64, row: &Value) -> Result<()> {
+    fn event(&mut self, run_id: &str, close: i64, row: &Value, quantity: f64) -> Result<()> {
         let kind = row[0].as_str().ok_or_else(|| invalid("missing lifecycle event kind"))?;
         let at = utc_clock(row[1].as_i64().ok_or_else(|| invalid("missing lifecycle event clock"))?);
         let source = row.as_array().and_then(|values| values.last()).and_then(Value::as_str)
@@ -315,13 +370,13 @@ impl Trace {
             "OPPORTUNITY" => json!({"positionOpen":row[2],"pendingEntry":row[3],"pendingExit":row[4],"accountAllowed":row[5]}),
             "RISK" if row[2] == false => json!({"allowed":false,"ruleId":row[3],"decision":row[4]}),
             "RISK" => json!({"allowed":row[2]}),
-            "ORDER" => json!({"state":row[2],"quantity":1.0,"orderId":row[4]}),
-            "FILL" => json!({"price":row[2],"quantity":1.0,"orderId":row[4]}),
+            "ORDER" => json!({"state":row[2],"quantity":row[3].as_f64().ok_or_else(|| invalid("missing submitted quantity"))?,"orderId":row[4]}),
+            "FILL" => json!({"price":row[2],"quantity":quantity,"orderId":row[4]}),
             "ORDER_TERMINAL" => json!({"lifecycleState":row[2],"appliedEntry":row[3],"reason":row[4],"orderId":row[5]}),
             "EE_DECISION" => json!({"action":row[2],"ruleId":row[3]}),
             "EE" | "EXIT" => json!({
                 "reason":row[2],"ruleId":row[3],"price":row[4],"grossPnl":row[5],"commission":row[6],
-                "netPnl":row[7],"orderId":row[8],"tradeId":row[9],"quantity":1.0,
+                "netPnl":row[7],"orderId":row[8],"tradeId":row[9],"quantity":quantity,
             }),
             _ => return Err(invalid("unsupported Studio lifecycle event")),
         };

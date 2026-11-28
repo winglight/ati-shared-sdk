@@ -38,12 +38,16 @@ impl Data {
         )?;
         let mut ending = input.spec.initial_cash;
         let mut peak = input.spec.initial_cash;
+        let (mut net_sum, mut gross, mut fees) = (0.0, 0.0, 0.0);
         let mut closed_drawdown: f64 = 0.0;
         let mut exit_reasons = BTreeMap::new();
         let mut trigger_counts = BTreeMap::new();
         let mut exit_buckets = BTreeMap::<_, Bucket>::new();
         let mut sessions = [Bucket::default(), Bucket::default()];
         for trade in trades {
+            net_sum += trade.exit.net;
+            gross += trade.exit.gross;
+            fees += trade.exit.fee;
             ending += trade.exit.net;
             peak = peak.max(ending);
             closed_drawdown = closed_drawdown.max(peak - ending);
@@ -81,9 +85,9 @@ impl Data {
             closed_drawdown,
             exit_reasons,
             trigger_counts,
-            net_sum: trades.iter().map(|t| t.exit.net).sum(),
-            gross: trades.iter().map(|t| t.exit.gross).sum(),
-            fees: trades.iter().map(|t| t.exit.fee).sum(),
+            net_sum,
+            gross,
+            fees,
             wins: trades
                 .iter()
                 .map(|t| t.exit.net)

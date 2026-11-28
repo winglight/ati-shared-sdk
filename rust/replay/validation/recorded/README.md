@@ -118,9 +118,11 @@ report command. Both lanes start a new process and include report readback.
 
 Use the cloud fixture `tests/strategy_studio_service/fixtures/mnq_opening_range_state_machine.json`.
 This workflow reads the independent `5m.arrow` stream. The state machine
-uses the bar's New York label time. The local lifecycle uses one MNQ contract,
+uses the bar's New York label time. The default fixture uses one MNQ contract,
 IBKR fees, one tick of slippage and next-observed-open market orders. Both
-task modes use the manifest's scoring start.
+task modes use the manifest's scoring start. The lifecycle supports long,
+short and mixed-direction signals when entries occur on separate bars and
+there is no open position at the entry decision.
 
 Run these commands from the Rust crate with the Studio Python runtime on
 `PYTHONPATH`. Set `MODE` to `backtest` or `simulation`. Use a fresh reference
@@ -169,10 +171,13 @@ both the report and trade list. The plans cover the default task template
 and deployment-readiness baseline execution.
 
 The prepared worker also accepts this baseline through `historical-studio`.
-The binary asks for only the independent 5m series. The existing SDK reader
-streams its pinned Redis batches. To compare the reports persisted by the
-Studio worker bodies, add the Cloud `scripts` directory to `PYTHONPATH` and
-use a disposable local Redis Unix socket and a fresh output directory.
+For a single-clock workflow the binary asks for the declared 1m, 5m or
+15m series. The SDK streams that independent series from Redis using the
+prepared source's frozen warmup bounds. For the opening-range variants,
+adjust the range's completeness test and rolling window to match the
+number of labels in the chosen interval. To compare reports persisted by
+the Studio workers, add the Cloud `scripts` directory to `PYTHONPATH` and use
+a disposable local Redis Unix socket and a fresh output directory.
 
 ```sh
 python validation/recorded/check_single_clock_worker.py "$FIXTURE" "$WORKFLOW" "$RUST_BIN" "$REDIS_SOCKET" "$RESULT"
@@ -182,6 +187,7 @@ This check includes the worker's Redis reads and report readback. The worker
 host is already running. Use `benchmark_single_clock.py` for fresh-process
 timings. Both comparators require the complete business event population to
 fit within the report's trace retention limit for the chosen fixture.
+Use `--scored-bars` to select a shorter admissible window for a dense trace.
 The local worker check writes the full report once and reads it once in each
 lane. Reuse the same container resources and install timed binaries into its
 filesystem before collecting samples.
@@ -192,9 +198,20 @@ fields follow the existing row reader. Both routes use the same checksummed
 Redis references and the same Rust wire protocol. Use `--row-transport` with
 the worker check to compare the two routes on the same input.
 
-The opening-range comparison also accepts `--initial-cash`,
-`--slippage-ticks` for zero, one or two fixed ticks, and `--max-notional` to
-exercise rejected entries when strategy risk is enabled. Use `--acceptance`
-to compare historical simulation coverage flags and thresholds with Python.
+The opening-range comparison also accepts `--initial-cash`, `--quantity` for
+whole futures contracts, `--slippage-ticks` for nonnegative fixed ticks,
+`--fee-profile` for IBKR v1 or v2, `--commission-per-contract` and
+`--commission-multiplier` for the historical simulation fee multiplier.
+`--commission-model` exercises model-only IBKR, fixed-rate or no-fee tasks.
+Use `--max-holding-bars` for the task-level exit rule and
+`--simulation-workflow-exits` to select it through Simulation's explicit
+workflow exit configuration. Use `--max-notional` to exercise rejected
+entries and `--acceptance` to compare historical simulation thresholds.
 An opening-range workflow with narrowed trading windows can exercise
 verified time-window rejections and their retained account evidence.
+
+Use `--backtest-monte-carlo` to compare the existing Studio post-run
+Monte Carlo analysis using each lane's persisted run summary, curves and
+trades. The verifier runs the same analysis on both outputs with 200
+iterations. Historical simulation's inline stress analysis remains outside
+this Rust path.

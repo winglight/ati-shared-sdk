@@ -208,11 +208,17 @@ pub enum SignalTraceTask<'a> {
 pub(super) struct Execution {
     initial_cash: f64,
     slippage_ticks: f64,
+    quantity: f64,
+    round_trip_fee: f64,
+    max_holding_bars: u64,
 }
 
 impl Default for Execution {
     fn default() -> Self {
-        Self { initial_cash: 100_000.0, slippage_ticks: 1.0 }
+        Self {
+            initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0,
+            round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, max_holding_bars: 0,
+        }
     }
 }
 
@@ -228,13 +234,22 @@ pub fn run_studio(fixture: &Path, workflow: &Path, plan: &Path, output: &Path, r
 
 pub(super) struct Program<'a> {
     symbol: &'a str,
-    timeframe: &'a str,
+    pub(super) timeframe: &'a str,
     width: i64,
     features: Features,
     machines: Machines,
     names: Vec<String>,
     rules: DecisionRules,
     lifecycle: bool,
+}
+
+pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
+    match timeframe {
+        "1m" => Some(60),
+        "5m" => Some(300),
+        "15m" => Some(900),
+        _ => None,
+    }
 }
 
 pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
@@ -280,10 +295,7 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
         .ok_or_else(|| invalid("missing single-clock symbol"))?;
     let timeframe = source.get("timeframe").and_then(Value::as_str)
         .ok_or_else(|| invalid("missing single-clock timeframe"))?;
-    let width = match timeframe {
-        "1m" => 60, "5m" => 300, "15m" => 900,
-        _ => return Err(invalid("unsupported single-clock recorded timeframe")),
-    };
+    let width = timeframe_width(timeframe).ok_or_else(|| invalid("unsupported single-clock recorded timeframe"))?;
     if source.keys().any(|key| !matches!(key.as_str(), "symbol" | "timeframe" | "lookbackBars")) {
         return Err(invalid("unsupported single-clock source configuration"));
     }
@@ -291,8 +303,7 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
     let machines = Machines::compile(by_type["feature.state_machine"], &features.names)?;
     let names: Vec<_> = features.names.iter().map(String::as_str).chain(machines.export_names()).map(str::to_owned).collect();
     let rules = DecisionRules::compile(by_type["decision.signal_rule_engine"], &names, decision_alias)?;
-    let lifecycle = symbol == "MNQ" && timeframe == "5m"
-        && by_type["decision.signal_rule_engine"]["direction"] == "long_only"
+    let lifecycle = symbol == "MNQ"
         && workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
             specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
@@ -318,6 +329,7 @@ fn execute(
         .ok_or_else(|| invalid("independent recorded timeframe is missing"))?;
     let width = program.width;
     let (score_start, input_end) = report.map_or(Ok((manifest.score_start, fingerprint.end_exclusive - width)), |(plan, _, _)| {
+        plan.check_timeframe(program.timeframe)?;
         plan.window(&manifest, &workflow)
     })?;
     let bars = read(&fixture.join(format!("{}.arrow", program.timeframe)), fingerprint, width, input_end + width)?;
@@ -371,7 +383,7 @@ impl Program<'_> {
         risk_enabled: bool,
     ) -> Result<lifecycle::Ledger<'a>> {
         if !self.lifecycle {
-            return Err(invalid("single-clock lifecycle requires a long-only MNQ 5m workflow"));
+            return Err(invalid("single-clock lifecycle requires an MNQ workflow"));
         }
         let run_id = match task {
             SignalTraceTask::Backtest { run_id } => Some(run_id),

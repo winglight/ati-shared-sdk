@@ -261,7 +261,7 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
     };
     let mut defaults: Value = serde_json::from_str(defaults)?;
     let mut actual = plan.request.clone();
-    if actual["postRunAnalyses"][post]["enabled"] != false {
+    if matches!(task, Task::Simulation) && actual["postRunAnalyses"][post]["enabled"] != false {
         return Err(invalid("RUST_STUDIO_POST_RUN_ANALYSIS_UNSUPPORTED"));
     }
     for value in [&mut defaults, &mut actual] {
@@ -427,13 +427,22 @@ fn read_plan(source: &mut impl Read) -> Result<(Plan, String)> {
     Ok((plan, format!("{:x}", Sha256::digest(bytes))))
 }
 
+fn single_clock_width(request: &Value) -> Option<i64> {
+    let timeframe = request["timeframe"].as_str()?;
+    if request["timeframes"] != json!([timeframe]) {
+        return None;
+    }
+    single_clock::timeframe_width(timeframe)
+}
+
 pub fn check(mut source: impl Read) -> Result<()> {
     let (plan, _) = read_plan(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
-    if plan.request["timeframe"] == "5m" {
-        let (start, _, _, workflow, plan) = prepare_single_clock(plan)?;
+    if let Some(width) = single_clock_width(&plan.request) {
+        let (start, _, _, workflow, plan) = prepare_single_clock(plan, width)?;
         let program = single_clock::compile(&workflow)?;
+        plan.check_timeframe(program.timeframe)?;
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
     } else {
         check_request(&plan, task)?;
@@ -442,10 +451,10 @@ pub fn check(mut source: impl Read) -> Result<()> {
     Ok(())
 }
 
-fn prepare_single_clock(plan: Plan) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
+fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
     let chart = plan.chart.map(|chart| single_clock::report::Chart {
         points: chart.points, window_ends: chart.window_ends,
-        estimated_bars: chart.estimated_bars.unwrap_or_else(|| ((plan.end - plan.start + 299) / 300 + 1) as usize),
+        estimated_bars: chart.estimated_bars.unwrap_or_else(|| ((plan.end - plan.start + width - 1) / width + 1) as usize),
     });
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata,
@@ -466,13 +475,14 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
     let (plan, plan_digest) = read_plan(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
-    if plan.request["timeframe"] == "5m" {
-        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan)?;
+    if let Some(width) = single_clock_width(&plan.request) {
+        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width)?;
         let program = single_clock::compile(&workflow)?;
+        plan.check_timeframe(program.timeframe)?;
         let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only)?;
-        ready(b"READY 5m\n")?;
-        let mut bars = Bars::new(&mut source, 300, end);
+        ready(format!("READY {}\n", program.timeframe).as_bytes())?;
+        let mut bars = Bars::new(&mut source, width, end);
         bars.preserve_close_aliases = true;
         let input = program.replay_report(
             &workflow, bars, ledger, capture, &plan, start, plan_digest,
@@ -517,6 +527,7 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
         &evidence,
         ReportSpec {
             start: plan.start, end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
+            quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
             manifest_digest: plan_digest, workflow: plan.workflow,
