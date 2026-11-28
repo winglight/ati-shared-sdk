@@ -250,8 +250,9 @@ async def run_prepared_portfolio(
     *,
     plan: Mapping[str, Any],
     read_batches: Callable[[str, str], AsyncIterator[list[dict[str, Any]] | HistoricalBarColumns]],
+    on_cpu_seconds: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Run the shared-account ledger on prepared signals and named, frozen market streams."""
+    """Replay prepared workflows or signals on named, frozen market streams."""
     widths = dict(_FRAMES)
     if plan.get("schema") != PREPARED_PORTFOLIO_PLAN_VERSION:
         raise ValueError("RUST_PORTFOLIO_PLAN_VERSION_MISMATCH")
@@ -289,11 +290,16 @@ async def run_prepared_portfolio(
         raise _failure(await stderr) from error
     finally:
         process.stdin.close()
+        sampled = 0.0
         if process.returncode is None:
+            if on_cpu_seconds is not None:
+                sampled = _running_cpu_seconds(process.pid)
             with suppress(ProcessLookupError):
                 process.kill()
         await process.wait()
         await stderr
+        if on_cpu_seconds is not None:
+            on_cpu_seconds(_reported_cpu_seconds(await process.stdout.read(), sampled))
 
 
 def _reported_cpu_seconds(receipt: bytes, interrupted: float) -> float:

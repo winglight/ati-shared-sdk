@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     Bar, Fingerprint, Side, account::date, historical::{Bars, read_plan, ready},
-    read_market_series, single_clock::timeframe_width,
+    read_market_series, single_clock::{self, lifecycle::TradingWindow, timeframe_width},
 };
 use crate::{Result, invalid, json_line};
 
@@ -32,7 +32,21 @@ struct Plan {
     slippage_ticks: f64,
     #[serde(default)]
     hard_limits: HardLimits,
+    #[serde(default)]
+    entry_rules: Vec<EntryRule>,
     sources: Vec<Source>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
+enum EntryRule {
+    MaxNotional { rule_id: String, maximum: f64 },
+    TimeWindowGate { rule_id: String, windows: Vec<Value> },
+}
+
+enum CompiledRule<'a> {
+    MaxNotional { id: &'a str, maximum: f64 },
+    TimeWindowGate { id: &'a str, windows: Vec<TradingWindow> },
 }
 
 #[derive(Default, Deserialize)]
@@ -53,7 +67,16 @@ struct Source {
     point_value: f64,
     tick_size: f64,
     fee_per_contract: f64,
+    #[serde(default)]
     signals: Vec<Signal>,
+    workflow: Option<WorkflowSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkflowSource {
+    definition: Value,
+    quantity: u32,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -98,6 +121,7 @@ struct Signal {
     time: i64,
     action: Action,
     quantity: Option<u32>,
+    reference_price: Option<f64>,
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
 }
@@ -155,6 +179,11 @@ impl Plan {
             {
                 return Err(invalid("invalid or repeated frozen portfolio instrument"));
             }
+            if let Some(workflow) = &source.workflow {
+                if workflow.quantity == 0 || !source.signals.is_empty() {
+                    return Err(invalid("portfolio workflow requires a positive quantity and exclusive signal ownership"));
+                }
+            }
             for signal in &source.signals {
                 let entry = signal.action.entry().is_some();
                 if signal.source_key.is_empty() || !keys.insert(signal.source_key.as_str())
@@ -163,6 +192,7 @@ impl Plan {
                     || (!entry && (signal.quantity.is_some() || signal.stop_loss.is_some() || signal.take_profit.is_some()))
                     || signal.stop_loss.is_some_and(|value| !positive(value))
                     || signal.take_profit.is_some_and(|value| !positive(value))
+                    || signal.reference_price.is_some_and(|value| !positive(value))
                 {
                     return Err(invalid("invalid or repeated portfolio signal"));
                 }
@@ -171,7 +201,26 @@ impl Plan {
         Ok(())
     }
 
-    fn bind_files(&self, directory: &Path) -> Result<Vec<Market<'_>>> {
+    fn programs(&self) -> Result<Vec<Option<single_clock::Program<'_>>>> {
+        self.sources.iter().map(|source| {
+            source.workflow.as_ref().map(|workflow| source.program(workflow)).transpose()
+        }).collect()
+    }
+
+    fn compile_entry_rules(&self) -> Result<Vec<CompiledRule<'_>>> {
+        self.entry_rules.iter().map(|rule| match rule {
+            EntryRule::MaxNotional { rule_id, maximum } if !rule_id.is_empty() && positive(*maximum) => {
+                Ok(CompiledRule::MaxNotional { id: rule_id, maximum: *maximum })
+            }
+            EntryRule::TimeWindowGate { rule_id, windows } if !rule_id.is_empty() && !windows.is_empty() => {
+                let windows = windows.iter().map(TradingWindow::parse).collect::<Result<_>>()?;
+                Ok(CompiledRule::TimeWindowGate { id: rule_id, windows })
+            }
+            _ => Err(invalid("invalid prepared portfolio entry rule")),
+        }).collect()
+    }
+
+    fn read_files(&self, directory: &Path) -> Result<Vec<Vec<Bar>>> {
         let mut paths = BTreeSet::new();
         self.sources.iter().map(|source| {
             let file = source.file.as_deref().ok_or_else(|| invalid("missing frozen portfolio file"))?;
@@ -181,30 +230,62 @@ impl Plan {
             {
                 return Err(invalid("invalid or repeated frozen portfolio file"));
             }
-            let bars = read_market_series(&directory.join(file), fingerprint, source.width(), self.end, source.tick_size)?;
-            self.bind_market(source, bars)
+            read_market_series(&directory.join(file), fingerprint, source.width(), self.end, source.tick_size)
         }).collect()
     }
 
-    fn bind_market<'a>(&self, source: &'a Source, mut bars: Vec<Bar>) -> Result<Market<'a>> {
+    fn bind_market<'a>(&self, source: &'a Source, signals: &'a [Signal], mut bars: Vec<Bar>) -> Result<Market<'a>> {
         bars.drain(..bars.partition_point(|bar| bar.start < self.start));
         if bars.is_empty() {
             return Err(invalid(format!("no observed portfolio bars for {}", source.symbol)));
         }
-        let mut signals: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for signal in &source.signals {
+        let mut by_clock: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for signal in signals {
             if bars.binary_search_by_key(&signal.time, |bar| bar.end).is_err() {
                 return Err(invalid("portfolio signal lacks an observed close"));
             }
-            signals.entry(signal.time).or_default().push(signal);
+            by_clock.entry(signal.time).or_default().push(signal);
         }
-        Ok(Market { source, bars, signals })
+        Ok(Market { source, bars, signals: by_clock })
     }
 }
 
 impl Source {
     fn width(&self) -> i64 {
         timeframe_width(&self.timeframe).expect("validated portfolio timeframe")
+    }
+
+    fn program<'a>(&self, workflow: &'a WorkflowSource) -> Result<single_clock::Program<'a>> {
+        let program = single_clock::compile(&workflow.definition)?;
+        if program.source() != (self.symbol.as_str(), self.timeframe.as_str()) {
+            return Err(invalid("portfolio workflow differs from its frozen market source"));
+        }
+        Ok(program)
+    }
+
+    fn generate(&self, program: single_clock::Program<'_>, bars: &[Bar], start: i64) -> Result<Vec<Signal>> {
+        let quantity = self.workflow.as_ref().expect("a compiled source has a workflow").quantity;
+        let mut signals = Vec::new();
+        program.portfolio_signals(bars, start, |bar, occurrence, action, price| {
+            let action = match action {
+                "BUY" => Action::Buy,
+                "SELL" => Action::Sell,
+                "EXIT_LONG" => Action::ExitLong,
+                "EXIT_SHORT" => Action::ExitShort,
+                _ => return Err(invalid("unsupported portfolio workflow action")),
+            };
+            signals.push(Signal {
+                source_key: format!("{}:{}:{}", self.symbol, bar.end, occurrence),
+                time: bar.end,
+                action,
+                quantity: action.entry().map(|_| quantity),
+                reference_price: Some(price),
+                stop_loss: None,
+                take_profit: None,
+            });
+            Ok(())
+        })?;
+        Ok(signals)
     }
 }
 
@@ -238,6 +319,7 @@ struct Account<'a> {
     markets: Vec<Market<'a>>,
     states: Vec<State<'a>>,
     positions: BTreeMap<usize, Position<'a>>,
+    entry_rules: Vec<CompiledRule<'a>>,
     cash: f64,
     occupied: usize,
     confirmed: BTreeMap<i64, usize>,
@@ -252,10 +334,10 @@ struct Account<'a> {
 }
 
 impl<'a> Account<'a> {
-    fn new(plan: &'a Plan, markets: Vec<Market<'a>>) -> Self {
+    fn new(plan: &'a Plan, markets: Vec<Market<'a>>, entry_rules: Vec<CompiledRule<'a>>) -> Self {
         let states = (0..markets.len()).map(|_| State::default()).collect();
         Self {
-            plan, markets, states, positions: BTreeMap::new(), cash: plan.initial_cash, occupied: 0, confirmed: BTreeMap::new(),
+            plan, markets, states, entry_rules, positions: BTreeMap::new(), cash: plan.initial_cash, occupied: 0, confirmed: BTreeMap::new(),
             events: Vec::new(), event_counts: BTreeMap::new(), trades: Vec::new(), equity: Vec::new(),
             gross: 0.0, fees: 0.0, peak: plan.initial_cash, max_drawdown: 0.0,
         }
@@ -315,7 +397,8 @@ impl<'a> Account<'a> {
         })
     }
 
-    fn on_signal(&mut self, slot: usize, time: i64, signal: &'a Signal, observed_position: Option<Side>) {
+    fn on_signal(&mut self, slot: usize, bar: Bar, signal: &'a Signal, observed_position: Option<Side>) {
+        let time = bar.end;
         self.emit(slot, time, "SIGNAL", signal, json!({"action":signal.action.name()}));
         if let Some(side) = observed_position {
             if self.positions.contains_key(&slot) && signal.action.closes(side) {
@@ -340,6 +423,19 @@ impl<'a> Account<'a> {
         };
         if let Some(reason) = reason {
             self.emit(slot, time, "BLOCK", signal, json!({"reason":reason}));
+            return;
+        }
+        let price = signal.reference_price.unwrap_or(bar.close);
+        let quantity = f64::from(signal.quantity.expect("validated entry quantity"));
+        for rule in &self.entry_rules {
+            let (id, reason) = match rule {
+                CompiledRule::MaxNotional { id, maximum } if (price * quantity).abs() > *maximum => (*id, "max_notional"),
+                CompiledRule::TimeWindowGate { id, windows } if !windows.iter().any(|window| window.contains(bar)) => {
+                    (*id, "time_window_gate")
+                }
+                _ => continue,
+            };
+            self.emit(slot, time, "BLOCK", signal, json!({"reason":reason,"ruleId":id}));
             return;
         }
         self.occupied += 1;
@@ -447,15 +543,15 @@ impl<'a> Account<'a> {
                         self.settle(slot, time, bar.close, None, "flatten_at_end")?;
                     }
                 }
-                closes.push((slot, side));
+                closes.push((slot, side, bar));
                 if let Some(next) = next {
                     pending.push(Reverse((next.start, Phase::Open, slot, row + 1)));
                 }
             }
-            for &(slot, side) in &closes {
+            for &(slot, side, bar) in &closes {
                 let Some(signals) = self.markets[slot].signals.remove(&time) else { continue };
                 for signal in signals {
-                    self.on_signal(slot, time, signal, side);
+                    self.on_signal(slot, bar, signal, side);
                 }
             }
             while pending.peek().is_some_and(|item| (item.0).0 == time && (item.0).1 == Phase::Open) {
@@ -500,9 +596,11 @@ impl<'a> Account<'a> {
 pub fn run(manifest: &Path, output: &Path) -> Result<()> {
     let plan: Plan = serde_json::from_slice(&fs::read(manifest)?)?;
     plan.validate()?;
+    let programs = plan.programs()?;
+    let rules = plan.compile_entry_rules()?;
     let directory = manifest.parent().unwrap_or_else(|| Path::new("."));
-    let markets = plan.bind_files(directory)?;
-    write_report(Account::new(&plan, markets), output)
+    let rows = plan.read_files(directory)?;
+    write_report(&plan, programs, rules, rows, output)
 }
 
 pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
@@ -512,22 +610,35 @@ pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
     if plan.sources.iter().any(|source| source.file.is_some() || source.fingerprint.is_some()) {
         return Err(invalid("streamed portfolio sources cannot refer to local files"));
     }
+    let programs = plan.programs()?;
+    let rules = plan.compile_entry_rules()?;
     let pairs: Vec<_> = plan.sources.iter().map(|source| (&source.symbol, &source.timeframe)).collect();
     ready(format!("{}\n", json!({"schema":SCHEMA,"sources":pairs})).as_bytes())?;
-    let markets = plan.sources.iter().map(|source| {
+    let rows = plan.sources.iter().map(|source| {
         let width = source.width();
         let latest_open = plan.end.checked_sub(width).ok_or_else(|| invalid("invalid portfolio window"))?;
-        let rows = Bars::instrument(&mut wire, width, latest_open, source.tick_size).collect::<Result<Vec<_>>>()?;
-        plan.bind_market(source, rows)
+        Bars::instrument(&mut wire, width, latest_open, source.tick_size).collect::<Result<Vec<_>>>()
     }).collect::<Result<Vec<_>>>()?;
     if wire.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    write_report(Account::new(&plan, markets), output)
+    write_report(&plan, programs, rules, rows, output)
 }
 
-fn write_report(account: Account<'_>, output: &Path) -> Result<()> {
-    let report = account.replay()?;
+fn write_report(plan: &Plan, programs: Vec<Option<single_clock::Program<'_>>>, rules: Vec<CompiledRule<'_>>,
+                rows: Vec<Vec<Bar>>, output: &Path) -> Result<()> {
+    let generated = plan.sources.iter().zip(&rows).zip(programs).map(|((source, bars), program)| {
+        program.map(|program| source.generate(program, bars, plan.start)).transpose()
+    }).collect::<Result<Vec<_>>>()?;
+    let mut keys = BTreeSet::new();
+    let markets = plan.sources.iter().zip(rows).zip(&generated).map(|((source, bars), signals)| {
+        let signals = signals.as_deref().unwrap_or(&source.signals);
+        if signals.iter().any(|signal| !keys.insert(signal.source_key.as_str())) {
+            return Err(invalid("duplicate portfolio signal occurrence"));
+        }
+        plan.bind_market(source, signals, bars)
+    }).collect::<Result<Vec<_>>>()?;
+    let report = Account::new(plan, markets, rules).replay()?;
     let mut writer = BufWriter::new(File::create_new(output)?);
     json_line(&mut writer, report)?;
     writer.flush()?;

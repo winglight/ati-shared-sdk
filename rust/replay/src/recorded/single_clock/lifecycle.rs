@@ -79,7 +79,7 @@ struct ExitRules {
     reverse_rule: Option<String>,
 }
 
-struct TradingWindow {
+pub(in crate::recorded) struct TradingWindow {
     standard: (NaiveTime, NaiveTime),
     daylight: (NaiveTime, NaiveTime),
 }
@@ -91,14 +91,14 @@ impl TradingWindow {
         (utc - local).rem_euclid(86400) == 4 * 3600
     }
 
-    fn parse(window: &Value) -> Result<Self> {
+    pub(in crate::recorded) fn parse(window: &Value) -> Result<Self> {
         Ok(Self {
             standard: (parse_clock(field(window, "startUtcStandard")?)?, parse_clock(field(window, "endUtcStandard")?)?),
             daylight: (parse_clock(field(window, "startUtcDaylight")?)?, parse_clock(field(window, "endUtcDaylight")?)?),
         })
     }
 
-    fn contains(&self, bar: Bar) -> bool {
+    pub(in crate::recorded) fn contains(&self, bar: Bar) -> bool {
         let hour = bar.start.rem_euclid(86400) as u32;
         let clock = NaiveTime::from_num_seconds_from_midnight_opt(hour, 0).expect("UTC day clock");
         self.contains_at(clock, Self::daylight(bar))

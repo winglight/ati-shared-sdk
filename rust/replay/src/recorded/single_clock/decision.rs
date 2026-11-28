@@ -176,7 +176,7 @@ pub(super) struct Signal<'a> {
     pub(super) action: &'static str,
     bar_index: usize,
     confidence: u8,
-    entry_price: f64,
+    pub(super) entry_price: f64,
     matched_rule_ids: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<BTreeMap<&'a str, &'a ScalarValue>>,

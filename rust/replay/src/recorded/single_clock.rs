@@ -441,6 +441,28 @@ fn execute(
 }
 
 impl Program<'_> {
+    pub(super) fn portfolio_signals(
+        mut self, bars: &[Bar], start: i64, mut emit: impl FnMut(Bar, usize, &str, f64) -> Result<()>,
+    ) -> Result<()> {
+        for (index, &bar) in bars.iter().enumerate() {
+            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
+            let mut row = self.features.step(bar, &clock, index)?;
+            for machine in &mut self.machines {
+                machine.step(&mut row, self.symbol, &clock.timestamp, index, false)?;
+            }
+            if bar.start >= start {
+                for (occurrence, signal) in self.rules.signals(&row, &clock, bar.close, index).iter().enumerate() {
+                    emit(bar, occurrence, signal.action, signal.entry_price)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn source(&self) -> (&str, &str) {
+        (self.symbol, self.timeframe)
+    }
+
     pub(super) fn ledger<'a>(
         &self, workflow: &Value, score_start: i64, task: SignalTraceTask<'a>, execution: Execution,
         risk_enabled: bool,

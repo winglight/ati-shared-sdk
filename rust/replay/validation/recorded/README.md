@@ -265,3 +265,21 @@ The verifier uses deterministic MNQ, MES and M2K fixtures on independent
 and daily-entry rules. It checks the shared-account report through Arrow and Redis, including
 overlapping holdings, ambiguity between stop and target, shared capacity,
 day rollover on a pending order, a decimal tick and a corrupted source checksum.
+
+An instrument can supply a frozen single-clock workflow and quantity in
+place of prepared signal occurrences. The native process evaluates the
+indicator and state-machine warmup, scores only the task window, and
+binds the generated signal to the close of its own source bar. The plan
+also accepts entry rules for fixed notional and canonical New York trading
+windows. The Python reference calls the SDK evaluators for both rules.
+
+The Studio adapter selects this path with `execution.sharedAccountReplay`.
+Each requested instrument evaluates its own projection of the same
+workflow. The current integration supports the next-observed-open market
+execution and Strategy signal exit scenario. Studio projects the shared
+ledger into its existing report and inline Simulation analysis builders.
+Run `cloud/scripts/check_local_shared_account_studio.py` with the recorded
+fixture, opening-range Workflow JSON, release binary, disposable Redis
+socket and a fresh output directory. Use `--max-positions 1` for a shared
+capacity block, `--inline-stress` for stress-report parity, or
+`--cold-repeats 3` to start fresh processes and read each report back.

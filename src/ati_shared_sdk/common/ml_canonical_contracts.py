@@ -46,6 +46,7 @@ class StudioSimulationExecutionConfig(BaseModel):
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
     sameOpenReentry: StrictBool | None = None
     cashSessionHold: Literal["next_cash_close_next_open.v1"] | None = None
+    sharedAccountReplay: StrictBool | None = None
 
     @model_serializer(mode="wrap")
     def preserve_schedule_absence(self, handler):
@@ -62,6 +63,8 @@ class StudioSimulationExecutionConfig(BaseModel):
             result.pop("sameOpenReentry", None)
         if self.cashSessionHold is None:
             result.pop("cashSessionHold", None)
+        if self.sharedAccountReplay is None:
+            result.pop("sharedAccountReplay", None)
         return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(

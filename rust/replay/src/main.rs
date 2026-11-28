@@ -70,7 +70,12 @@ fn run() -> Result<()> {
     if let [command, output] = args.as_slice()
         && command == "prepared-portfolio-stream"
     {
-        return recorded::run_portfolio_stream(&PathBuf::from(output), io::stdin().lock());
+        let result = recorded::run_portfolio_stream(&PathBuf::from(output), io::stdin().lock());
+        #[cfg(unix)]
+        if let Ok(seconds) = process_cpu_seconds() {
+            println!("CPU_SECONDS {seconds:.6}");
+        }
+        return result;
     }
     if let [command, fixture, output, mode, scope, detail @ ..] = args.as_slice()
         && command == "bbe75-studio"

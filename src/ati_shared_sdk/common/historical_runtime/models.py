@@ -82,6 +82,7 @@ class StudioBacktestExecutionConfig(BaseModel):
     strategyNextOpenSchedule: StrategyNextOpenPolicy | None = None
     cashSessionHold: Literal["next_cash_close_next_open.v1"] | None = None
     entryCapacitySpec: HistoricalEntryCapacitySpec | None = None
+    sharedAccountReplay: StrictBool | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_policy_absence(self, handler):
@@ -89,6 +90,8 @@ class StudioBacktestExecutionConfig(BaseModel):
         for key in ("sourceExecutionFeeOverride", "sourceExecutionContract", "sourceExecutionHistoryBinding", "sourceScoringContract", "sourceSelectionBinding", "strategyEntryGeometry", "dailyExecutionClock", "researchObservedBarPolicy", "strategyEntryPriceBounds", "strategySessionClose", "strategyEntryCountLimit", "strategySessionEntryLimit", "strategyNextOpenSchedule", "entryCapacitySpec", "cashSessionHold"):
             if getattr(self, key) is None:
                 result.pop(key, None)
+        if self.sharedAccountReplay is None:
+            result.pop("sharedAccountReplay", None)
         return result
 
     marketSession: Literal["RTH", "ETH"] | None = Field(

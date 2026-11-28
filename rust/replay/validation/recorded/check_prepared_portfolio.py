@@ -1,6 +1,5 @@
 """Compare the prepared shared-account ledger from two independent Arrow streams."""
 
-from collections import Counter, defaultdict
 from datetime import UTC, datetime
 import argparse
 import asyncio
@@ -15,14 +14,11 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 
 from ati_shared_sdk.common.execution_templates import FeeFill, calculate_fill_fees, resolve_fee_profile
-from ati_shared_sdk.common.historical_runtime.economics import frozen_entry_limit_reason
-from ati_shared_sdk.common.historical_runtime.models import StudioBacktestExecutionConfig
-from ati_shared_sdk.common.historical_runtime.prices import adverse_slippage_price, protective_bar_fill
 from ati_shared_sdk.common.market_data.preparation import HistoricalMarketDataPipeline
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
 from ati_shared_sdk.common.market_data.references import StudioMarketDataReferenceReader, encode_reference_locator
 from ati_shared_sdk.common.pricing_defaults import resolve_index_future_point_value, resolve_min_price_increment
-from ati_shared_sdk.common.risk_runtime import evaluate_daily_trade_limit_rule
+from ati_shared_sdk.common.historical_runtime.shared_portfolio import replay_prepared_portfolio
 from ati_shared_sdk.common.rust_historical import run_prepared_portfolio
 
 
@@ -112,172 +108,6 @@ def decimal_tick_fixture(folder):
     return (dict(schema="ati-prepared-shared-account.v1", start=START, end=START + 300, initialCash=100_000.0,
                  maxOpenPositions=2, maxDailyEntries=None, slippageTicks=0.5, sources=[mnq, m2k]),
             {"MNQ": mnq_rows, "M2K": m2k_rows})
-
-
-def baseline(plan, bars):
-    sources = {source["symbol"]: source for source in plan["sources"]}
-    opens, closes, signals = defaultdict(dict), defaultdict(dict), defaultdict(list)
-    final, active, reserved, exit_next, marks = {}, {}, {}, set(), {}
-    for symbol, source in sources.items():
-        width = int(source["timeframe"].removesuffix("m")) * 60
-        for row in bars[symbol]:
-            opens[row["time"]][symbol] = row
-            closes[row["time"] + width][symbol] = row
-        final[symbol] = bars[symbol][-1]["time"] + width
-        for signal in source["signals"]:
-            signals[symbol, signal["time"]].append(signal)
-    events, trades, equity, confirmed = [], [], [], Counter()
-    balance = peak = plan["initialCash"]
-    max_drawdown = 0.0
-    execution = StudioBacktestExecutionConfig.model_validate({"hardLimits": plan.get("hardLimits", {})})
-
-    def emit(kind, time, symbol, signal, **facts):
-        events.append(dict(sequence=len(events) + 1, time=time, symbol=symbol, kind=kind,
-                           sourceSignalKey=signal["sourceKey"], facts=facts))
-
-    def fill_price(symbol, raw, action, limit):
-        return adverse_slippage_price(raw, order_side=action, ticks=plan["slippageTicks"],
-                                      tick_size=sources[symbol]["tickSize"],
-                                      price_increment=sources[symbol]["tickSize"], limit_price=limit)
-
-    def protective(symbol, holding, row, *, opening=False):
-        signal, side, _, _ = holding
-        return protective_bar_fill(
-            symbol=symbol, side=side, stop_loss=signal["stopLoss"], take_profit=signal["takeProfit"],
-            open_price=row["open"], high=row["open"] if opening else row["high"],
-            low=row["open"] if opening else row["low"],
-        )
-
-    def pnl(symbol, holding, price):
-        signal, side, _, entry = holding
-        return (price - entry) * signal["quantity"] * (1 if side == "LONG" else -1) * sources[symbol]["pointValue"]
-
-    def mark_to_market():
-        value, gross = balance, 0.0
-        for symbol in sources:
-            if symbol in active:
-                holding = active[symbol]
-                value += pnl(symbol, holding, marks[symbol])
-                gross += marks[symbol] * holding[0]["quantity"] * sources[symbol]["pointValue"]
-        return value, gross
-
-    def settle(symbol, time, raw, reason, limit=None):
-        nonlocal balance
-        holding = active.pop(symbol)
-        signal, side, entry_time, entry = holding
-        price = fill_price(symbol, raw, "SELL" if side == "LONG" else "BUY", limit)
-        quantity = signal["quantity"]
-        fees = sum(float(calculate_fill_fees(PROFILE, FeeFill(product=symbol, assetClass="FUT", side=order_side,
-                                                            quantity=quantity, price=fill)).total)
-                   for order_side, fill in [("buy", entry), ("sell", price)])
-        gross = pnl(symbol, holding, price)
-        net = gross - fees
-        balance += net
-        exit_next.discard(symbol)
-        trades.append(dict(symbol=symbol, sourceSignalKey=signal["sourceKey"], side=side, quantity=quantity,
-                           entryTime=entry_time, exitTime=time, entryPrice=entry, exitPrice=price,
-                           pointValue=sources[symbol]["pointValue"], grossPnl=gross, commission=fees,
-                           pnl=net, exitReason=reason))
-        emit("EXIT", time, symbol, signal, reason=reason, price=price, quantity=quantity, grossPnl=gross,
-             commission=fees, netPnl=net, balance=balance)
-
-    def day(time):
-        return datetime.fromtimestamp(time, UTC).date().isoformat()
-
-    def limited(time):
-        if plan["maxDailyEntries"] is None:
-            return False
-        return evaluate_daily_trade_limit_rule(
-            rule_id="daily", rule_type="daily_trade_limit", scope="preEntry",
-            signal={"timestamp": datetime.fromtimestamp(time, UTC)},
-            params={"maxTradesPerDay": plan["maxDailyEntries"]}, trade_count_by_day=confirmed,
-        )["decision"] == "block"
-
-    for time in sorted(opens.keys() | closes.keys()):
-        closing = closes.get(time, {})
-        opening = opens.get(time, {})
-        observed_positions = {symbol: active[symbol][1] for symbol in closing if symbol in active}
-        for symbol in sources:
-            if symbol not in closing:
-                continue
-            row = closing[symbol]
-            marks[symbol] = row["close"]
-            if symbol in active:
-                result = protective(symbol, active[symbol], row)
-                if result:
-                    settle(symbol, time, result.price, result.reason, result.limit_price)
-                elif final[symbol] == time:
-                    settle(symbol, time, row["close"], "flatten_at_end")
-        for symbol in sources:
-            for signal in signals[symbol, time]:
-                action = signal["action"]
-                emit("SIGNAL", time, symbol, signal, action=action)
-                entry = action in {"BUY", "SELL"}
-                held = observed_positions.get(symbol)
-                if held == "LONG" and action in {"SELL", "EXIT_LONG"} or held == "SHORT" and action in {"BUY", "EXIT_SHORT"}:
-                    if symbol in active:
-                        exit_next.add(symbol)
-                if not entry:
-                    continue
-                if held:
-                    reason = "position_already_open"
-                elif symbol in reserved:
-                    reason = "pending_order"
-                elif len(active) + len(reserved) >= plan["maxOpenPositions"]:
-                    reason = "max_open_positions"
-                elif limited(time):
-                    reason = "daily_trade_limit"
-                else:
-                    reserved[symbol] = signal
-                    emit("ORDER", time, symbol, signal, state="SUBMITTED", quantity=signal["quantity"])
-                    continue
-                emit("BLOCK", time, symbol, signal, reason=reason)
-        for symbol in sources:
-            if symbol not in opening:
-                continue
-            row = opening[symbol]
-            marks[symbol] = row["open"]
-            if symbol in active:
-                result = protective(symbol, active[symbol], row, opening=True)
-                if result:
-                    settle(symbol, time, result.price, result.reason, result.limit_price)
-                elif symbol in exit_next:
-                    settle(symbol, time, row["open"], "reverse_signal")
-        for symbol in sources:
-            if symbol not in opening or symbol not in reserved:
-                continue
-            signal = reserved.pop(symbol)
-            price = fill_price(symbol, opening[symbol]["open"], signal["action"], None)
-            side = "LONG" if signal["action"] == "BUY" else "SHORT"
-            direction = 1 if side == "LONG" else -1
-            if limited(time):
-                reason = "daily_trade_limit"
-            elif (signal["stopLoss"] is not None and (price - signal["stopLoss"]) * direction <= 0
-                  or signal["takeProfit"] is not None and (signal["takeProfit"] - price) * direction <= 0):
-                reason = "invalid_entry_protection"
-            else:
-                mark, gross = mark_to_market()
-                reason = frozen_entry_limit_reason(execution, side=side, quantity=signal["quantity"], price=price,
-                                                   point_value=sources[symbol]["pointValue"], equity=mark, gross_notional=gross)
-                if reason is None:
-                    active[symbol] = signal, side, time, price
-                    confirmed[day(time)] += 1
-                    emit("FILL", time, symbol, signal, price=price, quantity=signal["quantity"])
-                    emit("ORDER_TERMINAL", time, symbol, signal, state="FILLED", reason="entry_price_touched")
-                    continue
-            emit("ORDER_TERMINAL", time, symbol, signal, state="REJECTED", reason=reason)
-        mark, gross = mark_to_market()
-        peak = max(peak, mark)
-        max_drawdown = max(max_drawdown, peak - mark)
-        equity.append(dict(time=time, equity=mark, balance=balance, grossExposure=gross))
-    for symbol in sources:
-        if symbol in reserved:
-            emit("ORDER_TERMINAL", plan["end"], symbol, reserved.pop(symbol), state="END_OF_WINDOW", reason="end_of_window")
-    assert not active and not reserved
-    return dict(schema="ati-prepared-shared-account-report.v1", symbols=list(sources), initialCash=plan["initialCash"],
-                endingCash=balance, totalPnl=balance - plan["initialCash"], grossPnl=sum(t["grossPnl"] for t in trades),
-                commission=sum(t["commission"] for t in trades), maxDrawdown=max_drawdown, filledEntriesByUtcDate=dict(confirmed),
-                eventCounts=dict(Counter(e["kind"] for e in events)), events=events, tradeList=trades, equityCurve=equity)
 
 
 def verify(reference, actual, path="$"):
@@ -371,6 +201,7 @@ def main():
     for case, capacity, maximum in [
         ("shared-capacity", 1, None), ("concurrent-holdings", 2, None), ("daily-limit", 2, 2),
         ("gross-limit", 2, None), ("symbol-limit", 2, None), ("long-only", 2, None),
+        ("notional-limit", 2, None), ("window-limit", 2, None),
         ("cross-date-fill", 2, 1), ("decimal-tick", 2, None),
     ]:
         folder = args.output / case
@@ -387,9 +218,15 @@ def main():
             plan["hardLimits"] = {"maxPositionFraction": 0.012}
         elif case == "long-only":
             plan["hardLimits"] = {"allowShort": False}
+        elif case == "notional-limit":
+            plan["entryRules"] = [{"type": "max_notional", "ruleId": "limits.maximum_order_notional", "maximum": 210.0}]
+        elif case == "window-limit":
+            plan["entryRules"] = [{"type": "time_window_gate", "ruleId": "limits.frozen_window", "windows": [{
+                "startUtcStandard": "15:35", "endUtcStandard": "15:36", "startUtcDaylight": "14:35", "endUtcDaylight": "14:36",
+            }]}]
         manifest, report = folder / "manifest.json", folder / "rust.json"
         manifest.write_text(json.dumps(plan, indent=2))
-        expected = baseline(plan, bars)
+        expected = replay_prepared_portfolio(plan, bars)
         (folder / "python.json").write_text(json.dumps(expected, indent=2))
         subprocess.run([str(args.binary.resolve()), "prepared-portfolio", manifest, report], check=True)
         native = json.loads(report.read_text())
@@ -417,6 +254,14 @@ def main():
             }[case]
             assert any(e["kind"] == "ORDER_TERMINAL" and e["sourceSignalKey"] == key
                        and e["facts"].get("reason") == reason for e in native["events"])
+        elif case == "notional-limit":
+            assert any(e["kind"] == "BLOCK" and e["sourceSignalKey"] == "mes-short"
+                       and e["facts"] == {"reason": "max_notional", "ruleId": "limits.maximum_order_notional"}
+                       for e in native["events"])
+        elif case == "window-limit":
+            assert any(e["kind"] == "BLOCK" and e["sourceSignalKey"] == "mnq-long"
+                       and e["facts"] == {"reason": "time_window_gate", "ruleId": "limits.frozen_window"}
+                       for e in native["events"])
         elif case == "cross-date-fill":
             [terminal] = [event for event in native["events"] if event["sourceSignalKey"] == "mnq-pending-cross-date"
                           and event["kind"] == "ORDER_TERMINAL"]
