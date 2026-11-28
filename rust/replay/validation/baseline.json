@@ -1,0 +1,20 @@
+{
+  "schema": "ati-local-replay-baseline.v1",
+  "cloudCommit": "056bd3fac0466254d78cf0d145ef5b464eb659ed",
+  "sdkCommit": "c073a8be4b09b5c06062247b1e9aff273067875d",
+  "sdkSnapshotSha256": "953cc06271537a7bd94fd9d0c4c6f584b96b56104a91dff5b297f9ffd64faa64",
+  "cloudSnapshotSha256": "dcb80112c6d6e388d16c773721e59392704b92d87927505a1aa37108d71f090f",
+  "runtimeImage": "sha256:0ba3818d773e6b9a19f4cbf3a7956844db1eeda8503e8e0f6704ef92473a6524",
+  "runtimeArchitecture": "arm64",
+  "rustBuildImage": "rust:1.91-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65",
+  "cpuLimit": 1,
+  "memoryLimit": "2g",
+  "longManifestSha256": "15b93d0e0ade1d98aa59475104cd8133f1d62675bf20871e0062d9876cee156d",
+  "shortManifestSha256": "c16fc2b73e2420b87e66d282cad16e5937e6e98defa126c4c4612aa8555e1400",
+  "zeroManifestSha256": "adaa53b8d3a9c12afb20a6d2d1f989cec287f6d16b97cc706af573e34d68f5c2",
+  "terminalEntryManifestSha256": "26c0351254fbf8afb90cbf30b6b037d06e18e731df8755c3b4a7322979cebd34",
+  "speedupTarget": 10,
+  "performanceRepetitions": 5,
+  "fixtureScope": "Synthetic MNQ 5m, single source, deterministic long-only workflow, 448611 bars",
+  "measurementScope": "Local command launch through verified readability of projected event stream and trade report. Input file warmed once outside the timed region."
+}

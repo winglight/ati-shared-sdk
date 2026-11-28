@@ -1,0 +1,77 @@
+# ATI historical replay prototype
+
+This standalone Rust crate runs one deterministic MNQ 5-minute workflow shape
+for local comparison with the Python Strategy Studio Backtest and ordinary
+historical Simulation runners. It reads an in-order Arrow IPC stream in bounded
+batches and carries orders, exit decisions and the account across batch
+boundaries. The native loop writes chronological evidence and a comparable
+local trade report.
+
+## Supported workflow
+
+The compiler accepts a single source, an indicator pack computing close minus
+open, one long-only threshold rule, and the trade signal batch output. The plan
+applies a fixed-points protective stop and a maximum holding-bars rule. Execution
+supports a single position, integer MNQ quantity, market orders at next open or
+at bar close, on-grid prices and slippage, explicit fixed per-contract fees,
+and the Simulation fee multiplier. The supported pre-entry Risk policy is the
+explicit empty rule set. The CLI rejects unsupported contracts at compilation
+and checks the input checksum, Arrow schema, bar clock, OHLC values and exact row
+count. Both engines surface the existing terminal error when a bar-close entry
+cannot be flattened at a strictly later time.
+
+The comparison records the native formula value and per-bar account state,
+signals, admission, orders, fills and exit decisions. The trade report carries
+entry/exit prices and times, quantities, reasons, fees, gross and net PnL, ending
+cash and maximum drawdown. The baseline calls the pinned Python Studio runners,
+including the ordinary Simulation adapter and its native causal validation.
+The two local outputs use a common evidence projection. The fixture reader and
+report directory are local test harnesses; the scope includes neither the
+production data service and database nor the full Studio report schema or
+specialized simulation branches.
+
+## Reproduce
+
+The pins and workload identities are in [validation/baseline.json](validation/baseline.json).
+The example assumes adjacent SDK and Cloud repositories and the pinned Linux
+arm64 runtime image in the local Docker daemon. The working SDK Python package
+uses its normal packaging. The Rust binary is built separately with Cargo.
+
+From the workspace containing both repositories:
+
+```sh
+replay_workspace="$PWD"
+replay_src="$replay_workspace/ati-shared-sdk/rust/replay"
+replay_lab="$(mktemp -d)"
+mkdir "$replay_lab/sdk" "$replay_lab/cloud"
+
+git -C "$replay_workspace/ati-shared-sdk" archive c073a8be4b09b5c06062247b1e9aff273067875d src |
+  tar -x -C "$replay_lab/sdk"
+git -C "$replay_workspace/cloud" archive 056bd3fac0466254d78cf0d145ef5b464eb659ed \
+  backend/src docker/start_strategy_studio_service.sh \
+  docs/strategy_studio/research_workflow_v3/contracts |
+  tar -x -C "$replay_lab/cloud"
+
+docker run --rm --mount "type=bind,src=$replay_src,dst=/replay" -w /replay \
+  rust:1.91-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65 \
+  cargo build --locked --release
+
+python "$replay_src/validation/fixture.py" "$replay_lab/long" --rows 448611 --batch-size 2048
+python "$replay_src/validation/trial.py" "$replay_lab/long" "$replay_lab/measurements" \
+  --sdk-snapshot "$replay_lab/sdk" --cloud-snapshot "$replay_lab/cloud" \
+  --rust-bin "$replay_src/target/release/ati-replay-prototype"
+```
+
+Fixture generation uses Python 3.11+ and PyArrow 22.0.0. For short and no-trade
+comparisons generate 145 rows in batches of 17 and 64 rows in batches of 13 with
+`--no-signals`, respectively. Pass `--case short --repeats 1` or
+`--case zero --repeats 1` when running those trials.
+
+Each trial starts fresh, network-disabled containers in alternating engine
+order on the same runtime image with one CPU and 2 GiB. The wall-clock interval
+starts with command launch after warming the Arrow file. It includes startup,
+workflow preparation, data verification and decoding, execution, event/report
+serialization and report readback. Docker setup time is recorded separately.
+Five matched pairs per task are used to compute the long-fixture speedup. The
+output includes every event and trade projection, timing and memory, the first
+divergence if present, and a summary.
