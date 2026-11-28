@@ -93,6 +93,8 @@ class ObservedSourceScoreCalendar:
         # There is deliberately no theoretical count to compare against.
         return None
 
+    validate_replay_through_terminal_mark = validate_complete_replay
+
     def report(self):
         if self.last_close is None:
             raise ValueError('source_calendar_no_observations')

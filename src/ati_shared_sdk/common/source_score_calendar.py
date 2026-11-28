@@ -136,6 +136,12 @@ class SourceScoreCalendar:
             if self.missing[i] or self.seen[i]!=grid.count or self.indices[i]!=grid.count-1:
                 raise ValueError('source_calendar_prefix_or_score_history_missing')
 
+    def validate_replay_through_terminal_mark(self):
+        for index, grid in enumerate(self.grids[:self.cursor + 1]):
+            expected = grid.count if index < self.cursor else self.indices[index] + 1
+            if self.missing[index] or self.seen[index] != expected or self.indices[index] != expected - 1:
+                raise ValueError('source_calendar_prefix_or_score_history_missing')
+
     def report(self):
         if self.last_close is None:raise ValueError('source_calendar_no_observations')
         self.validate_complete_replay()

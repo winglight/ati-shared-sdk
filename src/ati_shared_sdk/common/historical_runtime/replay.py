@@ -967,6 +967,8 @@ async def replay_history_batch(
         cash, point_value, equity_peak = session.cash, session.point_value, session.equity_peak
         position, pending_order = session.position, session.pending_order
         pending_exit_order = session.pending_exit_order
+        if getattr(state, 'source_account_exhausted', False):
+            return session
     from .source_execution import bind_source_execution
     source_execution = bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec,
         receipt=getattr(market_data, 'source_execution_history_receipt', None))
@@ -1245,6 +1247,10 @@ async def replay_history_batch(
         await persist_feature_observation(self, run_id, result, final_chunk=final_chunk)
         return result
     last_cooperative_yield = time.monotonic()
+    processed_in_batch = 0
+    exhausted = False
+    stop_on_exhaustion = (source_execution is not None and source_execution.scoring is not None
+                          and getattr(request.execution, 'sourceSelectionBinding', None) is None)
     for index, bar in enumerate(bars):
         # A thousand synchronous incremental bars can starve meter renewal even
         # when every individual bar is fast. Yield without changing bar order,
@@ -1333,8 +1339,18 @@ async def replay_history_batch(
         source_projected = None
         source_close_exit = None
         if source_execution is not None:
-            raw_signal, source_projected, source_close_exit = source_execution.evaluate_close(
-                position, bar, self._bar_close_timestamp(bar, request.timeframe))
+            already_exhausted = False
+            if stop_on_exhaustion and source_execution.scoring.baseline is not None:
+                close_equity = cash if position is None else historical_position_equity_observation(
+                    cash=cash, entry_price=position.entry_price, side=position.side,
+                    quantity=position.quantity, point_value=point_value, bar=bar,
+                )[0]
+                already_exhausted = close_equity <= 0
+            if already_exhausted:
+                raw_signal = None
+            else:
+                raw_signal, source_projected, source_close_exit = source_execution.evaluate_close(
+                    position, bar, self._bar_close_timestamp(bar, request.timeframe))
         source_signal_identity = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
                                   if source_execution is not None and raw_signal is not None else None)
         raw_signal = bind_daily_signal(raw_signal, bar)
@@ -1503,7 +1519,11 @@ async def replay_history_batch(
             not session.account_rule_state.hard_breach
             and not session.account_rule_state.session_locked
         )
+        entry_suppressed_at_exhaustion = False
         for signal in entry_candidates:
+            if stop_on_exhaustion and source_execution.scoring.baseline is not None and cash <= 0:
+                entry_suppressed_at_exhaustion = True
+                break
             position, cash, pending_order, pending_exit_order, filled_risk_bar = await _advance_entry(
                 self, state=state, request=request, session=session, signal=signal,
                 position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
@@ -1554,10 +1574,12 @@ async def replay_history_batch(
                     trades=state.trades[trade_count_before:],
                     emitted_signals=state.emitted_signal_count-emitted_signal_count_before,
                     entry_signals=int(source_signal_identity is not None),
+                    entry_suppressed_at_exhaustion=entry_suppressed_at_exhaustion,
                     filled_orders=len(state.trades)-trade_count_before+int(position is not None and
                         position.entry_time==self._bar_close_timestamp(bar,request.timeframe)),
                     new_entry_commission=(position.entry_order['sourceEntryCommissionPaid']
                         if position is not None and position.entry_time==self._bar_close_timestamp(bar,request.timeframe) else 0.0))
+                exhausted = stop_on_exhaustion and source_execution.scoring.baseline is not None and equity <= 0
         state.account_equity_path.append(
             {"timestamp": current_time.isoformat(), "equity": risk_equity}
         )
@@ -1676,7 +1698,7 @@ async def replay_history_batch(
         # curve despite identical economics. Only the true final batch owns
         # the final endpoint; boundary liquidation still records its own point.
         replay_index = session.processed_bars + index
-        if replay_index == 0 or (final_chunk and index == len(bars) - 1) or replay_index % curve_interval == 0:
+        if exhausted or replay_index == 0 or (final_chunk and index == len(bars) - 1) or replay_index % curve_interval == 0:
             state.equity_curve.append({"time": current_time.isoformat(), "value": equity})
             state.drawdown_curve.append({"time": current_time.isoformat(), "value": drawdown})
         # A frozen economic window ends at its actual last exchange close,
@@ -1704,7 +1726,8 @@ async def replay_history_batch(
         if getattr(self, "_step_observer", None) is not None:
             self._step_observer(dict(bar), self._step_snapshot(
                 bar, position, cash, point_value, session, pending_order))
-        state.summary.processed_bars = session.processed_bars + index + 1
+        processed_in_batch = index + 1
+        state.summary.processed_bars = session.processed_bars + processed_in_batch
         state.summary.current_bar_time = current_time
         update_replay_progress(state, batch_processed=index + 1, batch_total=len(bars),
             processed_bars=session.processed_bars + index + 1,
@@ -1724,8 +1747,11 @@ async def replay_history_batch(
             # Failed graph/economic/progress evaluation leaves the snapshot
             # unacknowledged. Native process retries replay the frozen origin.
             session.execution_feedback.commit_bar(session.processed_bars + index)
+        if exhausted:
+            state.source_account_exhausted = True
+            break
     terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
-    if position is not None and final_chunk:
+    if position is not None and final_chunk and not exhausted:
         if cash_session_hold:
             raise ValueError("cash_session_hold_exit_open_not_observed")
         assert_terminal_exit_open_available(pending_exit_order)
@@ -1736,7 +1762,7 @@ async def replay_history_batch(
             request.end_time,
             symbol=position.symbol,
         )
-    if position is not None and request.execution.flatten_at_end and final_chunk:
+    if position is not None and request.execution.flatten_at_end and final_chunk and not exhausted:
         position, cash = self._close_position(
             state=state,
             position=position,
@@ -1758,7 +1784,7 @@ async def replay_history_batch(
     session.pending_exit_order = pending_exit_order
     if bars:
         session.previous_bar_ee_atr = ee_atr_values[-1] if ee_atr_values else None
-    session.processed_bars += len(bars)
+    session.processed_bars += processed_in_batch
     if source_execution is not None and source_execution.scoring is not None:
         state.source_scoring_checkpoint=source_execution.scoring.snapshot()
     await persist_feature_observation(self, run_id, session, final_chunk=final_chunk)

@@ -113,6 +113,7 @@ class SourceScoreLedger:
         self.drawdown_curve=[]
         self.window_commission=0.0
         self.activity_counts={'signals':0,'entrySignals':0,'filledOrders':0}
+        self.entry_suppressed_at_exhaustion = False
 
     def before_bar(self,*,opened,closed,cash,mark,position,point_value):
         opened,closed=instant(opened),instant(closed)
@@ -153,7 +154,7 @@ class SourceScoreLedger:
         return c.scoreStart <= opened and closed <= c.scoreEndExclusive
 
     def after_bar(self,*,closed,cash,equity,trades,new_entry_commission=0.0,mark=None,
-                  emitted_signals=None,entry_signals=None,filled_orders=None):
+                  emitted_signals=None,entry_signals=None,filled_orders=None,entry_suppressed_at_exhaustion=False):
         closed=instant(closed);cash=finite(cash);equity=finite(equity)
         if self.pending_open is None or closed!=self.pending_close:
             raise ValueError('source_scoring_missing_open_observation')
@@ -167,6 +168,10 @@ class SourceScoreLedger:
         if opened < self.contract.scoreStart:return
         if self.baseline is None or closed>self.contract.scoreEndExclusive:
             raise ValueError('source_scoring_invalid_close')
+        if entry_suppressed_at_exhaustion:
+            if equity > 0 or entry_signals != 1 or emitted_signals != 1 or not trades or new_entry_commission != 0:
+                raise ValueError('source_scoring_exhaustion_entry_accounting')
+            self.entry_suppressed_at_exhaustion = True
         observed={'signals':emitted_signals,'entrySignals':entry_signals,'filledOrders':filled_orders}
         for name,value in observed.items():
             if value is not None and (type(value) is not int or value<0):
@@ -215,8 +220,21 @@ class SourceScoreLedger:
             self.drawdown_curve.append({'time':closed.isoformat(),'value':drawdown})
         self.scored_bars+=1
 
-    def report(self):
-        if self.last_close is not None and self.last_close<self.contract.scoreEndExclusive and self.calendar is not None:
+    def report(self, *, account_exhausted=False):
+        actual_end = self.contract.scoreEndExclusive
+        termination = None
+        if account_exhausted:
+            if (self.ending is None or self.last_close is None or self.ending['equity'] > 0
+                    or instant(self.ending['timestamp']) != self.last_close):
+                raise ValueError('source_scoring_exhaustion_unverified')
+            if self.calendar is not None:
+                self.calendar.validate_replay_through_terminal_mark()
+            actual_end = self.last_close
+            termination = {'reason': 'ACCOUNT_EQUITY_EXHAUSTED', 'observedAt': actual_end.isoformat(),
+                'cash': self.ending['cash'], 'equity': self.ending['equity'],
+                'requestedEndExclusive': self.contract.scoreEndExclusive.isoformat(),
+                'entrySuppressed': self.entry_suppressed_at_exhaustion}
+        elif self.last_close is not None and self.last_close<self.contract.scoreEndExclusive and self.calendar is not None:
             self.calendar.assert_closed_gap(self.last_close,self.contract.scoreEndExclusive)
         baseline=self.baseline;ending=self.ending
         if (baseline is None and self.calendar is not None and self.last_accounting is not None
@@ -225,13 +243,14 @@ class SourceScoreLedger:
             baseline={'timestamp':self.contract.scoreStart.isoformat(),'markObservedAt':self.last_close.isoformat(),
                       **{k:self.last_accounting[k] for k in ('cash','equity','mark')}}
             ending={k:self.last_accounting[k] for k in ('timestamp','cash','equity')}
-        if self.pending_open is not None or baseline is None or ending is None or (self.last_close!=self.contract.scoreEndExclusive and self.calendar is None):
+        if self.pending_open is not None or baseline is None or ending is None or (self.last_close!=actual_end and self.calendar is None):
             raise ValueError('source_scoring_incomplete_window')
         pnl=ending['equity']-baseline['equity']
         return {'schemaVersion':'source-window-accounting.v1','contractHash':self.contract.contract_hash,
-                'baseline':dict(baseline),'ending':{**ending,'timestamp':self.contract.scoreEndExclusive.isoformat(),'markObservedAt':ending['timestamp']},'asOf':self.contract.scoreEndExclusive.isoformat(),'netPnl':pnl,
-                **({'sourceSessionEvidence':self.calendar.report()} if self.calendar is not None else {}),
-                'return':pnl/baseline['equity'] if baseline['equity']>0 else None,
+                'baseline':dict(baseline),'ending':{**ending,'timestamp':actual_end.isoformat(),'markObservedAt':ending['timestamp']},'asOf':actual_end.isoformat(),'netPnl':pnl,
+                **({'sourceSessionEvidence':self.calendar.report()} if self.calendar is not None and not account_exhausted else {}),
+                **({'termination': termination} if termination else {}),
+                'return':pnl/baseline['equity'] if baseline['equity']>0 and not account_exhausted else None,
                 'maxDrawdown':self.max_drawdown,'maxDrawdownPct':self.max_drawdown_pct,
                 'activityCounts':dict(self.activity_counts),'scoredBars':self.scored_bars,'closedTradeAttributions':[dict(t) for t in self.closed_attributions],
                 'openCarry':dict(self.carry) if self.carry else None,
@@ -254,6 +273,7 @@ class SourceScoreLedger:
                  'days':self.days,'equityCurve':self.equity_curve,'drawdownCurve':self.drawdown_curve,
                  'windowCommission':self.window_commission,'lastAccounting':self.last_accounting,
                  'activityCounts':dict(self.activity_counts),
+                 **({'entrySuppressedAtExhaustion': True} if self.entry_suppressed_at_exhaustion else {}),
                  'calendar':self.calendar.snapshot() if self.calendar is not None else None}
         # JSON round-trip returns a detached transport-safe object.
         return json.loads(json.dumps(payload,allow_nan=False))
@@ -265,7 +285,8 @@ class SourceScoreLedger:
             payload={**payload,'activityCounts':{key:(0 if payload.get('scoredBars')==0 else None)
                 for key in ('signals','entrySignals','filledOrders')}}
         expected=set(result.snapshot())
-        if (not isinstance(payload,dict) or set(payload)!=expected
+        if (not isinstance(payload,dict) or set(payload) - {'entrySuppressedAtExhaustion'} != expected
+                or ('entrySuppressedAtExhaustion' in payload and payload['entrySuppressedAtExhaustion'] is not True)
                 or payload['schemaVersion']!='source-score-state.v1'
                 or payload['contractHash']!=result.contract.contract_hash
                 or type(payload['scoredBars']) is not int or payload['scoredBars']<0):
@@ -365,11 +386,16 @@ class SourceScoreLedger:
         amount=finite(p['windowCommission'])
         fills=round(amount/result.fee_per_side)
         entries=fills-len(p['closedAttributions'])
-        expected_counts={'filledOrders':fills,'entrySignals':entries,'signals':entries}
+        suppressed = p.get('entrySuppressedAtExhaustion', False)
+        if suppressed and (p['ending'] is None or p['ending']['equity'] > 0 or not p['closedAttributions']
+                or instant(p['closedAttributions'][-1]['exitTime']) != last_close):
+            raise ValueError('source_scoring_exhaustion_entry_accounting')
+        expected_counts={'filledOrders':fills,'entrySignals':entries + int(suppressed),'signals':entries + int(suppressed)}
         if (not math.isclose(amount,fills*result.fee_per_side,rel_tol=0,abs_tol=1e-8) or entries<0 or any(value is not None and value!=expected_counts[key]
                 for key,value in counts.items())):
             raise ValueError('source_scoring_checkpoint_activity_accounting')
         result.activity_counts=dict(counts)
+        result.entry_suppressed_at_exhaustion = suppressed
         result.days=p['days'];result.equity_curve=p['equityCurve'];result.drawdown_curve=p['drawdownCurve']
         result.window_commission=p['windowCommission']
         result.baseline=p['baseline'];result.ending=p['ending']
