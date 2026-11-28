@@ -1,14 +1,14 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
 };
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{RUN, ReportInput, SYMBOL, Source, Trade, utc_clock};
+use super::{ReportInput, SYMBOL, Source, Trade, utc_clock};
 use crate::{Result, invalid, json_line};
 
 const LIMIT: usize = 5000;
@@ -49,16 +49,18 @@ pub(super) fn build(
     let (mut observed, mut sequence) = (0, 0);
     let mut active: Option<&Trade> = None;
     let mut signal_epoch = None;
-    for line in input
-        .economics
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
+    let mut evidence = BufReader::new(File::open(&input.economics)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if evidence.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
         if line.starts_with(b"[\"BAR\",") && report_only {
             observed += 1;
             continue;
         }
-        let row: Vec<Value> = serde_json::from_slice(line)?;
+        let row: Vec<Value> = serde_json::from_slice(&line)?;
         let kind = row[0]
             .as_str()
             .ok_or_else(|| invalid("invalid Studio trace kind"))?;
@@ -153,7 +155,7 @@ pub(super) fn build(
             at
         };
         sequence += 1;
-        let event = json!({"sequence":sequence,"kind":kind,"runId":RUN,"eventTime":event_time,"sourceSignalKey":key,"facts":facts});
+        let event = json!({"sequence":sequence,"kind":kind,"runId":input.spec.run_id,"eventTime":event_time,"sourceSignalKey":key,"facts":facts});
         digest.update(event.to_string());
         digest.update(b"\n");
         *counts.entry(kind.to_owned()).or_default() += 1;
@@ -171,7 +173,7 @@ pub(super) fn build(
         stream.flush()?;
     }
     Ok(
-        json!({"schemaVersion":"native-execution-trace.v1","runId":RUN,"coverage":"ACTUAL_SHARED_KERNEL_OBSERVATIONS",
+        json!({"schemaVersion":"native-execution-trace.v1","runId":input.spec.run_id,"coverage":"ACTUAL_SHARED_KERNEL_OBSERVATIONS",
         "observedBars":observed,"sourceWindowCompleteness":"OWNED_BY_HISTORICAL_DATA_ADMISSION","finalChunkObserved":true,
         "eventCount":sequence,"counts":counts,"computationMetrics":computation(),"eventStreamHash":format!("{:x}",digest.finalize()),
         "limit":LIMIT,"truncated":sequence>LIMIT,"events":retained}),

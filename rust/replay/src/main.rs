@@ -29,6 +29,11 @@ fn json_line(output: &mut impl Write, value: impl Serialize) -> Result<()> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, output] = args.as_slice()
+        && command == "historical-studio"
+    {
+        return recorded::run_historical(&PathBuf::from(output), io::stdin().lock());
+    }
     if let [command, fixture, output, mode, scope, detail @ ..] = args.as_slice()
         && command == "bbe75-studio"
     {

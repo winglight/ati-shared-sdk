@@ -285,6 +285,7 @@ def run_case(fixture, output, mode, *, smoke=False, rust_bin=None, report_only=F
 
 
 def main():
+    global RUN_ID, WORKFLOW_DIGEST
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("output", type=Path)
@@ -292,7 +293,14 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--rust-bin", type=Path, help="Project native Rust execution facts into the complete Studio report")
     parser.add_argument("--report-only", action="store_true", help="Skip extra verification streams, retain the full Studio report")
+    parser.add_argument("--run-id", default=RUN_ID)
+    parser.add_argument("--workflow-digest", default=WORKFLOW_DIGEST,
+                        help="Explicit immutable workflow identity for a Python-only comparison fixture")
     args = parser.parse_args()
+    if args.rust_bin and (args.workflow_digest != WORKFLOW_DIGEST or args.run_id != RUN_ID):
+        parser.error("the legacy Rust fixture runner requires its original workflow identity and run ID")
+    RUN_ID = args.run_id
+    WORKFLOW_DIGEST = args.workflow_digest
     result = run_case(args.fixture, args.output, args.mode, smoke=args.smoke, rust_bin=args.rust_bin,
                       report_only=args.report_only)
     print(json.dumps(result), flush=True)

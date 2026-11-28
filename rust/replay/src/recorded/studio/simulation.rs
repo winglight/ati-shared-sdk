@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{
-    FEE, FRAMES, RUN, ReportInput, SYMBOL, Source, Trade,
+    FEE, FRAMES, ReportInput, SYMBOL, Source, Trade,
     audit::Audit,
     decorate,
     metrics::{Data, mean, round, trade_metrics},
@@ -31,7 +31,7 @@ const STAGES: [(&str, &[&str]); 6] = [
 ];
 
 fn window_days(input: &ReportInput) -> f64 {
-    ((input.end - input.start) as f64 / 86400.0).max(1.0 / 86400.0)
+    ((input.spec.end - input.spec.start) as f64 / 86400.0).max(1.0 / 86400.0)
 }
 
 fn signals(sources: &BTreeMap<i64, Source>, days: f64) -> Value {
@@ -292,7 +292,7 @@ pub(super) fn build(
         data.annualized
     };
     let mut display = json!({"tradingDays":data.days.len(),"annualizedReturn":annual,
-        "riskEnabled":input.workflow["runtimeSpecs"]["riskSpec"].as_object().is_some_and(|spec|!spec.is_empty() && spec.get("enabled")!=Some(&json!(false)))});
+        "riskEnabled":input.spec.workflow["runtimeSpecs"]["riskSpec"].as_object().is_some_and(|spec|!spec.is_empty() && spec.get("enabled")!=Some(&json!(false)))});
     if let Some(reason) = data.annualized_reason {
         display["annualizedReturnUnavailableReason"] = json!(reason);
     }
@@ -303,13 +303,13 @@ pub(super) fn build(
         "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
     Ok(
-        json!({"runId":RUN,"workflow":{"workflowId":request["workflowId"],"workflowVersion":null,"name":input.workflow["name"]},
+        json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
         "window":decorate(&window,json!({"symbols":[SYMBOL],"timeframes":FRAMES,"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
           "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
           "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":FEE},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
         "signalDiagnostics":{"status":"completed","summary":summary,"metrics":signal,
-          "baseline":{"experimentId":"baseline","label":"Baseline","kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
+          "baseline":{"experimentId":"baseline","label":if input.spec.request.is_some() {"Current configuration baseline"} else {"Baseline"},"kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
           "candidateComparisons":[],"suggestedNextSweep":{"available":false,"selectionPolicy":"comparable_sample_first","source":"simulation_runner","candidates":[]},
           "confidenceModel":confidence_model,"trackedMetrics":["signalCount","avgSignalsPerDay","targetSignalsPerDay","excessSignalRatio","directionAlternationRate","directionRepeatRate","trendStabilityAssessment"]},
         "riskDiagnostics":decorate(&risk,json!({"status":if audit.checked>0 {"completed"}else{"incomplete_evaluator_coverage"}})),

@@ -29,9 +29,7 @@ use crate::{
     plan::{POINT_VALUE, TICK_SIZE, Task},
 };
 
-const RUN: &str = "local-recorded-bbe75";
 const SYMBOL: &str = "MNQ";
-const CASH: f64 = 100_000.0;
 const FEE: &str = "fee_profile.ibkr_default.v2";
 const PRICE_VERSION: &str = "historical-execution-prices.v2";
 const FRAMES: [&str; 3] = ["1m", "5m", "15m"];
@@ -115,7 +113,7 @@ fn sources(input: &ReportInput, simulation: bool) -> BTreeMap<i64, Source> {
             identity["barIndex"] = json!(index);
             key
         } else {
-            spaced_digest(&json!({"runId":RUN,"signal":identity}))
+            spaced_digest(&json!({"runId":input.spec.run_id,"signal":identity}))
         };
         let order_id = digest(&json!({"kind":"entry","signal":identity,"barIndex":index,"timestamp":utc_z(d.time)}));
         (d.time, Source { key, signal: raw, index, order_id: format!("pending-entry-{}", &order_id[..16]) })
@@ -146,7 +144,7 @@ fn trades<'a>(
         let source = sources.get(&fill.source).ok_or_else(|| invalid("missing report source"))?;
         let points = (fill.price - fill.initial_stop).abs();
         let rule = exit.protection.as_ref().map(|_| exit.reason);
-        let mut slippage = json!({"model":"fixed_ticks","ticksPerFill":1.0,"tickSize":TICK_SIZE,
+        let mut slippage = json!({"model":"fixed_ticks","ticksPerFill":input.spec.slippage_ticks,"tickSize":TICK_SIZE,
             "entryRawPrice":fill.raw_price,"entryPriceImpact":(fill.price-fill.raw_price).abs(),
             "exitRawPrice":exit.raw_price,"exitPriceImpact":(exit.price-exit.raw_price).abs(),
             "executionPriceVersion":PRICE_VERSION});
@@ -171,6 +169,9 @@ fn trades<'a>(
 }
 
 fn request(input: &ReportInput, simulation: bool) -> Result<Value> {
+    if let Some(value) = &input.spec.request {
+        return Ok(value.clone());
+    }
     let source = if simulation {
         include_str!("contracts/simulation-request.json")
     } else {
@@ -179,7 +180,7 @@ fn request(input: &ReportInput, simulation: bool) -> Result<Value> {
     let frozen = serde_json::from_str(source)?;
     Ok(decorate(
         &frozen,
-        json!({"workflowId":input.workflow["workflowId"],"startTime":utc_z(input.start),"endTime":utc_z(input.end)}),
+        json!({"workflowId":input.spec.workflow["workflowId"],"startTime":utc_z(input.spec.start),"endTime":utc_z(input.spec.end)}),
     ))
 }
 
@@ -208,6 +209,12 @@ pub fn run(
     let clock = Instant::now();
     fs::create_dir(output)?;
     let input = execute(fixture, &output.join("rust-features"), smoke, true)?;
+    build(input, output, task, report_only, clock)
+}
+
+pub(super) fn build(
+    input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant,
+) -> Result<()> {
     let native = clock.elapsed().as_secs_f64();
     let report_started = Instant::now();
     let simulation = matches!(task, Task::Simulation);
@@ -215,8 +222,8 @@ pub fn run(
     let sources = sources(&input, simulation);
     let trades = trades(&input, &sources, simulation)?;
     let trace = trace::build(&input, &sources, &trades, output, report_only)?;
-    let window = json!({"startTime":utc_clock(input.start),"endTime":utc_clock(input.end),
-        "requestedStartTime":utc_clock(input.start),"executionStartTime":utc_clock(input.start),"warmupSkippedInterval":null});
+    let window = json!({"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),
+        "requestedStartTime":utc_clock(input.spec.start),"executionStartTime":utc_clock(input.spec.start),"warmupSkippedInterval":null});
     let data = metrics::Data::new(&input, &trades)?;
     let mut report = if simulation {
         simulation::build(&input, &sources, &trades, &data, &request, window, &trace)?
@@ -250,7 +257,7 @@ pub fn run(
         output,
         "measurement.json",
         &json!({"mode":if simulation {"simulation"} else {"backtest"},
-        "inputDigest":input.manifest_digest,"scoredBars":input.facts.execution.bars,"graphExecutor":"rust",
+        "inputDigest":input.spec.manifest_digest,"scoredBars":input.facts.execution.bars,"graphExecutor":"rust",
         "reportExecutor":"rust","closedTrades":trades.len(),"reportFields":fields,"elapsedAfterImports":clock.elapsed().as_secs_f64(),
         "rustReportPhases":{"nativeExecution":native,"reportAndReadback":report_started.elapsed().as_secs_f64()}}),
     )

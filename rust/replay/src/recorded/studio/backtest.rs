@@ -1,7 +1,9 @@
+use super::super::{CLOSED, EXPLICIT_END, HORIZONS, sample_indices};
+use super::utc_z;
 use serde_json::{Value, json};
 
 use super::{
-    CASH, FEE, FRAMES, PRICE_VERSION, RUN, ReportInput, SYMBOL, Trade, decorate,
+    FEE, FRAMES, PRICE_VERSION, ReportInput, SYMBOL, Trade, decorate,
     metrics::{DAY_BASIS, DAY_VERSION, Data, MARKET_ZONE, mean, moments},
     trace, utc_clock,
 };
@@ -15,7 +17,7 @@ pub(super) fn build(
     window: Value,
 ) -> Result<Value> {
     let native = &input.facts.execution;
-    let total_pnl = data.ending - CASH;
+    let total_pnl = data.ending - input.spec.initial_cash;
     let (avg, dev) = moments(&data.returns);
     let downside: Vec<_> = data
         .returns
@@ -40,11 +42,11 @@ pub(super) fn build(
         value.is_finite().then_some(value)
     });
     let mut execution = json!({"executionPriceVersion":PRICE_VERSION,"metricBasis":DAY_BASIS,"metricVersion":DAY_VERSION,
-        "sessionCount":data.days.len(),"annualizationSessions":252,"initialCash":CASH,"entryRejections":{},"endingEquity":data.ending,
-        "totalReturn":total_pnl/CASH,"annualizedReturn":data.annualized,"calmarRatio":calmar,"sharpeRatio":adjusted(dev),"sortinoRatio":adjusted(downside_dev),
+        "sessionCount":data.days.len(),"annualizationSessions":252,"initialCash":input.spec.initial_cash,"entryRejections":{},"endingEquity":data.ending,
+        "totalReturn":total_pnl/input.spec.initial_cash,"annualizedReturn":data.annualized,"calmarRatio":calmar,"sharpeRatio":adjusted(dev),"sortinoRatio":adjusted(downside_dev),
         "totalPnl":total_pnl,"commissionToPnlRatio":if total_pnl.abs()>1e-9 {data.fees/total_pnl.abs()} else {0.0},
         "maxDrawdown":native.max_drawdown,"maxDrawdownPct":native.max_drawdown_pct,"commission":data.fees,
-        "commissionModel":"ibkr","feeProfileId":FEE,"slippage":1.0});
+        "commissionModel":request["execution"]["commissionModel"],"feeProfileId":FEE,"slippage":input.spec.slippage_ticks});
     let mut unavailable = serde_json::Map::new();
     if let Some(reason) = data.annualized_reason {
         unavailable.insert("annualizedReturn".into(), json!(reason));
@@ -85,7 +87,7 @@ pub(super) fn build(
         "expectancyPerTrade":mean(total_pnl,count),"winRate":mean(data.wins.len() as f64,count),"winCount":data.wins.len(),"lossCount":data.losses.len(),
         "avgWin":mean(profit,data.wins.len()),"avgLoss":mean(loss,data.losses.len()),
         "avgHoldingSeconds":mean(trades.iter().map(|trade|(trade.exit.time-trade.fill.time) as f64).sum(),count),
-        "largestWin":data.wins.iter().copied().reduce(f64::max).unwrap_or_default(),"largestLoss":largest_loss,"largestLossPct":largest_loss/CASH,
+        "largestWin":data.wins.iter().copied().reduce(f64::max).unwrap_or_default(),"largestLoss":largest_loss,"largestLossPct":largest_loss/input.spec.initial_cash,
         "profitFactor":if loss<0.0 {profit/loss.abs()} else {profit},"avgMae":mean(trades.iter().map(|t|t.exit.mae).sum(),count),
         "avgMfe":mean(trades.iter().map(|t|t.exit.mfe).sum(),count),
         "orderRunnerExitProtection":{"planned":0,"filled":0,"fallbackUsed":0,"avgAttempts":0.0,"avgRealizedSlippageTicks":0.0}});
@@ -99,7 +101,9 @@ pub(super) fn build(
             "shape":if buy{"arrowDown"}else{"arrowUp"},"text":format!("exit {:.2}",trade.exit.net),"price":trade.exit.price,"tradeId":trade.row["tradeId"]}));
     }
     let (mut equity, mut drawdown) = (Vec::new(), Vec::new());
-    for &(epoch, value, drop) in &native.extrema {
+    let points = input.display.as_ref().map_or(5000, |display| display.points);
+    for index in sample_indices(native.extrema.len(), points) {
+        let (epoch, value, drop) = native.extrema[index];
         let time = utc_clock(epoch);
         equity.push(json!({"time":time,"value":value}));
         drawdown.push(json!({"time":time,"value":drop}));
@@ -109,17 +113,56 @@ pub(super) fn build(
         .iter()
         .map(|row| json!({"date":row["date"],"pnl":row["pnl"]}))
         .collect::<Vec<_>>();
+    let mut chart = Vec::new();
+    let mut buy_and_hold = Vec::new();
+    let mut entry_rows = Vec::new();
+    if let Some(display) = &input.display {
+        let initial = display.sampled.first().expect("validated chart");
+        for index in sample_indices(display.sampled.len(), display.points) {
+            let bar = &display.sampled[index];
+            let stamp = utc_z(bar.end - 60);
+            let mut row = json!({"timestamp":stamp,"time":stamp,"symbol":SYMBOL,
+                "open":bar.open,"high":bar.high,"low":bar.low,"close":bar.close,"volume":bar.volume});
+            if bar.source_flags & EXPLICIT_END != 0 {
+                row["end"] = json!(utc_z(bar.end));
+            }
+            if bar.source_flags & CLOSED != 0 {
+                row["isClosed"] = json!(true);
+            }
+            chart.push(row);
+            buy_and_hold.push(json!({"time":utc_clock(bar.end-60),
+                "value":input.spec.initial_cash + (bar.close - initial.close) * POINT_VALUE}));
+        }
+        for trade in trades {
+            let closes = if display.virtual_windows {
+                let Ok(index) = display.sampled.binary_search_by_key(&trade.fill.time, |bar|bar.end-60) else {
+                    continue;
+                };
+                HORIZONS.map(|offset| display.sampled.get(index + offset).map(|bar| bar.close))
+            } else {
+                display.closes[&trade.fill.index]
+            };
+            let horizons: Vec<_> = HORIZONS.into_iter().zip(closes).map(|(horizon, close)| {
+                let pnl = close.map(|close| trade.fill.side.direction() * (close - trade.fill.price));
+                json!({"horizonBars":horizon,"pnl":pnl,"pnlPercent":pnl.map(|pnl|pnl/trade.fill.price*100.0)})
+            }).collect();
+            entry_rows.push(json!({"tradeId":trade.row["tradeId"],"timestamp":trade.row["entryTime"],
+                "side":trade.row["side"],"entryPrice":trade.fill.price,"holdingSeconds":trade.row["holdingSeconds"],
+                "horizons":horizons}));
+        }
+    }
     let signals = input.decisions.len();
+    let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
     Ok(
-        json!({"runId":RUN,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":null,"name":input.workflow["name"],"specHash":null,
-            "auditProvenance":input.workflow["metadata"]["auditProvenance"]},
+        json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
+            "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":[SYMBOL],"timeframe":"1m","timeframes":FRAMES},
         "execution":execution,"signals":{"count":signals,"entryCount":signals,"exitCount":0,"reverseCount":0,"unclassifiedCount":0,
-          "evaluatedBars":native.bars,"firstSignalTime":input.decisions.first().map(|d|utc_clock(d.time)),"lastSignalTime":input.decisions.last().map(|d|utc_clock(d.time)),"entryRows":[]},
-        "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":null,"triggerCounts":data.trigger_counts,
+          "evaluatedBars":native.bars,"firstSignalTime":input.decisions.first().map(|d|utc_clock(d.time)),"lastSignalTime":input.decisions.last().map(|d|utc_clock(d.time)),"entryRows":entry_rows},
+        "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":metadata["eeVariantId"],"triggerCounts":data.trigger_counts,
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
-        "request":request,"curves":{"equity":equity,"buyAndHold":[],"drawdown":drawdown,"dailyPnl":daily_pnl,"dataDayEquity":data.days},
-        "chart":{"bars":[],"markers":markers},"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
+        "request":request,"curves":{"equity":equity,"buyAndHold":buy_and_hold,"drawdown":drawdown,"dailyPnl":daily_pnl,"dataDayEquity":data.days},
+        "chart":{"bars":chart,"markers":markers},"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
         "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":FEE},
         "propFirmEvaluation":null,"propFirmMonteCarlo":null,"dataDayEquityContract":data.day_contract}),
     )

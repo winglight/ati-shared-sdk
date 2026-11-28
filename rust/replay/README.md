@@ -75,3 +75,39 @@ serialization and report readback. Docker setup time is recorded separately.
 Five matched pairs per task are used to compute the long-fixture speedup. The
 output includes every event and trade projection, timing and memory, the first
 divergence if present, and a summary.
+
+## Prepared Studio tasks
+
+`historical-studio OUTPUT` accepts the versioned
+`ati-studio-historical-plan.v1` contract. The SDK Python package includes
+`ati_shared_sdk.common.rust_historical.run_historical_studio` for subprocess
+lifecycle, bar framing, cancellation, and report readback. Its normal Python
+package installation supplies the adapter. Build and provision the Rust
+executable separately with Cargo. The market reader remains with the service
+that prepared the immutable references.
+
+The plan contains the task kind, run identity, effective workflow and request,
+scoring window and optional report sampling metadata. The executor validates
+the plan and emits `READY` before reading bars. The data stream supplies
+independent 15m, 5m and 1m series in that order. Each series contains frames
+of up to 8192 rows, followed by a zero-length frame. The final frame is
+followed by EOF. The plan is UTF-8 JSON with a little-endian 32-bit byte length.
+A bar frame starts with a little-endian 32-bit row count. Each row contains
+the signed 64-bit UTC label, signed 32-bit New York close second, five
+binary64 OHLCV values and one flag byte. Bits 0 and 1 retain the source's
+explicit end and closed indication. All numeric values use little-endian
+encoding. A successful exit publishes `studio-report.json`, `trades.json`
+and `measurement.json` to the caller-owned output directory.
+
+Both task kinds currently accept the three-clock MACD/RSI/EMA/pivot workflow
+family. The compiler binds indicator periods from the workflow and checks
+the rest of its semantic structure against the validated graph. Execution
+supports single-position MNQ baseline requests with the IBKR default fee
+profile, next observed open, configured fixed-tick slippage and the validated
+reference-price stop, reward/risk take-profit and terminal flatten policies.
+Simulation carries the original request identity into the account audit.
+Backtest chart sampling follows the ordinary Studio report windows. Raw bars
+are held in bounded windows, with 15m EMA and 5m signal context retained as
+derived values. Unsupported strategies, source models, task policies and
+post-run analysis requests return an error. The frozen `bbe75-studio`
+command is still available for offline comparison.

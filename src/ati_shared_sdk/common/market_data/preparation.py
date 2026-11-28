@@ -420,6 +420,43 @@ def _set_study_simulation_sessions(request):
 
 
 class HistoricalMarketDataPipeline:
+    async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str):
+        """Stream the existing prepared source, including its frozen warmup prefix."""
+        locator = request.market_data_snapshot_locator
+        manifest = decode_reference_locator(locator)
+        key = f"{symbol}|{timeframe}"
+        required_maps = ("datasetStartTimes", "datasetEndTimes", "sourceDatasetVersions", "sourceManifestHashes")
+        if (manifest.get("referencePreparationComplete") is not True
+                or manifest.get("sourceIdentityPinned") is not True
+                or manifest.get("endExclusive") is not True
+                or not all((manifest.get(field) or {}).get(key) for field in required_maps)
+                or (manifest.get("datasetEndExclusive") or {}).get(key, True) is not True):
+            raise ValueError("RUST_STUDIO_PINNED_END_EXCLUSIVE_SOURCE_REQUIRED")
+
+        def clock(value):
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+        start = max(clock(manifest["startTime"]), clock(manifest["datasetStartTimes"][key]))
+        # The ordinary worker includes a bar on the requested final label
+        # when that label is inside the source's half-open coverage.
+        end = min(request.end_time + timedelta(microseconds=1), clock(manifest["endTime"]),
+                  clock(manifest["datasetEndTimes"][key]))
+        binding = (getattr(request, "market_data_source_bindings", None) or {}).get(key) or {}
+        profile = (manifest.get("datasetProfiles") or {}).get(key) or {}
+        if (binding.get("sourceVersionId") not in (None, manifest["sourceDatasetVersions"][key])
+                or binding.get("datasetId") not in (None, profile.get("datasetId"))):
+            raise ValueError("RUST_STUDIO_SOURCE_BINDING_MISMATCH")
+        version, checksum = manifest["sourceDatasetVersions"][key], manifest["sourceManifestHashes"][key]
+        count = sum(reference["rowCount"] for reference in manifest["references"] if reference["datasetKey"] == key)
+        if count != (manifest.get("datasetRowCounts") or {}).get(key):
+            raise ValueError("RUST_STUDIO_REFERENCE_COUNT_MISMATCH")
+        async for batch in self._cache_reader.iter_bar_batches(
+            locator, symbol=symbol, timeframe=timeframe, start=start, end=end,
+            source_version=version, source_manifest=checksum,
+            **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request)),
+        ):
+            yield batch
+
     async def iter_replay_timestamps(self, request: Any):
         """Index replay windows without decoding the complete OHLC dataset."""
         model = request_historical_bar_model(request)

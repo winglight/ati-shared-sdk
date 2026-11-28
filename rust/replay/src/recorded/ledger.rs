@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, io::Write};
 
+use super::ReportSpec;
+
 use serde::Serialize;
 
 use super::{
@@ -14,10 +16,9 @@ use crate::{
 };
 
 const FEE_PER_SIDE: f64 = 0.61;
-const INITIAL_CASH: f64 = 100_000.0;
 
 impl Side {
-    fn direction(self) -> f64 {
+    pub(super) fn direction(self) -> f64 {
         match self {
             Self::Long => 1.0,
             Self::Short => -1.0,
@@ -129,9 +130,12 @@ pub(super) struct Ledger<'a, W> {
     pending: Option<(i64, Side, f64, String)>,
     position: Option<Position>,
     cash: f64,
-    account: Account,
+    account: Option<Account>,
     execution: ReportExecution,
-    total: usize,
+    total: Option<usize>,
+    stride: Option<usize>,
+    report_points: usize,
+    slippage: f64,
 }
 
 #[derive(Serialize)]
@@ -169,6 +173,8 @@ pub(super) struct Exit {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReportExecution {
+    #[serde(skip)]
+    last_equity: (i64, f64, f64),
     pub(super) bars: usize,
     pub(super) last_bar: i64,
     pub(super) peak: f64,
@@ -190,14 +196,15 @@ impl ReportExecution {
         drawdown
     }
 
-    fn observe(&mut self, bar: Bar, equity: f64, total: usize) {
+    fn observe(&mut self, bar: Bar, equity: f64, total: Option<usize>, stride: Option<usize>) {
         let day = self.days.entry(account::market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;
         let drawdown = self.update_equity(equity);
         let time = bar.end - 60;
-        if self.bars % total.div_ceil(5000) == 0 || self.bars + 1 == total {
-            self.extrema.push((time, equity, drawdown));
+        self.last_equity = (time, equity, drawdown);
+        if stride.is_none_or(|stride| self.bars % stride == 0) || total == Some(self.bars + 1) {
+            self.extrema.push(self.last_equity);
         }
         self.last_bar = time;
         self.bars += 1;
@@ -209,21 +216,24 @@ impl ReportExecution {
 pub(super) struct ReportFacts {
     pub(super) schema: &'static str,
     pub(super) execution: ReportExecution,
-    pub(super) account: AccountReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) account: Option<AccountReceipt>,
 }
 
 impl<'a, W: Write> Ledger<'a, W> {
-    pub fn new(out: &'a mut W, total: usize) -> Self {
+    pub fn new(out: &'a mut W, total: Option<usize>, stride: Option<usize>, report_points: usize, spec: &ReportSpec) -> Self {
+        let initial_cash = spec.initial_cash;
         Self {
             out,
             pending: None,
             position: None,
-            cash: INITIAL_CASH,
-            account: Account::new(INITIAL_CASH),
+            cash: initial_cash,
+            account: spec.record_account.then(|| Account::new(initial_cash)),
             execution: ReportExecution {
                 bars: 0,
                 last_bar: 0,
-                peak: INITIAL_CASH,
+                last_equity: (0, initial_cash, 0.0),
+                peak: initial_cash,
                 max_drawdown: 0.0,
                 max_drawdown_pct: 0.0,
                 days: BTreeMap::new(),
@@ -233,15 +243,18 @@ impl<'a, W: Write> Ledger<'a, W> {
                 exits: Vec::new(),
             },
             total,
+            stride,
+            report_points,
+            slippage: spec.slippage_ticks * TICK_SIZE,
         }
     }
 
-    pub fn step(&mut self, bar: Bar, signal: Option<(Side, f64)>) -> Result<()> {
+    pub fn step(&mut self, bar: Bar, signal: Option<(Side, f64)>) -> Result<bool> {
         let time = bar.end - 60;
         let mut filled = false;
         if let Some((source, side, reference, account_key)) = self.pending.take() {
             let direction = side.direction();
-            let price = bar.open + direction * TICK_SIZE;
+            let price = bar.open + direction * self.slippage;
             let stop = reference - direction * TICK_SIZE;
             let risk = (price - stop) * direction;
             if risk <= 0.0 {
@@ -269,7 +282,9 @@ impl<'a, W: Write> Ledger<'a, W> {
                 initial_stop: stop,
                 regular_hours: account::regular_hours(bar),
             });
-            self.account.event(Step::Fill { time });
+            if let Some(account) = &mut self.account {
+                account.event(Step::Fill { time });
+            }
             json_line(self.out, ("FILL", time, price))?;
             json_line(self.out, ("ORDER_TERMINAL", time, "FILLED", true))?;
             if source >= time {
@@ -281,28 +296,30 @@ impl<'a, W: Write> Ledger<'a, W> {
             .position
             .as_ref()
             .and_then(|position| position.protective_fill(bar));
-        let pre_equity = self.position.as_ref().map_or(self.cash, |position| {
-            let mark = position.adverse_mark(self.cash, bar);
-            match &protection {
-                Some(fill) if fill.reason == "stop_loss" => {
-                    mark.max(position.mark(self.cash, fill.raw_price))
+        let clock = self.account.as_ref().map(|_| Clock::new(bar));
+        if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
+            let pre_equity = self.position.as_ref().map_or(self.cash, |position| {
+                let mark = position.adverse_mark(self.cash, bar);
+                match &protection {
+                    Some(fill) if fill.reason == "stop_loss" => {
+                        mark.max(position.mark(self.cash, fill.raw_price))
+                    }
+                    _ => mark,
                 }
-                _ => mark,
-            }
-        });
-        let clock = Clock::new(bar);
-        self.account.observe(
-            &clock,
-            self.position.as_ref(),
-            self.cash,
-            pre_equity,
-            filled,
-            signal.is_some(),
-        )?;
+            });
+            account.observe(
+                clock,
+                self.position.as_ref(),
+                self.cash,
+                pre_equity,
+                filled,
+                signal.is_some(),
+            )?;
+        }
         if let Some((side, _)) = signal {
             self.execution.signals.insert(time, self.execution.bars);
-            if let Some(position) = &self.position {
-                self.account.event(Step::Blocked {
+            if let Some((account, position)) = self.account.as_mut().zip(self.position.as_ref()) {
+                account.event(Step::Blocked {
                     time,
                     blocker: position.account_key.clone(),
                 });
@@ -321,7 +338,7 @@ impl<'a, W: Write> Ledger<'a, W> {
             position.mfe = position.mfe.max(favorable);
             position.mae = position.mae.max(-favorable);
             if let Some(protection) = protection {
-                let slipped = protection.raw_price - position.side.direction() * TICK_SIZE;
+                let slipped = protection.raw_price - position.side.direction() * self.slippage;
                 let exit = if protection.reason == "stop_loss" {
                     slipped
                 } else if position.side == Side::Short {
@@ -342,7 +359,9 @@ impl<'a, W: Write> Ledger<'a, W> {
             }
         }
         if let Some((side, reference)) = signal.filter(|_| was_flat) {
-            self.account.event(Step::Admission { time });
+            if let Some(account) = &mut self.account {
+                account.event(Step::Admission { time });
+            }
             json_line(
                 self.out,
                 ("OPPORTUNITY", bar.end, false, false, false, true),
@@ -360,14 +379,9 @@ impl<'a, W: Write> Ledger<'a, W> {
             .position
             .as_ref()
             .map_or(self.cash, |position| position.adverse_mark(self.cash, bar));
-        self.account.observe(
-            &clock,
-            self.position.as_ref(),
-            self.cash,
-            post_equity,
-            false,
-            false,
-        )?;
+        if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
+            account.observe(clock, self.position.as_ref(), self.cash, post_equity, false, false)?;
+        }
         let held = self.position.as_ref().map(|position| {
             (
                 position.side.position(),
@@ -382,12 +396,12 @@ impl<'a, W: Write> Ledger<'a, W> {
             self.cash
                 + (bar.close - position.entry_price) * (POINT_VALUE * position.side.direction())
         });
-        self.execution.observe(bar, equity, self.total);
+        self.execution.observe(bar, equity, self.total, self.stride);
         json_line(
             self.out,
             ("BAR", time, self.cash, equity, held, self.pending.is_some()),
         )?;
-        Ok(())
+        Ok(filled)
     }
 
     fn settle(
@@ -426,7 +440,9 @@ impl<'a, W: Write> Ledger<'a, W> {
             holding_bars: position.holding_bars,
             protection,
         });
-        self.account.event(Step::Settlement { time });
+        if let Some(account) = &mut self.account {
+            account.event(Step::Settlement { time });
+        }
         let kind = if reason == "flatten_at_end" {
             "EXIT"
         } else {
@@ -452,10 +468,13 @@ impl<'a, W: Write> Ledger<'a, W> {
     }
 
     pub fn finish(mut self, bar: Bar) -> Result<ReportFacts> {
+        if self.execution.extrema.last().is_some_and(|sample| sample.0 != self.execution.last_bar) {
+            self.execution.extrema.push(self.execution.last_equity);
+        }
         if let Some(position) = &self.position {
             self.settle(
                 bar,
-                bar.close - position.side.direction() * TICK_SIZE,
+                bar.close - position.side.direction() * self.slippage,
                 bar.close,
                 "flatten_at_end",
                 None,
@@ -472,13 +491,22 @@ impl<'a, W: Write> Ledger<'a, W> {
                 .last_mut()
                 .expect("observed terminal curve sample") = (bar.end - 60, self.cash, drawdown);
         }
-        if self.execution.bars != self.total || self.pending.is_some() {
+        if self.total.is_some_and(|expected| self.execution.bars != expected) || self.pending.is_some() {
             return Err(invalid("incomplete BBE75 report facts"));
+        }
+        let total = self.execution.bars;
+        if self.stride.is_none() {
+            let interval = total.div_ceil(self.report_points);
+            let mut index = 0;
+            self.execution.extrema.retain(|_| {
+                index += 1;
+                (index - 1) % interval == 0 || index == total
+            });
         }
         Ok(ReportFacts {
             schema: "ati-bbe75-studio-facts.v1",
             execution: self.execution,
-            account: self.account.finish(self.total)?,
+            account: self.account.map(|account| account.finish(total)).transpose()?,
         })
     }
 }

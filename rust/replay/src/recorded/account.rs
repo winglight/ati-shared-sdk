@@ -62,7 +62,8 @@ pub(super) fn source_key(time: i64, side: Side, price: f64, reference: f64) -> S
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BarClock<'a> {
-    end: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<&'a str>,
     timestamp: &'a str,
 }
 
@@ -136,6 +137,7 @@ pub(super) struct Clock {
     open_iso: String,
     open_text: String,
     close_text: String,
+    explicit_end: bool,
 }
 
 impl Clock {
@@ -146,6 +148,7 @@ impl Clock {
             day: (local_open_clock(bar) + 6 * 3600).div_euclid(DAY),
             open_text: open_iso.replace('T', " "),
             close_text: utc_clock(bar.end).replace('T', " "),
+            explicit_end: bar.source_flags & super::EXPLICIT_END != 0,
             open_iso,
         }
     }
@@ -199,7 +202,7 @@ impl Account {
             action: "allow",
             balance,
             bar_clock: BarClock {
-                end: &clock.close_text,
+                end: clock.explicit_end.then_some(&clock.close_text),
                 timestamp: &clock.open_text,
             },
             effective_daily_loss_amount: None,

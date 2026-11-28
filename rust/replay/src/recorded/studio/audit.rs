@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    CASH, RUN, ReportInput, SYMBOL, Source, Trade, decorate, digest, take_fields, utc_clock,
+    ReportInput, SYMBOL, Source, Trade, decorate, digest, take_fields, utc_clock,
 };
 use crate::{Result, invalid, recorded::account::Step};
 
@@ -48,11 +48,11 @@ fn pending(
     )
 }
 
-fn configuration() -> Value {
+fn configuration(cash: f64) -> Value {
     let rulebook = json!({"schemaVersion":"strategy-risk-runtime.v3","enabled":true,
         "rules":{"preEntry":[],"order":[],"pendingOrder":[],"position":[],"account":[],"global":[]}});
     let hash = digest(&rulebook);
-    json!({"initialCash":CASH,"maxDailyLossFraction":null,"derivedDailyLossAmount":null,"effectiveDailyLossAmount":null,
+    json!({"initialCash":cash,"maxDailyLossFraction":null,"derivedDailyLossAmount":null,"effectiveDailyLossAmount":null,
         "sessionTimezone":"America/Chicago","sessionReopenTime":"17:00","riskSpec":rulebook,"riskSpecDigest":hash,"currency":null,
         "currencySource":"unspecified","replayTimeframe":"1m","preFoldRiskSpec":rulebook,"preFoldRiskSpecDigest":hash,
         "preFoldDailyLossLimits":[],"rules":[]})
@@ -72,13 +72,13 @@ impl Audit {
         request: &Value,
         execution: &Value,
     ) -> Result<Self> {
-        let receipt = &input.facts.account;
+        let receipt = input.facts.account.as_ref().ok_or_else(|| invalid("missing account receipt"))?;
         let bars = input.facts.execution.bars;
         require(
             receipt.advance_count == 2 * bars,
             "account observations fail bar coverage",
         )?;
-        let config = configuration();
+        let config = configuration(input.spec.initial_cash);
         let config_digest = digest(&config);
         let mut proofs = BTreeMap::new();
         let mut source_stream = Sha256::new();
@@ -95,9 +95,9 @@ impl Audit {
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
         let mut active: Option<&Trade> = None;
-        let mut cash = CASH;
+        let mut cash = input.spec.initial_cash;
         let mut session = "";
-        let mut session_balance = CASH;
+        let mut session_balance = input.spec.initial_cash;
         let mut settled = BTreeSet::new();
         for (before, step) in &receipt.steps {
             require(
@@ -291,7 +291,7 @@ impl Audit {
                         settlements.contains_key(time)
                             && lot.exit.time == *time
                             && settled.insert(key)
-                            && lot.fill.time >= input.start
+                            && lot.fill.time >= input.spec.start
                             && *time <= input.facts.execution.last_bar + 60,
                         "settlement failed causal identity or chronology",
                     )?;
@@ -367,8 +367,8 @@ impl Audit {
             economic.update(b"\n");
         }
         let account_digest = digest(&account);
-        let replay = json!({"schemaVersion":"shared-replay-proof.v1","runId":RUN,"workflowId":request["workflowId"],
-            "startTime":utc_clock(input.start),"endTime":utc_clock(input.end),"timeframe":"1m","observedBars":bars,"expectedBars":bars,
+        let replay = json!({"schemaVersion":"shared-replay-proof.v1","runId":input.spec.run_id,"workflowId":request["workflowId"],
+            "startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),"timeframe":"1m","observedBars":bars,"expectedBars":bars,
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
         let counts = json!({"sourceOccurrences":sources.len(),"riskEvents":checked,"orderEvents":checked,"tradeEvents":trades.len(),
             "riskBlocked":0,"nonEntrySignals":0,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":0,"rejectedOrders":0});
@@ -377,9 +377,9 @@ impl Audit {
             "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":true,"filledEntryConservation":true});
         let summary = json!({"schemaVersion":VERSION,"status":"PASS","scope":SCOPE,"crossRunnerParity":false,
             "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":[],"reasons":[]});
-        let identity = json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
+        let identity = input.spec.request_identity.clone().unwrap_or_else(|| json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
             "workflowHash":null,"requestHash":digest(request),"candidateHash":null,"planHash":null,"engineDigest":null,"executionContractHash":null,
-            "sourceFingerprint":null,"window":{"startTime":utc_clock(input.start),"endTime":utc_clock(input.end)}});
+            "sourceFingerprint":null,"window":{"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end)}}));
         let mut attestation = json!({"schemaVersion":"shared-account-audit-receipt.v1","auditorVersion":"shared-account-native-audit.v1",
             "source":"native_shared_account_audit","status":"PASS","checks":{"configuration":true,"sourceCoverage":true,"journalChronology":true,
                 "admissionDisposition":true,"fillSettlementIdentity":true,"accountStateTransitions":true},

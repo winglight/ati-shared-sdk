@@ -1,7 +1,7 @@
 //! Native market-only prefix for the frozen BBE75 three-clock workflow.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Seek, Write},
     path::Path,
@@ -11,6 +11,7 @@ use arrow_array::{Float64Array, Int32Array, Int64Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::DataType;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -21,8 +22,10 @@ use crate::{
 
 mod account;
 mod ledger;
+mod historical;
 mod studio;
 
+pub use historical::run as run_historical;
 pub use studio::run as run_studio;
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
@@ -59,6 +62,8 @@ struct Bar {
     low: f64,
     close: f64,
     ny_close_second: i32,
+    volume: f64,
+    source_flags: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -77,14 +82,99 @@ struct Decision {
     structure_extreme: f64,
 }
 
-struct ReportInput {
+struct ReportSpec {
     start: i64,
     end: i64,
+    run_id: String,
+    initial_cash: f64,
+    slippage_ticks: f64,
+    request: Option<Value>,
+    request_identity: Option<Value>,
+    backtest_metadata: Option<Value>,
+    record_account: bool,
     manifest_digest: String,
     workflow: serde_json::Value,
+}
+
+struct ReportInput {
+    spec: ReportSpec,
     facts: ledger::ReportFacts,
     decisions: Vec<Decision>,
-    economics: Vec<u8>,
+    economics: std::path::PathBuf,
+    display: Option<Display>,
+}
+
+const EXPLICIT_END: u8 = 1;
+const CLOSED: u8 = 2;
+const HORIZONS: [usize; 4] = [1, 3, 6, 12];
+
+struct Display {
+    sampled: Vec<Bar>,
+    window_ends: VecDeque<i64>,
+    window_limit: usize,
+    virtual_windows: bool,
+    points: usize,
+    window: Vec<Bar>,
+    active: VecDeque<usize>,
+    closes: BTreeMap<usize, [Option<f64>; 4]>,
+}
+
+impl Display {
+    fn new(points: usize, ends: Vec<i64>) -> Self {
+        Self {
+            sampled: Vec::new(),
+            window_limit: points.div_ceil(ends.len().max(1)).max(2),
+            virtual_windows: !ends.is_empty(),
+            window_ends: ends.into(),
+            points,
+            window: Vec::new(),
+            active: VecDeque::new(),
+            closes: BTreeMap::new(),
+        }
+    }
+
+    fn flush_window(&mut self) {
+        self.sampled.extend(sample_indices(self.window.len(), self.window_limit).map(|index| self.window[index]));
+        self.window.clear();
+    }
+
+    fn observe(&mut self, index: usize, bar: Bar, filled: bool) -> Result<()> {
+        if self.virtual_windows {
+            while self.window_ends.front().is_some_and(|end| bar.end - 60 > *end) {
+                self.flush_window();
+                self.window_ends.pop_front();
+            }
+            if self.window_ends.is_empty() {
+                return Err(invalid("RUST_STUDIO_CHART_WINDOW_MISMATCH"));
+            }
+        }
+        if self.window.len() >= historical::MAX_BATCH {
+            return Err(invalid("RUST_STUDIO_CHART_WINDOW_LIMIT"));
+        }
+        self.window.push(bar);
+        if self.virtual_windows {
+            return Ok(());
+        }
+        for &entry in &self.active {
+            if let Some(slot) = HORIZONS.iter().position(|&offset| index - entry == offset) {
+                self.closes.get_mut(&entry).expect("active entry")[slot] = Some(bar.close);
+            }
+        }
+        while self.active.front().is_some_and(|entry| index - entry >= HORIZONS[3]) {
+            self.active.pop_front();
+        }
+        if filled {
+            self.active.push_back(index);
+            self.closes.insert(index, [None; 4]);
+        }
+        Ok(())
+    }
+}
+
+fn sample_indices(total: usize, maximum: usize) -> impl Iterator<Item = usize> {
+    let count = total.min(maximum);
+    let step = if total <= maximum { 1.0 } else { (total - 1) as f64 / (maximum - 1) as f64 };
+    (0..count).map(move |index| (index as f64 * step).round_ties_even() as usize)
 }
 
 #[derive(Clone, Copy)]
@@ -103,14 +193,14 @@ fn pivot_reference(
     pivots: &mut VecDeque<ConfirmedPivot>,
     high: bool,
     index: usize,
-    bars: &[Bar],
+    bars: &VecDeque<Bar>,
 ) -> Option<f64> {
-    let bar = bars[index];
-    if index >= 4 {
-        let center = bars[index - 2];
+    let bar = bars[0];
+    if bars.len() == 5 {
+        let center = bars[2];
         let price = if high { center.high } else { center.low };
         if [0, 1, 3, 4].into_iter().all(|distance| {
-            let neighbor = bars[index - distance];
+            let neighbor = bars[distance];
             if high {
                 price > neighbor.high
             } else {
@@ -142,22 +232,54 @@ fn pivot_reference(
         .map(|pivot| pivot.price)
 }
 
-fn signal_bars(bars: &[Bar], trend: &[Bar], trace: &mut impl Write) -> Result<Vec<SignalBar>> {
-    let mut slow_ema = Ema::new(200);
+#[derive(Clone, Copy)]
+struct Momentum {
+    ema: u32,
+    macd: [u32; 3],
+    rsi: u32,
+}
+
+const BBE75: Momentum = Momentum { ema: 200, macd: [12, 26, 9], rsi: 14 };
+
+#[derive(Clone, Copy)]
+struct TrendFeature {
+    end: i64,
+    value: f64,
+    rising: bool,
+    falling: bool,
+}
+
+fn trend_features(bars: impl Iterator<Item = Result<Bar>>, length: u32) -> Result<Vec<TrendFeature>> {
+    let mut ema = Ema::new(length);
+    bars.map(|bar| {
+        let row = bar?;
+        let value = ema.update(row.close);
+        Ok(TrendFeature { end: row.end, value, rising: row.close > value, falling: row.close < value })
+    }).collect()
+}
+
+fn signal_bars(
+    bars: impl Iterator<Item = Result<Bar>>, trend: &[TrendFeature], mut trace: Option<&mut dyn Write>, params: Momentum,
+) -> Result<Vec<SignalBar>> {
     let mut trend = trend.iter().copied().peekable();
     let mut last_trend = None;
-    let mut macd = Macd::new(12, 26, 9);
-    let mut rsi = Rsi::new(14);
+    let [fast, slow, smoothing] = params.macd;
+    let mut macd = Macd::new(fast, slow, smoothing);
+    let mut rsi = Rsi::new(params.rsi);
     let mut previous: Option<(f64, f64)> = None;
     let (mut high_pivots, mut low_pivots) = (VecDeque::new(), VecDeque::new());
-    bars.iter()
-        .enumerate()
-        .map(|(index, bar)| {
+    let mut recent = VecDeque::with_capacity(5);
+    bars.enumerate().map(|(index, bar)| {
+            let bar = bar?;
+            if recent.len() == 5 {
+                recent.pop_back();
+            }
+            recent.push_front(bar);
             while let Some(row) = trend.next_if(|row| row.end <= bar.end) {
-                let ema = slow_ema.update(row.close);
-                let alignment = (row.close > ema, row.close < ema);
-                json_line(trace, ("15m", row.end, ema, alignment.0, alignment.1))?;
-                last_trend = Some(alignment);
+                if let Some(trace) = &mut trace {
+                    json_line(trace, ("15m", row.end, row.value, row.rising, row.falling))?;
+                }
+                last_trend = Some((row.rising, row.falling));
             }
             let (line, signal) = macd.update(bar.close);
             let relative = rsi.update(bar.close);
@@ -165,8 +287,8 @@ fn signal_bars(bars: &[Bar], trend: &[Bar], trace: &mut impl Write) -> Result<Ve
             let cross_short =
                 line < signal && previous.is_some_and(|(line, signal)| line >= signal);
             previous = Some((line, signal));
-            let ceiling = pivot_reference(&mut high_pivots, true, index, bars);
-            let floor = pivot_reference(&mut low_pivots, false, index, bars);
+            let ceiling = pivot_reference(&mut high_pivots, true, index, &recent);
+            let floor = pivot_reference(&mut low_pivots, false, index, &recent);
             let side = match (last_trend, relative) {
                 (Some((true, _)), Some(value)) if cross_long && value > 50.0 => {
                     floor.map(|price| (Side::Long, price))
@@ -177,21 +299,23 @@ fn signal_bars(bars: &[Bar], trend: &[Bar], trace: &mut impl Write) -> Result<Ve
                 _ => None,
             };
             let side = side.filter(|_| (34_500..=55_800).contains(&bar.ny_close_second));
-            json_line(
-                trace,
-                (
-                    "5m",
-                    bar.end,
-                    line,
-                    signal,
-                    relative,
-                    cross_long,
-                    cross_short,
-                    floor,
-                    ceiling,
-                    side,
-                ),
-            )?;
+            if let Some(trace) = &mut trace {
+                json_line(
+                    trace,
+                    (
+                        "5m",
+                        bar.end,
+                        line,
+                        signal,
+                        relative,
+                        cross_long,
+                        cross_short,
+                        floor,
+                        ceiling,
+                        side,
+                    ),
+                )?;
+            }
             Ok(SignalBar { end: bar.end, side })
         })
         .collect()
@@ -250,7 +374,7 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
             .as_any()
             .downcast_ref::<Int32Array>()
             .unwrap();
-        let prices = [1, 2, 3, 4].map(|column| {
+        let prices = [1, 2, 3, 4, 5].map(|column| {
             batch
                 .column(column)
                 .as_any()
@@ -260,7 +384,7 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
         for index in 0..batch.num_rows() {
             let t = time.value(index);
             let ny = clock.value(index);
-            let [open, high, low, close] = prices.map(|col| col.value(index));
+            let [open, high, low, close, volume] = prices.map(|col| col.value(index));
             if t % width != 0
                 || previous.is_some_and(|p| p >= t)
                 || previous.is_none() && t != fingerprint.start
@@ -287,6 +411,8 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
                     low,
                     close,
                     ny_close_second: ny,
+                    volume,
+                    source_flags: EXPLICIT_END | CLOSED,
                 });
             }
         }
@@ -338,25 +464,53 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
     };
     let primary = gather("1m", 60)?;
     let signal = gather("5m", 300)?;
-    let trend = gather("15m", 900)?;
+    let trend = trend_features(gather("15m", 900)?.into_iter().map(Ok), BBE75.ema)?;
+    let count = primary.iter().filter(|bar| bar.end - 60 >= start).count();
     fs::create_dir(output)?;
-    let mut trace = BufWriter::new(File::create_new(output.join("features.jsonl"))?);
+    let signals = record_features(output, signal.into_iter().map(Ok), &trend, BBE75, true)?;
+    replay_bars(
+        output,
+        ReportSpec {
+            start, end, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
+            request: None, request_identity: None, backtest_metadata: None, record_account: true,
+            manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
+            workflow: serde_json::from_slice(&workflow)?,
+        },
+        primary.into_iter().map(Ok), &signals, Some(count), Some(count.div_ceil(5000)), build_report, None,
+    )
+}
+
+fn record_features(
+    output: &Path, signal: impl Iterator<Item = Result<Bar>>, trend: &[TrendFeature], params: Momentum,
+    emit: bool,
+) -> Result<Vec<SignalBar>> {
+    if emit {
+        let mut trace = BufWriter::new(File::create_new(output.join("features.jsonl"))?);
+        let features = signal_bars(signal, trend, Some(&mut trace), params)?;
+        trace.flush()?;
+        Ok(features)
+    } else {
+        signal_bars(signal, trend, None, params)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_bars(
+    output: &Path, spec: ReportSpec, primary: impl Iterator<Item = Result<Bar>>,
+    signals: &[SignalBar], count: Option<usize>, stride: Option<usize>, build_report: bool,
+    mut display: Option<Display>,
+) -> Result<ReportInput> {
     let mut decisions = BufWriter::new(File::create_new(output.join("decisions.jsonl"))?);
-    let signals = signal_bars(&signal, &trend, &mut trace)?;
     let mut cursor = signals.iter().peekable();
     let mut consumed = None;
     let mut economics = BufWriter::new(File::create_new(output.join("economics.jsonl"))?);
-    let mut economics_bytes = Vec::new();
-    let mut economics_sink: &mut dyn Write = if build_report {
-        &mut economics_bytes
-    } else {
-        &mut economics
-    };
     let mut decisions_for_report = Vec::new();
-    let count = primary.iter().filter(|bar| bar.end - 60 >= start).count();
-    let mut ledger = ledger::Ledger::new(&mut economics_sink, count);
+    let mut ledger = ledger::Ledger::new(&mut economics, count, stride, display.as_ref().map_or(5000, |chart| chart.points),
+        &spec);
     let mut last_scored = None;
+    let mut index = 0;
     for row in primary {
+        let row = row?;
         let time = row.end - 60;
         let mut latest = None;
         while let Some(next) = cursor.next_if(|next| next.end <= row.end) {
@@ -368,7 +522,7 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
                 return Err(invalid("repeated secondary decision clock"));
             }
             consumed = Some(value.end);
-            if let Some((side, structure_extreme)) = value.side.filter(|_| time >= start) {
+            if let Some((side, structure_extreme)) = value.side.filter(|_| time >= spec.start) {
                 scored_signal = Some((side, structure_extreme));
                 let decision = Decision {
                     time,
@@ -382,27 +536,30 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
                 }
             }
         }
-        if time >= start {
-            ledger.step(row, scored_signal)?;
+        if time >= spec.start {
+            let filled = ledger.step(row, scored_signal)?;
+            if let Some(display) = &mut display {
+                display.observe(index, row, filled)?;
+            }
+            index += 1;
             last_scored = Some(row);
         }
+    }
+    if let Some(display) = &mut display {
+        display.flush_window();
     }
     let facts = ledger.finish(last_scored.ok_or_else(|| invalid("empty scored window"))?)?;
     let mut facts_file = BufWriter::new(File::create_new(output.join("report-facts.json"))?);
     serde_json::to_writer(&mut facts_file, &facts)?;
     facts_file.flush()?;
-    economics.write_all(&economics_bytes)?;
     economics.flush()?;
-    trace.flush()?;
     decisions.flush()?;
     Ok(ReportInput {
-        start,
-        end,
-        manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
-        workflow: serde_json::from_slice(&workflow)?,
+        spec,
         facts,
         decisions: decisions_for_report,
-        economics: economics_bytes,
+        economics: output.join("economics.jsonl"),
+        display,
     })
 }
 
@@ -418,6 +575,8 @@ mod tests {
             low,
             close,
             ny_close_second: 36_000,
+            volume: 0.0,
+            source_flags: EXPLICIT_END | CLOSED,
         }
     }
 
@@ -426,7 +585,8 @@ mod tests {
         let primary = [bar(300, 101.0, 98.0, 100.0), bar(600, 102.0, 99.0, 101.0)];
         let trend = [bar(600, 102.0, 99.0, 101.0), bar(900, 105.0, 100.0, 104.0)];
         let mut evidence = Vec::new();
-        signal_bars(&primary, &trend, &mut evidence).unwrap();
+        let trend = trend_features(trend.into_iter().map(Ok), BBE75.ema).unwrap();
+        signal_bars(primary.into_iter().map(Ok), &trend, Some(&mut evidence), BBE75).unwrap();
         let kinds: Vec<_> = std::str::from_utf8(&evidence)
             .unwrap()
             .lines()
@@ -455,8 +615,9 @@ mod tests {
             bar(15600, 102.0, 98.0, 100.0),
         ];
         let mut pivots = VecDeque::new();
-        assert_eq!(pivot_reference(&mut pivots, true, 3, &bars), None);
-        assert_eq!(pivot_reference(&mut pivots, true, 4, &bars), Some(105.0));
-        assert_eq!(pivot_reference(&mut pivots, true, 5, &bars), None);
+        let recent = |end| bars[..=end].iter().rev().take(5).copied().collect();
+        assert_eq!(pivot_reference(&mut pivots, true, 3, &recent(3)), None);
+        assert_eq!(pivot_reference(&mut pivots, true, 4, &recent(4)), Some(105.0));
+        assert_eq!(pivot_reference(&mut pivots, true, 5, &recent(5)), None);
     }
 }

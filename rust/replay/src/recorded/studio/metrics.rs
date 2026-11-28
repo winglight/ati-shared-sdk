@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{CASH, ReportInput, Trade, decorate};
+use super::{ReportInput, Trade, decorate};
 use crate::{
     Result, invalid,
     recorded::{Side, account::date},
@@ -35,7 +35,7 @@ impl Data {
     pub fn new(input: &ReportInput, trades: &[Trade<'_>]) -> Result<Self> {
         let mut days = Vec::new();
         let mut returns = Vec::new();
-        let mut equity = CASH;
+        let mut equity = input.spec.initial_cash;
         let mut observed = 0;
         for (&day, &(count, mark)) in &input.facts.execution.days {
             let pnl = mark - equity;
@@ -51,8 +51,8 @@ impl Data {
         }
         let day_contract = json!({"schemaVersion":DAY_VERSION,"status":"OBSERVED","observationBasis":DAY_BASIS,"timezone":MARKET_ZONE,
             "sessionCount":days.len(),"observedBarCount":observed,"accountingBasis":"OBSERVED_LAST_BAR_MTM_WITH_TERMINAL_SETTLEMENT"});
-        let mut ending = CASH;
-        let mut peak = CASH;
+        let mut ending = input.spec.initial_cash;
+        let mut peak = input.spec.initial_cash;
         let mut closed_drawdown: f64 = 0.0;
         let mut exit_reasons = BTreeMap::new();
         let mut trigger_counts = BTreeMap::new();
@@ -76,14 +76,14 @@ impl Data {
             ));
         }
         let (annualized, annualized_reason) = if ending > 0.0 {
-            let value = ((ending / CASH).ln() * (252.0 / days.len() as f64)).exp_m1();
+            let value = ((ending / input.spec.initial_cash).ln() * (252.0 / days.len() as f64)).exp_m1();
             if value.is_finite() {
                 (Some(value), None)
             } else {
                 (None, Some("ANNUALIZED_RETURN_NOT_REPRESENTABLE"))
             }
         } else {
-            (Some((ending - CASH) / CASH), None)
+            (Some((ending - input.spec.initial_cash) / input.spec.initial_cash), None)
         };
         Ok(Self {
             days,
@@ -208,7 +208,7 @@ pub(super) fn trade_metrics(
         holding_bars += trade.exit.holding_bars as f64;
         zero_holdings += usize::from(trade.exit.holding_bars == 0);
     }
-    let returns: Vec<_> = by_close_day.values().map(|pnl| pnl / CASH).collect();
+    let returns: Vec<_> = by_close_day.values().map(|pnl| pnl / input.spec.initial_cash).collect();
     let (avg, dev) = moments(&returns);
     let sharpe = if dev > 1e-12 {
         avg / dev * 252.0_f64.sqrt()

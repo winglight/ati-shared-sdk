@@ -431,11 +431,15 @@ class StudioMarketDataReferenceReader:
                 manifest, dataset_key=dataset_key, start=start_utc, end=end_utc,
                 source_version=source_version, source_manifest=source_manifest,
             )
-            if include_timing or include_bars:
+            if include_bars:
+                if (not source_version or not source_manifest
+                        or (manifest.get("sourceDatasetVersions") or {}).get(dataset_key) != source_version
+                        or (manifest.get("sourceManifestHashes") or {}).get(dataset_key) != source_manifest):
+                    raise ValueError("prepared reference source identity mismatch")
                 for reference in references:
                     metadata = reference["metadata"]
-                    if not isinstance(metadata, Mapping):
-                        raise ValueError("native context timing reference source identity mismatch")
+                    if (metadata.get("sourceDatasetVersion"), metadata.get("sourceManifestHash")) != (source_version, source_manifest):
+                        raise ValueError("prepared chunk source identity mismatch")
         except (ValueError, TypeError, AttributeError) as exc:
             raise MarketDataReferenceError(f"invalid prepared timestamp reference: {exc}") from exc
         if not references:
