@@ -43,6 +43,22 @@ def test_actual_audited_pause_and_complete_close_returns():
     assert first['pnl']==273 and first['return']==pytest.approx(first['equity']/first['startEquity']-1)
 
 
+def test_nonpositive_session_retains_reconciled_observations_and_disables_all_daily_returns():
+    calendar, labels = owner()
+    breach = datetime(2019, 5, 8, 21, tzinfo=UTC)
+    for opened in labels:
+        closed = opened + STEP
+        calendar.observe(opened=opened, closed=closed, equity=-50.0 if closed == breach else 10000.0)
+    report = calendar.report()
+    assert report['sessionReturnObservations'] == []
+    assert report['nonpositiveEquity'] == {
+        'sessionId': '2019-05-08', 'date': '2019-05-08', 'closeTime': breach.isoformat(),
+        'equity': -50.0, 'previousCloseTime': '2019-05-07T21:00:00+00:00', 'startEquity': 10000.0,
+    }
+    assert len(report['sessionObservations']) == 4
+    assert report['lastEquity'] == 10000.0
+
+
 def test_boundary_partial_day_not_a_full_return_period():
     start=datetime(2019,5,7,15,tzinfo=UTC);end=datetime(2019,5,10,15,tzinfo=UTC)
     c,labels=owner(start,end)

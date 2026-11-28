@@ -62,6 +62,21 @@ def test_checkpoint_resume_and_report_revalidation():
     r['sessionReturnObservations'][0]['pnl']=99
     with pytest.raises(ValueError):validate_session_evidence(r,c.contract,c.packet,**kw)
 
+
+def test_nonpositive_observed_close_is_retained_and_cannot_be_forged():
+    c = owner()
+    for opened, equity in ((T, 10000), (T + timedelta(days=3), -25), (T + timedelta(days=4), 500)):
+        c.observe(opened=opened, closed=opened+timedelta(minutes=5), equity=equity)
+    report = c.report()
+    assert report['nonpositiveEquity']['date'] == '2025-03-10'
+    assert report['nonpositiveEquity']['startEquity'] == 10000
+    assert report['nonpositiveEquity']['equity'] == -25
+    assert report['sessionReturnObservations'] == []
+    assert [row['equity'] for row in report['sessionObservations']] == [10000, -25, 500]
+    report['nonpositiveEquity']['startEquity'] = 500
+    with pytest.raises(ValueError, match='source_calendar_evidence_changed'):
+        validate_session_evidence(report, c.contract, c.packet, expected_calendar_hash=c.hash, history_binding=c.history)
+
 @pytest.mark.parametrize('fault',['count','date','future','last','hash'])
 def test_malformed_checkpoint_rejected(fault):
     c=owner();observe(c,[T]);p=c.snapshot()

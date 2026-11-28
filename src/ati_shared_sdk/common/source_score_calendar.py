@@ -21,6 +21,14 @@ def calendar_hash(packet):
     return canonical_hash(packet)
 
 
+def nonpositive_close_evidence(previous, current):
+    if current['equity'] > 0:
+        return None
+    return {'sessionId': current['sessionId'], 'date': current['date'], 'closeTime': current['closeTime'],
+            'equity': current['equity'], 'previousCloseTime': previous['closeTime'] if previous else None,
+            'startEquity': previous['equity'] if previous else None}
+
+
 def _session(row):
     result={k:deepcopy(row[k]) for k in _FIELDS if k in row}
     for key in ('startTime','endTime','sessionOpen','sessionClose'):
@@ -133,7 +141,7 @@ class SourceScoreCalendar:
         self.validate_complete_replay()
         if self.last_close<self.contract.scoreEndExclusive:
             self.assert_closed_gap(self.last_close,self.contract.scoreEndExclusive)
-        observations=[];partial=[];returns=[];previous=None;missing=[]
+        observations=[];partial=[];returns=[];previous=None;missing=[];invalid_return_equity=None
         for i,row in enumerate(self.rows):
             opened,closed=instant(row['sessionOpen']),instant(row['sessionClose'])
             if closed<self.contract.scoreStart or opened>=self.contract.scoreEndExclusive:continue
@@ -145,12 +153,13 @@ class SourceScoreCalendar:
             if actual is not None:
                 item={**actual,'observedBarCount':self.seen[i],'expectedBarCount':self.grids[i].count,'complete':complete,'fullSessionInsideScore':full}
                 observations.append(item)
+                invalid_return_equity = invalid_return_equity or nonpositive_close_evidence(previous, item)
                 if previous is not None and complete and previous['complete'] and self.contract.scoreStart<=instant(previous['closeTime']):
                     start_equity=previous['equity']
-                    if start_equity<=0 or item['equity']<=0:raise ValueError('source_calendar_nonpositive_return_equity')
-                    returns.append({'sessionId':item['sessionId'],'date':item['date'],'previousCloseTime':previous['closeTime'],
-                        'closeTime':item['closeTime'],'startEquity':start_equity,'equity':item['equity'],
-                        'pnl':item['equity']-start_equity,'return':item['equity']/start_equity-1,'complete':True})
+                    if invalid_return_equity is None:
+                        returns.append({'sessionId':item['sessionId'],'date':item['date'],'previousCloseTime':previous['closeTime'],
+                            'closeTime':item['closeTime'],'startEquity':start_equity,'equity':item['equity'],
+                            'pnl':item['equity']-start_equity,'return':item['equity']/start_equity-1,'complete':True})
                 else:partial.append({'sessionId':row['date'],'reason':'NO_COMPLETE_IN_WINDOW_PREVIOUS_CLOSE' if complete else 'INCOMPLETE_ACTUAL_SESSION'})
                 previous=item
             else:
@@ -160,7 +169,8 @@ class SourceScoreCalendar:
             'calendarHash':self.hash,'timezone':self.packet['timezone'],'session':'ETH',
             'scoreStart':self.contract.scoreStart.isoformat(),'scoreEndExclusive':self.contract.scoreEndExclusive.isoformat(),
             'status':'COMPLETE' if not missing else 'INCOMPLETE','missingSessions':missing,
-            'sessionObservations':observations,'sessionReturnObservations':returns,'partialObservations':partial,
+            'sessionObservations':observations,'sessionReturnObservations':returns if invalid_return_equity is None else [],
+            **({'nonpositiveEquity': invalid_return_equity} if invalid_return_equity else {}),'partialObservations':partial,
             'lastObservedAt':self.last_close.isoformat(),'lastEquity':self.last_equity,
             'completeCalendarIdentity':{k:self.packet['coverage'][0][k] for k in ('calendarVersion','calendarEvidenceHash','calendarEvidenceBounds')},
             'observationOnly':True,'checkpoint':self.snapshot()}

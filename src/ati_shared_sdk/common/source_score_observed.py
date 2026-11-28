@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from zoneinfo import ZoneInfo
 from ati_shared_sdk.common.canonical_json import canonical_hash
+from ati_shared_sdk.common.source_score_calendar import nonpositive_close_evidence
 from ati_shared_sdk.common.source_scoring import SourceScoringContract, instant, finite
 from ati_shared_sdk.common.source_execution_contract import SourceExecutionHistoryBinding
 
@@ -96,7 +97,7 @@ class ObservedSourceScoreCalendar:
         if self.last_close is None:
             raise ValueError('source_calendar_no_observations')
         observations, returns, partial = [], [], []
-        previous = None
+        previous = invalid_return_equity = None
         for row in self.days:
             opened, closed = instant(row['firstOpen']), instant(row['lastClose'])
             if closed < self.contract.scoreStart or opened >= self.contract.scoreEndExclusive:
@@ -107,9 +108,11 @@ class ObservedSourceScoreCalendar:
                 'complete':None, 'fullSessionInsideScore':None,
                 'fullObservedRangeInsideScore':self.contract.scoreStart <= opened and closed <= self.contract.scoreEndExclusive}
             observations.append(item)
+            invalid_return_equity = invalid_return_equity or nonpositive_close_evidence(previous, item)
             if previous is not None and instant(previous['closeTime']) >= self.contract.scoreStart:
-                if previous['equity'] <= 0 or item['equity'] <= 0:
-                    raise ValueError('source_calendar_nonpositive_return_equity')
+                if invalid_return_equity is not None:
+                    previous = item
+                    continue
                 returns.append({'sessionId':item['date'], 'date':item['date'],
                     'previousCloseTime':previous['closeTime'], 'closeTime':item['closeTime'],
                     'startEquity':previous['equity'], 'equity':item['equity'],
@@ -123,7 +126,8 @@ class ObservedSourceScoreCalendar:
             'scoreStart':self.contract.scoreStart.isoformat(), 'scoreEndExclusive':self.contract.scoreEndExclusive.isoformat(),
             'status':'OBSERVED', 'coverageBasis':'OBSERVED_TIMESTAMPS', 'coverageComplete':None,
             'missingSessions':None, 'sessionObservations':observations,
-            'sessionReturnObservations':returns, 'partialObservations':partial,
+            'sessionReturnObservations':returns if invalid_return_equity is None else [], 'partialObservations':partial,
+            **({'nonpositiveEquity': invalid_return_equity} if invalid_return_equity else {}),
             'lastObservedAt':self.last_close.isoformat(), 'lastEquity':self.last_equity,
             'completeCalendarIdentity':None, 'observationOnly':True, 'checkpoint':self.snapshot()}
 
