@@ -21,6 +21,9 @@ use crate::{
 
 mod account;
 mod ledger;
+mod studio;
+
+pub use studio::run as run_studio;
 
 const WORKFLOW: &str = "0debd437907feb8bcf549642778c98321a60cc5fb14287e433939f9789502a31";
 
@@ -65,13 +68,23 @@ enum Side {
     Short,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Decision {
     time: i64,
     price: f64,
     side: Side,
     structure_extreme: f64,
+}
+
+struct ReportInput {
+    start: i64,
+    end: i64,
+    manifest_digest: String,
+    workflow: serde_json::Value,
+    facts: ledger::ReportFacts,
+    decisions: Vec<Decision>,
+    economics: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -287,7 +300,12 @@ fn read(path: &Path, fingerprint: &Fingerprint, width: i64, end: i64) -> Result<
 }
 
 pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {
-    let manifest: Manifest = serde_json::from_reader(File::open(root.join("manifest.json"))?)?;
+    execute(root, output, smoke, false).map(|_| ())
+}
+
+fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Result<ReportInput> {
+    let manifest_bytes = fs::read(root.join("manifest.json"))?;
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
     let workflow = fs::read(root.join("workflow.json"))?;
     if manifest.schema != "ati-recorded-mtf-replay.v1"
         || manifest.symbol != "MNQ"
@@ -328,8 +346,15 @@ pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {
     let mut cursor = signals.iter().peekable();
     let mut consumed = None;
     let mut economics = BufWriter::new(File::create_new(output.join("economics.jsonl"))?);
+    let mut economics_bytes = Vec::new();
+    let mut economics_sink: &mut dyn Write = if build_report {
+        &mut economics_bytes
+    } else {
+        &mut economics
+    };
+    let mut decisions_for_report = Vec::new();
     let count = primary.iter().filter(|bar| bar.end - 60 >= start).count();
-    let mut ledger = ledger::Ledger::new(&mut economics, count);
+    let mut ledger = ledger::Ledger::new(&mut economics_sink, count);
     let mut last_scored = None;
     for row in primary {
         let time = row.end - 60;
@@ -345,15 +370,16 @@ pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {
             consumed = Some(value.end);
             if let Some((side, structure_extreme)) = value.side.filter(|_| time >= start) {
                 scored_signal = Some((side, structure_extreme));
-                json_line(
-                    &mut decisions,
-                    Decision {
-                        time,
-                        price: row.close,
-                        side,
-                        structure_extreme,
-                    },
-                )?;
+                let decision = Decision {
+                    time,
+                    price: row.close,
+                    side,
+                    structure_extreme,
+                };
+                json_line(&mut decisions, decision)?;
+                if build_report {
+                    decisions_for_report.push(decision);
+                }
             }
         }
         if time >= start {
@@ -365,10 +391,19 @@ pub fn run(root: &Path, output: &Path, smoke: bool) -> Result<()> {
     let mut facts_file = BufWriter::new(File::create_new(output.join("report-facts.json"))?);
     serde_json::to_writer(&mut facts_file, &facts)?;
     facts_file.flush()?;
+    economics.write_all(&economics_bytes)?;
     economics.flush()?;
     trace.flush()?;
     decisions.flush()?;
-    Ok(())
+    Ok(ReportInput {
+        start,
+        end,
+        manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
+        workflow: serde_json::from_slice(&workflow)?,
+        facts,
+        decisions: decisions_for_report,
+        economics: economics_bytes,
+    })
 }
 
 #[cfg(test)]

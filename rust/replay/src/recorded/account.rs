@@ -20,6 +20,16 @@ pub(super) fn market_day(bar: Bar) -> i64 {
     local_open_clock(bar).div_euclid(DAY)
 }
 
+pub(super) fn market_close_day(bar: Bar) -> i64 {
+    (local_open_clock(bar) + 60).div_euclid(DAY)
+}
+
+pub(super) fn regular_hours(bar: Bar) -> bool {
+    let clock = local_open_clock(bar);
+    (clock.div_euclid(DAY) + 3).rem_euclid(7) < 5
+        && (34_200..57_600).contains(&clock.rem_euclid(DAY))
+}
+
 fn local_open_clock(bar: Bar) -> i64 {
     let offset = (bar.end.rem_euclid(DAY) - i64::from(bar.ny_close_second)).rem_euclid(DAY);
     bar.end - offset - 60
@@ -103,10 +113,10 @@ pub(super) enum Step {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AccountReceipt {
-    advance_count: usize,
-    advance_digest: String,
-    final_sequence: usize,
-    steps: Vec<(usize, Step)>,
+    pub(super) advance_count: usize,
+    pub(super) advance_digest: String,
+    pub(super) final_sequence: usize,
+    pub(super) steps: Vec<(usize, Step)>,
 }
 
 pub(super) struct Account {

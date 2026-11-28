@@ -1,0 +1,401 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    CASH, RUN, ReportInput, SYMBOL, Source, Trade, decorate, digest, take_fields, utc_clock,
+};
+use crate::{Result, invalid, recorded::account::Step};
+
+const VERSION: &str = "simulation-account-rule-evidence.v2";
+const SCOPE: &str = "SHARED_REPLAY_ACCOUNT_DECISIONS";
+
+fn require(test: bool, message: &'static str) -> Result<()> {
+    if test { Ok(()) } else { Err(invalid(message)) }
+}
+
+fn event(sequence: usize, kind: &str, phase: &str, at: String, fields: Value) -> Value {
+    decorate(
+        &json!({"sequence":sequence,"kind":kind,"phase":phase,"eventTime":at}),
+        fields,
+    )
+}
+
+fn disposition(row: &Value) -> Value {
+    let mut proof = row.clone();
+    let object = proof.as_object_mut().expect("disposition event");
+    object.remove("sourceSignalKey");
+    let kind = object.remove("disposition").expect("disposition kind");
+    object.insert("kind".into(), kind);
+    proof
+}
+
+fn pending(
+    sequence: usize,
+    at: String,
+    key: &str,
+    state: &str,
+    submission: Option<usize>,
+) -> Value {
+    event(
+        sequence,
+        "pending",
+        "pending_entry",
+        at,
+        json!({"sourceSignalKey":key,"state":state,
+        "pendingKind":"entry","quantity":1.0,"submissionSequence":submission}),
+    )
+}
+
+fn configuration() -> Value {
+    let rulebook = json!({"schemaVersion":"strategy-risk-runtime.v3","enabled":true,
+        "rules":{"preEntry":[],"order":[],"pendingOrder":[],"position":[],"account":[],"global":[]}});
+    let hash = digest(&rulebook);
+    json!({"initialCash":CASH,"maxDailyLossFraction":null,"derivedDailyLossAmount":null,"effectiveDailyLossAmount":null,
+        "sessionTimezone":"America/Chicago","sessionReopenTime":"17:00","riskSpec":rulebook,"riskSpecDigest":hash,"currency":null,
+        "currencySource":"unspecified","replayTimeframe":"1m","preFoldRiskSpec":rulebook,"preFoldRiskSpecDigest":hash,
+        "preFoldDailyLossLimits":[],"rules":[]})
+}
+
+pub(super) struct Audit {
+    pub account: Value,
+    pub causal: Value,
+    pub checked: usize,
+}
+
+impl Audit {
+    pub fn build(
+        input: &ReportInput,
+        sources: &BTreeMap<i64, Source>,
+        trades: &[Trade<'_>],
+        request: &Value,
+        execution: &Value,
+    ) -> Result<Self> {
+        let receipt = &input.facts.account;
+        let bars = input.facts.execution.bars;
+        require(
+            receipt.advance_count == 2 * bars,
+            "account observations fail bar coverage",
+        )?;
+        let config = configuration();
+        let config_digest = digest(&config);
+        let mut proofs = BTreeMap::new();
+        let mut source_stream = Sha256::new();
+        for (&time, source) in sources {
+            let identity = json!({"sourceSignalKey":source.key,"timestamp":utc_clock(time),"symbol":SYMBOL,"side":source.signal["action"]});
+            source_stream.update(source.key.as_bytes());
+            require(proofs.insert(source.key.as_str(), json!({"schemaVersion":VERSION,"sourceSignalKey":source.key,
+                "sourceIdentity":identity,"configurationDigest":config_digest,"orderIdentity":null})).is_none(),"duplicate source occurrence")?;
+        }
+        let fills: BTreeMap<_, _> = trades.iter().map(|t| (t.fill.time, t)).collect();
+        let settlements: BTreeMap<_, _> = trades.iter().map(|t| (t.exit.time, t)).collect();
+        let mut journal = Vec::new();
+        let (mut sequence, mut checked, mut blocked, mut advances) = (0, 0, 0, 0);
+        let mut prior_observation: Option<&Value> = None;
+        let mut pending_entry: Option<(&str, usize)> = None;
+        let mut active: Option<&Trade> = None;
+        let mut cash = CASH;
+        let mut session = "";
+        let mut session_balance = CASH;
+        let mut settled = BTreeSet::new();
+        for (before, step) in &receipt.steps {
+            require(
+                *before >= sequence,
+                "account journal sequence is not chronological",
+            )?;
+            sequence = *before;
+            match step {
+                Step::Advance { row } => {
+                    sequence += 1;
+                    require(
+                        row["sequence"] == sequence
+                            && row["balance"] == cash
+                            && row["action"] == "allow",
+                        "invalid retained account advance",
+                    )?;
+                    let day = row["sessionDate"]
+                        .as_str()
+                        .ok_or_else(|| invalid("missing account session"))?;
+                    if session != day {
+                        session = day;
+                        session_balance = cash;
+                    }
+                    require(
+                        row["sessionStartBalance"] == session_balance
+                            && !row["hardBreach"].as_bool().unwrap_or(true)
+                            && !row["sessionLocked"].as_bool().unwrap_or(true)
+                            && row["position"] == active.map_or(Value::Null, Trade::position),
+                        "invalid account state transition",
+                    )?;
+                    if row["phase"] == "post_fill_account_observation" {
+                        let lot = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
+                        let proof = proofs
+                            .get_mut(lot.source.key.as_str())
+                            .ok_or_else(|| invalid("post-fill advance has no proof"))?;
+                        require(
+                            proof["fillSequence"].as_u64().is_some()
+                                && proof["firstPostFillSequence"].is_null(),
+                            "duplicate or premature post-fill observation",
+                        )?;
+                        proof["firstPostFillSequence"] = json!(sequence);
+                    }
+                    prior_observation = Some(row);
+                    journal.push(row.clone());
+                    advances += 1;
+                }
+                Step::Admission { time } => {
+                    let source = sources
+                        .get(time)
+                        .ok_or_else(|| invalid("admission has no source"))?;
+                    let key = source.key.as_str();
+                    let proof = proofs
+                        .get_mut(key)
+                        .ok_or_else(|| invalid("admission has no proof"))?;
+                    let close = utc_clock(time + 60).replace('T', " ");
+                    require(
+                        active.is_none()
+                            && pending_entry.is_none()
+                            && proof["disposition"].is_null()
+                            && prior_observation.is_some_and(|row| {
+                                row["sequence"] == sequence && row["eventTime"] == close
+                            }),
+                        "invalid account admission context",
+                    )?;
+                    proof["riskDecision"] = json!({"allowed":true,"rules":[]});
+                    proof["riskCheckClock"] = json!({"evaluatedAt":utc_clock(*time),"tradingTimezone":"UTC","journalSequence":sequence});
+                    let observation = sequence;
+                    sequence += 1;
+                    let row = event(
+                        sequence,
+                        "admission",
+                        "account_entry_gate",
+                        close.clone(),
+                        json!({"sourceSignalKey":key,"allowed":true,
+                        "barObservationSequence":observation,"stateSequence":observation}),
+                    );
+                    proof["admission"] = take_fields(
+                        &row,
+                        &[
+                            "sequence",
+                            "phase",
+                            "eventTime",
+                            "allowed",
+                            "barObservationSequence",
+                            "stateSequence",
+                        ],
+                    );
+                    journal.push(row);
+                    sequence += 1;
+                    let row = event(
+                        sequence,
+                        "disposition",
+                        "account_entry_gate",
+                        close,
+                        json!({"sourceSignalKey":key,"disposition":"ADMITTED","reason":"account_gate_allowed"}),
+                    );
+                    proof["disposition"] = disposition(&row);
+                    journal.push(row);
+                    sequence += 1;
+                    pending_entry = Some((key, sequence));
+                    journal.push(pending(
+                        sequence,
+                        utc_clock(*time).replace('T', " "),
+                        key,
+                        "SUBMITTED",
+                        None,
+                    ));
+                    checked += 1;
+                }
+                Step::Blocked { time, blocker } => {
+                    let source = sources
+                        .get(time)
+                        .ok_or_else(|| invalid("blocked source missing"))?;
+                    let key = source.key.as_str();
+                    let proof = proofs
+                        .get_mut(key)
+                        .ok_or_else(|| invalid("blocked proof missing"))?;
+                    let close = utc_clock(time + 60).replace('T', " ");
+                    require(
+                        active.is_some_and(|trade| trade.source.key == *blocker)
+                            && proof["disposition"].is_null()
+                            && prior_observation.is_some_and(|row| {
+                                row["sequence"] == sequence && row["eventTime"] == close
+                            }),
+                        "blocked entry does not have its referenced lot",
+                    )?;
+                    sequence += 1;
+                    let row = event(
+                        sequence,
+                        "disposition",
+                        "source_context",
+                        close,
+                        json!({"sourceSignalKey":key,"disposition":"SHORT_CIRCUITED",
+                        "reason":"position_already_open","blockingSourceSignalKey":blocker}),
+                    );
+                    proof["disposition"] = disposition(&row);
+                    journal.push(row);
+                    blocked += 1;
+                }
+                Step::Fill { time } => {
+                    let lot = fills
+                        .get(time)
+                        .ok_or_else(|| invalid("account fill has no native receipt"))?;
+                    let key = lot.source.key.as_str();
+                    let (owner, submission) = pending_entry
+                        .take()
+                        .ok_or_else(|| invalid("fill has no pending entry"))?;
+                    require(
+                        owner == key
+                            && active.is_none()
+                            && lot.fill.time > lot.fill.source
+                            && lot.fill.price > 0.0,
+                        "invalid fill identity",
+                    )?;
+                    let proof = proofs
+                        .get_mut(key)
+                        .ok_or_else(|| invalid("fill proof missing"))?;
+                    require(
+                        proof["riskDecision"]["allowed"] == true && proof["fillSequence"].is_null(),
+                        "fill has invalid admission proof",
+                    )?;
+                    let at = utc_clock(*time);
+                    sequence += 1;
+                    journal.push(pending(
+                        sequence,
+                        at.clone(),
+                        key,
+                        "FILLED",
+                        Some(submission),
+                    ));
+                    sequence += 1;
+                    let identity = proof["sourceIdentity"].clone();
+                    proof["orderIdentity"] = identity.clone();
+                    proof["fillSequence"] = json!(sequence);
+                    journal.push(event(
+                        sequence,
+                        "fill",
+                        "entry_fill",
+                        at.replace('T', " "),
+                        json!({"sourceSignalKey":key,"quantity":1.0,
+                        "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":"UTC"}),
+                    ));
+                    active = Some(lot);
+                }
+                Step::Settlement { time } => {
+                    let lot = active
+                        .take()
+                        .ok_or_else(|| invalid("settlement has no active lot"))?;
+                    let key = lot.source.key.as_str();
+                    require(
+                        settlements.contains_key(time)
+                            && lot.exit.time == *time
+                            && settled.insert(key)
+                            && lot.fill.time >= input.start
+                            && *time <= input.facts.execution.last_bar + 60,
+                        "settlement failed causal identity or chronology",
+                    )?;
+                    let price_delta = lot.exit.price - lot.fill.price;
+                    let gross = price_delta
+                        * 2.0
+                        * if lot.fill.side.action() == "BUY" {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                    require(
+                        lot.exit.price > 0.0
+                            && lot.exit.gross == gross
+                            && lot.exit.fee == 1.22
+                            && lot.exit.net == gross - lot.exit.fee,
+                        "settlement economics do not reconcile",
+                    )?;
+                    cash += lot.exit.net;
+                    require(
+                        cash == lot.exit.cash,
+                        "settlement balance does not reconcile",
+                    )?;
+                    sequence += 1;
+                    journal.push(event(sequence,"settlement","realized_settlement",lot.row["exitTime"].as_str().expect("native exit clock").to_owned(),
+                        json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":1.0,"balance":cash,"position":lot.position()})));
+                }
+            }
+        }
+        require(
+            sequence <= receipt.final_sequence
+                && active.is_none()
+                && pending_entry.is_none()
+                && settled.len() == trades.len()
+                && checked == trades.len()
+                && blocked + checked == sources.len()
+                && proofs.values().all(|proof| {
+                    !proof["disposition"].is_null()
+                        && (proof["orderIdentity"].is_null()
+                            || !proof["firstPostFillSequence"].is_null())
+                }),
+            "incomplete account lifecycle",
+        )?;
+
+        let population = json!({"entrySourceCount":sources.len(),"nonEntrySourceCount":0,"sourcePopulation":"ENTRY_CANDIDATES_ONLY"});
+        let journal_digest = digest(&json!(journal));
+        let account = json!({"schemaVersion":VERSION,"scope":SCOPE,"source":"native_account_rule_state","configuration":config,
+            "configurationDigest":config_digest,"sources":proofs,"journal":journal,"journalDigest":journal_digest,
+            "capturePolicy":"all_state_changes_settlements_source_decisions_and_first_post_fill",
+            "coverage":decorate(&population,json!({"advanceCount":receipt.advance_count,"advanceDigest":receipt.advance_digest,"retainedAdvanceCount":advances}))});
+        let mut economic = Sha256::new();
+        for trade in trades {
+            economic.update(
+                take_fields(
+                    &trade.row,
+                    &[
+                        "tradeId",
+                        "symbol",
+                        "side",
+                        "quantity",
+                        "entryTime",
+                        "exitTime",
+                        "entryPrice",
+                        "exitPrice",
+                        "grossPnl",
+                        "commission",
+                        "pnl",
+                        "entryOrder",
+                    ],
+                )
+                .to_string(),
+            );
+            economic.update(b"\n");
+        }
+        let account_digest = digest(&account);
+        let replay = json!({"schemaVersion":"shared-replay-proof.v1","runId":RUN,"workflowId":request["workflowId"],
+            "startTime":utc_clock(input.start),"endTime":utc_clock(input.end),"timeframe":"1m","observedBars":bars,"expectedBars":bars,
+            "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
+        let counts = json!({"sourceOccurrences":sources.len(),"riskEvents":checked,"orderEvents":checked,"tradeEvents":trades.len(),
+            "riskBlocked":0,"nonEntrySignals":0,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":0,"rejectedOrders":0});
+        let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
+            "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
+            "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":true,"filledEntryConservation":true});
+        let summary = json!({"schemaVersion":VERSION,"status":"PASS","scope":SCOPE,"crossRunnerParity":false,
+            "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":[],"reasons":[]});
+        let identity = json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
+            "workflowHash":null,"requestHash":digest(request),"candidateHash":null,"planHash":null,"engineDigest":null,"executionContractHash":null,
+            "sourceFingerprint":null,"window":{"startTime":utc_clock(input.start),"endTime":utc_clock(input.end)}});
+        let mut attestation = json!({"schemaVersion":"shared-account-audit-receipt.v1","auditorVersion":"shared-account-native-audit.v1",
+            "source":"native_shared_account_audit","status":"PASS","checks":{"configuration":true,"sourceCoverage":true,"journalChronology":true,
+                "admissionDisposition":true,"fillSettlementIdentity":true,"accountStateTransitions":true},
+            "requestIdentityDigest":digest(&identity),"executionDigest":digest(execution),"configurationDigest":config_digest,
+            "riskSpecDigest":config["riskSpecDigest"],"accountLedgerDigest":account_digest,"replayProofDigest":digest(&replay),
+            "sourceStreamDigest":format!("{:x}",source_stream.finalize()),"countsDigest":digest(&counts),"causalChecksDigest":digest(&checks),
+            "accountSummaryDigest":digest(&summary),"coverage":population});
+        attestation["receiptDigest"] = json!(digest(&attestation));
+        let causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":"PASS","scope":"SHARED_HISTORICAL_REPLAY_STREAM",
+            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":[],"reasons":[],"issueCounts":{},
+            "sourceStreamDigest":attestation["sourceStreamDigest"],"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+60),
+            "counts":counts,"accountRuleEvidence":summary,"accountAuditReceipt":attestation});
+        Ok(Self {
+            account,
+            causal,
+            checked,
+        })
+    }
+}

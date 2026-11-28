@@ -1,0 +1,257 @@
+//! Single-process Studio report construction for the recorded BBE75 contract.
+
+mod audit;
+mod backtest;
+mod metrics;
+mod simulation;
+mod trace;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+    time::Instant,
+};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    Decision, ReportInput,
+    account::{source_key, utc_clock},
+    execute,
+    ledger::{Entry, Exit},
+};
+use crate::{
+    Result, invalid, json_line,
+    plan::{POINT_VALUE, TICK_SIZE, Task},
+};
+
+const RUN: &str = "local-recorded-bbe75";
+const SYMBOL: &str = "MNQ";
+const CASH: f64 = 100_000.0;
+const FEE: &str = "fee_profile.ibkr_default.v2";
+const PRICE_VERSION: &str = "historical-execution-prices.v2";
+const FRAMES: [&str; 3] = ["1m", "5m", "15m"];
+
+struct Source {
+    key: String,
+    signal: Value,
+    index: usize,
+    order_id: String,
+}
+
+struct Trade<'a> {
+    fill: &'a Entry,
+    exit: &'a Exit,
+    source: &'a Source,
+    row: Value,
+}
+
+impl Trade<'_> {
+    fn position(&self) -> Value {
+        json!({"sourceSignalKey":self.source.key,"side":self.fill.side.position(),"quantity":1.0,
+               "entryPrice":self.fill.price,"pointValue":POINT_VALUE})
+    }
+}
+
+fn utc_z(epoch: i64) -> String {
+    DateTime::from_timestamp(epoch, 0)
+        .expect("validated report clock")
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn digest(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string()))
+}
+
+// The archived Backtest source identity hashes Python's default separators.
+fn spaced_digest(value: &Value) -> String {
+    let mut spaced = Vec::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for byte in value.to_string().bytes() {
+        spaced.push(byte);
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted && (byte == b',' || byte == b':') {
+            spaced.push(b' ');
+        }
+    }
+    format!("{:x}", Sha256::digest(spaced))
+}
+
+fn decorate(base: &Value, fields: Value) -> Value {
+    let mut base = base.as_object().expect("report object").clone();
+    base.extend(fields.as_object().expect("report fields").clone());
+    Value::Object(base)
+}
+
+fn signal(decision: Decision, timestamp: String) -> Value {
+    let rule = if decision.side.action() == "BUY" {
+        "main:long"
+    } else {
+        "main:short"
+    };
+    json!({"timestamp":timestamp,"barIndex":1,"symbol":SYMBOL,"timeframe":"1m",
+        "action":decision.side.action(),"side":decision.side,"price":decision.price,"entryPrice":decision.price,
+        "confidence":1,"reason":rule,"matchedRuleIds":[rule],"replaySource":"signal_rule_engine_dsl_v3",
+        "referenceLevels":{"structureExtreme":decision.structure_extreme}})
+}
+
+fn sources(input: &ReportInput, simulation: bool) -> BTreeMap<i64, Source> {
+    input.decisions.iter().copied().map(|d| {
+        let index = input.facts.execution.signals[&d.time];
+        let raw = signal(d, utc_clock(d.time));
+        let mut identity = signal(d, utc_clock(d.time).replace('T', " "));
+        let key = if simulation {
+            let key = source_key(d.time, d.side, d.price, d.structure_extreme);
+            identity["sourceSignalKey"] = json!(key);
+            identity["barIndex"] = json!(index);
+            key
+        } else {
+            spaced_digest(&json!({"runId":RUN,"signal":identity}))
+        };
+        let order_id = digest(&json!({"kind":"entry","signal":identity,"barIndex":index,"timestamp":utc_z(d.time)}));
+        (d.time, Source { key, signal: raw, index, order_id: format!("pending-entry-{}", &order_id[..16]) })
+    }).collect()
+}
+
+fn trades<'a>(
+    input: &'a ReportInput,
+    sources: &'a BTreeMap<i64, Source>,
+    simulation: bool,
+) -> Result<Vec<Trade<'a>>> {
+    let entries: BTreeMap<_, _> = input
+        .facts
+        .execution
+        .entries
+        .iter()
+        .map(|entry| (entry.time, entry))
+        .collect();
+    if entries.len() != input.facts.execution.exits.len() {
+        return Err(invalid("Studio requires all entry lots to be settled"));
+    }
+    let mut consumed = std::collections::BTreeSet::new();
+    input.facts.execution.exits.iter().enumerate().map(|(index, exit)| {
+        let fill = entries.get(&exit.entry_time).ok_or_else(|| invalid("missing report fill"))?;
+        if !consumed.insert(exit.entry_time) || exit.time <= fill.time {
+            return Err(invalid("invalid or repeated report settlement"));
+        }
+        let source = sources.get(&fill.source).ok_or_else(|| invalid("missing report source"))?;
+        let points = (fill.price - fill.initial_stop).abs();
+        let rule = exit.protection.as_ref().map(|_| exit.reason);
+        let mut slippage = json!({"model":"fixed_ticks","ticksPerFill":1.0,"tickSize":TICK_SIZE,
+            "entryRawPrice":fill.raw_price,"entryPriceImpact":(fill.price-fill.raw_price).abs(),
+            "exitRawPrice":exit.raw_price,"exitPriceImpact":(exit.price-exit.raw_price).abs(),
+            "executionPriceVersion":PRICE_VERSION});
+        if let Some(p) = &exit.protection {
+            slippage = decorate(&slippage, json!({"theoreticalTriggerPrice":p.theoretical_price,"executableOrderPrice":p.order_price,
+                "orderType":if p.reason == "stop_loss" {"STP"} else {"LMT"},"priceIncrement":TICK_SIZE}));
+        }
+        let mut row = json!({"tradeId":format!("trade_{:04}",index+1),"symbol":SYMBOL,"side":fill.side.position(),
+            "quantity":1.0,"entryTime":utc_z(fill.time),"entryPrice":fill.price,"exitTime":utc_z(exit.time),"exitPrice":exit.price,
+            "pnl":exit.net,"exitReason":exit.reason,"holdingSeconds":(exit.time-fill.time) as f64,
+            "mae":exit.mae,"mfe":exit.mfe,"eeRuleId":rule,"riskTrigger":null,
+            "initialStopRisk":{"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":"OBSERVED",
+                               "initialStopPrice":fill.initial_stop,"initialRiskPoints":points,"initialRiskAmount":points*POINT_VALUE},
+            "pointValue":POINT_VALUE,"grossPnl":exit.gross,"commission":exit.fee,"slippageEvidence":slippage,"orderRunnerPlan":null});
+        if simulation {
+            row = decorate(&row, json!({"holdingBars":exit.holding_bars,"entryOrder":{
+                "quantity":1.0,"filledEntryQuantity":1.0,"timestamp":utc_clock(fill.source),"sourceSignalKey":source.key,"nativeOrderId":source.order_id},
+                "experimentId":"baseline","maePoints":-exit.mae.abs(),"mfePoints":exit.mfe}));
+        }
+        Ok(Trade { fill, exit, source, row })
+    }).collect()
+}
+
+fn request(input: &ReportInput, simulation: bool) -> Result<Value> {
+    let source = if simulation {
+        include_str!("contracts/simulation-request.json")
+    } else {
+        include_str!("contracts/backtest-request.json")
+    };
+    let frozen = serde_json::from_str(source)?;
+    Ok(decorate(
+        &frozen,
+        json!({"workflowId":input.workflow["workflowId"],"startTime":utc_z(input.start),"endTime":utc_z(input.end)}),
+    ))
+}
+
+fn take_fields(value: &Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .map(|key| ((*key).to_owned(), value[*key].clone()))
+            .collect(),
+    )
+}
+
+fn write_json(output: &Path, name: &str, value: &Value) -> Result<()> {
+    let mut stream = BufWriter::new(File::create_new(output.join(name))?);
+    json_line(&mut stream, value)?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn run(
+    fixture: &Path,
+    output: &Path,
+    task: Task,
+    smoke: bool,
+    report_only: bool,
+) -> Result<()> {
+    let clock = Instant::now();
+    fs::create_dir(output)?;
+    let input = execute(fixture, &output.join("rust-features"), smoke, true)?;
+    let native = clock.elapsed().as_secs_f64();
+    let report_started = Instant::now();
+    let simulation = matches!(task, Task::Simulation);
+    let request = request(&input, simulation)?;
+    let sources = sources(&input, simulation);
+    let trades = trades(&input, &sources, simulation)?;
+    let trace = trace::build(&input, &sources, &trades, output, report_only)?;
+    let window = json!({"startTime":utc_clock(input.start),"endTime":utc_clock(input.end),
+        "requestedStartTime":utc_clock(input.start),"executionStartTime":utc_clock(input.start),"warmupSkippedInterval":null});
+    let data = metrics::Data::new(&input, &trades)?;
+    let mut report = if simulation {
+        simulation::build(&input, &sources, &trades, &data, &request, window, &trace)?
+    } else {
+        backtest::build(&input, &trades, &data, &request, window)?
+    };
+    if !simulation {
+        report["engineeringPerformance"] =
+            backtest::engineering_performance(native, report_started.elapsed().as_secs_f64());
+    }
+    report["executionTrace"] = trace;
+    report["generatedAt"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
+    let rows = json!(trades.iter().map(|trade| &trade.row).collect::<Vec<_>>());
+    write_json(output, "studio-report.json", &report)?;
+    write_json(output, "trades.json", &rows)?;
+    let readback: Value =
+        serde_json::from_reader(fs::File::open(output.join("studio-report.json"))?)?;
+    let trade_readback: Value =
+        serde_json::from_reader(fs::File::open(output.join("trades.json"))?)?;
+    if readback != report || trade_readback != rows {
+        return Err(invalid(
+            "Studio report readback differs from constructed result",
+        ));
+    }
+    let fields = report
+        .as_object()
+        .expect("Studio report object")
+        .keys()
+        .collect::<Vec<_>>();
+    write_json(
+        output,
+        "measurement.json",
+        &json!({"mode":if simulation {"simulation"} else {"backtest"},
+        "inputDigest":input.manifest_digest,"scoredBars":input.facts.execution.bars,"graphExecutor":"rust",
+        "reportExecutor":"rust","closedTrades":trades.len(),"reportFields":fields,"elapsedAfterImports":clock.elapsed().as_secs_f64(),
+        "rustReportPhases":{"nativeExecution":native,"reportAndReadback":report_started.elapsed().as_secs_f64()}}),
+    )
+}

@@ -1,0 +1,330 @@
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::{
+    FEE, FRAMES, RUN, ReportInput, SYMBOL, Source, Trade,
+    audit::Audit,
+    decorate,
+    metrics::{Data, mean, round, trade_metrics},
+    take_fields,
+};
+use crate::Result;
+
+const TEMPLATE: &str = "deployment_readiness";
+const OBJECTIVE: &str = "balanced_activity";
+const DESCRIPTION: &str =
+    "maximize risk-adjusted order/exit performance while preserving backtest-like trade activity";
+const YEAR: f64 = 365.25;
+const TRADING_YEAR: f64 = 250.0;
+
+const STAGES: [(&str, &[&str]); 6] = [
+    ("historical_data_load", &["market_data"]),
+    ("signal_replay", &["signals"]),
+    ("risk_policy_replay", &["signals", "risk"]),
+    ("exit_engine_replay", &["signals", "exit_engine"]),
+    (
+        "asset_execution_simulation",
+        &["orders", "asset_simulation"],
+    ),
+    ("consolidated_report", &["simulation", "recommendations"]),
+];
+
+fn window_days(input: &ReportInput) -> f64 {
+    ((input.end - input.start) as f64 / 86400.0).max(1.0 / 86400.0)
+}
+
+fn signals(sources: &BTreeMap<i64, Source>, days: f64) -> Value {
+    let n = sources.len();
+    let raw: Vec<_> = sources
+        .values()
+        .map(|source| &source.signal["action"])
+        .collect();
+    let annual = n as f64 * YEAR / days.max(1.0);
+    let flips = raw
+        .windows(2)
+        .filter(|window| window[0] != window[1])
+        .count();
+    let adj = n.saturating_sub(1);
+    let denominator = adj.max(1) as f64;
+    let flip_ratio = round(flips as f64 / denominator, 4);
+    let repeat_ratio = round((adj - flips) as f64 / denominator, 4);
+    let buys = raw.iter().filter(|x| ***x == "BUY").count();
+    json!({"signalCount":n,"replaySources":["shared_historical_workflow_replay"],"windowDays":round(days.max(1.0),2),
+        "calendarDaysPerYear":YEAR,"tradingDaysPerYear":TRADING_YEAR,"annualizedSignals":round(annual,4),"avgSignalsPerDay":round(annual/TRADING_YEAR,4),
+        "targetSignalsPerDay":null,"targetSignalsSource":"not_configured","targetSignalsComparable":true,"targetSignalsCompatibility":"comparable",
+        "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"signalTargetDeviationRatio":null,"excessSignalRatio":null,"signalShortfallRatio":null,
+        "directionAlternationRate":flip_ratio,"directionRepeatRate":repeat_ratio,"trendFlipRate":flip_ratio,"sameDirectionRepeatRate":repeat_ratio,
+        "directionSequencePolicy":"raw_signal_sequence","trendStabilityAssessment":"direction_sequence_diagnostic",
+        "buySignals":buys,"sellSignals":n-buys,"countBasis":"complete_source_occurrences"})
+}
+
+fn risk(count: usize) -> Value {
+    json!({"riskEvents":count,"evaluatedEvents":count,"blocked":0,"allowed":count,"degraded":0,"coverage":if count>0 {1.0} else {0.0},
+        "countBasis":"native_entry_admission_checks","blockedByRuleType":{},"verifiedBlocks":0,"verifiedBlocksByRuleType":{},"verifiedCooldownBlocks":0,
+        "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":[]})
+}
+
+fn orders(count: usize, days: f64, quantity: f64) -> Value {
+    let annual = (count as f64 / days) * YEAR;
+    // SDK asset preview for a market order at the signal mark, without calibration.
+    let slippage = round(0.25 + quantity * 0.5, 2).max(1.0);
+    let p_loss = round(0.08 + quantity.min(10.0) * 0.03, 4).min(0.95);
+    let fill = round(0.98 - quantity.min(10.0) * 0.03, 4).max(0.05);
+    let aggregate = |value| mean(std::iter::repeat_n(value, count).sum(), count);
+    json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/TRADING_YEAR,4),
+        "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":aggregate(slippage),
+        "avgFillProbability":aggregate(fill),"avgPLoss":aggregate(p_loss),"filledEntryOrders":count,"notFilledEntryOrders":0,
+        "source":"shared_historical_order_lifecycle","countBasis":"native_admitted_entry_intents","previewEstimatesComputed":true,
+        "previewAggregation":"native_sdk_summary_only","observedEntryFillRate":mean(count as f64,count),"referenceOrdersPerDay":null,
+        "referenceOrdersSource":"not_configured","referenceComparable":true,"referenceCompatibility":"comparable"})
+}
+
+fn accept(
+    requirements: &Value,
+    evaluated: usize,
+    exits: usize,
+    ledger: &str,
+    trades: usize,
+    verdict: &str,
+) -> Value {
+    let minimum = requirements["minimumClosedTrades"]
+        .as_u64()
+        .expect("frozen minimum trades");
+    let count_check = |key, actual: Option<u64>, expected| {
+        json!({"key":key,"actual":actual,"expected":expected,"comparison":"minimum",
+        "status":if actual.is_some_and(|count|count>=expected) {"PASS"} else {"INSUFFICIENT"}})
+    };
+    let checks = [
+        count_check(
+            "riskEvaluations",
+            (evaluated > 0).then_some(evaluated as u64),
+            1,
+        ),
+        count_check("exitEvents", (exits > 0).then_some(exits as u64), 1),
+        json!({"key":"fillsAndFees","actual":ledger,"expected":"PASS","comparison":"equals","status":if ledger=="PASS" {"PASS"} else {"INSUFFICIENT"}}),
+        count_check("closedTrades", Some(trades as u64), minimum),
+    ];
+    let passed = checks.iter().all(|check| check["status"] == "PASS");
+    json!({"requirements":requirements,"status":if passed{"PASS"}else{"INSUFFICIENT"},"checks":checks,"diagnosticOnly":false,
+        "completeExecutionAcceptance":passed,"scope":"SIMULATION_TASK_ONLY","diagnosticVerdict":verdict})
+}
+
+fn decimal(value: &Value) -> String {
+    // Fixture report prose uses the shortest Python spelling of finite floats.
+    value.to_string()
+}
+
+fn conclusions(
+    signal: &Value,
+    orders: &Value,
+    trades: &Value,
+    verdict: &str,
+    coverage: &Value,
+    downgraded: bool,
+    acceptance: &Value,
+) -> (Value, Value) {
+    let label = match verdict {
+        "ready" => "ready for paper deployment",
+        "watch" => "needs monitoring before deployment",
+        _ => "not ready for deployment",
+    };
+    let summary = json!([
+        format!(
+            "Deployment-readiness verdict is {label}; the replay emitted {} actual signal event(s), averaging {} per day; no explicit signal-frequency target is configured.",
+            signal["signalCount"],
+            decimal(&signal["avgSignalsPerDay"])
+        ),
+        format!(
+            "Order simulation produced {} order candidate(s): {} simulated and 0 rejected, averaging {} candidates/day with no matched backtest order reference.",
+            orders["orderEvents"],
+            orders["simulatedOrderEvents"],
+            decimal(&orders["avgOrdersPerDay"])
+        ),
+        format!(
+            "Closed-trade ledger produced {} trade(s), annualized to {} trades/year, with total PnL {} using bar_close_exit_ledger.",
+            trades["closedTrades"],
+            decimal(&trades["tradesPerYear"]),
+            decimal(&trades["totalPnl"])
+        ),
+        "No parameter candidates were configured, so unselected parameter suggestions are next experiments rather than verified conclusions."
+    ]);
+    let mut recommendations = Vec::new();
+    if signal["directionAlternationRate"].as_f64().unwrap_or(0.0) >= 0.28 {
+        recommendations.push(json!({"scope":"strategy.trendFilter","priority":"high",
+            "change":"Test ADX threshold, minBarsConfirm, slopeLookback, and multi-timeframe confirmation candidates.",
+            "reason":format!("Baseline trend flip rate is {}, indicating unstable direction changes in historical replay.",decimal(&signal["trendFlipRate"])),
+            "recommendationType":"next_experiment_recommendation"}));
+    }
+    if signal["signalCount"] == 0 {
+        recommendations.push(json!({"scope":"strategy.signalPolicy","priority":"medium",
+            "change":"Review TrendTracker signal thresholds and run a parameter sweep before drawing Risk/EE/Order conclusions.",
+            "reason":"The selected historical window produced zero replayed signal events, so downstream Risk, Exit Engine, and Order behavior could not be meaningfully evaluated.",
+            "recommendationType":"verified_conclusion"}));
+    }
+    if coverage.as_f64().unwrap_or_default() < 1.0 {
+        recommendations.push(json!({"scope":"riskPolicy","priority":"high",
+            "change":"Expose or wire Risk evaluator outputs into simulation replay before relying on Risk pass/block conclusions.",
+            "reason":format!("Risk evaluator coverage is {}; missing events are not treated as verified allows.",decimal(coverage)),"recommendationType":"implementation_required"}));
+    }
+    if recommendations.is_empty() {
+        recommendations.push(json!({"scope":"simulation","priority":"low","change":"Baseline replay is within configured signal/execution thresholds for the tested window.",
+            "reason":"No high-priority signal or execution pressure was detected from replay-backed diagnostics.","recommendationType":"verified_conclusion"}));
+    }
+    if downgraded {
+        recommendations.push(json!({"priority":"high","category":"task_acceptance","summary":"This task has not satisfied its frozen acceptance requirements.",
+            "evidence":take_fields(acceptance,&["status","checks"])}));
+    }
+    (summary, json!(recommendations))
+}
+
+pub(super) fn build(
+    input: &ReportInput,
+    sources: &BTreeMap<i64, Source>,
+    trades: &[Trade<'_>],
+    data: &Data,
+    request: &Value,
+    window: Value,
+    trace: &Value,
+) -> Result<Value> {
+    let full_execution = request["execution"]
+        .as_object()
+        .expect("simulation request execution");
+    let execution = Value::Object(
+        full_execution
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    let audit = Audit::build(input, sources, trades, request, &execution)?;
+    let days = window_days(input);
+    let signal = signals(sources, days);
+    let risk = risk(audit.checked);
+    let order = orders(
+        audit.checked,
+        days,
+        execution["defaultQuantity"]
+            .as_f64()
+            .expect("frozen quantity"),
+    );
+    let trade = trade_metrics(input, trades, data, days);
+    let exit_count = trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0) as usize;
+    let exit = json!({"exitEvents":exit_count,"countBasis":"native_held_position_checks"});
+    let n = trades.len();
+    let has_fills = n > 0;
+    let totals_match =
+        |field: &str, total: f64| (trade[field].as_f64().unwrap_or(f64::NAN) - total).abs() <= 0.01;
+    let legacy_checks = json!({"causalAdmissionComplete":true,"allOrdersClosed":has_fills,"filledQuantitiesMatch":has_fills,
+        "perTradeFeesMatch":has_fills,"perTradeNetPnlMatches":has_fills,"aggregateNetPnlMatches":totals_match("totalPnl",data.net_sum),
+        "aggregateFeesMatch":totals_match("commission",data.fees)});
+    let passed = legacy_checks
+        .as_object()
+        .expect("ledger checks")
+        .values()
+        .all(|value| value == true);
+    let reconciliation = if passed { "PASS" } else { "INSUFFICIENT" };
+    let ledger_checks = if has_fills {
+        legacy_checks.clone()
+    } else {
+        Value::Object(
+            legacy_checks
+                .as_object()
+                .expect("zero-fill checks")
+                .keys()
+                .map(|k| (k.clone(), json!(true)))
+                .collect(),
+        )
+    };
+    let acceptance_req = &request["acceptanceRequirements"];
+    let flip = signal["directionAlternationRate"]
+        .as_f64()
+        .expect("direction pressure");
+    let slippage = order["avgExpectedSlippage"]
+        .as_f64()
+        .expect("slippage pressure");
+    let pressure = flip + (slippage / 10.0).min(1.0);
+    let diagnostic_verdict = if pressure >= 1.0 {
+        "not_ready"
+    } else if pressure >= 0.35 || sources.is_empty() {
+        "watch"
+    } else {
+        "ready"
+    };
+    let raw_confidence = 0.86 - pressure * 0.16;
+    let mut confidence = round(raw_confidence.clamp(0.45, 0.92), 2);
+    if sources.is_empty() {
+        confidence = confidence.min(0.58);
+    }
+    let confidence_model = json!({"meaning":"confidence_in_verdict_not_deployment_probability","formula":"clamp(0.86 - readinessPressure * 0.16, 0.45, 0.92)",
+        "readinessPressure":round(pressure,4),"rawConfidence":round(raw_confidence,4),"finalConfidence":confidence,"components":[
+            {"key":"direction_alternation_pressure","value":round(flip,4),"reason":"direction alternation is counted only for raw signal sequences"},
+            {"key":"execution_slippage_pressure","value":round((slippage/10.0).min(1.0),4),"reason":format!("avgExpectedSlippage {} divided by 10.0",json!(round(slippage,4)))}]});
+    let acceptance = accept(
+        acceptance_req,
+        audit.checked,
+        exit_count,
+        reconciliation,
+        n,
+        diagnostic_verdict,
+    );
+    let verdict =
+        if diagnostic_verdict == "ready" && acceptance["completeExecutionAcceptance"] != true {
+            "watch"
+        } else {
+            diagnostic_verdict
+        };
+    let (summary, recommendations) = conclusions(
+        &signal,
+        &order,
+        &trade,
+        verdict,
+        &risk["coverage"],
+        verdict != diagnostic_verdict,
+        &acceptance,
+    );
+    let staged:Vec<_>=STAGES.iter().map(|(stage,scope)|json!({"stageId":stage,"status":"completed","templateIds":[TEMPLATE],"scope":scope})).collect();
+    let annual = if data.ending == 0.0 {
+        Some(-1.0)
+    } else if data.ending < 0.0 {
+        None
+    } else {
+        data.annualized
+    };
+    let mut display = json!({"tradingDays":data.days.len(),"annualizedReturn":annual,
+        "riskEnabled":input.workflow["runtimeSpecs"]["riskSpec"].as_object().is_some_and(|spec|!spec.is_empty() && spec.get("enabled")!=Some(&json!(false)))});
+    if let Some(reason) = data.annualized_reason {
+        display["annualizedReturnUnavailableReason"] = json!(reason);
+    }
+    let trade_rows: Vec<_> = trades.iter().map(|row| &row.row).collect();
+    let activity = json!({"signalActivity":take_fields(&signal,&["signalCount","avgSignalsPerDay","targetSignalsPerDay","targetSignalsSource","optimizationObjective","primaryObjective"]),
+        "orderActivity":decorate(&take_fields(&order,&["orderEvents","avgOrdersPerDay","annualizedOrders","referenceOrdersPerDay","referenceOrdersSource","referenceComparable","referenceCompatibility"]),
+           json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
+        "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
+           json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
+    Ok(
+        json!({"runId":RUN,"workflow":{"workflowId":request["workflowId"],"workflowVersion":null,"name":input.workflow["name"]},
+        "window":decorate(&window,json!({"symbols":[SYMBOL],"timeframes":FRAMES,"primaryBars":input.facts.execution.bars})),
+        "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
+          "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
+          "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":FEE},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
+        "signalDiagnostics":{"status":"completed","summary":summary,"metrics":signal,
+          "baseline":{"experimentId":"baseline","label":"Baseline","kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
+          "candidateComparisons":[],"suggestedNextSweep":{"available":false,"selectionPolicy":"comparable_sample_first","source":"simulation_runner","candidates":[]},
+          "confidenceModel":confidence_model,"trackedMetrics":["signalCount","avgSignalsPerDay","targetSignalsPerDay","excessSignalRatio","directionAlternationRate","directionRepeatRate","trendStabilityAssessment"]},
+        "riskDiagnostics":decorate(&risk,json!({"status":if audit.checked>0 {"completed"}else{"incomplete_evaluator_coverage"}})),
+        "exitDiagnostics":decorate(&exit,json!({"status":"observed_from_signals"})),"orderDiagnostics":decorate(&order,json!({"status":"completed","model":"sim_service.estimate"})),
+        "tradeDiagnostics":{"status":trade["status"],"baseline":trade,"candidateComparisons":[],"sampleTrades":&trade_rows[..n.min(20)],"source":"simulation_trade_ledger","pricingModel":"bar_close_exit_ledger"},
+        "recommendations":recommendations,"runtimeParityShadow":null,"executionLedgerEvidence":{"schemaVersion":"simulation-execution-ledger.v2", "status":if passed || !has_fills {"PASS"} else {"FAIL"},
+            "checks":ledger_checks,"missing":[],"reasons":if passed || !has_fills {json!([])} else {json!(["native_ledger_conservation_or_economics_mismatch"])},"emptyExecution":!has_fills,
+            "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
+        "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":FEE,"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
+        "fillDiagnostics":{"fillProfileId":null,"fillModel":"next_bar_open","minFillQuantity":has_fills.then_some(1.0),"maxFillQuantity":has_fills.then_some(1.0),
+             "closedPositions":n,"orderCount":audit.checked,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":0,"partialExitCount":0,"calibrated":false},
+        "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
+        "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
+        "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},
+        "dataDayEquityContract":data.day_contract,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
+        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"propFirmOptimization":null}),
+    )
+}

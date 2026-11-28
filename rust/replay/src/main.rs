@@ -29,6 +29,31 @@ fn json_line(output: &mut impl Write, value: impl Serialize) -> Result<()> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, fixture, output, mode, scope, detail @ ..] = args.as_slice()
+        && command == "bbe75-studio"
+    {
+        let task = Task::parse(
+            mode.to_str()
+                .ok_or_else(|| invalid("invalid Studio task"))?,
+        )?;
+        let smoke = match scope.to_str() {
+            Some("smoke") => true,
+            Some("long") => false,
+            _ => return Err(invalid("expected smoke or long scope")),
+        };
+        let report_only = match detail {
+            [] => false,
+            [option] if option == "--report-only" => true,
+            _ => return Err(invalid("expected optional --report-only")),
+        };
+        return recorded::run_studio(
+            &PathBuf::from(fixture),
+            &PathBuf::from(output),
+            task,
+            smoke,
+            report_only,
+        );
+    }
     if let [command, fixture, output, scope] = args.as_slice()
         && command == "bbe75-features"
     {

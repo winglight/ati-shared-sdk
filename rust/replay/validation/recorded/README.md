@@ -14,10 +14,18 @@ orders, protective exits, fees, position marks and settlement evidence. It is
 bound to the pinned single-position, one-contract, next-observed-open BBE75
 case. Rust emits `report-facts.json` with entry and settlement receipts, sampled
 equity curves, observed data days, and the sparse account journal alongside a
-digest over every account observation. The report projector binds those facts
-to the existing Studio trade, account evidence, and report models. It calls the
-Studio report builders and acceptance checks directly. The Python historical
-execution loop, matching, and settlement are bypassed in the Rust lane.
+digest over every account observation. The single-process `bbe75-studio`
+command constructs both Studio reports in Rust, including the simulation
+account journal, causal evidence, and acceptance checks. The hybrid runner
+remains available as the comparison baseline and binds the same event facts
+to the existing Python Studio report builders.
+
+The Rust report supports the frozen BBE75 workflow, MNQM5 replay request,
+standard Backtest and deployment-readiness Simulation templates, and the
+long and smoke windows below. The two embedded request-default projections
+come from frozen Studio request models before execution. The workflow identity
+and date range are bound at runtime. All execution values, digests, and metrics
+are produced from the recorded input during the current run.
 
 The comparator checks the independent Rust ledger against the frozen Python
 economic events. It also checks the full Studio event stream, trade details,
@@ -68,3 +76,36 @@ with `cargo build --locked --release`.
 
 Real OHLCV and report artifacts are local. The checked-in harness contains
 only the workflow hash, input contract and executable validation code.
+
+## Single-process report comparison
+
+Run the release binary in the same local container and mount `FIXTURE` read-only.
+
+```sh
+ati-replay-prototype bbe75-studio FIXTURE NATIVE_BACKTEST backtest long
+ati-replay-prototype bbe75-studio FIXTURE NATIVE_SIMULATION simulation long
+python compare.py PYTHON_BACKTEST NATIVE_BACKTEST
+python compare.py PYTHON_SIMULATION NATIVE_SIMULATION
+python check_native_contracts.py CONTRACTS NATIVE_BACKTEST NATIVE_SIMULATION
+```
+
+`CONTRACTS` is `rust/replay/src/recorded/studio/contracts`. Repeat the two
+native commands with `smoke` to cover terminal flattening. The full-output
+commands write raw signals, the native economic stream, and the projected
+Studio event stream. Add `--report-only` to the final CLI position to skip
+the additional Studio audit stream used by the differential verification.
+Native execution and report inputs stay inside the same process in both modes.
+
+For the speed comparison, freeze the hybrid CLI and the accompanying release
+binary at SDK commit `c18f643ada07e0d24d869a9886a34de98210369c`. Keep the same
+Python SDK and Cloud snapshots listed above. Run in a single local, isolated,
+one-CPU, 2-GiB container:
+
+```sh
+python benchmark_native.py FIXTURE OUTPUT FROZEN_HYBRID_STUDIO_PY HYBRID_BIN NATIVE_BIN --repeats 5
+```
+
+This launches a new CLI process for every timed task, alternates order, and
+times through report and trade file readback. It checks all business fields
+and the complete report trace of each hybrid/native pair. The reports retain
+their measured engineering fields and generation time.

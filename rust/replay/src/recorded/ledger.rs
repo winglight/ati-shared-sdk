@@ -50,11 +50,11 @@ pub(super) struct Position {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Protection {
-    raw_price: f64,
-    theoretical_price: f64,
-    order_price: f64,
-    reason: &'static str,
+pub(super) struct Protection {
+    pub(super) raw_price: f64,
+    pub(super) theoretical_price: f64,
+    pub(super) order_price: f64,
+    pub(super) reason: &'static str,
 }
 
 impl Position {
@@ -136,47 +136,49 @@ pub(super) struct Ledger<'a, W> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Entry {
-    time: i64,
-    source: i64,
-    index: usize,
-    raw_price: f64,
-    price: f64,
-    side: Side,
-    initial_stop: f64,
+pub(super) struct Entry {
+    pub(super) time: i64,
+    pub(super) source: i64,
+    pub(super) index: usize,
+    pub(super) raw_price: f64,
+    pub(super) price: f64,
+    pub(super) side: Side,
+    pub(super) initial_stop: f64,
+    pub(super) regular_hours: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Exit {
-    time: i64,
-    entry_time: i64,
-    raw_price: f64,
-    price: f64,
-    reason: &'static str,
-    gross: f64,
-    fee: f64,
-    net: f64,
-    cash: f64,
-    mae: f64,
-    mfe: f64,
-    holding_bars: usize,
-    protection: Option<Protection>,
+pub(super) struct Exit {
+    pub(super) time: i64,
+    pub(super) local_day: i64,
+    pub(super) entry_time: i64,
+    pub(super) raw_price: f64,
+    pub(super) price: f64,
+    pub(super) reason: &'static str,
+    pub(super) gross: f64,
+    pub(super) fee: f64,
+    pub(super) net: f64,
+    pub(super) cash: f64,
+    pub(super) mae: f64,
+    pub(super) mfe: f64,
+    pub(super) holding_bars: usize,
+    pub(super) protection: Option<Protection>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ReportExecution {
-    bars: usize,
-    last_bar: i64,
-    peak: f64,
-    max_drawdown: f64,
-    max_drawdown_pct: f64,
-    days: BTreeMap<i64, (usize, f64)>,
-    extrema: Vec<(i64, f64, f64)>,
-    signals: BTreeMap<i64, usize>,
-    entries: Vec<Entry>,
-    exits: Vec<Exit>,
+pub(super) struct ReportExecution {
+    pub(super) bars: usize,
+    pub(super) last_bar: i64,
+    pub(super) peak: f64,
+    pub(super) max_drawdown: f64,
+    pub(super) max_drawdown_pct: f64,
+    pub(super) days: BTreeMap<i64, (usize, f64)>,
+    pub(super) extrema: Vec<(i64, f64, f64)>,
+    pub(super) signals: BTreeMap<i64, usize>,
+    pub(super) entries: Vec<Entry>,
+    pub(super) exits: Vec<Exit>,
 }
 
 impl ReportExecution {
@@ -205,9 +207,9 @@ impl ReportExecution {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReportFacts {
-    schema: &'static str,
-    execution: ReportExecution,
-    account: AccountReceipt,
+    pub(super) schema: &'static str,
+    pub(super) execution: ReportExecution,
+    pub(super) account: AccountReceipt,
 }
 
 impl<'a, W: Write> Ledger<'a, W> {
@@ -265,6 +267,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 raw_price: bar.open,
                 price,
                 initial_stop: stop,
+                regular_hours: account::regular_hours(bar),
             });
             self.account.event(Step::Fill { time });
             json_line(self.out, ("FILL", time, price))?;
@@ -327,7 +330,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                     slipped.max(protection.order_price)
                 };
                 self.settle(
-                    bar.end,
+                    bar,
                     exit,
                     protection.raw_price,
                     protection.reason,
@@ -389,12 +392,13 @@ impl<'a, W: Write> Ledger<'a, W> {
 
     fn settle(
         &mut self,
-        time: i64,
+        bar: Bar,
         price: f64,
         raw_price: f64,
         reason: &'static str,
         protection: Option<Protection>,
     ) -> Result<()> {
+        let time = bar.end;
         let position = self
             .position
             .take()
@@ -408,6 +412,7 @@ impl<'a, W: Write> Ledger<'a, W> {
         self.cash += net;
         self.execution.exits.push(Exit {
             time,
+            local_day: account::market_close_day(bar),
             entry_time: position.entry_time,
             raw_price,
             price,
@@ -449,7 +454,7 @@ impl<'a, W: Write> Ledger<'a, W> {
     pub fn finish(mut self, bar: Bar) -> Result<ReportFacts> {
         if let Some(position) = &self.position {
             self.settle(
-                bar.end,
+                bar,
                 bar.close - position.side.direction() * TICK_SIZE,
                 bar.close,
                 "flatten_at_end",

@@ -1,0 +1,150 @@
+use serde_json::{Value, json};
+
+use super::{
+    CASH, FEE, FRAMES, PRICE_VERSION, RUN, ReportInput, SYMBOL, Trade, decorate,
+    metrics::{DAY_BASIS, DAY_VERSION, Data, MARKET_ZONE, mean, moments},
+    trace, utc_clock,
+};
+use crate::{Result, plan::POINT_VALUE};
+
+pub(super) fn build(
+    input: &ReportInput,
+    trades: &[Trade<'_>],
+    data: &Data,
+    request: &Value,
+    window: Value,
+) -> Result<Value> {
+    let native = &input.facts.execution;
+    let total_pnl = data.ending - CASH;
+    let (avg, dev) = moments(&data.returns);
+    let downside: Vec<_> = data
+        .returns
+        .iter()
+        .copied()
+        .filter(|&value| value < 0.0)
+        .collect();
+    let (_, downside_dev) = moments(&downside);
+    let adjusted = |deviation| {
+        if deviation > 1e-12 {
+            (avg / deviation) * 252.0_f64.sqrt()
+        } else {
+            0.0
+        }
+    };
+    let calmar = data.annualized.and_then(|annual| {
+        let value = if native.max_drawdown_pct <= 1e-9 {
+            0.0
+        } else {
+            annual / native.max_drawdown_pct
+        };
+        value.is_finite().then_some(value)
+    });
+    let mut execution = json!({"executionPriceVersion":PRICE_VERSION,"metricBasis":DAY_BASIS,"metricVersion":DAY_VERSION,
+        "sessionCount":data.days.len(),"annualizationSessions":252,"initialCash":CASH,"entryRejections":{},"endingEquity":data.ending,
+        "totalReturn":total_pnl/CASH,"annualizedReturn":data.annualized,"calmarRatio":calmar,"sharpeRatio":adjusted(dev),"sortinoRatio":adjusted(downside_dev),
+        "totalPnl":total_pnl,"commissionToPnlRatio":if total_pnl.abs()>1e-9 {data.fees/total_pnl.abs()} else {0.0},
+        "maxDrawdown":native.max_drawdown,"maxDrawdownPct":native.max_drawdown_pct,"commission":data.fees,
+        "commissionModel":"ibkr","feeProfileId":FEE,"slippage":1.0});
+    let mut unavailable = serde_json::Map::new();
+    if let Some(reason) = data.annualized_reason {
+        unavailable.insert("annualizedReturn".into(), json!(reason));
+    }
+    if calmar.is_none() {
+        unavailable.insert(
+            "calmarRatio".into(),
+            json!(if data.annualized.is_none() {
+                "ANNUALIZED_RETURN_UNAVAILABLE"
+            } else {
+                "CALMAR_RATIO_NOT_REPRESENTABLE"
+            }),
+        );
+    }
+    if !unavailable.is_empty() {
+        execution["metricUnavailableReasons"] = json!(unavailable);
+    }
+
+    let count = trades.len();
+    let risk: Vec<_> = trades
+        .iter()
+        .map(|trade| (trade.fill.price - trade.fill.initial_stop).abs())
+        .collect();
+    let total_risk: f64 = risk.iter().sum();
+    let risk_summary = json!({"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":if count>0 {"COMPLETE"} else {"UNKNOWN"},
+        "closedLots":count,"observedLots":count,"unknownLots":0,"meanInitialRiskPoints":(count>0).then(||mean(total_risk,count)),
+        "meanInitialRiskAmount":(count>0).then(||mean(total_risk*POINT_VALUE,count)),"maxInitialRiskAmount":risk.into_iter().reduce(f64::max).map(|x|x*POINT_VALUE),
+        "interpretation":"DESCRIPTIVE_NOT_PAIRED_ENTRIES_OR_PORTFOLIO_RISK","includesGapSlippageAndFees":false});
+    let profit: f64 = data.wins.iter().sum();
+    let loss: f64 = data.losses.iter().sum();
+    let largest_loss = data
+        .losses
+        .iter()
+        .copied()
+        .min_by(f64::total_cmp)
+        .unwrap_or_default();
+    let summary = json!({"total":count,"initialStopRisk":risk_summary,"tradesPerYear":count as f64*252.0/data.days.len() as f64,
+        "expectancyPerTrade":mean(total_pnl,count),"winRate":mean(data.wins.len() as f64,count),"winCount":data.wins.len(),"lossCount":data.losses.len(),
+        "avgWin":mean(profit,data.wins.len()),"avgLoss":mean(loss,data.losses.len()),
+        "avgHoldingSeconds":mean(trades.iter().map(|trade|(trade.exit.time-trade.fill.time) as f64).sum(),count),
+        "largestWin":data.wins.iter().copied().reduce(f64::max).unwrap_or_default(),"largestLoss":largest_loss,"largestLossPct":largest_loss/CASH,
+        "profitFactor":if loss<0.0 {profit/loss.abs()} else {profit},"avgMae":mean(trades.iter().map(|t|t.exit.mae).sum(),count),
+        "avgMfe":mean(trades.iter().map(|t|t.exit.mfe).sum(),count),
+        "orderRunnerExitProtection":{"planned":0,"filled":0,"fallbackUsed":0,"avgAttempts":0.0,"avgRealizedSlippageTicks":0.0}});
+
+    let mut markers = Vec::with_capacity(count * 2);
+    for trade in trades {
+        let buy = trade.fill.side.action() == "BUY";
+        markers.push(json!({"time":utc_clock(trade.fill.time),"position":if buy{"belowBar"}else{"aboveBar"},"color":if buy{"#16a34a"}else{"#dc2626"},
+            "shape":if buy{"arrowUp"}else{"arrowDown"},"text":format!("{} entry",trade.fill.side.position()),"price":trade.fill.price}));
+        markers.push(json!({"time":utc_clock(trade.exit.time),"position":if buy{"aboveBar"}else{"belowBar"},"color":"#2563eb",
+            "shape":if buy{"arrowDown"}else{"arrowUp"},"text":format!("exit {:.2}",trade.exit.net),"price":trade.exit.price,"tradeId":trade.row["tradeId"]}));
+    }
+    let (mut equity, mut drawdown) = (Vec::new(), Vec::new());
+    for &(epoch, value, drop) in &native.extrema {
+        let time = utc_clock(epoch);
+        equity.push(json!({"time":time,"value":value}));
+        drawdown.push(json!({"time":time,"value":drop}));
+    }
+    let daily_pnl = data
+        .days
+        .iter()
+        .map(|row| json!({"date":row["date"],"pnl":row["pnl"]}))
+        .collect::<Vec<_>>();
+    let signals = input.decisions.len();
+    Ok(
+        json!({"runId":RUN,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":null,"name":input.workflow["name"],"specHash":null,
+            "auditProvenance":input.workflow["metadata"]["auditProvenance"]},
+        "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":[SYMBOL],"timeframe":"1m","timeframes":FRAMES},
+        "execution":execution,"signals":{"count":signals,"entryCount":signals,"exitCount":0,"reverseCount":0,"unclassifiedCount":0,
+          "evaluatedBars":native.bars,"firstSignalTime":input.decisions.first().map(|d|utc_clock(d.time)),"lastSignalTime":input.decisions.last().map(|d|utc_clock(d.time)),"entryRows":[]},
+        "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":null,"triggerCounts":data.trigger_counts,
+          "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
+        "request":request,"curves":{"equity":equity,"buyAndHold":[],"drawdown":drawdown,"dailyPnl":daily_pnl,"dataDayEquity":data.days},
+        "chart":{"bars":[],"markers":markers},"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
+        "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":FEE},
+        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"dataDayEquityContract":data.day_contract}),
+    )
+}
+
+pub(super) fn engineering_performance(native: f64, report: f64) -> Value {
+    let peak_rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<f64>()
+                    .ok()
+            })
+        })
+        .map(|kib| kib / 1024.0);
+    json!({"schemaVersion":"native-replay-performance.v1","measurementScope":"ENGINEERING_OBSERVATIONS_NOT_THROUGHPUT_ACCEPTANCE",
+        "preparations":[],"preparationCountersComplete":true,"sharedPreparationObservations":0,"referenceRowsRead":null,"historyRowsRead":null,
+        "sourcePageCacheHits":null,"sourcePageCacheMisses":null,"sourcePageUnknownObservations":null,"sourceScannedRows":null,"sourceDecodedRows":null,
+        "sourceOwnerPageSeconds":null,"coldPreparationSeconds":null,"hotPreparationSeconds":null,"mixedCachePreparationSeconds":null,
+        "preparationTimingScope":"SHARED_PREPARATION_TASK_BY_QUERY_OWNER_PAGE_CACHE_NOT_OS_DISK_CACHE_OR_NATIVE_ADMISSION",
+        "crossRunAggregationRule":"DEDUPE_PREPARATION_IDENTITY_HASH_BEFORE_SUMMING_SHARED_READS","computation":trace::computation(),"duplicateReads":null,
+        "phases":{"nativeReplay":{"calls":1,"seconds":native,"rows":0},"reportGeneration":{"calls":1,"seconds":report,"rows":0}},"nodes":{},
+        "windows":null,"windowMeasurementsComplete":true,"timingAggregation":"WORKFLOW_PHASE_AND_SIGNAL_PREPARATION_INCLUDE_CHILD_NODE_TIMES",
+        "supportMatrix":null,"peakRssMiB":peak_rss,"rssScope":"WHOLE_PROCESS_HIGH_WATER_NOT_PER_RUN","capacity":null,"performanceComparison":"DEFERRED_TO_TEST_STAGE"})
+}

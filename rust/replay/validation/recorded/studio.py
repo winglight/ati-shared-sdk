@@ -170,10 +170,7 @@ def observe(runner, trace, signals):
         runner._step_observer = lambda _bar, row: dump(trace.stream, {"kind": "BAR", "state": row})
 
 
-async def run(corpus, mode, stream, signals, *, receipt=None):
-    raw_workflow = json.loads((corpus.root / "workflow.json").read_text())
-    workflow = prepared._workflow(raw_workflow)
-    service = FrozenStudioContext(workflow.model_dump(by_alias=True))
+def create_request(mode, workflow_id, start, end):
     execution = {
         "defaultQuantity": 1,
         "initialCash": 100000,
@@ -182,18 +179,30 @@ async def run(corpus, mode, stream, signals, *, receipt=None):
         "slippageModel": {"type": "fixed_ticks", "ticks": 1, "tickSize": .25},
         "flattenAtEnd": True,
     }
-    request_base = dict(workflowId=workflow.workflow_id, symbols=[SYMBOL], timeframe="1m",
-                        timeframes=["1m", "5m", "15m"], startTime=corpus.start, endTime=corpus.end)
+    request_base = dict(workflowId=workflow_id, symbols=[SYMBOL], timeframe="1m",
+                        timeframes=["1m", "5m", "15m"], startTime=start, endTime=end)
+    if mode == "backtest":
+        return StudioBacktestRunCreateRequest.model_validate({
+            **request_base, "execution": {**execution, "fillModel": {"type": "next_bar_open"}},
+            "risk": {"enabled": True, "mode": "strategy_spec"},
+        })
+    return StudioSimulationRunCreateRequest.model_validate({
+        **request_base, "execution": {**execution, "fillModel": "next_bar_open"},
+        "template": {"parameterSweep": {"enabled": False}},
+    })
+
+
+async def run(corpus, mode, stream, signals, *, receipt=None):
+    raw_workflow = json.loads((corpus.root / "workflow.json").read_text())
+    workflow = prepared._workflow(raw_workflow)
+    service = FrozenStudioContext(workflow.model_dump(by_alias=True))
+    request = create_request(mode, workflow.workflow_id, corpus.start, corpus.end)
     fields = dict(runId=RUN_ID, workflowId=workflow.workflow_id, strategyName=workflow.name,
                   timeframe="1m", timeframes=["1m", "5m", "15m"],
                   status="running", progress=0, createdAt=corpus.start, updatedAt=corpus.start)
     trace = Trace(stream)
     backtest = StudioBacktestRunner(service)
     if mode == "backtest":
-        request = StudioBacktestRunCreateRequest.model_validate({
-            **request_base, "execution": {**execution, "fillModel": {"type": "next_bar_open"}},
-            "risk": {"enabled": True, "mode": "strategy_spec"},
-        })
         if receipt is not None:
             from project import project_backtest
             return project_backtest(receipt, trace, signals, dump, backtest, workflow, request, fields)
@@ -212,10 +221,6 @@ async def run(corpus, mode, stream, signals, *, receipt=None):
         report = backtest._build_report(RUN_ID, workflow)
         return report.model_dump(mode="json", by_alias=True), [row.model_dump(mode="json", by_alias=True) for row in state.trades]
 
-    request = StudioSimulationRunCreateRequest.model_validate({
-        **request_base, "execution": {**execution, "fillModel": "next_bar_open"},
-        "template": {"parameterSweep": {"enabled": False}},
-    })
     repository = SimulationJournal(request, StudioSimulationRunSummary(**fields, templateId="deployment_readiness"))
     runner = StudioSimulationRunner(service, repository)
     runner._log = runner._notify = quiet

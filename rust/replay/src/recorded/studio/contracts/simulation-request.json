@@ -1,0 +1,249 @@
+{
+  "acceptanceRequirements": {
+    "coverage": {
+      "exits": true,
+      "fillsAndFees": true,
+      "risk": true
+    },
+    "maximumDrawdownRatio": null,
+    "maximumRejectionRatio": null,
+    "minimumClosedTrades": 1,
+    "minimumNetPnl": null,
+    "schemaVersion": "simulation-acceptance.v1"
+  },
+  "accountRiskSpec": null,
+  "analysisTemplateIds": [
+    "deployment_readiness"
+  ],
+  "auditBranchId": null,
+  "auditId": null,
+  "candidateLedgerCapture": {
+    "clockProfile": "PRIMARY_BAR",
+    "enabled": false
+  },
+  "execution": {
+    "commissionModel": "ibkr",
+    "commissionMultiplier": 1.0,
+    "costProfileId": null,
+    "defaultQuantity": 1.0,
+    "executionProfileId": null,
+    "feeProfileId": "fee_profile.ibkr_default.v2",
+    "fillModel": "next_bar_open",
+    "fillProfileId": null,
+    "flattenAtEnd": true,
+    "initialCash": 100000.0,
+    "marketSession": null,
+    "noOvernightSessionProfile": null,
+    "noOvernightSessionWindows": null,
+    "slippageModel": {
+      "tickSize": 0.25,
+      "ticks": 1.0,
+      "type": "fixed_ticks"
+    },
+    "slippageTicks": [
+      0.0,
+      1.0,
+      2.0
+    ]
+  },
+  "exitEngine": null,
+  "marketDataAdjustmentView": null,
+  "marketDataSnapshotLocator": null,
+  "marketDataSourceBindings": {},
+  "mlDecisionOverlay": null,
+  "mlSignalScoreOverlay": null,
+  "mlTargetPositionOverlay": null,
+  "name": null,
+  "optimizationObjective": "balanced_activity",
+  "postRunAnalyses": {
+    "monteCarloStress": {
+      "constraints": {},
+      "enabled": true,
+      "iterationCount": 1000,
+      "methods": [
+        "execution_stress",
+        "risk_rule_stress",
+        "parameter_fragility"
+      ],
+      "profile": "execution_readiness",
+      "seed": 20260613,
+      "stress": {}
+    }
+  },
+  "symbols": [
+    "MNQ"
+  ],
+  "tags": [],
+  "taskTemplateHash": "sha256:ad73b98570102cf0550169b43f8fb06fda60e9ba10ddccbaa2c4857d7f3209f8",
+  "taskTemplateId": "run_template.default",
+  "taskTemplateSnapshot": {
+    "appliesTo": [
+      "backtest",
+      "simulation"
+    ],
+    "category": "general",
+    "defaults": {
+      "execution": {
+        "commissionModel": "IBKR_DEFAULT",
+        "defaultQuantity": 1,
+        "feeProfileId": "fee_profile.ibkr_default.v2",
+        "fillModel": "next_bar_open",
+        "initialCash": 100000,
+        "slippageTicks": [
+          0,
+          1,
+          2
+        ]
+      },
+      "monteCarloStress": {
+        "enabled": true,
+        "iterationCount": 1000,
+        "profile": "execution_readiness"
+      }
+    },
+    "defaultsByRunType": {
+      "backtest": {
+        "execution": {
+          "commissionModel": "IBKR_DEFAULT",
+          "defaultQuantity": 1,
+          "feeProfileId": "fee_profile.ibkr_default.v2",
+          "fillModel": "next_bar_open",
+          "flattenAtEnd": true,
+          "initialCash": 100000
+        },
+        "monteCarlo": {
+          "enabled": true,
+          "iterationCount": 2000,
+          "profile": "deployment_readiness"
+        }
+      },
+      "simulation": {
+        "execution": {
+          "commissionModel": "IBKR_DEFAULT",
+          "defaultQuantity": 1,
+          "feeProfileId": "fee_profile.ibkr_default.v2",
+          "fillModel": "next_bar_open",
+          "initialCash": 100000,
+          "slippageTicks": [
+            0,
+            1,
+            2
+          ]
+        },
+        "monteCarloStress": {
+          "enabled": true,
+          "iterationCount": 1000,
+          "profile": "execution_readiness"
+        }
+      }
+    },
+    "executionDefaults": {},
+    "feeProfile": {
+      "components": [
+        {
+          "allocateToSides": "half_each_side",
+          "assetClasses": [
+            "FUT"
+          ],
+          "label": "futures commission",
+          "productRates": {
+            "ES": "1.70",
+            "M2K": "1.24",
+            "MES": "1.22",
+            "MNQ": "1.22",
+            "MYM": "1.24",
+            "NQ": "1.70",
+            "RTY": "1.70",
+            "YM": "1.70"
+          },
+          "roundUpToCurrencyMinorUnit": false,
+          "type": "product_round_turn"
+        },
+        {
+          "allocateToSides": "half_each_side",
+          "assetClasses": [
+            "STK"
+          ],
+          "label": "stock commission",
+          "maxOrderNotionalRate": "0.01",
+          "minPerOrder": "1",
+          "productRates": {},
+          "rate": "0.005",
+          "roundUpToCurrencyMinorUnit": false,
+          "type": "per_share"
+        },
+        {
+          "allocateToSides": "half_each_side",
+          "amount": "1",
+          "assetClasses": [
+            "STK"
+          ],
+          "productRates": {},
+          "roundUpToCurrencyMinorUnit": false,
+          "type": "minimum_per_order"
+        },
+        {
+          "allocateToSides": "half_each_side",
+          "assetClasses": [
+            "STK"
+          ],
+          "maxOrderNotionalRate": "0.01",
+          "productRates": {},
+          "roundUpToCurrencyMinorUnit": false,
+          "type": "maximum_per_order"
+        }
+      ],
+      "currency": "USD",
+      "economics": {},
+      "effectiveFrom": "2026-10-25T00:00:00Z",
+      "feeProfileId": "fee_profile.ibkr_default.v2",
+      "name": "IBKR Default",
+      "profileHash": "sha256:6823eae0b51aa9c0840aa644e1f3ba1f7d0655f69133255229912f9097c3c877",
+      "sourceRefs": [],
+      "unknownAssetPolicy": "reject_task",
+      "unknownProductPolicy": "reject_task",
+      "version": "2"
+    },
+    "instrumentPolicy": {
+      "activeContractsOnly": false,
+      "allowFutures": false,
+      "allowOptions": false,
+      "allowStocks": false,
+      "allowedRoots": [],
+      "assetClasses": []
+    },
+    "monteCarloDefaults": {},
+    "name": "Default",
+    "optimizationDefaults": {},
+    "programAnalysisDefaults": {},
+    "reportProfileRef": {
+      "profileId": "report_profile.default.v1"
+    },
+    "runType": "simulation",
+    "templateHash": "sha256:ad73b98570102cf0550169b43f8fb06fda60e9ba10ddccbaa2c4857d7f3209f8",
+    "templateId": "run_template.default",
+    "templateVersion": "2"
+  },
+  "taskTemplateVersion": "2",
+  "template": {
+    "parameterSweep": {
+      "enabled": false
+    },
+    "profileId": null,
+    "stages": [],
+    "templateId": "deployment_readiness",
+    "templateIds": [
+      "deployment_readiness"
+    ]
+  },
+  "timeframe": "1m",
+  "timeframes": [
+    "1m",
+    "5m",
+    "15m"
+  ],
+  "unifiedRuntimeShadow": null,
+  "workerContext": {},
+  "workflowSnapshot": null,
+  "workflowVersion": null
+}
