@@ -1,13 +1,13 @@
 # ATI historical replay prototype
 
-This standalone Rust crate runs one deterministic MNQ 5-minute workflow shape
-for local comparison with the Python Strategy Studio Backtest and ordinary
-historical Simulation runners. It reads an in-order Arrow IPC stream in bounded
-batches and carries orders, exit decisions and the account across batch
-boundaries. The native loop writes chronological evidence and a comparable
-local trade report.
+This standalone Rust crate compares native historical replay with the Python
+Strategy Studio Backtest and historical Simulation runners. The synthetic MNQ
+lane below exercises one deterministic 5-minute workflow. The recorded BBE75
+lane uses three independent IBKR MNQM5 streams and compares full Studio reports
+alongside the native ledger. See the [recorded BBE75 validation](validation/recorded/README.md)
+for its data, supported workflow and reproduction steps.
 
-## Supported workflow
+## Synthetic workflow
 
 The compiler accepts a single source, an indicator pack computing close minus
 open, one long-only threshold rule, and the trade signal batch output. The plan

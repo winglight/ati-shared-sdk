@@ -45,8 +45,8 @@ with `cargo build --locked --release`.
    the SDK reference operators. Report differences return a nonzero status.
 4. Use `benchmark.py FIXTURE OUTPUT RUST_BIN --repeats 3` for an initialized
    process and add `--cold` for fresh CLI processes inside the same container.
-   Use `PYTHONPYCACHEPREFIX=/tmp/ati-pycache` inside the container for both
-   lanes so new CLI processes can load bytecode from the initialized runtime.
+   The pinned runtime image sets `PYTHONDONTWRITEBYTECODE=1`. Keep the same
+   bytecode policy and package installation for both lanes in each comparison.
    Give both lanes the same one-CPU, 2-GiB container. Every timed task reads
    and checks the input again, executes and writes the complete Studio report
    and trade details, and reads both files back. The event-parity run emits
