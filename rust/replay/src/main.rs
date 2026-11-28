@@ -1,4 +1,6 @@
+mod indicators;
 mod plan;
+mod recorded;
 mod replay;
 mod source;
 
@@ -27,6 +29,16 @@ fn json_line(output: &mut impl Write, value: impl Serialize) -> Result<()> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, fixture, output, scope] = args.as_slice()
+        && command == "bbe75-features"
+    {
+        let smoke = match scope.to_str() {
+            Some("smoke") => true,
+            Some("long") => false,
+            _ => return Err(invalid("expected smoke or long scope")),
+        };
+        return recorded::run(&PathBuf::from(fixture), &PathBuf::from(output), smoke);
+    }
     let [fixture, output, mode] = args.as_slice() else {
         return Err(invalid(
             "usage: ati-replay-prototype FIXTURE OUTPUT backtest|simulation",
