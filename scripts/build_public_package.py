@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline, build-only public Python artifacts. Never publishes or changes versions.
 
-Stage only reviewed package source and public README files. Git history, local
+Stage only reviewed package source, public READMEs and license files. Git history, local
 configuration, tests, documentation and sibling services cannot enter the build.
 """
 
@@ -20,6 +20,8 @@ import tomllib
 import zipfile
 
 PACKAGES = {"ati-shared-sdk": "ati_shared_sdk", "ati-worker-orchestrator": "worker_orchestrator"}
+LICENSE_EXPRESSION = "LicenseRef-ATI-Source-Available-1.0"
+LICENSE_FILES = ("LICENSE", "LICENSE.zh-CN.md")
 DENIED_PARTS = {
     ".git",
     "ATI-private",
@@ -79,7 +81,27 @@ def checked_file(relative, content):
         raise ValueError("Private key in " + relative)
 
 
-def inspect_wheel(path, component, expected):
+def license_contents(project):
+    """Require the declared license texts before staging any release artifact."""
+    config = tomllib.loads((project / "pyproject.toml").read_text())
+    if config["project"].get("license") != LICENSE_EXPRESSION:
+        raise ValueError("Public package license expression is missing or unexpected")
+    if config["project"].get("license-files") != list(LICENSE_FILES):
+        raise ValueError("Public package must declare both reviewed license files")
+    contents = {}
+    for name in LICENSE_FILES:
+        path = project / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError("Public package license file missing or unsafe: " + name)
+        content = path.read_bytes()
+        if not content.decode("utf-8").strip():
+            raise ValueError("Public package license file is empty: " + name)
+        checked_file(name, content)
+        contents[name] = content
+    return contents
+
+
+def inspect_wheel(path, component, expected, licenses):
     package = PACKAGES[component]
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
@@ -92,6 +114,14 @@ def inspect_wheel(path, component, expected):
         dist_info = metadata[0].split("/")[0]
         if info["Name"].replace("_", "-") != component or info["Version"] != expected:
             raise ValueError("Wheel name/version differs from declared project")
+        if info["License-Expression"] != LICENSE_EXPRESSION:
+            raise ValueError("Wheel license expression differs from declared project")
+        if set(info.get_all("License-File", [])) != set(licenses):
+            raise ValueError("Wheel license file metadata differs from the source")
+        for name, expected_content in licenses.items():
+            member = dist_info + "/licenses/" + name
+            if member not in names or archive.read(member) != expected_content:
+                raise ValueError("Wheel license file missing or changed: " + name)
         inventory = []
         for name in names:
             if name.endswith("/"):
@@ -108,6 +138,7 @@ def inspect_wheel(path, component, expected):
 
 def check_source(project):
     project = Path(project).resolve()
+    license_contents(project)
     config = tomllib.loads((project / "pyproject.toml").read_text())
     package = PACKAGES[config["project"]["name"]]
     total = 0
@@ -139,6 +170,7 @@ def build(project, output):
     project = Path(project).resolve()
     output = Path(output).resolve()
     config = tomllib.loads((project / "pyproject.toml").read_text())
+    licenses = license_contents(project)
     component = config["project"]["name"]
     package = PACKAGES[component]
     declared = config["project"]["version"]
@@ -147,6 +179,7 @@ def build(project, output):
     files += [
         project / name for name in ("README.md", "README.zh-CN.md") if (project / name).is_file()
     ]
+    files += [project / name for name in licenses]
     inventory = []
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -194,17 +227,26 @@ def build(project, output):
         wheels = list(output.glob("*.whl"))
         if len(wheels) != 1:
             raise ValueError("Expected one wheel")
-        wheel_files = inspect_wheel(wheels[0], component, declared)
+        wheel_files = inspect_wheel(wheels[0], component, declared, licenses)
         archives = list(output.glob("*.tar.gz"))
         if len(archives) != 1:
             raise ValueError("Expected one sdist")
         with tarfile.open(archives[0]) as archive:
+            seen_licenses = set()
             for item in archive.getmembers():
                 if item.isdir():
                     continue
                 if not item.isfile():
                     raise ValueError("Unexpected sdist link/type")
-                checked_file(item.name, archive.extractfile(item).read())
+                content = archive.extractfile(item).read()
+                checked_file(item.name, content)
+                parts = Path(item.name).parts
+                if len(parts) == 2 and parts[1] in licenses:
+                    if content != licenses[parts[1]]:
+                        raise ValueError("Source archive license file changed: " + parts[1])
+                    seen_licenses.add(parts[1])
+            if seen_licenses != set(licenses):
+                raise ValueError("Source archive is missing license files")
         for item in inventory:
             if hashlib.sha256((project / item["path"]).read_bytes()).hexdigest() != item["sha256"]:
                 raise ValueError("Source changed during build")
@@ -227,6 +269,10 @@ def build(project, output):
             "sourceCommit": commit,
             "worktreeDirty": dirty,
             "published": False,
+            "licenseExpression": LICENSE_EXPRESSION,
+            "licenseFiles": {
+                name: hashlib.sha256(content).hexdigest() for name, content in licenses.items()
+            },
             "sources": inventory,
             "wheelFiles": wheel_files,
             "artifacts": [

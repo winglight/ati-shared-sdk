@@ -44,7 +44,7 @@ The SDK implements common semantics. Its callers own their task scheduling, cred
 | Optimization | Common features, replay and evaluation primitives used by research consumers | Studio owns research organization and scientific validation; the SDK is not a standalone hosted optimizer |
 | MCP / Agents | Shared contracts and authorization-related primitives for supported consumers | Actual MCP servers live in Runtime / Studio; this package is not an unrestricted trading endpoint |
 
-The public-source target includes the reusable execution core and external integration contracts. **P2 moves platform-specific LLM routing, prompt catalogs and credits pricing into the private platform.** Public wheel/source builds stage only the local package and public READMEs and reject private platform imports, documentation and credentials. Repository history, definitive licensing and publication still require their separate release review.
+The public-source target includes the reusable execution core and external integration contracts. **P2 moves platform-specific LLM routing, prompt catalogs and credits pricing into the private platform.** Public wheel/source builds stage only the local package, public READMEs and the license files, and reject private platform imports, internal documentation and credentials. The build verifies that the wheel and source archive contain the same license files as the source checkout. Repository history and publication still require their separate release review.
 
 ## Develop and validate
 
@@ -81,11 +81,12 @@ Video links come from the [official resource library](https://ati.broyustudio.co
 
 ATI's confirmed policy for its own code is free personal use with one's own funds / accounts, including trading profits. Institutional production use and external commercial services, white-label products, embedding or commercial redistribution require separate written authorization. Studio subscriptions are separate from software commercial licenses and metered resources.
 
-This is a **source-available** policy with commercial-use restrictions, not unrestricted OSI open source. The definitive root license text remains pending publication; this README does not replace it or grant additional rights. Dependencies and previously licensed versions retain their applicable terms. User strategies and data remain the user's assets. Ask [official support](https://ati.broyustudio.com/support) about commercial licensing.
+ATI-owned code offered under this license is governed by the [ATI Source Available License 1.0](LICENSE), with a [Chinese explanation](LICENSE.zh-CN.md). This is **source-available** with commercial-use restrictions, not an OSI-approved open source license. The complete license controls; this README is a summary. Dependencies, separately licensed components and previously licensed versions retain their applicable terms. User strategies and data remain the user's assets. Ask [official support](https://ati.broyustudio.com/support) about commercial licensing.
 
 ## Roadmap
 
-- [ ] Complete public execution-core / private platform separation and final licensing.
+- [x] Publish ATI Source Available License 1.0 and include it in Python distributions.
+- [ ] Complete public execution-core / private platform separation and release validation.
 - [ ] Strengthen versioned strategy, model and result compatibility contracts.
 - [ ] Expand clean-source replay / simulation and supported ML feature coverage.
 - [ ] Complete options cross-consumer and end-to-end validation with clear capability matrices.
