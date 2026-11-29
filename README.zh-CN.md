@@ -103,6 +103,6 @@ python scripts/build_public_package.py --output /tmp/ati-sdk-public-build
 python scripts/build_public_package.py --project ../ati-worker-orchestrator --output /tmp/ati-worker-public-build
 ```
 
-Python 3.11+, setuptools >=68 and wheel must already be installed. These offline commands build a wheel, an sdist and a SHA-256 source/artifact manifest at the declared project version. The output directory must be empty. They never upload, increment a version or publish a Release. Dirty worktrees are explicitly marked as development artifacts. They do not replace an audit of repository history or a complete Runtime image installation.
+Python 3.11+, setuptools >=77.0.3 and wheel must already be installed. These offline commands build a wheel, an sdist and a SHA-256 source/artifact manifest at the declared project version. The output directory must be empty. They never upload, increment a version or publish a Release. Dirty worktrees are explicitly marked as development artifacts. They do not replace an audit of repository history or a complete Runtime image installation.
 
 需预先安装上述本地构建依赖；命令不联网安装依赖、不推送、不发布、不修改版本号。清单记录全部源码／产物哈希以及工作区是否有未提交改动，不能将开发产物冒充已发布版本。
