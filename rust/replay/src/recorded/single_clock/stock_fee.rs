@@ -2,6 +2,8 @@ use serde_json::Value;
 
 use crate::{Result, invalid};
 
+use super::decimal;
+
 #[derive(Clone, Copy)]
 pub(in crate::recorded) enum StockFees {
     Fixed { unit: f64, multiplier: f64 },
@@ -69,16 +71,14 @@ impl StockFees {
 fn fee_cents(shares: f64, price: f64, rate: u128, divisor: u128) -> f64 {
     let scaled = (shares * price * rate as f64) / divisor as f64;
     let near_integer = (scaled - scaled.round()).abs() <= f64::EPSILON * scaled.abs() * 4.0;
-    if near_integer && shares.fract() == 0.0 && shares < u64::MAX as f64 {
-        // At a cent boundary, use the shortest decimal fill price, as the Python fee registry does.
-        let price = price.to_string();
-        let (whole, fraction) = price.split_once('.').unwrap_or((&price, ""));
+    if near_integer {
+        // The Python fee registry uses the shortest decimal quantities and prices.
         let exact = || {
-            let scale = 10u128.checked_pow(fraction.len().try_into().ok()?)?;
-            let whole = whole.parse::<u128>().ok()?.checked_mul(scale)?;
-            let fraction = if fraction.is_empty() { 0 } else { fraction.parse::<u128>().ok()? };
-            let units = whole.checked_add(fraction)?.checked_mul(shares as u128)?.checked_mul(rate)?;
-            Some(units.div_ceil(divisor.checked_mul(scale)?) as f64)
+            let (price_units, price_scale) = decimal::parts(price)?;
+            let (share_units, share_scale) = decimal::parts(shares)?;
+            let numerator = (price_units as u128).checked_mul(share_units as u128)?.checked_mul(rate)?;
+            let denominator = divisor.checked_mul(price_scale as u128)?.checked_mul(share_scale as u128)?;
+            Some(numerator.div_ceil(denominator) as f64)
         };
         if let Some(cents) = exact() {
             return cents;
@@ -98,5 +98,6 @@ mod tests {
         assert_eq!(fee_cents(10_000.0, 100.0, 206, 100_000), 2_060.0);
         assert_eq!(fee_cents(10_000.0, 100.00000000000001, 206, 100_000), 2_061.0);
         assert_eq!(fee_cents(10_000.0, 99.99999999999999, 206, 100_000), 2_060.0);
+        assert_eq!(fee_cents(1000.25, 4000.0, 206, 100_000), 8_243.0);
     }
 }

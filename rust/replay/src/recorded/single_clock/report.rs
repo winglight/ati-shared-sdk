@@ -242,9 +242,19 @@ impl Plan {
         let slippage_ticks = slippage["ticks"].as_f64().filter(|ticks| ticks.is_finite() && *ticks >= 0.0)
             .filter(|_| slippage["type"] == "fixed_ticks" && slippage["tickSize"].as_f64() == Some(tick_size))
             .ok_or_else(|| invalid("RUST_STUDIO_SLIPPAGE_UNSUPPORTED"))?;
-        let quantity = execution["defaultQuantity"].as_f64()
-            .filter(|value| *value > 0.0 && value.is_finite() && value.fract() == 0.0)
-            .ok_or_else(|| invalid("RUST_STUDIO_FUTURES_QUANTITY_INVALID"))?;
+        let valid_quantity = |value: &Value|value.as_f64()
+            .filter(|value| *value > 0.0 && value.is_finite() && (stock || value.fract() == 0.0))
+            .ok_or_else(||invalid(if stock {"RUST_STUDIO_STOCK_QUANTITY_INVALID"} else {"RUST_STUDIO_FUTURES_QUANTITY_INVALID"}));
+        let default_quantity=valid_quantity(&execution["defaultQuantity"])?;
+        let sizing=&execution["researchQuantity"];
+        let signal_quantity=if sizing.is_null() {
+            None
+        } else if sizing["mode"]=="FIXED" {
+            Some(valid_quantity(&sizing["fixed"])?)
+        } else {
+            return Err(invalid("unsupported frozen Studio sizing mode"));
+        };
+        let quantity=signal_quantity.unwrap_or(default_quantity);
         let multiplier = if simulation {
             execution["commissionMultiplier"].as_f64().filter(|value| (1.0..=10.0).contains(value))
                 .ok_or_else(|| invalid("RUST_STUDIO_COMMISSION_MULTIPLIER_INVALID"))?
@@ -315,7 +325,7 @@ impl Plan {
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
                 "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
                 "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
-                | "researchSessionWindows" | "researchBarCoveragePolicy"
+                | "researchSessionWindows" | "researchBarCoveragePolicy" | "researchQuantity"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -374,7 +384,7 @@ impl Plan {
         self.entry_capacity = entry_capacity;
         self.next_open_schedule = next_open_schedule;
         self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
-        self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
+        self.execution = Execution { initial_cash, slippage_ticks, quantity, signal_quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, stock_fees, max_holding_bars, fill };
         Ok(self)
     }

@@ -624,7 +624,7 @@ def main():
     parser.add_argument("--check-feature-observations", action="store_true", help="Compare bounded state-machine observations")
     parser.add_argument("--explicit-closure", action="store_true", help="Preserve observed closed intervals in the Redis fixture")
     parser.add_argument("--slippage-ticks", type=float, default=1)
-    parser.add_argument("--quantity", type=int, default=1)
+    parser.add_argument("--quantity", type=float, default=1)
     fees = parser.add_mutually_exclusive_group()
     fees.add_argument("--fee-profile", default="fee_profile.ibkr_default.v2")
     fees.add_argument("--commission-model", help="Use a commission model without a fee profile")

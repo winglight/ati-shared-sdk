@@ -85,21 +85,20 @@ fn risk(audit: &Audit) -> Value {
         "riskEvaluationInputErrors":input_errors,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
 }
 
-fn orders(count: usize, not_filled: usize, days: f64, quantity: f64) -> Value {
+fn orders(count: usize, not_filled: usize, days: f64, totals: [f64; 3]) -> Value {
     let filled = count - not_filled;
     let annual = (count as f64 / days) * YEAR;
     // SDK asset preview for a market order at the signal mark, without calibration.
-    let (slippage, p_loss, fill) = preview_values(quantity);
-    let aggregate = |value| mean(std::iter::repeat_n(value, count).sum(), count);
+    let [slippage, p_loss, fill] = totals.map(|total| mean(total, count));
     json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/TRADING_YEAR,4),
-        "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":aggregate(slippage),
-        "avgFillProbability":aggregate(fill),"avgPLoss":aggregate(p_loss),"filledEntryOrders":filled,"notFilledEntryOrders":not_filled,
+        "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":slippage,
+        "avgFillProbability":fill,"avgPLoss":p_loss,"filledEntryOrders":filled,"notFilledEntryOrders":not_filled,
         "source":"shared_historical_order_lifecycle","countBasis":"native_admitted_entry_intents","previewEstimatesComputed":true,
         "previewAggregation":"native_sdk_summary_only","observedEntryFillRate":mean(filled as f64,count),"referenceOrdersPerDay":null,
         "referenceOrdersSource":"not_configured","referenceComparable":true,"referenceCompatibility":"comparable"})
 }
 
-fn preview_values(quantity: f64) -> (f64,f64,f64) {
+pub(super) fn preview_values(quantity: f64) -> (f64,f64,f64) {
     (round(0.25+quantity*0.5,2).max(1.0), round(0.08+quantity.min(10.0)*0.03,4).min(0.95),
         round(0.98-quantity.min(10.0)*0.03,4).max(0.05))
 }
@@ -389,9 +388,7 @@ pub(super) fn build(
         audit.checked,
         audit.not_filled,
         days,
-        execution["defaultQuantity"]
-            .as_f64()
-            .expect("frozen quantity"),
+        audit.preview_totals,
     );
     let trade = trade_metrics(input, trades, data, days);
     let exit_count = trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0) as usize;

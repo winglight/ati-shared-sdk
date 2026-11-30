@@ -21,8 +21,6 @@ HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v2"
 PREPARED_PORTFOLIO_PLAN_VERSION = "ati-prepared-shared-account.v1"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
-_FRAME_WIDTHS = dict(_FRAMES) | {"30m": 1800, "1h": 3600}
-_SINGLE_FRAME_HEADERS = {f"READY {frame}\n".encode(): (frame, width) for frame, width in _FRAME_WIDTHS.items()}
 _LENGTH = Struct("<I")
 _BAR = Struct("<qi5dB")
 _MAX_BATCH = 8192
@@ -30,6 +28,15 @@ _MAX_PLAN_BYTES = 512 * 1024
 _ZONE = ZoneInfo("America/New_York")
 _Report = TypeVar("_Report")
 
+
+def _frame_width(timeframe):
+    if not isinstance(timeframe, str) or not 2 <= len(timeframe) <= 6:
+        return None
+    count, unit = timeframe[:-1], timeframe[-1]
+    if count.startswith("0") or not count.isascii() or not count.isdigit():
+        return None
+    width = int(count) * {"s": 1, "m": 60, "h": 3600}.get(unit, 0)
+    return width if 0 < width < 86400 else None
 
 def _stress_timestamp(event):
     raw = event.get("eventTime")
@@ -433,7 +440,7 @@ def _encode_plan(
         payload["accountConfiguration"] = account_configuration
     if effective_risk_spec is not None:
         payload["riskSpec"] = effective_risk_spec
-    elif timeframe in _FRAME_WIDTHS and (
+    elif _frame_width(timeframe) is not None and (
         kind == "simulation" or (request.get("risk") or {}).get("enabled") is True
     ):
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
@@ -471,7 +478,8 @@ def _freeze_instrument_execution(
         return {"symbol":symbol,"assetClass":"STK","pointValue":1.0,
                 "tickSize":resolve_min_price_increment(symbol, sec_type="STK"),"feePerFill":0.0}
     execution = request.get("execution") or {}
-    quantity = execution.get("defaultQuantity")
+    sizing = execution.get("researchQuantity") or {}
+    quantity = sizing.get("fixed") if sizing.get("mode") == "FIXED" else execution.get("defaultQuantity")
     if not isinstance(quantity, (int, float)) or isinstance(quantity, bool) or not math.isfinite(quantity) or quantity <= 0:
         raise ValueError("RUST_STUDIO_FUTURES_QUANTITY_INVALID")
     override = execution.get("commissionPerContract")
@@ -584,14 +592,16 @@ async def run_historical_studio(
         process.stdin.write(plan)
         await process.stdin.drain()
         header = await process.stdout.readline()
-        single_frame = _SINGLE_FRAME_HEADERS.get(header)
+        requested_frame = request.get("timeframe")
+        width = _frame_width(requested_frame)
+        single_frame = (requested_frame, width) if width is not None and header == f"READY {requested_frame}\n".encode() else None
         named_prefix = b"READY SOURCES "
         if header.startswith(named_prefix):
             primary = (request["symbols"][0], request["timeframe"])
             received = json.loads(header[len(named_prefix):])
             if not isinstance(received, list) or not received or any(
                 not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
-                or not isinstance(item[1], str) or item[1] not in _FRAME_WIDTHS for item in received
+                or _frame_width(item[1]) is None for item in received
             ):
                 raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
             named = [tuple(item) for item in received]
@@ -604,7 +614,7 @@ async def run_historical_studio(
                     bars = read_batches(timeframe)
                 else:
                     raise ValueError("RUST_STUDIO_NAMED_MARKET_SOURCE_REQUIRED")
-                await _write_series(process.stdin, bars, _FRAME_WIDTHS[timeframe],
+                await _write_series(process.stdin, bars, _frame_width(timeframe),
                                     preserve_close_aliases=True, named_source=(symbol, timeframe))
             frames = ()
         elif header == b"READY\n" and request.get("timeframe") == "1m":
@@ -666,12 +676,12 @@ async def run_prepared_portfolio(
     on_cpu_seconds: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Replay prepared workflows or signals on named, frozen market streams."""
-    widths = _FRAME_WIDTHS
     if plan.get("schema") != PREPARED_PORTFOLIO_PLAN_VERSION:
         raise ValueError("RUST_PORTFOLIO_PLAN_VERSION_MISMATCH")
     traded = [(source["symbol"], source["timeframe"]) for source in plan["sources"]]
     pairs = traded + [(source["symbol"], source["timeframe"]) for source in plan.get("contextSources", [])]
-    if not pairs or any(timeframe not in widths for _, timeframe in pairs):
+    widths = {timeframe: _frame_width(timeframe) for _, timeframe in pairs}
+    if not pairs or any(width is None for width in widths.values()):
         raise ValueError("RUST_PORTFOLIO_UNSUPPORTED_SOURCES")
     packet = _pack_plan(plan)
     process = await asyncio.create_subprocess_exec(

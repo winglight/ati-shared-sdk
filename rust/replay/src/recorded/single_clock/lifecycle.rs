@@ -1905,7 +1905,10 @@ impl<'a> Ledger<'a> {
         }
         let at_close = matches!(self.terms.fill, FillModel::BarClose);
         let mut sources = Vec::with_capacity(signals.len());
-        for signal in signals {
+        for mut signal in signals {
+            if matches!(signal.action,"BUY"|"SELL") {
+                signal.quantity=self.terms.signal_quantity;
+            }
             sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json,
                 self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some())?);
         }
@@ -2153,8 +2156,8 @@ impl<'a> Ledger<'a> {
                     }
                 }
                 result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
-                // The signal intent is submitted with one unit; task sizing applies at the fill.
-                result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
+                let submitted=self.terms.signal_quantity.unwrap_or(1.0);
+                result.events.push(json!(["ORDER", bar.start, "SUBMITTED", submitted, order.id, order.source_key]));
                 if let Some(account) = &mut self.account {
                     account.event(Step::Admission { time: bar.start, occurrence, paired: paired.is_some() });
                 }
@@ -2224,8 +2227,12 @@ impl<'a> Ledger<'a> {
                         Some((level, ratio)) => {
                             lot.triggered_partials.insert(level);
                             let quantity = lot.quantity * ratio;
-                            let nearest = quantity.round();
-                            let quantity = if (quantity - nearest).abs() <= 1e-9 { nearest } else { quantity.floor() };
+                            let quantity = if self.terms.stock_fees.is_some() {
+                                quantity
+                            } else {
+                                let nearest = quantity.round();
+                                if (quantity - nearest).abs() <= 1e-9 { nearest } else { quantity.floor() }
+                            };
                             ("PARTIAL_EXIT", quantity)
                         }
                         None => ("EXIT_POSITION", lot.quantity),

@@ -367,6 +367,8 @@ pub(super) struct Signal<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) metadata: Option<BTreeMap<&'a str, &'a ScalarValue>>,
     price: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) quantity: Option<f64>,
     reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference_levels: Option<BTreeMap<&'a str, &'a ScalarValue>>,
@@ -513,7 +515,7 @@ impl DecisionRules {
                 signals.push(Signal {
                     action: if entry { entry_action } else { exit_action }, bar_index: index,
                     confidence: 1, entry_price: price, reason: matched_ids.join(","), matched_rule_ids: matched_ids,
-                    metadata: phase.metadata.as_ref().map(bind), price,
+                    metadata: phase.metadata.as_ref().map(bind), price, quantity:None,
                     reference_levels: phase.reference_levels.as_ref().map(bind),
                     replay_source: "signal_rule_engine_dsl_v3", side, symbol: clock.symbol, timeframe: clock.timeframe,
                     timestamp: Cow::Borrowed(&clock.signal_timestamp),

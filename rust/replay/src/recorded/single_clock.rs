@@ -3,6 +3,7 @@
 mod asof;
 mod cash_session;
 mod cash_features;
+mod decimal;
 mod decision;
 pub(super) mod entry_budget;
 mod entry_risk;
@@ -463,6 +464,7 @@ pub(super) struct Execution {
     initial_cash: f64,
     slippage_ticks: f64,
     quantity: f64,
+    signal_quantity: Option<f64>,
     round_trip_fee: f64,
     slice_fee_per_contract: Option<f64>,
     stock_fees: Option<stock_fee::StockFees>,
@@ -485,7 +487,7 @@ impl Execution {
 impl Default for Execution {
     fn default() -> Self {
         Self {
-            initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0,
+            initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0, signal_quantity: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, slice_fee_per_contract: Some(super::ledger::FEE_PER_SIDE),
             stock_fees: None, max_holding_bars: 0, fill: FillModel::NextOpen,
@@ -535,14 +537,17 @@ enum FeatureStage<'a> {
 }
 
 pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
-    match timeframe {
-        "1m" => Some(60),
-        "5m" => Some(300),
-        "15m" => Some(900),
-        "30m" => Some(1800),
-        "1h" => Some(3600),
-        _ => None,
+    let unit = match timeframe.as_bytes().last()? {
+        b's' => 1,
+        b'm' => 60,
+        b'h' => 3600,
+        _ => return None,
+    };
+    let count = &timeframe[..timeframe.len()-1];
+    if count.starts_with('0') || !count.bytes().all(|digit|digit.is_ascii_digit()) {
+        return None;
     }
+    count.parse::<i64>().ok()?.checked_mul(unit).filter(|width|(1..86_400).contains(width))
 }
 
 pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {

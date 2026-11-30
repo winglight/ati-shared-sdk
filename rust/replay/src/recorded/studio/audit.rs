@@ -68,6 +68,7 @@ pub(super) struct Audit {
     pub geometry_rejected: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
     pub verified_blocks: BTreeMap<&'static str, usize>,
+    pub preview_totals: [f64; 3],
     pub orders: Option<Vec<Value>>,
 }
 
@@ -120,9 +121,13 @@ impl Audit {
         let mut active: Option<(&Trade, f64)> = None;
         let mut portfolio_lots = Vec::<(&Trade<'_>,f64)>::new();
         let mut portfolio_pending = BTreeMap::<&str,usize>::new();
+        let requested_size=request["execution"]["researchQuantity"]["fixed"].as_f64().unwrap_or(1.0);
+        let submitted_quantity=json!(requested_size);
         let mut portfolio_cancellations = 0;
         let mut cash = input.spec.initial_cash;
         let mut orders = capture_orders.then(Vec::new);
+        let mut preview_totals = [0.0; 3];
+        let default_preview_quantity = execution["defaultQuantity"].as_f64().unwrap_or(input.spec.quantity);
         let mut last_loss = None;
         let mut session = "";
         let mut session_balance = input.spec.initial_cash;
@@ -301,9 +306,13 @@ impl Audit {
                     }
                     let observation = prior_observation.and_then(|row| row["sequence"].as_u64())
                         .ok_or_else(|| invalid("admission observation has no sequence"))?;
+                    let quantity = source.signal["quantity"].as_f64().filter(|quantity|*quantity>0.0)
+                        .unwrap_or(default_preview_quantity);
+                    let (slippage, loss, fill) = super::simulation::preview_values(quantity);
+                    preview_totals[0] += slippage;
+                    preview_totals[1] += loss;
+                    preview_totals[2] += fill;
                     if let Some(orders) = &mut orders {
-                        let quantity = source.signal["quantity"].as_f64().filter(|quantity|*quantity>0.0)
-                            .unwrap_or(input.spec.quantity);
                         orders.push(json!({"sourceSignalKey":key,"timestamp":utc_clock(*time),"symbol":input.spec.symbol(),
                             "side":source.signal["action"],"quantity":quantity,"status":"simulated","experimentId":"baseline",
                             "historicalExecution":{"state":"NOT_FILLED","reason":"historical_lifecycle_not_filled"},
@@ -360,7 +369,7 @@ impl Audit {
                         key,
                         "SUBMITTED",
                         None,
-                        json!(1.0),
+                        submitted_quantity.clone(),
                     ));
                     checked += 1;
                 }
@@ -542,7 +551,7 @@ impl Audit {
                         order["historicalExecution"] = json!({"state":"CANCELLED","reason":reason});
                     }
                     sequence += 1;
-                    journal.push(pending(sequence,utc_clock(*time).replace('T'," "),key,"CANCELLED",Some(submission),json!(1.0)));
+                    journal.push(pending(sequence,utc_clock(*time).replace('T'," "),key,"CANCELLED",Some(submission),submitted_quantity.clone()));
                 }
                 Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. }
                 | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. } | Step::EntryRejected { .. } => {
@@ -558,14 +567,14 @@ impl Audit {
                     let (key, submission) = submission.ok_or_else(||invalid("terminal entry is missing its submission"))?;
                     require((capacity || active.is_none()) && unfilled.insert(key), "invalid terminal entry with exposure")?;
                     let (time, state, quantity) = match step {
-                        Step::EntryRejected { time, .. } => (utc_clock(*time).replace('T', " "), "REJECTED", json!(1.0)),
-                        Step::EntryExpired { time, .. } => (utc_clock(*time), "EXPIRED", json!(1.0)),
-                        Step::AccountCancelled { time, .. } => (utc_clock(*time).replace('T', " "), "CANCELLED", json!(1.0)),
+                        Step::EntryRejected { time, .. } => (utc_clock(*time).replace('T', " "), "REJECTED", submitted_quantity.clone()),
+                        Step::EntryExpired { time, .. } => (utc_clock(*time), "EXPIRED", submitted_quantity.clone()),
+                        Step::AccountCancelled { time, .. } => (utc_clock(*time).replace('T', " "), "CANCELLED", submitted_quantity.clone()),
                         Step::EntryNotApplied { time, at_close, .. } => {
                             // At the open a market order may touch before the
                             // stop validation rejects the proposed position.
                             if !at_close { missing_account_evidence.push("missing_native_unfilled_disposition"); }
-                            (utc_clock(*time).replace('T', " "), if *at_close { "REJECTED" } else { "FILLED" }, json!(1.0))
+                            (utc_clock(*time).replace('T', " "), if *at_close { "REJECTED" } else { "FILLED" }, submitted_quantity.clone())
                         }
                         Step::GeometryRejected { time, reason, geometry, .. } => {
                             geometry_rejected += 1;
@@ -574,7 +583,7 @@ impl Audit {
                                     .ok_or_else(|| invalid("rejected entry geometry has no order projection"))?;
                                 order["historicalExecution"] = json!({"state":"REJECTED","reason":reason,"entryGeometry":geometry});
                             }
-                            (utc_clock(*time).replace('T', " "), "REJECTED", json!(1.0))
+                            (utc_clock(*time).replace('T', " "), "REJECTED", submitted_quantity.clone())
                         }
                         _ => (utc_clock(input.spec.end), "END_OF_WINDOW", json!(0)),
                     };
@@ -741,6 +750,7 @@ impl Audit {
             geometry_rejected,
             risk_block_reasons,
             verified_blocks,
+            preview_totals,
             orders,
         })
     }

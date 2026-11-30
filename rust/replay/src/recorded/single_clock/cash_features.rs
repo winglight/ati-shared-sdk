@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{Result, invalid};
 
-use super::{Bar, ScalarValue};
+use super::{Bar, ScalarValue, decimal::parts as decimal_parts};
 
 #[derive(Clone)]
 pub(super) struct Calendar(Arc<[(i64,i64)]>);
@@ -203,17 +203,6 @@ impl TickGrid {
         }
         index as f64 * self.size
     }
-}
-
-fn decimal_parts(value: f64) -> Option<(i128,i128)> {
-    let text=value.to_string();
-    let unsigned=text.strip_prefix('-').unwrap_or(&text);
-    let (whole,fraction)=unsigned.split_once('.').unwrap_or((unsigned,""));
-    let scale=10i128.checked_pow(fraction.len().try_into().ok()?)?;
-    let whole=whole.parse::<i128>().ok()?.checked_mul(scale)?;
-    let fraction=if fraction.is_empty() {0} else {fraction.parse::<i128>().ok()?};
-    let coefficient=whole.checked_add(fraction)?;
-    Some((if value.is_sign_negative() {-coefficient} else {coefficient},scale))
 }
 
 fn poc(profile: &BTreeMap<i64,f64>, tick: TickGrid, vwap: f64) -> f64 {
