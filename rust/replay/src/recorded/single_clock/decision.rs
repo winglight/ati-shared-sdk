@@ -30,6 +30,25 @@ struct Config {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyConfig {
+    version: String,
+    direction: Option<String>,
+    combine: Option<Combine>,
+    unknown_policy: Option<String>,
+    entry_rules: Vec<RuleDefinition>,
+    #[serde(default)]
+    exit_rules: Vec<RuleDefinition>,
+    minimum_matches: Option<usize>,
+    #[serde(default)]
+    must: BTreeSet<String>,
+    #[serde(default)]
+    parameters: BTreeMap<String, Value>,
+    #[serde(default)]
+    signal_template: Template,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Alignment {
     mode: String,
     on_missing: String,
@@ -272,7 +291,7 @@ impl Phase {
                     return Err(invalid("signal rule operand count or lookback is unsupported"));
                 }
                 rules.push(Rule {
-                    id: format!("{alias}:{}", rule.id),
+                    id: if alias.is_empty() { rule.id } else { format!("{alias}:{}", rule.id) },
                     side,
                     left: rule.left.binding(names, parameters)?,
                     right: rule.right.map(|value| value.binding(names, parameters)).transpose()?,
@@ -308,8 +327,10 @@ impl Phase {
         })
     }
 
-    fn match_rules<'a>(&'a self, side: &str, row: &[ScalarValue], history: &VecDeque<(Bar, Vec<ScalarValue>)>) -> Option<Vec<&'a str>> {
+    fn match_rules<'a>(&'a self, side: &str, row: &[ScalarValue], history: &VecDeque<(Bar, Vec<ScalarValue>)>,
+                       record_optional: bool) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
         let mut ids = Vec::new();
+        let mut failed_optional = Vec::new();
         let mut applicable = false;
         let mut required = 0;
         let mut passed = 0;
@@ -323,6 +344,8 @@ impl Phase {
             let matches = rule.matches(row, previous);
             if matches {
                 ids.push(rule.id.as_str());
+            } else if record_optional && (!rule.required || matches!(self.combine, Combine::NOfAll) && !rule.must) {
+                failed_optional.push(rule.id.as_str());
             }
             if rule.required {
                 required += 1;
@@ -335,7 +358,7 @@ impl Phase {
             Combine::Any => passed > 0,
             Combine::NOfAll => passed >= self.minimum && !failed_must,
         };
-        (applicable && accepted).then_some(ids)
+        (applicable && accepted).then_some((ids, failed_optional))
     }
 
     fn applies(&self, side: &str) -> bool {
@@ -353,6 +376,8 @@ pub(super) struct DecisionRules {
     exit_combine: Combine,
     merges: Vec<(String, Vec<usize>)>,
     features_width: usize,
+    replay_source: &'static str,
+    legacy: bool,
 }
 
 // The declaration order also supplies the sorted keys used by source identities.
@@ -363,6 +388,8 @@ pub(super) struct Signal<'a> {
     bar_index: usize,
     confidence: u8,
     pub(super) entry_price: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_optional_rule_ids: Option<Vec<&'a str>>,
     matched_rule_ids: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) metadata: Option<BTreeMap<&'a str, &'a ScalarValue>>,
@@ -380,6 +407,54 @@ pub(super) struct Signal<'a> {
 }
 
 impl DecisionRules {
+    fn sides(direction: &str) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
+        match direction {
+            "long_only" => Ok(vec![("long", "BUY", "EXIT_LONG")]),
+            "short_only" => Ok(vec![("short", "SELL", "EXIT_SHORT")]),
+            "long_short" => Ok(vec![("long", "BUY", "EXIT_LONG"), ("short", "SELL", "EXIT_SHORT")]),
+            _ => Err(invalid("unsupported single-clock signal direction")),
+        }
+    }
+
+    fn compile_legacy(config: &Value, layouts: &BTreeMap<String, Vec<String>>, runtime: &Value) -> Result<Self> {
+        let config: LegacyConfig = serde_json::from_value(config.clone())?;
+        let replay_source = match config.version.as_str() {
+            "signal_rule_engine.dsl.v1" => "signal_rule_engine_dsl_v1",
+            "signal_rule_engine.dsl.v2" => "signal_rule_engine_dsl_v2",
+            _ => return Err(invalid("unsupported legacy signal rule version")),
+        };
+        if layouts.len() != 1 || config.unknown_policy.as_deref().is_some_and(|policy| policy != "no_signal") {
+            return Err(invalid("legacy signal rules require one exact feature frame"));
+        }
+        let sides = Self::sides(config.direction.as_deref().unwrap_or("long_short"))?;
+        let features = layouts.values().next().expect("single feature frame");
+        let names = features.iter().map(String::as_str).collect::<Vec<_>>();
+        let parameters = Parameters { node:&config.parameters, runtime };
+        let combine = config.combine.unwrap_or(Combine::All);
+        if config.entry_rules.iter().all(|rule| rule.enabled == Some(false))
+            || !matches!(combine, Combine::NOfAll) && (config.minimum_matches.is_some() || !config.must.is_empty())
+        {
+            return Err(invalid("invalid legacy signal match policy"));
+        }
+        let entry_ids = config.entry_rules.iter().map(|rule| rule.id.as_str()).collect::<BTreeSet<_>>();
+        let exit_ids = config.exit_rules.iter().map(|rule| rule.id.as_str()).collect::<BTreeSet<_>>();
+        if entry_ids.intersection(&exit_ids).next().is_some()
+            || config.must.iter().any(|id| !entry_ids.contains(id.as_str()) && !exit_ids.contains(id.as_str()))
+        {
+            return Err(invalid("invalid legacy signal rule identity"));
+        }
+        let entry_must = config.must.iter().filter(|id| entry_ids.contains(id.as_str())).cloned().collect();
+        let exit_must = config.must.iter().filter(|id| exit_ids.contains(id.as_str())).cloned().collect();
+        let defaults = || Template::default();
+        let template = |template| Phase::compile(Combine::All,Vec::new(),template,&names,"",None,BTreeSet::new(),&parameters,&sides);
+        let entry = template(config.signal_template)?;
+        let exit = template(defaults())?;
+        let entry_rules = Phase::compile(combine,config.entry_rules,defaults(),&names,"",config.minimum_matches,entry_must,&parameters,&sides)?;
+        let exit_rules = Phase::compile(combine,config.exit_rules,defaults(),&names,"",config.minimum_matches,exit_must,&parameters,&sides)?;
+        Ok(Self { flat_gate:false, sides, entry, exit, groups:vec![(entry_rules,exit_rules)], entry_combine:Combine::All,
+            exit_combine:Combine::All, merges:Vec::new(), features_width:features.len(), replay_source, legacy:true })
+    }
+
     pub(super) fn check_feedback_identity(&self) -> Result<()> {
         match self.entry.metadata.as_ref().and_then(|metadata| metadata.get("executionFeedbackRef")) {
             Some(Binding::Slot(_)) => Ok(()),
@@ -390,6 +465,9 @@ impl DecisionRules {
 
     pub(super) fn compile(config: &Value, layouts: &BTreeMap<String, Vec<String>>, stateful: bool,
                          causal_availability: bool, runtime: &Value) -> Result<Self> {
+        if matches!(config["version"].as_str(), Some("signal_rule_engine.dsl.v1" | "signal_rule_engine.dsl.v2")) {
+            return Self::compile_legacy(config, layouts, runtime);
+        }
         let config: Config = serde_json::from_value(config.clone())?;
         if config.version != "signal_rule_engine.dsl.v3" || config.alignment.mode != "exact"
             || config.alignment.on_missing != "unknown" || config.unknown_policy != "no_signal"
@@ -406,12 +484,7 @@ impl DecisionRules {
             Some("flat_no_pending.v1") if stateful => true,
             _ => return Err(invalid("unsupported historical entry execution gate")),
         };
-        let sides = match config.direction.as_str() {
-            "long_only" => vec![("long", "BUY", "EXIT_LONG")],
-            "short_only" => vec![("short", "SELL", "EXIT_SHORT")],
-            "long_short" => vec![("long", "BUY", "EXIT_LONG"), ("short", "SELL", "EXIT_SHORT")],
-            _ => return Err(invalid("unsupported single-clock signal direction")),
-        };
+        let sides = Self::sides(&config.direction)?;
         let template_names: Vec<_> = layouts[&config.anchor_input].iter().map(String::as_str).collect();
         let parameters = Parameters { node: &config.parameters, runtime };
         let compile_template = |template| Phase::compile(Combine::All, Vec::new(), template, &template_names,
@@ -459,7 +532,7 @@ impl DecisionRules {
             flat_gate, entry, exit, groups, sides,
             entry_combine:config.feature_set_combine.get("entry").copied().unwrap_or(Combine::All),
             exit_combine:config.feature_set_combine.get("exit").copied().unwrap_or(Combine::Any),
-            merges,features_width,
+            merges,features_width,replay_source:"signal_rule_engine_dsl_v3",legacy:false,
         })
     }
 
@@ -489,11 +562,13 @@ impl DecisionRules {
         for (entry, phase) in [(true, &self.entry), (false, &self.exit)] {
             for &(side, entry_action, exit_action) in &self.sides {
                 let mut matching = Vec::new();
+                let mut failed_optional = Vec::new();
                 let (mut passes, mut applicable) = (0, 0);
                 for (entry_group, exit_group) in &self.groups {
                     let group = if entry { entry_group } else { exit_group };
-                    if let Some(ids) = group.match_rules(side, row, history) {
+                    if let Some((ids, failed)) = group.match_rules(side, row, history, self.legacy) {
                         matching.extend(ids);
+                        failed_optional.extend(failed);
                         passes += 1;
                         applicable += 1;
                     } else if group.applies(side) {
@@ -515,9 +590,10 @@ impl DecisionRules {
                 signals.push(Signal {
                     action: if entry { entry_action } else { exit_action }, bar_index: index,
                     confidence: 1, entry_price: price, reason: matched_ids.join(","), matched_rule_ids: matched_ids,
+                    failed_optional_rule_ids: self.legacy.then_some(failed_optional),
                     metadata: phase.metadata.as_ref().map(bind), price, quantity:None,
                     reference_levels: phase.reference_levels.as_ref().map(bind),
-                    replay_source: "signal_rule_engine_dsl_v3", side, symbol: clock.symbol, timeframe: clock.timeframe,
+                    replay_source: self.replay_source, side, symbol: clock.symbol, timeframe: clock.timeframe,
                     timestamp: Cow::Borrowed(&clock.signal_timestamp),
                 });
             }

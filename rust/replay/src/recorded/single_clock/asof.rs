@@ -192,6 +192,7 @@ impl<'a> Join<'a> {
 
     pub(super) fn bind_source(&mut self, source: Source<'_>, rows: &Arc<[Bar]>) {
         for context in self.context.iter_mut().filter(|item| item.source == source) {
+            context.features.initialize_indicators(rows);
             context.rows = Arc::clone(rows);
         }
     }

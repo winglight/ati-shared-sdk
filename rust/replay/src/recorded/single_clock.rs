@@ -91,6 +91,13 @@ fn field_slot(names: &[&str], field: &str) -> Result<usize> {
         .ok_or_else(|| invalid(format!("unknown single-clock workflow field {field}")))
 }
 
+fn numeric(value: &ScalarValue) -> Option<f64> {
+    match value.as_scalar() {
+        Scalar::Number(number) => Some(number),
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct IndicatorPack {
@@ -109,80 +116,112 @@ struct Indicator {
     #[serde(default)]
     id: Option<String>,
     outputs: Vec<String>,
-    params: BTreeMap<String, u32>,
+    #[serde(default)]
+    inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    params: BTreeMap<String, Value>,
 }
 
 enum IndicatorKernel {
     Atr(Atr),
     Ema(Ema),
     Rsi(Rsi),
-    Sma { length: usize, window: VecDeque<f64> },
+    Sma(technical::FullWindow),
     Macd(Macd),
     Wma(technical::WeightedMean),
     Hma(technical::HullMean),
+    Bollinger { window: technical::FullWindow, multiplier: f64 },
+    Keltner { center: Ema, spread: Atr, multiplier: f64 },
+    RelativeVolume(technical::FullWindow),
+    Dmi(technical::DirectionalMovement),
 }
 
 impl IndicatorKernel {
     fn compile(indicator: &Indicator, width: i64) -> Result<Self> {
         let params = &indicator.params;
-        let length = |key: &str| -> Result<u32> {
-            params.get(key).copied().filter(|value| *value > 0)
+        let length = |key: &str, default| -> Result<u32> {
+            params.get(key).map_or(Some(default), |value| value.as_u64().and_then(|value| u32::try_from(value).ok()))
+                .filter(|value| *value > 0)
                 .ok_or_else(|| invalid(format!("invalid single-clock indicator {key}")))
         };
-        if indicator.kind == "macd" && indicator.outputs.len() == 3 && params.len() == 3 {
-            return Ok(Self::Macd(Macd::new(length("fastLength")?, length("slowLength")?, length("signalLength")?)));
-        }
-        if indicator.outputs.len() != 1 || params.len() != 1 {
-            return Err(invalid("unsupported single-clock indicator configuration"));
-        }
-        let length = length("length")?;
+        let multiplier = |key: &str| {
+            params.get(key).map_or(Some(2.0), Value::as_f64).filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| invalid(format!("invalid single-clock indicator {key}")))
+        };
+        let allowed = |fields: &[&str]| params.keys().all(|key| fields.contains(&key.as_str()));
         match indicator.kind.as_str() {
-            "atr" => Ok(Self::Atr(Atr::new(length, width))),
-            "ema" => Ok(Self::Ema(Ema::new(length))),
-            "rsi" => Ok(Self::Rsi(Rsi::new(length))),
-            "sma" => Ok(Self::Sma { length: length as usize, window: VecDeque::new() }),
-            "wma" => Ok(Self::Wma(technical::WeightedMean::new(length))),
-            "hma" => Ok(Self::Hma(technical::HullMean::new(length))),
+            "macd" if allowed(&["fastLength", "slowLength", "signalLength"]) =>
+                Ok(Self::Macd(Macd::new(length("fastLength",12)?, length("slowLength",26)?, length("signalLength",9)?))),
+            "bollinger_bands" if allowed(&["length","stdDevMultiplier"]) =>
+                Ok(Self::Bollinger { window:technical::FullWindow::new(length("length",20)?), multiplier:multiplier("stdDevMultiplier")? }),
+            "keltner_channels" if allowed(&["length","atrLength","atrMultiplier"]) =>
+                Ok(Self::Keltner { center:Ema::new(length("length",20)?), spread:Atr::new(length("atrLength",10)?,width),
+                    multiplier:multiplier("atrMultiplier")? }),
+            "relative_volume" if allowed(&["lookback"]) =>
+                Ok(Self::RelativeVolume(technical::FullWindow::new(length("lookback",20)?))),
+            "dmi" if allowed(&["length","smoothing"]) =>
+                Ok(Self::Dmi(technical::DirectionalMovement::new(length("length",14)?, length("smoothing",14)?))),
+            "atr" if allowed(&["length"]) => Ok(Self::Atr(Atr::new(length("length",14)?, width))),
+            "ema" if allowed(&["length"]) => Ok(Self::Ema(Ema::new(length("length",20)?))),
+            "rsi" if allowed(&["length"]) => Ok(Self::Rsi(Rsi::new(length("length",14)?))),
+            "sma" if allowed(&["length"]) => Ok(Self::Sma(technical::FullWindow::new(length("length",20)?))),
+            "wma" if allowed(&["length"]) => Ok(Self::Wma(technical::WeightedMean::new(length("length",20)?))),
+            "hma" if allowed(&["length"]) => Ok(Self::Hma(technical::HullMean::new(length("length",30)?))),
             _ => Err(invalid(format!("unsupported single-clock indicator {}", indicator.kind))),
         }
     }
 
-    fn append(&mut self, bar: Bar, row: &mut Vec<ScalarValue>) {
-        let value = match self {
-            Self::Atr(atr) => atr.update(bar.start, bar.high, bar.low, bar.close),
-            Self::Ema(ema) => Some(ema.update(bar.close)),
-            Self::Rsi(rsi) => rsi.update(bar.close),
-            Self::Wma(wma) => wma.update(Some(bar.close)),
-            Self::Hma(hma) => hma.update(Some(bar.close)),
-            Self::Sma { length, window } => {
-                if window.len() == *length {
-                    window.pop_front();
-                }
-                window.push_back(bar.close);
-                (window.len() == *length).then(|| window.iter().sum::<f64>() / *length as f64)
-            }
-            Self::Macd(macd) => {
-                let (line, signal) = macd.update(bar.close);
-                row.extend([line, signal, line - signal].map(ScalarValue::Number));
-                return;
-            }
-        };
-        row.push(value.map_or(ScalarValue::Null, ScalarValue::Number));
+    fn ports(kind: &str) -> &'static [&'static str] {
+        match kind {
+            "macd" => &["line","signal","histogram"],
+            "bollinger_bands" => &["middle","upper","lower","bandwidth"],
+            "keltner_channels" => &["middle","upper","lower"],
+            "relative_volume" => &["ratio","averageVolume"],
+            "dmi" => &["plusDi","minusDi","adx"],
+            _ => &["value"],
+        }
     }
 
-    fn missing(&mut self, outputs: usize, row: &mut Vec<ScalarValue>) {
-        match self {
-            Self::Wma(wma) => { wma.update(None); }
-            Self::Hma(hma) => { hma.update(None); }
-            _ => {}
-        }
-        row.resize(row.len() + outputs, ScalarValue::Null);
+    fn values(&mut self, bar: Bar, input: Option<f64>) -> [Option<f64>; 4] {
+        let value = match self {
+            Self::Atr(atr) => atr.update(bar.start, bar.high, bar.low, bar.close),
+            Self::Ema(ema) => input.map(|value| ema.update(value)),
+            Self::Rsi(rsi) => rsi.update_optional(input),
+            Self::Wma(wma) => wma.update(input),
+            Self::Hma(hma) => hma.update(input),
+            Self::Sma(window) => { window.push(input); window.mean() }
+            Self::Macd(macd) => {
+                let Some(value) = input else { return [None; 4] };
+                let (line, signal) = macd.update(value);
+                return [Some(line), Some(signal), Some(line - signal), None];
+            }
+            Self::Bollinger { window, multiplier } => {
+                window.push(input);
+                let Some(mean) = window.mean() else { return [None; 4] };
+                let spread = *multiplier * window.stddev(mean);
+                let (upper, lower) = (mean + spread, mean - spread);
+                return [Some(mean), Some(upper), Some(lower), (mean != 0.0).then(|| (upper-lower)/mean.abs())];
+            }
+            Self::Keltner { center, spread, multiplier } => {
+                let middle = input.map(|value| center.update(value));
+                let spread = spread.update(bar.start,bar.high,bar.low,bar.close).map(|value| *multiplier * value);
+                let range = middle.zip(spread);
+                return [middle, range.map(|(middle, spread)| middle + spread), range.map(|(middle, spread)| middle - spread), None];
+            }
+            Self::RelativeVolume(window) => {
+                window.push(input);
+                let average = window.mean();
+                return [input.zip(average.filter(|average| *average != 0.0)).map(|(value, average)| value / average),average,None,None];
+            }
+            Self::Dmi(movement) => return movement.update(bar),
+        };
+        [value, None, None, None]
     }
 }
 
 struct Features {
     names: Vec<String>,
-    indicators: Vec<IndicatorKernel>,
+    indicators: Vec<(IndicatorKernel, usize, usize)>,
     formulas: Vec<(usize, ScalarFormula)>,
     formula_slots: Vec<usize>,
     computations: Vec<Computation>,
@@ -213,7 +252,7 @@ impl ComputationIdentity {
 
 enum FeatureComputation {
     Cash(cash_features::Kernel),
-    Indicator { kernel: IndicatorKernel, close: usize, outputs: usize },
+    Indicator { kernel: IndicatorKernel, source: usize, outputs: Vec<usize> },
     Formula { inputs: Vec<usize>, program: ScalarFormula },
     PineAtr(technical::PineAtr),
     Obv { kernel: technical::Obv, close: usize, volume: usize },
@@ -280,7 +319,16 @@ impl Features {
         let mut indicators = Vec::with_capacity(config.features.len());
         let mut computation_identities = Vec::new();
         for (index, indicator) in config.features.into_iter().enumerate() {
-            indicators.push(IndicatorKernel::compile(&indicator, width)?);
+            let ports = IndicatorKernel::ports(&indicator.kind);
+            if indicator.outputs.is_empty() || indicator.outputs.len() > ports.len() {
+                return Err(invalid("unsupported v2 indicator output mapping"));
+            }
+            let source = if indicator.kind == "relative_volume" { "volume" }
+                else { indicator.inputs.get("source").map(String::as_str).unwrap_or("close") };
+            let source = source.strip_prefix("bar.").or_else(|| source.strip_prefix("feature.")).unwrap_or(source);
+            let source = field_slot(&names.iter().map(String::as_str).collect::<Vec<_>>(), source)?;
+            let kernel = IndicatorKernel::compile(&indicator, width)?;
+            indicators.push((kernel, source, indicator.outputs.len()));
             let id = indicator.id.unwrap_or_else(|| format!("{}_{}", indicator.kind, index + 1));
             computation_identities.push(ComputationIdentity::new(id, indicator.kind, false));
             names.extend(indicator.outputs);
@@ -444,26 +492,28 @@ impl Features {
                     .ok_or_else(||invalid("missing US cash feature output"))).collect::<Result<Vec<_>>>()?;
                 let kernel=cash_features::Kernel::compile(implementation,width,&computation.parameters)?;
                 (FeatureComputation::Cash(kernel),outputs)
-            } else if indicator && (!transform || matches!(implementation, "wma" | "hma")) {
-                let outputs = if implementation == "macd" {
-                    ["line", "signal", "histogram"].into_iter().map(|name| {
-                        computation.outputs.get(name).cloned().ok_or_else(|| invalid("missing historical MACD output"))
-                    }).collect::<Result<Vec<_>>>()?
-                } else {
-                    vec![computation.outputs.get("value").cloned().ok_or_else(|| invalid("missing historical indicator value"))?]
-                };
-                if computation.outputs.len() != outputs.len() {
+            } else if indicator {
+                let (selectors, outputs): (Vec<_>, Vec<_>) = IndicatorKernel::ports(implementation).iter().enumerate()
+                    .filter_map(|(index, &name)| computation.outputs.get(name).map(|output| (index, output.clone()))).unzip();
+                if outputs.is_empty() || computation.outputs.len() != outputs.len() {
                     return Err(invalid("historical indicator output mapping is invalid"));
                 }
-                let close = if implementation == "atr" {
-                    if computation.inputs.len() != 3
-                        || [("high", "bar.high"), ("low", "bar.low"), ("close", "bar.close")]
-                            .iter().any(|(name, reference)| computation.inputs[*name]["type"] != "series"
-                                || computation.inputs[*name]["ref"] != *reference)
-                    {
-                        return Err(invalid("historical v3 ATR requires observed high, low and close"));
+                let source = if matches!(implementation,"atr" | "dmi") {
+                    if !matches!(computation.inputs.len(),3|4) || !raw_inputs(&["high","low","close"])
+                        || computation.inputs.len() == 4 && !raw_inputs(&["timestamp"]) {
+                        return Err(invalid("historical range indicator requires observed high, low and close"));
                     }
                     field_slot(&fields, "close")?
+                } else if implementation == "keltner_channels" {
+                    if computation.inputs.len() != 5 || !raw_inputs(&["high","low","close","timestamp"]) {
+                        return Err(invalid("historical Keltner channels require the observed market bar"));
+                    }
+                    slot(input("source")?)?
+                } else if implementation == "relative_volume" {
+                    if computation.inputs.len() != 1 {
+                        return Err(invalid("historical relative volume requires one volume source"));
+                    }
+                    slot(input("volume")?)?
                 } else {
                     if computation.inputs.len() != 1 {
                         return Err(invalid("historical v3 indicator requires one source"));
@@ -471,11 +521,11 @@ impl Features {
                     slot(computation.inputs.get("source").ok_or_else(|| invalid("historical indicator source is missing"))?)?
                 };
                 let spec = Indicator {
-                    kind: implementation.into(), id: None, outputs: outputs.clone(),
+                    kind: implementation.into(), id: None, inputs: BTreeMap::new(), outputs: outputs.clone(),
                     params: serde_json::from_value(computation.parameters)?,
                 };
                 let kernel = IndicatorKernel::compile(&spec, width)?;
-                (FeatureComputation::Indicator { kernel, close, outputs: outputs.len() }, outputs)
+                (FeatureComputation::Indicator { kernel, source, outputs: selectors }, outputs)
             } else {
                 return Err(invalid("unsupported historical v3 computation implementation"));
             };
@@ -498,6 +548,22 @@ impl Features {
     fn for_node(mut self, id: &str) -> Self {
         self.node_id = Some(id.to_owned());
         self
+    }
+
+    fn directional_kernels(&mut self) -> impl Iterator<Item = &mut technical::DirectionalMovement> {
+        self.indicators.iter_mut().filter_map(|(kernel, _, _)| match kernel {
+            IndicatorKernel::Dmi(movement) => Some(movement),
+            _ => None,
+        }).chain(self.computations.iter_mut().filter_map(|computation| match &mut computation.kernel {
+            FeatureComputation::Indicator {kernel:IndicatorKernel::Dmi(movement), ..} => Some(movement),
+            _ => None,
+        }))
+    }
+
+    fn initialize_indicators(&mut self, bars: &[Bar]) {
+        for movement in self.directional_kernels() {
+            movement.initialize(bars);
+        }
     }
 
     fn emit_computations(&self, capture: &mut report::Capture<'_>) -> Result<()> {
@@ -530,8 +596,9 @@ impl Features {
             // frame exposes closed intervals even for the bare OHLCV schema.
             ScalarValue::Bool(true),
         ];
-        for indicator in &mut self.indicators {
-            indicator.append(bar, &mut row);
+        for (kernel, source, outputs) in &mut self.indicators {
+            let values = kernel.values(bar, numeric(&row[*source]));
+            row.extend(values.into_iter().take(*outputs).map(|value| value.map_or(ScalarValue::Null, ScalarValue::Number)));
         }
         self.compute(bar, row)
     }
@@ -559,12 +626,9 @@ impl Features {
             let output_start = row.len();
             match &mut computation.kernel {
                 FeatureComputation::Cash(kernel) => kernel.append(bar,&mut row)?,
-                FeatureComputation::Indicator { kernel, close, outputs } => {
-                    if let Scalar::Number(close) = row[*close].as_scalar() {
-                        kernel.append(Bar { close, ..bar }, &mut row);
-                    } else {
-                        kernel.missing(*outputs, &mut row);
-                    }
+                FeatureComputation::Indicator { kernel, source, outputs } => {
+                    let values = kernel.values(bar, numeric(&row[*source]));
+                    row.extend(outputs.iter().map(|&port| values[port].map_or(ScalarValue::Null, ScalarValue::Number)));
                 }
                 FeatureComputation::Formula { inputs, program } => {
                     row.push(evaluate(program, inputs, &row)?);
@@ -790,8 +854,10 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let graph = WorkflowGraph::compile(workflow)?;
     if simulation && workflow["workflowConfig"]["evaluationMode"] == "vectorized"
         && workflow["nodes"].as_array().into_iter().flatten().filter(|node| node["enabled"] == true)
-            .flat_map(|node| node["config"]["computations"].as_array().into_iter().flatten())
-            .any(|computation| computation["condition"]["type"] == "expression")
+            .map(|node| &node["config"])
+            .any(|config| config["features"].as_array().into_iter().flatten().any(|feature| feature["type"] == "dmi")
+                || config["computations"].as_array().into_iter().flatten().any(|computation|
+                    computation["condition"]["type"] == "expression" || computation["implementation"]["name"] == "dmi"))
     {
         return Err(invalid("computation_replay_plan_unsupported"));
     }
@@ -813,15 +879,20 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let output_config = config(output, "execution.trade_signal_batch")?;
     let decision = input(output, "decision", "$")?;
     let decision_config = config(decision, "decision.signal_rule_engine")?;
-    let anchor = decision_config["anchorInput"].as_str().ok_or_else(|| invalid("missing historical decision anchor"))?;
+    let legacy = matches!(decision_config["version"].as_str(), Some("signal_rule_engine.dsl.v1" | "signal_rule_engine.dsl.v2"));
+    let anchor = if legacy { "features" } else {
+        decision_config["anchorInput"].as_str().ok_or_else(|| invalid("missing historical decision anchor"))?
+    };
     let mut inputs = BTreeMap::new();
     for edge in graph.incoming(decision) {
         if edge["toInputKey"] != "features" || edge["fromPath"] != "$" || !edge["when"].is_null()
             || !edge["toInputHandle"].is_null() {
             return Err(invalid("unsupported historical decision feature input"));
         }
-        let alias = edge["toInputAlias"].as_str().filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid("historical feature input requires its declared alias"))?;
+        let alias = if legacy { anchor } else {
+            edge["toInputAlias"].as_str().filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid("historical feature input requires its declared alias"))?
+        };
         let node = edge["fromNodeId"].as_str().ok_or_else(|| invalid("missing historical feature input"))?;
         if inputs.insert(alias, node).is_some() {
             return Err(invalid("duplicate historical feature input alias"));
@@ -1065,6 +1136,9 @@ fn execute(
     let mut ledger = mode.map(|task| program.ledger(&workflow, score_start, task, Execution::default(), true, None)).transpose()?;
     let mut writer = BufWriter::new(File::options().write(true).create_new(true).open(output)?);
     let bars: Vec<_> = bars.into_iter().filter(|bar| lower.is_none_or(|start| bar.start >= start)).collect();
+    for movement in program.directional_kernels() {
+        movement.initialize(&bars);
+    }
     let count = bars.len();
     if program.stateful && ledger.is_none() {
         return Err(invalid("stateful replay requires a native historical execution owner"));
@@ -1168,6 +1242,21 @@ impl<'workflow> Program<'workflow> {
         }
     }
 
+    fn directional_kernels(&mut self) -> Vec<&mut technical::DirectionalMovement> {
+        let mut kernels = self.features.directional_kernels().collect::<Vec<_>>();
+        for features in &mut self.additional_features {
+            kernels.extend(features.directional_kernels());
+        }
+        for step in &mut self.steps {
+            match step {
+                FeatureStep::Transform { features, .. } => kernels.extend(features.directional_kernels()),
+                FeatureStep::RowMerge(merge) => merge.directional_kernels(&mut kernels),
+                _ => {}
+            }
+        }
+        kernels
+    }
+
     fn signal_index(&self, input_index: usize, scored: usize) -> usize {
         match self.steps.last() {
             Some(FeatureStep::Machine { warmup, .. }) if self.stateful => {
@@ -1228,6 +1317,9 @@ impl<'workflow> Program<'workflow> {
         if self.stateful {
             return Err(invalid("stateful decisions cannot use precomputed portfolio signals"));
         }
+        for movement in self.directional_kernels() {
+            movement.initialize(bars);
+        }
         let mut history = VecDeque::new();
         let history_capacity = self.rules.history_capacity(false);
         for (index, &bar) in bars.iter().enumerate() {
@@ -1275,10 +1367,23 @@ impl<'workflow> Program<'workflow> {
         self.bind_cash(plan)?;
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
-        let mut bars = bars.filter(|row| row.as_ref().map_or(true, |bar| {
+        let mut source = bars.filter(|row| row.as_ref().map_or(true, |bar| {
             plan.input_start.is_none_or(|lower| bar.start >= lower)
                 && plan.research_session.as_ref().is_none_or(|session|bar.start < session.end)
-        })).enumerate().peekable();
+        }));
+        let kernels = self.directional_kernels();
+        let mut buffered = Vec::new();
+        if !kernels.is_empty() {
+            let mut seeds = kernels.iter().map(|kernel| kernel.seed()).collect::<Vec<_>>();
+            for row in source.by_ref() {
+                let bar = row?;
+                buffered.push(bar);
+                for seed in &mut seeds { seed.observe(bar); }
+                if seeds.iter().all(technical::DirectionalSeed::ready) { break; }
+            }
+            for (kernel, seed) in kernels.into_iter().zip(&seeds) { kernel.bind_seed(seed); }
+        }
+        let mut bars = buffered.into_iter().map(Ok).chain(source).enumerate().peekable();
         let mut scored = 0;
         let mut history = VecDeque::new();
         let history_capacity = self.rules.history_capacity(self.stateful);

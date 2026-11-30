@@ -6,6 +6,142 @@ use crate::{Result, invalid};
 
 use super::Bar;
 
+pub(super) struct FullWindow {
+    length: usize,
+    values: VecDeque<Option<f64>>,
+    missing: usize,
+}
+
+impl FullWindow {
+    pub(super) fn new(length: u32) -> Self {
+        Self { length: length as usize, values: VecDeque::new(), missing: 0 }
+    }
+
+    pub(super) fn push(&mut self, value: Option<f64>) {
+        if self.values.len() == self.length {
+            self.missing -= usize::from(self.values.pop_front().expect("full window").is_none());
+        }
+        self.missing += usize::from(value.is_none());
+        self.values.push_back(value);
+    }
+
+    pub(super) fn mean(&self) -> Option<f64> {
+        (self.values.len() == self.length && self.missing == 0).then(||
+            self.values.iter().copied().flatten().sum::<f64>() / self.length as f64)
+    }
+
+    pub(super) fn stddev(&self, mean: f64) -> f64 {
+        (self.values.iter().copied().flatten().map(|value| (value - mean).powf(2.0)).sum::<f64>()
+            / self.length as f64).sqrt()
+    }
+}
+
+#[derive(Clone)]
+struct DirectionalRange {
+    length: u32,
+    previous: Option<Bar>,
+    count: u32,
+    totals: [f64; 3],
+}
+
+impl DirectionalRange {
+    fn new(length: u32) -> Self {
+        Self { length, previous: None, count: 0, totals: [0.0; 3] }
+    }
+
+    fn update(&mut self, bar: Bar) -> Option<(f64, f64)> {
+        let prior = self.previous.replace(bar)?;
+        let up = bar.high - prior.high;
+        let down = prior.low - bar.low;
+        let plus = if up > down && up > 0.0 { up } else { 0.0 };
+        let minus = if down > up && down > 0.0 { down } else { 0.0 };
+        let range = (bar.high - bar.low).max((bar.high - prior.close).abs()).max((bar.low - prior.close).abs());
+        let seed = self.count < self.length;
+        for (total, current) in self.totals.iter_mut().zip([range, plus, minus]) {
+            *total = if seed { *total + current } else { *total - *total / f64::from(self.length) + current };
+        }
+        self.count += 1;
+        let [range, plus, minus] = self.totals;
+        (self.count >= self.length && range > 0.0).then(|| (100.0 * (plus/range), 100.0 * (minus/range)))
+    }
+}
+
+pub(super) struct DirectionalMovement {
+    range: DirectionalRange,
+    smoothing: u32,
+    initial: Option<f64>,
+    running: Option<f64>,
+    next_index: usize,
+}
+
+pub(super) struct DirectionalSeed {
+    range: DirectionalRange,
+    count: u32,
+    sum: f64,
+    target: u32,
+}
+
+impl DirectionalSeed {
+    pub(super) fn observe(&mut self, bar: Bar) {
+        if self.ready() { return; }
+        if let Some(dx) = self.range.update(bar).and_then(directional_strength) {
+            self.count += 1;
+            self.sum += dx;
+        }
+    }
+
+    pub(super) fn ready(&self) -> bool { self.count == self.target }
+
+    fn mean(&self) -> Option<f64> { self.ready().then(|| self.sum / f64::from(self.target)) }
+}
+
+impl DirectionalMovement {
+    pub(super) fn new(length: u32, smoothing: u32) -> Self {
+        Self { range: DirectionalRange::new(length), smoothing, initial: None, running: None, next_index: 0 }
+    }
+
+    pub(super) fn initialize(&mut self, bars: &[Bar]) {
+        // The saved DMI contract backfills the nominal seed index even when
+        // some early DX values were undefined. Pre-read the seed to retain
+        // that contract, then stream the actual indicator and position state.
+        let mut seed = self.seed();
+        for &bar in bars {
+            seed.observe(bar);
+            if seed.ready() { break; }
+        }
+        self.bind_seed(&seed);
+    }
+
+    pub(super) fn seed(&self) -> DirectionalSeed {
+        DirectionalSeed { range:self.range.clone(), count:0, sum:0.0, target:self.smoothing }
+    }
+
+    pub(super) fn bind_seed(&mut self, seed: &DirectionalSeed) { self.initial = seed.mean(); }
+
+    pub(super) fn update(&mut self, bar: Bar) -> [Option<f64>; 4] {
+        let index = self.next_index;
+        self.next_index += 1;
+        let direction = self.range.update(bar);
+        let first = self.range.length as usize + self.smoothing as usize - 1;
+        let adx = if index == first {
+            self.running = self.initial;
+            self.running
+        } else if index > first {
+            self.running.zip(direction.and_then(directional_strength)).map(|(previous, dx)| {
+                let value = (previous * f64::from(self.smoothing - 1) + dx) / f64::from(self.smoothing);
+                self.running = Some(value);
+                value
+            })
+        } else { None };
+        [direction.map(|(plus,_)| plus),direction.map(|(_,minus)| minus),adx,None]
+    }
+}
+
+fn directional_strength((plus, minus): (f64, f64)) -> Option<f64> {
+    let total = plus + minus;
+    (total > 0.0).then(|| 100.0 * ((plus - minus).abs() / total))
+}
+
 pub(super) struct WeightedMean {
     length: usize,
     divisor: f64,

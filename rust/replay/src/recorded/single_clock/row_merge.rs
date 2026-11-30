@@ -154,6 +154,15 @@ impl<'a> Plan<'a> {
 }
 
 impl Merge {
+    pub(super) fn directional_kernels<'a>(&'a mut self, kernels: &mut Vec<&'a mut super::technical::DirectionalMovement>) {
+        for (pack, transforms) in &mut self.branches {
+            kernels.extend(pack.directional_kernels());
+            for transform in transforms {
+                kernels.extend(transform.directional_kernels());
+            }
+        }
+    }
+
     pub(super) fn emit_computations(&self, capture: &mut super::report::Capture<'_>) -> Result<()> {
         for (pack, transforms) in &self.branches {
             pack.emit_computations(capture)?;

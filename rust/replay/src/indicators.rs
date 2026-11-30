@@ -45,6 +45,7 @@ impl Macd {
 pub struct Rsi {
     length: u32,
     previous: Option<f64>,
+    observed: bool,
     count: u32,
     gain: f64,
     loss: f64,
@@ -55,6 +56,7 @@ impl Rsi {
         Self {
             length,
             previous: None,
+            observed: false,
             count: 0,
             gain: 0.0,
             loss: 0.0,
@@ -62,8 +64,15 @@ impl Rsi {
     }
 
     pub fn update(&mut self, close: f64) -> Option<f64> {
-        let previous = self.previous.replace(close)?;
-        let change = close - previous;
+        self.update_optional(Some(close))
+    }
+
+    pub(crate) fn update_optional(&mut self, close: Option<f64>) -> Option<f64> {
+        let previous = std::mem::replace(&mut self.previous, close);
+        if !std::mem::replace(&mut self.observed, true) {
+            return None;
+        }
+        let change = close.zip(previous).map_or(0.0, |(close, previous)| close - previous);
         let (gain, loss) = (change.max(0.0), (-change).max(0.0));
         let length = f64::from(self.length);
         if self.count < self.length {
