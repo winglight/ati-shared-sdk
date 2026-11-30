@@ -170,7 +170,10 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     if kind == "backtest":
         summary = studio.StudioBacktestRunSummary.model_validate(held)
         backtest._runs[run_id] = studio._RunState(request=request, summary=summary)
-        await backtest._run(run_id)
+        if request.worker_context.get("__cloudStudyOperationId__"):
+            await backtest._run(run_id, persisted_claim=True)
+        else:
+            await backtest._run(run_id)
     else:
         summary = studio.StudioSimulationRunSummary.model_validate(held)
         if getattr(args, "simulation_stress", False):
@@ -199,6 +202,8 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             (args.output / f"simulation-{implementation}-stress.json").write_text(json.dumps(analysis.report, allow_nan=False))
     if summary.status not in {"completed", "passed"} or journal.report is None:
         raise ValueError(f"{implementation} {kind} {summary.status}: {summary.error or summary.status_message}")
+    if artifact := getattr(journal, "artifact", None):
+        (args.output / f"{kind}-{implementation}-artifact.json").write_text(json.dumps(artifact, allow_nan=False))
     destination = args.output / f"{kind}-{implementation}.json"
     if hasattr(journal.report, "model_dump_json"):
         destination.write_text(journal.report.model_dump_json(by_alias=True))
@@ -206,6 +211,47 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         destination.write_text(json.dumps(journal.report, allow_nan=False))
     report = json.loads(destination.read_text()) if readback else None
     return report, perf_counter() - start
+
+
+def compare_run_artifacts(output, kind, reference, candidate):
+    if reference.get("runEvidence") is None and candidate.get("runEvidence") is None:
+        return reference, candidate, {}
+    from strategy_studio_service.simulation_run_evidence import artifact_digest, artifact_report_binding
+
+    artifacts, normalized_reports = [], []
+    for implementation, report in (("python", reference), ("rust", candidate)):
+        artifact = json.loads((output / f"{kind}-{implementation}-artifact.json").read_text())
+        if artifact.get("artifactDigest") != artifact_digest(artifact) or artifact_report_binding(artifact) != report["runEvidence"]:
+            raise ValueError(f"{implementation} run evidence does not bind to its persisted artifact")
+        if artifact["runtimeBaseline"].pop("generatedAt") != report["generatedAt"]:
+            raise ValueError(f"{implementation} run evidence has a mismatched generation timestamp")
+        del artifact["artifactDigest"]
+        artifacts.append(artifact)
+        normalized_reports.append({**report, "runEvidence": {
+            key: value for key, value in report["runEvidence"].items() if key != "artifactDigest"
+        }})
+    if difference := first_diff(*artifacts):
+        raise ValueError(f"Persisted run artifacts differ at {difference}")
+    python_report, rust_report = normalized_reports
+    return python_report, rust_report, {"completeRunEvidenceArtifact": True}
+
+
+async def bind_observed_study(kind, request, market, locator):
+    from ati_shared_sdk.common.market_data.observed_bar_sessions import MARKER, bind_prepared
+
+    request.worker_context.update({"__cloudStudyDataPolicy__": MARKER, **{
+        key: "isolated-evidence" for key in (
+            "__cloudStudyOperationId__", "__cloudTenantId__", "__cloudUserId__", "__cloudStudyId__",
+            "__cloudStudyEvaluationId__", "__cloudStudyAttemptId__", "__cloudStudyDataPolicyApprovalRef__",
+        )
+    }})
+    if kind == "backtest":
+        request.data_source.require_complete_coverage = False
+    else:
+        request.dataSource = {"type": "market_data_service", "requireCompleteCoverage": False}
+    request.market_data_source_bindings = {}
+    locator["adjustmentView"] = "raw"
+    return await bind_prepared(request, locator, market._cache_reader, params=[])
 
 
 def transport_receipt(market, sources):
@@ -533,7 +579,11 @@ async def verify(args):
                     requirement=runner._source_history_requirement(service.workflow, subscription.node_id),
                 )
             locator = studio.decode_reference_locator(studio.encode_reference_locator(base))
-            request = await bind_session_proof(kind, packet, request, locator, bars, workflow)
+            if args.observed_study:
+                locator = await bind_observed_study(kind, request, market, locator)
+                packet["request"] = request.model_dump(mode="json", by_alias=True)
+            else:
+                request = await bind_session_proof(kind, packet, request, locator, bars, workflow)
             for subscription in runner._derive_bar_subscriptions(service.workflow, request):
                 key = f"{subscription.symbol}|{subscription.timeframe}"
                 if key in locator["datasetStartTimes"]:
@@ -569,7 +619,8 @@ async def verify(args):
             trades = candidate["tradeList"] if args.report_only else json.loads(
                 (args.output / packet["runId"] / "trades.json").read_text()
             )
-            proof = compare(reference, candidate, trades) | transport_receipt(market, sources) | {
+            reference, candidate, artifact_proof = compare_run_artifacts(args.output, kind, reference, candidate)
+            proof = compare(reference, candidate, trades) | artifact_proof | transport_receipt(market, sources) | {
                 "workerAlreadyRunning": True,
                 "reportOnly": args.report_only,
                 "pythonSeconds": python_seconds,
@@ -643,6 +694,7 @@ def main():
     parser.add_argument("--account-loss", choices=("session", "floor"), help="Add a frozen account loss rule")
     parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
     parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")
+    parser.add_argument("--observed-study", action="store_true", help="Bind an observed-bar Study policy to isolated prepared data")
     parser.add_argument("--exit-configuration", type=Path, help="Use a frozen task exit engine configuration")
     parser.add_argument("--task-template", help="Materialize an existing Studio run template")
     parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
@@ -663,6 +715,12 @@ def main():
         parser.error("--simulation-stress requires both worker lanes and retained native evidence")
     if args.trace_limit is not None and (not args.native_redis_cold or not 5_000 <= args.trace_limit <= 10_000):
         parser.error("--trace-limit must be between 5000 and 10000 and requires --native-redis-cold")
+    if args.observed_study:
+        if args.execution_policy is None or args.cold_repeats:
+            parser.error("--observed-study requires a local --execution-policy and the running worker harness")
+        from strategy_studio_service import worker_execution_journal
+
+        worker_execution_journal.journal_root = lambda: args.output / "worker-evidence"
     asyncio.run(verify(args))
 
 

@@ -54,6 +54,8 @@ struct Plan {
     market_close_clocks: Option<single_clock::market_close::Rules>,
     cash_session_closes: Option<Vec<i64>>,
     cash_feature_calendar: Option<Vec<(i64,i64)>>,
+    daily_clock_owner: Option<single_clock::daily_clock::Owner>,
+    observed_bar_day_policy_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -344,13 +346,25 @@ pub(super) struct Bars<'a, R> {
     complete: bool,
     preserve_close_aliases: bool,
     tick_size: f64,
+    owned_daily:bool,
+    expected_open:Option<i64>,
+}
+
+pub(super) struct Frame {
+    pub(super) bar:Bar,
+    pub(super) daily:Option<single_clock::daily_clock::Row>,
+    pub(super) daily_evidence: Option<Box<single_clock::daily_clock::Evidence>>,
+}
+
+impl From<Bar> for Frame {
+    fn from(bar:Bar)->Self { Self {bar,daily:None,daily_evidence:None} }
 }
 
 impl<'a, R: Read> Bars<'a, R> {
     fn new(source: &'a mut R, step: i64, upper: i64) -> Self {
         Self {
             source, step, upper, previous: None, count: 0, batch: Vec::new(), index: 0,
-            complete: false, preserve_close_aliases: false, tick_size: 0.25,
+            complete: false, preserve_close_aliases: false, tick_size: 0.25,owned_daily:false,expected_open:None,
         }
     }
 
@@ -362,7 +376,12 @@ impl<'a, R: Read> Bars<'a, R> {
         Self { tick_size: 0.0, preserve_close_aliases: true, ..Self::new(source, step, upper) }
     }
 
-    fn read(&mut self) -> Result<Option<Bar>> {
+    fn owned_daily(source:&'a mut R,upper:i64,tick_size:f64)->Self {
+        Self {owned_daily:true,..Self::instrument(source,86_400,upper,tick_size)}
+    }
+
+    fn read(&mut self) -> Result<Option<Frame>> {
+        let item_bytes = BAR_BYTES + if self.owned_daily { single_clock::daily_clock::WIRE_BYTES } else { 0 };
         if self.index == self.batch.len() {
             let rows = length(self.source)?;
             if rows == 0 {
@@ -374,12 +393,12 @@ impl<'a, R: Read> Bars<'a, R> {
             if rows > MAX_BATCH || self.count + rows > MAX_ROWS {
                 return Err(invalid("RUST_STUDIO_SOURCE_LIMIT"));
             }
-            self.batch.resize(rows * BAR_BYTES, 0);
+            self.batch.resize(rows * item_bytes, 0);
             self.source.read_exact(&mut self.batch)?;
             self.index = 0;
         }
-        let bytes = &self.batch[self.index..self.index + BAR_BYTES];
-        self.index += BAR_BYTES;
+        let bytes = &self.batch[self.index..self.index + item_bytes];
+        self.index += item_bytes;
         let time = i64::from_le_bytes(bytes[..8].try_into()?);
         let clock = i32::from_le_bytes(bytes[8..12].try_into()?);
         let [open, high, low, close, volume] = std::array::from_fn(|index| {
@@ -411,16 +430,30 @@ impl<'a, R: Read> Bars<'a, R> {
         if self.preserve_close_aliases {
             source_flags |= PREPARED_SOURCE;
         }
+        let (daily, daily_evidence) = if self.owned_daily {
+            let row = single_clock::daily_clock::Row::decode(time,&bytes[BAR_BYTES..])?;
+            if self.previous.is_some() && self.expected_open != Some(row.open) {
+                return Err(invalid("daily_clock_next_session_missing"));
+            }
+            self.expected_open = row.expected;
+            let size = length(self.source)?;
+            if !(1..=single_clock::daily_clock::MAX_EVIDENCE_BYTES).contains(&size) {
+                return Err(invalid("daily_clock_report_receipt_size_invalid"));
+            }
+            let mut extension = vec![0; size];
+            self.source.read_exact(&mut extension)?;
+            let evidence = serde_json::from_slice(&extension)?;
+            row.validate_evidence(time, &evidence)?;
+            (Some(row), Some(Box::new(evidence)))
+        } else { (None, None) };
         self.previous = Some(time);
         self.count += 1;
-        Ok(Some(Bar { start: time, end, open, high, low, close, ny_close_second: clock, volume, source_flags }))
+        Ok(Some(Frame {bar:Bar { start: time, end, open, high, low, close, ny_close_second: clock, volume, source_flags },daily,daily_evidence}))
     }
 }
 
-impl<R: Read> Iterator for Bars<'_, R> {
-    type Item = Result<Bar>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<R: Read> Bars<'_,R> {
+    fn next_frame(&mut self) -> Option<Result<Frame>> {
         if self.complete {
             return None;
         }
@@ -435,6 +468,13 @@ impl<R: Read> Iterator for Bars<'_, R> {
                 Some(Err(error))
             }
         }
+    }
+}
+
+impl<R: Read> Iterator for Bars<'_, R> {
+    type Item = Result<Bar>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_frame().map(|frame|frame.map(|frame|frame.bar))
     }
 }
 
@@ -512,7 +552,7 @@ fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64,
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
         plan.account_configuration, plan.fixed_risk_calendar, plan.entry_day_calendars, plan.market_close_clocks,
-        plan.cash_session_closes, plan.cash_feature_calendar, admission,
+        plan.cash_session_closes, plan.cash_feature_calendar, plan.daily_clock_owner, plan.observed_bar_day_policy_hash, admission,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }
@@ -615,24 +655,32 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             ready(format!("READY SOURCES {catalog}\n").as_bytes())?;
             for (symbol, frame) in contexts {
                 let context_width = single_clock::timeframe_width(frame).expect("validated ASOF timeframe");
-                let rows = if (symbol, frame) == primary {
-                    let input = Bars::instrument(&mut source, context_width, end, plan.tick_size());
-                    input.collect::<Result<Vec<_>>>()?
+                if (symbol, frame) == primary {
+                    let mut input = if plan.daily_clock_owner.is_some() {
+                        Bars::owned_daily(&mut source, end, plan.tick_size())
+                    } else {
+                        Bars::instrument(&mut source, context_width, end, plan.tick_size())
+                    };
+                    let frames = std::iter::from_fn(|| input.next_frame()).collect::<Result<Vec<_>>>()?;
+                    let rows = frames.iter().map(|frame| frame.bar).collect::<Arc<[_]>>();
+                    program.bind_context((symbol, frame), &rows);
+                    buffered_primary = Some(frames);
                 } else {
-                    Bars::context(&mut source, context_width, end).collect::<Result<Vec<_>>>()?
-                };
-                let rows = Arc::from(rows);
-                program.bind_context((symbol, frame), &rows);
-                if (symbol, frame) == primary { buffered_primary = Some(rows); }
+                    let rows = Bars::context(&mut source, context_width, end).collect::<Result<Arc<[_]>>>()?;
+                    program.bind_context((symbol, frame), &rows);
+                }
             }
         } else {
             ready(format!("READY {}\n", program.timeframe).as_bytes())?;
         }
         let input = if let Some(rows) = buffered_primary {
-            program.replay_report(&workflow, rows.iter().copied().map(Ok), ledger, capture, &plan, start, plan_digest)?
+            program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest)?
+        } else if plan.daily_clock_owner.is_some() {
+            let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size());
+            program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest)?
         } else {
             let bars = Bars::instrument(&mut source, width, end, plan.tick_size());
-            program.replay_report(&workflow, bars, ledger, capture, &plan, start, plan_digest)?
+            program.replay_report(&workflow, bars.map(|row|row.map(Into::into)), ledger, capture, &plan, start, plan_digest)?
         };
         if source.read(&mut [0])? != 0 {
             return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));

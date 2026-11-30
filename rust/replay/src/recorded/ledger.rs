@@ -204,6 +204,8 @@ pub(super) struct ReportExecution {
     #[serde(skip)]
     last_equity: (i64, f64, f64),
     pub(super) bars: usize,
+    #[serde(skip)]
+    pub(super) data_day_bars: usize,
     pub(super) last_bar: i64,
     pub(super) peak: f64,
     pub(super) max_drawdown: f64,
@@ -219,6 +221,7 @@ impl ReportExecution {
     pub(super) fn new(initial_cash: f64) -> Self {
         Self {
             bars: 0,
+            data_day_bars: 0,
             last_bar: 0,
             last_equity: (0, initial_cash, 0.0),
             peak: initial_cash,
@@ -241,9 +244,16 @@ impl ReportExecution {
     }
 
     pub(super) fn observe(&mut self, bar: Bar, equity: f64, total: Option<usize>, stride: Option<usize>) {
-        let day = self.days.entry(account::market_day(bar)).or_default();
-        day.0 += 1;
-        day.1 = equity;
+        self.observe_with_day(bar, Some(account::market_day(bar)), equity, total, stride);
+    }
+
+    pub(super) fn observe_with_day(&mut self, bar: Bar, day: Option<i64>, equity: f64, total: Option<usize>, stride: Option<usize>) {
+        if let Some(day) = day {
+            let daily = self.days.entry(day).or_default();
+            daily.0 += 1;
+            daily.1 = equity;
+            self.data_day_bars += 1;
+        }
         let drawdown = self.update_equity(equity);
         let time = bar.start;
         self.last_equity = (time, equity, drawdown);

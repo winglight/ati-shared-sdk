@@ -113,9 +113,9 @@ impl Ledger<'_> {
     }
 
     fn observe_capacity_account(&mut self, book: &mut CapacityBook, result: &mut Events, bar: Bar, intrabar: bool,
-                                observed_sources: Option<(Vec<usize>,Value)>) -> Result<()> {
+                                observed_sources: Option<(Vec<usize>,Value)>, opened: Option<i64>) -> Result<()> {
         if self.account.is_none() && self.account_limits.is_none() { return Ok(()); }
-        let clock = Clock::new(bar);
+        let clock = opened.map_or_else(|| Clock::new(bar), |time| Clock::daily(bar, time, time));
         let mut equity = self.cash;
         let mut positions = Vec::new();
         let mut protection: Option<(usize,Protection,Side)> = None;
@@ -137,7 +137,7 @@ impl Ledger<'_> {
                 if (stop.raw_price - limit.raw_price)*side.direction() > 0.0 {
                     let raw = stop.raw_price;
                     let at_stop = Bar {open:raw,high:raw,low:raw,close:raw,..bar};
-                    self.observe_capacity_account(book,result,at_stop,false,observed_sources)?;
+                    self.observe_capacity_account(book,result,at_stop,false,observed_sources,opened)?;
                     if let Some(slot) = book.slots.get_mut(index) {
                         self.load_slot(std::mem::take(slot));
                         self.settle(result,bar,bar.end,raw,stop.reason,Some(stop.reason),Some(&stop))?;
@@ -145,7 +145,7 @@ impl Ledger<'_> {
                         *slot = self.pack_slot();
                         book.slots.retain(|slot|slot.lot.is_some() || slot.pending.is_some());
                     }
-                    return self.observe_capacity_account(book,result,bar,true,None);
+                    return self.observe_capacity_account(book,result,bar,true,None,opened);
                 }
             }
         }
@@ -213,7 +213,8 @@ impl Ledger<'_> {
     }
 
     pub(super) fn close_capacity_orders(&mut self, book: &mut CapacityBook, result: &mut Events, bar: Bar,
-                                        sources: Vec<SourceSignal<'_>>, last: bool) -> Result<()> {
+                                        sources: Vec<SourceSignal<'_>>, last: bool,
+                                        daily: Option<(i64, super::super::daily_clock::Row)>) -> Result<()> {
         let at_close = matches!(self.terms.fill,FillModel::BarClose);
         let mut entries = Vec::new();
         let mut blocked = Vec::new();
@@ -233,7 +234,8 @@ impl Ledger<'_> {
             }
         }
         let observation = (!source_occurrences.is_empty()).then(||(source_occurrences,book.observation()));
-        self.observe_capacity_account(book,result,bar,true,observation)?;
+        let opened = daily.map(|(_, clock)| clock.open);
+        self.observe_capacity_account(book,result,bar,true,observation,opened)?;
         if let Some(account) = &mut self.account {
             for (occurrence,reason) in blocked {
                 account.event(Step::PolicyBlocked {time:bar.start,occurrence,reason});
@@ -242,7 +244,7 @@ impl Ledger<'_> {
         for slot in &mut book.slots {
             self.load_slot(std::mem::take(slot));
             let protection = self.protection(bar);
-            self.advance_position_at_close(result,bar,&sources,protection,at_close)?;
+            self.advance_position_at_close(result,bar,&sources,protection,at_close,daily)?;
             *slot = self.pack_slot();
         }
         book.slots.retain(|slot|slot.lot.is_some() || slot.pending.is_some());
@@ -258,7 +260,7 @@ impl Ledger<'_> {
             let slot = self.pack_slot();
             if slot.lot.is_some() || slot.pending.is_some() { book.slots.push(slot); }
         }
-        self.observe_capacity_account(book,result,bar,false,None)?;
+        self.observe_capacity_account(book,result,bar,false,None,opened)?;
         let mut terminal_start=None;
         if last || self.research_close == Some(bar.end) {
             terminal_start=Some(result.trades.len());
@@ -284,13 +286,10 @@ impl Ledger<'_> {
                 equity,cash:self.cash,terminal_start,exposed:book.slots.iter().any(|slot|slot.lot.is_some()),
             });
         }
-        let day = self.days.entry(market_day(bar)).or_default();
-        day.0 += 1;
-        day.1 = equity;
-        if let Some(execution) = &mut self.execution { execution.observe(bar,equity,None,None); }
+        self.observe_equity(bar, daily.map(|(_, clock)| clock), equity);
         self.scored_bars += 1;
         if last {
-            result.days = Some(observed_data_days(&self.days,self.terms.initial_cash,self.scored_bars)?);
+            result.days = Some(self.observed_days()?);
             result.observations = self.account.take().map(|account|account.finish_portfolio(self.scored_bars)).transpose()?;
         }
         Ok(())

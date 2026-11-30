@@ -107,7 +107,9 @@ class HistoricalReplayAudit:
     def source_batch(self, raw, bar, index, *, position=None, pending=None, capacity=None):
         if self.sealed:
             raise ValueError("historical_replay_audit_already_sealed")
-        clock = _time(bar["timestamp"])
+        daily = bar.get("_dailyClock")
+        clock = _time(daily["sourceLabel"] if daily is not None else bar["timestamp"])
+        signal_clock = _time(daily["available"]) if daily is not None and daily["expected"] is not None else clock
         if (
             clock < self.start
             or clock > self.end
@@ -124,7 +126,7 @@ class HistoricalReplayAudit:
         normalized = []
         for source in rows:
             row = dict(source)
-            if _time(row.get("timestamp") or row.get("time")) != clock:
+            if _time(row.get("timestamp") or row.get("time")) != signal_clock:
                 raise ValueError("historical_replay_signal_clock_mismatch")
             identity = {k: v for k, v in row.items() if k != "sourceSignalKey"}
             payload = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
@@ -150,7 +152,7 @@ class HistoricalReplayAudit:
                 self.entries[key] = {
                     "symbol": row.get("symbol"),
                     "side": side,
-                    "timestamp": clock.isoformat(),
+                    "timestamp": signal_clock.isoformat(),
                     "disposition": "SHORT_CIRCUITED",
                 }
                 if self.account_recorder is not None:

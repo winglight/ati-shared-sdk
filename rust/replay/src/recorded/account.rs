@@ -178,6 +178,13 @@ pub(super) struct Clock {
 }
 
 impl Clock {
+    pub fn daily(bar: Bar, opened: i64, observed: i64) -> Self {
+        let local = DateTime::from_timestamp(observed, 0).expect("validated daily account timestamp")
+            .with_timezone(&chrono_tz::America::Chicago).naive_local().and_utc().timestamp();
+        Self {day:(local + 7 * 3600).div_euclid(DAY), open_iso:utc_clock(observed),
+            open_text:utc_clock(opened).replace('T', " "), close_text:utc_clock(bar.end).replace('T', " "), explicit_end:true}
+    }
+
     pub fn new(bar: Bar) -> Self {
         let open_iso = utc_clock(bar.start);
         Self {

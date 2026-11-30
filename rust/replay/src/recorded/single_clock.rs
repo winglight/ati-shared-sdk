@@ -4,6 +4,7 @@ mod asof;
 mod cash_session;
 mod cash_features;
 mod decimal;
+pub(in crate::recorded) mod daily_clock;
 mod decision;
 pub(super) mod entry_budget;
 mod entry_risk;
@@ -107,6 +108,10 @@ struct IndicatorPack {
     features: Vec<Indicator>,
     #[serde(default)]
     derived_features: BTreeMap<String, String>,
+    hma_len: Option<u32>,
+    rsi_len: Option<u32>,
+    adx_len: Option<u32>,
+    adx_smooth: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -312,14 +317,39 @@ impl Features {
         if config["version"] == "indicator_pack.v3" {
             return Self::compile_v3(config, width);
         }
-        let config: IndicatorPack = serde_json::from_value(config.clone())?;
-        if config.version != "indicator_pack.v2" {
+        let pack: IndicatorPack = serde_json::from_value(config.clone())?;
+        if pack.version != "indicator_pack.v2" {
             return Err(invalid("unsupported single-clock indicator pack version"));
         }
         let mut names: Vec<_> = RAW_FIELDS.into_iter().map(str::to_owned).collect();
-        let mut indicators = Vec::with_capacity(config.features.len());
+        let mut indicators = Vec::with_capacity(pack.features.len());
         let mut computation_identities = Vec::new();
-        for (index, indicator) in config.features.into_iter().enumerate() {
+        let mut configured = pack.features.into_iter().enumerate().map(|(index, mut indicator)| {
+            if indicator.id.as_ref().is_none_or(String::is_empty) {
+                indicator.id = Some(format!("{}_{}", indicator.kind, index + 1));
+            }
+            indicator
+        }).collect::<Vec<_>>();
+        if ["hmaLen", "rsiLen", "adxLen", "adxSmooth"].iter().any(|field| config.get(*field).is_some())
+            || configured.is_empty() && config.get("derivedFeatures").is_none()
+        {
+            let aliases: BTreeSet<_> = configured.iter().flat_map(|indicator| indicator.outputs.iter().map(String::as_str)).collect();
+            let length = |value: Option<u32>, default| json!(value.filter(|length| *length != 0).unwrap_or(default));
+            let legacy = [
+                ("hma", vec!["hma"], BTreeMap::from([("length".into(), length(pack.hma_len, 30))])),
+                ("rsi", vec!["rsi"], BTreeMap::from([("length".into(), length(pack.rsi_len, 14))])),
+                ("atr", vec!["atr"], BTreeMap::from([("length".into(), json!(14))])),
+                ("dmi", vec!["plusDi", "minusDi", "adx"], BTreeMap::from([
+                    ("length".into(), length(pack.adx_len, 14)), ("smoothing".into(), length(pack.adx_smooth, 14)),
+                ])),
+            ];
+            let mut features = legacy.into_iter().filter(|(_, outputs, _)| outputs.iter().all(|alias| !aliases.contains(alias)))
+                .map(|(kind, outputs, params)| Indicator {kind:kind.into(), id:Some(format!("__legacy_{kind}")),
+                    outputs:outputs.into_iter().map(str::to_owned).collect(), inputs:BTreeMap::new(), params}).collect::<Vec<_>>();
+            features.append(&mut configured);
+            configured = features;
+        }
+        for indicator in configured {
             let ports = IndicatorKernel::ports(&indicator.kind);
             if indicator.outputs.is_empty() || indicator.outputs.len() > ports.len() {
                 return Err(invalid("unsupported v2 indicator output mapping"));
@@ -330,19 +360,19 @@ impl Features {
             let source = field_slot(&names.iter().map(String::as_str).collect::<Vec<_>>(), source)?;
             let kernel = IndicatorKernel::compile(&indicator, width)?;
             indicators.push((kernel, source, indicator.outputs.len()));
-            let id = indicator.id.unwrap_or_else(|| format!("{}_{}", indicator.kind, index + 1));
+            let id = indicator.id.expect("assigned v2 computation identity");
             computation_identities.push(ComputationIdentity::new(id, indicator.kind, false));
             names.extend(indicator.outputs);
         }
         let first_formula = names.len();
-        names.extend(config.derived_features.keys().cloned());
+        names.extend(pack.derived_features.keys().cloned());
         if names.iter().collect::<std::collections::BTreeSet<_>>().len() != names.len() {
             return Err(invalid("single-clock indicator pack has duplicate output fields"));
         }
         let aliases: Vec<_> = RAW_FIELDS.iter().map(|name| format!("bar.{name}")).collect();
         let formula_names: Vec<_> = names.iter().chain(&aliases).map(String::as_str).collect();
         let formula_slots: Vec<_> = (0..names.len()).chain(0..RAW_FIELDS.len()).collect();
-        let mut pending = config.derived_features.values().enumerate().map(|(index, source)| {
+        let mut pending = pack.derived_features.values().enumerate().map(|(index, source)| {
             let formula = ScalarFormula::compile(source, &formula_names)?;
             let dependencies: Vec<_> = formula.input_dependencies().into_iter().map(|slot| formula_slots[slot]).collect();
             Ok((first_formula + index, formula, dependencies))
@@ -998,7 +1028,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         !matches!(evaluation["runtimeMode"].as_str(), Some("live" | "paper"))
             && !matches!(workflow["executionProfile"]["mode"].as_str(), Some("live" | "paper"))
     } else {
-        !feedback && evaluation["evaluationMode"] == "vectorized"
+        !feedback && (evaluation["evaluationMode"].is_null() || evaluation["evaluationMode"] == "vectorized")
     };
     let timezone = workflow["executionProfile"]["timezone"].as_str().unwrap_or_default();
     let supported_timezone = if routed.is_some() { timezone.parse::<chrono_tz::Tz>().is_ok() }
@@ -1141,7 +1171,7 @@ fn execute(
         let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled(),
             super::historical::task_exit_rules(&plan.request, &workflow)?.as_ref())?;
         let capture = report::Capture::new(output, plan, score_start, input_end, report_only, super::studio::trace::DEFAULT_LIMIT)?;
-        let input = program.replay_report(&workflow, bars.into_iter().map(Ok), ledger, capture, plan, score_start, digest)?;
+        let input = program.replay_report(&workflow, bars.into_iter().map(|bar| Ok(bar.into())), ledger, capture, plan, score_start, digest)?;
         return studio::build(input, output, plan.task()?, report_only, started, true, None, None);
     }
     let lower = match mode {
@@ -1390,7 +1420,7 @@ impl<'workflow> Program<'workflow> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn replay_report<'a>(
-        mut self, workflow: &Value, bars: impl Iterator<Item = Result<Bar>>,
+        mut self, workflow: &Value, bars: impl Iterator<Item = Result<super::historical::Frame>>,
         mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
         plan: &'a report::Plan, score_start: i64, digest: String,
     ) -> Result<ReportInput> {
@@ -1400,18 +1430,18 @@ impl<'workflow> Program<'workflow> {
         }
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
-        let mut source = bars.filter(|row| row.as_ref().map_or(true, |bar| {
-            plan.input_start.is_none_or(|lower| bar.start >= lower)
-                && plan.research_session.as_ref().is_none_or(|session|bar.start < session.end)
+        let mut source = bars.filter(|row| row.as_ref().map_or(true, |frame| {
+            plan.input_start.is_none_or(|lower| frame.bar.start >= lower)
+                && plan.research_session.as_ref().is_none_or(|session|frame.bar.start < session.end)
         }));
         let kernels = self.directional_kernels();
         let mut buffered = Vec::new();
         if !kernels.is_empty() {
             let mut seeds = kernels.iter().map(|kernel| kernel.seed()).collect::<Vec<_>>();
             for row in source.by_ref() {
-                let bar = row?;
-                buffered.push(bar);
-                for seed in &mut seeds { seed.observe(bar); }
+                let frame = row?;
+                for seed in &mut seeds { seed.observe(frame.bar); }
+                buffered.push(frame);
                 if seeds.iter().all(technical::DirectionalSeed::ready) { break; }
             }
             for (kernel, seed) in kernels.into_iter().zip(&seeds) { kernel.bind_seed(seed); }
@@ -1423,8 +1453,8 @@ impl<'workflow> Program<'workflow> {
         let empty_history = VecDeque::new();
         let needs_position = self.steps.iter().any(|step| matches!(step,
             FeatureStep::Machine { machine, .. } if machine.position_context));
-        while let Some((index, bar)) = bars.next() {
-            let bar = bar?;
+        while let Some((index, source)) = bars.next() {
+            let super::historical::Frame {bar, daily, daily_evidence} = source?;
             let last = bars.peek().is_none();
             if bar.start >= score_start && last && needs_position
                 && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0
@@ -1433,7 +1463,7 @@ impl<'workflow> Program<'workflow> {
             }
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
             let snapshot = (bar.start >= score_start).then(|| ledger.feedback_snapshot()).flatten();
-            let mut open = ledger.open_bar(bar)?;
+            let mut open = ledger.open_source_bar(bar, daily)?;
             let position = (bar.start >= score_start && self.stateful).then(|| ledger.position_snapshot());
             let (row, _) = self.features_at(bar, &clock, index, snapshot.as_ref(), position, false)?;
             if bar.start < score_start {
@@ -1458,8 +1488,14 @@ impl<'workflow> Program<'workflow> {
                 ledger.record_entry_gate(bar, &mut open, &plan.run_id, raw)?;
                 signals.retain(|signal| !matches!(signal.action, "BUY" | "SELL"));
             }
-            let step = ledger.close_bar(bar, open, signals, last)?;
-            capture.observe(bar, scored, step)?;
+            if let Some(clock) = daily {
+                let decision_bar = clock.closing_view(bar);
+                let step = ledger.close_source_bar(decision_bar, bar.start, daily, open, signals, last)?;
+                capture.observe_source(decision_bar, bar, scored, step, daily_evidence)?;
+            } else {
+                let step = ledger.close_bar(bar, open, signals, last)?;
+                capture.observe(bar, scored, step)?;
+            }
             scored += 1;
             self.retain_decision_row(&mut history, history_capacity, bar, row, false);
         }

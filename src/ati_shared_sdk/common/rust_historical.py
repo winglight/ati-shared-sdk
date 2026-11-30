@@ -23,6 +23,7 @@ PREPARED_PORTFOLIO_PLAN_VERSION = "ati-prepared-shared-account.v1"
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
 _LENGTH = Struct("<I")
 _BAR = Struct("<qi5dB")
+_DAILY_FIELDS = Struct("<qqq32s")
 _MAX_BATCH = 8192
 _MAX_PLAN_BYTES = 512 * 1024
 _ZONE = ZoneInfo("America/New_York")
@@ -39,6 +40,47 @@ def _frame_width(timeframe):
         return None
     width = int(count) * {"s": 1, "m": 60, "h": 3600}.get(unit, 0)
     return width if 0 < width < 86400 else None
+
+
+def _owned_daily_clock(request, start, end):
+    config = (request.get("execution") or {}).get("dailyExecutionClock")
+    if config is None:
+        return None
+    symbols = request.get("symbols") or []
+    if len(symbols) != 1 or request.get("timeframe") != "1d":
+        raise ValueError("daily_clock_requires_single_daily_instrument")
+    locator = request.get("marketDataSnapshotLocator")
+    if not locator:
+        return None
+    from .historical_runtime.daily_clock import DailyReplayClock
+    from .market_data.daily_clock_transport import manifest_owner
+    from .market_data.references import _decode_locator
+
+    receipt = manifest_owner(_decode_locator(locator), symbol=symbols[0], timeframe="1d",
+                             start=start, end=end, owner_ref=config["ownerRef"])
+    if receipt is None or receipt["sourceVersionId"] != config["sourceVersionId"]:
+        raise ValueError("daily_clock_owner_receipt_mismatch")
+    return DailyReplayClock(receipt)
+
+
+def _observed_bar_day_binding(request, start, end):
+    execution = request.get("execution") or {}
+    context = request.get("workerContext") or {}
+    if execution.get("researchObservedBarPolicy") is None and "__cloudStudyDataPolicy__" not in context:
+        return None
+    from types import SimpleNamespace
+    from .market_data.observed_bar_sessions import policy_for_request, validate_prepared
+    from .market_data.references import decode_reference_locator
+
+    native = SimpleNamespace(execution=SimpleNamespace(**execution), worker_context=context,
+                             market_data_source_bindings=request.get("marketDataSourceBindings"),
+                             data_source=request.get("dataSource"), start_time=start, end_time=end)
+    if policy_for_request(native) is None or not request.get("marketDataSnapshotLocator"):
+        return None
+    manifest = decode_reference_locator(request["marketDataSnapshotLocator"])
+    validate_prepared(native, manifest)
+    return manifest["observedBarDayPolicyHash"]
+
 
 def _stress_timestamp(event):
     raw = event.get("eventTime")
@@ -177,18 +219,24 @@ def _encode_columns(batch: HistoricalBarColumns, width: int, flags: int = 0) -> 
     return _LENGTH.pack(len(batch)) + packet.tobytes()
 
 
-async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0):
+async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0,
+                        daily_clock=None):
     previous_hour = None
     offset = 0
+    previous_daily = None
+    item_size = _BAR.size + (_DAILY_FIELDS.size if daily_clock is not None else 0)
     async with aclosing(bars) as batches:
         async for batch in batches:
             if not 0 < len(batch) <= _MAX_BATCH:
                 raise ValueError("RUST_STUDIO_BATCH_SIZE_INVALID")
             if isinstance(batch, HistoricalBarColumns):
+                if daily_clock is not None:
+                    raise ValueError("daily_clock_receipt_columns_required")
                 writer.write(_encode_columns(batch, width, columnar_flag))
                 await writer.drain()
                 continue
-            packet = bytearray(_LENGTH.size + len(batch) * _BAR.size)
+            packet = bytearray(_LENGTH.size + len(batch) * item_size)
+            evidence_rows = bytearray()
             _LENGTH.pack_into(packet, 0, len(batch))
             for index, row in enumerate(batch):
                 if named_source is not None:
@@ -197,9 +245,23 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                         raise ValueError("RUST_PORTFOLIO_SOURCE_IDENTITY_MISMATCH")
                 label = _epoch(row["timestamp"])
                 close_epoch = label + width
-                for field in ("end", "availableAt", "available_at", "revisionAvailableAt", "revision_available_at"):
-                    if row.get(field) is not None and _epoch(row[field]) != close_epoch:
-                        raise ValueError("RUST_STUDIO_BAR_CLOCK_UNSUPPORTED")
+                start = _LENGTH.size + index * item_size
+                if daily_clock is None:
+                    for field in ("end", "availableAt", "available_at", "revisionAvailableAt", "revision_available_at"):
+                        if row.get(field) is not None and _epoch(row[field]) != close_epoch:
+                            raise ValueError("RUST_STUDIO_BAR_CLOCK_UNSUPPORTED")
+                else:
+                    view, previous_daily = daily_clock.view(row, previous_daily)
+                    evidence = view["_dailyClock"]
+                    expected = _epoch(evidence["expected"]) if evidence["expected"] is not None else 0
+                    _DAILY_FIELDS.pack_into(packet, start + _BAR.size, _epoch(view["timestamp"]), _epoch(view["end"]),
+                                           expected, bytes.fromhex(evidence["proofHash"]))
+                    proof = json.dumps({key: view[key] for key in ("dailyClockProof", "dailyClockReceipt")},
+                                       separators=(",", ":"), allow_nan=False).encode()
+                    if len(proof) > 32_768:
+                        raise ValueError("daily_clock_report_receipt_too_large")
+                    evidence_rows.extend(_LENGTH.pack(len(proof)))
+                    evidence_rows.extend(proof)
                 if row.get("closed") is False or row.get("is_closed") is False or row.get("isClosed") is False:
                     raise ValueError("RUST_STUDIO_UNCLOSED_BAR")
                 hour = close_epoch // 3600
@@ -211,10 +273,13 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                 if preserve_close_aliases:
                     flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
                 _BAR.pack_into(
-                    packet, _LENGTH.size + index * _BAR.size, label, seconds,
+                    packet, start, label, seconds,
                     row["open"], row["high"], row["low"], row["close"], row["volume"], flags,
                 )
             writer.write(packet)
+            if evidence_rows:
+                # The bounded report projection follows the entire fixed-width batch.
+                writer.write(evidence_rows)
             await writer.drain()
     writer.write(_LENGTH.pack(0))
     await writer.drain()
@@ -406,6 +471,7 @@ def _encode_plan(
     inline_backtest_analysis: Mapping[str, Any] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
+    daily_clock=None,
 ) -> bytes:
     payload = {
         "schemaVersion": HISTORICAL_PLAN_VERSION,
@@ -422,6 +488,11 @@ def _encode_plan(
     }
     if execution_start is not None and execution_start != start:
         payload["executionStart"] = _epoch(execution_start)
+    if daily_clock is not None:
+        payload["dailyClockOwner"] = {key: daily_clock.receipt[key]
+                                      for key in ("dailyClockOwnerRef", "sourceVersionId", "ownerHash")}
+    if observed_binding := _observed_bar_day_binding(request, start, end):
+        payload["observedBarDayPolicyHash"] = observed_binding
     if inline_stress is not None:
         payload["inlineStress"] = inline_stress
     if inline_backtest_analysis is not None:
@@ -525,7 +596,8 @@ async def check_historical_studio(
     """Check task compatibility before queueing or preparing raw bars."""
     plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
                         start=start, end=end, execution_start=execution_start,
-                        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration)
+                        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
+                        daily_clock=_owned_daily_clock(request,start,end))
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -576,12 +648,13 @@ async def run_historical_studio(
         raise ValueError("RUST_STUDIO_INLINE_STRESS_REQUIRES_SIMULATION_REPORT")
     if inline_backtest_analysis is not None and kind != "backtest":
         raise ValueError("RUST_STUDIO_INLINE_ANALYSIS_REQUIRES_BACKTEST_REPORT")
+    daily_clock = _owned_daily_clock(request,start,end)
     plan = _encode_plan(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
         start=start, end=end, request_identity=request_identity, report_only=report_only,
         chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
         inline_backtest_analysis=inline_backtest_analysis,
-        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
+        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration, daily_clock=daily_clock,
     )
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio", str(output),
@@ -616,8 +689,10 @@ async def run_historical_studio(
                     bars = read_batches(timeframe)
                 else:
                     raise ValueError("RUST_STUDIO_NAMED_MARKET_SOURCE_REQUIRED")
+                identity = (symbol, timeframe)
                 await _write_series(process.stdin, bars, _frame_width(timeframe),
-                                    preserve_close_aliases=True, named_source=(symbol, timeframe))
+                                    preserve_close_aliases=True, named_source=identity,
+                                    daily_clock=daily_clock if identity == primary else None)
             frames = ()
         elif header == b"READY\n" and request.get("timeframe") == "1m":
             frames = _FRAMES
@@ -630,7 +705,7 @@ async def run_historical_studio(
             raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
         for timeframe, width in frames:
             await _write_series(process.stdin, read_batches(timeframe), width,
-                                preserve_close_aliases=single_frame is not None)
+                                preserve_close_aliases=single_frame is not None, daily_clock=daily_clock)
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)

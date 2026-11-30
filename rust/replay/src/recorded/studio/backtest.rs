@@ -100,6 +100,8 @@ struct ChartBar {
     is_closed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     closed: Option<bool>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    daily_evidence: Option<Box<super::super::single_clock::daily_clock::Evidence>>,
 }
 
 pub(super) fn build(
@@ -134,7 +136,9 @@ pub(super) fn build(
         };
         value.is_finite().then_some(value)
     });
-    let metric_basis = if data.research_session { "frozen_exchange_sessions" } else { DAY_BASIS };
+    let metric_basis = if data.research_session {
+        data.day_contract["observationBasis"].as_str().unwrap_or("frozen_exchange_sessions")
+    } else { DAY_BASIS };
     let metric_version = data.day_contract["schemaVersion"].as_str().unwrap_or(DAY_VERSION);
     let mut execution = json!({"executionPriceVersion":PRICE_VERSION,"metricBasis":metric_basis,"metricVersion":metric_version,
         "sessionCount":data.days.len(),"annualizationSessions":252,"initialCash":input.spec.initial_cash,"entryRejections":{},"endingEquity":data.ending,
@@ -267,12 +271,13 @@ pub(super) fn build(
                 camel_closed: (closed && !local_single_clock).then_some(true),
                 is_closed: ((closed && local_single_clock) || bar.source_flags & CLOSED_SNAKE_CASE != 0).then_some(true),
                 closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
+                daily_evidence: display.daily_sampled.get(&bar.start).cloned(),
             });
             buy_and_hold.push(Point { time: utc_clock(bar.start),
                 value: input.spec.initial_cash + (bar.close - initial.close) * comparison_quantity * input.spec.point_value });
         }
         for trade in trades {
-            let closes = if display.virtual_windows {
+            let closes = if display.virtual_windows || !display.daily_sampled.is_empty() {
                 let Ok(index) = display.sampled.binary_search_by_key(&trade.fill.time, |bar|bar.start) else {
                     continue;
                 };

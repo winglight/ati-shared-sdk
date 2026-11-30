@@ -450,9 +450,14 @@ class HistoricalMarketDataPipeline:
         count = sum(reference["rowCount"] for reference in manifest["references"] if reference["datasetKey"] == key)
         if count != (manifest.get("datasetRowCounts") or {}).get(key):
             raise ValueError("RUST_STUDIO_REFERENCE_COUNT_MISMATCH")
+        daily_clock = getattr(getattr(request, "execution", None), "dailyExecutionClock", None)
+        if daily_clock is not None and (symbol, timeframe) != (request.symbols[0], request.timeframe):
+            daily_clock = None
+        owner_ref = daily_clock.get("ownerRef") if isinstance(daily_clock, Mapping) else getattr(daily_clock, "ownerRef", None)
         async for batch in self._cache_reader.iter_bar_batches(
             locator, symbol=symbol, timeframe=timeframe, start=start, end=end,
-            source_version=version, source_manifest=checksum, columnar=columnar,
+            source_version=version, source_manifest=checksum, columnar=columnar and daily_clock is None,
+            **({"daily_clock_owner_ref": owner_ref} if daily_clock is not None else {}),
             **_historical_read_options(request_historical_bar_model(request), request_historical_source_evidence(request)),
         ):
             yield batch

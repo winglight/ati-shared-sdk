@@ -35,7 +35,8 @@ pub(super) struct Data {
 
 impl Data {
     pub fn new(input: &ReportInput, trades: &[Trade<'_>]) -> Result<Self> {
-        let ordinary = observed_data_days(&input.facts.execution.days, input.spec.initial_cash, input.facts.execution.bars)?;
+        let execution = &input.facts.execution;
+        let ordinary = observed_data_days(&execution.days, input.spec.initial_cash, execution.data_day_bars)?;
         let research = match &input.replay {
             ReportReplay::SingleClock(report) => report.research_equity.as_ref(),
             _=>None,

@@ -10,6 +10,8 @@ use super::super::studio::DayEquity;
 const VERSION: &str = "research-session-equity.v1";
 const OVERNIGHT_VERSION: &str = "research-session-equity.v3";
 const COVERAGE_VERSION: &str = "research-session-equity.v2";
+const OBSERVED_VERSION: &str = "research-session-equity.observed-bar-days.v1";
+const OBSERVED_BASIS: &str = "OBSERVED_PRIMARY_BAR_LOCAL_DATES";
 const MATCHING_GRID: &str = "session-matching-interval-grid.v1";
 
 fn clock(value: &Value) -> Result<i64> {
@@ -126,6 +128,7 @@ pub(super) struct Plan {
     initial_cash: f64,
     timeframe: String,
     coverage: bool,
+    observed_timezone: Option<String>,
     pub(super) overnight: bool,
 }
 
@@ -133,7 +136,7 @@ impl Plan {
     pub(super) fn compile(request: &Value, risk: Option<&Value>, width: i64, initial_cash: f64) -> Result<Option<Self>> {
         let execution = &request["execution"];
         let Some(raw) = execution.get("researchSessionWindows").filter(|value|!value.is_null()) else { return Ok(None); };
-        if !execution["researchObservedBarPolicy"].is_null() || width >= 86_400 {
+        if width >= 86_400 {
             return Err(invalid("unsupported research session equity evidence mode"));
         }
         let no_overnight = risk.filter(|spec|spec["enabled"] != false).is_some_and(|spec|
@@ -149,6 +152,20 @@ impl Plan {
         let timeframe = request["timeframe"].as_str().ok_or_else(||invalid("missing research session timeframe"))?.to_owned();
         let (start,end) = (clock(&request["startTime"])?,clock(&request["endTime"])?);
         let raw = raw.as_array().ok_or_else(||invalid("invalid frozen research session calendar"))?;
+        let observed = !raw.is_empty() && raw.iter().all(|row| row["observationBasis"] == OBSERVED_BASIS);
+        let observed_timezone = if observed {
+            let policy = &execution["researchObservedBarPolicy"];
+            let timezone = policy["timezone"].as_str().filter(|zone| zone.parse::<chrono_tz::Tz>().is_ok())
+                .ok_or_else(|| invalid("observed bar days require an owned execution policy"))?;
+            if policy["schemaVersion"] != "research-observed-bar-days.v1"
+                || raw.iter().any(|row| row["accountingTimezone"] != timezone) || overnight || coverage
+            {
+                return Err(invalid("observed bar days require explicit intraday flat accounting without calendar coverage"));
+            }
+            Some(timezone.to_owned())
+        } else {
+            None
+        };
         let rows = raw.iter().map(Session::read).collect::<Result<Vec<_>>>()?;
         if rows.windows(2).any(|pair|pair[0].close>pair[1].open || pair[0].date>=pair[1].date) {
             return Err(invalid("overlapping or unordered research sessions"));
@@ -163,7 +180,7 @@ impl Plan {
         }
         let manifest: Vec<_> = rows.iter().map(Session::manifest).collect();
         let digest = format!("{:x}",Sha256::digest(serde_json::to_vec(&manifest)?));
-        Ok(Some(Self {rows,start,end,width,digest,initial_cash,timeframe,coverage,overnight}))
+        Ok(Some(Self {rows,start,end,width,digest,initial_cash,timeframe,coverage,observed_timezone,overnight}))
     }
 
     pub(super) fn terminal_close(&self) -> Option<i64> {
@@ -181,7 +198,7 @@ pub(super) struct Observation {
 #[derive(Default)]
 struct SessionResult {
     count: usize,
-    close: Option<(f64,f64,bool)>,
+    close: Option<(i64,f64,f64,bool)>,
     realized_cash: Option<f64>,
     starts: Vec<i64>,
 }
@@ -256,8 +273,9 @@ impl<'a> Book<'a> {
             if self.plan.coverage {
                 result.starts.push(bar.start);
             }
-            if bar.end == session.close {
-                if result.close.replace((mark.equity,mark.cash,!mark.exposed)).is_some() {
+            if bar.end == session.close || self.plan.observed_timezone.is_some() {
+                if result.close.replace((bar.end,mark.equity,mark.cash,!mark.exposed)).is_some()
+                    && self.plan.observed_timezone.is_none() {
                     return Err(invalid("duplicate frozen session closing observation"));
                 }
             }
@@ -292,9 +310,9 @@ impl<'a> Book<'a> {
         let mut coverage_rows = Vec::new();
         let (mut expected_total,mut observed_total)=(0,0);
         for (session,result) in self.plan.rows.iter().zip(self.results) {
-            let (equity,observed_cash,flat) = result.close.ok_or_else(||invalid(format!("missing actual frozen session closing observation: {}",session.date)))?;
+            let (observed_at,equity,observed_cash,flat) = result.close.ok_or_else(||invalid(format!("missing actual frozen session closing observation: {}",session.date)))?;
             let expected = session.expected_starts(self.plan.width).count();
-            if result.count>expected || !self.plan.coverage && result.count!=expected {
+            if result.count>expected || !self.plan.coverage && self.plan.observed_timezone.is_none() && result.count!=expected {
                 return Err(invalid(format!("incomplete frozen session replay bars: {}",session.date)));
             }
             if self.plan.coverage {
@@ -310,8 +328,9 @@ impl<'a> Book<'a> {
             let realized=cash-prior_cash;
             if prior>0.0 { returns.push(pnl/prior); }
             let mut row=json!({"sessionId":session.date.to_string(),"date":session.date.to_string(),
-                "sessionOpen":text(session.open),"sessionClose":text(session.close),"observationTime":text(session.close),
-                "equity":equity,"flat":flat,"source":"replay_session_close","observedBarCount":result.count,"pnl":pnl});
+                "sessionOpen":text(session.open),"sessionClose":text(session.close),"observationTime":text(observed_at),
+                "equity":equity,"flat":flat,"source":if self.plan.observed_timezone.is_some() { "replay_observed_bar_day" }
+                    else { "replay_session_close" },"observedBarCount":result.count,"pnl":pnl});
             if self.plan.overnight {
                 let unrealized=equity-observed_cash;
                 let change=unrealized-prior_unrealized;
@@ -333,7 +352,8 @@ impl<'a> Book<'a> {
         if !same(prior,self.previous) {
             return Err(invalid("session equity does not reconcile with final economic PnL"));
         }
-        let version=if self.plan.overnight {OVERNIGHT_VERSION} else if self.plan.coverage {COVERAGE_VERSION} else {VERSION};
+        let version=if self.plan.observed_timezone.is_some() {OBSERVED_VERSION} else if self.plan.overnight {OVERNIGHT_VERSION}
+            else if self.plan.coverage {COVERAGE_VERSION} else {VERSION};
         let mut contract = json!({"schemaVersion":version,"status":"VERIFIED","sessionCount":rows.len(),"manifestHash":self.plan.digest,
             "window":{"startTime":text(self.plan.start),"endTime":text(self.plan.end)},"initialCash":self.plan.initial_cash,
             "endingEquity":prior,"outsideSessionObservationCount":self.outside_count,
@@ -341,6 +361,10 @@ impl<'a> Book<'a> {
         let has_pauses=self.plan.rows.iter().any(|session|session.intervals.len()>1);
         if has_pauses {
             contract["sessionGridSchemaVersion"] = json!(MATCHING_GRID);
+        }
+        if let Some(timezone) = &self.plan.observed_timezone {
+            contract["observationBasis"] = json!(OBSERVED_BASIS);
+            contract["timezone"] = json!(timezone);
         }
         if self.plan.overnight {
             contract["overnightAllowed"]=json!(true);

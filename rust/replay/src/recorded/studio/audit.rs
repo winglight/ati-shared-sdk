@@ -66,6 +66,7 @@ pub(super) struct Audit {
     pub checked: usize,
     pub not_filled: usize,
     pub geometry_rejected: usize,
+    pub portfolio_cancellations: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
     pub verified_blocks: BTreeMap<&'static str, usize>,
     pub preview_totals: [f64; 3],
@@ -83,6 +84,9 @@ impl Audit {
     ) -> Result<Self> {
         let receipt = input.facts.account.as_ref().ok_or_else(|| invalid("missing account receipt"))?;
         let bars = input.facts.execution.bars;
+        let daily_clock = request["execution"]["dailyExecutionClock"].is_object();
+        let decision_delay = if daily_clock { 0 } else { input.spec.primary_bar_seconds };
+        let final_decision = input.facts.execution.last_bar + decision_delay;
         let capacity = !request["execution"]["entryCapacitySpec"].is_null();
         require(receipt.advance_count == 2 * bars || capacity && receipt.advance_count >= 2 * bars,
             "account observations fail bar coverage")?;
@@ -159,7 +163,8 @@ impl Audit {
                         .ok_or_else(|| invalid("missing account session"))?;
                     if session != day {
                         session = day;
-                        session_balance = cash;
+                        session_balance = prior_observation.and_then(|prior| prior["balance"].as_f64())
+                            .unwrap_or(input.spec.initial_cash);
                     }
                     if let Some(state) = &mut account_state {
                         let session_day = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")?
@@ -202,7 +207,7 @@ impl Audit {
                     advances += 1;
                 }
                 Step::CapacitySources { time, sources: occurrences, observation } => {
-                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let close = utc_clock(time + decision_delay).replace('T', " ");
                     require(capacity && observation["contractHash"] == digest(&config["entryCapacitySpec"])
                         && prior_observation.is_some_and(|row|row["eventTime"] == close), "invalid retained entry capacity context")?;
                     for occurrence in occurrences {
@@ -221,7 +226,7 @@ impl Audit {
                     let proof = proofs
                         .get_mut(key)
                         .ok_or_else(|| invalid("admission has no proof"))?;
-                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let close = utc_clock(time + decision_delay).replace('T', " ");
                     require(
                         active.is_some() == *paired
                             && pending_entry.is_none()
@@ -381,7 +386,7 @@ impl Audit {
                     let proof = proofs
                         .get_mut(key)
                         .ok_or_else(|| invalid("blocked proof missing"))?;
-                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let close = utc_clock(time + decision_delay).replace('T', " ");
                     require(
                         active.is_some_and(|(trade, _)| trade.source.key == *blocker)
                             && proof["disposition"].is_null()
@@ -410,7 +415,7 @@ impl Audit {
                     let key = source.key.as_str();
                     let proof = proofs.get_mut(key).ok_or_else(|| invalid("pending-blocked proof missing"))?;
                     let (blocker, submission) = pending_entry.ok_or_else(|| invalid("blocking order missing"))?;
-                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let close = utc_clock(time + decision_delay).replace('T', " ");
                     require(
                         active.is_none()
                             && blocker != key
@@ -431,7 +436,7 @@ impl Audit {
                     let source = sources.get(&(*time, *occurrence)).ok_or_else(|| invalid("account-blocked source missing"))?;
                     let key = source.key.as_str();
                     let proof = proofs.get_mut(key).ok_or_else(|| invalid("account-blocked proof missing"))?;
-                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let close = utc_clock(time + decision_delay).replace('T', " ");
                     let state = prior_observation.filter(|row| row["eventTime"] == close && row["action"] != "allow")
                         .ok_or_else(|| invalid("account block has no restricted observation"))?;
                     require(active.is_none() && pending_entry.is_none() && proof["disposition"].is_null(), "invalid account block")?;
@@ -452,7 +457,7 @@ impl Audit {
                     let source = sources.get(&(*time, *occurrence)).ok_or_else(|| invalid("session-blocked source missing"))?;
                     let key = source.key.as_str();
                     let proof = proofs.get_mut(key).ok_or_else(|| invalid("session-blocked proof missing"))?;
-                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let close = utc_clock(time + decision_delay).replace('T', " ");
                     require(active.is_none() && pending_entry.is_none() && proof["disposition"].is_null()
                         && prior_observation.is_some_and(|row| row["eventTime"] == close && (capacity || row["action"] == "allow")),
                         "invalid session entry block")?;
@@ -587,7 +592,7 @@ impl Audit {
                             }
                             (utc_clock(*time).replace('T', " "), "REJECTED", submitted_quantity.clone())
                         }
-                        _ => (utc_clock(input.spec.end), "END_OF_WINDOW", json!(0)),
+                        _ => (utc_clock(if daily_clock { final_decision } else { input.spec.end }), "END_OF_WINDOW", json!(0)),
                     };
                     sequence += 1;
                     journal.push(pending(sequence, time, key, state, Some(submission), quantity));
@@ -608,7 +613,7 @@ impl Audit {
                         lot.exit.time == *time && entry.fill.time == lot.fill.time && entry.source.key == key
                             && settled.insert(lot.row["tradeId"].as_str().ok_or_else(|| invalid("missing native settlement identity"))?)
                             && lot.fill.time >= input.spec.start
-                            && *time <= input.facts.execution.last_bar + input.spec.primary_bar_seconds,
+                            && *time <= final_decision,
                         "settlement failed causal identity or chronology",
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
@@ -741,7 +746,7 @@ impl Audit {
         attestation["receiptDigest"] = json!(digest(&attestation));
         let mut causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":status,"scope":"SHARED_HISTORICAL_REPLAY_STREAM",
             "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":inconsistent_admissions,"issueCounts":{},
-            "sourceStreamDigest":source_digest,"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+input.spec.primary_bar_seconds),
+            "sourceStreamDigest":source_digest,"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(final_decision),
             "counts":counts,"accountRuleEvidence":summary});
         if account_passed { causal["accountAuditReceipt"] = attestation; }
         Ok(Self {
@@ -750,6 +755,7 @@ impl Audit {
             checked,
             not_filled,
             geometry_rejected,
+            portfolio_cancellations,
             risk_block_reasons,
             verified_blocks,
             preview_totals,

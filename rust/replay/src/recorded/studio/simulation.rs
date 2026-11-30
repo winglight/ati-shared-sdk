@@ -401,7 +401,8 @@ pub(super) fn build(
     let has_fills = n > 0;
     let totals_match =
         |field: &str, total: f64| (trade[field].as_f64().unwrap_or(f64::NAN) - total).abs() <= 0.01;
-    let admission_complete = audit.geometry_rejected == 0;
+    let closed_without_fill = audit.geometry_rejected + audit.portfolio_cancellations;
+    let admission_complete = closed_without_fill == 0;
     let legacy_checks = json!({"causalAdmissionComplete":admission_complete,"allOrdersClosed":has_fills && admission_complete,"filledQuantitiesMatch":has_fills,
         "perTradeFeesMatch":has_fills,"perTradeNetPnlMatches":has_fills,"aggregateNetPnlMatches":totals_match("totalPnl",data.net_sum),
         "aggregateFeesMatch":totals_match("commission",data.fees)});
@@ -498,6 +499,14 @@ pub(super) fn build(
         display["annualizedReturnUnavailableReason"] = json!(reason);
     }
     let trade_rows: Vec<_> = trades.iter().map(|row| &row.row).collect();
+    let mut report_request = take_fields(request, &["workflowId", "workflowVersion", "symbols", "timeframe", "timeframes",
+        "startTime", "endTime", "execution", "marketDataSnapshotLocator", "marketDataAdjustmentView"]);
+    if request["workerContext"]["__cloudStudyDataPolicy__"] == "OBSERVED_SOURCE_BARS_V1" {
+        report_request["workerContext"] = take_fields(&request["workerContext"],
+            &["__cloudStudyDataPolicy__", "__cloudStudyOperationId__"]);
+        report_request["dataSource"] = take_fields(&request["dataSource"], &["type", "requireCompleteCoverage"]);
+        report_request["marketDataSourceBindings"] = request["marketDataSourceBindings"].clone();
+    }
     let activity = json!({"signalActivity":take_fields(&signal,&["signalCount","avgSignalsPerDay","targetSignalsPerDay","targetSignalsSource","optimizationObjective","primaryObjective"]),
         "orderActivity":decorate(&take_fields(&order,&["orderEvents","avgOrdersPerDay","annualizedOrders","referenceOrdersPerDay","referenceOrdersSource","referenceComparable","referenceCompatibility"]),
            json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
@@ -524,11 +533,11 @@ pub(super) fn build(
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
         "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":minimum_fill,"maxFillQuantity":maximum_fill,
-             "closedPositions":closed_positions,"orderCount":closed_positions + audit.geometry_rejected,
-             "estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled - audit.geometry_rejected,
+             "closedPositions":closed_positions,"orderCount":closed_positions + closed_without_fill,
+             "estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled - closed_without_fill,
              "partialExitCount":n-closed_positions,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
-        "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
+        "accountRuleLedger":audit.account,"request":report_request,
         "tradeList":trade_rows,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
         "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo,"propFirmOptimization":prop_optimization});
     if data.research_session {

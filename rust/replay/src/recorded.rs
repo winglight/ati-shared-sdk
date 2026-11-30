@@ -153,6 +153,8 @@ struct Display {
     window: Vec<Bar>,
     active: VecDeque<usize>,
     closes: BTreeMap<usize, [Option<f64>; 4]>,
+    daily_window: BTreeMap<i64, Box<single_clock::daily_clock::Evidence>>,
+    daily_sampled: BTreeMap<i64, Box<single_clock::daily_clock::Evidence>>,
 }
 
 impl Display {
@@ -166,15 +168,29 @@ impl Display {
             window: Vec::new(),
             active: VecDeque::new(),
             closes: BTreeMap::new(),
+            daily_window: BTreeMap::new(),
+            daily_sampled: BTreeMap::new(),
         }
     }
 
     fn flush_window(&mut self) {
-        self.sampled.extend(sample_indices(self.window.len(), self.window_limit).map(|index| self.window[index]));
+        for index in sample_indices(self.window.len(), self.window_limit) {
+            let bar = self.window[index];
+            if let Some(evidence) = self.daily_window.remove(&bar.start) {
+                self.daily_sampled.insert(bar.start, evidence);
+            }
+            self.sampled.push(bar);
+        }
         self.window.clear();
+        self.daily_window.clear();
     }
 
     fn observe(&mut self, index: usize, bar: Bar, filled: bool) -> Result<()> {
+        self.observe_with_evidence(index, bar, filled, None)
+    }
+
+    fn observe_with_evidence(&mut self, index: usize, bar: Bar, filled: bool,
+                             evidence: Option<Box<single_clock::daily_clock::Evidence>>) -> Result<()> {
         if self.virtual_windows {
             while self.window_ends.front().is_some_and(|end| bar.start > *end) {
                 self.flush_window();
@@ -185,6 +201,9 @@ impl Display {
             }
         }
         self.window.push(bar);
+        if let Some(evidence) = evidence {
+            self.daily_window.insert(bar.start, evidence);
+        }
         if self.virtual_windows {
             return Ok(());
         }

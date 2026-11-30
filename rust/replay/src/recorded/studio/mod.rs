@@ -56,11 +56,11 @@ pub(super) fn observed_data_days(
         equity = mark;
         observed += count;
     }
-    if observed != expected || observed == 0 {
+    if observed != expected {
         return Err(invalid("incomplete Studio data-day equity"));
     }
     let contract = json!({
-        "schemaVersion": metrics::DAY_VERSION, "status": "OBSERVED",
+        "schemaVersion": metrics::DAY_VERSION, "status": if observed == 0 { "EMPTY" } else { "OBSERVED" },
         "observationBasis": metrics::DAY_BASIS, "timezone": metrics::MARKET_ZONE,
         "sessionCount": rows.len(), "observedBarCount": observed,
         "accountingBasis": "OBSERVED_LAST_BAR_MTM_WITH_TERMINAL_SETTLEMENT",

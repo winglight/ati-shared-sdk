@@ -151,6 +151,18 @@ fn fixed_identity(value: &Value) -> Value {
 
 fn exchange_sessions(execution: &Value, symbol: &str) -> Result<Arc<[Session]>> {
     let profile = &execution["noOvernightSessionProfile"];
+    if execution["researchObservedBarPolicy"].is_object() {
+        let policy = &execution["researchObservedBarPolicy"];
+        if profile["schemaVersion"] != "research-observed-bar-days.v1"
+            || profile["source"] != "OBSERVED_PINNED_PRIMARY_BAR_DATES" || profile["policy"] != *policy
+            || execution["noOvernightSessionWindows"].as_array().is_none_or(|rows| {
+                rows.iter().any(|row| row["boundaryBasis"] != "EXPLICIT_STRATEGY_FLAT_CLOCK")
+            })
+        {
+            return Err(invalid("observed_bar_days_source_binding_mismatch"));
+        }
+        return parse_sessions(&execution["noOvernightSessionWindows"], symbol);
+    }
     if profile["schemaVersion"] != "no-overnight-session-calendar.v1"
         || profile["source"] != "studio-market-data.exact-session-coverage"
         || !matches!(profile["session"].as_str(), Some("RTH" | "ETH"))
@@ -197,6 +209,7 @@ impl Policies {
     pub(super) fn compile(execution: &Value, risk: Option<&Value>, fixed_calendar: Option<&FixedCalendar>,
                           symbol: &str, width: i64, admission: bool) -> Result<Option<Self>> {
         let mut parameters = Vec::new();
+        let observed = execution["researchObservedBarPolicy"].is_object();
         let flat = execution["hardLimits"]["overnightAllowed"] == false;
         let research = flat || execution["hardLimits"]["rthOnly"] == true;
         if research {
@@ -230,7 +243,8 @@ impl Policies {
         if let Some((entry, exit, fixed)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false,fixed)); }
         if parameters.is_empty() { return Ok(None); }
         let needs_exchange = parameters.iter().any(|(rule,_,_,_,fixed)|*rule!=RESEARCH_OVERNIGHT && fixed.is_none());
-        if admission && needs_exchange && execution["noOvernightSessionWindows"].is_null() {
+        if admission && (needs_exchange && execution["noOvernightSessionWindows"].is_null()
+            || observed && execution["researchSessionWindows"].is_null()) {
             return Ok(None);
         }
         let exchange = needs_exchange.then(||exchange_sessions(execution,symbol)).transpose()?;
@@ -241,7 +255,7 @@ impl Policies {
             } else if let Some(policy) = &fixed {
                 fixed_calendar.ok_or_else(||invalid("missing frozen fixed risk calendar"))?.sessions(policy)?
             } else {exchange.as_ref().expect("frozen exchange sessions").clone()};
-            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open,width,rule,
+            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open:deadline_open || observed,width,rule,
                 liquidate:rule != RESEARCH_OVERNIGHT || flat,fixed})
         }).collect::<Result<Vec<_>>>()?;
         Ok(Some(Self(policies)))

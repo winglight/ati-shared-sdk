@@ -53,6 +53,10 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) next_open_schedule: Option<super::next_open::Schedule>,
     #[serde(skip)]
+    pub(in crate::recorded) daily_clock_owner: Option<super::daily_clock::Owner>,
+    #[serde(skip)]
+    observed_bar_day_policy_hash: Option<String>,
+    #[serde(skip)]
     fixed_risk_calendar: Option<session::FixedCalendar>,
     #[serde(skip)]
     entry_day_calendars: Option<super::entry_budget::DayCalendars>,
@@ -129,7 +133,8 @@ impl Plan {
         account_configuration: Option<Value>, fixed_risk_calendar: Option<session::FixedCalendar>,
         entry_day_calendars: Option<super::entry_budget::DayCalendars>,
         market_close_clocks: Option<super::market_close::Rules>,
-        cash_session_closes: Option<Vec<i64>>, cash_feature_calendar: Option<Vec<(i64,i64)>>, admission: bool,
+        cash_session_closes: Option<Vec<i64>>, cash_feature_calendar: Option<Vec<(i64,i64)>>,
+        daily_clock_owner: Option<super::daily_clock::Owner>, observed_bar_day_policy_hash: Option<String>, admission: bool,
     ) -> Result<Self> {
         let cash_session = cash_session_closes.map(|closes| {
             let end = DateTime::parse_from_rfc3339(request["endTime"].as_str()
@@ -144,7 +149,7 @@ impl Plan {
             exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
             entry_geometry: false, same_open_reentry: false, entry_capacity: None, cash_session,
-            next_open_schedule: None,
+            next_open_schedule: None, daily_clock_owner, observed_bar_day_policy_hash,
             fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
         }.validate(true, admission)
     }
@@ -175,6 +180,21 @@ impl Plan {
             .transpose()?.flatten();
         let valid_risk_version = |spec: &Value| matches!(spec["schemaVersion"].as_str(),
             Some("strategy-risk-runtime.v3" | "effective-risk-runtime.v3"));
+        let observed = &execution["researchObservedBarPolicy"];
+        if !observed.is_null() {
+            if request["workerContext"]["__cloudStudyDataPolicy__"] != "OBSERVED_SOURCE_BARS_V1"
+                || observed["schemaVersion"] != "research-observed-bar-days.v1"
+                || observed["timezone"].as_str().is_none_or(|zone| zone.parse::<chrono_tz::Tz>().is_err())
+                || self.observed_bar_day_policy_hash.as_ref().is_none_or(|hash| {
+                    hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                }) && !admission
+                || !admission && execution["researchSessionWindows"].as_array().is_none_or(Vec::is_empty)
+            {
+                return Err(invalid("observed_bar_days_prepared_binding_mismatch"));
+            }
+        } else if self.observed_bar_day_policy_hash.is_some() {
+            return Err(invalid("observed_bar_days_prepared_binding_mismatch"));
+        }
         let session_policy = session::Policies::compile(execution, plan.risk_spec.as_ref(), plan.fixed_risk_calendar.as_ref(),
             symbol, width, admission)?;
         let exposure_limits = if execution["hardLimits"].is_null() { HardLimits::default() } else {
@@ -207,6 +227,45 @@ impl Plan {
         let same_open_reentry = if simulation { execution["sameOpenReentry"] == true } else {
             execution["fillModel"]["sameOpenReentry"] == true
         };
+        if let Some(clock) = execution.get("dailyExecutionClock").filter(|clock| !clock.is_null()) {
+            if timeframe != "1d" || request["symbols"] != json!([symbol]) {
+                return Err(invalid("daily_clock_requires_single_daily_instrument"));
+            }
+            if !matches!(fill, FillModel::NextOpen) {
+                return Err(invalid("daily_clock_only_market_next_open_supported"));
+            }
+            if clock["schemaVersion"] != "daily-execution-clock.v1"
+                || clock.as_object().is_none_or(|fields| fields.len() != 3)
+                || clock["ownerRef"].as_str().is_none_or(str::is_empty)
+                || clock["sourceVersionId"].as_str().is_none_or(str::is_empty)
+            {
+                return Err(invalid("daily_clock_owner_receipt_mismatch"));
+            }
+            if let Some(owner) = &self.daily_clock_owner {
+                owner.validate(clock)?;
+            } else if !admission {
+                return Err(invalid("daily_clock_owner_receipt_mismatch"));
+            }
+            if !execution["strategySessionClose"].is_null() {
+                return Err(invalid("daily_clock_unsupported_intraday_session_close_requires_execution_minutes"));
+            }
+            if execution["hardLimits"]["overnightAllowed"] == false || execution["hardLimits"]["rthOnly"] == true {
+                return Err(invalid("daily_clock_unsupported_intraday_session_limits_requires_execution_minutes"));
+            }
+            if let Some(spec) = &self.risk_spec && spec["enabled"] != false {
+                for rule in spec["rules"].as_object().into_iter().flat_map(|groups| groups.values())
+                    .flat_map(|rules| rules.as_array().into_iter().flatten()).filter(|rule| rule["enabled"] != false)
+                {
+                    if let Some(kind @ ("no_overnight_positions" | "market_close_protection" | "max_position_age")) =
+                        rule["type"].as_str().or_else(|| rule["ruleType"].as_str())
+                    {
+                        return Err(invalid(&format!("daily_clock_unsupported_intraday_{kind}_requires_execution_minutes")));
+                    }
+                }
+            }
+        } else if self.daily_clock_owner.is_some() {
+            return Err(invalid("daily_clock_owner_receipt_mismatch"));
+        }
         let cash_session = execution["cashSessionHold"] == "next_cash_close_next_open.v1";
         if cash_session != plan.cash_session.is_some() || cash_session && (!same_open_reentry || width != 60
             || execution["flattenAtEnd"] != false || !execution["strategyNextOpenSchedule"].is_null()
@@ -327,7 +386,7 @@ impl Plan {
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
                 "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
                 "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
-                | "researchSessionWindows" | "researchBarCoveragePolicy" | "researchQuantity"
+                | "researchSessionWindows" | "researchBarCoveragePolicy" | "researchQuantity" | "dailyExecutionClock" | "researchObservedBarPolicy"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -482,6 +541,11 @@ impl<'a> Capture<'a> {
     }
 
     pub(super) fn observe(&mut self, bar: Bar, index: usize, step: Events) -> Result<()> {
+        self.observe_source(bar, bar, index, step, None)
+    }
+
+    pub(super) fn observe_source(&mut self, bar: Bar, chart_bar: Bar, index: usize, step: Events,
+                                 evidence: Option<Box<super::daily_clock::Evidence>>) -> Result<()> {
         if let Some(display) = &mut self.display {
             let chart_entry = match self.plan.execution.fill {
                 FillModel::NextOpen => step.filled,
@@ -491,7 +555,7 @@ impl<'a> Capture<'a> {
                     prior == Some(bar.start)
                 }
             };
-            display.observe(index, bar, chart_entry)?;
+            display.observe_with_evidence(index, chart_bar, chart_entry, evidence)?;
         }
         let (mut buys, mut sells, mut exits) = (0, 0, 0);
         for row in step.events {

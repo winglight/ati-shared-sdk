@@ -24,11 +24,12 @@ from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_exit
 def dt(s):return datetime.fromisoformat(s.replace('Z','+00:00'))
 def text(s):return s.isoformat().replace('+00:00','Z')
 
-def source(first='2025-10-10', half_day=False):
+def source(first='2025-10-10', half_day=False, warmup_days=0):
     days=[]; bars=[]; start=dt(first+'T00:00:00Z')
-    for i in range(6):
+    origin=start-timedelta(days=warmup_days)
+    for i in range(-warmup_days,6):
         label=start+timedelta(days=i); day=label.date().isoformat(); slots=[]
-        if i not in (1,2):
+        if (i < 0 and label.weekday() < 5) or (i >= 0 and i not in (1,2)):
             opened=(label-timedelta(days=1)).replace(hour=17,tzinfo=ZoneInfo('America/Chicago')).astimezone(UTC)
             closed=label.replace(hour=(12 if half_day and i==0 else 16),tzinfo=ZoneInfo('America/Chicago')).astimezone(UTC)
             slots=[dict(openTime=text(opened),closeTime=text(closed))]
@@ -41,9 +42,9 @@ def source(first='2025-10-10', half_day=False):
             bars.append(dict(timestamp=label,open=o,high=max(o,c),low=min(o,c),close=c,volume=float(len(minutes)),is_closed=True,symbol='MNQ',timeframe='1d',dailyClockProof=proof,
                 dailyClockReceipt=dict(proof=proof,binding=binding,ownerHash='a'*64)))
         days.append(dict(tradeDate=day,matchingIntervals=slots))
-    cal=dict(schemaVersion='daily-matching-calendar.v1',instrumentId='future.MNQ',calendarId='synthetic-fixture-only',evidenceRef='test:not-production',startDate=first,endDateExclusive=(start+timedelta(days=6)).date().isoformat(),days=days)
+    cal=dict(schemaVersion='daily-matching-calendar.v1',instrumentId='future.MNQ',calendarId='synthetic-fixture-only',evidenceRef='test:not-production',startDate=origin.date().isoformat(),endDateExclusive=(start+timedelta(days=6)).date().isoformat(),days=days)
     for b in bars:b['dailyClockReceipt']['calendarHash']=digest(cal)
-    owner=dict(schemaVersion='daily-clock-owner.v1',dailyClockOwnerRef='fixture-owner',ownerHash='a'*64,sourceVersionId='fixture-source',instrumentId='future.MNQ',startTime=text(start),endTime=text(start+timedelta(days=6)),calendarHash=digest(cal),calendar=cal,authorizedChain=[dict(startTime=text(start),endTime=text(start+timedelta(days=6)),sourceContract='MNQZ5')],normalizedMinuteManifestHash='b'*64,provenanceLevel='server_pinned_normalized_minutes')
+    owner=dict(schemaVersion='daily-clock-owner.v1',dailyClockOwnerRef='fixture-owner',ownerHash='a'*64,sourceVersionId='fixture-source',instrumentId='future.MNQ',startTime=text(origin),endTime=text(start+timedelta(days=6)),calendarHash=digest(cal),calendar=cal,authorizedChain=[dict(startTime=text(origin),endTime=text(start+timedelta(days=6)),sourceContract='MNQZ5')],normalizedMinuteManifestHash='b'*64,provenanceLevel='server_pinned_normalized_minutes')
     for b in bars:b['dailyClockReceipt']['ownerReceiptHash']=digest(owner)
     manifest=dict(referencePreparationComplete=True,readSemanticsVersion='market-bars-read.v2',dailyClockOwnerReceipt=owner,dailyClockProjectionVersion='daily-clock-projection.v1',sourceIdentityPinned=True,endExclusive=True,adjustmentView='raw',sourceDatasetVersions={'MNQ|1d':'fixture-source'},datasetProfiles={'MNQ|1d':dict(sourceVersionId='fixture-source',instrumentId='future.MNQ')})
     return bars,owner,manifest
@@ -93,6 +94,22 @@ def test_masked_open_and_source_label_unchanged():
     signal=bind_daily_signal({'action':'BUY'},view)
     assert signal['timestamp']==dt('2025-10-10T22:00:00Z').isoformat()
     assert signal['metadata']['expectedNextBarOpenEpoch']==dt('2025-10-12T22:00:00Z').timestamp()
+
+
+def test_simulation_audit_validates_owned_daily_label_and_decision_time():
+    from ati_shared_sdk.common.historical_runtime.audit import HistoricalReplayAudit
+
+    bars, receipt, _ = source()
+    view, _ = DailyReplayClock(receipt).view(bars[0], None)
+    label = bars[0]['timestamp']
+    observer = HistoricalReplayAudit(start=label, end=label + timedelta(days=1), timeframe='1d')
+    signal = bind_daily_signal({'action': 'BUY', 'timestamp': label.isoformat(), 'symbol': 'MNQ'}, view)
+    with pytest.raises(ValueError, match='signal_clock_mismatch'):
+        observer.source_batch(dict(signal, timestamp=view['timestamp'].isoformat()), view, 0)
+    observer = HistoricalReplayAudit(start=label, end=label + timedelta(days=1), timeframe='1d')
+    key = observer.source_batch(signal, view, 0)['_backtestCandidates'][0]['sourceSignalKey']
+    assert observer.entries[key]['timestamp'] == view['end'].isoformat()
+    assert observer.last_clock == label
 
 
 def test_missing_first_minute_cannot_fall_forward():
