@@ -41,6 +41,7 @@ pub(super) struct Position {
     pub(super) side: Side,
     entry_time: i64,
     pub(super) entry_price: f64,
+    source: i64,
     pub(super) account_key: String,
     stop: f64,
     target: f64,
@@ -183,6 +184,8 @@ pub(super) struct Exit {
     #[serde(skip)]
     pub(super) settlement_day: i64,
     pub(super) entry_time: i64,
+    #[serde(skip)]
+    pub(super) entry_source: (i64, usize),
     pub(super) raw_price: f64,
     pub(super) price: f64,
     pub(super) reason: String,
@@ -298,6 +301,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 side,
                 entry_time: time,
                 entry_price: price,
+                source,
                 account_key,
                 stop,
                 target: price + direction * risk * self.exit_plan.reward_risk,
@@ -317,8 +321,9 @@ impl<'a, W: Write> Ledger<'a, W> {
                 initial_stop: Some(stop),
                 regular_hours: account::regular_hours(bar),
             });
-            if let Some(account) = &mut self.account {
-                account.event(Step::Fill { time, day: time.div_euclid(86400), timezone: "UTC".into() });
+            if let Some((account, position)) = self.account.as_mut().zip(self.position.as_ref()) {
+                account.event(Step::Fill { time, day: time.div_euclid(86400), timezone: "UTC".into(),
+                    source_key: position.account_key.clone() });
             }
             json_line(self.out, ("FILL", time, price))?;
             json_line(self.out, ("ORDER_TERMINAL", time, "FILLED", true))?;
@@ -475,6 +480,7 @@ impl<'a, W: Write> Ledger<'a, W> {
             local_day: account::market_close_day(bar),
             settlement_day: account::market_time_day(bar, time),
             entry_time: position.entry_time,
+            entry_source: (position.source, 0),
             raw_price,
             price,
             reason: reason.to_owned(),

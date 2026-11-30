@@ -104,6 +104,7 @@ impl Action {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::recorded) struct State<'a> {
     rules: &'a Rules,
     session: Option<i64>,

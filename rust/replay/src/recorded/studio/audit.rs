@@ -82,15 +82,15 @@ impl Audit {
     ) -> Result<Self> {
         let receipt = input.facts.account.as_ref().ok_or_else(|| invalid("missing account receipt"))?;
         let bars = input.facts.execution.bars;
-        require(
-            receipt.advance_count == 2 * bars,
-            "account observations fail bar coverage",
-        )?;
+        let capacity = !request["execution"]["entryCapacitySpec"].is_null();
+        require(receipt.advance_count == 2 * bars || capacity && receipt.advance_count >= 2 * bars,
+            "account observations fail bar coverage")?;
         let (risk_spec, non_entry, account_config) = match &input.replay {
             ReportReplay::MarketMomentum { .. } => (None, 0, None),
             ReportReplay::SingleClock(report) => (report.risk_spec.as_ref(), report.signals.exits, report.account_configuration.as_ref()),
         };
-        let config = account_config.cloned().unwrap_or_else(|| configuration(input.spec.initial_cash, &request["timeframe"], risk_spec));
+        let mut config = account_config.cloned().unwrap_or_else(|| configuration(input.spec.initial_cash, &request["timeframe"], risk_spec));
+        if capacity { config["entryCapacitySpec"] = request["execution"]["entryCapacitySpec"].clone(); }
         require(config["riskSpecDigest"] == digest(&config["riskSpec"])
             && config["preFoldRiskSpecDigest"] == digest(&config["preFoldRiskSpec"]), "invalid frozen account rule digest")?;
         let rules = Rules::from_effective(&config["riskSpec"], input.spec.initial_cash)?;
@@ -104,7 +104,7 @@ impl Audit {
             require(proofs.insert(source.key.as_str(), json!({"schemaVersion":VERSION,"sourceSignalKey":source.key,
                 "sourceIdentity":identity,"configurationDigest":config_digest,"orderIdentity":null})).is_none(),"duplicate source occurrence")?;
         }
-        let fills: BTreeMap<_, _> = trades.iter().map(|t| (t.fill.time, t)).collect();
+        let fills: BTreeMap<_, _> = trades.iter().map(|t| (t.source.key.as_str(), t)).collect();
         let mut settlements = trades.iter();
         let mut journal = Vec::new();
         let mut risk_block_reasons = BTreeMap::new();
@@ -118,6 +118,9 @@ impl Audit {
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
         let mut active: Option<(&Trade, f64)> = None;
+        let mut portfolio_lots = Vec::<(&Trade<'_>,f64)>::new();
+        let mut portfolio_pending = BTreeMap::<&str,usize>::new();
+        let mut portfolio_cancellations = 0;
         let mut cash = input.spec.initial_cash;
         let mut orders = capture_orders.then(Vec::new);
         let mut last_loss = None;
@@ -168,22 +171,41 @@ impl Audit {
                         require(row["sessionStartBalance"] == session_balance && row["hardBreach"] == false
                             && row["sessionLocked"] == false && row["action"] == "allow", "invalid default account state transition")?;
                     }
-                    require(row["position"] == active.map_or(Value::Null, |(lot, quantity)| lot.position(quantity)), "invalid account exposure observation")?;
+                    if capacity {
+                        let positions: Vec<_> = portfolio_lots.iter().map(|(lot,quantity)|lot.position(*quantity)).collect();
+                        require(row["position"].is_null() && row["positions"] == json!(positions), "invalid retained portfolio exposure")?;
+                    } else {
+                        require(row["position"] == active.map_or(Value::Null, |(lot, quantity)| lot.position(quantity)), "invalid account exposure observation")?;
+                    }
                     if row["phase"] == "post_fill_account_observation" {
-                        let (lot, _) = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
-                        let proof = proofs
-                            .get_mut(lot.source.key.as_str())
-                            .ok_or_else(|| invalid("post-fill advance has no proof"))?;
-                        require(
-                            proof["fillSequence"].as_u64().is_some()
-                                && proof["firstPostFillSequence"].is_null(),
-                            "duplicate or premature post-fill observation",
-                        )?;
-                        proof["firstPostFillSequence"] = json!(sequence);
+                        let keys: Vec<&str> = if capacity {
+                            row["postFillSourceSignalKeys"].as_array().ok_or_else(||invalid("missing portfolio post-fill keys"))?
+                                .iter().map(|key|key.as_str().ok_or_else(||invalid("malformed portfolio post-fill key"))).collect::<Result<_>>()?
+                        } else {
+                            let (lot, _) = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
+                            vec![lot.source.key.as_str()]
+                        };
+                        for key in keys {
+                            let proof = proofs.get_mut(key).ok_or_else(||invalid("post-fill advance has no proof"))?;
+                            require(proof["fillSequence"].as_u64().is_some() && proof["firstPostFillSequence"].is_null(),
+                                "duplicate or premature post-fill observation")?;
+                            proof["firstPostFillSequence"] = json!(sequence);
+                        }
                     }
                     prior_observation = Some(row);
                     journal.push(row.clone());
                     advances += 1;
+                }
+                Step::CapacitySources { time, sources: occurrences, observation } => {
+                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    require(capacity && observation["contractHash"] == digest(&config["entryCapacitySpec"])
+                        && prior_observation.is_some_and(|row|row["eventTime"] == close), "invalid retained entry capacity context")?;
+                    for occurrence in occurrences {
+                        let source = sources.get(&(*time,*occurrence)).ok_or_else(||invalid("missing multilot source"))?;
+                        let proof = proofs.get_mut(source.key.as_str()).ok_or_else(||invalid("missing multilot source proof"))?;
+                        require(proof["entryCapacityObservation"].is_null(), "duplicate entry capacity observation")?;
+                        proof["entryCapacityObservation"] = decorate(observation,json!({"stateSequence":sequence}));
+                    }
                 }
                 Step::Admission { time, occurrence, paired } | Step::RiskBlocked { time, occurrence, paired } => {
                     let allowed = matches!(step, Step::Admission { .. });
@@ -210,7 +232,7 @@ impl Audit {
                             .ok_or_else(|| invalid("missing native risk rejection"))?;
                         let result = &decision["result"];
                         match result["type"].as_str() {
-                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade"
+                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_open_positions" | "max_risk_per_trade"
                                 | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
@@ -327,7 +349,11 @@ impl Audit {
                     }
                     proof["orderIdentity"] = proof["sourceIdentity"].clone();
                     sequence += 1;
-                    pending_entry = Some((key, sequence));
+                    if capacity {
+                        require(portfolio_pending.insert(key,sequence).is_none(),"duplicate submitted portfolio order")?;
+                    } else {
+                        pending_entry = Some((key, sequence));
+                    }
                     journal.push(pending(
                         sequence,
                         utc_clock(*time).replace('T', " "),
@@ -418,14 +444,16 @@ impl Audit {
                     let proof = proofs.get_mut(key).ok_or_else(|| invalid("session-blocked proof missing"))?;
                     let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
                     require(active.is_none() && pending_entry.is_none() && proof["disposition"].is_null()
-                        && prior_observation.is_some_and(|row| row["eventTime"] == close && row["action"] == "allow"),
+                        && prior_observation.is_some_and(|row| row["eventTime"] == close && (capacity || row["action"] == "allow")),
                         "invalid session entry block")?;
                     sequence += 1;
                     let row = event(sequence, "disposition", "shared_entry_policy", close, json!({
                         "sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":reason}));
                     proof["disposition"] = disposition(&row);
                     journal.push(row);
-                    if !matches!(*reason, "session_entry_blocked" | "market_close_entry_blocked") {
+                    if capacity && matches!(*reason,"CAPACITY_FULL" | "DIRECTION_CONFLICT") {
+                        require(proof["entryCapacityObservation"].is_object(), "missing capacity source block observation")?;
+                    } else if !matches!(*reason, "session_entry_blocked" | "market_close_entry_blocked") {
                         missing_account_evidence.push("unsupported_shared_short_circuit");
                     }
                     blocked += 1;
@@ -434,16 +462,16 @@ impl Audit {
                     let key = sources.get(&(*time,*occurrence)).ok_or_else(||invalid("unadmitted source missing"))?.key.as_str();
                     require(undisposed_sources.insert(key),"duplicate unadmitted source")?;
                 }
-                Step::Fill { time, day, timezone } => {
+                Step::Fill { time, day, timezone, source_key } => {
                     let lot = fills
-                        .get(time)
+                        .get(source_key.as_str())
                         .ok_or_else(|| invalid("account fill has no native receipt"))?;
                     let key = lot.source.key.as_str();
-                    let (owner, submission) = pending_entry
-                        .take()
-                        .ok_or_else(|| invalid("fill has no pending entry"))?;
+                    let submission = if capacity { portfolio_pending.remove(key) } else {
+                        pending_entry.take().filter(|(owner,_)|*owner == key).map(|(_,sequence)|sequence)
+                    }.ok_or_else(||invalid("fill has no pending entry"))?;
                     require(
-                        owner == key
+                        lot.fill.time == *time
                             && active.is_none()
                             && lot.fill.time > lot.fill.source
                             && lot.fill.price > 0.0
@@ -463,7 +491,7 @@ impl Audit {
                     }
                     let at = utc_clock(*time);
                     if let Some(orders) = &mut orders {
-                        let order = orders.last_mut().filter(|order| order["sourceSignalKey"]==key)
+                        let order = orders.iter_mut().rev().find(|order| order["sourceSignalKey"]==key)
                             .ok_or_else(||invalid("simulation analysis fill has no captured order"))?;
                         order["historicalExecution"] = json!({"state":"FILLED","quantity":input.spec.quantity,"timestamp":at,"price":lot.fill.price});
                     }
@@ -490,7 +518,26 @@ impl Audit {
                     *fill_counts.entry(*day).or_insert(0) += 1;
                     filled_entries.push(json!({"orderId":key,"sourceSignalKey":key,"filledAt":at,
                         "journalSequence":sequence,"tradingDay":date(*day),"tradingTimezone":timezone}));
-                    active = Some((lot, input.spec.quantity));
+                    if capacity {
+                        portfolio_lots.push((lot,input.spec.quantity));
+                        portfolio_lots.sort_by_key(|(trade,_)|(trade.fill.source,trade.fill.source_occurrence));
+                    } else {
+                        active = Some((lot, input.spec.quantity));
+                    }
+                }
+                Step::CapacityCancelled {time,source_key,reason} => {
+                    let key = proofs.get_key_value(source_key.as_str()).map(|(&key,_)|key)
+                        .ok_or_else(||invalid("missing cancelled portfolio source"))?;
+                    let submission = portfolio_pending.remove(key).ok_or_else(||invalid("terminal portfolio order missing submission"))?;
+                    require(unfilled.insert(key), "duplicate terminal portfolio order")?;
+                    portfolio_cancellations += 1;
+                    if let Some(orders) = &mut orders {
+                        let order = orders.iter_mut().rev().find(|order|order["sourceSignalKey"]==key)
+                            .ok_or_else(||invalid("cancelled portfolio projection missing order"))?;
+                        order["historicalExecution"] = json!({"state":"CANCELLED","reason":reason});
+                    }
+                    sequence += 1;
+                    journal.push(pending(sequence,utc_clock(*time).replace('T'," "),key,"CANCELLED",Some(submission),json!(1.0)));
                 }
                 Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. }
                 | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. } | Step::EntryRejected { .. } => {
@@ -522,9 +569,11 @@ impl Audit {
                     journal.push(pending(sequence, time, key, state, Some(submission), quantity));
                 }
                 Step::Settlement { time } => {
-                    let (entry, open_quantity) = active.ok_or_else(|| invalid("settlement has no active lot"))?;
                     let lot = settlements.next().ok_or_else(|| invalid("settlement has no report trade"))?;
                     let key = lot.source.key.as_str();
+                    let capacity_index = portfolio_lots.iter().position(|(trade,_)|trade.source.key == key);
+                    let (entry, open_quantity) = capacity_index.map(|index|portfolio_lots[index]).or(active)
+                        .ok_or_else(||invalid("settlement has no active lot"))?;
                     if lot.fill.time == *time {
                         settled_at_entry.insert(key);
                         missing_account_evidence.push("missing_first_post_fill_observation");
@@ -557,7 +606,11 @@ impl Audit {
                     journal.push(event(sequence,"settlement","realized_settlement",lot.row["exitTime"].as_str().expect("native exit clock").to_owned(),
                         json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":quantity,"balance":cash,"position":lot.position(quantity)})));
                     let remaining = open_quantity - quantity;
-                    active = (remaining > 0.0).then_some((entry, remaining));
+                    if let Some(index) = capacity_index {
+                        if remaining > 0.0 { portfolio_lots[index].1 = remaining; } else { portfolio_lots.remove(index); }
+                    } else {
+                        active = (remaining > 0.0).then_some((entry, remaining));
+                    }
                 }
             }
         }
@@ -574,6 +627,7 @@ impl Audit {
             sequence <= receipt.final_sequence
                 && active.is_none()
                 && pending_entry.is_none()
+                && portfolio_pending.is_empty() && portfolio_lots.is_empty()
                 && settled.len() == trades.len()
                 && checked == filled_entries.len() + not_filled
                 && blocked + checked + risk_blocked + undisposed_sources.len() == sources.len() + paired_orders.len() + paired_rejections
@@ -634,7 +688,7 @@ impl Audit {
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
         let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked+risk_blocked,"orderEvents":checked,"tradeEvents":trades.len(),
             "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked-paired_orders.len()-paired_rejections+undisposed_sources.len(),
-            "notFilled":not_filled-geometry_rejected,"rejectedOrders":0});
+            "notFilled":not_filled-geometry_rejected-portfolio_cancellations,"rejectedOrders":0});
         inconsistent_admissions.extend(std::iter::repeat_n("short_circuited_source_filled".to_owned(), paired_fills));
         missing_account_evidence.extend(std::iter::repeat_n("missing_native_source_disposition", undisposed_sources.len()));
         let account_passed = missing_account_evidence.is_empty() && inconsistent_admissions.is_empty();

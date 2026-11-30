@@ -89,6 +89,13 @@ pub(super) struct PositionObservation<'a> {
     pub(super) source_key: &'a str,
 }
 
+impl<'a> From<PositionObservation<'a>> for Held<'a> {
+    fn from(lot: PositionObservation<'a>) -> Self {
+        Self { entry_price:lot.entry_price,point_value:lot.point_value,quantity:lot.quantity,
+            side:lot.side.position(),source_signal_key:lot.source_key }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Advance<'a> {
@@ -105,6 +112,10 @@ struct Advance<'a> {
     new_session_lock: bool,
     phase: &'static str,
     position: Option<Held<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    positions: Option<Vec<Held<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_fill_source_signal_keys: Option<&'a [&'a str]>,
     sequence: usize,
     session_date: &'a str,
     session_locked: bool,
@@ -117,7 +128,7 @@ struct Advance<'a> {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(super) enum Step {
     Advance { row: serde_json::Value },
-    Fill { time: i64, day: i64, timezone: String },
+    Fill { time: i64, day: i64, timezone: String, source_key: String },
     Settlement { time: i64 },
     Admission { time: i64, occurrence: usize, paired: bool },
     RiskBlocked { time: i64, occurrence: usize, paired: bool },
@@ -125,6 +136,8 @@ pub(super) enum Step {
     PendingBlocked { time: i64, occurrence: usize },
     AccountBlocked { time: i64, occurrence: usize },
     PolicyBlocked { time: i64, occurrence: usize, reason: &'static str },
+    CapacitySources { time: i64, sources: Vec<usize>, observation: serde_json::Value },
+    CapacityCancelled { time: i64, source_key: String, reason: &'static str },
     EntryRejected { time: i64 },
     Unadmitted { time: i64, occurrence: usize },
     AccountCancelled { time: i64 },
@@ -198,11 +211,11 @@ impl Account {
             Step::Fill { .. } | Step::AccountBlocked { .. } => 2,
             Step::Admission { paired, .. } => if paired { 1 } else { 3 },
             Step::RiskBlocked { paired, .. } => usize::from(!paired),
-            Step::Unadmitted { .. } => 0,
+            Step::Unadmitted { .. } | Step::CapacitySources { .. } => 0,
             Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
             | Step::EntryExpired { .. } | Step::EntryEndOfWindow
             | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. }
-            | Step::PolicyBlocked { .. } | Step::EntryRejected { .. } => 1,
+            | Step::PolicyBlocked { .. } | Step::EntryRejected { .. } | Step::CapacityCancelled { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));
@@ -218,6 +231,19 @@ impl Account {
         referenced: bool,
         limits: Option<(&State<'_>, &Observation)>,
     ) -> Result<()> {
+        self.observe_exposure(clock,position,None,&[],balance,equity,first_post_fill,referenced,limits)
+    }
+
+    pub(super) fn observe_positions(&mut self, clock: &Clock, positions: &[PositionObservation<'_>], post_fill: &[&str],
+                                    balance: f64, equity: f64, referenced: bool,
+                                    limits: Option<(&State<'_>, &Observation)>) -> Result<()> {
+        self.observe_exposure(clock,None,Some(positions),post_fill,balance,equity,!post_fill.is_empty(),referenced,limits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_exposure(&mut self, clock: &Clock, position: Option<PositionObservation<'_>>,
+                        portfolio: Option<&[PositionObservation<'_>]>, post_fill: &[&str], balance: f64, equity: f64,
+                        first_post_fill: bool, referenced: bool, limits: Option<(&State<'_>, &Observation)>) -> Result<()> {
         let new_session = self.day != Some(clock.day);
         if new_session {
             self.day = Some(clock.day);
@@ -247,13 +273,9 @@ impl Account {
             } else {
                 "bar_account_observation"
             },
-            position: position.zip(source).map(|(lot, key)| Held {
-                entry_price: lot.entry_price,
-                point_value: lot.point_value,
-                quantity: lot.quantity,
-                side: lot.side.position(),
-                source_signal_key: key,
-            }),
+            position: position.map(Held::from),
+            positions: portfolio.map(|positions|positions.iter().copied().map(Held::from).collect()),
+            post_fill_source_signal_keys: portfolio.map(|_|post_fill),
             sequence: self.sequence,
             session_date: &self.day_label,
             session_locked: limits.is_some_and(|(limits, _)| limits.session_locked()),
@@ -282,6 +304,15 @@ impl Account {
         if self.count != 2 * expected {
             return Err(invalid("incomplete recorded account observations"));
         }
+        self.receipt()
+    }
+
+    pub(super) fn finish_portfolio(self, expected: usize) -> Result<AccountReceipt> {
+        if self.count < 2 * expected { return Err(invalid("incomplete recorded portfolio account observations")); }
+        self.receipt()
+    }
+
+    fn receipt(self) -> Result<AccountReceipt> {
         Ok(AccountReceipt {
             advance_count: self.count,
             advance_digest: format!("{:x}", self.digest.finalize()),

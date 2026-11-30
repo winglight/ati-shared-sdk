@@ -43,6 +43,8 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) same_open_reentry: bool,
     #[serde(skip)]
+    pub(super) entry_capacity: Option<super::lifecycle::capacity::CapacitySpec>,
+    #[serde(skip)]
     pub(super) cash_session: Option<super::cash_session::Schedule>,
     #[serde(skip)]
     pub(super) next_open_schedule: Option<super::next_open::Schedule>,
@@ -133,7 +135,7 @@ impl Plan {
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
             account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
-            entry_geometry: false, same_open_reentry: false, cash_session,
+            entry_geometry: false, same_open_reentry: false, entry_capacity: None, cash_session,
             next_open_schedule: None,
             fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
         }.validate(true, admission)
@@ -286,7 +288,7 @@ impl Plan {
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
                 "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
-                "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold"
+                "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -332,6 +334,7 @@ impl Plan {
         }
         // Simulation's implicit workflow exit engine has no task-local holding rule.
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
+        let entry_capacity = super::lifecycle::capacity::CapacitySpec::compile(&execution["entryCapacitySpec"],quantity)?;
         self.width = width;
         self.account_rules = account_rules;
         self.exposure_limits = exposure_limits;
@@ -339,6 +342,7 @@ impl Plan {
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
         self.same_open_reentry = same_open_reentry;
+        self.entry_capacity = entry_capacity;
         self.next_open_schedule = next_open_schedule;
         self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
@@ -557,6 +561,8 @@ impl Trace {
                 json!({"barIndex":row[2],"action":row[3],"symbol":row[4]})
             }
             "OPPORTUNITY" => json!({"positionOpen":row[2],"pendingEntry":row[3],"pendingExit":row[4],"accountAllowed":row[5]}),
+            "EXECUTION_GATE" if row.as_array().is_some_and(|parts|parts.len()==5) =>
+                json!({"contract":"entry_capacity.v1","reason":row[2],"occupiedEntries":row[3]}),
             "EXECUTION_GATE" => json!({"contract":"flat_no_pending.v1", "positionQuantity":row[2],
                 "pendingEntry":row[3],"pendingExit":row[4]}),
             "NEXT_OPEN_SCHEDULE" => row[2].clone(),

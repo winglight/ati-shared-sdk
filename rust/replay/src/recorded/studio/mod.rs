@@ -252,24 +252,24 @@ fn trades<'a>(
         .execution
         .entries
         .iter()
-        .map(|entry| (entry.time, entry))
+        .map(|entry| ((entry.source, entry.source_occurrence), entry))
         .collect();
     if entries.len() != input.facts.execution.entries.len() {
         return Err(invalid("Studio entry fills must have unique identities"));
     }
     let mut remaining: BTreeMap<_, _> = entries.keys().map(|&time| (time, input.spec.quantity)).collect();
     let trades = input.facts.execution.exits.iter().enumerate().map(|(index, exit)| {
-        let fill = entries.get(&exit.entry_time).ok_or_else(|| invalid("missing report fill"))?;
+        let fill = entries.get(&exit.entry_source).ok_or_else(|| invalid("missing report fill"))?;
         let native_entry_protection = exit.time == fill.time
             && exit.raw_price == fill.price
             && matches!(&input.replay, ReportReplay::SingleClock(_))
             && matches!(exit.reason.as_str(), "required_reference_take_profit_missing" | "invalid_reference_take_profit"
                 | "required_reference_stop_missing" | "invalid_reference_stop" | "reference_stop_crossed");
-        if exit.time < fill.time || (exit.time == fill.time && !native_entry_protection) {
+        if exit.entry_time != fill.time || exit.time < fill.time || (exit.time == fill.time && !native_entry_protection) {
             return Err(invalid("invalid report settlement time"));
         }
         let source = sources.get(&(fill.source, fill.source_occurrence)).ok_or_else(|| invalid("missing report source"))?;
-        let open_quantity = remaining.get_mut(&exit.entry_time).expect("quantity for saved entry fill");
+        let open_quantity = remaining.get_mut(&exit.entry_source).expect("quantity for saved entry fill");
         if let ReportReplay::SingleClock(report) = &input.replay {
             let row = report.trades.get(index).ok_or_else(|| invalid("missing native trade detail"))?;
             let settled = row["quantity"].as_f64().filter(|quantity| *quantity > 0.0 && *quantity <= *open_quantity)

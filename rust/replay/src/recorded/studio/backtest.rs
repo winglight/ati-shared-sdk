@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END, HORIZONS, PREPARED_SOURCE, sample_indices};
 use super::utc_z;
@@ -180,13 +180,12 @@ pub(super) fn build(
         "orderRunnerExitProtection":{"planned":0,"filled":0,"fallbackUsed":0,"avgAttempts":0.0,"avgRealizedSlippageTicks":0.0}});
 
     let mut markers = Vec::with_capacity(count * 2);
-    let mut last_entry = None;
+    let mut marked_entries = BTreeSet::new();
     for trade in trades {
         let buy = trade.fill.side.action() == "BUY";
-        if last_entry != Some(trade.fill.time) {
+        if marked_entries.insert((trade.fill.source,trade.fill.source_occurrence)) {
             markers.push(json!({"time":utc_clock(trade.fill.time),"position":if buy{"belowBar"}else{"aboveBar"},"color":if buy{"#16a34a"}else{"#dc2626"},
                 "shape":if buy{"arrowUp"}else{"arrowDown"},"text":format!("{} entry",trade.fill.side.position()),"price":trade.fill.price}));
-            last_entry = Some(trade.fill.time);
         }
         markers.push(json!({"time":utc_clock(trade.exit.time),"position":if buy{"aboveBar"}else{"belowBar"},"color":"#2563eb",
             "shape":if buy{"arrowDown"}else{"arrowUp"},"text":format!("exit {:.2}",trade.exit.net),"price":trade.exit.price,"tradeId":trade.row["tradeId"]}));
@@ -207,6 +206,9 @@ pub(super) fn build(
             markers.sort_by_cached_key(|marker| marker["time"].as_str().unwrap_or_default().to_owned());
             execution["entryRejections"] = json!(rejection_counts);
         }
+    }
+    if !request["execution"]["entryCapacitySpec"].is_null() {
+        markers.sort_by_cached_key(|marker| marker["time"].as_str().unwrap_or_default().to_owned());
     }
     let (mut equity, mut drawdown) = (Vec::new(), Vec::new());
     let points = input.display.as_ref().map_or(5000, |display| display.points);

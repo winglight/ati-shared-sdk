@@ -1,4 +1,7 @@
-//! Single-lot lifecycle for Studio market orders.
+//! Studio historical market order and position lifecycle.
+
+#[path = "capacity.rs"]
+pub(in crate::recorded) mod capacity;
 
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, VecDeque}, io::Write};
 
@@ -383,6 +386,7 @@ pub(in crate::recorded) fn cooldown_remaining(last_loss: Option<i64>, now: i64, 
 }
 
 enum Risk {
+    OpenPositions { rule:String,maximum:u64 },
     MarketClose { rule: String, position: bool },
     Daily { rule: String, maximum: u32 },
     Notional { rule: String, maximum: f64 },
@@ -621,9 +625,7 @@ impl Risk {
             }
             let compiled = match (field(rule, "ruleType")?, field(rule, "subjectScope")?) {
                 ("max_open_positions", "position_group") if keys(params, &["maxOpenPositions"]) => {
-                    // The ledger owns one lot and one pending entry.
-                    positive_integer(params, "maxOpenPositions")?;
-                    continue;
+                    Self::OpenPositions { rule:id, maximum:positive_integer(params,"maxOpenPositions")? }
                 }
                 ("daily_trade_limit", "strategy_portfolio") if keys(params, &["maxTradesPerDay"]) => {
                     let maximum = positive_integer(params, "maxTradesPerDay")?;
@@ -687,6 +689,16 @@ pub(super) struct Events {
     pub(super) sources: Vec<(usize, Source)>,
 }
 
+impl Events {
+    fn record_source(&mut self, occurrence: usize, source: Source) {
+        if let Some((_,previous)) = self.sources.iter_mut().find(|(_,observed)|observed.key == source.key) {
+            *previous = source;
+        } else {
+            self.sources.push((occurrence,source));
+        }
+    }
+}
+
 pub(super) struct OpenBar {
     events: Events,
     filled: bool,
@@ -744,6 +756,7 @@ impl NextOpen {
     }
 }
 
+#[derive(Clone)]
 struct SourceSignal<'a> {
     row: Value,
     key: String,
@@ -924,6 +937,11 @@ pub(in crate::recorded) struct Ledger<'a> {
     next_open_schedule: Option<&'a Schedule>,
     same_open_reentry: bool,
     cash_session_rule: bool,
+    capacity: Option<capacity::CapacityBook>,
+    multilot: bool,
+    existing_quantity: f64,
+    existing_cost: f64,
+    reservations: usize,
     cash_session: Option<&'a super::cash_session::Schedule>,
     entry_budget: super::entry_budget::Ledger<'a>,
     market_close: Option<&'a super::market_close::Rules>,
@@ -1163,6 +1181,9 @@ impl<'a> Ledger<'a> {
             first_market_close: None,
             same_open_reentry: false,
             cash_session_rule,
+            capacity: None,
+            multilot: false,
+            existing_quantity:0.0,existing_cost:0.0,reservations:0,
             cash_session: None,
             atr,
             atr_period,
@@ -1212,6 +1233,13 @@ impl<'a> Ledger<'a> {
         self.entry_geometry = plan.entry_geometry;
         self.same_open_reentry = plan.same_open_reentry;
         self.cash_session = plan.cash_session.as_ref();
+        if let Some(spec) = &plan.entry_capacity {
+            if self.cash_session.is_some() {
+                return Err(invalid("cash session hold requires the same-open single-lot owner"));
+            }
+            self.multilot = true;
+            self.capacity = Some(capacity::CapacityBook::new(spec.clone()));
+        }
         if self.cash_session_rule != self.cash_session.is_some() {
             return Err(invalid("cash session hold requires matching execution and exit spec"));
         }
@@ -1274,10 +1302,12 @@ impl<'a> Ledger<'a> {
                 Risk::MarketClose { rule, position } => (rule, self.market_close
                     .and_then(|rules|rules.get(rule)).and_then(|policy|policy.disposition(bar.start,
                         if *position {"position"} else {"preEntry"})).unwrap_or(true)),
-                Risk::Daily { rule, maximum } => (rule, self.counts.get(&day).copied().unwrap_or(0) >= *maximum),
+                Risk::Daily { rule, maximum } => (rule, self.counts.get(&day).copied().unwrap_or(0) as usize + self.reservations >= *maximum as usize),
+                Risk::OpenPositions {rule,maximum} => (rule,self.existing_quantity != 0.0 && *maximum <= 1),
                 Risk::Notional { rule, maximum } => (rule, price.abs() * self.terms.quantity > *maximum),
                 Risk::PerTrade { rule, limit } => (rule, self.trade_risk(*limit, signal, price).blocked()),
-                Risk::OrderQuantity {rule,maximum} | Risk::SymbolPosition {rule,maximum} => (rule,self.terms.quantity>*maximum),
+                Risk::OrderQuantity {rule,maximum} => (rule,self.terms.quantity>*maximum),
+                Risk::SymbolPosition {rule,maximum} => (rule,self.existing_quantity.abs()+self.terms.quantity>*maximum),
                 Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
                 Risk::LossCooldown {rule,seconds} => (rule, cooldown_remaining(self.last_realized_loss,bar.start,*seconds)>0.0),
                 Risk::Predicate {rule,predicate} => (rule, !predicate.evaluate(&self.entry_risk_context(signal)).allowed),
@@ -1330,7 +1360,7 @@ impl<'a> Ledger<'a> {
                     continue;
                 }
                 let blocked = rejected_by == Some(id);
-                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate"
+                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate" | "max_open_positions"
                     | "cooldown_after_realized_loss" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade"
                     | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing") {
                     return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
@@ -1357,12 +1387,17 @@ impl<'a> Ledger<'a> {
                         let fills = self.counts.get(&day).copied().unwrap_or(0);
                         let maximum = positive_number(params, "maxTradesPerDay")?;
                         if blocked {
-                            result["reason"] = json!(format!("filled entry count {fills} reached max {maximum}"));
+                            if f64::from(fills) >= maximum {
+                                result["reason"] = json!(format!("filled entry count {fills} reached max {maximum}"));
+                            } else {
+                                let reserved = self.reservations;
+                                result["reason"] = json!(format!("entry capacity reserved: {fills} filled + {reserved} pending, max {maximum}"));
+                            }
                         }
                         ("daily trade limit passed", json!({
                             "currentTradesForDay": fills,
                             "maxTradesPerDay": maximum,
-                            "day": super::super::account::date(day), "reservedEntrySlots": 0,
+                            "day": super::super::account::date(day), "reservedEntrySlots": self.reservations,
                             "countBasis": "CONFIRMED_ENTRY_FILLS",
                         }))
                     }
@@ -1428,16 +1463,22 @@ impl<'a> Ledger<'a> {
                     "max_symbol_position" => {
                         let maximum=positive_number(params,"maxSymbolPosition")?;
                         let quantity=self.terms.quantity;
+                        let current = self.existing_quantity.abs();
+                        let proposed = current + quantity;
                         if blocked {
-                            result["reason"]=json!(format!("symbol position {} exceeds max {}",risk_amount(quantity),risk_amount(maximum)));
+                            result["reason"]=json!(format!("symbol position {} exceeds max {}",risk_amount(proposed),risk_amount(maximum)));
                         }
-                        ("max symbol position passed",json!({"currentPosition":0.0,"quantity":quantity,
-                            "proposedPosition":quantity,"maxSymbolPosition":maximum}))
+                        ("max symbol position passed",json!({"currentPosition":current,"quantity":quantity,
+                            "proposedPosition":proposed,"maxSymbolPosition":maximum}))
                     }
-                    "max_open_positions" => ("max open positions passed", json!({
-                        "currentOpenPositions":0,"proposedOpenPositions":1,"maxOpenPositions":positive_number(params, "maxOpenPositions")?,
-                        "currentSymbolPosition":0.0,"isReducingExistingPosition":false,
-                    })),
+                    "max_open_positions" => {
+                        let maximum = positive_number(params,"maxOpenPositions")?;
+                        if blocked { result["reason"] = json!(format!("open positions 1 reached or exceeds max {maximum}")); }
+                        ("max open positions passed",json!({
+                            "currentOpenPositions":usize::from(self.existing_quantity != 0.0),"proposedOpenPositions":1,
+                            "maxOpenPositions":maximum,"currentSymbolPosition":self.existing_quantity,"isReducingExistingPosition":false,
+                        }))
+                    },
                     _ => return Err(invalid(format!("unsupported Studio account risk evidence rule {kind}"))),
                 };
                 if !blocked {
@@ -1445,7 +1486,10 @@ impl<'a> Ledger<'a> {
                 }
                 result["metrics"] = metrics;
                 if kind == "daily_trade_limit" {
-                    result["reasonCode"] = json!(if blocked { "DAILY_ENTRY_FILL_LIMIT" } else { "DAILY_ENTRY_FILL_ALLOWED" });
+                    result["reasonCode"] = json!(if !blocked {"DAILY_ENTRY_FILL_ALLOWED"}
+                        else if result["metrics"]["currentTradesForDay"].as_f64().unwrap_or_default() >= positive_number(params,"maxTradesPerDay")? {
+                            "DAILY_ENTRY_FILL_LIMIT"
+                        } else {"DAILY_ENTRY_CAPACITY_RESERVED"});
                 }
                 decisions.push(json!({
                     "ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result,
@@ -1469,7 +1513,9 @@ impl<'a> Ledger<'a> {
         let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
         let reference = self.exit.stop.as_ref().and_then(|(_, stop)| stop.reference(&order.references, side));
         let exposure_rejection = self.exposure_limits.measures_exposure().then(|| self.exposure_limits.exposure_rejection(
-            self.cash, 0.0, self.terms.quantity * price * self.terms.point_value,
+            self.cash + (self.existing_quantity * price - self.existing_cost) * self.terms.point_value,
+            self.existing_quantity.abs() * price * self.terms.point_value,
+            self.terms.quantity * price * self.terms.point_value,
         )).flatten();
         let reference_rule = match self.exit.target.as_ref() {
             Some((id, ProfitTarget::Reference(name))) => Some((id.clone(), reference_target(&order, name, self.terms.tick_size))),
@@ -1539,7 +1585,8 @@ impl<'a> Ledger<'a> {
         let (day, timezone) = self.entry_budget.fill_day(time)?;
         *self.counts.entry(day).or_default() += 1;
         if let Some(account) = &mut self.account {
-            account.event(Step::Fill { time, day, timezone: timezone.to_owned() });
+            account.event(Step::Fill { time, day, timezone: timezone.to_owned(),
+                source_key: self.lot.as_ref().expect("applied entry owns a lot").order.source_key.clone() });
         }
         if let Some((reason, rule)) = entry_protection {
             self.settle(result, bar, time, price, reason, Some(&rule), None)?;
@@ -1595,14 +1642,25 @@ impl<'a> Ledger<'a> {
         if bar.start < self.score_start {
             return Ok(OpenBar { events: result, filled: false });
         }
+        let filled = if let Some(mut book) = self.capacity.take() {
+            let filled = self.open_capacity_orders(&mut book,&mut result,bar,previous_atr)?;
+            self.capacity = Some(book);
+            filled
+        } else {
+            self.advance_open_orders(&mut result,bar,previous_atr)?
+        };
+        Ok(OpenBar { events: result, filled })
+    }
+
+    fn advance_open_orders(&mut self, result: &mut Events, bar: Bar, previous_atr: Option<f64>) -> Result<bool> {
         if let Some((true, time, price, rule, trigger)) = self.session_liquidation(bar)? {
             if let Some(lot) = &mut self.lot { lot.observe_excursion(price); }
-            self.settle_session(&mut result, bar, time, price, rule, trigger)?;
+            self.settle_session(result, bar, time, price, rule, trigger)?;
         }
         if self.pending_exit.is_none() && let Some(lot) = &mut self.lot
             && self.cash_session.and_then(|session|session.deadline(lot.entry)).is_some_and(|deadline|bar.start >= deadline) {
             lot.observe_excursion(bar.open);
-            self.settle(&mut result,bar,bar.start,bar.open,"next_cash_session_close",None,None)?;
+            self.settle(result,bar,bar.start,bar.open,"next_cash_session_close",None,None)?;
         }
         let mut completed_exit = None;
         if let Some(exit) = self.pending_exit.take() {
@@ -1612,7 +1670,7 @@ impl<'a> Ledger<'a> {
                 if exit.next_open.is_some_and(|next| next.exact && bar.start as f64 > next.epoch) {
                     return Err(invalid("exact_next_bar_open_exit_unavailable"));
                 }
-                self.settle_quantity(&mut result, bar, bar.start, bar.open, exit.reason, exit.rule.as_deref(), None, Some(exit.quantity))?;
+                self.settle_quantity(result, bar, bar.start, bar.open, exit.reason, exit.rule.as_deref(), None, Some(exit.quantity))?;
                 if self.lot.is_none() { completed_exit = Some(exit.source_index); }
             }
         }
@@ -1621,7 +1679,7 @@ impl<'a> Ledger<'a> {
             if let Some(required) = order.required_exit
                 && self.pending_exit.as_ref().is_some_and(|exit|exit.source_index == required) {
                 self.pending_entry = Some(order);
-                return Ok(OpenBar { events: result, filled: false });
+                return Ok(false);
             }
             let pair_failed = order.required_exit.is_some() && order.required_exit != completed_exit;
             if pair_failed || self.session_policy.is_some_and(|policy| !policy.permits_pending_entry(order.source_time, bar.start))
@@ -1640,7 +1698,7 @@ impl<'a> Ledger<'a> {
             } else if let Some(reason) = self.pending_risk.iter().find_map(|rule| rule.cancellation(&order, bar, self.scored_bars)) {
                 result.events.push(json!(["ORDER_TERMINAL", bar.start, "CANCELLED", false, reason, order.id, order.source_key]));
                 if let Some(account) = &mut self.account { account.event(Step::AccountCancelled { time: bar.start }); }
-            } else if let Some(reason) = self.entry_budget.opening_block(order.next_open, bar.start)? {
+            } else if let Some(reason) = self.entry_budget.opening_block(order.next_open,bar.start,self.reservations)? {
                 result.events.push(json!(["ORDER_TERMINAL", bar.start, "REJECTED", false, reason, order.id, order.source_key]));
                 if let Some(account) = &mut self.account { account.event(Step::EntryRejected { time: bar.start }); }
             } else if let Some((reason, geometry)) = self.geometry_rejection(&order, bar.open) {
@@ -1650,10 +1708,10 @@ impl<'a> Ledger<'a> {
                 result.events.push(json!(["ORDER_TERMINAL", bar.start, "CANCELLED", false, "strategy_entry_price_outside_reference", order.id, order.source_key]));
                 if let Some(account) = &mut self.account { account.event(Step::AccountCancelled { time: bar.start }); }
             } else {
-                filled_on_open = self.fill(&mut result, order, bar, previous_atr)?;
+                filled_on_open = self.fill(result, order, bar, previous_atr)?;
             }
         }
-        Ok(OpenBar { events: result, filled: filled_on_open })
+        Ok(filled_on_open)
     }
 
     pub(super) fn gate_blocked(&self) -> bool {
@@ -1759,10 +1817,15 @@ impl<'a> Ledger<'a> {
         let mut sources = Vec::with_capacity(signals.len());
         for signal in signals {
             sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json,
-                self.next_open_schedule.is_some() || self.same_open_reentry)?);
+                self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some())?);
         }
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
+        }
+        if let Some(mut book) = self.capacity.take() {
+            self.close_capacity_orders(&mut book,&mut result,bar,sources,last)?;
+            self.capacity = Some(book);
+            return Ok(result);
         }
         let was_flat = self.lot.is_none();
         let has_entry = sources.iter().any(|source| source.entry_side().is_some());
@@ -1793,25 +1856,245 @@ impl<'a> Ledger<'a> {
                 });
             }
         }
+        self.advance_position_at_close(&mut result, bar, &sources, protection, at_close)?;
+        let reentry = self.same_open_reentry && self.lot.is_some()
+            && self.pending_exit.as_ref().is_some_and(|exit| exit.source_index == self.scored_bars);
+        if was_flat || reentry {
+            let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
+            for (occurrence, (entry, side)) in entries.enumerate() {
+                self.advance_entry_candidate(&mut result,bar,entry,side,occurrence,at_close,was_flat,reentry)?;
+            }
+        }
+        if let Some(clock) = &clock {
+            let filled_at_close = at_close && result.filled && self.lot.is_some();
+            let risk_bar = if filled_at_close { Bar { open: bar.close, high: bar.close, low: bar.close, ..bar } } else { bar };
+            let equity = self.lot.as_ref().map_or(self.cash, |lot| {
+                lot.mark(self.cash, lot.adverse_price(risk_bar), self.terms.point_value)
+            });
+            self.account_phase(&mut result, clock, bar, risk_bar, equity, true, filled_at_close, false)?;
+        }
+        if last && self.pending_exit.as_ref().and_then(|exit| exit.next_open).is_some_and(|next| next.exact) {
+            return Err(invalid("exact_next_bar_open_exit_unavailable"));
+        }
+        if last && self.lot.is_some() && self.cash_session.is_none() {
+            if let Some((policy, lot)) = self.session_policy.zip(self.lot.as_ref()) {
+                policy.assert_complete(lot.entry, self.requested_end.unwrap_or(bar.end))?;
+            }
+            self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
+        }
+        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
+        let day = self.days.entry(market_day(bar)).or_default();
+        day.0 += 1;
+        day.1 = equity;
+        if let Some(execution) = &mut self.execution {
+            execution.observe(bar, equity, None, None);
+        }
+        self.scored_bars += 1;
+        if last {
+            if let Some(account) = &mut self.account
+                && self.pending_entry.take().is_some()
+            {
+                // The simulation host finalizes an observed order with no following bar.
+                account.event(Step::EntryEndOfWindow);
+            }
+            result.days = Some(observed_data_days(&self.days, self.terms.initial_cash, self.scored_bars)?);
+            result.observations = self.account.take().map(|account| account.finish(self.scored_bars)).transpose()?;
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_entry_candidate(&mut self, result: &mut Events, bar: Bar, mut entry: SourceSignal<'_>, side: Side,
+                               occurrence: usize, at_close: bool, was_flat: bool, reentry: bool) -> Result<()> {
+        if let Some(session) = self.cash_session {
+            if !session.admits(bar.end) {
+                if was_flat && let Some(account) = &mut self.account {
+                    result.sources.push((occurrence,Source {key:entry.key,signal:entry.row,index:self.scored_bars,
+                        order_id:String::new(),risk_decisions:Vec::new()}));
+                    account.event(Step::Unadmitted {time:bar.start,occurrence});
+                }
+                return Ok(());
+            }
+            entry.row["metadata"]["nextBarOpenContract"] = json!("exact_next_open.v1");
+            entry.row["metadata"]["expectedNextBarOpenEpoch"] = json!(bar.end as f64);
+            entry.next_open = Some(NextOpen {epoch:bar.end as f64,exact:true});
+            if let Some(run_id) = self.run_id {
+                entry.key = rehashed_signal(run_id, &entry.row, &mut self.identity_json)?;
+            }
+        }
+        if let Some(schedule) = self.next_open_schedule
+            && let Some(mut binding) = entry.bind_schedule(schedule,self.run_id,bar.start,&mut self.identity_json)? {
+            binding["intent"] = json!("ENTRY");
+            result.events.push(json!(["NEXT_OPEN_SCHEDULE",bar.end,binding,entry.key]));
+        }
+        let paired = self.pending_exit.as_ref().filter(|exit|reentry && (exit.next_open == entry.next_open
+            || exit.reason == "next_cash_session_close" && exit.next_open.zip(entry.next_open)
+                .is_some_and(|(close, open)|open.exact && close.epoch == open.epoch))
+            && self.lot.as_ref().is_some_and(|lot|lot.quantity == exit.quantity && lot.order.symbol == entry.symbol))
+            .map(|exit|exit.source_index);
+        let account_allowed = self.account_limits.as_ref().is_none_or(|limits| limits.action().is_none());
+        result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), self.pending_entry.is_some(),
+            self.pending_exit.is_some(), account_allowed, entry.key]));
+        let capacity = self.entry_budget.admission(entry.next_open,at_close.then_some(bar.end),self.reservations+usize::from(self.pending_entry.is_some()))?;
+        if let Some(limit) = capacity.day {
+            result.events.push(json!(["STRATEGY_ENTRY_LIMIT",bar.start,super::entry_budget::DAY_REASON,limit,entry.key]));
+        }
+        if let Some(limit) = capacity.session {
+            result.events.push(json!(["STRATEGY_SESSION_ENTRY_LIMIT",bar.start,super::entry_budget::SESSION_REASON,limit,entry.key]));
+        }
+        if let Some(lot) = &self.lot && paired.is_none() {
+            if was_flat && let Some(account) = &mut self.account {
+                result.record_source(occurrence, Source {
+                    key: entry.key, signal: entry.row, index: self.scored_bars,
+                    order_id: String::new(), risk_decisions: Vec::new(),
+                });
+                account.event(Step::Blocked {
+                    time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: true,
+                });
+            }
+            return Ok(());
+        }
+        if self.pending_entry.is_some() {
+            if was_flat && let Some(account) = &mut self.account {
+                result.record_source(occurrence, Source {
+                    key: entry.key, signal: entry.row, index: self.scored_bars,
+                    order_id: String::new(), risk_decisions: Vec::new(),
+                });
+                account.event(Step::PendingBlocked { time: bar.start, occurrence });
+            }
+            return Ok(());
+        }
+        if !account_allowed {
+            if was_flat && let Some(account) = &mut self.account {
+                result.record_source(occurrence, Source { key: entry.key, signal: entry.row,
+                    index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() });
+                account.event(Step::AccountBlocked { time: bar.start, occurrence });
+            }
+            return Ok(());
+        }
+        if let Some(reason) = capacity.session.map(|_| super::entry_budget::SESSION_REASON)
+            .or_else(||capacity.day.map(|_| super::entry_budget::DAY_REASON)) {
+            if was_flat && let Some(account) = &mut self.account {
+                result.record_source(occurrence, Source { key: entry.key, signal: entry.row,
+                    index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() });
+                account.event(Step::PolicyBlocked { time: bar.start, occurrence, reason });
+            }
+            return Ok(());
+        }
+        if self.session_policy.is_some_and(|policy| {
+            let allowed = if !at_close && let Some(next) = entry.next_open.filter(|next| next.exact) {
+                policy.permits_pending_entry(bar.start, next.epoch as i64)
+            } else {
+                policy.entry_allowed(bar.start, true)
+            };
+            !allowed
+        }) {
+            if was_flat && let Some(account) = &mut self.account {
+                result.record_source(occurrence, Source { key: entry.key, signal: entry.row,
+                    index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() });
+                account.event(Step::PolicyBlocked { time: bar.start, occurrence, reason: "session_entry_blocked" });
+            }
+            return Ok(());
+        }
+        if self.first_market_close.and_then(|policy|policy.disposition(bar.start,"preEntry")) == Some(true) {
+            if was_flat && let Some(account) = &mut self.account {
+                result.record_source(occurrence, Source { key: entry.key, signal: entry.row,
+                    index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() });
+                account.event(Step::PolicyBlocked { time: bar.start, occurrence, reason: "market_close_entry_blocked" });
+            }
+            return Ok(());
+        }
+        let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
+        match self.risk_rejection(bar, price, &entry.row) {
+            Some(rule) => {
+                if self.execution.is_some() {
+                    let decisions = self.risk_decisions(bar, price, &entry.row, Some(rule))?;
+                    let decision = decisions.last().ok_or_else(|| invalid("missing Studio risk rejection evidence"))?;
+                    if decision["ruleId"] != rule || decision["result"]["decision"] != "block" {
+                        return Err(invalid("Studio risk rejection differs from evaluated rule"));
+                    }
+                    result.events.push(json!(["RISK", bar.start, false, rule, decision["result"], entry.key]));
+                    if let Some((_, observed)) = result.sources.iter_mut().find(|(_, source)|source.key == entry.key) {
+                        observed.risk_decisions = decisions;
+                    } else {
+                        result.record_source(occurrence, Source { key: entry.key, signal: entry.row, index: self.scored_bars,
+                            order_id: String::new(), risk_decisions: decisions });
+                    }
+                    if let Some(account) = &mut self.account {
+                        account.event(Step::RiskBlocked { time: bar.start, occurrence, paired: paired.is_some() });
+                    }
+                } else {
+                    result.events.push(json!(["RISK", bar.start, false, rule, entry.key]));
+                }
+            }
+            None => {
+                let captured = if self.execution.is_some() {
+                    Some((entry.row.clone(), self.risk_decisions(bar, price, &entry.row, None)?))
+                } else { None };
+                let paired_fill_key = if let Some(run_id) = self.run_id && paired.is_some() {
+                    let exit_id = self.pending_exit.as_ref().and_then(|exit|exit.id.as_deref())
+                        .ok_or_else(||invalid("same-open entry has no owning exit"))?;
+                    let mut signal = entry.row.clone();
+                    signal["_historicalReentryAfterExitId"] = json!(exit_id);
+                    Some(rehashed_signal(run_id, &signal, &mut self.identity_json)?)
+                } else { None };
+                let mut order = entry.order(bar.start, occurrence, self.scored_bars,
+                                        self.run_id.is_none(), side, self.feedback.is_some())?;
+                order.required_exit = paired;
+                if let Some((signal, risk_decisions)) = captured {
+                    if let Some((_, observed)) = result.sources.iter_mut().find(|(_, source)|source.key == order.source_key) {
+                        observed.order_id = order.id.clone();
+                        observed.risk_decisions = risk_decisions;
+                    } else {
+                        result.record_source(occurrence, Source {
+                            key: order.source_key.clone(), signal, index: self.scored_bars,
+                            order_id: order.id.clone(), risk_decisions,
+                        });
+                    }
+                }
+                result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
+                // The signal intent is submitted with one unit; task sizing applies at the fill.
+                result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
+                if let Some(account) = &mut self.account {
+                    account.event(Step::Admission { time: bar.start, occurrence, paired: paired.is_some() });
+                }
+                if at_close {
+                    if self.pending_risk.iter().any(|rule| rule.cancellation(&order, bar, self.scored_bars).is_some()) {
+                        result.events.push(json!(["ORDER_TERMINAL", bar.end, "REJECTED", false, null, order.id, order.source_key]));
+                        if let Some(account) = &mut self.account { account.event(Step::EntryNotApplied { time: bar.end, at_close: true }); }
+                    } else {
+                        self.fill(result, order, bar, self.atr.as_ref().and_then(|atr| atr.value))?;
+                    }
+                } else {
+                    if let Some(key) = paired_fill_key { order.source_key = key; }
+                    self.pending_entry = Some(order);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_position_at_close(&mut self, result: &mut Events, bar: Bar, sources: &[SourceSignal<'_>],
+                                 protection: Option<Protection>, at_close: bool) -> Result<()> {
         let session_exit = self.session_liquidation(bar)?;
         if let Some(lot) = self.lot.as_mut() {
             let direction = lot.side.direction();
             lot.observe_excursion(bar.close);
             if self.first_market_close.and_then(|policy|policy.disposition(bar.end,"position")) == Some(true) {
                 let time = if lot.entry >= bar.start { bar.end } else { bar.start };
-                self.settle(&mut result,bar,time,bar.open,"market_close_protection",Some("market_close_protection.default"),None)?;
+                self.settle(result,bar,time,bar.open,"market_close_protection",Some("market_close_protection.default"),None)?;
                 self.pending_exit = None;
                 if self.pending_entry.take().is_some() && let Some(account) = &mut self.account {
                     account.event(Step::AccountCancelled { time: bar.start });
                 }
             } else if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening, ..)| *opening || protection.is_none()) {
-                self.settle_session(&mut result, bar, time, price, rule, trigger)?;
+                self.settle_session(result, bar, time, price, rule, trigger)?;
             } else if let Some(fill) = protection {
-                self.settle(&mut result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
+                self.settle(result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
             } else if let Some((rule,reason)) = self.position_risk.iter().find_map(|rule|rule.exit(
                 (bar.end-lot.entry) as f64, (bar.close-lot.entry_price)*lot.quantity*direction*self.terms.point_value,
             )) {
-                self.settle(&mut result,bar,bar.end,bar.close,&reason,Some(&rule),None)?;
+                self.settle(result,bar,bar.end,bar.close,&reason,Some(&rule),None)?;
             } else if let Some(session) = self.cash_session {
                 if self.pending_exit.is_none() && session.deadline(lot.entry) == Some(bar.end) {
                     let payload = json!({"kind":"exit","barIndex":self.scored_bars,"timestamp":utc_clock(bar.end).replace("+00:00","Z"),
@@ -1836,7 +2119,7 @@ impl<'a> Ledger<'a> {
                 }
                 let adjustment = self.exit.protection_adjustment(lot, stop, bar.close, atr, self.terms.tick_size);
                 let mut exit_binding = None;
-                let (action, rule) = if let Some(decision) = self.exit.terminal(lot, bar, atr, stop, &sources, adjustment.as_ref(), self.terms.tick_size) {
+                let (action, rule) = if let Some(decision) = self.exit.terminal(lot, bar, atr, stop, sources, adjustment.as_ref(), self.terms.tick_size) {
                     let (action, quantity) = match decision.partial {
                         Some((level, ratio)) => {
                             lot.triggered_partials.insert(level);
@@ -1887,218 +2170,11 @@ impl<'a> Ledger<'a> {
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
                 result.events.extend(exit_binding);
                 if at_close && let Some(exit) = self.pending_exit.take() {
-                    self.settle_quantity(&mut result, bar, bar.end, bar.close, exit.reason, exit.rule.as_deref(), None, Some(exit.quantity))?;
+                    self.settle_quantity(result, bar, bar.end, bar.close, exit.reason, exit.rule.as_deref(), None, Some(exit.quantity))?;
                 }
             }
         }
-        let reentry = self.same_open_reentry && self.lot.is_some()
-            && self.pending_exit.as_ref().is_some_and(|exit| exit.source_index == self.scored_bars);
-        if was_flat || reentry {
-            let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
-            for (occurrence, (mut entry, side)) in entries.enumerate() {
-                if let Some(session) = self.cash_session {
-                    if !session.admits(bar.end) {
-                        if was_flat && let Some(account) = &mut self.account {
-                            result.sources.push((occurrence,Source {key:entry.key,signal:entry.row,index:self.scored_bars,
-                                order_id:String::new(),risk_decisions:Vec::new()}));
-                            account.event(Step::Unadmitted {time:bar.start,occurrence});
-                        }
-                        continue;
-                    }
-                    entry.row["metadata"]["nextBarOpenContract"] = json!("exact_next_open.v1");
-                    entry.row["metadata"]["expectedNextBarOpenEpoch"] = json!(bar.end as f64);
-                    entry.next_open = Some(NextOpen {epoch:bar.end as f64,exact:true});
-                    if let Some(run_id) = self.run_id {
-                        entry.key = rehashed_signal(run_id, &entry.row, &mut self.identity_json)?;
-                    }
-                }
-                if let Some(schedule) = self.next_open_schedule
-                    && let Some(mut binding) = entry.bind_schedule(schedule,self.run_id,bar.start,&mut self.identity_json)? {
-                    binding["intent"] = json!("ENTRY");
-                    result.events.push(json!(["NEXT_OPEN_SCHEDULE",bar.end,binding,entry.key]));
-                }
-                let paired = self.pending_exit.as_ref().filter(|exit|reentry && (exit.next_open == entry.next_open
-                    || exit.reason == "next_cash_session_close" && exit.next_open.zip(entry.next_open)
-                        .is_some_and(|(close, open)|open.exact && close.epoch == open.epoch))
-                    && self.lot.as_ref().is_some_and(|lot|lot.quantity == exit.quantity && lot.order.symbol == entry.symbol))
-                    .map(|exit|exit.source_index);
-                let account_allowed = self.account_limits.as_ref().is_none_or(|limits| limits.action().is_none());
-                result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), self.pending_entry.is_some(),
-                    self.pending_exit.is_some(), account_allowed, entry.key]));
-                let capacity = self.entry_budget.admission(entry.next_open, at_close.then_some(bar.end), self.pending_entry.is_some())?;
-                if let Some(limit) = capacity.day {
-                    result.events.push(json!(["STRATEGY_ENTRY_LIMIT",bar.start,super::entry_budget::DAY_REASON,limit,entry.key]));
-                }
-                if let Some(limit) = capacity.session {
-                    result.events.push(json!(["STRATEGY_SESSION_ENTRY_LIMIT",bar.start,super::entry_budget::SESSION_REASON,limit,entry.key]));
-                }
-                if let Some(lot) = &self.lot && paired.is_none() {
-                    if was_flat && let Some(account) = &mut self.account {
-                        result.sources.push((occurrence, Source {
-                            key: entry.key, signal: entry.row, index: self.scored_bars,
-                            order_id: String::new(), risk_decisions: Vec::new(),
-                        }));
-                        account.event(Step::Blocked {
-                            time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: true,
-                        });
-                    }
-                    continue;
-                }
-                if self.pending_entry.is_some() {
-                    if was_flat && let Some(account) = &mut self.account {
-                        result.sources.push((occurrence, Source {
-                            key: entry.key, signal: entry.row, index: self.scored_bars,
-                            order_id: String::new(), risk_decisions: Vec::new(),
-                        }));
-                        account.event(Step::PendingBlocked { time: bar.start, occurrence });
-                    }
-                    continue;
-                }
-                if !account_allowed {
-                    if was_flat && let Some(account) = &mut self.account {
-                        result.sources.push((occurrence, Source { key: entry.key, signal: entry.row,
-                            index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() }));
-                        account.event(Step::AccountBlocked { time: bar.start, occurrence });
-                    }
-                    continue;
-                }
-                if let Some(reason) = capacity.session.map(|_| super::entry_budget::SESSION_REASON)
-                    .or_else(||capacity.day.map(|_| super::entry_budget::DAY_REASON)) {
-                    if was_flat && let Some(account) = &mut self.account {
-                        result.sources.push((occurrence, Source { key: entry.key, signal: entry.row,
-                            index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() }));
-                        account.event(Step::PolicyBlocked { time: bar.start, occurrence, reason });
-                    }
-                    continue;
-                }
-                if self.session_policy.is_some_and(|policy| {
-                    let allowed = if !at_close && let Some(next) = entry.next_open.filter(|next| next.exact) {
-                        policy.permits_pending_entry(bar.start, next.epoch as i64)
-                    } else {
-                        policy.entry_allowed(bar.start, true)
-                    };
-                    !allowed
-                }) {
-                    if was_flat && let Some(account) = &mut self.account {
-                        result.sources.push((occurrence, Source { key: entry.key, signal: entry.row,
-                            index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() }));
-                        account.event(Step::PolicyBlocked { time: bar.start, occurrence, reason: "session_entry_blocked" });
-                    }
-                    continue;
-                }
-                if self.first_market_close.and_then(|policy|policy.disposition(bar.start,"preEntry")) == Some(true) {
-                    if was_flat && let Some(account) = &mut self.account {
-                        result.sources.push((occurrence, Source { key: entry.key, signal: entry.row,
-                            index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() }));
-                        account.event(Step::PolicyBlocked { time: bar.start, occurrence, reason: "market_close_entry_blocked" });
-                    }
-                    continue;
-                }
-                let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
-                match self.risk_rejection(bar, price, &entry.row) {
-                    Some(rule) => {
-                        if self.execution.is_some() {
-                            let decisions = self.risk_decisions(bar, price, &entry.row, Some(rule))?;
-                            let decision = decisions.last().ok_or_else(|| invalid("missing Studio risk rejection evidence"))?;
-                            if decision["ruleId"] != rule || decision["result"]["decision"] != "block" {
-                                return Err(invalid("Studio risk rejection differs from evaluated rule"));
-                            }
-                            result.events.push(json!(["RISK", bar.start, false, rule, decision["result"], entry.key]));
-                            if let Some((_, observed)) = result.sources.iter_mut().find(|(_, source)|source.key == entry.key) {
-                                observed.risk_decisions = decisions;
-                            } else {
-                                result.sources.push((occurrence, Source { key: entry.key, signal: entry.row, index: self.scored_bars,
-                                    order_id: String::new(), risk_decisions: decisions }));
-                            }
-                            if let Some(account) = &mut self.account {
-                                account.event(Step::RiskBlocked { time: bar.start, occurrence, paired: paired.is_some() });
-                            }
-                        } else {
-                            result.events.push(json!(["RISK", bar.start, false, rule, entry.key]));
-                        }
-                    }
-                    None => {
-                        let captured = if self.execution.is_some() {
-                            Some((entry.row.clone(), self.risk_decisions(bar, price, &entry.row, None)?))
-                        } else { None };
-                        let paired_fill_key = if let Some(run_id) = self.run_id && paired.is_some() {
-                            let exit_id = self.pending_exit.as_ref().and_then(|exit|exit.id.as_deref())
-                                .ok_or_else(||invalid("same-open entry has no owning exit"))?;
-                            let mut signal = entry.row.clone();
-                            signal["_historicalReentryAfterExitId"] = json!(exit_id);
-                            Some(rehashed_signal(run_id, &signal, &mut self.identity_json)?)
-                        } else { None };
-                        let mut order = entry.order(bar.start, occurrence, self.scored_bars,
-                                                self.run_id.is_none(), side, self.feedback.is_some())?;
-                        order.required_exit = paired;
-                        if let Some((signal, risk_decisions)) = captured {
-                            if let Some((_, observed)) = result.sources.iter_mut().find(|(_, source)|source.key == order.source_key) {
-                                observed.order_id = order.id.clone();
-                                observed.risk_decisions = risk_decisions;
-                            } else {
-                                result.sources.push((occurrence, Source {
-                                    key: order.source_key.clone(), signal, index: self.scored_bars,
-                                    order_id: order.id.clone(), risk_decisions,
-                                }));
-                            }
-                        }
-                        result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
-                        // The signal intent is submitted with one unit; task sizing applies at the fill.
-                        result.events.push(json!(["ORDER", bar.start, "SUBMITTED", 1, order.id, order.source_key]));
-                        if let Some(account) = &mut self.account {
-                            account.event(Step::Admission { time: bar.start, occurrence, paired: paired.is_some() });
-                        }
-                        if at_close {
-                            if self.pending_risk.iter().any(|rule| rule.cancellation(&order, bar, self.scored_bars).is_some()) {
-                                result.events.push(json!(["ORDER_TERMINAL", bar.end, "REJECTED", false, null, order.id, order.source_key]));
-                                if let Some(account) = &mut self.account { account.event(Step::EntryNotApplied { time: bar.end, at_close: true }); }
-                            } else {
-                                self.fill(&mut result, order, bar, self.atr.as_ref().and_then(|atr| atr.value))?;
-                            }
-                        } else {
-                            if let Some(key) = paired_fill_key { order.source_key = key; }
-                            self.pending_entry = Some(order);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(clock) = &clock {
-            let filled_at_close = at_close && result.filled && self.lot.is_some();
-            let risk_bar = if filled_at_close { Bar { open: bar.close, high: bar.close, low: bar.close, ..bar } } else { bar };
-            let equity = self.lot.as_ref().map_or(self.cash, |lot| {
-                lot.mark(self.cash, lot.adverse_price(risk_bar), self.terms.point_value)
-            });
-            self.account_phase(&mut result, clock, bar, risk_bar, equity, true, filled_at_close, false)?;
-        }
-        if last && self.pending_exit.as_ref().and_then(|exit| exit.next_open).is_some_and(|next| next.exact) {
-            return Err(invalid("exact_next_bar_open_exit_unavailable"));
-        }
-        if last && self.lot.is_some() && self.cash_session.is_none() {
-            if let Some((policy, lot)) = self.session_policy.zip(self.lot.as_ref()) {
-                policy.assert_complete(lot.entry, self.requested_end.unwrap_or(bar.end))?;
-            }
-            self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
-        }
-        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
-        let day = self.days.entry(market_day(bar)).or_default();
-        day.0 += 1;
-        day.1 = equity;
-        if let Some(execution) = &mut self.execution {
-            execution.observe(bar, equity, None, None);
-        }
-        self.scored_bars += 1;
-        if last {
-            if let Some(account) = &mut self.account
-                && self.pending_entry.take().is_some()
-            {
-                // The simulation host finalizes an observed order with no following bar.
-                account.event(Step::EntryEndOfWindow);
-            }
-            result.days = Some(observed_data_days(&self.days, self.terms.initial_cash, self.scored_bars)?);
-            result.observations = self.account.take().map(|account| account.finish(self.scored_bars)).transpose()?;
-        }
-        Ok(result)
+        Ok(())
     }
 
     fn settle(
@@ -2145,7 +2221,7 @@ impl<'a> Ledger<'a> {
             }
             execution.exits.push(Exit {
                 time, local_day: market_day(bar), settlement_day: super::super::account::market_time_day(bar, time),
-                entry_time: lot.entry, raw_price: raw, price,
+                entry_time: lot.entry, entry_source: (lot.order.source_time, lot.order.source_occurrence), raw_price: raw, price,
                 reason: reason.to_owned(), gross, fee, net, cash: self.cash, mae: lot.mae, mfe: lot.mfe,
                 holding_bars: lot.bars as usize, protection: protection.cloned(),
             });
@@ -2163,12 +2239,14 @@ impl<'a> Ledger<'a> {
             initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,
         });
         output.events.push(json!([kind, time, reason, rule, price, gross, fee, net, lot.order.id, trade["tradeId"], quantity, lot.order.source_key]));
-        if self.run_id.is_none() {
-            if self.cash_session.is_none() { trade["holdingBars"] = json!(lot.bars); }
+        if self.run_id.is_none() || self.multilot {
+            let mut timestamp = utc_clock(lot.order.source_time);
+            if self.run_id.is_some() { timestamp = timestamp.replace("+00:00","Z"); }
             trade["entryOrder"] = json!({
-                "quantity": self.terms.quantity, "filledEntryQuantity": self.terms.quantity, "timestamp": utc_clock(lot.order.source_time),
+                "quantity": self.terms.quantity, "filledEntryQuantity": self.terms.quantity, "timestamp": timestamp,
                 "sourceSignalKey": lot.order.source_key, "nativeOrderId": lot.order.id,
             });
+            if self.multilot { trade["entryOrder"]["nativeLotId"] = json!(lot.order.id); }
             if matches!(self.exit.target, Some((_, ProfitTarget::Reference(_)))) {
                 trade["entryOrder"]["referenceTakeProfitProtection"] = json!(true);
                 if immediate_protection {
@@ -2178,6 +2256,9 @@ impl<'a> Ledger<'a> {
             if let Some(reference) = &lot.order.feedback_reference {
                 trade["entryOrder"]["executionFeedbackRef"] = json!(reference);
             }
+        }
+        if self.run_id.is_none() {
+            if self.cash_session.is_none() { trade["holdingBars"] = json!(lot.bars); }
             trade["experimentId"] = json!("baseline");
             trade["maePoints"] = json!(-lot.mae.abs());
             trade["mfePoints"] = json!(lot.mfe);

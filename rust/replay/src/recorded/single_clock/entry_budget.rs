@@ -151,7 +151,7 @@ impl Policy {
 impl<'a> Ledger<'a> {
     pub(super) fn bind(policy: Option<&'a Policy>) -> Self { Self { policy, ..Self::default() } }
 
-    pub(super) fn admission(&self, next: Option<Clock>, close: Option<i64>, pending: bool) -> Result<Admission> {
+    pub(super) fn admission(&self, next: Option<Clock>, close: Option<i64>, pending: usize) -> Result<Admission> {
         let mut decision = Admission { day: None, session: None };
         let Some(policy) = self.policy else { return Ok(decision); };
         if close.is_none() && next.is_some_and(|next| !next.exact) { return Ok(decision); }
@@ -167,11 +167,11 @@ impl<'a> Ledger<'a> {
         Ok(decision)
     }
 
-    pub(super) fn opening_block(&self, next: Option<Clock>, time: i64) -> Result<Option<&'static str>> {
+    pub(super) fn opening_block(&self, next: Option<Clock>, time: i64, pending: usize) -> Result<Option<&'static str>> {
         let Some(policy) = self.policy else { return Ok(None); };
         if let Some(limit) = &policy.day && next.is_some_and(|next| !next.exact)
-            && !has_capacity(limit, &self.days, time as f64, false)? { return Ok(Some(DAY_REASON)); }
-        if let Some(limit) = &policy.session && !has_capacity(limit, &self.sessions, time as f64, false)? {
+            && !has_capacity(limit, &self.days, time as f64, pending)? { return Ok(Some(DAY_REASON)); }
+        if let Some(limit) = &policy.session && !has_capacity(limit, &self.sessions, time as f64, pending)? {
             return Ok(Some(SESSION_REASON));
         }
         Ok(None)
@@ -197,6 +197,6 @@ impl<'a> Ledger<'a> {
     }
 }
 
-fn has_capacity(limit: &Limit, fills: &BTreeMap<usize, u64>, at: f64, pending: bool) -> Result<bool> {
-    Ok(limit.calendar.key(at)?.is_some_and(|key| fills.get(&key).copied().unwrap_or_default() + u64::from(pending) < limit.max))
+fn has_capacity(limit: &Limit, fills: &BTreeMap<usize, u64>, at: f64, pending: usize) -> Result<bool> {
+    Ok(limit.calendar.key(at)?.is_some_and(|key| fills.get(&key).copied().unwrap_or_default() + (pending as u64) < limit.max))
 }
