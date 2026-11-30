@@ -24,6 +24,7 @@ use crate::{
 mod account;
 mod ledger;
 mod historical;
+mod ml_projection;
 mod portfolio;
 #[cfg(unix)]
 mod redis_bars;
@@ -34,6 +35,8 @@ pub(crate) use studio::prop::{Point as PropPoint, grouped_equity as group_prop_e
 pub use historical::{
     PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
 };
+pub(crate) use ml_projection::run as run_ml_projection;
+pub(crate) use historical::run_local_ml_replay;
 pub use studio::run as run_studio;
 pub use portfolio::{run as run_portfolio, run_stream as run_portfolio_stream};
 #[cfg(unix)]
@@ -112,6 +115,8 @@ struct ReportSpec {
     request: Option<Value>,
     request_identity: Option<Value>,
     backtest_metadata: Option<Value>,
+    simulation_order_reference: Option<studio::simulation::OrderReference>,
+    simulation_execution_calibration: Option<studio::asset_execution::Calibration>,
     record_account: bool,
     trace_limit: usize,
     manifest_digest: String,
@@ -589,7 +594,8 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
             start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
             quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0, stock_fees: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
-            request: None, request_identity: None, backtest_metadata: None, record_account: true,
+            request: None, request_identity: None, backtest_metadata: None, simulation_order_reference: None,
+            simulation_execution_calibration: None, record_account: true,
             trace_limit: studio::trace::DEFAULT_LIMIT,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,

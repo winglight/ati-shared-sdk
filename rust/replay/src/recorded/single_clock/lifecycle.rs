@@ -1075,6 +1075,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     feedback: Option<super::feedback::Ledger>,
     days: BTreeMap<i64, (usize, f64)>,
     identity_json: Vec<u8>,
+    pub(super) projected_model: bool,
     pub(super) execution: Option<ReportExecution>,
     pub(super) report_risk: Option<&'a Value>,
 }
@@ -1408,6 +1409,7 @@ impl<'a> Ledger<'a> {
             feedback: feedback_enabled.then(super::feedback::Ledger::default),
             days: BTreeMap::new(),
             identity_json: Vec::new(),
+            projected_model: false,
             execution: None,
             report_risk: None,
         })
@@ -2096,11 +2098,9 @@ impl<'a> Ledger<'a> {
 
     pub(super) fn close_source_bar(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,
                                    open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
-        let OpenBar { events: mut result, filled: filled_on_open } = open;
         if label < self.score_start {
-            return Ok(result);
+            return Ok(open.events);
         }
-        let at_close = matches!(self.terms.fill, FillModel::BarClose);
         let mut sources = Vec::with_capacity(signals.len());
         for mut signal in signals {
             if matches!(signal.action,"BUY"|"SELL") {
@@ -2115,6 +2115,37 @@ impl<'a> Ledger<'a> {
             }
             sources.push(source);
         }
+        self.close_sources(bar, label, daily, open, sources, last)
+    }
+
+    pub(super) fn close_projected_bar(&mut self, bar: Bar, open: OpenBar, signal: Option<Value>,
+                                      symbol: &str, last: bool) -> Result<Events> {
+        if bar.start < self.score_start {
+            return Ok(open.events);
+        }
+        let sources = if let Some(signal) = signal {
+            let action = match signal["action"].as_str() {
+                Some("BUY") => "BUY",
+                Some("SELL") => "SELL",
+                Some("EXIT_LONG") => "EXIT_LONG",
+                Some("EXIT_SHORT") => "EXIT_SHORT",
+                _ => return Err(invalid("ml_projected_signal_action_invalid")),
+            };
+            if signal["symbol"] != symbol {
+                return Err(invalid("ml_projected_signal_symbol_mismatch"));
+            }
+            let key = super::super::ml_projection::occurrence_key(&signal)?;
+            vec![SourceSignal {row:signal, key, action, symbol, timestamp:bar.start, next_open:None}]
+        } else {
+            Vec::new()
+        };
+        self.close_sources(bar, bar.start, None, open, sources, last)
+    }
+
+    fn close_sources(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,
+                     open: OpenBar, sources: Vec<SourceSignal<'_>>, last: bool) -> Result<Events> {
+        let OpenBar {events:mut result, filled:filled_on_open} = open;
+        let at_close = matches!(self.terms.fill, FillModel::BarClose);
         for source in &sources {
             result.events.push(json!(["SIGNAL", source.timestamp, self.scored_bars, source.action, source.symbol, source.key]));
         }
@@ -2157,9 +2188,22 @@ impl<'a> Ledger<'a> {
             }
         }
         self.advance_position_at_close(&mut result, bar, &sources, protection, at_close, daily.map(|clock| (label, clock)))?;
+        let target_exit = self.lot.as_ref().is_some_and(|lot| sources.iter().any(|signal| {
+            let current_target = if lot.side == Side::Long { 1 } else { -1 };
+            signal.row["targetPositionTransition"] == true && signal.row["targetPosition"].as_i64()
+                .is_some_and(|target| (-1..=1).contains(&target) && target != current_target)
+        }));
+        let mut target_reentry = false;
+        if target_exit {
+            // The explicit target closes the remainder at the decision bar's
+            // close after EE arbitration, even under next-open entry pricing.
+            target_reentry = self.pending_exit.take().is_none();
+            self.settle(&mut result, bar, bar.end, bar.close,
+                "strategy_spec_target_position_transition", Some("target-position-transition"), None)?;
+        }
         let reentry = self.same_open_reentry && self.lot.is_some()
             && self.pending_exit.as_ref().is_some_and(|exit| exit.source_index == self.scored_bars);
-        if was_flat || reentry {
+        if was_flat || reentry || target_reentry {
             let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
             for (occurrence, (entry, side)) in entries.enumerate() {
                 self.advance_entry_candidate(&mut result,bar,entry,side,occurrence,at_close,was_flat,reentry)?;
@@ -2568,12 +2612,17 @@ impl<'a> Ledger<'a> {
         if net < 0.0 {
             self.last_realized_loss = Some(time);
         }
+        let holding_bars = if self.projected_model {
+            self.scored_bars + 1 + usize::from(matches!(self.terms.fill, FillModel::BarClose)) - lot.index
+        } else {
+            lot.bars as usize
+        };
         if let Some(execution) = &mut self.execution {
             execution.exits.push(Exit {
                 time, local_day: market_day(bar), settlement_day: super::super::account::market_time_day(bar, time),
                 entry_time: lot.entry, entry_source: (lot.order.source_time, lot.order.source_occurrence), raw_price: raw, price,
                 reason: reason.to_owned(), gross, fee, net, cash: self.cash, mae: lot.mae, mfe: lot.mfe,
-                holding_bars: lot.bars as usize, protection: protection.cloned(),
+                holding_bars, protection: protection.cloned(),
             });
         }
         if let Some(account) = &mut self.account {
@@ -2608,10 +2657,21 @@ impl<'a> Ledger<'a> {
             }
         }
         if self.run_id.is_none() {
-            if self.cash_session.is_none() { trade["holdingBars"] = json!(lot.bars); }
+            if self.cash_session.is_none() { trade["holdingBars"] = json!(holding_bars); }
             trade["experimentId"] = json!("baseline");
             trade["maePoints"] = json!(-lot.mae.abs());
             trade["mfePoints"] = json!(lot.mfe);
+        }
+        if self.projected_model {
+            let entry_fee = if let Some(fees) = self.terms.stock_fees {
+                fees.side(lot.initial_quantity, Some(lot.entry_price), false)
+            } else if let Some(fees) = self.terms.sized_contract_fee {
+                fees.side(lot.initial_quantity)
+            } else {
+                self.terms.round_trip_fee * 0.5
+            } * quantity / lot.initial_quantity;
+            trade["entryCommission"] = json!(super::super::studio::metrics::round(entry_fee, 6));
+            trade["exitCommission"] = json!(super::super::studio::metrics::round(fee - entry_fee, 6));
         }
         self.closed_trades += 1;
         output.trades.push(trade);

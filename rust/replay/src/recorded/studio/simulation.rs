@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -19,6 +20,21 @@ const DESCRIPTION: &str =
     "maximize risk-adjusted order/exit performance while preserving backtest-like trade activity";
 const YEAR: f64 = 365.25;
 const TRADING_YEAR: f64 = 250.0;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::recorded) struct OrderReference {
+    value: f64,
+    source: String,
+    comparable: bool,
+    compatibility: String,
+}
+
+impl OrderReference {
+    pub(in crate::recorded) fn valid(&self) -> bool {
+        self.value.is_finite() && self.value > 0.0 && !self.source.is_empty() && !self.compatibility.is_empty()
+    }
+}
 
 type Stage = (&'static str, &'static [&'static str]);
 const LOAD: Stage = ("historical_data_load", &["market_data"]);
@@ -113,7 +129,6 @@ fn risk(audit: &Audit) -> Value {
 fn orders(count: usize, not_filled: usize, days: f64, totals: [f64; 3]) -> Value {
     let filled = count - not_filled;
     let annual = (count as f64 / days) * YEAR;
-    // SDK asset preview for a market order at the signal mark, without calibration.
     let [slippage, p_loss, fill] = totals.map(|total| mean(total, count));
     json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/TRADING_YEAR,4),
         "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":slippage,
@@ -121,11 +136,6 @@ fn orders(count: usize, not_filled: usize, days: f64, totals: [f64; 3]) -> Value
         "source":"shared_historical_order_lifecycle","countBasis":"native_admitted_entry_intents","previewEstimatesComputed":true,
         "previewAggregation":"native_sdk_summary_only","observedEntryFillRate":mean(filled as f64,count),"referenceOrdersPerDay":null,
         "referenceOrdersSource":"not_configured","referenceComparable":true,"referenceCompatibility":"comparable"})
-}
-
-pub(super) fn preview_values(quantity: f64) -> (f64,f64,f64) {
-    (round(0.25+quantity*0.5,2).max(1.0), round(0.08+quantity.min(10.0)*0.03,4).min(0.95),
-        round(0.98-quantity.min(10.0)*0.03,4).max(0.05))
 }
 
 pub(super) fn inline_stress(config: StressConfig, report: &Value, orders: &[Value]) -> Result<Value> {
@@ -140,15 +150,6 @@ pub(super) fn inline_stress(config: StressConfig, report: &Value, orders: &[Valu
         seed:config.seed,iteration_count:config.iteration_count,methods:config.methods,constraints:config.constraints,stress:config.stress,
         orders:rows,risks:Vec::new(),signal_days:Vec::new(),diagnostics:report["signalDiagnostics"].clone(),
         report_context:None}.evaluate_inline(report)
-}
-
-pub(super) fn preview(quantity: f64) -> Value {
-    let (slippage,loss,fill)=preview_values(quantity);
-    let expected_pnl=-slippage;
-    json!({"schemaVersion":"shared-execution-preview.v1","source":"native_sdk_asset_preview",
-        "summary":{"ev_pnl":expected_pnl,"p_loss":loss,"var_95":round(expected_pnl-slippage*6.0,2),
-            "es_95":round(expected_pnl-slippage*8.0,2),"expected_slippage":slippage,"fill_prob_30s":fill},
-        "units":{"fill_prob_30s":"RATIO","p_loss":"RATIO","expected_slippage":"ASSET_PREVIEW_MODEL_NATIVE"}})
 }
 
 pub(in crate::recorded) fn accept(
@@ -484,12 +485,24 @@ pub(super) fn build(
     }
     let risk = risk(&audit);
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
-    let order = orders(
+    let mut order = orders(
         audit.checked,
         audit.not_filled,
         days,
         audit.preview_totals,
     );
+    let mut order_gap = None;
+    let mut order_gap_ratio = None;
+    if let Some(reference) = &input.spec.simulation_order_reference {
+        order["referenceOrdersPerDay"] = json!(reference.value);
+        order["referenceOrdersSource"] = json!(reference.source);
+        order["referenceComparable"] = json!(reference.comparable);
+        order["referenceCompatibility"] = json!(reference.compatibility);
+        let average = order["avgOrdersPerDay"].as_f64().expect("observed order frequency");
+        let gap = round(average - reference.value, 4);
+        order_gap = Some(gap);
+        order_gap_ratio = Some(round(gap / reference.value, 4));
+    }
     let trade = trade_metrics(input, trades, data, days);
     let exit_count = trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0) as usize;
     let exit = json!({"exitEvents":exit_count,"countBasis":"native_held_position_checks"});
@@ -554,6 +567,15 @@ pub(super) fn build(
         components.push(json!({
             "key":"signal_target_deviation_pressure","value":round(target_pressure,4),
             "reason":format!("avgSignalsPerDay {} versus target {}", json!(round(average,4)), json!(round(target,4))),
+        }));
+    }
+    if let Some(reference) = &input.spec.simulation_order_reference && reference.comparable {
+        let average = order["avgOrdersPerDay"].as_f64().expect("observed average order frequency");
+        let order_pressure = (average - reference.value).abs() / reference.value;
+        pressure += order_pressure;
+        components.push(json!({
+            "key":"order_frequency_pressure","value":round(order_pressure,4),
+            "reason":format!("avgOrdersPerDay {} versus backtestOrdersPerDay {}", json!(round(average,4)), json!(round(reference.value,4))),
         }));
     }
     pressure += flip;
@@ -639,7 +661,7 @@ pub(super) fn build(
     }
     let activity = json!({"signalActivity":take_fields(&signal,&["signalCount","avgSignalsPerDay","targetSignalsPerDay","targetSignalsSource","optimizationObjective","primaryObjective"]),
         "orderActivity":decorate(&take_fields(&order,&["orderEvents","avgOrdersPerDay","annualizedOrders","referenceOrdersPerDay","referenceOrdersSource","referenceComparable","referenceCompatibility"]),
-           json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
+           json!({"ordersPerDayDelta":order_gap,"ordersPerDayDeltaRatio":order_gap_ratio})),
         "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
     let mut report = json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},

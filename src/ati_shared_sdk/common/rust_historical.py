@@ -494,6 +494,8 @@ def _encode_plan(
     backtest_metadata: Mapping[str, Any] | None = None,
     execution_start: datetime | None = None,
     inline_stress: Mapping[str, Any] | None = None,
+    simulation_order_reference: Mapping[str, Any] | None = None,
+    simulation_execution_calibration: Mapping[str, Any] | None = None,
     inline_backtest_analysis: Mapping[str, Any] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
@@ -534,6 +536,10 @@ def _encode_plan(
         payload["certifiedSourceCalendarHash"] = calendar_hash
     if inline_stress is not None:
         payload["inlineStress"] = inline_stress
+    if simulation_order_reference is not None:
+        payload["simulationOrderReference"] = simulation_order_reference
+    if simulation_execution_calibration is not None:
+        payload["simulationExecutionCalibration"] = simulation_execution_calibration
     if inline_backtest_analysis is not None:
         payload["inlineBacktestAnalysis"] = inline_backtest_analysis
     if fixed := _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, end):
@@ -672,6 +678,8 @@ async def run_historical_studio(
     backtest_metadata: Mapping[str, Any] | None = None,
     execution_start: datetime | None = None,
     inline_stress: Mapping[str, Any] | None = None,
+    simulation_order_reference: Mapping[str, Any] | None = None,
+    simulation_execution_calibration: Mapping[str, Any] | None = None,
     inline_backtest_analysis: Mapping[str, Any] | None = None,
     on_backtest_analysis: Callable[[dict[str, Any]], None] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
@@ -699,6 +707,8 @@ async def run_historical_studio(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
         start=start, end=end, request_identity=request_identity, report_only=report_only,
         chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
+        simulation_order_reference=simulation_order_reference,
+        simulation_execution_calibration=simulation_execution_calibration,
         inline_backtest_analysis=inline_backtest_analysis,
         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
         daily_clock=daily_clock, source_history_receipt=source_history_receipt, uploaded_bars=uploaded_bars,

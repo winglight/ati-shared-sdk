@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
     time::Instant,
@@ -48,6 +48,8 @@ struct Plan {
     account_configuration: Option<Value>,
     instrument: Option<single_clock::report::Instrument>,
     inline_stress: Option<crate::simulation_stress::Config>,
+    simulation_order_reference: Option<studio::simulation::OrderReference>,
+    simulation_execution_calibration: Option<studio::asset_execution::Calibration>,
     inline_backtest_analysis: Option<crate::backtest_analysis::InlineConfig>,
     fixed_risk_calendar: Option<single_clock::session::FixedCalendar>,
     entry_day_calendars: Option<single_clock::entry_budget::DayCalendars>,
@@ -291,6 +293,14 @@ fn check_envelope(plan: &Plan) -> Result<()> {
                 || !receipt.sha256.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())) {
         return Err(invalid("RUST_STUDIO_UPLOADED_BARS_INVALID"));
     }
+    if plan.simulation_execution_calibration.as_ref()
+        .is_some_and(|profile| plan.kind != "simulation" || !profile.valid())
+    {
+        return Err(invalid("RUST_STUDIO_SIMULATION_EXECUTION_CALIBRATION_INVALID"));
+    }
+    if plan.simulation_order_reference.as_ref().is_some_and(|reference| plan.kind != "simulation" || !reference.valid()) {
+        return Err(invalid("RUST_STUDIO_SIMULATION_ORDER_REFERENCE_INVALID"));
+    }
     Ok(())
 }
 
@@ -532,14 +542,18 @@ fn single_clock_width(request: &Value) -> Option<i64> {
     single_clock::timeframe_width(timeframe)
 }
 
-fn native_workflow_width(plan: &Plan) -> Option<i64> {
+fn native_workflow_width(plan: &Plan) -> Result<Option<i64>> {
     if plan.workflow["workflowConfig"]["conditionalRoutingEnabled"] == true {
-        return single_clock::timeframe_width(plan.request["timeframe"].as_str()?);
+        return Ok(plan.request["timeframe"].as_str().and_then(single_clock::timeframe_width));
     }
-    single_clock_width(&plan.request).or_else(|| {
-        let program = single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation").ok()?;
-        program.requires_context().then(|| single_clock::timeframe_width(program.timeframe)).flatten()
-    })
+    if let Some(width) = single_clock_width(&plan.request) {
+        return Ok(Some(width));
+    }
+    match single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation") {
+        Ok(program) => Ok(program.requires_context().then(|| single_clock::timeframe_width(program.timeframe)).flatten()),
+        Err(_) if compile_market_momentum_nodes(&plan.workflow).is_ok() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn source_execution(plan: &Plan, admission: bool) -> Result<Option<single_clock::source_pine::Contract>> {
@@ -569,7 +583,7 @@ pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)
         let timeframe = plan.request["timeframe"].as_str().expect("validated source timeframe");
         return Ok(vec![(symbol.to_owned(), timeframe.to_owned())]);
     }
-    if native_workflow_width(&plan).is_some() {
+    if native_workflow_width(&plan)?.is_some() {
         let program = single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation")?;
         let primary = program.source();
         let contexts = program.context_sources();
@@ -593,7 +607,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
         let (_, _, _, workflow, terms) = prepare_single_clock(plan, width, true)?;
         return owner.check(&workflow, start, &terms);
     }
-    if let Some(width) = native_workflow_width(&plan) {
+    if let Some(width) = native_workflow_width(&plan)? {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
@@ -626,10 +640,14 @@ pub(super) fn task_exit_rules(request: &Value, workflow: &Value) -> Result<Optio
     let compiled = &exit["compiledSpec"];
     let lifecycle = |rules: Vec<Value>| json!({"schemaVersion":"strategy-exit-lifecycle.v3","rules":rules});
     if exit["source"] == "strategy_signal" {
+        let enabled_exit = |rules: &Value| rules.as_array().into_iter().flatten().any(|rule| rule["enabled"] != false);
         let reachable = workflow["nodes"].as_array().into_iter().flatten()
             .filter(|node| node["type"] == "decision.signal_rule_engine" && node["enabled"] != false)
-            .any(|node| node["config"]["featureSets"].as_array().into_iter().flatten()
-                .any(|group| group["exitRules"].as_array().into_iter().flatten().any(|rule| rule["enabled"] != false)));
+            .any(|node| {
+                let config = &node["config"];
+                enabled_exit(&config["exitRules"]) || config["featureSets"].as_array().into_iter().flatten()
+                    .any(|group| enabled_exit(&group["exitRules"]))
+            });
         if !reachable { return Err(invalid("strategy signal exit requires a reachable exit rule")); }
         return Ok(Some(lifecycle(vec![json!({
             "ruleId":"reverse_signal.reduce_then_close","semantic":"reverse_signal.reduce_then_close",
@@ -688,10 +706,32 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
 }
 
 pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit: usize) -> Result<()> {
+    run_task(output, source, trace_limit, false)
+}
+
+pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read) -> Result<()> {
+    run_task(output, source, studio::trace::DEFAULT_LIMIT, true)
+}
+
+fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_replay: bool) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
+    let overlay = if local_ml_replay {
+        if plan.kind != "simulation" || plan.daily_clock_owner.is_some() || !plan.request["mlDecisionOverlay"].is_null() {
+            return Err(invalid("ml_local_replay_configuration_invalid"));
+        }
+        let score = plan.request["mlSignalScoreOverlay"].take();
+        let target = plan.request["mlTargetPositionOverlay"].take();
+        match (score, target) {
+            (Value::Null, Value::Object(target)) => Some(Value::Object(target)),
+            (Value::Object(score), Value::Null) => Some(Value::Object(score)),
+            _ => return Err(invalid("ml_local_replay_overlay_required")),
+        }
+    } else { None };
+    let simulation_order_reference = plan.simulation_order_reference.take();
+    let simulation_execution_calibration = plan.simulation_execution_calibration.take();
     let task = Task::parse(&plan.kind)?;
     let inline_stress = plan.inline_stress.take();
     let inline_backtest_analysis = plan.inline_backtest_analysis.take();
@@ -718,7 +758,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         if source.read(&mut [0])? != 0 { return Err(invalid("RUST_STUDIO_TRAILING_INPUT")); }
         return studio::build(input, output, task, report_only, clock, false, None, inline_backtest_analysis);
     }
-    if let Some(width) = native_workflow_width(&plan) {
+    if let Some(width) = native_workflow_width(&plan)? {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
@@ -727,6 +767,38 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
         let mut buffered_primary = None;
+        if let Some(overlay) = overlay {
+            if program.requires_context() {
+                return Err(invalid("ml_local_replay_requires_one_economic_clock"));
+            }
+            ready(format!("READY {}\n", program.timeframe).as_bytes())?;
+            let rows = Bars::instrument(&mut source, width, end, plan.tick_size()).collect::<Result<Vec<_>>>()?;
+            if source.read(&mut [0])? != 0 {
+                return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
+            }
+            let split = rows.partition_point(|bar| bar.start < start);
+            let mut projection = super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?;
+            let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
+                return Err(invalid("ml_projected_signals_invalid"));
+            };
+            let signals = signals.into_iter().map(|signal| {
+                let timestamp = signal["timestamp"].as_str().and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                    .ok_or_else(|| invalid("ml_projected_signal_clock_invalid"))?.timestamp();
+                Ok((timestamp, signal))
+            }).collect::<Result<BTreeMap<_, _>>>()?;
+            let input = program.replay_report(&workflow, rows.into_iter().map(|bar| Ok(bar.into())), ledger, capture,
+                &plan, start, plan_digest, Some(signals))?;
+            let super::ReportReplay::SingleClock(facts) = input.replay else {
+                return Err(invalid("ml_local_replay_report_missing"));
+            };
+            let path = output.join("ml-execution-evidence.json");
+            let mut receipt = BufWriter::new(fs::File::create_new(path)?);
+            serde_json::to_writer(&mut receipt, &json!({
+                "schemaVersion":"local-frozen-ml-execution-evidence.v1",
+                "projection":projection["metrics"],"executionTrace":facts.trace,"tradeList":facts.trades,
+            }))?;
+            return receipt.flush().map_err(Into::into);
+        }
         if program.requires_context() {
             let contexts = program.context_sources();
             let mut series: Vec<_> = contexts.iter().copied().collect();
@@ -754,14 +826,16 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             ready(format!("READY {}\n", program.timeframe).as_bytes())?;
         }
         let mut input = if let Some(rows) = buffered_primary {
-            program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest)?
+            program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest, None)?
         } else if plan.daily_clock_owner.is_some() {
             let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size());
-            program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest)?
+            program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         } else {
             let bars = Bars::instrument(&mut source, width, end, plan.tick_size());
-            program.replay_report(&workflow, bars.map(|row|row.map(Into::into)), ledger, capture, &plan, start, plan_digest)?
+            program.replay_report(&workflow, bars.map(|row|row.map(Into::into)), ledger, capture, &plan, start, plan_digest, None)?
         };
+        input.spec.simulation_order_reference = simulation_order_reference;
+        input.spec.simulation_execution_calibration = simulation_execution_calibration;
         if let Some(receipt) = upload {
             let request = input.spec.request.as_mut().ok_or_else(|| invalid("missing uploaded backtest request"))?;
             receipt.restore(&mut source, request)?;
@@ -810,7 +884,8 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, stock_fees: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: Some(plan.request), request_identity: plan.request_identity,
-            backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),
+            backtest_metadata: plan.backtest_metadata, simulation_order_reference, simulation_execution_calibration,
+            record_account: matches!(task, Task::Simulation),
             trace_limit,
             manifest_digest: plan_digest, workflow: plan.workflow,
         },

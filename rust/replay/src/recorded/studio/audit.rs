@@ -340,15 +340,16 @@ impl Audit {
                         .ok_or_else(|| invalid("admission observation has no sequence"))?;
                     let quantity = source.signal["quantity"].as_f64().filter(|quantity|*quantity>0.0)
                         .unwrap_or(default_preview_quantity);
-                    let (slippage, loss, fill) = super::simulation::preview_values(quantity);
-                    preview_totals[0] += slippage;
-                    preview_totals[1] += loss;
-                    preview_totals[2] += fill;
+                    let preview = super::asset_execution::Estimate::new(
+                        quantity, 0.0, 0.0, input.spec.simulation_execution_calibration.as_ref());
+                    preview_totals[0] += preview.slippage;
+                    preview_totals[1] += preview.loss_probability;
+                    preview_totals[2] += preview.fill_probability;
                     if let Some(orders) = &mut orders {
                         orders.push(json!({"sourceSignalKey":key,"timestamp":utc_clock(*time),"symbol":input.spec.symbol(),
                             "side":source.signal["action"],"quantity":quantity,"status":"simulated","experimentId":"baseline",
                             "historicalExecution":{"state":"NOT_FILLED","reason":"historical_lifecycle_not_filled"},
-                            "executionPreview":super::simulation::preview(quantity)}));
+                            "executionPreview":preview.preview()}));
                     }
                     if *paired {
                         // The reference recorder marks the original held-position context before EE admits the reentry.

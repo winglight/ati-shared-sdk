@@ -180,32 +180,157 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             await backtest._run(run_id)
     else:
         summary = studio.StudioSimulationRunSummary.model_validate(held)
+        asset_simulation = None
+        use_calibration = getattr(args, "calibrated_simulation", False)
+        model_overlay = any((request.ml_decision_overlay, request.ml_signal_score_overlay, request.ml_target_position_overlay))
+        if use_calibration or model_overlay:
+            from ati_shared_sdk.common.simulation_model import build_asset_execution_calibration
+            from ati_shared_sdk.simulation import SimulationService
+
+            class FrozenExecutionHistory:
+                async def build_execution_calibration_profile(self, *, min_samples, trade_candidate, **_):
+                    rows = []
+                    if use_calibration:
+                        assert trade_candidate["symbol"] == request.symbols[0]
+                        assert trade_candidate["strategy_id"] == request.workflow_id
+                        assert trade_candidate["order_type"] == "MKT"
+                        rows = [{"requestedPrice": 100, "fillPrice": 100.25 + (index % 4) * 0.25,
+                                 "orderedQuantity": 1, "filledQuantity": 1,
+                                 "realizedPnl": -2 if index % 4 == 0 else 1}
+                                for index in range(24)]
+                    return build_asset_execution_calibration(rows, min_samples=min_samples, source="orders.order_fills")
+
+                async def create_completed_run(self, **_):
+                    pass
+
+            asset_simulation = SimulationService(repository=FrozenExecutionHistory())
+
+        class CapturedSimulationRunner(studio.StudioSimulationRunner):
+            def _capture_ml_projection(self, replay_data, overlay, result):
+                stem = args.output / "ml-projection"
+                bars = [
+                    {
+                        "timestamp": self._overlay_timestamp_iso(row.get("timestamp") or row.get("time")),
+                        "closeTime": self._overlay_bar_close_timestamp_iso(row, request.timeframe),
+                        "close": row["close"],
+                    }
+                    for row in replay_data.primary_bars
+                ]
+                stem.with_suffix(".input.json").write_text(json.dumps({
+                    "symbol": replay_data.primary_symbol, "bars": bars,
+                    "overlay": overlay.model_dump(mode="json", by_alias=True),
+                }, allow_nan=False))
+                signals, metrics = result
+                stem.with_suffix(".python.json").write_text(json.dumps({"signals": signals, "metrics": metrics}, allow_nan=False))
+                return result
+
+            def _signals_from_ml_signal_score_overlay(self, *, replay_data, request):
+                result = super()._signals_from_ml_signal_score_overlay(replay_data=replay_data, request=request)
+                return self._capture_ml_projection(replay_data, request.ml_signal_score_overlay, result)
+
+            def _signals_from_ml_target_position_overlay(self, *, replay_data, request):
+                result = super()._signals_from_ml_target_position_overlay(replay_data=replay_data, request=request)
+                return self._capture_ml_projection(replay_data, request.ml_target_position_overlay, result)
+
+            def _apply_ml_candidate_decision_overlay(self, signals, *, replay_data, request):
+                result = super()._apply_ml_candidate_decision_overlay(
+                    signals, replay_data=replay_data, request=request)
+                if not args.verify_ml_projection or request.ml_decision_overlay is None:
+                    return result
+                from strategy_studio_service.candidate_clock import resolve_candidate_clock
+                from strategy_studio_service.simulation_runner import _ENTRY_SIGNAL_ACTIONS, _signal_timestamp_value
+
+                source = [
+                    signal for signal in signals
+                    if str(signal.get("action") or signal.get("side") or "").strip().upper() in _ENTRY_SIGNAL_ACTIONS
+                ]
+                bars = self._bars_for_signals(replay_data.primary_bars, source)
+                observations = []
+                for signal in signals:
+                    event_time = decision_time = None
+                    if str(signal.get("action") or signal.get("side") or "").strip().upper() in _ENTRY_SIGNAL_ACTIONS:
+                        event_time = self._timestamp_iso(_signal_timestamp_value(signal))
+                        bar = bars[event_time]
+                        decision_time = self._bar_close_timestamp_iso(bar, request.timeframe)
+                        event_time, decision_time, _ = resolve_candidate_clock(
+                            signal, bar, request, primary_event_time=event_time,
+                            primary_available_at=decision_time)
+                    observations.append({"signal": studio.json_value(signal),
+                                         "eventTime": event_time, "decisionTime": decision_time})
+                stem = args.output / "ml-projection"
+                stem.with_suffix(".input.json").write_text(json.dumps({
+                    "primarySymbol": replay_data.primary_symbol,
+                    "inputSignals": observations,
+                    "overlay": request.ml_decision_overlay.model_dump(mode="json", by_alias=True),
+                }, allow_nan=False))
+                projected, metrics = result
+                stem.with_suffix(".python.json").write_text(json.dumps({
+                    "signals": [studio.json_value(signal) for signal in projected], "metrics": metrics,
+                }, allow_nan=False))
+                return result
+
+            async def _persist_baseline_events(self, run_id, baseline):
+                await super()._persist_baseline_events(run_id, baseline)
+                if not model_overlay:
+                    return
+                event_file = args.output / f"simulation-{implementation}-legacy-events.jsonl"
+                with event_file.open("w") as stream:
+                    for phase, rows in (
+                        ("signal", baseline.signals), ("risk", baseline.risk_events),
+                        ("exit", baseline.exit_events), ("order", baseline.order_events), ("trade", baseline.trade_events),
+                    ):
+                        for ordinal, row in enumerate(rows, 1):
+                            event = {"phase": phase, "ordinal": ordinal, "facts": studio.json_value(row)}
+                            stream.write(json.dumps(event, allow_nan=False, sort_keys=True) + "\n")
+
+            def _monte_carlo_input_from_runtime_details(self, **options):
+                value = super()._monte_carlo_input_from_runtime_details(**options)
+                (args.output / f"simulation-{implementation}-stress-input.json").write_text(
+                    value.model_dump_json(by_alias=True, exclude_none=True))
+                return value
+
         if getattr(args, "simulation_stress", False):
             from check_local_shared_account_studio import AnalysisJournal as SimulationAnalysisJournal, AnalysisRepository
 
             analysis = AnalysisRepository()
             journal = SimulationAnalysisJournal(request, summary)
 
-            class CapturedSimulationRunner(studio.StudioSimulationRunner):
-                def _monte_carlo_input_from_runtime_details(self, **options):
-                    value = super()._monte_carlo_input_from_runtime_details(**options)
-                    (args.output / f"simulation-{implementation}-stress-input.json").write_text(
-                        value.model_dump_json(by_alias=True, exclude_none=True))
-                    return value
-
             simulation = CapturedSimulationRunner(service, journal, backtest_runner=backtest,
                                                    historical_market_data=market, rust_historical_worker=adapter,
-                                                   monte_carlo_repository=analysis)
+                                                   monte_carlo_repository=analysis, asset_simulation_service=asset_simulation)
         else:
             analysis = None
             journal = studio.SimulationJournal(request, summary)
-            simulation = studio.StudioSimulationRunner(service, journal, backtest_runner=backtest,
-                                                       historical_market_data=market, rust_historical_worker=adapter)
+            simulation = CapturedSimulationRunner(service, journal, backtest_runner=backtest,
+                                                   historical_market_data=market, rust_historical_worker=adapter,
+                                                   asset_simulation_service=asset_simulation)
+        if (reference := getattr(args, "order_reference", None)) is not None:
+            key = simulation._backtest_target_cache_key(request, service.workflow)
+            source = "matched_backtest_fixture"
+            if args.incompatible_reference:
+                source += ".riskPolicy=incompatible"
+            simulation._backtest_signal_target_cache[key] = (reference, source)
         await simulation._run(run_id)
         if analysis is not None and analysis.report is not None:
             (args.output / f"simulation-{implementation}-stress.json").write_text(json.dumps(analysis.report, allow_nan=False))
     if summary.status not in {"completed", "passed"} or journal.report is None:
         raise ValueError(f"{implementation} {kind} {summary.status}: {summary.error or summary.status_message}")
+    if getattr(args, "verify_ml_projection", False):
+        projection_input = args.output / "ml-projection.input.json"
+        projection = await asyncio.create_subprocess_exec(
+            str(args.rust_bin), "historical-studio-local-ml-projection",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        native, error = await projection.communicate(projection_input.read_bytes())
+        if projection.returncode != 0:
+            raise ValueError(error.decode(errors="replace"))
+        expected = json.loads((args.output / "ml-projection.python.json").read_bytes())
+        candidate = json.loads(native)
+        if difference := first_diff(expected, candidate):
+            raise ValueError(f"ML decision projection differs at {difference}")
+        (args.output / "ml-projection.rust.json").write_bytes(native)
+        print(json.dumps({"completeMlProjection":True,"sourceDecisions":expected["metrics"]["matchedHoldoutDecisions"],
+                          "signals":len(expected["signals"]),"schemaVersion":expected["metrics"]["schemaVersion"]}), flush=True)
     if artifact := getattr(journal, "artifact", None):
         (args.output / f"{kind}-{implementation}-artifact.json").write_text(json.dumps(artifact, allow_nan=False))
     destination = args.output / f"{kind}-{implementation}.json"
@@ -214,7 +339,86 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     else:
         destination.write_text(json.dumps(journal.report, allow_nan=False))
     report = json.loads(destination.read_text()) if readback else None
+    if getattr(args, "verify_ml_execution", False):
+        await capture_native_ml_execution(args, run_id, service.workflow, request, market)
     return report, perf_counter() - start
+
+
+async def capture_native_ml_execution(args, run_id, workflow, request, market):
+    from ati_shared_sdk.common.market_data.history_execution import execution_start
+    from ati_shared_sdk.common.rust_historical import _encode_plan, _write_series
+    from strategy_studio_service.rust_historical_worker import _frozen_account_risk
+    from strategy_studio_service.simulation_run_evidence import expected_request_identity
+
+    output = args.output / "native-ml-execution"
+    payload = request.model_dump(mode="json", by_alias=True)
+    frame = _encode_plan(
+        kind="simulation", run_id=run_id, workflow=workflow.model_dump(mode="json", by_alias=True, exclude_none=True),
+        request=payload, start=request.start_time, end=request.end_time, execution_start=execution_start(request),
+        request_identity=expected_request_identity(payload), report_only=False,
+        **_frozen_account_risk("simulation", workflow, request),
+    )
+    process = await asyncio.create_subprocess_exec(
+        str(args.rust_bin), "historical-studio-local-ml-replay", str(output),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    error = asyncio.create_task(process.stderr.read())
+    try:
+        process.stdin.write(frame)
+        await process.stdin.drain()
+        ready = await process.stdout.readline()
+        if ready != f"READY {request.timeframe}\n".encode():
+            process.stdin.close()
+            await process.wait()
+            raise ValueError((await error).decode(errors="replace") or f"unexpected ML replay receipt {ready!r}")
+        width = studio.StudioBacktestRunner._timeframe_seconds(request.timeframe)
+        await _write_series(process.stdin, market.iter_rust_studio_bars(request, request.symbols[0], request.timeframe),
+                            width, preserve_close_aliases=True)
+        process.stdin.close()
+        if await process.wait() != 0:
+            raise ValueError((await error).decode(errors="replace"))
+    finally:
+        process.stdin.close()
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        await error
+    candidate = json.loads((output / "ml-execution-evidence.json").read_bytes())
+    legacy = [json.loads(line) for line in
+              (args.output / "simulation-python-legacy-events.jsonl").read_text().splitlines()]
+
+    def timestamp(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC).isoformat()
+
+    def economic_trade(row):
+        fields = ("symbol", "side", "quantity", "entryPrice", "exitPrice", "exitReason", "pointValue",
+                  "grossPnl", "entryCommission", "exitCommission", "commission", "pnl",
+                  "holdingBars", "holdingSeconds", "maePoints", "mfePoints")
+        return {key: row[key] for key in fields} | {
+            "entryTime": timestamp(row["entryTime"]), "exitTime": timestamp(row["exitTime"]),
+            "sourceSignalKey": row["entryOrder"]["sourceSignalKey"],
+        }
+
+    def economic_fill(key, event_time, row):
+        return {"sourceSignalKey": key, "timestamp": timestamp(event_time),
+                "price": row["price"], "quantity": row["quantity"]}
+
+    python_trades = [economic_trade(event["facts"]) for event in legacy if event["phase"] == "trade"]
+    rust_trades = [economic_trade(trade) for trade in candidate["tradeList"]]
+    if difference := first_diff(python_trades, rust_trades):
+        raise ValueError(f"ML settlement economics differ at {difference}")
+    python_fills = [
+        economic_fill(order["sourceSignalKey"], order["historicalExecution"]["timestamp"], order["historicalExecution"])
+        for event in legacy if event["phase"] == "order" for order in (event["facts"],)
+        if (order.get("historicalExecution") or {}).get("state") == "FILLED"
+    ]
+    rust_fills = [economic_fill(event["sourceSignalKey"], event["eventTime"], event["facts"])
+                  for event in candidate["executionTrace"]["events"] if event["kind"] == "FILL"]
+    if difference := first_diff(python_fills, rust_fills):
+        raise ValueError(f"ML fills differ at {difference}")
+    proof = {"matchedFills": len(rust_fills), "matchedSettlements": len(rust_trades), "scoredBars": candidate["executionTrace"]["observedBars"]}
+    (output / "economic-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
+    print(json.dumps(proof), flush=True)
 
 
 def compare_run_artifacts(output, kind, reference, candidate):
@@ -577,6 +781,14 @@ async def verify(args):
                     packet["request"]["optimizationObjective"] = args.optimization_objective
                 if args.signal_target is not None:
                     packet["request"]["template"]["parameterSweep"]["targetSignalsPerDay"] = args.signal_target
+                if args.simulation_overlay:
+                    overlay = json.loads(args.simulation_overlay.read_text())
+                    direct_overlays = ({"mlSignalScoreOverlay"}, {"mlTargetPositionOverlay"})
+                    if set(overlay) not in direct_overlays + ({"mlDecisionOverlay"},):
+                        raise ValueError("expected one frozen simulation overlay")
+                    if args.verify_ml_execution and set(overlay) not in direct_overlays:
+                        raise ValueError("standalone execution requires a signal-score or target-position overlay")
+                    packet["request"].update(overlay)
                 if args.simulation_stress:
                     packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 100}
                 if args.simulation_workflow_exits:
@@ -755,6 +967,13 @@ def main():
     parser.add_argument("--analysis-template", action="append", help="Select an existing historical simulation analysis template")
     parser.add_argument("--optimization-objective", help="Preserve the selected objective in the simulation report")
     parser.add_argument("--signal-target", type=float, help="Use the existing target signal frequency")
+    parser.add_argument("--simulation-overlay", type=Path, help="Use a frozen existing simulation ML overlay")
+    parser.add_argument("--calibrated-simulation", action="store_true",
+                        help="Freeze identical asset execution calibration for both workers")
+    parser.add_argument("--verify-ml-projection", action="store_true", help="Compare the standalone native projection of a frozen ML overlay")
+    parser.add_argument("--verify-ml-execution", action="store_true", help="Capture native economic evidence for the projected decisions")
+    parser.add_argument("--order-reference", type=float, help="Supply an existing matching backtest order frequency")
+    parser.add_argument("--incompatible-reference", action="store_true", help="Mark the matching backtest risk policy as incompatible")
     parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
@@ -772,6 +991,10 @@ def main():
         parser.error("--cold-local-output requires cold repetitions")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
+    if args.verify_ml_projection and (not args.python_only or args.kind != ["simulation"] or args.simulation_overlay is None):
+        parser.error("--verify-ml-projection requires a frozen overlay and --kind simulation --python-only")
+    if args.verify_ml_execution and not args.verify_ml_projection:
+        parser.error("--verify-ml-execution also requires --verify-ml-projection")
     if args.warmup_skip < 0:
         parser.error("--warmup-skip must be nonnegative")
     if args.simulation_stress and (args.cold_repeats or args.report_only or args.python_only):

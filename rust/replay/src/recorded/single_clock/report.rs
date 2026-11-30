@@ -657,6 +657,8 @@ impl<'a> Capture<'a> {
                 point_value: self.plan.execution.point_value, tick_size: self.plan.execution.tick_size,
                 request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
+                simulation_order_reference: None,
+                simulation_execution_calibration: None,
                 record_account: false, trace_limit, manifest_digest, workflow,
             },
             facts: ReportFacts { schema: "ati-local-single-clock-studio.v1", execution, account: self.account },

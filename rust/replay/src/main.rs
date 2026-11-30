@@ -72,12 +72,20 @@ fn run() -> Result<()> {
         if command == "historical-studio-check" {
             return recorded::check_historical(io::stdin().lock());
         }
+        if command == "historical-studio-local-ml-projection" {
+            return recorded::run_ml_projection(io::stdin().lock(), io::stdout().lock());
+        }
         if command == "historical-studio-simulation-stress" {
             return analysis_receipt(simulation_stress::run(io::stdin().lock(), BufWriter::new(io::stdout().lock())));
         }
         if command == "historical-studio-backtest-analysis" {
             return analysis_receipt(backtest_analysis::run(io::stdin().lock(), BufWriter::new(io::stdout().lock())));
         }
+    }
+    if let [command, output] = args.as_slice()
+        && command == "historical-studio-local-ml-replay"
+    {
+        return recorded::run_local_ml_replay(&PathBuf::from(output), io::stdin().lock());
     }
     if let [command, output] = args.as_slice()
         && command == "historical-studio"

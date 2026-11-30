@@ -1,5 +1,6 @@
 //! Single-process Studio report construction for the recorded BBE75 contract.
 
+pub(super) mod asset_execution;
 mod audit;
 mod backtest;
 pub(super) mod metrics;

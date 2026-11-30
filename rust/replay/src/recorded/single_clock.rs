@@ -13,6 +13,7 @@ mod feedback;
 pub(super) mod lifecycle;
 mod machine;
 pub(super) mod market_close;
+mod market_regime;
 mod multi_asset;
 mod next_open;
 pub(super) mod report;
@@ -864,6 +865,7 @@ enum FeatureStep<'a> {
     MultiAssetAlign(multi_asset::Alignment<'a>),
     SyntheticSpread(multi_asset::Spread),
     RollingStatistics(rolling_statistics::RollingStatistics),
+    MarketRegime(market_regime::Classifier<'a>),
     VolumeProfile(volume_profile::Profile<'a>),
     Transform { features: Features, warmup: bool },
 }
@@ -876,6 +878,7 @@ enum FeatureStage<'a> {
     MultiAssetAlign(multi_asset::Definition<'a>),
     SyntheticSpread(&'a Value),
     RollingStatistics(&'a Value),
+    MarketRegime(market_regime::Classifier<'a>),
     VolumeProfile(volume_profile::Profile<'a>),
     Transform(&'a str, &'a Value),
 }
@@ -1033,6 +1036,19 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 stages.push(FeatureStage::VolumeProfile(profile));
                 break;
             }
+            "feature.market_regime_classifier" => {
+                config(upstream, "feature.market_regime_classifier")?;
+                stage_nodes.insert(upstream);
+                let (primary, classifier, context_sources) = market_regime::Classifier::compile(&graph, upstream)?;
+                extra_edges += graph.incoming(upstream).len() - 1;
+                merge_nodes.extend(context_sources);
+                stages.push(FeatureStage::MarketRegime(classifier));
+                if graph.node_type(primary) == "source.market_bars" {
+                    market_source = Some(primary);
+                    break;
+                }
+                upstream = primary;
+            }
             _ => break,
         }
     }
@@ -1146,6 +1162,11 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 names.extend(profile.columns().map(str::to_owned));
                 FeatureStep::VolumeProfile(profile)
             }
+            FeatureStage::MarketRegime(classifier) => {
+                names.truncate(RAW_FIELDS.len());
+                names.extend(market_regime::COLUMNS.into_iter().map(str::to_owned));
+                FeatureStep::MarketRegime(classifier)
+            }
             FeatureStage::Transform(id, config) => {
                 warmup &= !matches!(steps.last(), Some(FeatureStep::Feedback(_)));
                 let transform = Features::compile_computations(config, width, names, true)?.for_node(id);
@@ -1238,7 +1259,7 @@ fn execute(
         let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled(),
             super::historical::task_exit_rules(&plan.request, &workflow)?.as_ref())?;
         let capture = report::Capture::new(output, plan, score_start, input_end, report_only, super::studio::trace::DEFAULT_LIMIT)?;
-        let input = program.replay_report(&workflow, bars.into_iter().map(|bar| Ok(bar.into())), ledger, capture, plan, score_start, digest)?;
+        let input = program.replay_report(&workflow, bars.into_iter().map(|bar| Ok(bar.into())), ledger, capture, plan, score_start, digest, None)?;
         return studio::build(input, output, plan.task()?, report_only, started, true, None, None);
     }
     let lower = match mode {
@@ -1342,6 +1363,7 @@ impl<'workflow> Program<'workflow> {
             match step {
                 FeatureStep::AsOf(join) => sources.extend(join.sources()),
                 FeatureStep::MultiAssetAlign(join) => sources.extend(join.sources()),
+                FeatureStep::MarketRegime(classifier) => sources.extend(classifier.sources()),
                 FeatureStep::VolumeProfile(profile) => sources.extend(profile.source()),
                 _ => {}
             }
@@ -1351,7 +1373,8 @@ impl<'workflow> Program<'workflow> {
 
     pub(super) fn requires_context(&self) -> bool {
         self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_) | FeatureStep::MultiAssetAlign(_))
-            || matches!(step, FeatureStep::VolumeProfile(profile) if profile.source().is_some()))
+            || matches!(step, FeatureStep::VolumeProfile(profile) if profile.source().is_some())
+            || matches!(step, FeatureStep::MarketRegime(classifier) if classifier.sources().next().is_some()))
     }
 
     pub(super) fn bind_cash(&mut self, plan: &report::Plan) -> Result<()> {
@@ -1365,6 +1388,7 @@ impl<'workflow> Program<'workflow> {
                 FeatureStep::Transform {features,..} => features.bind_cash(calendar)?,
                 FeatureStep::AsOf(join) => join.bind_cash(calendar)?,
                 FeatureStep::MultiAssetAlign(join) => join.bind_cash(calendar)?,
+                FeatureStep::MarketRegime(classifier) => classifier.bind_cash(calendar)?,
                 FeatureStep::RowMerge(merge) => merge.bind_cash(calendar)?,
                 _=>{}
             }
@@ -1377,6 +1401,7 @@ impl<'workflow> Program<'workflow> {
             match step {
                 FeatureStep::AsOf(join) => join.bind_source(source, rows),
                 FeatureStep::MultiAssetAlign(join) => join.bind_source(source, rows),
+                FeatureStep::MarketRegime(classifier) => classifier.bind_source(source, rows),
                 FeatureStep::VolumeProfile(profile) => profile.bind_source(source, rows),
                 _ => {}
             }
@@ -1444,6 +1469,7 @@ impl<'workflow> Program<'workflow> {
                     if !spread.step(&mut row)? { return Ok((Vec::new(), transitions)); }
                 }
                 FeatureStep::VolumeProfile(profile) => profile.step(&mut row, bar, clock)?,
+                FeatureStep::MarketRegime(classifier) => classifier.step(&mut row, bar, clock.symbol, clock.timeframe)?,
                 FeatureStep::Transform { features, warmup } => {
                     if self.stateful && position.is_none() && !*warmup {
                         break;
@@ -1515,12 +1541,13 @@ impl<'workflow> Program<'workflow> {
     pub(super) fn replay_report<'a>(
         mut self, workflow: &Value, bars: impl Iterator<Item = Result<super::historical::Frame>>,
         mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
-        plan: &'a report::Plan, score_start: i64, digest: String,
+        plan: &'a report::Plan, score_start: i64, digest: String, mut projected_signals: Option<BTreeMap<i64, Value>>,
     ) -> Result<ReportInput> {
         self.bind_cash(plan)?;
         if self.router.is_some() && plan.entry_capacity.is_some() {
             return Err(invalid("routed positions require a single fill-confirmed owner"));
         }
+        ledger.projected_model = projected_signals.is_some();
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
         let mut source = bars.filter(|row| row.as_ref().map_or(true, |frame| {
@@ -1529,7 +1556,7 @@ impl<'workflow> Program<'workflow> {
         }));
         let kernels = self.directional_kernels();
         let mut buffered = Vec::new();
-        if !kernels.is_empty() {
+        if !kernels.is_empty() && projected_signals.is_none() {
             let mut seeds = kernels.iter().map(|kernel| kernel.seed()).collect::<Vec<_>>();
             for row in source.by_ref() {
                 let frame = row?;
@@ -1559,6 +1586,14 @@ impl<'workflow> Program<'workflow> {
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
             let snapshot = (bar.start >= score_start).then(|| ledger.feedback_snapshot()).flatten();
             let mut open = ledger.open_source_bar(bar, daily)?;
+            if let Some(projected) = &mut projected_signals {
+                if bar.start >= score_start {
+                    let step = ledger.close_projected_bar(bar, open, projected.remove(&bar.start), self.symbol, last)?;
+                    capture.observe(bar, scored, step)?;
+                    scored += 1;
+                }
+                continue;
+            }
             let position = (bar.start >= score_start && self.stateful).then(|| ledger.position_snapshot());
             let (row, _) = self.features_at(bar, &clock, index, snapshot.as_ref(), position, false)?;
             let signal_index = self.signal_index(if preserve_source_ordinal { index } else { decision_rows }, scored);
@@ -1595,12 +1630,16 @@ impl<'workflow> Program<'workflow> {
             scored += 1;
             self.retain_decision_row(&mut history, history_capacity, bar, row, false);
         }
+        if projected_signals.is_some_and(|signals| !signals.is_empty()) {
+            return Err(invalid("ml_projected_signal_unobserved"));
+        }
         self.features.emit_computations(&mut capture)?;
         for step in &self.steps {
             match step {
                 FeatureStep::Transform { features, .. } => features.emit_computations(&mut capture)?,
                 FeatureStep::AsOf(join) => join.emit_computations(&mut capture)?,
                 FeatureStep::MultiAssetAlign(join) => join.emit_computations(&mut capture)?,
+                FeatureStep::MarketRegime(classifier) => classifier.emit_computations(&mut capture)?,
                 FeatureStep::RowMerge(merge) => merge.emit_computations(&mut capture)?,
                 _ => {}
             }
