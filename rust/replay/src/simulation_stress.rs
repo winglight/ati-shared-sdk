@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 use crate::{Result, invalid};
 
+mod presentation;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Config {
@@ -310,6 +312,16 @@ impl Input {
             return Err(invalid("invalid simulation stress input"));
         }
         Ok(self.report())
+    }
+
+    pub(crate) fn evaluate_inline(&self, simulation: &Value) -> Result<Value> {
+        let mut report = self.evaluate()?;
+        report["calculations"] = presentation::calculations(&report);
+        let decision = presentation::final_decision(simulation, &report);
+        report["proposedAction"] = decision["primaryAction"].clone();
+        report["aiEvaluationDecision"] = decision["aiEvaluationDecision"].clone();
+        report["finalDecision"] = decision;
+        Ok(report)
     }
 
     fn report(&self) -> Value {

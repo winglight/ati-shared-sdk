@@ -177,9 +177,12 @@ def compare_simulation_stress(output, run_id):
         assert report["source"].pop("inputHash") == stable_input_hash(input_set)
         analysis_id = report.pop("analysisId")
         assert report["compareMetrics"].pop("analysisId") == analysis_id
-        assert report["finalDecision"]["sourceConclusions"]["monteCarlo"].pop("analysisId") == analysis_id
         if implementation == "rust":
             assert native["report"]["analysisId"] == analysis_id
+            for field in ("calculations", "finalDecision", "proposedAction", "aiEvaluationDecision"):
+                if difference := first_diff(native["report"][field], report[field]):
+                    raise ValueError(f"Rust inline analysis {field} changed before readback at {difference}")
+        assert report["finalDecision"]["sourceConclusions"]["monteCarlo"].pop("analysisId") == analysis_id
         report.pop("generatedAt")
         analyses.append(report)
         execution_inputs.append([input_set.order_events, input_set.risk_events, input_set.signal_events, input_set.exit_events])
@@ -266,7 +269,7 @@ async def bind_session_proof(kind, packet, request, locator, bars):
     from ati_shared_sdk.common.market_data.session_coverage import SessionCoverageAccumulator
     from ati_shared_sdk.common.strategy_execution import StrategySessionClose
 
-    policy = request.execution.strategySessionClose
+    policy = getattr(request.execution, "strategySessionClose", None)
     if policy is None:
         return request
     policy = StrategySessionClose.model_validate(policy)

@@ -113,7 +113,7 @@ pub(super) fn inline_stress(config: StressConfig, report: &Value, orders: &[Valu
         "workflowVersion":report["workflow"]["workflowVersion"]});
     StressInput {analysis_id:config.analysis_id,source,generated_at:Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),
         seed:config.seed,iteration_count:config.iteration_count,methods:config.methods,constraints:config.constraints,stress:config.stress,
-        orders:rows,risks:Vec::new(),signal_days:Vec::new(),diagnostics:report["signalDiagnostics"].clone()}.evaluate()
+        orders:rows,risks:Vec::new(),signal_days:Vec::new(),diagnostics:report["signalDiagnostics"].clone()}.evaluate_inline(report)
 }
 
 pub(super) fn preview(quantity: f64) -> Value {
