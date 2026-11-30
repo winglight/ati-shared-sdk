@@ -69,7 +69,8 @@ fn risk(audit: &Audit) -> Value {
     let mut input_errors = 0;
     let reasons: Vec<_> = audit.risk_block_reasons.iter().map(|((kind, reason), count)| {
         *blocked_by_rule.entry(kind.as_str()).or_insert(0) += count;
-        if reason == "max risk per trade could not be evaluated: missing stop distance inputs" {
+        if matches!(reason.as_str(), "max risk per trade could not be evaluated: missing stop distance inputs"
+            | "required stop reference or entry price is missing") {
             input_errors += count;
         }
         json!({"ruleType":kind,"reason":reason,"count":count})
@@ -398,7 +399,8 @@ pub(super) fn build(
     let has_fills = n > 0;
     let totals_match =
         |field: &str, total: f64| (trade[field].as_f64().unwrap_or(f64::NAN) - total).abs() <= 0.01;
-    let legacy_checks = json!({"causalAdmissionComplete":true,"allOrdersClosed":has_fills,"filledQuantitiesMatch":has_fills,
+    let admission_complete = audit.geometry_rejected == 0;
+    let legacy_checks = json!({"causalAdmissionComplete":admission_complete,"allOrdersClosed":has_fills && admission_complete,"filledQuantitiesMatch":has_fills,
         "perTradeFeesMatch":has_fills,"perTradeNetPnlMatches":has_fills,"aggregateNetPnlMatches":totals_match("totalPnl",data.net_sum),
         "aggregateFeesMatch":totals_match("commission",data.fees)});
     let passed = legacy_checks
@@ -510,7 +512,8 @@ pub(super) fn build(
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
         "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":has_fills.then_some(input.spec.quantity),"maxFillQuantity":has_fills.then_some(input.spec.quantity),
-             "closedPositions":closed_positions,"orderCount":closed_positions,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled,
+             "closedPositions":closed_positions,"orderCount":closed_positions + audit.geometry_rejected,
+             "estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled - audit.geometry_rejected,
              "partialExitCount":n-closed_positions,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),

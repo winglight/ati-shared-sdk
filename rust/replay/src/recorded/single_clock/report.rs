@@ -38,6 +38,7 @@ pub(in crate::recorded) struct Plan {
     pub(super) session_policy: Option<session::Policy>,
     #[serde(skip)]
     pub(super) entry_price_bounds: Option<EntryPriceBounds>,
+    pub(super) entry_geometry: bool,
     #[serde(skip)]
     account_configuration: Option<Value>,
     chart: Option<Chart>,
@@ -109,6 +110,7 @@ impl Plan {
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
             account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
+            entry_geometry: false,
         }.validate(true, admission)
     }
 
@@ -159,6 +161,12 @@ impl Plan {
         let entry_price_bounds = EntryPriceBounds::compile(&execution["strategyEntryPriceBounds"])?;
         if entry_price_bounds.is_some() && !matches!(fill, FillModel::NextOpen) {
             return Err(invalid("strategy entry price bounds require next-open market fills"));
+        }
+        let geometry = &execution["strategyEntryGeometry"];
+        let entry_geometry = !geometry.is_null();
+        if entry_geometry && (!matches!(fill, FillModel::NextOpen)
+            || geometry != &json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill"})) {
+            return Err(invalid("unsupported strategy entry geometry"));
         }
         let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
@@ -223,7 +231,7 @@ impl Plan {
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
-                "strategyEntryPriceBounds"
+                "strategyEntryPriceBounds" | "strategyEntryGeometry"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -274,6 +282,7 @@ impl Plan {
         self.exposure_limits = exposure_limits;
         self.session_policy = session_policy;
         self.entry_price_bounds = entry_price_bounds;
+        self.entry_geometry = entry_geometry;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)
@@ -498,6 +507,9 @@ impl Trace {
                 let mut facts = json!({"lifecycleState":row[2],"appliedEntry":row[3],"orderId":row[5]});
                 if !row[4].is_null() {
                     facts["reason"] = row[4].clone();
+                }
+                if row.as_array().is_some_and(|parts| parts.len() == 8) {
+                    facts["entryGeometry"] = row[6].clone();
                 }
                 facts
             }

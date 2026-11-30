@@ -2,6 +2,7 @@
 
 mod asof;
 mod decision;
+mod entry_risk;
 mod feedback;
 pub(super) mod lifecycle;
 mod machine;

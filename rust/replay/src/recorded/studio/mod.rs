@@ -260,7 +260,12 @@ fn trades<'a>(
     let mut remaining: BTreeMap<_, _> = entries.keys().map(|&time| (time, input.spec.quantity)).collect();
     let trades = input.facts.execution.exits.iter().enumerate().map(|(index, exit)| {
         let fill = entries.get(&exit.entry_time).ok_or_else(|| invalid("missing report fill"))?;
-        if exit.time <= fill.time {
+        let native_entry_protection = exit.time == fill.time
+            && exit.raw_price == fill.price
+            && matches!(&input.replay, ReportReplay::SingleClock(_))
+            && matches!(exit.reason.as_str(), "required_reference_take_profit_missing" | "invalid_reference_take_profit"
+                | "required_reference_stop_missing" | "reference_stop_crossed");
+        if exit.time < fill.time || (exit.time == fill.time && !native_entry_protection) {
             return Err(invalid("invalid report settlement time"));
         }
         let source = sources.get(&(fill.source, fill.source_occurrence)).ok_or_else(|| invalid("missing report source"))?;

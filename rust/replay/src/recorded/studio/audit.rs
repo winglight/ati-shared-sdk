@@ -65,6 +65,7 @@ pub(super) struct Audit {
     pub causal: Value,
     pub checked: usize,
     pub not_filled: usize,
+    pub geometry_rejected: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
     pub verified_blocks: BTreeMap<&'static str, usize>,
     pub orders: Option<Vec<Value>>,
@@ -123,7 +124,9 @@ impl Audit {
         let mut session = "";
         let mut session_balance = input.spec.initial_cash;
         let mut settled = BTreeSet::new();
+        let mut settled_at_entry = BTreeSet::new();
         let mut unfilled = BTreeSet::new();
+        let mut geometry_rejected = 0;
         let mut missing_account_evidence = Vec::new();
         for (before, step) in &receipt.steps {
             require(
@@ -202,7 +205,8 @@ impl Audit {
                             .ok_or_else(|| invalid("missing native risk rejection"))?;
                         let result = &decision["result"];
                         match result["type"].as_str() {
-                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade")) => {
+                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade"
+                                | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
                             }
@@ -462,7 +466,8 @@ impl Audit {
                         "journalSequence":sequence,"tradingDay":date(day),"tradingTimezone":"UTC"}));
                     active = Some((lot, input.spec.quantity));
                 }
-                Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } => {
+                Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. }
+                | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. } => {
                     let (key, submission) = pending_entry.take()
                         .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
                     require(active.is_none() && unfilled.insert(key), "invalid terminal entry with exposure")?;
@@ -475,6 +480,15 @@ impl Audit {
                             if !at_close { missing_account_evidence.push("missing_native_unfilled_disposition"); }
                             (utc_clock(*time).replace('T', " "), if *at_close { "REJECTED" } else { "FILLED" }, json!(1.0))
                         }
+                        Step::GeometryRejected { time, reason, geometry } => {
+                            geometry_rejected += 1;
+                            if let Some(orders) = &mut orders {
+                                let order = orders.last_mut().filter(|order| order["sourceSignalKey"] == key)
+                                    .ok_or_else(|| invalid("rejected entry geometry has no order projection"))?;
+                                order["historicalExecution"] = json!({"state":"REJECTED","reason":reason,"entryGeometry":geometry});
+                            }
+                            (utc_clock(*time).replace('T', " "), "REJECTED", json!(1.0))
+                        }
                         _ => (utc_clock(input.spec.end), "END_OF_WINDOW", json!(0)),
                     };
                     sequence += 1;
@@ -484,6 +498,10 @@ impl Audit {
                     let (entry, open_quantity) = active.ok_or_else(|| invalid("settlement has no active lot"))?;
                     let lot = settlements.next().ok_or_else(|| invalid("settlement has no report trade"))?;
                     let key = lot.source.key.as_str();
+                    if lot.fill.time == *time {
+                        settled_at_entry.insert(key);
+                        missing_account_evidence.push("missing_first_post_fill_observation");
+                    }
                     let quantity = lot.row["quantity"].as_f64().filter(|quantity| *quantity > 0.0 && *quantity <= open_quantity)
                         .ok_or_else(|| invalid("settlement exceeds observed account exposure"))?;
                     require(
@@ -536,6 +554,7 @@ impl Audit {
                     !proof["disposition"].is_null()
                         && (proof["orderIdentity"].is_null()
                             || unfilled.contains(key)
+                            || settled_at_entry.contains(key)
                             || !proof["firstPostFillSequence"].is_null())
                 }),
             "incomplete account lifecycle",
@@ -587,12 +606,13 @@ impl Audit {
             "startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),"timeframe":request["timeframe"],"observedBars":bars,"expectedBars":bars,
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
         let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked+risk_blocked,"orderEvents":checked,"tradeEvents":trades.len(),
-            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked,"notFilled":not_filled,"rejectedOrders":0});
+            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked,
+            "notFilled":not_filled-geometry_rejected,"rejectedOrders":0});
         let account_passed = missing_account_evidence.is_empty();
         let status = if account_passed { "PASS" } else { "INSUFFICIENT" };
         let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
-            "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":true});
+            "tradeChronology":settled_at_entry.is_empty(),"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":true});
         let summary = json!({"schemaVersion":VERSION,"status":status,"scope":SCOPE,"crossRunnerParity":false,
             "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":missing_account_evidence,"reasons":[]});
         let identity = input.spec.request_identity.clone().unwrap_or_else(|| json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
@@ -620,6 +640,7 @@ impl Audit {
             causal,
             checked,
             not_filled,
+            geometry_rejected,
             risk_block_reasons,
             verified_blocks,
             orders,

@@ -124,6 +124,7 @@ pub(super) enum Step {
     AccountCancelled { time: i64 },
     EntryExpired { time: i64 },
     EntryNotApplied { time: i64, at_close: bool },
+    GeometryRejected { time: i64, reason: &'static str, geometry: serde_json::Value },
     EntryEndOfWindow,
 }
 
@@ -192,7 +193,8 @@ impl Account {
             Step::Admission { .. } => 3,
             Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
             | Step::RiskBlocked { .. } | Step::EntryExpired { .. } | Step::EntryEndOfWindow
-            | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } | Step::SessionBlocked { .. } => 1,
+            | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. }
+            | Step::SessionBlocked { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));
