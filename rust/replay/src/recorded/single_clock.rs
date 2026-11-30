@@ -11,6 +11,7 @@ mod machine;
 pub(super) mod market_close;
 mod next_open;
 pub(super) mod report;
+mod row_merge;
 pub(super) mod session;
 
 use std::{
@@ -482,6 +483,7 @@ enum FeatureStep<'a> {
     Machine { machine: Machines, observation: Option<feedback::Observation<'a>>, warmup: bool },
     Feedback(feedback::MergeProjection),
     AsOf(asof::Join<'a>),
+    RowMerge(row_merge::Merge),
     Transform { features: Features, warmup: bool },
 }
 
@@ -489,6 +491,7 @@ enum FeatureStage<'a> {
     Machine(&'a str, &'a Value),
     Feedback(feedback::Merge),
     AsOf(asof::Definition<'a>),
+    RowMerge(row_merge::Plan<'a>),
     Transform(&'a Value),
 }
 
@@ -547,6 +550,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut feedback = false;
     let mut stage_nodes = BTreeSet::new();
     let mut extra_edges = 0;
+    let mut merge_nodes = BTreeSet::new();
     loop {
         match graph.node_type(upstream) {
             "feature.state_machine" => {
@@ -554,13 +558,23 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 stages.push(FeatureStage::Machine(upstream, config(upstream, "feature.state_machine")?));
                 upstream = input(upstream, "features", "$")?;
             }
-            "feature.row_merge" if !feedback => {
+            "feature.row_merge" if !feedback && graph.incoming(upstream).iter().any(|edge|
+                graph.node_type(edge["fromNodeId"].as_str().expect("validated source")) == "source.execution_feedback") => {
                 config(upstream, "feature.row_merge")?;
                 stage_nodes.insert(upstream);
                 let (primary, merge) = feedback::Merge::compile_node(&graph, upstream)?;
                 stages.push(FeatureStage::Feedback(merge));
                 upstream = primary;
                 feedback = true;
+            }
+            "feature.row_merge" => {
+                config(upstream,"feature.row_merge")?;
+                stage_nodes.insert(upstream);
+                let (primary, definition, branches) = row_merge::Plan::compile(&graph,upstream)?;
+                extra_edges += graph.incoming(upstream).len() - 1;
+                merge_nodes.extend(branches);
+                stages.push(FeatureStage::RowMerge(definition));
+                upstream = primary;
             }
             "feature.asof_join" => {
                 config(upstream, "feature.asof_join")?;
@@ -587,6 +601,13 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
     let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, decision, upstream, source_node]).collect();
+    for node in merge_nodes {
+        if counted.insert(node) {
+            extra_edges += graph.incoming(node).len();
+        } else if graph.node_type(node) != "source.market_bars" {
+            return Err(invalid("unsupported alias of an existing historical branch"));
+        }
+    }
     let mut extras = Vec::new();
     let mut extra_packs = BTreeSet::new();
     for (&alias, &node) in &inputs {
@@ -656,6 +677,11 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 let (joined, projection) = definition.bind((symbol, timeframe), &names)?;
                 names = joined;
                 FeatureStep::AsOf(projection)
+            }
+            FeatureStage::RowMerge(definition) => {
+                let (merged, projection) = definition.project(&names,(symbol,timeframe),width)?;
+                names = merged;
+                FeatureStep::RowMerge(projection)
             }
             FeatureStage::Transform(config) => {
                 warmup &= !matches!(steps.last(), Some(FeatureStep::Feedback(_)));
@@ -874,6 +900,9 @@ impl<'workflow> Program<'workflow> {
                 }
                 FeatureStep::AsOf(join) => {
                     row = join.step(&row, bar)?;
+                }
+                FeatureStep::RowMerge(merge) => {
+                    row = merge.step(row,bar,clock,index)?;
                 }
                 FeatureStep::Transform { features, warmup } => {
                     if self.stateful && position.is_none() && !*warmup {
