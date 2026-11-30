@@ -386,6 +386,132 @@ impl TradeRiskLimit {
     }
 }
 
+enum PendingOperand {
+    Open, High, Low, Close, Volume, Missing, Reference(String),
+}
+
+impl PendingOperand {
+    fn compile(path: &str) -> Result<Self> {
+        Ok(match path {
+            "market.open" => Self::Open,
+            "market.high" => Self::High,
+            "market.low" => Self::Low,
+            "market.close" => Self::Close,
+            "market.volume" => Self::Volume,
+            "market.price" => Self::Missing,
+            path if path.starts_with("signal.referenceLevels.") && path.len() > "signal.referenceLevels.".len() => {
+                Self::Reference(path["signal.referenceLevels.".len()..].to_owned())
+            }
+            _ => return Err(invalid("unsupported pending-order risk operand")),
+        })
+    }
+
+    fn value(&self, order: &EntryOrder, bar: Bar) -> Value {
+        match self {
+            Self::Open => json!(bar.open), Self::High => json!(bar.high), Self::Low => json!(bar.low),
+            Self::Close => json!(bar.close), Self::Volume => json!(bar.volume), Self::Missing => Value::Null,
+            Self::Reference(key) => order.references[key].clone(),
+        }
+    }
+}
+
+enum PendingRisk {
+    Age { bars: Option<f64>, seconds: Option<f64> },
+    Reference { left: PendingOperand, right: PendingOperand, operator: String },
+}
+
+pub(super) struct EntryPriceBounds {
+    minimum: Option<String>,
+    maximum: Option<String>,
+}
+
+impl EntryPriceBounds {
+    pub(super) fn compile(raw: &Value) -> Result<Option<Self>> {
+        if raw.is_null() { return Ok(None); }
+        if raw["schemaVersion"] != "strategy-entry-price-bounds.v1" || raw.as_object().is_none_or(|object| {
+            object.keys().any(|key| !matches!(key.as_str(), "schemaVersion" | "minSignalPath" | "maxSignalPath"))
+        }) { return Err(invalid("invalid frozen entry price bounds contract")); }
+        let reference = |key: &str| -> Result<Option<String>> {
+            if raw[key].is_null() { return Ok(None); }
+            let path = field(raw, key)?.strip_prefix("referenceLevels.")
+                .filter(|path| path.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+                    && path.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+                .ok_or_else(|| invalid("invalid entry price reference path"))?;
+            Ok(Some(path.to_owned()))
+        };
+        let result = Self { minimum: reference("minSignalPath")?, maximum: reference("maxSignalPath")? };
+        if result.minimum.is_none() && result.maximum.is_none() { return Err(invalid("entry price bounds require a frozen reference")); }
+        Ok(Some(result))
+    }
+
+    fn excludes(&self, order: &EntryOrder, raw_open: f64) -> Result<bool> {
+        let resolve = |name: &Option<String>| -> Result<Option<f64>> {
+            name.as_ref().map(|key| order.references[key].as_f64().filter(|price| price.is_finite())
+                .ok_or_else(|| invalid("strategy entry price reference must be a finite number"))).transpose()
+        };
+        let lower = resolve(&self.minimum)?;
+        let upper = resolve(&self.maximum)?;
+        if lower.zip(upper).is_some_and(|(lower, upper)| lower > upper) { return Err(invalid("strategy entry minimum price exceeds maximum price")); }
+        Ok(lower.is_some_and(|lower| raw_open < lower) || upper.is_some_and(|upper| raw_open > upper))
+    }
+}
+
+impl PendingRisk {
+    fn compile(rule: &Value) -> Result<Self> {
+        let params = &rule["params"];
+        match rule["type"].as_str().or_else(|| rule["ruleType"].as_str()) {
+            Some("pending_order_max_age") if params.as_object().is_some_and(|params| {
+                params.keys().all(|key| matches!(key.as_str(), "maxBars" | "maxAgeBars" | "maxSeconds"))
+            }) => {
+                let bars = params.get("maxBars").or_else(|| params.get("maxAgeBars")).and_then(numeric);
+                let seconds = numeric(&params["maxSeconds"]);
+                if bars.is_none() && seconds.is_none() || bars.into_iter().chain(seconds).any(|value| value < 0.0) {
+                    return Err(invalid("invalid pending-order age constraint"));
+                }
+                Ok(Self::Age { bars, seconds })
+            }
+            Some("pending_order_reference_invalidation") if params.as_object().is_some_and(|params| {
+                params.keys().all(|key| matches!(key.as_str(), "reference" | "leftPath" | "rightPath" | "operator"))
+            }) => {
+                let operator = params["operator"].as_str().unwrap_or("lte");
+                if !matches!(operator, "is_present" | "is_true" | "is_false" | "eq" | "neq" | "gt" | "gte" | "lt" | "lte") {
+                    return Err(invalid("unsupported pending-order reference comparator"));
+                }
+                Ok(Self::Reference {
+                    left: PendingOperand::compile(params["leftPath"].as_str().unwrap_or("market.price"))?,
+                    right: PendingOperand::compile(params["rightPath"].as_str().unwrap_or("signal.referenceLevels.structureExtreme"))?,
+                    operator: operator.to_owned(),
+                })
+            }
+            _ => Err(invalid("unsupported pending-order risk rule")),
+        }
+    }
+
+    fn cancellation(&self, order: &EntryOrder, bar: Bar, index: usize) -> Option<&'static str> {
+        match self {
+            Self::Age { bars, seconds } => (bars.is_some_and(|maximum| (index.saturating_sub(order.source_index) as f64) >= maximum)
+                || seconds.is_some_and(|maximum| ((bar.start - order.source_time) as f64) >= maximum)).then_some("pending order expired"),
+            Self::Reference { left, right, operator } => {
+                let left = left.value(order, bar);
+                let right = right.value(order, bar);
+                let comparable = |value: &Value| value.as_f64().or_else(|| value.as_bool().map(|value| f64::from(u8::from(value))));
+                let ordering = comparable(&left).zip(comparable(&right)).and_then(|(left, right)| left.partial_cmp(&right))
+                    .or_else(|| left.as_str().zip(right.as_str()).map(|(left, right)| left.cmp(right)));
+                let invalid = match operator.as_str() {
+                    "is_present" => !left.is_null(), "is_true" => left == true, "is_false" => left == false,
+                    _ if left.is_null() || right.is_null() => false,
+                    "eq" => ordering.map_or(left == right, |order| order.is_eq()),
+                    "neq" => ordering.map_or(left != right, |order| !order.is_eq()),
+                    "gt" => ordering.is_some_and(|order| order.is_gt()), "gte" => ordering.is_some_and(|order| order.is_ge()),
+                    "lt" => ordering.is_some_and(|order| order.is_lt()), "lte" => ordering.is_some_and(|order| order.is_le()),
+                    _ => unreachable!("validated pending-order comparator"),
+                };
+                invalid.then_some("pending order reference invalidated")
+            }
+        }
+    }
+}
+
 enum PositionRisk {
     Age { rule: String, seconds: f64 },
     UnrealizedLoss { rule: String, maximum: f64 },
@@ -417,6 +543,7 @@ impl Risk {
                     ("position", "max_position_age" | "max_unrealized_loss") => ("continuous", "position_group"),
                     ("position", _) => ("pre_trade", "position_group"),
                     ("account", "period_loss_limit" | "equity_floor") => continue,
+                    ("pendingOrder", _) => continue,
                     _ => return Err(invalid(format!("unsupported effective risk scope {scope}"))),
                 };
                 rules.push(json!({"ruleId":rule["ruleId"],"ruleType":rule_type,"params":rule["params"],
@@ -443,6 +570,7 @@ impl Risk {
             }
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["params"];
+            if rule["phase"] == "pending_order" && rule["subjectScope"] == "order_intent" { continue; }
             if rule["phase"] == "continuous" && rule["subjectScope"] == "position_group"
                 && rule["action"]=="block" && rule["hardConstraint"]==true {
                 position.push(match field(rule,"ruleType")? {
@@ -534,6 +662,7 @@ pub(super) struct PositionSnapshot {
 
 struct EntryOrder {
     source_time: i64,
+    source_index: usize,
     source_occurrence: usize,
     source_key: String,
     id: String,
@@ -629,7 +758,7 @@ impl<'a> SourceSignal<'a> {
         let digest = format!("{:x}", Sha256::digest(payload.to_string()));
         let references = self.row.get_mut("referenceLevels").map(Value::take).unwrap_or_default();
         Ok(EntryOrder {
-            source_time, source_occurrence, source_key: self.key,
+            source_time, source_index: index, source_occurrence, source_key: self.key,
             id: format!("pending-entry-{}", &digest[..16]), side, symbol: self.symbol.to_owned(),
             feedback_reference, next_open: self.next_open, references,
         })
@@ -720,6 +849,8 @@ pub(in crate::recorded) struct Ledger<'a> {
     exit: ExitRules,
     risk: Vec<Risk>,
     position_risk: Vec<PositionRisk>,
+    pending_risk: Vec<PendingRisk>,
+    entry_price_bounds: Option<&'a EntryPriceBounds>,
     atr: Option<RollingTrueRange>,
     atr_period: usize,
     counts: BTreeMap<i64, u32>,
@@ -904,6 +1035,9 @@ impl<'a> Ledger<'a> {
         }
         let (risk,position_risk) = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? }
             else { (Vec::new(),Vec::new()) };
+        let pending_risk = workflow["runtimeSpecs"]["riskSpec"]["rules"].as_array().into_iter().flatten()
+            .filter(|rule| risk_enabled && rule["enabled"] != false && rule["phase"] == "pending_order" && rule["subjectScope"] == "order_intent")
+            .map(PendingRisk::compile).collect::<Result<Vec<_>>>()?;
         let atr_period = ["risk", "profit", "state"].into_iter().find_map(|layer| rules.iter()
                 .filter(|rule| rule["layer"] == layer).find_map(|rule| rule["triggerParams"]["atrPeriod"].as_u64().filter(|period| *period > 0)))
             .unwrap_or(14);
@@ -920,6 +1054,8 @@ impl<'a> Ledger<'a> {
             exit: ExitRules { stop, target, break_even, trailing, exits, partials, reverse_rule },
             risk,
             position_risk,
+            pending_risk,
+            entry_price_bounds: None,
             atr,
             atr_period,
             counts: BTreeMap::new(),
@@ -953,6 +1089,9 @@ impl<'a> Ledger<'a> {
         self.report_risk = plan.risk_spec.as_ref();
         if let Some(spec) = self.report_risk {
             (self.risk, self.position_risk) = Risk::compile_effective(spec)?;
+            self.pending_risk = spec["rules"]["pendingOrder"].as_array().into_iter().flatten()
+                .filter(|rule| spec["enabled"] != false && rule["enabled"] != false)
+                .map(PendingRisk::compile).collect::<Result<Vec<_>>>()?;
         }
         if self.atr.is_none() && self.risk.iter().any(|rule| matches!(rule,
             Risk::PerTrade { limit: TradeRiskLimit { distance: RiskDistance::Atr(_), .. }, .. })) {
@@ -961,6 +1100,7 @@ impl<'a> Ledger<'a> {
         self.account_limits = plan.account_rules.as_ref().map(|rules| account_risk::State::new(rules, self.cash));
         self.exposure_limits = plan.exposure_limits;
         self.session_policy = plan.session_policy.as_ref();
+        self.entry_price_bounds = plan.entry_price_bounds.as_ref();
         if self.session_policy.is_some() {
             let end = plan.request["endTime"].as_str().ok_or_else(|| invalid("missing Studio session end clock"))?;
             self.requested_end = Some(chrono::DateTime::parse_from_rfc3339(end)?.timestamp());
@@ -1197,6 +1337,16 @@ impl<'a> Ledger<'a> {
         true
     }
 
+    fn pending_cancellation(&self, order: &EntryOrder, bar: Bar) -> Result<Option<&'static str>> {
+        if let Some(reason) = self.pending_risk.iter().find_map(|rule| rule.cancellation(order, bar, self.scored_bars)) {
+            return Ok(Some(reason));
+        }
+        if let Some(bounds) = self.entry_price_bounds && bounds.excludes(order, bar.open)? {
+            return Ok(Some("strategy_entry_price_outside_reference"));
+        }
+        Ok(None)
+    }
+
     pub(super) fn open_bar(&mut self, bar: Bar) -> Result<OpenBar> {
         let mut result = Events {
             entry_rejections: Vec::new(),
@@ -1239,6 +1389,9 @@ impl<'a> Ledger<'a> {
                 if let Some(account) = &mut self.account {
                     account.event(Step::EntryExpired { time: bar.start });
                 }
+            } else if let Some(reason) = self.pending_cancellation(&order, bar)? {
+                result.events.push(json!(["ORDER_TERMINAL", bar.start, "CANCELLED", false, reason, order.id, order.source_key]));
+                if let Some(account) = &mut self.account { account.event(Step::AccountCancelled { time: bar.start }); }
             } else {
                 filled_on_open = self.fill(&mut result, order, bar, previous_atr);
             }
@@ -1519,7 +1672,12 @@ impl<'a> Ledger<'a> {
                             account.event(Step::Admission { time: bar.start, occurrence });
                         }
                         if at_close {
-                            self.fill(&mut result, order, bar, self.atr.as_ref().and_then(|atr| atr.value));
+                            if self.pending_risk.iter().any(|rule| rule.cancellation(&order, bar, self.scored_bars).is_some()) {
+                                result.events.push(json!(["ORDER_TERMINAL", bar.end, "REJECTED", false, null, order.id, order.source_key]));
+                                if let Some(account) = &mut self.account { account.event(Step::EntryNotApplied { time: bar.end, at_close: true }); }
+                            } else {
+                                self.fill(&mut result, order, bar, self.atr.as_ref().and_then(|atr| atr.value));
+                            }
                         } else {
                             self.pending_entry = Some(order);
                         }

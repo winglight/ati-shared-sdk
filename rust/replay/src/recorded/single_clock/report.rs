@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid, json_line, plan::{POINT_VALUE, TICK_SIZE, Task}};
 
 use super::{
-    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::Events, session, timeframe_width,
+    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::{EntryPriceBounds, Events}, session, timeframe_width,
     super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
@@ -36,6 +36,8 @@ pub(in crate::recorded) struct Plan {
     pub(super) exposure_limits: HardLimits,
     #[serde(skip)]
     pub(super) session_policy: Option<session::Policy>,
+    #[serde(skip)]
+    pub(super) entry_price_bounds: Option<EntryPriceBounds>,
     #[serde(skip)]
     account_configuration: Option<Value>,
     chart: Option<Chart>,
@@ -106,6 +108,7 @@ impl Plan {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
             account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
+            entry_price_bounds: None,
         }.validate(true, admission)
     }
 
@@ -153,6 +156,10 @@ impl Plan {
             (false, value) if value == &json!({"type":"bar_close"}) => FillModel::BarClose,
             _ => return Err(invalid("unsupported single-clock Studio fill model")),
         };
+        let entry_price_bounds = EntryPriceBounds::compile(&execution["strategyEntryPriceBounds"])?;
+        if entry_price_bounds.is_some() && !matches!(fill, FillModel::NextOpen) {
+            return Err(invalid("strategy entry price bounds require next-open market fills"));
+        }
         let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
             .filter(|cash| cash.is_finite() && *cash > 0.0).ok_or_else(|| invalid("RUST_STUDIO_CASH_INVALID"))?;
@@ -215,7 +222,8 @@ impl Plan {
                 "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
-                "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession"
+                "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
+                "strategyEntryPriceBounds"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -265,6 +273,7 @@ impl Plan {
         self.account_rules = account_rules;
         self.exposure_limits = exposure_limits;
         self.session_policy = session_policy;
+        self.entry_price_bounds = entry_price_bounds;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)
