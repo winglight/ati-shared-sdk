@@ -38,6 +38,7 @@ const RAW_FIELDS: [&str; 11] = [
 enum ScalarValue {
     Null,
     Bool(bool),
+    #[serde(skip_deserializing)]
     Integer(i64),
     Number(f64),
     Text(String),

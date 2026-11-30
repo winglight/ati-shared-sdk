@@ -120,7 +120,7 @@ struct Template {
 enum Operand {
     Feature { #[serde(rename = "ref")] field: String },
     Bar { field: String },
-    Constant { value: ScalarValue },
+    Constant { value: Value },
     Parameter { #[serde(rename = "ref")] path: String },
 }
 
@@ -138,8 +138,15 @@ impl Parameters<'_> {
         let value = self.node.get(first).or_else(|| self.runtime.get(first))
             .and_then(|root| tokens.try_fold(root, |value, token| value.as_object()?.get(token)))
             .ok_or_else(|| invalid(format!("unknown signal parameter {path}")))?;
-        Ok(serde_json::from_value(value.clone())?)
+        literal(value.clone())
     }
+}
+
+fn literal(value: Value) -> Result<ScalarValue> {
+    if let Some(integer) = value.as_i64() {
+        return Ok(ScalarValue::Integer(integer));
+    }
+    Ok(serde_json::from_value(value)?)
 }
 
 enum Binding {
@@ -164,7 +171,7 @@ impl Operand {
                 Binding::Slot(field_slot(fields, key)?)
             }
             Self::Bar { field } => Binding::Slot(field_slot(&RAW_FIELDS, &field)?),
-            Self::Constant { value } => Binding::Literal(value),
+            Self::Constant { value } => Binding::Literal(literal(value)?),
             Self::Parameter { path } => Binding::Literal(parameters.get(&path)?),
         })
     }
