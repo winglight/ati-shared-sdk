@@ -35,7 +35,7 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) exposure_limits: HardLimits,
     #[serde(skip)]
-    pub(super) session_policy: Option<session::Policy>,
+    pub(super) session_policy: Option<session::Policies>,
     #[serde(skip)]
     pub(super) entry_price_bounds: Option<EntryPriceBounds>,
     pub(super) entry_geometry: bool,
@@ -138,7 +138,7 @@ impl Plan {
             .transpose()?.flatten();
         let valid_risk_version = |spec: &Value| matches!(spec["schemaVersion"].as_str(),
             Some("strategy-risk-runtime.v3" | "effective-risk-runtime.v3"));
-        let session_policy = session::Policy::compile(execution, symbol, width, admission)?;
+        let session_policy = session::Policies::compile(execution, plan.risk_spec.as_ref(), symbol, width, admission)?;
         let exposure_limits = if execution["hardLimits"].is_null() { HardLimits::default() } else {
             let mut limits = execution["hardLimits"].as_object().cloned().ok_or_else(|| invalid("invalid frozen execution limits"))?;
             if let Some(fraction) = limits.remove("maxDailyLossFraction").filter(|value| !value.is_null()) {

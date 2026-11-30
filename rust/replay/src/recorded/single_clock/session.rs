@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use chrono::{DateTime, SecondsFormat};
 use serde::Deserialize;
@@ -25,12 +25,15 @@ struct Session {
     intervals: Vec<(i64, i64)>,
 }
 
-pub(super) struct Policy {
-    sessions: Vec<Session>,
+pub(super) struct Policies(Vec<Policy>);
+
+struct Policy {
+    sessions: Arc<[Session]>,
     entry_offset: i64,
     close_offset: i64,
     deadline_open: bool,
     width: i64,
+    rule: &'static str,
 }
 
 pub(super) struct Liquidation<'a> {
@@ -39,17 +42,17 @@ pub(super) struct Liquidation<'a> {
     pub(super) price: f64,
     pub(super) opening: bool,
     cutoff: i64,
+    pub(super) rule: &'static str,
 }
 
 impl Liquidation<'_> {
     pub(super) const REASON: &'static str = "no_overnight_positions";
-    pub(super) const RULE: &'static str = "strategy.session_close";
 
     pub(super) fn evidence(&self) -> Value {
         json!({"price":self.price,"timestamp":iso(self.time * MICROS),
             "sessionOpen":iso(self.session.open),"sessionClose":iso(self.session.close),
             "forceCloseCutoff":iso(self.cutoff),"priceSource":if self.opening {"open"} else {"close"},
-            "ruleId":Self::RULE,"reason":Self::REASON})
+            "ruleId":self.rule,"reason":Self::REASON})
     }
 }
 
@@ -112,16 +115,47 @@ impl Session {
     }
 }
 
-impl Policy {
-    pub(super) fn compile(execution: &Value, symbol: &str, width: i64, admission: bool) -> Result<Option<Self>> {
-        if execution["strategySessionClose"].is_null() { return Ok(None); }
-        let cfg: Config = serde_json::from_value(execution["strategySessionClose"].clone())?;
-        if cfg.schema_version != "strategy-session-close.v1"
-            || cfg.no_entry_before_close_minutes < cfg.force_close_before_close_minutes
-            || !matches!(cfg.liquidation_price_policy.as_deref(), None | Some("deadline_bar_open"))
-        {
-            return Err(invalid("invalid Studio session close contract"));
+fn risk_offsets(params: &Value) -> Result<(f64, f64)> {
+    if params.as_object().is_some_and(|map| map.keys().any(|key|
+        !matches!(key.as_str(), "noEntryBeforeCloseMinutes" | "forceCloseBeforeCloseMinutes"))) {
+        return Err(invalid("unsupported Studio overnight risk schedule"));
+    }
+    let read = |key, default| if params[key].is_null() { Ok(default) } else {
+        params[key].as_f64().ok_or_else(|| invalid("invalid Studio overnight risk margin"))
+    };
+    let entry = read("noEntryBeforeCloseMinutes", 5.0)?;
+    let exit = read("forceCloseBeforeCloseMinutes", 1.0)?;
+    if entry < exit { return Err(invalid("invalid Studio overnight risk margin order")); }
+    minutes(entry)?;
+    minutes(exit)?;
+    Ok((entry, exit))
+}
+
+impl Policies {
+    pub(super) fn compile(execution: &Value, risk: Option<&Value>, symbol: &str, width: i64, admission: bool) -> Result<Option<Self>> {
+        let mut parameters = Vec::new();
+        if !execution["strategySessionClose"].is_null() {
+            let cfg: Config = serde_json::from_value(execution["strategySessionClose"].clone())?;
+            if cfg.schema_version != "strategy-session-close.v1"
+                || cfg.no_entry_before_close_minutes < cfg.force_close_before_close_minutes
+                || !matches!(cfg.liquidation_price_policy.as_deref(), None | Some("deadline_bar_open")) {
+                return Err(invalid("invalid Studio session close contract"));
+            }
+            parameters.push(("strategy.session_close", cfg.no_entry_before_close_minutes,
+                cfg.force_close_before_close_minutes, cfg.liquidation_price_policy.is_some()));
         }
+        let mut overnight: Option<(f64,f64)> = None;
+        if let Some(risk) = risk.filter(|spec| spec["enabled"] != false) {
+            for group in risk["rules"].as_object().into_iter().flatten().map(|(_, group)|group) {
+                for rule in group.as_array().into_iter().flatten().filter(|rule| rule["type"] == "no_overnight_positions" && rule["enabled"] != false) {
+                    let (entry, exit) = risk_offsets(&rule["params"])?;
+                    overnight = Some(overnight.map_or((entry,exit), |(previous_entry,previous_exit)|
+                        (entry.max(previous_entry),exit.max(previous_exit))));
+                }
+            }
+        }
+        if let Some((entry, exit)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false)); }
+        if parameters.is_empty() { return Ok(None); }
         if admission && execution["noOvernightSessionWindows"].is_null() { return Ok(None); }
         let profile = &execution["noOvernightSessionProfile"];
         if profile["schemaVersion"] != "no-overnight-session-calendar.v1"
@@ -145,10 +179,59 @@ impl Policy {
         if sessions.is_empty() || sessions.windows(2).any(|pair| pair[0].close > pair[1].open) {
             return Err(invalid("missing or overlapping frozen Studio sessions"));
         }
-        Ok(Some(Self { sessions, entry_offset: minutes(cfg.no_entry_before_close_minutes)?,
-            close_offset: minutes(cfg.force_close_before_close_minutes)?, deadline_open: cfg.liquidation_price_policy.is_some(), width }))
+        let sessions: Arc<[_]> = sessions.into();
+        let policies = parameters.into_iter().map(|(rule, entry, exit, deadline_open)| Ok(Policy {
+            sessions:sessions.clone(),entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open,width,rule,
+        })).collect::<Result<Vec<_>>>()?;
+        Ok(Some(Self(policies)))
     }
 
+    pub(super) fn entry_allowed(&self, time: i64, at_close: bool) -> bool {
+        self.0.iter().all(|policy| policy.entry_allowed(time, at_close))
+    }
+
+    pub(super) fn permits_pending_entry(&self, submitted: i64, now: i64) -> bool {
+        self.0.iter().all(|policy| policy.permits_pending_entry(submitted, now))
+    }
+
+    pub(super) fn liquidation(&self, bar: Bar, entered: i64) -> Result<Option<Liquidation<'_>>> {
+        let mut earliest: Option<Liquidation<'_>> = None;
+        for policy in &self.0 {
+            if let Some(candidate) = policy.liquidation(bar, entered)?
+                && earliest.as_ref().is_none_or(|current| candidate.time < current.time) {
+                earliest = Some(candidate);
+            }
+        }
+        Ok(earliest)
+    }
+
+    pub(super) fn assert_complete(&self, entered: i64, requested_end: i64) -> Result<()> {
+        for policy in &self.0 { policy.assert_complete(entered, requested_end)?; }
+        Ok(())
+    }
+
+    pub(super) fn risk_evidence(&self, id: &str, scope: &str, symbol: &str, timestamp: i64, params: &Value) -> Result<Value> {
+        let (entry, exit) = risk_offsets(params)?;
+        let policy = self.0.iter().find(|policy| policy.rule == "no_overnight_positions")
+            .ok_or_else(|| invalid("overnight risk decision has no frozen session policy"))?;
+        let time = timestamp * MICROS;
+        let session = policy.at(time).map(|index| &policy.sessions[index])
+            .ok_or_else(|| invalid("overnight risk approval is outside frozen sessions"))?;
+        let cutoff = session.close - minutes(entry)?;
+        let liquidation = session.close - minutes(exit)?;
+        if time >= cutoff || !session.is_matching(time) || liquidation < session.open {
+            return Err(invalid("overnight risk approval conflicts with frozen entry cutoff"));
+        }
+        Ok(json!({"ruleId":id,"type":"no_overnight_positions","scope":scope,"decision":"allow",
+            "reason":"inside the selected exchange session","reasonCode":"SESSION_ALLOWED","action":null,
+            "metrics":{"symbol":symbol,"calendarSource":"explicit_session_windows","noEntryBeforeCloseMinutes":entry,
+                "forceCloseBeforeCloseMinutes":exit,"timestamp":iso(time),"sessionOpen":iso(session.open),
+                "sessionClose":iso(session.close),"noEntryCutoff":iso(cutoff),"forceCloseCutoff":iso(liquidation),
+                "positionEntry":null,"reasonCode":"SESSION_ALLOWED","evaluated":true}}))
+    }
+}
+
+impl Policy {
     fn at(&self, time: i64) -> Option<usize> {
         let index = self.sessions.partition_point(|session| session.open <= time).checked_sub(1)?;
         (time < self.sessions[index].close).then_some(index)
@@ -183,7 +266,7 @@ impl Policy {
         let opening = self.deadline_open || end != cutoff;
         let time = if opening { start } else { cutoff };
         if time < entered || time < session.open { return Err(invalid("SESSION_LIQUIDATION_PRICE_UNAVAILABLE")); }
-        Ok(Some(Liquidation { session, time: time / MICROS, price: if opening { bar.open } else { bar.close }, opening, cutoff }))
+        Ok(Some(Liquidation { session, time: time / MICROS, price: if opening { bar.open } else { bar.close }, opening, cutoff, rule:self.rule }))
     }
 
     pub(super) fn assert_complete(&self, entered: i64, requested_end: i64) -> Result<()> {

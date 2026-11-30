@@ -11,7 +11,7 @@ use crate::{
     Result, invalid,
 };
 
-use super::{Execution, FillModel, decision::Signal, entry_risk::{self, PositionBudget, Predicate, ReferenceDistance}, session::{Liquidation, Policy}};
+use super::{Execution, FillModel, decision::Signal, entry_risk::{self, PositionBudget, Predicate, ReferenceDistance}, session::{Liquidation, Policies}};
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
@@ -567,7 +567,7 @@ impl Risk {
                 let (phase, subject) = match (scope.as_str(), rule_type) {
                     ("preEntry", _) => ("pre_trade", "strategy_portfolio"),
                     ("order", _) => ("pre_trade", "order_intent"),
-                    ("position", "max_position_age" | "max_unrealized_loss") => ("continuous", "position_group"),
+                    ("position", "max_position_age" | "max_unrealized_loss" | "no_overnight_positions") => ("continuous", "position_group"),
                     ("position", _) => ("pre_trade", "position_group"),
                     ("account", "period_loss_limit" | "equity_floor") => continue,
                     ("pendingOrder", _) => continue,
@@ -598,6 +598,7 @@ impl Risk {
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["params"];
             if rule["phase"] == "pending_order" && rule["subjectScope"] == "order_intent" { continue; }
+            if rule["ruleType"] == "no_overnight_positions" { continue; }
             if rule["phase"] == "continuous" && rule["subjectScope"] == "position_group"
                 && rule["action"]=="block" && rule["hardConstraint"]==true {
                 position.push(match field(rule,"ruleType")? {
@@ -915,7 +916,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     account: Option<Account>,
     account_limits: Option<account_risk::State<'a>>,
     exposure_limits: HardLimits,
-    session_policy: Option<&'a Policy>,
+    session_policy: Option<&'a Policies>,
     requested_end: Option<i64>,
     latest_account_trigger: Option<Value>,
     feedback: Option<super::feedback::Ledger>,
@@ -1247,6 +1248,13 @@ impl<'a> Ledger<'a> {
                 let kind = field(rule, "type")?;
                 if matches!(kind,"max_position_age"|"max_unrealized_loss") {continue;}
                 let params = &rule["params"];
+                if kind == "no_overnight_positions" {
+                    let symbol = field(signal, "symbol")?;
+                    let result = self.session_policy.ok_or_else(|| invalid("missing frozen overnight risk evidence"))?
+                        .risk_evidence(id, scope, symbol, bar.start, params)?;
+                    decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
+                    continue;
+                }
                 let blocked = rejected_by == Some(id);
                 if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate"
                     | "cooldown_after_realized_loss" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade"
@@ -1506,9 +1514,9 @@ impl<'a> Ledger<'a> {
         if bar.start < self.score_start {
             return Ok(OpenBar { events: result, filled: false });
         }
-        if let Some((true, time, price, trigger)) = self.session_liquidation(bar)? {
+        if let Some((true, time, price, rule, trigger)) = self.session_liquidation(bar)? {
             if let Some(lot) = &mut self.lot { lot.observe_excursion(price); }
-            self.settle_session(&mut result, bar, time, price, trigger)?;
+            self.settle_session(&mut result, bar, time, price, rule, trigger)?;
         }
         if let Some(exit) = self.pending_exit.take() {
             if exit.next_open.is_some_and(|next| (bar.start as f64) < next.epoch) {
@@ -1553,14 +1561,14 @@ impl<'a> Ledger<'a> {
         self.lot.is_some() || self.pending_entry.is_some() || self.pending_exit.is_some()
     }
 
-    fn session_liquidation(&self, bar: Bar) -> Result<Option<(bool, i64, f64, Value)>> {
+    fn session_liquidation(&self, bar: Bar) -> Result<Option<(bool, i64, f64, &'static str, Value)>> {
         let Some((policy, lot)) = self.session_policy.zip(self.lot.as_ref()) else { return Ok(None) };
-        Ok(policy.liquidation(bar, lot.entry)?.map(|exit| (exit.opening, exit.time, exit.price, exit.evidence())))
+        Ok(policy.liquidation(bar, lot.entry)?.map(|exit| (exit.opening, exit.time, exit.price, exit.rule, exit.evidence())))
     }
 
-    fn settle_session(&mut self, result: &mut Events, bar: Bar, time: i64, price: f64, trigger: Value) -> Result<()> {
+    fn settle_session(&mut self, result: &mut Events, bar: Bar, time: i64, price: f64, rule: &str, trigger: Value) -> Result<()> {
         let time = if self.lot.as_ref().is_some_and(|lot| lot.entry >= time) { bar.end } else { time };
-        self.settle(result, bar, time, price, Liquidation::REASON, Some(Liquidation::RULE), None)?;
+        self.settle(result, bar, time, price, Liquidation::REASON, Some(rule), None)?;
         result.trades.last_mut().expect("session liquidation produced a trade")["riskTrigger"] = trigger;
         self.pending_exit = None;
         if self.pending_entry.take().is_some() && let Some(account) = &mut self.account {
@@ -1689,8 +1697,8 @@ impl<'a> Ledger<'a> {
         if let Some(lot) = self.lot.as_mut() {
             let direction = lot.side.direction();
             lot.observe_excursion(bar.close);
-            if let Some((_, time, price, trigger)) = session_exit.filter(|(opening, ..)| *opening || protection.is_none()) {
-                self.settle_session(&mut result, bar, time, price, trigger)?;
+            if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening, ..)| *opening || protection.is_none()) {
+                self.settle_session(&mut result, bar, time, price, rule, trigger)?;
             } else if let Some(fill) = protection {
                 self.settle(&mut result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
             } else if let Some((rule,reason)) = self.position_risk.iter().find_map(|rule|rule.exit(

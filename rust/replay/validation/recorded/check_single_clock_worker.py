@@ -307,17 +307,23 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     return output, sources
 
 
-async def bind_session_proof(kind, packet, request, locator, bars):
+async def bind_session_proof(kind, packet, request, locator, bars, workflow):
     from ati_shared_sdk.common.market_data.preparation import (
         _no_overnight_calendar_hash, prepare_no_overnight_calendar,
     )
     from ati_shared_sdk.common.market_data.session_coverage import SessionCoverageAccumulator
+    from ati_shared_sdk.common.session_risk import no_overnight_rule_params
     from ati_shared_sdk.common.strategy_execution import StrategySessionClose
 
     policy = getattr(request.execution, "strategySessionClose", None)
-    if policy is None:
+    risk = no_overnight_rule_params(workflow.get("runtimeSpecs", {}).get("riskSpec"))
+    offsets = []
+    if policy is not None:
+        offsets.append(StrategySessionClose.model_validate(policy).forceCloseBeforeCloseMinutes)
+    if risk is not None and risk.get("fixedSession") is None:
+        offsets.append(risk["forceCloseBeforeCloseMinutes"])
+    if not offsets:
         return request
-    policy = StrategySessionClose.model_validate(policy)
     symbol, timeframe = request.symbols[0], request.timeframe
     if symbol != "MNQ":
         raise ValueError("the recorded calendar proof currently identifies MNQ")
@@ -334,7 +340,7 @@ async def bind_session_proof(kind, packet, request, locator, bars):
     windows, profile = await prepare_no_overnight_calendar(
         None, [(symbol, timeframe)], start=lower, end=upper, session=session, timezone_name=timezone_name,
         source_result={"coverage": [accumulator.finalize()]},
-        liquidation_offsets=[policy.forceCloseBeforeCloseMinutes],
+        liquidation_offsets=offsets,
     )
     packet["request"]["execution"].update(noOvernightSessionWindows=windows, noOvernightSessionProfile=profile)
     prepared = studio.KIND_REQUESTS[kind].model_validate(packet["request"])
@@ -488,7 +494,7 @@ async def verify(args):
                     requirement=runner._source_history_requirement(service.workflow, subscription.node_id),
                 )
             locator = studio.decode_reference_locator(studio.encode_reference_locator(base))
-            request = await bind_session_proof(kind, packet, request, locator, bars)
+            request = await bind_session_proof(kind, packet, request, locator, bars, workflow)
             for subscription in runner._derive_bar_subscriptions(service.workflow, request):
                 key = f"{subscription.symbol}|{subscription.timeframe}"
                 if key in locator["datasetStartTimes"]:
