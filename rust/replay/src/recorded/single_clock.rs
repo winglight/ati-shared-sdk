@@ -28,7 +28,7 @@ use std::{
     time::Instant,
 };
 
-use chrono::{DateTime, SecondsFormat};
+use chrono::{DateTime, SecondsFormat, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -185,7 +185,7 @@ struct Features {
     indicators: Vec<IndicatorKernel>,
     formulas: Vec<(usize, ScalarFormula)>,
     formula_slots: Vec<usize>,
-    computations: Vec<FeatureComputation>,
+    computations: Vec<Computation>,
     capacity: usize,
     history: VecDeque<Vec<ScalarValue>>,
     node_id: Option<String>,
@@ -220,6 +220,17 @@ enum FeatureComputation {
     Rolling { kernel: technical::RollingStatistic, input: usize },
 }
 
+struct Computation {
+    kernel: FeatureComputation,
+    condition: Option<ComputationCondition>,
+}
+
+struct ComputationCondition {
+    program: ScalarFormula,
+    inputs: Vec<usize>,
+    fail_on_null: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct V3Pack {
@@ -239,6 +250,21 @@ struct V3Computation {
     parameters: Value,
     outputs: BTreeMap<String, String>,
     condition: Value,
+}
+
+fn order_computations(mut pending: Vec<V3Computation>, source: &[String]) -> Result<Vec<V3Computation>> {
+    let mut ready = source.iter().cloned().collect::<BTreeSet<_>>();
+    let mut ordered = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let index = pending.iter().position(|computation| {
+            computation.inputs.values().all(|reference| reference["ref"].as_str()
+                .and_then(|reference| reference.strip_prefix("feature.")).is_none_or(|name| ready.contains(name)))
+        }).ok_or_else(|| invalid("historical computations contain an unresolved or cyclic feature input"))?;
+        let computation = pending.remove(index);
+        ready.extend(computation.outputs.values().cloned());
+        ordered.push(computation);
+    }
+    Ok(ordered)
 }
 
 impl Features {
@@ -303,11 +329,9 @@ impl Features {
         let mut computation_identities = Vec::with_capacity(computations.len());
         let mut ids = std::collections::BTreeSet::new();
         let mut capacity = 1;
-        for computation in computations {
-            if computation.id.is_empty() || !ids.insert(computation.id.clone())
-                || computation.condition != serde_json::json!({"type":"always"})
-            {
-                return Err(invalid("unsupported v3 historical computation condition or identity"));
+        for computation in order_computations(computations, &names)? {
+            if computation.id.is_empty() || !ids.insert(computation.id.clone()) {
+                return Err(invalid("invalid v3 historical computation identity"));
             }
             let fields: Vec<_> = names.iter().map(String::as_str).collect();
             let slot = |operand: &Value| -> Result<usize> {
@@ -333,12 +357,48 @@ impl Features {
             let raw_inputs = |fields: &[&str]| fields.iter().all(|&name| computation.inputs.get(name).is_some_and(|value|
                 value["type"] == "series" && value["ref"] == format!("{}.{name}", if transform {"source"} else {"bar"})
             ));
+            let formula_bindings = || -> Result<(Vec<String>, Vec<usize>)> {
+                let mut symbols = names.clone();
+                let mut slots = (0..names.len()).collect::<Vec<_>>();
+                for (key, reference) in &computation.inputs {
+                    symbols.push(format!("input.{key}"));
+                    slots.push(slot(reference)?);
+                }
+                for field in RAW_FIELDS {
+                    if let Some(index) = names.iter().position(|name| name == field) {
+                        symbols.push(format!("bar.{field}"));
+                        slots.push(index);
+                    }
+                }
+                Ok((symbols, slots))
+            };
+            let condition = match computation.condition["type"].as_str() {
+                None if computation.condition.is_null() => None,
+                Some("always") if computation.condition.as_object().is_some_and(|condition| condition.len() == 1) => None,
+                Some("expression") => {
+                    let null = computation.condition["onNull"].as_str().unwrap_or("false");
+                    if !matches!(null, "false" | "fail")
+                        || computation.condition["onFalse"].as_str().unwrap_or("null") != "null"
+                        || computation.condition["language"].as_str().unwrap_or("feature_formula.v2") != "feature_formula.v2"
+                    {
+                        return Err(invalid("unsupported historical computation condition policy"));
+                    }
+                    let expression = computation.condition["expression"].as_str()
+                        .ok_or_else(|| invalid("missing historical computation condition expression"))?;
+                    let (symbols, inputs) = formula_bindings()?;
+                    let symbols = symbols.iter().map(String::as_str).collect::<Vec<_>>();
+                    let program = ScalarFormula::compile(expression, &symbols)?;
+                    capacity = capacity.max(program.lookback() + 1);
+                    Some(ComputationCondition { program, inputs, fail_on_null: null == "fail" })
+                }
+                _ => return Err(invalid("unsupported historical computation condition")),
+            };
             let (step, outputs) = if computation.kind == "formula"
                 && implementation == "feature_formula" && computation.implementation["version"] == "2.0.0"
                 && computation.parameters["language"] == "feature_formula.v2"
             {
-                let aliases: Vec<_> = computation.inputs.keys().map(|name| format!("input.{name}")).collect();
-                let arguments: Vec<_> = aliases.iter().map(String::as_str).collect();
+                let (symbols, inputs) = formula_bindings()?;
+                let arguments: Vec<_> = symbols.iter().map(String::as_str).collect();
                 let expression = computation.parameters["expression"].as_str()
                     .ok_or_else(|| invalid("historical v3 formula has no expression"))?;
                 let program = ScalarFormula::compile(expression, &arguments)?;
@@ -347,7 +407,6 @@ impl Features {
                 if computation.outputs.len() != 1 {
                     return Err(invalid("historical v3 formula requires one output"));
                 }
-                let inputs = computation.inputs.values().map(slot).collect::<Result<_>>()?;
                 (FeatureComputation::Formula { inputs, program }, vec![output.clone()])
             } else if indicator && implementation == "pine_atr" {
                 if computation.inputs.len() != 4 || !raw_inputs(&["high", "low", "close", "timestamp"]) {
@@ -429,7 +488,7 @@ impl Features {
             computation_identities.push(ComputationIdentity::new(
                 computation.id, implementation.into(), computation.kind == "formula",
             ));
-            compiled.push(step);
+            compiled.push(Computation { kernel: step, condition });
         }
         Ok(Self { names, indicators: Vec::new(), formulas: Vec::new(), formula_slots: Vec::new(),
             computations: compiled, capacity, history: VecDeque::new(), node_id: None, computation_identities,
@@ -479,7 +538,7 @@ impl Features {
 
     fn bind_cash(&mut self, calendar: Option<&cash_features::Calendar>) -> Result<()> {
         for computation in &mut self.computations {
-            if let FeatureComputation::Cash(kernel)=computation {
+            if let FeatureComputation::Cash(kernel)=&mut computation.kernel {
                 kernel.bind(calendar)?;
             }
         }
@@ -488,8 +547,17 @@ impl Features {
 
     fn compute(&mut self, bar: Bar, mut row: Vec<ScalarValue>) -> Result<Vec<ScalarValue>> {
         self.computed_rows += 1;
+        let evaluate = |program: &ScalarFormula, inputs: &[usize], row: &[ScalarValue]| -> Result<ScalarValue> {
+            let value = program.evaluate_with_history(|slot, age| {
+                let slot = inputs[slot];
+                if age == 0 { row[slot].as_scalar() }
+                else { self.history.get(age - 1).map_or(Scalar::Null, |past| past[slot].as_scalar()) }
+            })?;
+            Ok(value.into())
+        };
         for computation in &mut self.computations {
-            match computation {
+            let output_start = row.len();
+            match &mut computation.kernel {
                 FeatureComputation::Cash(kernel) => kernel.append(bar,&mut row)?,
                 FeatureComputation::Indicator { kernel, close, outputs } => {
                     if let Scalar::Number(close) = row[*close].as_scalar() {
@@ -499,15 +567,7 @@ impl Features {
                     }
                 }
                 FeatureComputation::Formula { inputs, program } => {
-                    let value = program.evaluate_with_history(|slot, age| {
-                        let slot = inputs[slot];
-                        if age == 0 {
-                            row[slot].as_scalar()
-                        } else {
-                            self.history.get(age - 1).map_or(Scalar::Null, |past| past[slot].as_scalar())
-                        }
-                    })?;
-                    row.push(value.into());
+                    row.push(evaluate(program, inputs, &row)?);
                 }
                 FeatureComputation::PineAtr(kernel) => {
                     row.push(kernel.update(bar).map_or(ScalarValue::Null, ScalarValue::Number));
@@ -522,6 +582,13 @@ impl Features {
                     let value = match row[*input].as_scalar() { Scalar::Number(value) => Some(value), _ => None };
                     row.push(kernel.update(value).map_or(ScalarValue::Null, ScalarValue::Number));
                 }
+            }
+            if let Some(condition) = &computation.condition {
+                let value = evaluate(&condition.program, &condition.inputs, &row)?;
+                if matches!(value, ScalarValue::Null) && condition.fail_on_null {
+                    return Err(invalid("historical computation condition evaluated to null"));
+                }
+                if !value.as_scalar().truth() { row[output_start..].fill(ScalarValue::Null); }
             }
         }
         row.resize(self.names.len(), ScalarValue::Null);
@@ -558,7 +625,11 @@ impl<'a> Clock<'a> {
     fn new(bar: Bar, symbol: &'a str, timeframe: &'a str) -> Result<Self> {
         let timestamp = DateTime::from_timestamp(bar.start, 0)
             .ok_or_else(|| invalid("invalid single-clock timestamp"))?;
-        let local = (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86_400);
+        let local = if bar.end - bar.start >= 3600 {
+            i64::from(timestamp.with_timezone(&chrono_tz::America::New_York).num_seconds_from_midnight())
+        } else {
+            (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86_400)
+        };
         let local_time = clock_of_day(local);
         Ok(Self {
             symbol, timeframe, local_time,
@@ -580,6 +651,43 @@ enum FillModel {
 }
 
 #[derive(Clone, Copy)]
+struct ContractFee {
+    per_unit: f64,
+    multiplier: f64,
+    versioned: bool,
+}
+
+impl ContractFee {
+    fn side(self, quantity: f64) -> f64 {
+        let raw = if self.versioned {
+            let exact = || {
+                let (rate, scale) = decimal::parts(self.per_unit)?;
+                let units = i128::try_from(quantity as u128).ok()?;
+                let numerator = rate.checked_mul(units)?;
+                let precision = 100_000_000;
+                if scale > precision {
+                    let scaled = numerator.checked_mul(precision)?;
+                    let rounded = scaled.checked_add(scale / 2)? / scale;
+                    Some(rounded as f64 / precision as f64)
+                } else {
+                    Some(numerator as f64 / scale as f64)
+                }
+            };
+            exact().unwrap_or(self.per_unit * quantity)
+        } else {
+            self.per_unit * quantity
+        };
+        raw * self.multiplier
+    }
+
+    fn settlement(self, total: f64, slice: f64) -> f64 {
+        let entry = self.side(total);
+        if total == slice { entry + entry }
+        else { entry * slice / total + self.side(slice) }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Execution {
     initial_cash: f64,
     slippage_ticks: f64,
@@ -587,6 +695,7 @@ pub(super) struct Execution {
     sizing: sizing::Sizing,
     round_trip_fee: f64,
     slice_fee_per_contract: Option<f64>,
+    sized_contract_fee: Option<ContractFee>,
     stock_fees: Option<stock_fee::StockFees>,
     point_value: f64,
     tick_size: f64,
@@ -610,7 +719,7 @@ impl Default for Execution {
             initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0, sizing: sizing::Sizing::default(),
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, slice_fee_per_contract: Some(super::ledger::FEE_PER_SIDE),
-            stock_fees: None, max_holding_bars: 0, fill: FillModel::NextOpen,
+            sized_contract_fee: None, stock_fees: None, max_holding_bars: 0, fill: FillModel::NextOpen,
         }
     }
 }
@@ -657,6 +766,9 @@ enum FeatureStage<'a> {
 }
 
 pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
+    if timeframe == "1d" {
+        return Some(86_400);
+    }
     let unit = match timeframe.as_bytes().last()? {
         b's' => 1,
         b'm' => 60,
@@ -676,6 +788,13 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
 
 pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simulation: bool) -> Result<Program<'a>> {
     let graph = WorkflowGraph::compile(workflow)?;
+    if simulation && workflow["workflowConfig"]["evaluationMode"] == "vectorized"
+        && workflow["nodes"].as_array().into_iter().flatten().filter(|node| node["enabled"] == true)
+            .flat_map(|node| node["config"]["computations"].as_array().into_iter().flatten())
+            .any(|computation| computation["condition"]["type"] == "expression")
+    {
+        return Err(invalid("computation_replay_plan_unsupported"));
+    }
     let config = |id: &str, kind: &str| -> Result<&Value> {
         let definition = graph.node(id);
         if graph.node_type(id) != kind || definition["enabled"] != true {

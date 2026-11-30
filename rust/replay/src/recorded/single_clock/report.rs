@@ -261,14 +261,20 @@ impl Plan {
         let stock_fees = stock.then(|| super::stock_fee::StockFees::compile(execution, multiplier)).transpose()?;
         let round_trip_fee = stock_fees.map_or((commission * multiplier) * 2.0,
             |fees|fees.round_trip(quantity,None,None));
-        let slice_fee_per_contract = match &self.instrument {
+        let unit_fee = match &self.instrument {
             Some(instrument) => instrument.fee_per_contract.filter(|unit| unit.is_finite() && *unit >= 0.0
                 && (*unit * quantity - instrument.fee_per_fill).abs() <= 1e-9),
             None => Some(mnq_commission(execution, 1.0)?),
-        }.map(|fee| fee * multiplier);
-        if sizing.varies_at_fill() && !stock && slice_fee_per_contract.is_none() {
-            return Err(invalid("frozen Studio sizing requires linear contract fees"));
-        }
+        };
+        let slice_fee_per_contract = unit_fee.map(|fee| fee * multiplier);
+        let sized_contract_fee = if sizing.varies_at_fill() && !stock {
+            Some(super::ContractFee {
+                per_unit: unit_fee.ok_or_else(|| invalid("frozen Studio sizing requires linear contract fees"))?,
+                multiplier,
+                versioned: execution["commissionPerContract"].is_null()
+                    && execution["feeProfileId"].as_str().is_some_and(|profile| !profile.is_empty()),
+            })
+        } else { None };
         if !round_trip_fee.is_finite() {
             return Err(invalid("RUST_STUDIO_COMMISSION_INVALID"));
         }
@@ -381,7 +387,7 @@ impl Plan {
         self.next_open_schedule = next_open_schedule;
         self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, sizing, point_value, tick_size, round_trip_fee,
-            slice_fee_per_contract, stock_fees, max_holding_bars, fill };
+            slice_fee_per_contract, sized_contract_fee, stock_fees, max_holding_bars, fill };
         Ok(self)
     }
 

@@ -30,6 +30,8 @@ _Report = TypeVar("_Report")
 
 
 def _frame_width(timeframe):
+    if timeframe == "1d":
+        return 86_400
     if not isinstance(timeframe, str) or not 2 <= len(timeframe) <= 6:
         return None
     count, unit = timeframe[:-1], timeframe[-1]

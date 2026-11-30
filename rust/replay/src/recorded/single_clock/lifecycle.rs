@@ -2346,8 +2346,8 @@ impl<'a> Ledger<'a> {
         let gross = (price - lot.entry_price) * quantity * lot.side.direction() * self.terms.point_value;
         let fee = if let Some(fees) = self.terms.stock_fees {
             fees.settlement(lot.initial_quantity, quantity, lot.entry_price, price)
-        } else if lot.initial_quantity != self.terms.quantity {
-            (self.terms.slice_fee_per_contract.ok_or_else(|| invalid("sized fill requires linear contract fees"))? * quantity) * 2.0
+        } else if let Some(fee) = self.terms.sized_contract_fee {
+            fee.settlement(lot.initial_quantity, quantity)
         } else if quantity == lot.initial_quantity { self.terms.round_trip_fee } else {
             let entry_fee = (self.terms.round_trip_fee * 0.5) * quantity / lot.initial_quantity;
             entry_fee + self.terms.slice_fee_per_contract.ok_or_else(|| invalid("partial exit requires linear contract fees"))? * quantity

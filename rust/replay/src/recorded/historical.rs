@@ -397,7 +397,7 @@ impl<'a, R: Read> Bars<'a, R> {
             || time > self.upper
             || DateTime::from_timestamp(time, 0).is_none()
             || !(0..86_400).contains(&clock)
-            || clock % 60 != 0
+            || i64::from(clock).rem_euclid(60) != end.rem_euclid(60)
             || source_flags & !allowed_flags != 0
             || !volume.is_finite()
             || volume < 0.0
