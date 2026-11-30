@@ -36,7 +36,7 @@ pub(super) const PRICE_VERSION: &str = "historical-execution-prices.v2";
 pub(super) struct DayEquity {
     pub(super) rows: Vec<Value>,
     pub(super) contract: Value,
-    ending: f64,
+    pub(super) ending: f64,
     pub(super) returns: Vec<f64>,
 }
 
@@ -87,6 +87,7 @@ pub(super) struct SingleClockReport {
     pub(super) risk_spec: Option<Value>,
     pub(super) account_configuration: Option<Value>,
     pub(super) prop_path: Option<prop::ReplayPath>,
+    pub(super) research_equity: Option<DayEquity>,
     pub(super) entry_rejections: Vec<EntryRejection>,
     pub(super) session_entry_cancellations: Vec<(i64, &'static str)>,
 }

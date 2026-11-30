@@ -61,7 +61,10 @@ struct Curves {
     buy_and_hold: Vec<Point>,
     drawdown: Vec<Point>,
     daily_pnl: Vec<Value>,
-    data_day_equity: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_day_equity: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_equity: Option<Vec<Value>>,
 }
 
 #[derive(Serialize)]
@@ -131,7 +134,9 @@ pub(super) fn build(
         };
         value.is_finite().then_some(value)
     });
-    let mut execution = json!({"executionPriceVersion":PRICE_VERSION,"metricBasis":DAY_BASIS,"metricVersion":DAY_VERSION,
+    let metric_basis = if data.research_session { "frozen_exchange_sessions" } else { DAY_BASIS };
+    let metric_version = data.day_contract["schemaVersion"].as_str().unwrap_or(DAY_VERSION);
+    let mut execution = json!({"executionPriceVersion":PRICE_VERSION,"metricBasis":metric_basis,"metricVersion":metric_version,
         "sessionCount":data.days.len(),"annualizationSessions":252,"initialCash":input.spec.initial_cash,"entryRejections":{},"endingEquity":data.ending,
         "totalReturn":total_pnl/input.spec.initial_cash,"annualizedReturn":data.annualized,"calmarRatio":calmar,"sharpeRatio":adjusted(dev),"sortinoRatio":adjusted(downside_dev),
         "totalPnl":total_pnl,"commissionToPnlRatio":if total_pnl.abs()>1e-9 {data.fees/total_pnl.abs()} else {0.0},
@@ -227,11 +232,14 @@ pub(super) fn build(
         equity.push(Point { time: time.clone(), value });
         drawdown.push(Point { time, value: drop });
     }
-    let daily_pnl = data
+    let use_session_pnl = !data.research_session || data.day_contract["overnightAllowed"] == true || data.days.iter().any(|row| {
+        row["sessionOpen"].as_str().and_then(|stamp|stamp.get(..10)) != row["date"].as_str()
+    });
+    let daily_pnl = if use_session_pnl { data
         .days
         .iter()
         .map(|row| json!({"date":row["date"],"pnl":row["pnl"]}))
-        .collect::<Vec<_>>();
+        .collect::<Vec<_>>() } else {data.civil_day_pnl.clone()};
     let mut chart = Vec::new();
     let mut buy_and_hold = Vec::new();
     let mut entry_rows = Vec::new();
@@ -292,7 +300,7 @@ pub(super) fn build(
     };
     let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
     let (prop_evaluation, prop_monte_carlo) = super::prop::backtest(input, request)?;
-    let fields = json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
+    let mut fields = json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
         "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":0,
@@ -301,11 +309,15 @@ pub(super) fn build(
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
         "request":request,"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
         "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":request["execution"]["feeProfileId"]},
-        "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo,"dataDayEquityContract":data.day_contract});
+        "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo});
+    let equity_key = if data.research_session { "sessionEquityContract" } else { "dataDayEquityContract" };
+    fields[equity_key] = data.day_contract.clone();
     let Value::Object(fields) = fields else { unreachable!("backtest report fields") };
     Ok(Report {
         fields,
-        curves: Curves { equity, buy_and_hold, drawdown, daily_pnl, data_day_equity: data.days.clone() },
+        curves: Curves { equity, buy_and_hold, drawdown, daily_pnl,
+            data_day_equity: (!data.research_session).then(||data.days.clone()),
+            session_equity: data.research_session.then(||data.days.clone()) },
         chart: Chart { bars: chart, markers },
     })
 }

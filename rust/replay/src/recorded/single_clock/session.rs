@@ -9,6 +9,7 @@ use crate::{Result, invalid};
 use super::Bar;
 
 const MICROS: i64 = 1_000_000;
+pub(super) const RESEARCH_OVERNIGHT: &str = "research.frozen.overnight";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,6 +42,7 @@ struct Policy {
     deadline_open: bool,
     width: i64,
     rule: &'static str,
+    liquidate: bool,
     fixed: Option<Value>,
 }
 
@@ -155,8 +157,11 @@ fn exchange_sessions(execution: &Value, symbol: &str) -> Result<Arc<[Session]>> 
         || (!execution["marketSession"].is_null() && execution["marketSession"] != profile["session"]) {
         return Err(invalid("missing matching frozen Studio calendar proof"));
     }
-    let rows = execution["noOvernightSessionWindows"].as_array()
-        .ok_or_else(|| invalid("frozen Studio exchange sessions are required"))?;
+    parse_sessions(&execution["noOvernightSessionWindows"],symbol)
+}
+
+fn parse_sessions(rows: &Value, symbol: &str) -> Result<Arc<[Session]>> {
+    let rows = rows.as_array().ok_or_else(|| invalid("frozen Studio exchange sessions are required"))?;
     let mut labels = BTreeSet::new();
     let mut sessions = Vec::new();
     for row in rows.iter().filter(|row| row["symbol"].as_str().is_none_or(|value| {
@@ -192,6 +197,11 @@ impl Policies {
     pub(super) fn compile(execution: &Value, risk: Option<&Value>, fixed_calendar: Option<&FixedCalendar>,
                           symbol: &str, width: i64, admission: bool) -> Result<Option<Self>> {
         let mut parameters = Vec::new();
+        let flat = execution["hardLimits"]["overnightAllowed"] == false;
+        let research = flat || execution["hardLimits"]["rthOnly"] == true;
+        if research {
+            parameters.push((RESEARCH_OVERNIGHT,0.0,0.0,false,None));
+        }
         if !execution["strategySessionClose"].is_null() {
             let cfg: Config = serde_json::from_value(execution["strategySessionClose"].clone())?;
             if cfg.schema_version != "strategy-session-close.v1"
@@ -219,16 +229,20 @@ impl Policies {
         }
         if let Some((entry, exit, fixed)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false,fixed)); }
         if parameters.is_empty() { return Ok(None); }
-        let needs_exchange = parameters.iter().any(|(_,_,_,_,fixed)|fixed.is_none());
+        let needs_exchange = parameters.iter().any(|(rule,_,_,_,fixed)|*rule!=RESEARCH_OVERNIGHT && fixed.is_none());
         if admission && needs_exchange && execution["noOvernightSessionWindows"].is_null() {
             return Ok(None);
         }
         let exchange = needs_exchange.then(||exchange_sessions(execution,symbol)).transpose()?;
+        let research = research.then(||parse_sessions(&execution["researchSessionWindows"],symbol)).transpose()?;
         let policies = parameters.into_iter().map(|(rule, entry, exit, deadline_open, fixed)| {
-            let sessions = if let Some(policy) = &fixed {
+            let sessions = if rule == RESEARCH_OVERNIGHT {
+                research.as_ref().expect("frozen research calendar").clone()
+            } else if let Some(policy) = &fixed {
                 fixed_calendar.ok_or_else(||invalid("missing frozen fixed risk calendar"))?.sessions(policy)?
             } else {exchange.as_ref().expect("frozen exchange sessions").clone()};
-            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open,width,rule,fixed})
+            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open,width,rule,
+                liquidate:rule != RESEARCH_OVERNIGHT || flat,fixed})
         }).collect::<Result<Vec<_>>>()?;
         Ok(Some(Self(policies)))
     }
@@ -243,7 +257,7 @@ impl Policies {
 
     pub(super) fn liquidation(&self, bar: Bar, entered: i64) -> Result<Option<Liquidation<'_>>> {
         let mut earliest: Option<Liquidation<'_>> = None;
-        for policy in &self.0 {
+        for policy in self.0.iter().filter(|policy|policy.liquidate) {
             if let Some(candidate) = policy.liquidation(bar, entered)?
                 && earliest.as_ref().is_none_or(|current| candidate.time < current.time) {
                 earliest = Some(candidate);
@@ -253,7 +267,7 @@ impl Policies {
     }
 
     pub(super) fn assert_complete(&self, entered: i64, requested_end: i64) -> Result<()> {
-        for policy in &self.0 { policy.assert_complete(entered, requested_end)?; }
+        for policy in self.0.iter().filter(|policy|policy.liquidate) { policy.assert_complete(entered, requested_end)?; }
         Ok(())
     }
 

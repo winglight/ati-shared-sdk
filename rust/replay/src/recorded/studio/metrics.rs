@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{DayEquity, ReportInput, Trade, decorate, observed_data_days};
+use super::{DayEquity, ReportInput, ReportReplay, Trade, decorate, observed_data_days};
 use crate::{
     Result, invalid,
     recorded::Side,
@@ -15,6 +15,8 @@ pub(super) const MARKET_ZONE: &str = "America/New_York";
 pub(super) struct Data {
     pub days: Vec<Value>,
     pub day_contract: Value,
+    pub research_session: bool,
+    pub civil_day_pnl: Vec<Value>,
     pub ending: f64,
     pub annualized: Option<f64>,
     pub annualized_reason: Option<&'static str>,
@@ -33,9 +35,20 @@ pub(super) struct Data {
 
 impl Data {
     pub fn new(input: &ReportInput, trades: &[Trade<'_>]) -> Result<Self> {
-        let DayEquity { rows: days, contract: day_contract, ending: equity, returns } = observed_data_days(
-            &input.facts.execution.days, input.spec.initial_cash, input.facts.execution.bars,
-        )?;
+        let ordinary = observed_data_days(&input.facts.execution.days, input.spec.initial_cash, input.facts.execution.bars)?;
+        let research = match &input.replay {
+            ReportReplay::SingleClock(report) => report.research_equity.as_ref(),
+            _=>None,
+        };
+        let research_session=research.is_some();
+        let civil_day_pnl = if research_session {
+            ordinary.rows.iter().map(|row|json!({"date":row["date"],"pnl":row["pnl"]})).collect()
+        } else { Vec::new() };
+        let DayEquity { rows:days, contract:day_contract, ending:equity, returns } = match research {
+            Some(record) => DayEquity {rows:record.rows.clone(),contract:record.contract.clone(),
+                ending:record.ending,returns:record.returns.clone()},
+            None=>ordinary,
+        };
         let mut ending = input.spec.initial_cash;
         let mut peak = input.spec.initial_cash;
         let (mut net_sum, mut gross, mut fees) = (0.0, 0.0, 0.0);
@@ -69,6 +82,8 @@ impl Data {
         Ok(Self {
             days,
             day_contract,
+            research_session,
+            civil_day_pnl,
             ending,
             annualized,
             annualized_reason,

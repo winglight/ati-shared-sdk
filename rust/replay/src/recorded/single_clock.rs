@@ -11,6 +11,7 @@ mod machine;
 pub(super) mod market_close;
 mod next_open;
 pub(super) mod report;
+mod research_session;
 mod row_merge;
 pub(super) mod session;
 pub(super) mod stock_fee;
@@ -988,6 +989,7 @@ impl<'workflow> Program<'workflow> {
         ledger.bind_policy(plan)?;
         let mut bars = bars.filter(|row| row.as_ref().map_or(true, |bar| {
             plan.input_start.is_none_or(|lower| bar.start >= lower)
+                && plan.research_session.as_ref().is_none_or(|session|bar.start < session.end)
         })).enumerate().peekable();
         let mut scored = 0;
         let mut history = VecDeque::new();

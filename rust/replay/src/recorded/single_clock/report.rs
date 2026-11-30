@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid, json_line, plan::{POINT_VALUE, TICK_SIZE, Task}};
 
 use super::{
-    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::{EntryPriceBounds, Events}, session, timeframe_width,
+    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::{EntryPriceBounds, Events}, research_session, session, timeframe_width,
     super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
@@ -30,6 +30,8 @@ pub(in crate::recorded) struct Plan {
     pub(in crate::recorded) request: Value,
     request_identity: Option<Value>,
     pub(super) risk_spec: Option<Value>,
+    #[serde(skip)]
+    pub(super) research_session: Option<research_session::Plan>,
     #[serde(skip)]
     pub(super) account_rules: Option<AccountRules>,
     #[serde(skip)]
@@ -135,7 +137,7 @@ impl Plan {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
-            account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
+            account_rules: None, account_configuration, research_session:None, exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
             entry_geometry: false, same_open_reentry: false, entry_capacity: None, cash_session,
             next_open_schedule: None,
@@ -173,6 +175,11 @@ impl Plan {
             symbol, width, admission)?;
         let exposure_limits = if execution["hardLimits"].is_null() { HardLimits::default() } else {
             let mut limits = execution["hardLimits"].as_object().cloned().ok_or_else(|| invalid("invalid frozen execution limits"))?;
+            for field in ["rthOnly","overnightAllowed"] {
+                if limits.remove(field).is_some_and(|value|!value.is_null() && !value.is_boolean()) {
+                    return Err(invalid("invalid frozen session exposure rule"));
+                }
+            }
             if let Some(fraction) = limits.remove("maxDailyLossFraction").filter(|value| !value.is_null()) {
                 if fraction.as_f64().is_none_or(|fraction| fraction <= 0.0 || fraction > 1.0) || account_rules.is_none() {
                     return Err(invalid("frozen daily loss fraction has no valid account binding"));
@@ -226,6 +233,7 @@ impl Plan {
         let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
             .filter(|cash| cash.is_finite() && *cash > 0.0).ok_or_else(|| invalid("RUST_STUDIO_CASH_INVALID"))?;
+        let research_session = research_session::Plan::compile(request, plan.risk_spec.as_ref(), width, initial_cash)?;
         let slippage = &execution["slippageModel"];
         let slippage_ticks = slippage["ticks"].as_f64().filter(|ticks| ticks.is_finite() && *ticks >= 0.0)
             .filter(|_| slippage["type"] == "fixed_ticks" && slippage["tickSize"].as_f64() == Some(tick_size))
@@ -303,6 +311,7 @@ impl Plan {
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
                 "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
                 "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
+                | "researchSessionWindows" | "researchBarCoveragePolicy"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -351,6 +360,7 @@ impl Plan {
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         let entry_capacity = super::lifecycle::capacity::CapacitySpec::compile(&execution["entryCapacitySpec"],quantity)?;
         self.width = width;
+        self.research_session = research_session;
         self.account_rules = account_rules;
         self.exposure_limits = exposure_limits;
         self.session_policy = session_policy;
@@ -424,6 +434,7 @@ pub(in crate::recorded) struct Capture<'a> {
     stream: Option<BufWriter<File>>,
     account: Option<AccountReceipt>,
     prop_path: Option<prop::ReplayPath>,
+    research_equity: Option<research_session::Book<'a>>,
 }
 
 impl<'a> Capture<'a> {
@@ -450,6 +461,7 @@ impl<'a> Capture<'a> {
             plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
             trace: Trace { limit: trace_limit, ..Trace::default() }, account: None, prop_path: None,
+            research_equity: plan.research_session.as_ref().map(research_session::Book::new),
         })
     }
 
@@ -492,6 +504,10 @@ impl<'a> Capture<'a> {
                 return Err(invalid("duplicate Studio entry occurrence on the primary clock"));
             }
         }
+        if let Some(book) = &mut self.research_equity {
+            let mark = step.research_observation.ok_or_else(||invalid("missing research session mark"))?;
+            book.observe(bar, mark, &step.trades)?;
+        }
         self.trades.extend(step.trades);
         if step.prop_path.is_some() { self.prop_path = step.prop_path; }
         self.entry_rejections.extend(step.entry_rejections);
@@ -528,6 +544,7 @@ impl<'a> Capture<'a> {
         if self.account.is_some() && self.signals.buys + self.signals.sells != self.sources.len() {
             return Err(invalid("single-clock simulation has unsupported entry opportunity dispositions"));
         }
+        let research_equity = self.research_equity.take().map(|book|book.finalize(self.trades.len())).transpose()?;
         let trace_limit = self.trace.limit;
         let (trace, source_digest) = self.trace.finish(&self.plan.run_id, execution.bars);
         Ok(ReportInput {
@@ -548,6 +565,7 @@ impl<'a> Capture<'a> {
                 source_digest, risk_spec: self.plan.risk_spec.clone(),
                 account_configuration: self.plan.account_configuration.clone(),
                 prop_path: self.prop_path,
+                research_equity,
                 entry_rejections: self.entry_rejections,
                 session_entry_cancellations: self.session_entry_cancellations,
             }),

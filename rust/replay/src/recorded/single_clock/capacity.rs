@@ -259,7 +259,9 @@ impl Ledger<'_> {
             if slot.lot.is_some() || slot.pending.is_some() { book.slots.push(slot); }
         }
         self.observe_capacity_account(book,result,bar,false,None)?;
-        if last {
+        let mut terminal_start=None;
+        if last || self.research_close == Some(bar.end) {
+            terminal_start=Some(result.trades.len());
             if book.slots.iter().any(|slot|slot.exit.as_ref().and_then(|exit|exit.next_open).is_some_and(|clock|clock.exact)) {
                 return Err(invalid("exact_next_bar_open_exit_unavailable"));
             }
@@ -277,6 +279,11 @@ impl Ledger<'_> {
         }
         let equity = book.slots.iter().filter_map(|slot|slot.lot.as_ref())
             .fold(self.cash, |equity,lot|lot.mark(equity,bar.close,self.terms.point_value));
+        if self.research_equity {
+            result.research_observation = Some(super::super::research_session::Observation {
+                equity,cash:self.cash,terminal_start,exposed:book.slots.iter().any(|slot|slot.lot.is_some()),
+            });
+        }
         let day = self.days.entry(market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;

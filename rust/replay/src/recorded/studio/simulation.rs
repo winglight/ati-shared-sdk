@@ -503,7 +503,7 @@ pub(super) fn build(
            json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
         "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
-    let report = json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
+    let mut report = json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
         "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
           "optimizationObjective":objective,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
@@ -529,8 +529,15 @@ pub(super) fn build(
              "partialExitCount":n-closed_positions,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
-        "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},
-        "dataDayEquityContract":data.day_contract,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
+        "tradeList":trade_rows,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
         "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo,"propFirmOptimization":prop_optimization});
+    if data.research_session {
+        report["sessionEquityContract"] = data.day_contract.clone();
+        report["curves"] = json!({"sessionEquity":data.days});
+    } else {
+        report["sessionEquityContract"] = json!({"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"});
+        report["curves"] = json!({"dataDayEquity":data.days});
+        report["dataDayEquityContract"] = data.day_contract.clone();
+    }
     Ok((report,audit.orders))
 }

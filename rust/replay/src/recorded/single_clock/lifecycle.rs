@@ -742,6 +742,7 @@ pub(super) struct Events {
     pub(super) trades: Vec<Value>,
     pub(super) observations: Option<AccountReceipt>,
     pub(super) prop_path: Option<ReplayPath>,
+    pub(super) research_observation: Option<super::research_session::Observation>,
     pub(super) days: Option<DayEquity>,
     pub(super) filled: bool,
     pub(super) sources: Vec<(usize, Source)>,
@@ -1024,6 +1025,8 @@ pub(in crate::recorded) struct Ledger<'a> {
     requested_end: Option<i64>,
     latest_account_trigger: Option<Value>,
     prop_path: Option<ReplayPath>,
+    research_equity: bool,
+    research_close: Option<i64>,
     feedback: Option<super::feedback::Ledger>,
     days: BTreeMap<i64, (usize, f64)>,
     identity_json: Vec<u8>,
@@ -1258,7 +1261,7 @@ impl<'a> Ledger<'a> {
             cash: terms.initial_cash,
             last_realized_loss: None,
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
-            account_limits: None, latest_account_trigger: None, prop_path: None,
+            account_limits: None, latest_account_trigger: None, prop_path: None, research_equity:false, research_close:None,
             exposure_limits: HardLimits::default(),
             session_policy: None, requested_end: None,
             feedback: feedback_enabled.then(super::feedback::Ledger::default),
@@ -1275,6 +1278,8 @@ impl<'a> Ledger<'a> {
 
     pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
         self.report_risk = plan.risk_spec.as_ref();
+        self.research_equity = plan.research_session.is_some();
+        self.research_close = plan.research_session.as_ref().and_then(super::research_session::Plan::terminal_close);
         self.prop_path = (plan.request["taskTemplateId"] == prop::TEMPLATE && self.run_id.is_some())
             .then(ReplayPath::default);
         if let Some(spec) = self.report_risk {
@@ -1700,7 +1705,7 @@ impl<'a> Ledger<'a> {
         let mut result = Events {
             entry_rejections: Vec::new(),
             session_entry_cancellations: Vec::new(),
-            events: Vec::new(), trades: Vec::new(), observations: None, prop_path: None, days: None,
+            events: Vec::new(), trades: Vec::new(), observations: None, prop_path: None, research_observation: None, days: None,
             filled: false, sources: Vec::new(),
         };
         let previous_atr = self.atr.as_mut().and_then(|atr| {
@@ -1794,8 +1799,12 @@ impl<'a> Ledger<'a> {
 
     fn settle_session(&mut self, result: &mut Events, bar: Bar, time: i64, price: f64, rule: &str, trigger: Value) -> Result<()> {
         let time = if self.lot.as_ref().is_some_and(|lot| lot.entry >= time) { bar.end } else { time };
-        self.settle(result, bar, time, price, Liquidation::REASON, Some(rule), None)?;
-        result.trades.last_mut().expect("session liquidation produced a trade")["riskTrigger"] = trigger;
+        if rule == super::session::RESEARCH_OVERNIGHT {
+            self.settle(result,bar,time,price,"market_close_protection",Some("market_close_protection.default"),None)?;
+        } else {
+            self.settle(result, bar, time, price, Liquidation::REASON, Some(rule), None)?;
+            result.trades.last_mut().expect("session liquidation produced a trade")["riskTrigger"] = trigger;
+        }
         self.pending_exit = None;
         if let Some(order) = self.pending_entry.take() && let Some(account) = &mut self.account {
             account.event(Step::AccountCancelled { time: bar.start, source_key: order.source_key });
@@ -1954,10 +1963,13 @@ impl<'a> Ledger<'a> {
             });
             self.account_phase(&mut result, clock, bar, risk_bar, equity, true, filled_at_close, false)?;
         }
-        if last && self.pending_exit.as_ref().and_then(|exit| exit.next_open).is_some_and(|next| next.exact) {
+        let boundary = last || self.research_close == Some(bar.end);
+        if boundary && self.pending_exit.as_ref().and_then(|exit| exit.next_open).is_some_and(|next| next.exact) {
             return Err(invalid("exact_next_bar_open_exit_unavailable"));
         }
-        if last && self.lot.is_some() && self.cash_session.is_none() {
+        let mut terminal_start=None;
+        if boundary && self.lot.is_some() && self.cash_session.is_none() {
+            terminal_start=Some(result.trades.len());
             if let Some((policy, lot)) = self.session_policy.zip(self.lot.as_ref()) {
                 policy.assert_complete(lot.entry, self.requested_end.unwrap_or(bar.end))?;
             }
@@ -1967,6 +1979,9 @@ impl<'a> Ledger<'a> {
             }
         }
         let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
+        if self.research_equity {
+            result.research_observation = Some(super::research_session::Observation {equity,cash:self.cash,exposed:self.lot.is_some(),terminal_start});
+        }
         let day = self.days.entry(market_day(bar)).or_default();
         day.0 += 1;
         day.1 = equity;
@@ -2172,7 +2187,7 @@ impl<'a> Ledger<'a> {
                 if let Some(order) = self.pending_entry.take() && let Some(account) = &mut self.account {
                     account.event(Step::AccountCancelled { time: bar.start, source_key: order.source_key });
                 }
-            } else if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening, ..)| *opening || protection.is_none()) {
+            } else if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening,_,_,rule,_)| *opening || *rule == super::session::RESEARCH_OVERNIGHT || protection.is_none()) {
                 self.settle_session(result, bar, time, price, rule, trigger)?;
             } else if let Some(fill) = protection {
                 self.settle(result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
