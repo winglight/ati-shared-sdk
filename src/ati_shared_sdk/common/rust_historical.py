@@ -397,7 +397,7 @@ def _encode_plan(
     if cash_closes := _freeze_cash_session_closes(request, start, end):
         payload["cashSessionCloses"] = cash_closes
     timeframe = request.get("timeframe")
-    instrument = _freeze_futures_execution(kind, request)
+    instrument = _freeze_instrument_execution(kind, request, workflow)
     if instrument is not None:
         payload["instrument"] = instrument
     if account_configuration is not None:
@@ -415,7 +415,9 @@ def _encode_plan(
     return _pack_plan(payload)
 
 
-def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str, Any] | None:
+def _freeze_instrument_execution(
+    kind: str, request: Mapping[str, Any], workflow: Mapping[str, Any],
+) -> dict[str, Any] | None:
     from .execution_templates import FeeFill, calculate_fill_fees, resolve_fee_profile
     from .pricing_defaults import resolve_index_future_point_value, resolve_min_price_increment
 
@@ -429,7 +431,16 @@ def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str
     point = resolve_index_future_point_value(symbol)
     tick = resolve_min_price_increment(symbol, sec_type="FUT")
     if point is None or tick is None:
-        return None
+        from .symbols import normalize_symbol_token
+
+        universe = workflow.get("universeSpec") or {}
+        stocks = request.get("taskTemplateId") == "run_template.alpaca_us_equity_paper" or universe.get("instrumentType") == "STK"
+        ticker = normalize_symbol_token(symbol)
+        if (not stocks or ticker != symbol or not ticker or not ticker[0].isalpha()
+                or not all(character.isascii() and (character.isalpha() or character in ".-") for character in ticker)):
+            return None
+        return {"symbol":symbol,"assetClass":"STK","pointValue":1.0,
+                "tickSize":resolve_min_price_increment(symbol, sec_type="STK"),"feePerFill":0.0}
     execution = request.get("execution") or {}
     quantity = execution.get("defaultQuantity")
     if not isinstance(quantity, (int, float)) or isinstance(quantity, bool) or not math.isfinite(quantity) or quantity <= 0:

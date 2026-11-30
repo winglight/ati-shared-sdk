@@ -24,7 +24,8 @@ impl Report {
     pub(super) fn inline_baseline(&self, input: &ReportInput, data: &Data, trades: &[Trade<'_>]) -> crate::backtest_analysis::Baseline {
         use crate::backtest_analysis::{Baseline, Trade as AnalysisTrade, number};
 
-        let report = Value::Object(["runId", "request", "workflow", "universe", "execution", "trades", "propFirmEvaluation"]
+        // Match the fields persisted in the Studio summary that owns the MC input.
+        let report = Value::Object(["runId", "request", "workflow", "universe", "execution", "trades"]
             .into_iter().filter_map(|key| self.fields.get(key).map(|value| (key.to_owned(), value.clone()))).collect());
         let execution = &report["execution"];
         let submitted = &report["request"]["execution"];
@@ -32,10 +33,18 @@ impl Report {
             .or_else(|| number(&submitted["pointValue"])).unwrap_or(1.0);
         let tick = number(&execution["tickValue"])
             .unwrap_or_else(|| number(&submitted["slippageModel"]["tickSize"]).unwrap_or(0.25) * point);
+        let equity_curve = if report["request"]["taskTemplateSnapshot"]["category"] == "prop_firm" {
+            let daily: BTreeMap<_, _> = self.curves.equity.iter().map(|point| {
+                let time = chrono::DateTime::parse_from_rfc3339(&point.time).expect("native report equity timestamp");
+                (time.with_timezone(&chrono_tz::America::New_York).date_naive(), point.value)
+            }).collect();
+            daily.into_iter().map(|(day,value)|json!({"time":day.to_string(),"value":value})).collect()
+        } else { Vec::new() };
         Baseline {
             report, initial_cash:input.spec.initial_cash,current_quantity:input.spec.quantity,
             commission:data.fees,tick_value:if tick > 0.0 {tick} else {1.0},
             daily_pnl:self.curves.daily_pnl.clone(),
+            equity_curve,
             trades:trades.iter().map(|trade| AnalysisTrade {
                 quantity:trade.row["quantity"].as_f64().expect("settled trade quantity"),pnl:trade.exit.net,
                 entry_time:Some(utc_clock(trade.fill.time)),exit_time:Some(utc_clock(trade.exit.time)),
@@ -282,6 +291,7 @@ pub(super) fn build(
         ),
     };
     let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
+    let (prop_evaluation, prop_monte_carlo) = super::prop::backtest(input, request)?;
     let fields = json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
@@ -291,7 +301,7 @@ pub(super) fn build(
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
         "request":request,"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
         "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":request["execution"]["feeProfileId"]},
-        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"dataDayEquityContract":data.day_contract});
+        "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo,"dataDayEquityContract":data.day_contract});
     let Value::Object(fields) = fields else { unreachable!("backtest report fields") };
     Ok(Report {
         fields,

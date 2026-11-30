@@ -30,7 +30,7 @@ def packet_for(fixture, workflow, bars, mode):
     run_id = f"local-orb-{mode}"
     timeframe = bars[0]["timeframe"]
     symbol = bars[0]["symbol"]
-    tick_size = resolve_min_price_increment(symbol, sec_type="FUT")
+    tick_size = resolve_min_price_increment(symbol, sec_type=workflow["universeSpec"]["instrumentType"])
     execution = {
         "defaultQuantity": 1,
         "initialCash": 100000,

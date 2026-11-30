@@ -137,13 +137,14 @@ pub(super) enum Step {
     AccountBlocked { time: i64, occurrence: usize },
     PolicyBlocked { time: i64, occurrence: usize, reason: &'static str },
     CapacitySources { time: i64, sources: Vec<usize>, observation: serde_json::Value },
+    CapacityRegate { time: i64, occurrence: usize, reason: &'static str, observation: serde_json::Value },
     CapacityCancelled { time: i64, source_key: String, reason: &'static str },
-    EntryRejected { time: i64 },
+    EntryRejected { time: i64, source_key: String },
     Unadmitted { time: i64, occurrence: usize },
-    AccountCancelled { time: i64 },
-    EntryExpired { time: i64 },
-    EntryNotApplied { time: i64, at_close: bool },
-    GeometryRejected { time: i64, reason: &'static str, geometry: serde_json::Value },
+    AccountCancelled { time: i64, source_key: String },
+    EntryExpired { time: i64, source_key: String },
+    EntryNotApplied { time: i64, source_key: String, at_close: bool },
+    GeometryRejected { time: i64, source_key: String, reason: &'static str, geometry: serde_json::Value },
     EntryEndOfWindow,
 }
 
@@ -215,7 +216,7 @@ impl Account {
             Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
             | Step::EntryExpired { .. } | Step::EntryEndOfWindow
             | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. }
-            | Step::PolicyBlocked { .. } | Step::EntryRejected { .. } | Step::CapacityCancelled { .. } => 1,
+            | Step::PolicyBlocked { .. } | Step::CapacityRegate { .. } | Step::EntryRejected { .. } | Step::CapacityCancelled { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));

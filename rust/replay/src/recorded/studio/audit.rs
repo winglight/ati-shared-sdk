@@ -233,7 +233,7 @@ impl Audit {
                         let result = &decision["result"];
                         match result["type"].as_str() {
                             Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_open_positions" | "max_risk_per_trade"
-                                | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing")) => {
+                                | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing" | "position_limit")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
                             }
@@ -438,7 +438,8 @@ impl Audit {
                     journal.push(row);
                     blocked += 1;
                 }
-                Step::PolicyBlocked { time, occurrence, reason } => {
+                Step::PolicyBlocked { time, occurrence, reason }
+                | Step::CapacityRegate { time, occurrence, reason, .. } => {
                     let source = sources.get(&(*time, *occurrence)).ok_or_else(|| invalid("session-blocked source missing"))?;
                     let key = source.key.as_str();
                     let proof = proofs.get_mut(key).ok_or_else(|| invalid("session-blocked proof missing"))?;
@@ -452,6 +453,10 @@ impl Audit {
                     proof["disposition"] = disposition(&row);
                     journal.push(row);
                     if capacity && matches!(*reason,"CAPACITY_FULL" | "DIRECTION_CONFLICT") {
+                        if let Step::CapacityRegate { observation, .. } = step {
+                            require(observation["contractHash"] == digest(&config["entryCapacitySpec"]), "invalid capacity recheck")?;
+                            proof["entryCapacityObservation"] = decorate(observation,json!({"stateSequence":sequence}));
+                        }
                         require(proof["entryCapacityObservation"].is_object(), "missing capacity source block observation")?;
                     } else if !matches!(*reason, "session_entry_blocked" | "market_close_entry_blocked") {
                         missing_account_evidence.push("unsupported_shared_short_circuit");
@@ -541,23 +546,31 @@ impl Audit {
                 }
                 Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. }
                 | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. } | Step::EntryRejected { .. } => {
-                    let (key, submission) = pending_entry.take()
-                        .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
-                    require(active.is_none() && unfilled.insert(key), "invalid terminal entry with exposure")?;
+                    let submission = if capacity {
+                        let owner = match step {
+                            Step::EntryRejected { source_key, .. } | Step::EntryExpired { source_key, .. }
+                            | Step::AccountCancelled { source_key, .. } | Step::EntryNotApplied { source_key, .. }
+                            | Step::GeometryRejected { source_key, .. } => source_key.as_str(),
+                            _ => return Err(invalid("portfolio terminal entry lacks a source key")),
+                        };
+                        proofs.get_key_value(owner).and_then(|(&key,_)|portfolio_pending.remove(key).map(|seq|(key,seq)))
+                    } else { pending_entry.take() };
+                    let (key, submission) = submission.ok_or_else(||invalid("terminal entry is missing its submission"))?;
+                    require((capacity || active.is_none()) && unfilled.insert(key), "invalid terminal entry with exposure")?;
                     let (time, state, quantity) = match step {
-                        Step::EntryRejected { time } => (utc_clock(*time).replace('T', " "), "REJECTED", json!(1.0)),
-                        Step::EntryExpired { time } => (utc_clock(*time), "EXPIRED", json!(1.0)),
-                        Step::AccountCancelled { time } => (utc_clock(*time).replace('T', " "), "CANCELLED", json!(1.0)),
-                        Step::EntryNotApplied { time, at_close } => {
+                        Step::EntryRejected { time, .. } => (utc_clock(*time).replace('T', " "), "REJECTED", json!(1.0)),
+                        Step::EntryExpired { time, .. } => (utc_clock(*time), "EXPIRED", json!(1.0)),
+                        Step::AccountCancelled { time, .. } => (utc_clock(*time).replace('T', " "), "CANCELLED", json!(1.0)),
+                        Step::EntryNotApplied { time, at_close, .. } => {
                             // At the open a market order may touch before the
                             // stop validation rejects the proposed position.
                             if !at_close { missing_account_evidence.push("missing_native_unfilled_disposition"); }
                             (utc_clock(*time).replace('T', " "), if *at_close { "REJECTED" } else { "FILLED" }, json!(1.0))
                         }
-                        Step::GeometryRejected { time, reason, geometry } => {
+                        Step::GeometryRejected { time, reason, geometry, .. } => {
                             geometry_rejected += 1;
                             if let Some(orders) = &mut orders {
-                                let order = orders.last_mut().filter(|order| order["sourceSignalKey"] == key)
+                                let order = orders.iter_mut().rev().find(|order| order["sourceSignalKey"] == key)
                                     .ok_or_else(|| invalid("rejected entry geometry has no order projection"))?;
                                 order["historicalExecution"] = json!({"state":"REJECTED","reason":reason,"entryGeometry":geometry});
                             }
@@ -589,10 +602,12 @@ impl Audit {
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
                     let gross = price_delta * quantity * lot.fill.side.direction() * input.spec.point_value;
+                    let expected_fee = input.spec.stock_fees.map_or(input.spec.round_trip_fee * quantity / input.spec.quantity,
+                        |fees| fees.settlement(input.spec.quantity,quantity,lot.fill.price,lot.exit.price));
                     require(
                         lot.exit.price > 0.0
                             && lot.exit.gross == gross
-                            && (lot.exit.fee - input.spec.round_trip_fee * quantity / input.spec.quantity).abs() <= 1e-9
+                            && (lot.exit.fee - expected_fee).abs() <= 1e-9
                             && lot.exit.net == gross - lot.exit.fee,
                         "settlement economics do not reconcile",
                     )?;

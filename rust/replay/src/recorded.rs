@@ -29,6 +29,7 @@ mod portfolio;
 mod redis_bars;
 mod single_clock;
 mod studio;
+pub(crate) use studio::prop::{Point as PropPoint, grouped_equity as group_prop_equity};
 
 pub use historical::{
     PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
@@ -105,6 +106,7 @@ struct ReportSpec {
     slippage_ticks: f64,
     quantity: f64,
     round_trip_fee: f64,
+    stock_fees: Option<single_clock::stock_fee::StockFees>,
     point_value: f64,
     tick_size: f64,
     request: Option<Value>,
@@ -566,7 +568,7 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
         output,
         ReportSpec {
             start, end, primary_bar_seconds: 60, run_id: "local-recorded-bbe75".into(), initial_cash: 100_000.0, slippage_ticks: 1.0,
-            quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0,
+            quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0, stock_fees: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: None, request_identity: None, backtest_metadata: None, record_account: true,
             trace_limit: studio::trace::DEFAULT_LIMIT,

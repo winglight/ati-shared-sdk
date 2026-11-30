@@ -54,6 +54,7 @@ impl Rules {
                     rules.equity_floor.get_or_insert_with(|| EquityFloor { rule_id: id(), amount: amount(),
                         upper_lock: params["upperLock"].as_f64() });
                 }
+                Some("period_profit_objective" | "best_period_ratio") => {}
                 _ => return Err(invalid("unsupported effective Studio account rule")),
             }
         }

@@ -4,7 +4,8 @@ mod intraday;
 mod mean;
 mod paths;
 mod presentation;
-mod random;
+mod program;
+pub(crate) mod random;
 
 use std::io::{Read, Write};
 
@@ -43,6 +44,8 @@ struct Input {
     tick_value: f64,
     trades: Vec<Trade>,
     daily_pnl: Vec<Value>,
+    #[serde(default)]
+    equity_curve: Vec<Value>,
     backtest_report: Option<Value>,
     profile: Option<String>,
     profile_snapshot: Option<Value>,
@@ -65,6 +68,7 @@ pub(crate) struct InlineConfig {
     stress: Value,
     sizing: Value,
     profile: String,
+    profile_snapshot: Option<Value>,
 }
 
 pub(crate) struct Baseline {
@@ -75,6 +79,7 @@ pub(crate) struct Baseline {
     pub(crate) tick_value: f64,
     pub(crate) trades: Vec<Trade>,
     pub(crate) daily_pnl: Vec<Value>,
+    pub(crate) equity_curve: Vec<Value>,
 }
 
 pub(crate) fn number(value: &Value) -> Option<f64> {
@@ -212,6 +217,11 @@ impl Input {
 
 fn full_report(input: Input) -> Result<Value> {
     let mut report = input.evaluate()?;
+    if input.backtest_report.as_ref().is_some_and(|base|base["request"]["taskTemplateId"] == "run_template.topstep_50k_combine") {
+        let snapshot = input.profile_snapshot.as_ref().ok_or_else(|| invalid("Topstep Monte Carlo requires a versioned program profile snapshot"))?;
+        report["topstepProgramAnalysis"] = program::evaluate(&input.equity_curve, input.initial_cash, snapshot,
+            input.iteration_count, input.seed, &input.report_seed);
+    }
     if let Some(batch_id) = input.batch_id.as_deref() {
         let batch_report = batch::evaluate(json!({"analysisId":format!("{}_batch", input.analysis_id)}),
             &input.batch_runs, &input.batch_metadata);
@@ -247,9 +257,9 @@ impl InlineConfig {
         full_report(Input {
             analysis_id:self.analysis_id,source,generated_at:Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),
             seed:self.seed,report_seed:self.report_seed,iteration_count:self.iteration_count,methods:self.methods,
-            constraints:self.constraints,stress:self.stress,sizing:self.sizing,profile:Some(self.profile),profile_snapshot:None,
+            constraints:self.constraints,stress:self.stress,sizing:self.sizing,profile:Some(self.profile),profile_snapshot:self.profile_snapshot,
             initial_cash:baseline.initial_cash,current_quantity:baseline.current_quantity,commission:baseline.commission,
-            tick_value:baseline.tick_value,trades:baseline.trades,daily_pnl:baseline.daily_pnl,backtest_report:Some(base),
+            tick_value:baseline.tick_value,trades:baseline.trades,daily_pnl:baseline.daily_pnl,equity_curve:baseline.equity_curve,backtest_report:Some(base),
             batch_runs:Vec::new(),batch_metadata:Value::Null,batch_id:None,
         })
     }

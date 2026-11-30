@@ -13,6 +13,7 @@ mod next_open;
 pub(super) mod report;
 mod row_merge;
 pub(super) mod session;
+pub(super) mod stock_fee;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -437,10 +438,21 @@ pub(super) struct Execution {
     quantity: f64,
     round_trip_fee: f64,
     slice_fee_per_contract: Option<f64>,
+    stock_fees: Option<stock_fee::StockFees>,
     point_value: f64,
     tick_size: f64,
     max_holding_bars: u64,
     fill: FillModel,
+}
+
+impl Execution {
+    fn slipped(self, raw: f64, direction: f64) -> f64 {
+        if self.stock_fees.is_some() && self.slippage_ticks != 0.0 {
+            super::ledger::quantize(raw + direction * self.slippage_ticks * self.tick_size, self.tick_size, direction > 0.0)
+        } else {
+            raw + direction * self.slippage_ticks.ceil() * self.tick_size
+        }
+    }
 }
 
 impl Default for Execution {
@@ -449,7 +461,7 @@ impl Default for Execution {
             initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, slice_fee_per_contract: Some(super::ledger::FEE_PER_SIDE),
-            max_holding_bars: 0, fill: FillModel::NextOpen,
+            stock_fees: None, max_holding_bars: 0, fill: FillModel::NextOpen,
         }
     }
 }

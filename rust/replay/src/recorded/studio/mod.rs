@@ -3,6 +3,7 @@
 mod audit;
 mod backtest;
 pub(super) mod metrics;
+pub(super) mod prop;
 pub(super) mod simulation;
 pub(super) mod trace;
 
@@ -85,6 +86,7 @@ pub(super) struct SingleClockReport {
     pub(super) source_digest: String,
     pub(super) risk_spec: Option<Value>,
     pub(super) account_configuration: Option<Value>,
+    pub(super) prop_path: Option<prop::ReplayPath>,
     pub(super) entry_rejections: Vec<EntryRejection>,
     pub(super) session_entry_cancellations: Vec<(i64, &'static str)>,
 }

@@ -1,11 +1,11 @@
 /// The integer-seeded MT19937 stream used by the frozen Python analysis.
-pub(super) struct Random {
+pub(crate) struct Random {
     words: [u32; 624],
     index: usize,
 }
 
 impl Random {
-    pub(super) fn seeded(seed: i128) -> Self {
+    pub(crate) fn seeded(seed: i128) -> Self {
         let mut seed = seed.unsigned_abs();
         let mut key = Vec::with_capacity(4);
         loop {
@@ -63,7 +63,7 @@ impl Random {
         value ^ (value >> 18)
     }
 
-    pub(super) fn index(&mut self, limit: usize) -> usize {
+    pub(crate) fn index(&mut self, limit: usize) -> usize {
         assert!(limit > 0);
         let bits = usize::BITS - limit.leading_zeros();
         loop {

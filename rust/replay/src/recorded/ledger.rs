@@ -141,11 +141,8 @@ pub(super) fn quantize(price: f64, tick: f64, up: bool) -> f64 {
     let ticks = price / tick;
     let exact = ticks.round();
     let ticks = if (ticks-exact).abs() <= 1e-9 { exact } else { ticks };
-    if up {
-        ticks.ceil() * tick
-    } else {
-        ticks.floor() * tick
-    }
+    let units = if up { ticks.ceil() } else { ticks.floor() };
+    if tick == 0.01 { units / 100.0 } else { units * tick }
 }
 
 pub(super) struct Ledger<'a, W> {

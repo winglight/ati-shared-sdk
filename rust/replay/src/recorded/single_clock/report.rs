@@ -16,7 +16,7 @@ use super::{
         account::{AccountReceipt, utc_clock},
         ledger::{ReportExecution, ReportFacts},
         portfolio::{HardLimits, account_risk::Rules as AccountRules},
-        studio::{EntryRejection, SignalSummary, SingleClockReport, Sources, trace},
+        studio::{EntryRejection, SignalSummary, SingleClockReport, Sources, prop, trace},
     },
 };
 
@@ -77,6 +77,7 @@ pub(in crate::recorded) struct Instrument {
     tick_size: f64,
     fee_per_fill: f64,
     fee_per_contract: Option<f64>,
+    asset_class: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -96,7 +97,8 @@ fn mnq_commission(execution: &Value, quantity: f64) -> Result<f64> {
     if let Some(profile) = execution["feeProfileId"].as_str().filter(|profile| !profile.is_empty()) {
         let cents = match profile {
             "fee_profile.ibkr_default.v1" => 62.0,
-            "fee_profile.ibkr_default.v2" => 61.0,
+            "fee_profile.ibkr_default.v2" | "fee_profile.topstepx.2026_07_20"
+                | "fee_profile.topstepx_index_futures.2026_08_02" => 61.0,
             _ => return Err(invalid("RUST_STUDIO_FEE_PROFILE_UNSUPPORTED")),
         };
         return Ok(quantity * cents / 100.0);
@@ -150,10 +152,12 @@ impl Plan {
         let simulation = matches!(task, Task::Simulation);
         let execution = &request["execution"];
         let symbol = request["symbols"][0].as_str().ok_or_else(|| invalid("missing Studio instrument"))?;
+        let stock = self.instrument.as_ref().is_some_and(|instrument|instrument.asset_class.as_deref()==Some("STK"));
         let (point_value, tick_size) = match &self.instrument {
             Some(instrument) if instrument.symbol == symbol
                 && instrument.point_value.is_finite() && instrument.point_value > 0.0
                 && instrument.tick_size.is_finite() && instrument.tick_size > 0.0
+                && (instrument.asset_class.is_none() || stock && instrument.point_value == 1.0)
                 && instrument.fee_per_fill.is_finite() && instrument.fee_per_fill >= 0.0 => {
                 (instrument.point_value, instrument.tick_size)
             }
@@ -239,7 +243,9 @@ impl Plan {
             Some(instrument) => instrument.fee_per_fill,
             None => mnq_commission(execution, quantity)?,
         };
-        let round_trip_fee = (commission * multiplier) * 2.0;
+        let stock_fees = stock.then(|| super::stock_fee::StockFees::compile(execution, multiplier)).transpose()?;
+        let round_trip_fee = stock_fees.map_or((commission * multiplier) * 2.0,
+            |fees|fees.round_trip(quantity,None,None));
         let slice_fee_per_contract = match &self.instrument {
             Some(instrument) => instrument.fee_per_contract.filter(|unit| unit.is_finite() && *unit >= 0.0
                 && (*unit * quantity - instrument.fee_per_fill).abs() <= 1e-9),
@@ -270,12 +276,20 @@ impl Plan {
             frames.iter().any(|frame| frame == timeframe)
                 && frames.iter().all(|frame| frame.as_str().and_then(timeframe_width).is_some())
         });
+        let prop_template = request["taskTemplateId"] == prop::TEMPLATE
+            && request["taskTemplateSnapshot"]["category"] == "prop_firm"
+            && request["taskTemplateSnapshot"]["templateId"] == request["taskTemplateId"]
+            && request["taskTemplateSnapshot"]["templateHash"] == request["taskTemplateHash"]
+            && request["taskTemplateSnapshot"]["riskSpec"].is_object()
+            && execution["entryCapacitySpec"].is_null();
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
             || request["symbols"] != json!([symbol]) || !valid_frames
             || !cash_session && execution["flattenAtEnd"] != true
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
-            || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw")
-            || request["taskTemplateId"] != "run_template.default"
+            || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw"
+                || stock && matches!(request["marketDataAdjustmentView"].as_str(), Some("qfq_split" | "hfq_split")))
+            || request["taskTemplateId"] != "run_template.default" && !prop_template
+                && !(stock && request["taskTemplateId"] == "run_template.alpaca_us_equity_paper")
             || request["overrideTaskTemplateSpecs"] == true
             || request["refreshResearchSourceCoverage"] == true
             || !request["unifiedRuntimeShadow"].is_null()
@@ -305,6 +319,7 @@ impl Plan {
                 || request["template"]["parameterSweep"]["enabled"] == true
                 || request["candidateLedgerCapture"]["enabled"] == true
                 || request["optimizationObjective"] != "balanced_activity"
+                    && !(prop_template && request["optimizationObjective"] == prop::OBJECTIVE)
                 || (account_rules.is_some() || !request["accountRiskSpec"].is_null())
                     && plan.account_configuration.as_ref().is_none_or(|configuration| {
                     plan.risk_spec.as_ref() != configuration.get("riskSpec")
@@ -319,7 +334,7 @@ impl Plan {
         } else if plan.input_start.is_some()
             || !request["risk"]["spec"].is_null() && plan.risk_spec.as_ref().is_none_or(|spec|spec["schemaVersion"] != "effective-risk-runtime.v3")
             || !matches!((request["risk"]["mode"].as_str(), request["risk"]["enabled"].as_bool()),
-                (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
+                (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)) | (Some("task_template"), Some(true)))
             || plan.risk_spec.as_ref().is_some_and(|spec| !valid_risk_version(spec))
             || (prepared && !plan.risk_enabled() && account_rules.is_none() && plan.risk_spec.is_some())
             || (prepared && plan.risk_enabled() && plan.risk_spec.is_none())
@@ -346,7 +361,7 @@ impl Plan {
         self.next_open_schedule = next_open_schedule;
         self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
-            slice_fee_per_contract, max_holding_bars, fill };
+            slice_fee_per_contract, stock_fees, max_holding_bars, fill };
         Ok(self)
     }
 
@@ -408,6 +423,7 @@ pub(in crate::recorded) struct Capture<'a> {
     trace: Trace,
     stream: Option<BufWriter<File>>,
     account: Option<AccountReceipt>,
+    prop_path: Option<prop::ReplayPath>,
 }
 
 impl<'a> Capture<'a> {
@@ -433,7 +449,7 @@ impl<'a> Capture<'a> {
             session_entry_cancellations: Vec::new(),
             plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
-            trace: Trace { limit: trace_limit, ..Trace::default() }, account: None,
+            trace: Trace { limit: trace_limit, ..Trace::default() }, account: None, prop_path: None,
         })
     }
 
@@ -477,6 +493,7 @@ impl<'a> Capture<'a> {
             }
         }
         self.trades.extend(step.trades);
+        if step.prop_path.is_some() { self.prop_path = step.prop_path; }
         self.entry_rejections.extend(step.entry_rejections);
         self.session_entry_cancellations.extend(step.session_entry_cancellations);
         if step.observations.is_some() {
@@ -518,6 +535,7 @@ impl<'a> Capture<'a> {
                 start: self.start, end: self.end, primary_bar_seconds: self.plan.width, run_id: self.plan.run_id.clone(),
                 initial_cash: self.plan.execution.initial_cash, slippage_ticks: self.plan.execution.slippage_ticks,
                 quantity: self.plan.execution.quantity, round_trip_fee: self.plan.execution.round_trip_fee,
+                stock_fees: self.plan.execution.stock_fees,
                 point_value: self.plan.execution.point_value, tick_size: self.plan.execution.tick_size,
                 request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
@@ -529,6 +547,7 @@ impl<'a> Capture<'a> {
                 sources: self.sources, trades: self.trades, trace, signals: self.signals,
                 source_digest, risk_spec: self.plan.risk_spec.clone(),
                 account_configuration: self.plan.account_configuration.clone(),
+                prop_path: self.prop_path,
                 entry_rejections: self.entry_rejections,
                 session_entry_cancellations: self.session_entry_cancellations,
             }),

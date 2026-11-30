@@ -249,7 +249,7 @@ impl Ledger<'_> {
         for (occurrence, source, side) in entries {
             if let Some(reason) = book.decision(side) {
                 if let Some(account) = &mut self.account {
-                    account.event(Step::PolicyBlocked {time:bar.start,occurrence,reason});
+                    account.event(Step::CapacityRegate {time:bar.start,occurrence,reason,observation:book.observation()});
                 }
                 continue;
             }

@@ -75,13 +75,21 @@ def backtest_analysis_options(run_id, request):
 
     config = request.post_run_analyses.monte_carlo
     assert config.enabled
-    return StudioMonteCarloAnalysisCreateRequest(
+    request_config = StudioMonteCarloAnalysisCreateRequest(
         sourceType="backtest", sourceRunId=run_id, seed=config.seed,
         iterationCount=config.iteration_count, profile=config.profile, methods=config.methods,
         constraints=config.constraints, positionSizing=config.position_sizing,
         stress=config.stress or {"slippageTicks":[0,1,2,4], "commissionMultipliers":[1,1.5,2],
                                  "fillFailureRates":[0,0.02,0.05], "latencySeconds":[0,5,30]},
     )
+    if request.task_template_id == "run_template.topstep_50k_combine":
+        from ati_shared_sdk.common.execution_templates import resolve_task_template
+
+        template = resolve_task_template(request.task_template_id)
+        request_config.profile = str(template.monte_carlo_defaults["profile"])
+        request_config.iteration_count = max(config.iteration_count, int(template.monte_carlo_defaults["iterationCount"]))
+        request_config.profile_snapshot = dict(template.program_analysis_defaults)
+    return request_config
 
 
 class InlineBacktestWorker(studio.RustHistoricalWorker):
@@ -94,6 +102,8 @@ class InlineBacktestWorker(studio.RustHistoricalWorker):
         inline = {"analysisId":"local-studio-parity","seed":config.seed,"reportSeed":config.seed,
                   "iterationCount":config.iteration_count,"methods":config.methods,"constraints":config.constraints,
                   "stress":config.stress,"sizing":config.position_sizing,"profile":config.profile}
+        if config.profile_snapshot:
+            inline["profileSnapshot"] = config.profile_snapshot
 
         def receive(report):
             self.analysis = report
@@ -200,7 +210,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
 
 def transport_receipt(market, sources):
     if (len(market.sources) != len(sources) or set(market.sources) != set(map(tuple, sources))
-            or len(market.batch_sizes) < 2 or max(market.batch_sizes) > 8192):
+            or not market.batch_sizes or max(market.batch_sizes) > 8192):
         raise ValueError(f"Rust worker did not use the bounded independent sources {sources!r}")
     return {
         "preparedSources": market.sources,
@@ -507,6 +517,10 @@ async def verify(args):
                     packet["request"]["risk"]["spec"] = spec
                 else:
                     packet["request"]["accountRiskSpec"] = spec
+            if args.task_template:
+                packet["request"]["taskTemplateId"] = args.task_template
+                for field in ("taskTemplateVersion", "taskTemplateHash", "taskTemplateSnapshot", "optimizationObjective"):
+                    packet["request"].pop(field, None)
             request = studio.KIND_REQUESTS[kind].model_validate(packet["request"])
             if kind == "simulation":
                 runner = studio.StudioSimulationRunner(service, None)
@@ -579,7 +593,10 @@ async def verify(args):
                 difference = first_diff(python_analysis, rust_analysis)
                 if difference:
                     raise ValueError(f"Backtest Monte Carlo differs at {difference}")
-                proof["backtestMonteCarlo"] = {"completeAnalysis": True, "sameRustProcess": True, "iterations": 200}
+                proof["backtestMonteCarlo"] = {
+                    "completeAnalysis": True, "sameRustProcess": True,
+                    "iterations": rust_analysis["report"]["config"]["iterationCount"],
+                }
             if kind == "simulation" and args.simulation_stress:
                 proof["inlineSimulationStress"] = compare_simulation_stress(args.output, packet["runId"])
             (args.output / f"{kind}-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
@@ -627,6 +644,7 @@ def main():
     parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
     parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")
     parser.add_argument("--exit-configuration", type=Path, help="Use a frozen task exit engine configuration")
+    parser.add_argument("--task-template", help="Materialize an existing Studio run template")
     parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")

@@ -670,7 +670,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         ReportSpec {
             start: plan.execution_start.unwrap_or(plan.start), end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id,
             initial_cash: cash, slippage_ticks,
-            quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0,
+            quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, stock_fees: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, record_account: matches!(task, Task::Simulation),

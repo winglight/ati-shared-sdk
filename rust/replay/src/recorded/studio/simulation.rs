@@ -185,9 +185,9 @@ fn decimal(value: &Value) -> String {
     value.to_string()
 }
 
-fn suggested_next_sweep(input: &ReportInput) -> Value {
+fn suggested_next_sweep(input: &ReportInput, objective: &str) -> Value {
     let mut candidates = Vec::new();
-    if matches!(input.replay, ReportReplay::SingleClock(_)) {
+    if matches!(input.replay, ReportReplay::SingleClock(_)) && objective != super::prop::OBJECTIVE {
         let mut risk = input.spec.workflow["runtimeSpecs"]["riskSpec"].clone();
         if let Some(rule) = risk["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
             rule["ruleType"] == "daily_trade_limit" && rule["enabled"] != false
@@ -380,7 +380,9 @@ pub(super) fn build(
         ReportReplay::MarketMomentum { .. } => 0,
         ReportReplay::SingleClock(report) => report.signals.exits,
     };
-    let signal = signals(sources, days, non_entry);
+    let mut signal = signals(sources, days, non_entry);
+    let objective = request["optimizationObjective"].as_str().unwrap_or(OBJECTIVE);
+    signal["optimizationObjective"] = json!(objective);
     let risk = risk(&audit);
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
     let order = orders(
@@ -449,6 +451,14 @@ pub(super) fn build(
         "readinessPressure":round(pressure,4),"rawConfidence":round(raw_confidence,4),"finalConfidence":confidence,"components":[
             {"key":"direction_alternation_pressure","value":round(flip,4),"reason":"direction alternation is counted only for raw signal sequences"},
             {"key":"execution_slippage_pressure","value":round((slippage/10.0).min(1.0),4),"reason":format!("avgExpectedSlippage {} divided by 10.0",json!(round(slippage,4)))}]});
+    let (prop_evaluation, prop_monte_carlo, prop_optimization) =
+        super::prop::simulation(trades, request, input.spec.initial_cash);
+    let evaluation_verdict = match prop_evaluation["status"].as_str() {
+        Some("passed") => "ready",
+        Some("failed") => "not_ready",
+        Some(_) => "watch",
+        None => diagnostic_verdict,
+    };
     let acceptance = accept(
         acceptance_req,
         evaluated,
@@ -456,24 +466,24 @@ pub(super) fn build(
         reconciliation,
         &trade,
         &order,
-        diagnostic_verdict,
+        evaluation_verdict,
     );
     let verdict = if acceptance["status"] == "FAIL" {
         "not_ready"
-    } else if diagnostic_verdict == "ready" && acceptance["completeExecutionAcceptance"] != true {
+    } else if evaluation_verdict == "ready" && acceptance["completeExecutionAcceptance"] != true {
         "watch"
     } else {
-        diagnostic_verdict
+        evaluation_verdict
     };
-    let (summary, recommendations) = conclusions(
-        &signal,
-        &order,
-        &trade,
-        verdict,
-        &risk["coverage"],
-        verdict != diagnostic_verdict,
-        &acceptance,
+    let summary_verdict = if verdict != evaluation_verdict { verdict } else { diagnostic_verdict };
+    let recommendation_verdict = if prop_evaluation.is_null() { verdict } else { diagnostic_verdict };
+    let (mut summary, recommendations) = conclusions(
+        &signal, &order, &trade, recommendation_verdict, &risk["coverage"],
+        verdict != evaluation_verdict, &acceptance,
     );
+    if summary_verdict != recommendation_verdict {
+        (summary, _) = conclusions(&signal, &order, &trade, summary_verdict, &risk["coverage"], false, &acceptance);
+    }
     let staged:Vec<_>=STAGES.iter().map(|(stage,scope)|json!({"stageId":stage,"status":"completed","templateIds":[TEMPLATE],"scope":scope})).collect();
     let annual = if data.ending == 0.0 {
         Some(-1.0)
@@ -496,11 +506,11 @@ pub(super) fn build(
     let report = json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
         "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
-          "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
+          "optimizationObjective":objective,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
           "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":execution["feeProfileId"]},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
         "signalDiagnostics":{"status":"completed","summary":summary,"metrics":signal,
           "baseline":{"experimentId":"baseline","label":if input.spec.request.is_some() {"Current configuration baseline"} else {"Baseline"},"kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},
-          "candidateComparisons":[],"suggestedNextSweep":suggested_next_sweep(input),
+          "candidateComparisons":[],"suggestedNextSweep":suggested_next_sweep(input, objective),
           "confidenceModel":confidence_model,"trackedMetrics":["signalCount","avgSignalsPerDay","targetSignalsPerDay","excessSignalRatio","directionAlternationRate","directionRepeatRate","trendStabilityAssessment"]},
         "riskDiagnostics":decorate(&risk,json!({"status":if evaluated>0 {"completed"}else{"incomplete_evaluator_coverage"}})),
         "exitDiagnostics":decorate(&exit,json!({"status":"observed_from_signals"})),"orderDiagnostics":decorate(&order,json!({"status":"completed","model":"sim_service.estimate"})),
@@ -521,6 +531,6 @@ pub(super) fn build(
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
         "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},
         "dataDayEquityContract":data.day_contract,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
-        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"propFirmOptimization":null});
+        "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo,"propFirmOptimization":prop_optimization});
     Ok((report,audit.orders))
 }
