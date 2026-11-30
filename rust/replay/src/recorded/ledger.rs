@@ -318,7 +318,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 regular_hours: account::regular_hours(bar),
             });
             if let Some(account) = &mut self.account {
-                account.event(Step::Fill { time });
+                account.event(Step::Fill { time, day: time.div_euclid(86400), timezone: "UTC".into() });
             }
             json_line(self.out, ("FILL", time, price))?;
             json_line(self.out, ("ORDER_TERMINAL", time, "FILLED", true))?;

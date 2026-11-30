@@ -45,6 +45,12 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     fixed_risk_calendar: Option<session::FixedCalendar>,
     #[serde(skip)]
+    entry_day_calendars: Option<super::entry_budget::DayCalendars>,
+    #[serde(skip)]
+    pub(super) entry_budget: Option<super::entry_budget::Policy>,
+    #[serde(skip)]
+    pub(super) market_close_clocks: Option<super::market_close::Rules>,
+    #[serde(skip)]
     account_configuration: Option<Value>,
     chart: Option<Chart>,
     #[serde(skip)]
@@ -108,7 +114,9 @@ impl Plan {
     pub(in crate::recorded) fn prepared(
         kind: String, run_id: String, request: Value, request_identity: Option<Value>,
         risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>, instrument: Option<Instrument>,
-        account_configuration: Option<Value>, fixed_risk_calendar: Option<session::FixedCalendar>, admission: bool,
+        account_configuration: Option<Value>, fixed_risk_calendar: Option<session::FixedCalendar>,
+        entry_day_calendars: Option<super::entry_budget::DayCalendars>,
+        market_close_clocks: Option<super::market_close::Rules>, admission: bool,
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
@@ -117,7 +125,7 @@ impl Plan {
             entry_price_bounds: None,
             entry_geometry: false,
             next_open_schedule: None,
-            fixed_risk_calendar,
+            fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
         }.validate(true, admission)
     }
 
@@ -166,6 +174,9 @@ impl Plan {
             (false, value) if value == &json!({"type":"bar_close"}) => FillModel::BarClose,
             _ => return Err(invalid("unsupported single-clock Studio fill model")),
         };
+        if !execution["strategySessionEntryLimit"].is_null() && !matches!(fill, FillModel::NextOpen) {
+            return Err(invalid("source session limit requires single-position next_bar_open"));
+        }
         let entry_price_bounds = EntryPriceBounds::compile(&execution["strategyEntryPriceBounds"])?;
         if entry_price_bounds.is_some() && !matches!(fill, FillModel::NextOpen) {
             return Err(invalid("strategy entry price bounds require next-open market fills"));
@@ -248,7 +259,8 @@ impl Plan {
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
-                "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule"
+                "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
+                "strategyEntryCountLimit" | "strategySessionEntryLimit"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -265,8 +277,8 @@ impl Plan {
                 || request["template"]["parameterSweep"]["enabled"] == true
                 || request["candidateLedgerCapture"]["enabled"] == true
                 || request["optimizationObjective"] != "balanced_activity"
-                || !request["accountRiskSpec"].is_null() && account_rules.is_none()
-                || account_rules.is_some() && plan.account_configuration.as_ref().is_none_or(|configuration| {
+                || (account_rules.is_some() || !request["accountRiskSpec"].is_null())
+                    && plan.account_configuration.as_ref().is_none_or(|configuration| {
                     plan.risk_spec.as_ref() != configuration.get("riskSpec")
                         || configuration["initialCash"] != execution["initialCash"]
                         || configuration["replayTimeframe"] != request["timeframe"]
@@ -277,7 +289,7 @@ impl Plan {
                 return Err(invalid("unsupported single-clock Studio simulation configuration"));
             }
         } else if plan.input_start.is_some()
-            || !request["risk"]["spec"].is_null() && account_rules.is_none()
+            || !request["risk"]["spec"].is_null() && plan.risk_spec.as_ref().is_none_or(|spec|spec["schemaVersion"] != "effective-risk-runtime.v3")
             || !matches!((request["risk"]["mode"].as_str(), request["risk"]["enabled"].as_bool()),
                 (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
             || plan.risk_spec.as_ref().is_some_and(|spec| !valid_risk_version(spec))
@@ -301,6 +313,7 @@ impl Plan {
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
         self.next_open_schedule = next_open_schedule;
+        self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)
@@ -520,6 +533,8 @@ impl Trace {
             "EXECUTION_GATE" => json!({"contract":"flat_no_pending.v1", "positionQuantity":row[2],
                 "pendingEntry":row[3],"pendingExit":row[4]}),
             "NEXT_OPEN_SCHEDULE" => row[2].clone(),
+            "STRATEGY_ENTRY_LIMIT" => json!({"reason":row[2],"maxFilledEntriesPerTradingDay":row[3]}),
+            "STRATEGY_SESSION_ENTRY_LIMIT" => json!({"reason":row[2],"maxFilledEntriesPerSession":row[3]}),
             "RISK" if row[2] == false => json!({"allowed":false,"ruleId":row[3],"decision":row[4]}),
             "RISK" => json!({"allowed":row[2]}),
             "ORDER" => json!({"state":row[2],"quantity":row[3].as_f64().ok_or_else(|| invalid("missing submitted quantity"))?,"orderId":row[4]}),

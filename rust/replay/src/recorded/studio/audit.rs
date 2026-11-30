@@ -396,7 +396,7 @@ impl Audit {
                     journal.push(row);
                     blocked += 1;
                 }
-                Step::SessionBlocked { time, occurrence } => {
+                Step::PolicyBlocked { time, occurrence, reason } => {
                     let source = sources.get(&(*time, *occurrence)).ok_or_else(|| invalid("session-blocked source missing"))?;
                     let key = source.key.as_str();
                     let proof = proofs.get_mut(key).ok_or_else(|| invalid("session-blocked proof missing"))?;
@@ -406,12 +406,15 @@ impl Audit {
                         "invalid session entry block")?;
                     sequence += 1;
                     let row = event(sequence, "disposition", "shared_entry_policy", close, json!({
-                        "sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":"session_entry_blocked"}));
+                        "sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":reason}));
                     proof["disposition"] = disposition(&row);
                     journal.push(row);
+                    if !matches!(*reason, "session_entry_blocked" | "market_close_entry_blocked") {
+                        missing_account_evidence.push("unsupported_shared_short_circuit");
+                    }
                     blocked += 1;
                 }
-                Step::Fill { time } => {
+                Step::Fill { time, day, timezone } => {
                     let lot = fills
                         .get(time)
                         .ok_or_else(|| invalid("account fill has no native receipt"))?;
@@ -458,20 +461,20 @@ impl Audit {
                         "entry_fill",
                         at.replace('T', " "),
                         json!({"sourceSignalKey":key,"quantity":input.spec.quantity,
-                        "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":"UTC"}),
+                        "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":timezone}),
                     ));
-                    let day = time.div_euclid(86400);
-                    *fill_counts.entry(day).or_insert(0) += 1;
+                    *fill_counts.entry(*day).or_insert(0) += 1;
                     filled_entries.push(json!({"orderId":key,"sourceSignalKey":key,"filledAt":at,
-                        "journalSequence":sequence,"tradingDay":date(day),"tradingTimezone":"UTC"}));
+                        "journalSequence":sequence,"tradingDay":date(*day),"tradingTimezone":timezone}));
                     active = Some((lot, input.spec.quantity));
                 }
                 Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. }
-                | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. } => {
+                | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. } | Step::EntryRejected { .. } => {
                     let (key, submission) = pending_entry.take()
                         .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
                     require(active.is_none() && unfilled.insert(key), "invalid terminal entry with exposure")?;
                     let (time, state, quantity) = match step {
+                        Step::EntryRejected { time } => (utc_clock(*time).replace('T', " "), "REJECTED", json!(1.0)),
                         Step::EntryExpired { time } => (utc_clock(*time), "EXPIRED", json!(1.0)),
                         Step::AccountCancelled { time } => (utc_clock(*time).replace('T', " "), "CANCELLED", json!(1.0)),
                         Step::EntryNotApplied { time, at_close } => {

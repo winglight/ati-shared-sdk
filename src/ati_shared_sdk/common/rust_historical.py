@@ -243,6 +243,112 @@ def _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, en
     return {"policy": policy, "rows": rows}
 
 
+def _freeze_entry_day_calendars(request, start, end):
+    execution = request.get("execution", {})
+    daily = execution.get("strategyEntryCountLimit")
+    session = execution.get("strategySessionEntryLimit")
+    if daily is None and session is None:
+        return None
+    if session is not None:
+        from pydantic import TypeAdapter
+
+        from .source_session_entry_budget import SourceSessionEntryBudget, StrategySessionEntryPolicy
+
+        policy = TypeAdapter(StrategySessionEntryPolicy).validate_python(session)
+        policy.require_window(request["symbols"], start, end)
+        # Match the reference replay's validation of the complete retained calendar.
+        SourceSessionEntryBudget(policy)
+    schedule = execution.get("strategyNextOpenSchedule") or {}
+    if schedule.get("schemaVersion") == "strategy-next-open-schedule.v1":
+        end = max(end, datetime.fromisoformat(schedule["endTime"].replace("Z", "+00:00")))
+
+    def grouping(zone_name, reset):
+        zone = ZoneInfo(zone_name)
+        day = start.astimezone(zone).date() - timedelta(days=1)
+        last = end.astimezone(zone).date() + timedelta(days=2)
+        if (last - day).days > 20_000:
+            raise ValueError("source entry day grouping exceeds native range")
+        bounds = {}
+        while day <= last:
+            boundary = datetime.combine(day, reset, zone)
+            observed_date = boundary.astimezone(UTC).astimezone(zone).date()
+            bounds[int(boundary.timestamp())] = (observed_date - datetime(1970, 1, 1).date()).days
+            day += timedelta(days=1)
+        return {"timezone": zone_name, "bounds": sorted(bounds.items())}
+
+    return {
+        "daily": grouping(daily["timezone"], time.min) if daily else None,
+        "session": grouping("America/Chicago", time(17)) if session and
+        session["schemaVersion"] == "strategy-session-entry-limit.v2" else None,
+    }
+
+
+def _freeze_market_close_clocks(effective_risk_spec, request, start, end):
+    if not effective_risk_spec or effective_risk_spec.get("enabled") is False:
+        return None
+    groups = effective_risk_spec.get("rules", {})
+    rows = [rule for scope in ("preEntry", "position") for rule in groups.get(scope, [])
+            if rule.get("enabled") is not False and rule.get("type") == "market_close_protection"]
+    if not rows:
+        return None
+    from .risk_runtime import market_close_protection_params, market_close_protection_state, parse_local_time
+
+    symbol = request["symbols"][0]
+    rules = {}
+    for row in rows:
+        params = row.get("params") or {}
+        canonical = market_close_protection_state(start, params, symbol=symbol)
+        if not canonical.get("evaluated"):
+            raise ValueError(canonical["reason"])
+        metrics = canonical["metrics"]
+        effective = market_close_protection_params(params, symbol=symbol)
+        close = parse_local_time(effective.get("marketCloseTime") or effective.get("closeTime"))
+        reopen = parse_local_time(effective.get("marketReopenTime") or effective.get("reopenTime"))
+        zone = ZoneInfo(metrics["timezone"])
+        entry_lead = timedelta(minutes=max(metrics["noEntryBeforeCloseMinutes"], 0))
+        force_lead = timedelta(minutes=max(metrics["forceCloseBeforeCloseMinutes"], 0))
+        first_day = start.astimezone(zone).date() - max(entry_lead, force_lead) - timedelta(days=2)
+        last_day = end.astimezone(zone).date() + timedelta(days=3)
+        if (last_day - first_day).days > 20_000:
+            raise ValueError("market close protection exceeds native calendar range")
+
+        def seconds(clock):
+            return clock.hour * 3600 + clock.minute * 60 + clock.second
+
+        def microseconds(delta):
+            return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+        def offset_at(epoch):
+            return int(datetime.fromtimestamp(epoch, UTC).astimezone(zone).utcoffset().total_seconds())
+
+        offsets = []
+        day = first_day
+        while day <= last_day:
+            midnight = int(datetime.combine(day, time.min, zone).timestamp())
+            next_midnight = int(datetime.combine(day + timedelta(days=1), time.min, zone).timestamp())
+            offset = offset_at(midnight)
+            if not offsets or offsets[-1][1] != offset:
+                offsets.append((midnight, offset))
+            last_offset = offset_at(next_midnight - 1)
+            if next_midnight > midnight and offset != last_offset:
+                lower, upper = midnight, next_midnight - 1
+                while lower + 1 < upper:
+                    middle = (lower + upper) // 2
+                    if offset_at(middle) == offset:
+                        lower = middle
+                    else:
+                        upper = middle
+                offsets.append((upper, last_offset))
+            day += timedelta(days=1)
+        fields = ("timezone", "symbol", "marketCloseTime", "marketReopenTime", "noEntryBeforeCloseMinutes",
+                  "forceCloseBeforeCloseMinutes", "forceClosePosition")
+        rules[row["ruleId"]] = {key: metrics[key] for key in fields} | {
+            "offsets": offsets, "closeSecond": seconds(close), "reopenSecond": None if reopen is None else seconds(reopen),
+            "entryLead": microseconds(entry_lead), "forceLead": microseconds(force_lead),
+        }
+    return rules
+
+
 def _encode_plan(
     *, kind: str, run_id: str, workflow: Mapping[str, Any], request: Mapping[str, Any],
     start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
@@ -275,6 +381,8 @@ def _encode_plan(
         payload["inlineBacktestAnalysis"] = inline_backtest_analysis
     if fixed := _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, end):
         payload["fixedRiskCalendar"] = fixed
+    if entry_calendars := _freeze_entry_day_calendars(request, start, end):
+        payload["entryDayCalendars"] = entry_calendars
     timeframe = request.get("timeframe")
     instrument = _freeze_futures_execution(kind, request)
     if instrument is not None:
@@ -289,6 +397,8 @@ def _encode_plan(
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
 
         payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
+    if market_close := _freeze_market_close_clocks(payload.get("riskSpec"), request, start, end):
+        payload["marketCloseClocks"] = market_close
     return _pack_plan(payload)
 
 

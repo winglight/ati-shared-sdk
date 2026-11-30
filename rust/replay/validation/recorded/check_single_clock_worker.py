@@ -483,6 +483,12 @@ async def verify(args):
                     )
                     requested_exit["compiledSpec"] = spec.model_dump(mode="json", by_alias=True)
                 packet["request"]["exitEngine"] = requested_exit
+            if args.risk_configuration:
+                risk = json.loads(args.risk_configuration.read_text())
+                if kind == "backtest":
+                    packet["request"]["risk"]["spec"] = risk
+                else:
+                    packet["request"]["accountRiskSpec"] = risk
             if args.account_loss:
                 if args.account_loss == "session":
                     packet["request"]["execution"].setdefault("hardLimits", {})["maxDailyLossFraction"] = 0.0004
@@ -616,6 +622,7 @@ def main():
     parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
     parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")
     parser.add_argument("--exit-configuration", type=Path, help="Use a frozen task exit engine configuration")
+    parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")

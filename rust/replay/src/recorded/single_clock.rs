@@ -2,10 +2,12 @@
 
 mod asof;
 mod decision;
+pub(super) mod entry_budget;
 mod entry_risk;
 mod feedback;
 pub(super) mod lifecycle;
 mod machine;
+pub(super) mod market_close;
 mod next_open;
 pub(super) mod report;
 pub(super) mod session;
