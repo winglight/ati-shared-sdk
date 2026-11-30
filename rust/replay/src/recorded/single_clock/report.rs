@@ -532,6 +532,14 @@ impl<'a> Capture<'a> {
         self.trace.record(&self.plan.run_id, "FEATURE_OBSERVATION", timestamp.map(utc_clock), None, facts)
     }
 
+    pub(super) fn computation(&mut self, facts: Value) -> Result<()> {
+        let identity = ["nodeId", "computationId", "implementation", "implementationVersion", "mode"]
+            .map(|key| facts[key].as_str().expect("compiled computation identity")).join("|");
+        *self.trace.computation_calls.entry(identity.clone()).or_default() += 1;
+        *self.trace.computation_rows.entry(identity).or_default() += facts["rowCount"].as_u64().expect("observed computation rows");
+        self.trace.record(&self.plan.run_id, "COMPUTATION", None, None, facts)
+    }
+
     pub(super) fn finish(
         mut self, mut execution: ReportExecution, workflow: Value, manifest_digest: String,
     ) -> Result<ReportInput> {
@@ -592,6 +600,8 @@ struct Trace {
     canonical_event: Vec<u8>,
     sequence: usize,
     limit: usize,
+    computation_calls: BTreeMap<String, usize>,
+    computation_rows: BTreeMap<String, u64>,
 }
 
 impl Trace {
@@ -662,10 +672,13 @@ impl Trace {
     }
 
     fn finish(self, run_id: &str, bars: usize) -> (Value, String) {
+        let mut computation = trace::computation();
+        computation["invocations"] = json!(self.computation_calls);
+        computation["inputRows"] = json!(self.computation_rows);
         let mut trace = json!({
             "schemaVersion":"native-execution-trace.v1","runId":run_id,"coverage":"ACTUAL_SHARED_KERNEL_OBSERVATIONS",
             "observedBars":bars,"sourceWindowCompleteness":"OWNED_BY_HISTORICAL_DATA_ADMISSION","finalChunkObserved":true,
-            "eventCount":self.sequence,"counts":self.counts,"computationMetrics":trace::computation(),
+            "eventCount":self.sequence,"counts":self.counts,"computationMetrics":computation,
             "eventStreamHash":format!("{:x}",self.digest.finalize()),"limit":self.limit,
             "truncated":self.sequence>self.limit,
         });

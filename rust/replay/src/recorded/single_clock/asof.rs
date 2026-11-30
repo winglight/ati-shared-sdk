@@ -107,7 +107,8 @@ impl<'a> Definition<'a> {
                 return Err(invalid("historical ASOF context requires independent market bars"));
             }
             let (symbol, timeframe) = source_identity(&graph.node(source)["config"])?;
-            let features = Features::compile(&graph.node(id)["config"], timeframe_width(timeframe).expect("validated timeframe"))?;
+            let features = Features::compile(&graph.node(id)["config"], timeframe_width(timeframe).expect("validated timeframe"))?
+                .for_node(id);
             context.push(ContextDefinition { symbol, timeframe, features });
             nodes.extend([id, source]);
         }
@@ -171,6 +172,13 @@ impl<'a> Definition<'a> {
 }
 
 impl<'a> Join<'a> {
+    pub(super) fn emit_computations(&self, capture: &mut super::report::Capture<'_>) -> Result<()> {
+        for context in &self.context {
+            context.features.emit_computations(capture)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_cash(&mut self, calendar: Option<&super::cash_features::Calendar>) -> Result<()> {
         for context in &mut self.context {
             context.features.bind_cash(calendar)?;

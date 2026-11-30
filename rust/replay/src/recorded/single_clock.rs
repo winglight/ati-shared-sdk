@@ -18,6 +18,7 @@ mod row_merge;
 pub(super) mod session;
 mod sizing;
 pub(super) mod stock_fee;
+mod technical;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -105,6 +106,8 @@ struct IndicatorPack {
 struct Indicator {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    id: Option<String>,
     outputs: Vec<String>,
     params: BTreeMap<String, u32>,
 }
@@ -115,6 +118,8 @@ enum IndicatorKernel {
     Rsi(Rsi),
     Sma { length: usize, window: VecDeque<f64> },
     Macd(Macd),
+    Wma(technical::WeightedMean),
+    Hma(technical::HullMean),
 }
 
 impl IndicatorKernel {
@@ -136,6 +141,8 @@ impl IndicatorKernel {
             "ema" => Ok(Self::Ema(Ema::new(length))),
             "rsi" => Ok(Self::Rsi(Rsi::new(length))),
             "sma" => Ok(Self::Sma { length: length as usize, window: VecDeque::new() }),
+            "wma" => Ok(Self::Wma(technical::WeightedMean::new(length))),
+            "hma" => Ok(Self::Hma(technical::HullMean::new(length))),
             _ => Err(invalid(format!("unsupported single-clock indicator {}", indicator.kind))),
         }
     }
@@ -145,6 +152,8 @@ impl IndicatorKernel {
             Self::Atr(atr) => atr.update(bar.start, bar.high, bar.low, bar.close),
             Self::Ema(ema) => Some(ema.update(bar.close)),
             Self::Rsi(rsi) => rsi.update(bar.close),
+            Self::Wma(wma) => wma.update(Some(bar.close)),
+            Self::Hma(hma) => hma.update(Some(bar.close)),
             Self::Sma { length, window } => {
                 if window.len() == *length {
                     window.pop_front();
@@ -160,6 +169,15 @@ impl IndicatorKernel {
         };
         row.push(value.map_or(ScalarValue::Null, ScalarValue::Number));
     }
+
+    fn missing(&mut self, outputs: usize, row: &mut Vec<ScalarValue>) {
+        match self {
+            Self::Wma(wma) => { wma.update(None); }
+            Self::Hma(hma) => { hma.update(None); }
+            _ => {}
+        }
+        row.resize(row.len() + outputs, ScalarValue::Null);
+    }
 }
 
 struct Features {
@@ -170,12 +188,36 @@ struct Features {
     computations: Vec<FeatureComputation>,
     capacity: usize,
     history: VecDeque<Vec<ScalarValue>>,
+    node_id: Option<String>,
+    computation_identities: Vec<ComputationIdentity>,
+    computed_rows: usize,
+}
+
+struct ComputationIdentity {
+    id: String,
+    implementation: String,
+    version: &'static str,
+    mode: &'static str,
+}
+
+impl ComputationIdentity {
+    fn new(id: String, implementation: String, formula: bool) -> Self {
+        let (version, mode) = if formula {
+            ("2.0.0", "FORMULA_EVALUATION")
+        } else {
+            ("1.0.0", "NATIVE_STREAMING")
+        };
+        Self { id, implementation, version, mode }
+    }
 }
 
 enum FeatureComputation {
     Cash(cash_features::Kernel),
     Indicator { kernel: IndicatorKernel, close: usize, outputs: usize },
     Formula { inputs: Vec<usize>, program: ScalarFormula },
+    PineAtr(technical::PineAtr),
+    Obv { kernel: technical::Obv, close: usize, volume: usize },
+    Rolling { kernel: technical::RollingStatistic, input: usize },
 }
 
 #[derive(Deserialize)]
@@ -210,8 +252,11 @@ impl Features {
         }
         let mut names: Vec<_> = RAW_FIELDS.into_iter().map(str::to_owned).collect();
         let mut indicators = Vec::with_capacity(config.features.len());
-        for indicator in config.features {
+        let mut computation_identities = Vec::new();
+        for (index, indicator) in config.features.into_iter().enumerate() {
             indicators.push(IndicatorKernel::compile(&indicator, width)?);
+            let id = indicator.id.unwrap_or_else(|| format!("{}_{}", indicator.kind, index + 1));
+            computation_identities.push(ComputationIdentity::new(id, indicator.kind, false));
             names.extend(indicator.outputs);
         }
         let first_formula = names.len();
@@ -237,9 +282,13 @@ impl Features {
             let (slot, formula, _) = pending.remove(index);
             evaluated[slot] = true;
             capacity = capacity.max(formula.lookback() + 1);
+            computation_identities.push(ComputationIdentity::new(
+                format!("formula_{}", names[slot]), "feature_formula".into(), true,
+            ));
             formulas.push((slot, formula));
         }
-        Ok(Self { names, indicators, formulas, formula_slots, computations: Vec::new(), capacity, history: VecDeque::new() })
+        Ok(Self { names, indicators, formulas, formula_slots, computations: Vec::new(), capacity, history: VecDeque::new(),
+            node_id: None, computation_identities, computed_rows: 0 })
     }
 
     fn compile_v3(config: &Value, width: i64) -> Result<Self> {
@@ -251,10 +300,11 @@ impl Features {
         let expected = if transform { "computation_transform.v1" } else { "indicator_pack.v3" };
         if version != expected { return Err(invalid("unsupported historical computation stage version")); }
         let mut compiled = Vec::with_capacity(computations.len());
+        let mut computation_identities = Vec::with_capacity(computations.len());
         let mut ids = std::collections::BTreeSet::new();
         let mut capacity = 1;
         for computation in computations {
-            if computation.id.is_empty() || !ids.insert(computation.id)
+            if computation.id.is_empty() || !ids.insert(computation.id.clone())
                 || computation.condition != serde_json::json!({"type":"always"})
             {
                 return Err(invalid("unsupported v3 historical computation condition or identity"));
@@ -273,6 +323,16 @@ impl Features {
             };
             let implementation = computation.implementation["name"].as_str()
                 .ok_or_else(|| invalid("missing historical v3 implementation name"))?;
+            let indicator = computation.kind == "indicator" && computation.implementation["version"] == "1.0.0";
+            let one_output = || -> Result<Vec<String>> {
+                let value = computation.outputs.get("value").filter(|_| computation.outputs.len() == 1)
+                    .ok_or_else(|| invalid("historical computation requires one value output"))?;
+                Ok(vec![value.clone()])
+            };
+            let input = |name: &str| computation.inputs.get(name).ok_or_else(|| invalid(format!("missing historical computation input {name}")));
+            let raw_inputs = |fields: &[&str]| fields.iter().all(|&name| computation.inputs.get(name).is_some_and(|value|
+                value["type"] == "series" && value["ref"] == format!("{}.{name}", if transform {"source"} else {"bar"})
+            ));
             let (step, outputs) = if computation.kind == "formula"
                 && implementation == "feature_formula" && computation.implementation["version"] == "2.0.0"
                 && computation.parameters["language"] == "feature_formula.v2"
@@ -289,7 +349,29 @@ impl Features {
                 }
                 let inputs = computation.inputs.values().map(slot).collect::<Result<_>>()?;
                 (FeatureComputation::Formula { inputs, program }, vec![output.clone()])
-            } else if !transform && computation.kind == "indicator" && computation.implementation["version"] == "1.0.0"
+            } else if indicator && implementation == "pine_atr" {
+                if computation.inputs.len() != 4 || !raw_inputs(&["high", "low", "close", "timestamp"]) {
+                    return Err(invalid("historical Pine ATR requires the original closed source row"));
+                }
+                let length = computation.parameters["length"].as_u64()
+                    .or_else(|| computation.parameters["length"].is_null().then_some(14))
+                    .and_then(|value| u32::try_from(value).ok()).filter(|length| *length > 0)
+                    .ok_or_else(|| invalid("invalid historical Pine ATR length"))?;
+                (FeatureComputation::PineAtr(technical::PineAtr::new(length)), one_output()?)
+            } else if indicator && implementation == "obv" {
+                if computation.inputs.len() != 3 || !raw_inputs(&["timestamp"])
+                    || computation.parameters.as_object().is_none_or(|params| !params.is_empty())
+                {
+                    return Err(invalid("historical OBV requires the original closed source clock"));
+                }
+                (FeatureComputation::Obv { kernel: technical::Obv::default(),
+                    close: slot(input("source")?)?, volume: slot(input("volume")?)? }, one_output()?)
+            } else if indicator && let Some(kernel) = technical::RollingStatistic::compile(implementation, &computation.parameters)? {
+                if computation.inputs.len() != 1 {
+                    return Err(invalid("rolling statistic requires one source"));
+                }
+                (FeatureComputation::Rolling { kernel, input: slot(input("source")?)? }, one_output()?)
+            } else if !transform && indicator
                 && matches!(implementation, "us_cash_session_ohlc" | "us_cash_prior_session_poc") {
                 let (ports, outputs): (&[&str], &[&str]) = if implementation=="us_cash_session_ohlc" {
                     (&["open","high","low","close"], &["open","high","low","close","ibs"])
@@ -303,7 +385,7 @@ impl Features {
                     .ok_or_else(||invalid("missing US cash feature output"))).collect::<Result<Vec<_>>>()?;
                 let kernel=cash_features::Kernel::compile(implementation,width,&computation.parameters)?;
                 (FeatureComputation::Cash(kernel),outputs)
-            } else if !transform && computation.kind == "indicator" && computation.implementation["version"] == "1.0.0" {
+            } else if indicator && (!transform || matches!(implementation, "wma" | "hma")) {
                 let outputs = if implementation == "macd" {
                     ["line", "signal", "histogram"].into_iter().map(|name| {
                         computation.outputs.get(name).cloned().ok_or_else(|| invalid("missing historical MACD output"))
@@ -330,7 +412,7 @@ impl Features {
                     slot(computation.inputs.get("source").ok_or_else(|| invalid("historical indicator source is missing"))?)?
                 };
                 let spec = Indicator {
-                    kind: implementation.into(), outputs: outputs.clone(),
+                    kind: implementation.into(), id: None, outputs: outputs.clone(),
                     params: serde_json::from_value(computation.parameters)?,
                 };
                 let kernel = IndicatorKernel::compile(&spec, width)?;
@@ -344,10 +426,33 @@ impl Features {
                 }
                 names.push(output);
             }
+            computation_identities.push(ComputationIdentity::new(
+                computation.id, implementation.into(), computation.kind == "formula",
+            ));
             compiled.push(step);
         }
         Ok(Self { names, indicators: Vec::new(), formulas: Vec::new(), formula_slots: Vec::new(),
-            computations: compiled, capacity, history: VecDeque::new() })
+            computations: compiled, capacity, history: VecDeque::new(), node_id: None, computation_identities,
+            computed_rows: 0 })
+    }
+
+    fn for_node(mut self, id: &str) -> Self {
+        self.node_id = Some(id.to_owned());
+        self
+    }
+
+    fn emit_computations(&self, capture: &mut report::Capture<'_>) -> Result<()> {
+        let Some(node) = &self.node_id else { return Ok(()) };
+        if self.computed_rows > 0 {
+            for computation in &self.computation_identities {
+                capture.computation(json!({
+                    "nodeId":node,"computationId":computation.id,"implementation":computation.implementation,
+                    "implementationVersion":computation.version,"mode":computation.mode,
+                    "rowCount":self.computed_rows,"numericOperations":"NOT_COUNTED",
+                }))?;
+            }
+        }
+        Ok(())
     }
 
     fn step(&mut self, bar: Bar, clock: &Clock<'_>, index: usize) -> Result<Vec<ScalarValue>> {
@@ -382,6 +487,7 @@ impl Features {
     }
 
     fn compute(&mut self, bar: Bar, mut row: Vec<ScalarValue>) -> Result<Vec<ScalarValue>> {
+        self.computed_rows += 1;
         for computation in &mut self.computations {
             match computation {
                 FeatureComputation::Cash(kernel) => kernel.append(bar,&mut row)?,
@@ -389,7 +495,7 @@ impl Features {
                     if let Scalar::Number(close) = row[*close].as_scalar() {
                         kernel.append(Bar { close, ..bar }, &mut row);
                     } else {
-                        row.resize(row.len() + *outputs, ScalarValue::Null);
+                        kernel.missing(*outputs, &mut row);
                     }
                 }
                 FeatureComputation::Formula { inputs, program } => {
@@ -402,6 +508,19 @@ impl Features {
                         }
                     })?;
                     row.push(value.into());
+                }
+                FeatureComputation::PineAtr(kernel) => {
+                    row.push(kernel.update(bar).map_or(ScalarValue::Null, ScalarValue::Number));
+                }
+                FeatureComputation::Obv { kernel, close, volume } => {
+                    let (Scalar::Number(close), Scalar::Number(volume)) = (row[*close].as_scalar(), row[*volume].as_scalar()) else {
+                        return Err(invalid("obv requires numeric prices and volume"));
+                    };
+                    row.push(ScalarValue::Number(kernel.update(close, volume)?));
+                }
+                FeatureComputation::Rolling { kernel, input } => {
+                    let value = match row[*input].as_scalar() { Scalar::Number(value) => Some(value), _ => None };
+                    row.push(kernel.update(value).map_or(ScalarValue::Null, ScalarValue::Number));
                 }
             }
         }
@@ -534,7 +653,7 @@ enum FeatureStage<'a> {
     Feedback(feedback::Merge),
     AsOf(asof::Definition<'a>),
     RowMerge(row_merge::Plan<'a>),
-    Transform(&'a Value),
+    Transform(&'a str, &'a Value),
 }
 
 pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
@@ -633,7 +752,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             }
             "feature.computation_transform" => {
                 stage_nodes.insert(upstream);
-                stages.push(FeatureStage::Transform(config(upstream, "feature.computation_transform")?));
+                stages.push(FeatureStage::Transform(upstream, config(upstream, "feature.computation_transform")?));
                 upstream = input(upstream, "features", "$")?;
             }
             _ => break,
@@ -669,7 +788,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             return Err(invalid("named historical feature inputs require the same primary bar clock"));
         }
         counted.extend([node, source]);
-        extras.push((alias, Features::compile(features,width)?));
+        extras.push((alias, Features::compile(features,width)?.for_node(node)));
     }
     let node_count = counted.len() + usize::from(feedback);
     let edge_count = 3 + stages.len() + usize::from(feedback) + extra_edges - shared_features
@@ -692,7 +811,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
 
-    let features = Features::compile(feature_config, width)?;
+    let features = Features::compile(feature_config, width)?.for_node(upstream);
     let mut names = features.names.clone();
     let mut steps = Vec::with_capacity(stages.len());
     let mut warmup = true;
@@ -728,9 +847,9 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 names = merged;
                 FeatureStep::RowMerge(projection)
             }
-            FeatureStage::Transform(config) => {
+            FeatureStage::Transform(id, config) => {
                 warmup &= !matches!(steps.last(), Some(FeatureStep::Feedback(_)));
-                let transform = Features::compile_computations(config, width, names, true)?;
+                let transform = Features::compile_computations(config, width, names, true)?.for_node(id);
                 names = transform.names.clone();
                 FeatureStep::Transform { features: transform, warmup }
             }
@@ -1083,6 +1202,18 @@ impl<'workflow> Program<'workflow> {
             capture.observe(bar, scored, step)?;
             scored += 1;
             self.retain_decision_row(&mut history, history_capacity, bar, row, false);
+        }
+        self.features.emit_computations(&mut capture)?;
+        for step in &self.steps {
+            match step {
+                FeatureStep::Transform { features, .. } => features.emit_computations(&mut capture)?,
+                FeatureStep::AsOf(join) => join.emit_computations(&mut capture)?,
+                FeatureStep::RowMerge(merge) => merge.emit_computations(&mut capture)?,
+                _ => {}
+            }
+        }
+        for features in &self.additional_features {
+            features.emit_computations(&mut capture)?;
         }
         if self.stateful {
             let mut observed = 0;

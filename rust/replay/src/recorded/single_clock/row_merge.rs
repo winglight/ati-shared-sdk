@@ -36,8 +36,8 @@ struct Field {
 struct Branch<'a> {
     symbol: &'a str,
     timeframe: &'a str,
-    pack: &'a Value,
-    transforms: Vec<&'a Value>,
+    pack: (&'a str, &'a Value),
+    transforms: Vec<(&'a str, &'a Value)>,
 }
 
 pub(super) struct Plan<'a> {
@@ -78,7 +78,7 @@ impl<'a> Plan<'a> {
                 let step = graph.node(from);
                 if step["enabled"] != true { return Err(invalid("disabled row merge transform")); }
                 auxiliary_nodes.insert(from);
-                transforms.push(&step["config"]);
+                transforms.push((from, &step["config"]));
                 let edge = graph.sole_edge(from,"features","$")?;
                 if !edge["toInputAlias"].is_null() { return Err(invalid("unexpected row merge transform alias")); }
                 from = edge["fromNodeId"].as_str().expect("validated workflow source");
@@ -96,7 +96,7 @@ impl<'a> Plan<'a> {
             }
             auxiliary_nodes.insert(source);
             let (symbol,timeframe) = asof::source_identity(&graph.node(source)["config"])?;
-            if branches.insert(alias.to_owned(),Branch {symbol,timeframe,pack:&pack["config"],transforms}).is_some() {
+            if branches.insert(alias.to_owned(),Branch {symbol,timeframe,pack:(from, &pack["config"]),transforms}).is_some() {
                 return Err(invalid("duplicate row merge alias"));
             }
         }
@@ -117,11 +117,11 @@ impl<'a> Plan<'a> {
             } else {
                 let branch = self.branches.remove(input.input_alias.trim()).ok_or_else(||invalid("missing row merge branch"))?;
                 if (branch.symbol,branch.timeframe) != clock { return Err(invalid("feature row merge requires the same source clock")); }
-                let pack = Features::compile(branch.pack,width)?;
+                let pack = Features::compile(branch.pack.1,width)?.for_node(branch.pack.0);
                 branch_names = pack.names.clone();
                 let mut steps = Vec::new();
-                for config in branch.transforms.into_iter().rev() {
-                    let step = Features::compile_computations(config,width,branch_names,true)?;
+                for (id, config) in branch.transforms.into_iter().rev() {
+                    let step = Features::compile_computations(config,width,branch_names,true)?.for_node(id);
                     branch_names = step.names.clone();
                     steps.push(step);
                 }
@@ -154,6 +154,16 @@ impl<'a> Plan<'a> {
 }
 
 impl Merge {
+    pub(super) fn emit_computations(&self, capture: &mut super::report::Capture<'_>) -> Result<()> {
+        for (pack, transforms) in &self.branches {
+            pack.emit_computations(capture)?;
+            for transform in transforms {
+                transform.emit_computations(capture)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_cash(&mut self, calendar: Option<&super::cash_features::Calendar>) -> Result<()> {
         for (pack,transforms) in &mut self.branches {
             pack.bind_cash(calendar)?;
