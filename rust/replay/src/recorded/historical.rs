@@ -58,6 +58,30 @@ struct Plan {
     observed_bar_day_policy_hash: Option<String>,
     source_execution_receipt: Option<single_clock::source_pine::HistoryReceipt>,
     certified_source_calendar_hash: Option<String>,
+    uploaded_bars_receipt: Option<UploadReceipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadReceipt {
+    bytes: u64,
+    sha256: String,
+}
+
+impl UploadReceipt {
+    fn restore(self, source: &mut impl Read, request: &mut Value) -> Result<()> {
+        let mut body = Vec::new();
+        source.take(self.bytes).read_to_end(&mut body)?;
+        if body.len() as u64 != self.bytes || format!("{:x}", Sha256::digest(&body)) != self.sha256 {
+            return Err(invalid("RUST_STUDIO_UPLOADED_BARS_RECEIPT_MISMATCH"));
+        }
+        let rows: Vec<Value> = serde_json::from_slice(&body)?;
+        if rows.iter().any(|row| !row.is_object()) {
+            return Err(invalid("RUST_STUDIO_UPLOADED_BARS_INVALID"));
+        }
+        request["dataSource"]["bars"] = Value::Array(rows);
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,6 +281,15 @@ fn check_envelope(plan: &Plan) -> Result<()> {
         {
             return Err(invalid("RUST_STUDIO_PLAN_WINDOW_MISMATCH"));
         }
+    }
+    let uploaded = plan.request["dataSource"]["type"] == "uploaded_dataset";
+    if uploaded && (plan.kind != "backtest" || plan.request["dataSource"]["bars"] != json!([])
+        || !plan.request["execution"]["sourceExecutionContract"].is_null()
+        || plan.daily_clock_owner.is_some() || plan.observed_bar_day_policy_hash.is_some())
+        || plan.uploaded_bars_receipt.as_ref().is_some_and(|receipt|
+            !uploaded || receipt.bytes < 2 || receipt.sha256.len() != 64
+                || !receipt.sha256.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())) {
+        return Err(invalid("RUST_STUDIO_UPLOADED_BARS_INVALID"));
     }
     Ok(())
 }
@@ -662,6 +695,10 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     let task = Task::parse(&plan.kind)?;
     let inline_stress = plan.inline_stress.take();
     let inline_backtest_analysis = plan.inline_backtest_analysis.take();
+    let upload = plan.uploaded_bars_receipt.take();
+    if (plan.request["dataSource"]["type"] == "uploaded_dataset") != upload.is_some() {
+        return Err(invalid("RUST_STUDIO_UPLOADED_BARS_RECEIPT_MISMATCH"));
+    }
     if inline_stress.is_some() && (!matches!(task,Task::Simulation) || plan.request["postRunAnalyses"]["monteCarloStress"]["enabled"]!=true) {
         return Err(invalid("inline stress is not enabled for the historical task"));
     }
@@ -716,7 +753,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         } else {
             ready(format!("READY {}\n", program.timeframe).as_bytes())?;
         }
-        let input = if let Some(rows) = buffered_primary {
+        let mut input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest)?
         } else if plan.daily_clock_owner.is_some() {
             let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size());
@@ -725,6 +762,10 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             let bars = Bars::instrument(&mut source, width, end, plan.tick_size());
             program.replay_report(&workflow, bars.map(|row|row.map(Into::into)), ledger, capture, &plan, start, plan_digest)?
         };
+        if let Some(receipt) = upload {
+            let request = input.spec.request.as_mut().ok_or_else(|| invalid("missing uploaded backtest request"))?;
+            receipt.restore(&mut source, request)?;
+        }
         if source.read(&mut [0])? != 0 {
             return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
         }
@@ -785,6 +826,23 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_only_the_uploaded_rows_authenticated_by_the_plan() {
+        let body = br#"[{"close":101,"volume":null}]"#;
+        let receipt = || UploadReceipt {
+            bytes: body.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(body)),
+        };
+        let mut request = json!({"dataSource":{"type":"uploaded_dataset","datasetId":"test"}});
+        let tampered = br#"[{"close":102,"volume":null}]"#;
+        let error = receipt().restore(&mut tampered.as_slice(), &mut request).unwrap_err();
+        assert_eq!(error.to_string(), "RUST_STUDIO_UPLOADED_BARS_RECEIPT_MISMATCH");
+        assert!(request["dataSource"].get("bars").is_none());
+        receipt().restore(&mut body.as_slice(), &mut request).unwrap();
+        assert_eq!(request["dataSource"]["bars"], json!([{"close":101,"volume":null}]));
+        assert_eq!(request["dataSource"]["datasetId"], "test");
+    }
 
     fn frame(bytes: &mut Vec<u8>, time: i64) {
         bytes.extend_from_slice(&1u32.to_le_bytes());

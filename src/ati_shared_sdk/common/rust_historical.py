@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -498,7 +499,11 @@ def _encode_plan(
     account_configuration: Mapping[str, Any] | None = None,
     daily_clock=None,
     source_history_receipt: Mapping[str, Any] | None = None,
+    uploaded_bars: bytes | None = None,
 ) -> bytes:
+    data_source = request.get("dataSource") or {}
+    if data_source.get("type") == "uploaded_dataset":
+        request = {**request, "dataSource": {**data_source, "bars": []}}
     payload = {
         "schemaVersion": HISTORICAL_PLAN_VERSION,
         "kind": kind,
@@ -512,6 +517,10 @@ def _encode_plan(
         "chart": chart,
         "backtestMetadata": backtest_metadata,
     }
+    if uploaded_bars is not None:
+        payload["uploadedBarsReceipt"] = {
+            "bytes": len(uploaded_bars), "sha256": hashlib.sha256(uploaded_bars).hexdigest(),
+        }
     if execution_start is not None and execution_start != start:
         payload["executionStart"] = _epoch(execution_start)
     if daily_clock is not None:
@@ -680,6 +689,11 @@ async def run_historical_studio(
         raise ValueError("RUST_STUDIO_INLINE_STRESS_REQUIRES_SIMULATION_REPORT")
     if inline_backtest_analysis is not None and kind != "backtest":
         raise ValueError("RUST_STUDIO_INLINE_ANALYSIS_REQUIRES_BACKTEST_REPORT")
+    data_source = request.get("dataSource") or {}
+    uploaded_bars = None
+    if data_source.get("type") == "uploaded_dataset":
+        uploaded_bars = json.dumps(data_source["bars"], ensure_ascii=False, separators=(",", ":"),
+                                   allow_nan=False).encode("utf-8")
     daily_clock = _owned_daily_clock(request,start,end)
     plan = _encode_plan(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
@@ -687,7 +701,7 @@ async def run_historical_studio(
         chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
         inline_backtest_analysis=inline_backtest_analysis,
         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
-        daily_clock=daily_clock, source_history_receipt=source_history_receipt,
+        daily_clock=daily_clock, source_history_receipt=source_history_receipt, uploaded_bars=uploaded_bars,
     )
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio", str(output),
@@ -739,6 +753,12 @@ async def run_historical_studio(
         for timeframe, width in frames:
             await _write_series(process.stdin, read_batches(timeframe), width,
                                 preserve_close_aliases=single_frame is not None, daily_clock=daily_clock)
+        if uploaded_bars is not None:
+            # Keep original request bytes with the full report without adding
+            # them to the bounded execution-plan header.
+            for offset in range(0, len(uploaded_bars), 64 * 1024):
+                process.stdin.write(uploaded_bars[offset:offset + 64 * 1024])
+                await process.stdin.drain()
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)

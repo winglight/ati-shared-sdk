@@ -75,8 +75,15 @@ struct Point {
 
 #[derive(Serialize)]
 struct Chart {
-    bars: Vec<ChartBar>,
+    bars: Vec<ChartRow>,
     markers: Vec<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ChartRow {
+    Prepared(ChartBar),
+    Uploaded(Value),
 }
 
 #[derive(Serialize)]
@@ -269,6 +276,16 @@ pub(super) fn build(
     let mut chart = Vec::new();
     let mut buy_and_hold = Vec::new();
     let mut entry_rows = Vec::new();
+    let uploaded_chart = if request["dataSource"]["type"] == "uploaded_dataset" {
+        let rows = request["dataSource"]["bars"].as_array().ok_or_else(|| crate::invalid("missing uploaded chart rows"))?;
+        let rows = rows.iter().map(|row| {
+            let label = row["timestamp"].as_str().ok_or_else(|| crate::invalid("missing uploaded chart timestamp"))?;
+            Ok::<_, Box<dyn std::error::Error>>((chrono::DateTime::parse_from_rfc3339(label)?.timestamp(), row))
+        }).collect::<Result<BTreeMap<_, _>>>()?;
+        Some(rows)
+    } else {
+        None
+    };
     let comparison_quantity = trades.iter().find_map(|trade| trade.row["quantity"].as_f64().filter(|quantity| *quantity > 0.0))
         .unwrap_or(input.spec.quantity);
     if let Some(display) = &input.display {
@@ -279,7 +296,10 @@ pub(super) fn build(
             let local_single_clock = matches!(input.replay, ReportReplay::SingleClock(_))
                 && bar.source_flags & PREPARED_SOURCE == 0;
             let closed = bar.source_flags & CLOSED != 0;
-            chart.push(ChartBar {
+            let row = if let Some(uploaded) = &uploaded_chart {
+                ChartRow::Uploaded(uploaded.get(&bar.start).copied()
+                    .ok_or_else(|| crate::invalid("uploaded bar missing from the original request"))?.clone())
+            } else { ChartRow::Prepared(ChartBar {
                 time: (!local_single_clock).then(|| stamp.clone()),
                 timestamp: stamp, symbol: input.spec.symbol().to_owned(), open: bar.open, high: bar.high, low: bar.low,
                 close: bar.close, volume: bar.volume,
@@ -289,7 +309,8 @@ pub(super) fn build(
                 is_closed: ((closed && local_single_clock) || bar.source_flags & CLOSED_SNAKE_CASE != 0).then_some(true),
                 closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
                 daily_evidence: display.daily_sampled.get(&bar.start).cloned(),
-            });
+            }) };
+            chart.push(row);
             buy_and_hold.push(Point { time: utc_clock(bar.start),
                 value: input.spec.initial_cash + (bar.close - initial.close) * comparison_quantity * input.spec.point_value });
         }

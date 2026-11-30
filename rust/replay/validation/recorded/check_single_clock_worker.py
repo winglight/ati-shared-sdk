@@ -461,6 +461,28 @@ async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources
             "speedup": baseline / rust, "targetMet": baseline / rust >= 10}
 
 
+async def verify_upload(args, workflow, bars, scored_bars):
+    packet = packet_for(args.fixture, workflow, scored_bars, "backtest")
+    source_rows = [
+        {key: value for key, value in row.items() if key in {"timestamp", "open", "high", "low", "close", "volume"}}
+        for row in bars
+    ]
+    source_rows[0]["volume"] = None
+    # Load via the existing task entry using an upload that exceeds the prepared plan header.
+    packet["request"]["dataSource"] = {
+        "type": "uploaded_dataset", "requireCompleteCoverage": False,
+        "datasetId": "local-recorded-upload", "bars": source_rows,
+    }
+    packet["request"]["postRunAnalyses"] = {"monteCarlo": {"enabled": False}}
+    service = studio.FrozenStudioContext(workflow)
+    python, _ = await execute(args, "python", "backtest", service, None, packet, None)
+    rust, _ = await execute(args, "rust", "backtest", service, None, packet, None)
+    trades = json.loads((args.output / packet["runId"] / "trades.json").read_text())
+    proof = compare(python, rust, trades) | {"uploadedRows": len(source_rows)}
+    (args.output / "backtest-parity.json").write_text(json.dumps(proof, indent=2))
+    print(json.dumps(proof), flush=True)
+
+
 async def verify(args):
     args.output.mkdir()
     workflow = json.loads(args.workflow.read_text())
@@ -474,11 +496,14 @@ async def verify(args):
     timeframe = workflow["executionProfile"]["timeframe"]
     frames = list(dict.fromkeys([timeframe, *(frame for _, frame in sources)]))
     primary_symbol = workflow["executionProfile"]["symbol"]
-    bars = read_bars(args.fixture, primary_symbol, timeframe)
+    all_bars = bars = read_bars(args.fixture, primary_symbol, timeframe)
     if args.scored_bars is not None:
         score_start = datetime.fromtimestamp(manifest["scoreStart"], UTC)
         warmup = sum(bar["timestamp"] < score_start for bar in bars)
         bars = bars[:warmup + args.scored_bars]
+    if args.uploaded_dataset:
+        await verify_upload(args, workflow, all_bars, bars)
+        return
     measurements = {}
     async with Redis(unix_socket_path=str(args.redis_socket)) as redis:
         end_exclusive = int(bars[-1]["end"].timestamp())
@@ -707,6 +732,7 @@ def main():
     parser.add_argument("--workflow-variables", type=json.loads, help="Freeze backtest workflow variables in the request")
     parser.add_argument("--kind", action="append", choices=("backtest", "simulation"), help="Run only the selected task type")
     parser.add_argument("--batch-id", help="Verify a backtest report retains its existing batch identity")
+    parser.add_argument("--uploaded-dataset", action="store_true", help="Compare the existing uploaded-data Backtest task")
     parser.add_argument("--account-loss", choices=("session", "floor"), help="Add a frozen account loss rule")
     parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
     parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")
@@ -722,6 +748,8 @@ def main():
                         help="Retain a larger event trace for direct Redis parity checks")
     parser.add_argument("--warmup-skip", type=int, default=0, help="Freeze a later scoring boundary in the prepared source")
     args = parser.parse_args()
+    if args.uploaded_dataset and (args.cold_repeats or args.report_only or args.python_only or args.kind == ["simulation"]):
+        parser.error("--uploaded-dataset compares the two Backtest workers with native evidence")
     if args.native_redis_cold and (args.cold_repeats <= 0 or args.row_transport):
         parser.error("--native-redis-cold requires cold repetitions and the prepared Redis schema")
     if args.cold_local_output and args.cold_repeats <= 0:
