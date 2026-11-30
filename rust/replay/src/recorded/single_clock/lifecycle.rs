@@ -48,7 +48,7 @@ impl RollingTrueRange {
 }
 
 enum HardStop {
-    Atr { period: usize, multiplier: f64 },
+    Atr { multiplier: f64 },
     Fixed(f64),
     Percent(f64),
 }
@@ -74,8 +74,9 @@ impl HardStop {
 struct ExitRules {
     stop: Option<(String, HardStop)>,
     target: Option<(String, ProfitTarget)>,
-    holding_rule: Option<(String, u64, i64)>,
-    task_holding: Option<(u64, String)>,
+    break_even: Option<BreakEven>,
+    trailing: Option<Trailing>,
+    exits: Vec<(String, ConditionalExit)>,
     reverse_rule: Option<String>,
 }
 
@@ -83,14 +84,17 @@ enum ProfitTarget {
     Rr(f64),
     Points { long: f64, short: f64 },
     Percent(f64),
+    Atr { long: f64, short: f64 },
 }
 
 impl ProfitTarget {
-    fn distance(&self, price: f64, side: Side, initial_risk: Option<f64>) -> Option<f64> {
+    fn distance(&self, price: f64, side: Side, initial_risk: Option<f64>, initial_atr: Option<f64>) -> Option<f64> {
         match self {
             Self::Percent(percent) => Some((price * percent).abs()),
             Self::Rr(rr) => initial_risk.filter(|risk| *risk>0.0).map(|risk|risk*rr),
             Self::Points {long,short} => initial_risk.filter(|risk| *risk>0.0).map(|_|if side==Side::Long {*long}else{*short}),
+            Self::Atr {long,short} => initial_risk.filter(|risk| *risk>0.0)
+                .and(initial_atr).map(|atr| atr * if side==Side::Long {*long}else{*short}),
         }
     }
 
@@ -99,8 +103,140 @@ impl ProfitTarget {
             Self::Percent(_) => "take_profit_percent",
             Self::Rr(_) => "take_profit_rr",
             Self::Points {..} => "take_profit_fixed_points",
+            Self::Atr {..} => "take_profit_atr_multiple",
         }
     }
+}
+
+struct BreakEven { rule: String, activate: f64, offset: f64 }
+
+struct Trailing { rule: String, activate: f64, multiple: f64, risk_ratio: f64 }
+
+enum ConditionalExit {
+    LossPoints(f64),
+    MaxHolding { bars: u64, seconds: i64 },
+    Unprofitable(u64),
+    LowExcursion { bars: u64, minimum_rr: f64 },
+    Giveback { activate_rr: f64, minimum_atr: f64, retained: f64 },
+}
+
+impl ConditionalExit {
+    fn triggered(&self, lot: &Lot, bar: Bar, atr: Option<f64>) -> Option<(&'static str, u8)> {
+        let movement = (bar.close - lot.entry_price) * lot.side.direction();
+        let mfe = (lot.watermark - lot.entry_price) * lot.side.direction();
+        let initial_risk = lot.initial_risk.filter(|risk| *risk > 0.0);
+        match self {
+            Self::LossPoints(points) if movement <= -*points => Some(("max_unrealized_loss", 85)),
+            Self::MaxHolding { bars, seconds } if lot.bars >= *bars || bar.end - lot.entry >= *seconds => Some(("time_stop_max_holding", 81)),
+            Self::Unprofitable(bars) if lot.bars >= *bars && movement <= 0.0 => Some(("time_stop_not_profitable", 80)),
+            Self::LowExcursion { bars, minimum_rr } if lot.bars >= *bars && initial_risk.is_some_and(|risk| mfe / risk < *minimum_rr) => {
+                Some(("time_stop_mfe_below_rr", 82))
+            }
+            Self::Giveback { activate_rr, minimum_atr, retained } if initial_risk.is_some_and(|risk| movement / risk >= *activate_rr)
+                && atr.is_some_and(|atr| mfe >= atr * minimum_atr) && movement <= mfe * retained => Some(("profit_giveback", 20)),
+            _ => None,
+        }
+    }
+}
+
+impl Trailing {
+    fn active(&self, lot: &Lot) -> bool {
+        self.activate == 0.0 || lot.initial_risk.is_some_and(|risk| risk > 0.0
+            && (lot.watermark - lot.entry_price) * lot.side.direction() / risk >= self.activate)
+    }
+}
+
+impl ExitRules {
+    fn terminal<'a>(&'a self, lot: &Lot, bar: Bar, atr: Option<f64>, hard_stop: Option<f64>,
+                    signals: &[SourceSignal<'_>], adjustment: Option<&ProtectionAdjustment<'a>>)
+        -> Option<(&'static str, &'a str, Option<NextOpen>)>
+    {
+        let direction = lot.side.direction();
+        let movement = (bar.close - lot.entry_price) * direction;
+        let hard = self.stop.as_ref().filter(|_| hard_stop.is_some_and(|price| (bar.close - price) * direction <= 0.0))
+            .map(|(id, rule)| (rule.crossed_reason(), id.as_str(), 90));
+        let target = self.target.as_ref().filter(|(_, target)| {
+            !(matches!(target, ProfitTarget::Rr(_)) && self.trailing.is_some())
+                && target.distance(lot.entry_price, lot.side, lot.initial_risk, lot.initial_atr).is_some_and(|distance| movement >= distance)
+        }).map(|(id, rule)| (rule.reason(), id.as_str(), 40));
+        let base = self.exits.iter().filter_map(|(id, rule)| rule.triggered(lot, bar, atr).map(|(reason, priority)| (reason, id.as_str(), priority)))
+            .chain(target).fold(hard, |best, candidate| {
+                if best.is_none_or(|(_, _, prior)| candidate.2 > prior) { Some(candidate) } else { best }
+            })
+            .or_else(|| adjustment.and_then(|adjustment| adjustment.crossed(lot.side, bar.close))
+                .map(|id| ("stop_crossed", id, 95)));
+        // The alternative signal passes rank against the no-signal exit, which
+        // can already be a terminal decision from a marketable new stop.
+        if base.is_none_or(|(_, _, priority)| priority < 75)
+            && let Some((id, signal)) = self.reverse_rule.as_ref().zip(signals.iter().find(|signal| match lot.side {
+                Side::Long => matches!(signal.action, "SELL" | "EXIT_LONG"),
+                Side::Short => matches!(signal.action, "BUY" | "EXIT_SHORT"),
+            }))
+        {
+            return Some(("reverse_signal", id, signal.next_open));
+        }
+        base.map(|(reason, id, _)| (reason, id, None))
+    }
+
+    fn protection_adjustment<'a>(&'a self, lot: &Lot, hard_stop: Option<f64>, close: f64, atr: Option<f64>, tick: f64)
+        -> Option<ProtectionAdjustment<'a>>
+    {
+        let direction = lot.side.direction();
+        let up = lot.side == Side::Short;
+        let trailing = self.trailing.as_ref().filter(|rule| rule.active(lot)).zip(atr);
+        let hard = self.stop.as_ref().zip(hard_stop).map(|((rule, _), price)| StopAdjustment { rule, price, priority: 60 });
+        let breakeven = self.break_even.as_ref().filter(|rule| lot.initial_risk.is_some_and(|risk| {
+            risk > 0.0 && (close - lot.entry_price) * direction / risk >= rule.activate
+        })).and_then(|rule| {
+            let price = quantize(lot.entry_price + direction * rule.offset, tick, up);
+            ((close - price) * direction > 0.0).then_some(StopAdjustment { rule: &rule.rule, price, priority: 35 })
+        });
+        let trail_stop = trailing.map(|(rule, atr)| StopAdjustment { rule: &rule.rule,
+            price: quantize(lot.watermark - direction * atr * rule.multiple, tick, up), priority: 30 });
+        let trail_target = trailing.map(|(rule, atr)| (rule.rule.as_str(), close + direction * atr * rule.multiple * rule.risk_ratio))
+            .filter(|(_, price)| lot.target.is_none_or(|current| (price - current).abs() > 1e-12));
+        let selected = select_stop(lot, [hard, breakeven, trail_stop].into_iter().flatten());
+        if let Some(stop) = selected.filter(|stop| trail_target.is_none() || stop.priority != 30 || !lot.trailing_updated_stop) {
+            Some(ProtectionAdjustment::Stop(stop))
+        } else {
+            trail_target.map(|(rule, price)| ProtectionAdjustment::Target { rule, price })
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StopAdjustment<'a> { rule: &'a str, price: f64, priority: u8 }
+
+enum ProtectionAdjustment<'a> { Stop(StopAdjustment<'a>), Target { rule: &'a str, price: f64 } }
+
+impl<'a> ProtectionAdjustment<'a> {
+    fn crossed(&self, side: Side, close: f64) -> Option<&'a str> {
+        match self {
+            Self::Stop(stop) if (close - stop.price) * side.direction() <= 0.0 => Some(stop.rule),
+            _ => None,
+        }
+    }
+
+    fn apply(self, lot: &mut Lot) -> (&'static str, Option<&'a str>) {
+        match self {
+            Self::Stop(stop) => {
+                let action = if lot.stop.replace(stop.price).is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
+                if stop.priority == 30 { lot.trailing_updated_stop = true; }
+                (action, Some(stop.rule))
+            }
+            Self::Target { rule, price } => {
+                let action = if lot.target.replace(price).is_some() { "MOVE_TAKE_PROFIT" } else { "PLACE_TAKE_PROFIT" };
+                lot.trailing_updated_stop = false;
+                (action, Some(rule))
+            }
+        }
+    }
+}
+
+fn select_stop<'a>(lot: &Lot, candidates: impl IntoIterator<Item = StopAdjustment<'a>>) -> Option<StopAdjustment<'a>> {
+    let direction = lot.side.direction();
+    candidates.into_iter().filter(|candidate| lot.stop.is_none_or(|current| (candidate.price - current) * direction > 0.0))
+        .max_by(|left, right| (left.price * direction).total_cmp(&(right.price * direction)).then(left.priority.cmp(&right.priority)))
 }
 
 pub(in crate::recorded) struct TradingWindow {
@@ -462,8 +598,11 @@ struct Lot {
     side: Side,
     initial_stop: Option<f64>,
     initial_risk: Option<f64>,
+    initial_atr: Option<f64>,
     stop: Option<f64>,
     target: Option<f64>,
+    watermark: f64,
+    trailing_updated_stop: bool,
     mae: f64,
     mfe: f64,
     bars: u64,
@@ -525,7 +664,9 @@ impl<'a> Ledger<'a> {
         let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock exit rules"))?;
         let mut stop = None;
         let mut target = None;
-        let mut holding_rule = None;
+        let mut break_even = None;
+        let mut trailing = None;
+        let mut exits = Vec::new();
         let mut reverse_rule = None;
         for rule in rules {
             if rule["enabled"] == false { continue; }
@@ -539,7 +680,7 @@ impl<'a> Ledger<'a> {
                     if period > 10_000 {
                         return Err(invalid("single-clock ATR period exceeds retained bar limit"));
                     }
-                    stop = Some((id, HardStop::Atr { period: period as usize, multiplier: positive_number(params, "value")? }));
+                    stop = Some((id, HardStop::Atr { multiplier: positive_number(params, "value")? }));
                 }
                 ("hard_stop.fixed_points", "risk") if stop.is_none() && rule["enabled"] == true
                     && params["mode"] == "fixed_points"
@@ -563,8 +704,13 @@ impl<'a> Ledger<'a> {
                         .ok_or_else(||invalid("take profit percent requires a positive rate"))?;
                     target=Some((id,ProfitTarget::Percent(percent)));
                 }
-                ("take_profit.fixed_points","profit") if target.is_none() && rule["enabled"]==true
-                    && params["mode"]=="fixed_points" && (keys(params,&["mode","value"]) || keys(params,&["mode","valueBySide"])) => {
+                (kind @ ("take_profit.fixed_points" | "take_profit.atr_multiple"),"profit") if target.is_none() && rule["enabled"]==true
+                    && matches!(params["mode"].as_str(), Some("fixed_points" | "atr_multiple"))
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(), "mode" | "value" | "valueBySide" | "atrPeriod"))) => {
+                    if kind.strip_prefix("take_profit.") != params["mode"].as_str()
+                        || params.get("value").is_some() == params.get("valueBySide").is_some() {
+                        return Err(invalid("invalid take-profit distance contract"));
+                    }
                     let (long,short)=if let Some(values)=params.get("valueBySide") {
                         if !keys(values,&["long","short"]) { return Err(invalid("take profit requires both side distances")); }
                         (positive_number(values,"long")?,positive_number(values,"short")?)
@@ -572,14 +718,51 @@ impl<'a> Ledger<'a> {
                         let value=positive_number(params,"value")?;
                         (value,value)
                     };
-                    target=Some((id,ProfitTarget::Points {long,short}));
+                    target=Some((id,if kind=="take_profit.fixed_points" {ProfitTarget::Points {long,short}} else {ProfitTarget::Atr {long,short}}));
                 }
-                ("time_stop.max_holding", "risk") if holding_rule.is_none() && rule["enabled"] == true
+                ("break_even.after_rr", "profit") if break_even.is_none() && rule["enabled"]==true
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(), "activateAtRR" | "offset" | "offsetTicks"))) => {
+                    let offset = optional_finite(params, "offset")? + optional_finite(params, "offsetTicks")? * terms.tick_size;
+                    break_even = Some(BreakEven { rule: id, activate: positive_number(params, "activateAtRR")?, offset });
+                }
+                ("trailing_stop.atr", "profit") if trailing.is_none() && rule["enabled"]==true
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(),
+                        "activateAtRR" | "atrMultiple" | "riskRatio" | "atrPeriod" | "monotonic")))
+                    && params["monotonic"] != false => {
+                    let activate = params["activateAtRR"].as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+                        .ok_or_else(|| invalid("invalid trailing-stop activation RR"))?;
+                    trailing = Some(Trailing { rule: id, activate, multiple: positive_number(params, "atrMultiple")?,
+                        risk_ratio: positive_number(params, "riskRatio")? });
+                }
+                ("time_stop.max_holding", "risk") if rule["enabled"] == true
                     && params.as_object().is_some_and(|values| !values.is_empty()
                         && values.keys().all(|key| matches!(key.as_str(), "maxHoldingBars" | "maxHoldingSeconds"))) => {
                     let bars = params.get("maxHoldingBars").map(|_| positive_integer(params, "maxHoldingBars")).transpose()?;
                     let seconds = params.get("maxHoldingSeconds").map(|_| positive_integer(params, "maxHoldingSeconds")).transpose()?;
-                    holding_rule = Some((id, bars.unwrap_or(u64::MAX), seconds.map(i64::try_from).transpose()?.unwrap_or(i64::MAX)));
+                    exits.push((id, ConditionalExit::MaxHolding { bars: bars.unwrap_or(u64::MAX),
+                        seconds: seconds.map(i64::try_from).transpose()?.unwrap_or(i64::MAX) }));
+                }
+                ("time_stop.not_profitable", "risk") if rule["enabled"] == true
+                    && params["onlyWhenNotProfitable"] == true && keys(params, &["maxHoldingBars", "onlyWhenNotProfitable"]) => {
+                    exits.push((id, ConditionalExit::Unprofitable(positive_integer(params, "maxHoldingBars")?)));
+                }
+                ("time_stop.mfe_below_rr", "risk") if rule["enabled"] == true
+                    && (keys(params, &["afterBars", "minMfeRR"]) || keys(params, &["minHoldingBars", "minMfeRR"])) => {
+                    let key = if params.get("afterBars").is_some() { "afterBars" } else { "minHoldingBars" };
+                    exits.push((id, ConditionalExit::LowExcursion { bars: positive_integer(params, key)?,
+                        minimum_rr: positive_number(params, "minMfeRR")? }));
+                }
+                ("max_unrealized_loss.points", "risk") if rule["enabled"] == true && keys(params, &["value"]) => {
+                    exits.push((id, ConditionalExit::LossPoints(positive_number(params, "value")?)));
+                }
+                ("profit_giveback.percent", "profit") if rule["enabled"] == true
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(),
+                        "activateAtRR" | "maxGivebackPercent" | "minMfeAtrMultiple" | "minProfitAtrMultiple" | "activateAtAtrMultiple" | "atrPeriod"))) => {
+                    let minimum_atr = ["minMfeAtrMultiple", "minProfitAtrMultiple", "activateAtAtrMultiple"].into_iter()
+                        .find_map(|key| params.get(key).filter(|value| !value.is_null()).map(|_| positive_number(params, key)))
+                        .transpose()?.unwrap_or(1.0);
+                    exits.push((id, ConditionalExit::Giveback { activate_rr: optional_finite(params, "activateAtRR")?,
+                        minimum_atr, retained: 1.0 - positive_number(params, "maxGivebackPercent")? / 100.0 }));
                 }
                 ("reverse_signal.reduce_then_close", "state") if reverse_rule.is_none()
                     && rule["enabled"] == true
@@ -590,23 +773,27 @@ impl<'a> Ledger<'a> {
                 _ => return Err(invalid("unsupported single-clock exit rule")),
             }
         }
-        let task_holding = (terms.max_holding_bars > 0).then(|| {
+        if terms.max_holding_bars > 0 {
             let mut id = String::from("backtest.max_holding");
             while rules.iter().any(|rule| rule["ruleId"] == id) {
                 id.push_str(".task");
             }
-            (terms.max_holding_bars, id)
-        });
+            exits.push((id, ConditionalExit::MaxHolding { bars: terms.max_holding_bars, seconds: i64::MAX }));
+        }
         let (risk,position_risk) = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? }
             else { (Vec::new(),Vec::new()) };
-        let atr = match stop.as_ref() {
-            Some((_, HardStop::Atr { period, .. })) => Some(RollingTrueRange {
-                period: *period, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None,
-            }),
-            _ => None,
+        let atr = if matches!(stop,Some((_,HardStop::Atr {..}))) || matches!(target,Some((_,ProfitTarget::Atr {..}))) || trailing.is_some()
+            || exits.iter().any(|(_, rule)| matches!(rule, ConditionalExit::Giveback {..})) {
+            let period = ["risk", "profit", "state"].into_iter().find_map(|layer| rules.iter()
+                .filter(|rule| rule["layer"] == layer).find_map(|rule| rule["triggerParams"]["atrPeriod"].as_u64().filter(|period| *period > 0)))
+                .unwrap_or(14);
+            if period > 10_000 { return Err(invalid("Studio ATR period exceeds retained bar limit")); }
+            Some(RollingTrueRange { period: period as usize, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None })
+        } else {
+            None
         };
         Ok(Self {
-            exit: ExitRules { stop, target, holding_rule, task_holding, reverse_rule },
+            exit: ExitRules { stop, target, break_even, trailing, exits, reverse_rule },
             risk,
             position_risk,
             atr,
@@ -773,17 +960,24 @@ impl<'a> Ledger<'a> {
         let side = order.side;
         let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
         let initial_risk = self.exit.stop.as_ref().and_then(|(_, stop)| stop.distance(price, atr));
-        let stop = initial_risk.map(|risk| quantize(price - side.direction() * risk, self.terms.tick_size, side == Side::Short));
+        let initial_stop = initial_risk.map(|risk| quantize(price - side.direction() * risk, self.terms.tick_size, side == Side::Short));
+        let initial_atr = atr.filter(|atr| *atr > 0.0);
+        let instant_trail = self.exit.trailing.as_ref().filter(|rule| rule.activate == 0.0).zip(initial_atr);
+        let trail_stop = instant_trail.map(|(rule, atr)| quantize(price - side.direction() * atr * rule.multiple,
+            self.terms.tick_size, side == Side::Short));
+        let trail_selected = trail_stop.is_some_and(|stop| initial_stop.is_none_or(|initial| (stop - initial) * side.direction() > 0.0));
         let target = self.exit.target.as_ref().and_then(|(_, rule)| match rule {
             ProfitTarget::Percent(_) => None,
-            _ => rule.distance(price, side, initial_risk).map(|distance| price + side.direction() * distance),
+            _ => rule.distance(price, side, initial_risk, initial_atr).map(|distance| price + side.direction() * distance),
         });
+        let target = instant_trail.map(|(rule, atr)| price + side.direction() * atr * rule.multiple * rule.risk_ratio).or(target);
         result.filled = true;
         result.events.push(json!(["FILL", time, price, self.terms.quantity, order.id, order.source_key]));
         result.events.push(json!(["ORDER_TERMINAL", time, "FILLED", true, reason, order.id, order.source_key]));
         self.lot = Some(Lot {
             entry: time, entry_raw: raw, entry_price: price, quantity: self.terms.quantity, side,
-            initial_stop: stop, initial_risk, stop, target, mae: 0.0, mfe: 0.0, bars: 0, order,
+            initial_stop, initial_risk, initial_atr, stop: if trail_selected { trail_stop } else { initial_stop }, target,
+            watermark: price, trailing_updated_stop: trail_selected, mae: 0.0, mfe: 0.0, bars: 0, order,
             index: self.scored_bars + usize::from(at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
         });
@@ -971,46 +1165,22 @@ impl<'a> Ledger<'a> {
                 self.settle(&mut result,bar,bar.end,bar.close,&reason,Some(&rule),None)?;
             } else {
                 lot.bars += 1;
-                let risk = self.exit.stop.as_ref().and_then(|(_, stop)| {
-                    stop.distance(lot.entry_price, self.atr.as_ref().and_then(|atr| atr.value))
-                });
+                lot.watermark = if lot.side == Side::Long { lot.watermark.max(bar.high) } else { lot.watermark.min(bar.low) };
+                let atr = self.atr.as_ref().and_then(|atr| atr.value);
+                let risk = self.exit.stop.as_ref().and_then(|(_, stop)| stop.distance(lot.entry_price, atr));
                 let stop = risk.map(|points| quantize(lot.entry_price - direction * points, self.terms.tick_size, lot.side == Side::Short));
                 if lot.initial_risk.is_none() {
                     lot.initial_risk = risk;
                     lot.initial_stop = stop;
                 }
-                let (action, rule) = if stop.is_some_and(|stop| (bar.close - stop) * direction <= 0.0) {
-                    let (id, rule) = self.exit.stop.as_ref().expect("observed stop has a rule");
-                    self.pending_exit = Some((rule.crossed_reason(), id.clone(), None));
-                    ("EXIT_POSITION", Some(id.as_str()))
-                } else if let Some((rule, _, _)) = self.exit.holding_rule.as_ref()
-                    .filter(|(_, bars, seconds)| lot.bars >= *bars || bar.end - lot.entry >= *seconds)
-                {
-                    self.pending_exit = Some(("time_stop_max_holding", rule.clone(), None));
-                    ("EXIT_POSITION", Some(rule.as_str()))
-                } else if let Some((_, rule)) = self.exit.task_holding.as_ref().filter(|(bars, _)| lot.bars >= *bars) {
-                    self.pending_exit = Some(("time_stop_max_holding", rule.clone(), None));
-                    ("EXIT_POSITION", Some(rule.as_str()))
-                } else if let Some((rule, signal)) = self.exit.reverse_rule.as_ref().zip(sources.iter().find(|signal| match lot.side {
-                    Side::Long => matches!(signal.action, "SELL" | "EXIT_LONG"),
-                    Side::Short => matches!(signal.action, "BUY" | "EXIT_SHORT"),
-                })) {
+                let adjustment = self.exit.protection_adjustment(lot, stop, bar.close, atr, self.terms.tick_size);
+                let (action, rule) = if let Some((reason, rule, next_open)) = self.exit.terminal(lot, bar, atr, stop, &sources, adjustment.as_ref()) {
                     if self.pending_exit.is_none() {
-                        self.pending_exit = Some(("reverse_signal", rule.clone(), signal.next_open));
+                        self.pending_exit = Some((reason, rule.to_owned(), next_open));
                     }
-                    ("EXIT_POSITION", Some(rule.as_str()))
-                } else if let Some((rule, target)) = self.exit.target.as_ref().filter(|(_, target)| {
-                    target.distance(lot.entry_price, lot.side, lot.initial_risk)
-                        .is_some_and(|distance| (bar.close-lot.entry_price)*direction>=distance)
-                }) {
-                    self.pending_exit = Some((target.reason(),rule.clone(),None));
-                    ("EXIT_POSITION",Some(rule.as_str()))
-                } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| (stop - current) * direction > 0.0)) {
-                    let action = if lot.stop.is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
-                    lot.stop = Some(stop);
-                    (action, self.exit.stop.as_ref().map(|(id, _)| id.as_str()))
+                    ("EXIT_POSITION", Some(rule))
                 } else {
-                    ("NO_ACTION", None)
+                    adjustment.map_or(("NO_ACTION", None), |adjustment| adjustment.apply(lot))
                 };
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
                 if at_close && let Some((reason, rule, _)) = self.pending_exit.take() {
@@ -1209,6 +1379,11 @@ fn positive_integer(value: &Value, key: &str) -> Result<u64> {
 
 fn positive_number(value: &Value, key: &str) -> Result<f64> {
     value[key].as_f64().filter(|&value| value.is_finite() && value > 0.0).ok_or_else(|| invalid(format!("invalid single-clock number {key}")))
+}
+
+fn optional_finite(value: &Value, key: &str) -> Result<f64> {
+    if value[key].is_null() { return Ok(0.0); }
+    value[key].as_f64().filter(|value| value.is_finite()).ok_or_else(|| invalid(format!("invalid single-clock number {key}")))
 }
 
 fn risk_amount(value: f64) -> String {
