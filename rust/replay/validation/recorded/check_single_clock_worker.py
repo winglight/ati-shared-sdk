@@ -33,6 +33,30 @@ def normalize_model_order(order):
         estimate["diagnostics"].pop("evaluated_at")
 
 
+def normalize_model_settlements(trades):
+    for row in trades:
+        if decision := row.get("exitEngineDecision"):
+            for key in ("decisionId", "contextId", "timestamp"):
+                decision.pop(key, None)
+        normalize_model_order(row["entryOrder"])
+    return trades
+
+
+def compare_candidate_reports(expected, actual, output):
+    for report in (expected, actual):
+        report.pop("generatedAt")
+        report["runtimeBaseline"].pop("generatedAt")
+        normalize_model_settlements(report["tradeList"])
+        normalize_model_settlements(report["tradeDiagnostics"]["sampleTrades"])
+    if difference := first_diff(expected, actual):
+        raise ValueError(f"Candidate capture complete Studio report differs at {difference}")
+    ledgers = [json.loads((output / f"candidate-ledger.{lane}.json").read_bytes()) for lane in ("python", "rust")]
+    if difference := first_diff(*ledgers):
+        raise ValueError(f"Persisted candidate capture differs at {difference}")
+    return {"completeStudioReport": True, "closedTrades": len(actual["tradeList"]),
+            "completeCandidateLedger": True, "candidateRows": len(ledgers[0]["rows"])}
+
+
 class PreparedData(studio.HistoricalMarketDataPipeline):
     def __init__(self, redis, *, columnar):
         super().__init__(query_client=None, cache_reader=studio.StudioMarketDataReferenceReader(studio.RedisManager(redis)))
@@ -171,7 +195,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             adapter = InlineBacktestWorker(args.rust_bin, evidence_root)
         else:
             adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root,
-                                                  local_model_replay=getattr(args, "local_model_worker", False))
+                local_legacy_replay=getattr(args, "local_model_worker", False) or getattr(args, "local_candidate_worker", False))
     if adapter:
         await adapter.check_request(kind, service.workflow, request)
     journal_type = AnalysisJournal if monte_carlo is not None else ReportJournal
@@ -300,7 +324,8 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
 
             async def _persist_baseline_events(self, run_id, baseline):
                 await super()._persist_baseline_events(run_id, baseline)
-                if not model_overlay:
+                if not (model_overlay or getattr(args, "with_candidate_report", False)
+                        or getattr(args, "local_candidate_worker", False)):
                     return
                 event_file = args.output / f"simulation-{implementation}-legacy-events.jsonl"
                 with event_file.open("w") as stream:
@@ -375,11 +400,13 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         run, ledger = journal.ledgers[0]["args"]
         if run != run_id or not ledger["coverageComplete"]:
             raise ValueError("candidate ledger identity or coverage invalid")
-        (args.output / "candidate-ledger.python.json").write_text(json.dumps(ledger, allow_nan=False))
+        (args.output / f"candidate-ledger.{implementation}.json").write_text(json.dumps(ledger, allow_nan=False))
         print(json.dumps({"candidateLedgerRows":ledger["sourceSignalCount"],"coverageComplete":ledger["coverageComplete"]}), flush=True)
-        if not args.freeze_candidate_ledger:
+        if not args.freeze_candidate_ledger and not args.local_candidate_worker:
             native_output = args.output / "native-candidate-ledger"
-            await run_native_ml(args, run_id, service.workflow, request, market, native_output, None, counterfactual=True)
+            await run_native_ml(args, run_id, service.workflow, request, market, native_output,
+                await simulation._native_execution_calibration(run_id, request),
+                simulation._native_inline_stress_plan(run_id, request), counterfactual=True)
             outcomes = json.loads((native_output / "candidate-ledger.json").read_bytes())
             if difference := first_diff(ledger["rows"], outcomes["rows"]):
                 raise ValueError(f"Candidate counterfactuals differ at {difference}")
@@ -415,7 +442,14 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
     account = (account_rule_configuration(effective, request.execution, pre_fold)
                if account_evidence_enabled(request) else None)
     candidate_workflow_hash = None
+    candidate_source_identity = None
     if counterfactual:
+        if request.market_data_source_bindings:
+            from cloud_common.bound_market_data_source import bound_source_identity
+            from strategy_studio_service.historical_market_data import validate_request_source_bindings
+
+            validate_request_source_bindings(request)
+            candidate_source_identity = bound_source_identity(studio.decode_reference_locator(request.market_data_snapshot_locator))
         serialized_workflow = json.dumps(workflow.model_dump(by_alias=True), ensure_ascii=False, separators=(",", ":"))
         candidate_workflow_hash = hashlib.sha256(serialized_workflow.encode()).hexdigest()
     frame = _encode_plan(
@@ -424,8 +458,10 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
         request_identity=expected_request_identity(payload), report_only=False,
         effective_risk_spec=effective, account_configuration=account, simulation_execution_calibration=calibration,
         inline_stress=inline_stress, candidate_workflow_hash=candidate_workflow_hash,
+        candidate_source_identity=candidate_source_identity,
     )
-    command = ("historical-studio-local-candidate-ledger" if counterfactual else
+    candidate_command = "historical-studio-local-candidate-report" if args.with_candidate_report else "historical-studio-local-candidate-ledger"
+    command = (candidate_command if counterfactual else
                "historical-studio-local-ml-candidate-execution" if candidate_execution else "historical-studio-local-ml-replay")
     process = await asyncio.create_subprocess_exec(
         str(args.rust_bin), command, str(output),
@@ -519,22 +555,14 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
     if difference := first_diff(python_report["tradeDiagnostics"]["baseline"], native_report["tradeDiagnostics"]["baseline"]):
         raise ValueError(f"ML Studio trade metrics differ at {difference}")
 
-    def settlement_projection(trades):
-        for row in trades:
-            if decision := row.get("exitEngineDecision"):
-                for key in ("decisionId", "contextId", "timestamp"):
-                    decision.pop(key, None)
-            normalize_model_order(row["entryOrder"])
-        return trades
-
-    python_settlements = settlement_projection(python_report["tradeList"])
-    native_settlements = settlement_projection(native_report["tradeList"])
+    python_settlements = normalize_model_settlements(python_report["tradeList"])
+    native_settlements = normalize_model_settlements(native_report["tradeList"])
     if difference := first_diff(python_settlements, native_settlements):
         raise ValueError(f"ML Studio settlement report differs at {difference}")
 
     for report in (python_report, native_report):
         report.pop("generatedAt")
-        settlement_projection(report["tradeDiagnostics"]["sampleTrades"])
+        normalize_model_settlements(report["tradeDiagnostics"]["sampleTrades"])
     if difference := first_diff(python_report, native_report):
         raise ValueError(f"Complete ML Studio report differs at {difference}")
 
@@ -1020,6 +1048,13 @@ async def verify(args):
                     requirement=runner._source_history_requirement(service.workflow, subscription.node_id),
                 )
             locator = studio.decode_reference_locator(studio.encode_reference_locator(base))
+            if args.bound_candidate_sources:
+                locator["datasetProfiles"] = {
+                    key: {"sourceVersionId": version, "datasetId": f"local-parity:{key}"}
+                    for key, version in locator["sourceDatasetVersions"].items()
+                }
+                packet["request"]["marketDataSourceBindings"] = locator["datasetProfiles"]
+                request = studio.KIND_REQUESTS[kind].model_validate(packet["request"])
             if args.observed_study:
                 locator = await bind_observed_study(kind, request, market, locator)
                 packet["request"] = request.model_dump(mode="json", by_alias=True)
@@ -1057,6 +1092,13 @@ async def verify(args):
             candidate, rust_seconds = await execute(
                 args, "rust", kind, service, market, packet, locator, monte_carlo=rust_analysis,
             )
+            if args.local_candidate_worker:
+                proof = compare_candidate_reports(reference, candidate, args.output)
+                if args.simulation_stress:
+                    proof.update(compare_simulation_stress(args.output, packet["runId"], model=True))
+                (args.output / "simulation-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
+                print(json.dumps({"studioWorker": True, **proof}), flush=True)
+                continue
             if args.local_model_worker:
                 await capture_native_ml_execution(args, packet["runId"], service.workflow, request, market, None,
                     args.simulation_stress, native_worker=True)
@@ -1154,6 +1196,12 @@ def main():
                         help="Freeze identical asset execution calibration for both workers")
     parser.add_argument("--capture-candidate-ledger", action="store_true",
                         help="Freeze Python candidate counterfactuals from Redis market data")
+    parser.add_argument("--bound-candidate-sources", action="store_true",
+                        help="Include the frozen Redis source identity in candidate capture")
+    parser.add_argument("--local-candidate-worker", action="store_true",
+                        help="Run candidate capture through both Studio workers and compare persistence")
+    parser.add_argument("--with-candidate-report", action="store_true",
+                        help="Build the Studio report with the candidate counterfactual ledger")
     parser.add_argument("--freeze-candidate-ledger", action="store_true",
                         help="Save only the Python candidate counterfactual reference")
     parser.add_argument("--verify-ml-projection", action="store_true", help="Compare the standalone native projection of a frozen ML overlay")
@@ -1179,8 +1227,15 @@ def main():
         parser.error("--cold-local-output requires cold repetitions")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
-    if args.capture_candidate_ledger and (not args.python_only or args.kind != ["simulation"]):
-        parser.error("--capture-candidate-ledger requires --kind simulation --python-only")
+    if args.bound_candidate_sources and not args.capture_candidate_ledger:
+        parser.error("--bound-candidate-sources requires --capture-candidate-ledger")
+    if args.with_candidate_report and (not args.capture_candidate_ledger or args.freeze_candidate_ledger):
+        parser.error("--with-candidate-report requires both candidate ledger computations")
+    if args.local_candidate_worker and (not args.capture_candidate_ledger or args.python_only
+                                        or args.freeze_candidate_ledger or args.cold_repeats or args.report_only):
+        parser.error("--local-candidate-worker requires candidate capture and both workers with retained evidence")
+    if args.capture_candidate_ledger and (not (args.python_only or args.local_candidate_worker) or args.kind != ["simulation"]):
+        parser.error("--capture-candidate-ledger requires --kind simulation and a local candidate validation lane")
     if args.verify_ml_projection and (not (args.python_only or args.local_model_worker)
                                       or args.kind != ["simulation"] or args.simulation_overlay is None):
         parser.error("--verify-ml-projection requires a frozen simulation overlay and a local validation lane")
@@ -1190,7 +1245,7 @@ def main():
         parser.error("--verify-ml-execution also requires --verify-ml-projection")
     if args.warmup_skip < 0:
         parser.error("--warmup-skip must be nonnegative")
-    if args.simulation_stress and (args.cold_repeats or args.report_only or args.python_only and not args.verify_ml_execution):
+    if args.simulation_stress and (args.cold_repeats or args.report_only or args.python_only and not (args.verify_ml_execution or args.with_candidate_report)):
         parser.error("--simulation-stress requires both worker lanes and retained native evidence")
     if args.trace_limit is not None and (not args.native_redis_cold or not 5_000 <= args.trace_limit <= 10_000):
         parser.error("--trace-limit must be between 5000 and 10000 and requires --native-redis-cold")

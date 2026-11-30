@@ -1,5 +1,7 @@
 //! Candidate order diagnostics for historical model replay. Actual fills are owned by the ledger.
 
+use std::collections::BTreeSet;
+
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
@@ -18,8 +20,6 @@ pub(in crate::recorded) fn estimate_orders(
     let slippage = execution["slippageTicks"].as_array().ok_or_else(|| invalid("ml_order_slippage_scenarios_missing"))?;
     let max_slippage = slippage.iter().filter_map(Value::as_f64).reduce(f64::max).unwrap_or(0.0);
     let mut orders = Vec::new();
-    let mut totals = [0.0; 3];
-    let mut simulated = 0;
     for risk in risk_events {
         if !matches!(risk["side"].as_str(), Some("BUY" | "SELL")) || risk["decision"] != "allow" {
             continue;
@@ -96,10 +96,6 @@ pub(in crate::recorded) fn estimate_orders(
             order["orderLifecycle"] = json!({"state":"submitted","terminal":false,"source":"asset_simulation",
                 "reason":"submitted to asset-level execution estimator","estimateStatus":"ok","fillability":fillability,
                 "simRunId":simulation_id,"execPlanId":plan_id});
-            totals[0] += estimate.slippage;
-            totals[1] += estimate.fill_probability;
-            totals[2] += estimate.loss_probability;
-            simulated += 1;
         } else {
             let reason = errors.join("; ");
             order["brokerValidation"] = json!({"decision":"reject","reason":reason,"checks":checks,
@@ -112,15 +108,45 @@ pub(in crate::recorded) fn estimate_orders(
         }
         orders.push(order);
     }
+    Ok(order_diagnostics(orders, start, end))
+}
+
+pub(in crate::recorded) fn retain_final_orders(
+    estimates: &Value, risks: &[Value], start: i64, end: i64,
+) -> Result<Value> {
+    let blocked: BTreeSet<_> = risks.iter().filter(|event| event["decision"] == "block")
+        .filter_map(|event| event["sourceSignalKey"].as_str()).collect();
+    let estimates = estimates["events"].as_array().ok_or_else(|| invalid("model order evidence missing"))?;
+    let orders = estimates.iter().enumerate().filter_map(|(index, order)| {
+        let key = order["sourceSignalKey"].as_str()?;
+        if blocked.contains(key) { return None; }
+        let mut order = order.clone();
+        order["historicalEntryOrderId"] = json!(format!("baseline:entry:{index}"));
+        Some(order)
+    }).collect();
+    Ok(order_diagnostics(orders, start, end))
+}
+
+fn order_diagnostics(orders: Vec<Value>, start: i64, end: i64) -> Value {
+    let mut totals = [0.0; 3];
+    let mut simulated = 0;
+    for order in &orders {
+        if order["status"] != "simulated" { continue; }
+        let summary = &order["assetSimulation"]["summary"];
+        for (total, field) in totals.iter_mut().zip(["expected_slippage","fill_prob_30s","p_loss"]) {
+            *total += summary[field].as_f64().unwrap_or_default();
+        }
+        simulated += 1;
+    }
     let days = ((end - start) as f64 / 86_400.0).max(1.0 / 86_400.0);
     let annual = orders.len() as f64 / days * CALENDAR_DAYS;
     let [slippage, fill, loss] = totals.map(|amount| round(amount / simulated.max(1) as f64, 4));
-    Ok(json!({"events":orders,"metrics":{
+    json!({"events":orders,"metrics":{
         "orderEvents":orders.len(),"windowDays":round(days,2),"annualizedOrders":round(annual,4),
         "avgOrdersPerDay":round(annual/TRADING_DAYS,4),"simulatedOrderEvents":simulated,
         "rejectedOrderEvents":orders.len()-simulated,"assetSimulationTimeouts":0,
         "avgExpectedSlippage":slippage,"avgFillProbability":fill,"avgPLoss":loss,
-    }}))
+    }})
 }
 
 fn check(name: &str, decision: &str, reason: &str, metrics: Value) -> Value {

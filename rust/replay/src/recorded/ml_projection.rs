@@ -12,7 +12,7 @@ use crate::{Result, invalid};
 pub(super) mod candidate;
 mod orders;
 
-pub(super) use orders::estimate_orders;
+pub(super) use orders::{estimate_orders, retain_final_orders};
 
 
 #[derive(Deserialize)]
@@ -378,15 +378,17 @@ pub(super) fn diagnostics(
     }
     signal["replaySources"] = json!(sources);
     set_signal_target(&mut signal, request, days);
-    let schema = metrics["schemaVersion"].as_str().unwrap_or_default();
-    let overlay = if schema == "ml-target-position-overlay.v1" {
-        "mlTargetPositionOverlay"
-    } else if schema.starts_with("ml-candidate-decision-overlay.") {
-        "mlDecisionOverlay"
-    } else {
-        "mlSignalScoreOverlay"
-    };
-    signal[overlay] = metrics.clone();
+    if !metrics.is_null() {
+        let schema = metrics["schemaVersion"].as_str().unwrap_or_default();
+        let overlay = if schema == "ml-target-position-overlay.v1" {
+            "mlTargetPositionOverlay"
+        } else if schema.starts_with("ml-candidate-decision-overlay.") {
+            "mlDecisionOverlay"
+        } else {
+            "mlSignalScoreOverlay"
+        };
+        signal[overlay] = metrics.clone();
+    }
 
     let mut evaluated = 0;
     let (mut allowed, mut blocked, mut degraded) = (0, 0, 0);

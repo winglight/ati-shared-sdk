@@ -497,6 +497,7 @@ def _encode_plan(
     simulation_order_reference: Mapping[str, Any] | None = None,
     simulation_execution_calibration: Mapping[str, Any] | None = None,
     candidate_workflow_hash: str | None = None,
+    candidate_source_identity: Mapping[str, Any] | None = None,
     inline_backtest_analysis: Mapping[str, Any] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
@@ -543,6 +544,8 @@ def _encode_plan(
         payload["simulationExecutionCalibration"] = simulation_execution_calibration
     if candidate_workflow_hash is not None:
         payload["candidateWorkflowHash"] = candidate_workflow_hash
+    if candidate_source_identity is not None:
+        payload["candidateSourceIdentity"] = candidate_source_identity
     if inline_backtest_analysis is not None:
         payload["inlineBacktestAnalysis"] = inline_backtest_analysis
     if fixed := _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, end):
@@ -642,13 +645,17 @@ async def check_historical_studio(
     account_configuration: Mapping[str, Any] | None = None,
     source_history_receipt: Mapping[str, Any] | None = None,
     local_model_replay: bool = False,
+    candidate_workflow_hash: str | None = None,
+    candidate_source_identity: Mapping[str, Any] | None = None,
 ) -> None:
     """Check task compatibility before queueing or preparing raw bars."""
     plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
                         start=start, end=end, execution_start=execution_start,
                         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
-                        daily_clock=_owned_daily_clock(request,start,end), source_history_receipt=source_history_receipt)
-    command = "historical-studio-local-ml-check" if local_model_replay else "historical-studio-check"
+                        daily_clock=_owned_daily_clock(request,start,end), source_history_receipt=source_history_receipt,
+                        candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity)
+    command = ("historical-studio-local-candidate-report-check" if candidate_workflow_hash is not None else
+               "historical-studio-local-ml-check" if local_model_replay else "historical-studio-check")
     process = await asyncio.create_subprocess_exec(
         str(executable), command, stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -693,6 +700,8 @@ async def run_historical_studio(
     on_cpu_seconds: Callable[[float], None] | None = None,
     report_decoder: Callable[[bytes], _Report] | None = None,
     local_model_replay: bool = False,
+    candidate_workflow_hash: str | None = None,
+    candidate_source_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | _Report:
     """Submit one prepared task and read the native report after successful exit.
 
@@ -718,8 +727,10 @@ async def run_historical_studio(
         inline_backtest_analysis=inline_backtest_analysis,
         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
         daily_clock=daily_clock, source_history_receipt=source_history_receipt, uploaded_bars=uploaded_bars,
+        candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity,
     )
-    command = "historical-studio-local-ml-candidate-execution" if local_model_replay else "historical-studio"
+    command = ("historical-studio-local-candidate-report" if candidate_workflow_hash is not None else
+               "historical-studio-local-ml-candidate-execution" if local_model_replay else "historical-studio")
     process = await asyncio.create_subprocess_exec(
         str(executable), command, str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -780,13 +791,26 @@ async def run_historical_studio(
         if await process.wait() != 0:
             raise _failure(await stderr)
         report = await asyncio.to_thread(_read_report, output, run_id, report_decoder)
+        if candidate_workflow_hash is not None:
+            sidecar = await asyncio.to_thread((output / "candidate-ledger.json").read_bytes)
+            ledger = json.loads(sidecar)
+            if (ledger.get("sourceRunId") != run_id or ledger.get("coverageComplete") is not True
+                    or ledger.get("upstreamStrategySpecRef") != {
+                        "strategyId": request["workflowId"], "version": request["workflowVersion"],
+                        "specHash": candidate_workflow_hash,
+                    }
+                    or ledger.get("sourceIdentity") != candidate_source_identity
+                    or not isinstance(ledger.get("rows"), list) or not ledger["rows"]
+                    or ledger.get("sourceSignalCount") != len(ledger["rows"])):
+                raise ValueError("RUST_STUDIO_CANDIDATE_LEDGER_RECEIPT_INVALID")
+            report["_nativeCandidateLedger"] = ledger
         if inline_stress is not None:
             sidecar = await asyncio.to_thread((output / "simulation-stress.json").read_bytes)
             analysis = json.loads(sidecar)
             if (analysis.get("report", {}).get("analysisId") != inline_stress["analysisId"]
                     or not isinstance(analysis.get("orders"), list)):
                 raise ValueError("RUST_STUDIO_INLINE_STRESS_RECEIPT_INVALID")
-            if local_model_replay and not all(
+            if (local_model_replay or candidate_workflow_hash is not None) and not all(
                 isinstance(analysis.get("runtimeEvents", {}).get(name), list)
                 for name in ("signals", "risks", "orders", "exits")
             ):

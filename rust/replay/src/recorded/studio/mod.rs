@@ -90,6 +90,7 @@ pub(super) struct ModelReport {
     pub(super) signal_events: Vec<Value>,
     pub(super) exit_events: Vec<Value>,
     pub(super) execution_risks: Vec<Value>,
+    pub(super) pre_execution: Option<(Vec<Value>, Value)>,
 }
 
 pub(super) struct SingleClockReport {

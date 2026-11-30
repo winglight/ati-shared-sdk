@@ -185,6 +185,7 @@ impl AppliedExit {
         &self, lot: &Lot, bar: Bar, rules: &super::ExitRules, decision: &ExitDecision<'_>,
     ) -> Option<Value> {
         let (high, low) = self.bounds.unwrap_or((bar.high, bar.low));
+        let (high, low) = (high.max(lot.entry_price), low.min(lot.entry_price));
         let mut explanation = position_facts(lot, bar, high, low);
         let direction = lot.side.direction();
         let favorable = if lot.side == Side::Long { high } else { low };

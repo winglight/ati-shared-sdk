@@ -17,6 +17,7 @@ struct Recorder {
     observed: usize,
     advance_hash: Sha256,
     sources: BTreeMap<String, Value>,
+    source_order: Vec<String>,
     journal: BTreeMap<usize, Value>,
     latest: Option<Value>,
     bar_observation: Option<Value>,
@@ -46,12 +47,16 @@ impl Recorder {
         self.sources.get_mut(key).expect("eligible legacy account source")
     }
 
-    fn advance(&mut self, bar: Bar, time: i64, position: Option<&Value>, trade: Option<&Value>) -> Result<()> {
-        let clock = Clock::new(bar);
-        if self.session != Some(clock.day) {
-            self.session = Some(clock.day);
+    fn begin_session(&mut self, day: i64) {
+        if self.session != Some(day) {
+            self.session = Some(day);
             self.session_start_balance = self.cash;
         }
+    }
+
+    fn advance(&mut self, bar: Bar, time: i64, position: Option<&Value>, trade: Option<&Value>) -> Result<()> {
+        let clock = Clock::new(bar);
+        self.begin_session(clock.day);
         let key = position.and_then(|position| position["sourceSignalKey"].as_str());
         let first = key.is_some_and(|key| self.sources.get(key).is_some_and(|proof|
             proof.get("fillSequence").is_some() && proof.get("firstPostFillSequence").is_none())) && trade.is_none();
@@ -140,8 +145,9 @@ impl Recorder {
     }
 
     fn finish(mut self, configuration: &Value, non_entry: usize) -> Result<Value> {
-        let unclassified = self.sources.iter().filter_map(|(key, proof)|
-            proof.get("disposition").is_none().then(||key.clone())).collect::<Vec<_>>();
+        let unclassified = std::mem::take(&mut self.source_order);
+        let unclassified = unclassified.into_iter().filter(|key|
+            self.sources[key].get("disposition").is_none()).collect::<Vec<_>>();
         for key in unclassified {
             self.disposition(&key, "ledger_end", None, "UNREACHED", "no_native_account_branch", Value::Null);
         }
@@ -176,25 +182,29 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
         return Ok(None);
     }
     let mut recorder = Recorder {sequence:0, observed:0, advance_hash:Sha256::new(),
-        sources:BTreeMap::new(), journal:BTreeMap::new(), latest:None, bar_observation:None,
+        sources:BTreeMap::new(), source_order:Vec::new(), journal:BTreeMap::new(), latest:None, bar_observation:None,
         cash:input.spec.initial_cash, session:None, session_start_balance:input.spec.initial_cash, previous_state:None};
     let digest = hash(configuration)?;
+    let (risks, orders) = model.pre_execution.as_ref().map_or((&model.risk_events, &model.orders), |(risks, orders)| (risks, orders));
     let mut non_entry = 0;
-    for risk in &model.risk_events {
+    for risk in risks {
         if !matches!(risk["side"].as_str(), Some("BUY" | "SELL")) {
             non_entry += 1;
             continue;
         }
         let key = risk["sourceSignalKey"].as_str().ok_or_else(|| invalid("legacy account source missing"))?;
-        recorder.sources.insert(key.to_owned(), json!({"schemaVersion":VERSION,"sourceSignalKey":key,
-            "configurationDigest":digest,"orderIdentity":null}));
+        if !recorder.sources.contains_key(key) {
+            recorder.source_order.push(key.to_owned());
+            recorder.sources.insert(key.to_owned(), json!({"schemaVersion":VERSION,"sourceSignalKey":key,
+                "configurationDigest":digest,"orderIdentity":null}));
+        }
     }
-    let orders = model.orders["events"].as_array().ok_or_else(|| invalid("legacy account orders missing"))?;
+    let orders = orders["events"].as_array().ok_or_else(|| invalid("legacy account orders missing"))?;
     for order in orders {
         let key = order["sourceSignalKey"].as_str().ok_or_else(|| invalid("legacy order source missing"))?;
         recorder.proof(key)["orderIdentity"] = take_fields(order, &["sourceSignalKey", "timestamp", "symbol", "side"]);
     }
-    for risk in &model.risk_events {
+    for risk in risks {
         if matches!(risk["side"].as_str(), Some("BUY" | "SELL")) && risk["decision"] == "block" {
             let key = field(risk, "sourceSignalKey")?;
             let time = timestamp(risk)?;
@@ -233,11 +243,14 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
     for order in orders {
         if orders_at.insert(timestamp(order)?, order).is_some() { return Ok(None); }
     }
+    let blocked = model.execution_risks.iter().filter(|risk|risk["decision"] == "block")
+        .filter_map(|risk|risk["sourceSignalKey"].as_str()).collect::<BTreeSet<_>>();
     let mut active = None;
     let mut entry_submission = None;
     let mut exit_submission = None;
     let mut filled_keys = BTreeSet::new();
     for (index, &bar) in bars.iter().enumerate() {
+        recorder.begin_session(Clock::new(bar).day);
         if exit_at.get(&index).is_some_and(|(trade, _)| trade.exit.time == bar.start) {
             let (trade, row) = exit_at[&index];
             let Some(position) = active.take() else { return Ok(None) };
@@ -290,9 +303,18 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
             }
         } else if let Some(order) = orders_at.get(&bar.start) {
             let key = order["sourceSignalKey"].as_str().expect("validated order identity");
-            if let Some((blocking_key, _, sequence)) = exit_submission {
-                recorder.disposition(key, "entry_admission", Some(bar.end), "SHORT_CIRCUITED", "pending_order",
-                    json!({"blockingSourceSignalKey":blocking_key,"pendingSequence":sequence}));
+            if let Some(&(trade, row)) = exit_at.get(&index)
+                && trade.exit.protection.is_some() && trade.exit.time == bar.end {
+                recorder.disposition(key, "bar_short_circuit", Some(bar.end), "SHORT_CIRCUITED", "protective_exit_on_bar",
+                    json!({"blockingSourceSignalKey":trade.source.key,"blockingTradeId":row["tradeId"],"barTimestamp":utc_clock(bar.start)}));
+            } else if !blocked.contains(key) {
+                if let Some((blocking_key, _, sequence)) = exit_submission {
+                    recorder.disposition(key, "entry_admission", Some(bar.end), "SHORT_CIRCUITED", "pending_order",
+                        json!({"blockingSourceSignalKey":blocking_key,"pendingSequence":sequence}));
+                } else if let Some(position) = &active {
+                    recorder.disposition(key, "entry_admission", Some(bar.end), "SHORT_CIRCUITED", "position_already_open",
+                        json!({"blockingSourceSignalKey":position["sourceSignalKey"]}));
+                }
             }
         }
     }

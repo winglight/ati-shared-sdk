@@ -72,6 +72,9 @@ fn run() -> Result<()> {
         if command == "historical-studio-check" {
             return recorded::check_historical(io::stdin().lock());
         }
+        if command == "historical-studio-local-candidate-report-check" {
+            return recorded::check_local_candidate_report(io::stdin().lock());
+        }
         if command == "historical-studio-local-ml-check" {
             return recorded::check_local_model(io::stdin().lock());
         }
@@ -90,6 +93,16 @@ fn run() -> Result<()> {
     {
         let result = recorded::run_local_ml_replay(&PathBuf::from(output), io::stdin().lock(),
             command == "historical-studio-local-ml-candidate-execution");
+        #[cfg(unix)]
+        if let Ok(seconds) = process_cpu_seconds() {
+            println!("CPU_SECONDS {seconds:.6}");
+        }
+        return result;
+    }
+    if let [command, output] = args.as_slice()
+        && command == "historical-studio-local-candidate-report"
+    {
+        let result = recorded::run_local_candidate_report(&PathBuf::from(output), io::stdin().lock());
         #[cfg(unix)]
         if let Ok(seconds) = process_cpu_seconds() {
             println!("CPU_SECONDS {seconds:.6}");

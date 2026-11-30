@@ -36,7 +36,9 @@ pub(super) fn render(input: &ReportInput, trades: &[Trade<'_>], orders: &Value) 
             order
         } else {
             let mut order = (*source).clone();
-            order["historicalEntryOrderId"] = json!(format!("baseline:entry:{order_ordinal}"));
+            if order.get("historicalEntryOrderId").is_none() {
+                order["historicalEntryOrderId"] = json!(format!("baseline:entry:{order_ordinal}"));
+            }
             order
         };
         entry_order["fillPrice"] = json!(fill.price);
@@ -94,7 +96,9 @@ pub(super) fn runtime_events(model: &ModelReport, account: &Value, trades: &Valu
     for (ordinal, order) in orders.iter_mut().enumerate() {
         let key = order["sourceSignalKey"].as_str().ok_or_else(|| invalid("model stress order identity missing"))?.to_owned();
         let proof = &account["sources"][&key];
-        order["historicalEntryOrderId"] = json!(format!("baseline:entry:{ordinal}"));
+        if order.get("historicalEntryOrderId").is_none() {
+            order["historicalEntryOrderId"] = json!(format!("baseline:entry:{ordinal}"));
+        }
         if let Some(fill) = settled.get(key.as_str()) {
             order["historicalExecution"] = (*fill).clone();
         } else if order["status"] == "simulated" {

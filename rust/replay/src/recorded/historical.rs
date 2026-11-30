@@ -51,6 +51,7 @@ struct Plan {
     simulation_order_reference: Option<studio::simulation::OrderReference>,
     simulation_execution_calibration: Option<studio::asset_execution::Calibration>,
     candidate_workflow_hash: Option<String>,
+    candidate_source_identity: Option<Value>,
     inline_backtest_analysis: Option<crate::backtest_analysis::InlineConfig>,
     fixed_risk_calendar: Option<single_clock::session::FixedCalendar>,
     entry_day_calendars: Option<single_clock::entry_budget::DayCalendars>,
@@ -599,18 +600,24 @@ pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)
 }
 
 pub fn check(source: impl Read) -> Result<()> {
-    check_task(source, false)
+    check_task(source, LocalModel::Disabled)
 }
 
 pub(crate) fn check_local_model(source: impl Read) -> Result<()> {
-    check_task(source, true)
+    check_task(source, LocalModel::Execution)
 }
 
-fn check_task(mut source: impl Read, local_model: bool) -> Result<()> {
+pub(crate) fn check_local_candidate_report(source: impl Read) -> Result<()> {
+    check_task(source, LocalModel::CandidateReport)
+}
+
+fn check_task(mut source: impl Read, local_model: LocalModel) -> Result<()> {
     let (mut plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
-    if local_model {
-        take_local_overlay(&mut plan)?;
+    match local_model {
+        LocalModel::Execution => { take_local_overlay(&mut plan)?; }
+        LocalModel::CandidateReport => { take_candidate_capture(&mut plan, true)?; }
+        _ => {}
     }
     let task = Task::parse(&plan.kind)?;
     if let Some(owner) = source_execution(&plan, true)? {
@@ -627,8 +634,8 @@ fn check_task(mut source: impl Read, local_model: bool) -> Result<()> {
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
             task_exit_rules(&plan.request, &workflow)?.as_ref())?.bind_policy(&plan)?;
     } else {
-        if local_model {
-            return Err(invalid("local model evidence requires a native historical workflow"));
+        if local_model != LocalModel::Disabled {
+            return Err(invalid("local historical evidence requires a native historical workflow"));
         }
         check_request(&plan, task)?;
         compile(&plan.workflow)?;
@@ -730,6 +737,7 @@ enum LocalModel {
     Projection,
     Execution,
     Counterfactual,
+    CandidateReport,
 }
 
 pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read, candidate_execution: bool) -> Result<()> {
@@ -739,6 +747,28 @@ pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read, candidate_ex
 
 pub(crate) fn run_local_candidate_ledger(output: &Path, source: impl Read) -> Result<()> {
     run_task(output, source, studio::trace::DEFAULT_LIMIT, LocalModel::Counterfactual)
+}
+
+pub(crate) fn run_local_candidate_report(output: &Path, source: impl Read) -> Result<()> {
+    run_task(output, source, studio::trace::DEFAULT_LIMIT, LocalModel::CandidateReport)
+}
+
+fn take_candidate_capture(plan: &mut Plan, admission: bool) -> Result<(String, Option<Value>)> {
+    let hash = plan.candidate_workflow_hash.take().filter(|hash| hash.len() == 64
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+        .ok_or_else(|| invalid("candidate counterfactual requires its frozen workflow identity"))?;
+    let source_identity = plan.candidate_source_identity.take();
+    let capture = &plan.request["candidateLedgerCapture"];
+    let has_binding = plan.request["marketDataSourceBindings"].as_object().is_some_and(|bindings| !bindings.is_empty());
+    if plan.kind != "simulation" || capture["enabled"] != true || capture["clockProfile"] != "PRIMARY_BAR"
+        || plan.daily_clock_owner.is_some() || plan.request["workflowVersion"].is_null()
+        || has_binding != source_identity.is_some() && !(admission && plan.request["marketDataSnapshotLocator"].is_null())
+        || source_identity.as_ref().is_some_and(|identity| identity["endExclusive"] != true)
+    {
+        return Err(invalid("unsupported isolated candidate clock or task"));
+    }
+    plan.request["candidateLedgerCapture"]["enabled"] = json!(false);
+    Ok((hash, source_identity))
 }
 
 fn take_local_overlay(plan: &mut Plan) -> Result<Value> {
@@ -807,26 +837,17 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
-    let counterfactual = local_model == LocalModel::Counterfactual;
-    let candidate_workflow_hash = plan.candidate_workflow_hash.take();
-    if counterfactual != candidate_workflow_hash.is_some() ||
-        candidate_workflow_hash.as_ref().is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|byte|
-            byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
-    {
-        return Err(invalid("candidate counterfactual requires its frozen workflow identity"));
-    }
-    if counterfactual {
-        let capture = &plan.request["candidateLedgerCapture"];
-        if plan.kind != "simulation" || capture["enabled"] != true || capture["clockProfile"] != "PRIMARY_BAR"
-            || plan.daily_clock_owner.is_some() || plan.request["workflowVersion"].is_null()
-            || plan.request["marketDataSourceBindings"].as_object().is_some_and(|bindings|!bindings.is_empty())
-        {
-            return Err(invalid("unsupported isolated candidate clock or task"));
+    let counterfactual = matches!(local_model, LocalModel::Counterfactual | LocalModel::CandidateReport);
+    let report_request = (local_model != LocalModel::Disabled).then(|| plan.request.clone());
+    let candidate_context = if counterfactual {
+        Some(take_candidate_capture(&mut plan, false)?)
+    } else {
+        if plan.candidate_workflow_hash.is_some() || plan.candidate_source_identity.is_some() {
+            return Err(invalid("candidate context requires candidate capture"));
         }
-        plan.request["candidateLedgerCapture"]["enabled"] = json!(false);
-    }
+        None
+    };
     let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution);
-    let report_request = local_ml_replay.then(|| plan.request.clone());
     let overlay = if local_ml_replay { Some(take_local_overlay(&mut plan)?) } else { None };
     let simulation_order_reference = plan.simulation_order_reference.take();
     let simulation_execution_calibration = plan.simulation_execution_calibration.take();
@@ -865,25 +886,29 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
         let buffered_primary = bind_independent_sources(&mut program, &plan, end, &mut source)?;
-        if counterfactual {
+        if counterfactual || overlay.is_some() {
             let rows = model_primary_bars(buffered_primary, &mut source, width, end, plan.tick_size())?;
-            let outcomes = single_clock::counterfactual::replay(&mut program, &workflow, &plan, &rows, start,
-                task_exit_rules(&plan.request, &workflow)?.as_ref(), candidate_workflow_hash.as_deref().expect("validated candidate identity"))?;
-            return studio::write_json(output, "candidate-ledger.json", &outcomes);
-        }
-        if let Some(overlay) = overlay {
-            let rows = model_primary_bars(buffered_primary, &mut source, width, end, plan.tick_size())?;
-            let candidate = overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay."));
-            let mut projection = if candidate {
-                let projection = program.candidate_projection(&rows, start, &mut ledger, overlay)?;
-                studio::write_json(output, "candidate-projection.json", &projection)?;
-                if local_model != LocalModel::Execution { return Ok(()); }
-                ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
-                    task_exit_rules(&plan.request, &workflow)?.as_ref())?;
-                projection
+            let mut projection = if let Some(overlay) = overlay {
+                if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
+                    let projection = program.candidate_projection(&rows, start, &mut ledger, overlay)?;
+                    if !report_only || local_model == LocalModel::Projection {
+                        studio::write_json(output, "candidate-projection.json", &projection)?;
+                    }
+                    if local_model != LocalModel::Execution { return Ok(()); }
+                    ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
+                        task_exit_rules(&plan.request, &workflow)?.as_ref())?;
+                    projection
+                } else {
+                    let split = rows.partition_point(|bar| bar.start < start);
+                    super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?
+                }
             } else {
-                let split = rows.partition_point(|bar| bar.start < start);
-                super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?
+                let (hash, source_identity) = candidate_context.as_ref().expect("validated candidate context");
+                let (outcomes, signals) = single_clock::counterfactual::replay(&mut program, &workflow, &plan, &rows, start,
+                    task_exit_rules(&plan.request, &workflow)?.as_ref(), hash, source_identity.as_ref())?;
+                studio::write_json(output, "candidate-ledger.json", &outcomes)?;
+                if local_model == LocalModel::Counterfactual { return Ok(()); }
+                json!({"signals":signals})
             };
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
                 return Err(invalid("ml_projected_signals_invalid"));
@@ -898,8 +923,13 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             };
             let orders = super::ml_projection::estimate_orders(
                 &risk_events, &plan.request, &input.spec.run_id, start, end, simulation_execution_calibration.as_ref())?;
+            let final_orders = if counterfactual {
+                Some(super::ml_projection::retain_final_orders(&orders, &execution_risks, start, end)?)
+            } else { None };
+            let diagnostic_risks = if counterfactual { &execution_risks } else { &risk_events };
             let diagnostics = super::ml_projection::diagnostics(
-                &signal_events, &risk_events, &exit_events, &orders, &projection["metrics"], &plan.request,
+                &signal_events, diagnostic_risks, &exit_events, final_orders.as_ref().unwrap_or(&orders),
+                &projection["metrics"], &plan.request,
                 end - start, simulation_order_reference.as_ref());
             if !report_only {
                 let path = output.join("ml-execution-evidence.json");
@@ -915,8 +945,11 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
                 return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
             }
             input.spec.request = report_request;
+            let (orders, risk_events, pre_execution) = if let Some(final_orders) = final_orders {
+                (final_orders, execution_risks.clone(), Some((risk_events, orders)))
+            } else { (orders, risk_events, None) };
             input.spec.model_report = Some(studio::ModelReport {
-                diagnostics, orders, bars:rows, risk_events, signal_events, exit_events, execution_risks,
+                diagnostics, orders, bars:rows, risk_events, signal_events, exit_events, execution_risks, pre_execution,
             });
             input.spec.simulation_order_reference = simulation_order_reference;
             input.spec.simulation_execution_calibration = simulation_execution_calibration;

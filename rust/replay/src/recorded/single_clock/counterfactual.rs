@@ -13,14 +13,15 @@ use super::super::{Bar, account::utc_clock, ml_projection::{canonical_utf8, cloc
 
 pub(in crate::recorded) fn replay(
     program: &mut Program<'_>, workflow: &Value, plan: &Plan, bars: &[Bar], start: i64,
-    exit_override: Option<&Value>, workflow_hash: &str,
-) -> Result<Value> {
+    exit_override: Option<&Value>, workflow_hash: &str, source_identity: Option<&Value>,
+) -> Result<(Value, Vec<Value>)> {
     let mut scan = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     scan.bind_policy(plan)?;
     let (source, atr) = program.candidate_scan(bars, start, &mut scan)?;
     let mut batches = BTreeMap::<i64, Vec<Value>>::new();
-    for observation in source.observations() {
-        batches.entry(clock_label(&observation.signal)?).or_default().push(observation.signal);
+    let signals = source.observations().into_iter().map(|observation| observation.signal).collect::<Vec<_>>();
+    for signal in &signals {
+        batches.entry(clock_label(signal)?).or_default().push(signal.clone());
     }
     let timeframe = program.source().1;
     let risks = risk_before_candidates(program, workflow, plan, bars, start, &atr, batches, exit_override)?;
@@ -64,8 +65,11 @@ pub(in crate::recorded) fn replay(
     let mut envelope = json!({"schemaVersion":"candidate-ledger.v1","upstreamStrategySpecRef":{
         "strategyId":plan.request["workflowId"],"version":plan.request["workflowVersion"],"specHash":workflow_hash},
         "sourceRunId":plan.run_id,"sourceSignalCount":rows.len(),"droppedCandidateCount":0,"coverageComplete":true,"rows":rows});
+    if let Some(identity) = source_identity {
+        envelope["sourceIdentity"] = identity.clone();
+    }
     envelope["sourceRunHash"] = json!(format!("{:x}", Sha256::digest(canonical_utf8(&envelope)?.as_bytes())));
-    Ok(envelope)
+    Ok((envelope, signals))
 }
 
 #[allow(clippy::too_many_arguments)]
