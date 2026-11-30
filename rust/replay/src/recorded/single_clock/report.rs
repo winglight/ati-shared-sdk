@@ -26,7 +26,7 @@ pub(in crate::recorded) struct Plan {
     kind: String,
     pub(super) run_id: String,
     pub(super) input_start: Option<i64>,
-    pub(super) request: Value,
+    pub(in crate::recorded) request: Value,
     request_identity: Option<Value>,
     pub(super) risk_spec: Option<Value>,
     chart: Option<Chart>,
@@ -207,7 +207,11 @@ impl Plan {
                 (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
             || plan.risk_spec.as_ref().is_some_and(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
             || (prepared && plan.risk_enabled() != plan.risk_spec.is_some())
-            || request["parameters"]["workflowVariables"] != json!({})
+            || request["parameters"]["workflowVariables"].as_object().is_none_or(|variables| {
+                variables.keys().any(|key| key.starts_with("__") || matches!(key.as_str(),
+                    "contractIdentity" | "contract" | "eventTimestamp" | "timestamp" | "triggerTimeframe"
+                    | "marketRegimeCheckpoints" | "stateMachineCheckpoints" | "stateMachinePreviousRows"))
+            })
             || request["parameters"]["strategyInputs"] != json!({})
         {
             return Err(invalid("unsupported single-clock Studio backtest configuration"));

@@ -342,7 +342,7 @@ async def verify(args):
                 base[key].update(reference[key])
             for key in ("datasets", "references"):
                 base[key].extend(reference[key])
-        for kind in ("backtest", "simulation"):
+        for kind in args.kind or ("backtest", "simulation"):
             market = PreparedData(redis, columnar=not args.row_transport)
             packet = packet_for(args.fixture, workflow, bars, kind)
             packet["request"]["timeframes"] = packet["summary"]["timeframes"] = frames
@@ -361,8 +361,11 @@ async def verify(args):
             packet["request"]["postRunAnalyses"] = {key: {"enabled": False}}
             if kind == "backtest" and args.backtest_monte_carlo:
                 packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 200}
-            if kind == "backtest" and args.node_overrides:
-                packet["request"]["parameters"] = {"nodeOverrides": args.node_overrides}
+            if kind == "backtest" and (args.node_overrides or args.workflow_variables):
+                packet["request"]["parameters"] = {
+                    "nodeOverrides": args.node_overrides or {},
+                    "workflowVariables": args.workflow_variables or {},
+                }
             if kind == "simulation":
                 packet["request"]["execution"]["commissionMultiplier"] = args.commission_multiplier
                 if args.simulation_stress:
@@ -484,6 +487,8 @@ def main():
     parser.add_argument("--max-notional", type=float)
     parser.add_argument("--acceptance", type=json.loads, help="Override simulation task acceptance requirements")
     parser.add_argument("--node-overrides", type=json.loads, help="Use an existing backtest workflow override")
+    parser.add_argument("--workflow-variables", type=json.loads, help="Freeze backtest workflow variables in the request")
+    parser.add_argument("--kind", action="append", choices=("backtest", "simulation"), help="Run only the selected task type")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")

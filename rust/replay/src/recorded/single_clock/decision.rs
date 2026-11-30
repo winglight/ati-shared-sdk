@@ -21,6 +21,8 @@ struct Config {
     feature_set_combine: BTreeMap<String, Combine>,
     feature_sets: [RuleGroup; 1],
     #[serde(default)]
+    parameters: BTreeMap<String, Value>,
+    #[serde(default)]
     signal_template: Template,
     #[serde(default)]
     exit_signal_template: Template,
@@ -108,6 +110,7 @@ fn equal(left: Scalar<'_>, right: Scalar<'_>) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Template {
     entry_price: Option<Operand>,
+    entry_price_by_side: Option<BTreeMap<String, Operand>>,
     metadata: Option<BTreeMap<String, Operand>>,
     reference_levels: Option<BTreeMap<String, Operand>>,
 }
@@ -118,6 +121,25 @@ enum Operand {
     Feature { #[serde(rename = "ref")] field: String },
     Bar { field: String },
     Constant { value: ScalarValue },
+    Parameter { #[serde(rename = "ref")] path: String },
+}
+
+struct Parameters<'a> {
+    node: &'a BTreeMap<String, Value>,
+    runtime: &'a Value,
+}
+
+impl Parameters<'_> {
+    fn get(&self, path: &str) -> Result<ScalarValue> {
+        let path = path.trim();
+        let mut tokens = path.split('.');
+        let first = tokens.next().filter(|key| !key.is_empty())
+            .ok_or_else(|| invalid("empty signal parameter reference"))?;
+        let value = self.node.get(first).or_else(|| self.runtime.get(first))
+            .and_then(|root| tokens.try_fold(root, |value, token| value.as_object()?.get(token)))
+            .ok_or_else(|| invalid(format!("unknown signal parameter {path}")))?;
+        Ok(serde_json::from_value(value.clone())?)
+    }
 }
 
 enum Binding {
@@ -135,7 +157,7 @@ impl Binding {
 }
 
 impl Operand {
-    fn binding(self, fields: &[&str]) -> Result<Binding> {
+    fn binding(self, fields: &[&str], parameters: &Parameters<'_>) -> Result<Binding> {
         Ok(match self {
             Self::Feature { field } => {
                 let key = field.strip_prefix("feature.").filter(|_| !fields.contains(&field.as_str())).unwrap_or(&field);
@@ -143,6 +165,7 @@ impl Operand {
             }
             Self::Bar { field } => Binding::Slot(field_slot(&RAW_FIELDS, &field)?),
             Self::Constant { value } => Binding::Literal(value),
+            Self::Parameter { path } => Binding::Literal(parameters.get(&path)?),
         })
     }
 }
@@ -198,6 +221,7 @@ struct Phase {
     combine: Combine,
     rules: Vec<Rule>,
     price: Option<Binding>,
+    price_by_side: Option<BTreeMap<String, Binding>>,
     metadata: Option<BTreeMap<String, Binding>>,
     reference_levels: Option<BTreeMap<String, Binding>>,
     minimum: usize,
@@ -206,7 +230,8 @@ struct Phase {
 impl Phase {
     fn compile(
         combine: Combine, definitions: Vec<RuleDefinition>, template: Template, names: &[&str], alias: &str,
-        minimum: Option<usize>, mut must: BTreeSet<String>,
+        minimum: Option<usize>, mut must: BTreeSet<String>, parameters: &Parameters<'_>,
+        sides: &[(&str, &str, &str)],
     ) -> Result<Self> {
         let mut rules = Vec::new();
         let mut ids = BTreeSet::new();
@@ -231,8 +256,8 @@ impl Phase {
                 rules.push(Rule {
                     id: format!("{alias}:{}", rule.id),
                     side,
-                    left: rule.left.binding(names)?,
-                    right: rule.right.map(|value| value.binding(names)).transpose()?,
+                    left: rule.left.binding(names, parameters)?,
+                    right: rule.right.map(|value| value.binding(names, parameters)).transpose()?,
                     operator: rule.operator,
                     lookback: if rule.operator.uses_previous() { lookback } else { 0 },
                     required,
@@ -243,14 +268,22 @@ impl Phase {
         if !must.is_empty() || matches!(combine, Combine::NOfAll) && minimum.is_none_or(|count| count == 0) {
             return Err(invalid("invalid signal rule minimum or required rule identity"));
         }
+        if let Some(prices) = &template.entry_price_by_side {
+            if template.entry_price.is_some() || prices.keys().any(|side| !matches!(side.as_str(), "long" | "short"))
+                || sides.iter().any(|(side, _, _)| !prices.contains_key(*side))
+            {
+                return Err(invalid("entry price by side requires every enabled direction"));
+            }
+        }
         let compile_fields = |fields: BTreeMap<String, Operand>| {
-            fields.into_iter().map(|(key, operand)| Ok((key, operand.binding(names)?)))
+            fields.into_iter().map(|(key, operand)| Ok((key, operand.binding(names, parameters)?)))
                 .collect::<Result<BTreeMap<_, _>>>()
         };
         Ok(Self {
             combine,
             rules,
-            price: template.entry_price.map(|value| value.binding(names)).transpose()?,
+            price: template.entry_price.map(|value| value.binding(names, parameters)).transpose()?,
+            price_by_side: template.entry_price_by_side.map(compile_fields).transpose()?,
             metadata: template.metadata.map(compile_fields).transpose()?,
             reference_levels: template.reference_levels.map(compile_fields).transpose()?,
             minimum: minimum.unwrap_or(0),
@@ -327,7 +360,7 @@ impl DecisionRules {
     }
 
     pub(super) fn compile(config: &Value, names: &[String], edge_alias: Option<&str>, stateful: bool,
-                         causal_availability: bool) -> Result<Self> {
+                         causal_availability: bool, runtime: &Value) -> Result<Self> {
         let config: Config = serde_json::from_value(config.clone())?;
         let [group] = config.feature_sets;
         if config.version != "signal_rule_engine.dsl.v3" || config.alignment.mode != "exact"
@@ -350,13 +383,14 @@ impl DecisionRules {
             _ => return Err(invalid("unsupported single-clock signal direction")),
         };
         let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let parameters = Parameters { node: &config.parameters, runtime };
         Ok(Self {
             flat_gate,
-            sides,
             entry: Phase::compile(group.entry_combine, group.entry_rules, config.signal_template, &names, &group.input_alias,
-                group.entry_minimum_matches, group.entry_must)?,
+                group.entry_minimum_matches, group.entry_must, &parameters, &sides)?,
             exit: Phase::compile(group.exit_combine, group.exit_rules, config.exit_signal_template, &names, &group.input_alias,
-                group.exit_minimum_matches, group.exit_must)?,
+                group.exit_minimum_matches, group.exit_must, &parameters, &sides)?,
+            sides,
         })
     }
 
@@ -371,8 +405,10 @@ impl DecisionRules {
         for (entry, phase) in [(true, &self.entry), (false, &self.exit)] {
             for &(side, entry_action, exit_action) in &self.sides {
                 let Some(matched_ids) = phase.match_rules(side, row, history) else { continue };
-                let price = phase.price.as_ref().and_then(|value| match value.read(row).as_scalar() {
+                let price = phase.price_by_side.as_ref().and_then(|prices| prices.get(side)).or(phase.price.as_ref())
+                    .and_then(|value| match value.read(row).as_scalar() {
                     Scalar::Number(value) => Some(value),
+                    Scalar::Text(value) => value.trim().parse::<f64>().ok().filter(|value| value.is_finite()),
                     _ => None,
                 }).unwrap_or(close);
                 let bind = |fields: &'a BTreeMap<String, Binding>| {

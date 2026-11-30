@@ -17,12 +17,12 @@ use std::{
 
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Result, formula::{Scalar, ScalarFormula}, indicators::{Atr, Ema, Macd, Rsi}, invalid, json_line,
-    workflow::WorkflowGraph,
+    plan::Task, workflow::WorkflowGraph,
 };
 
 use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Manifest, ReportInput, read, studio};
@@ -38,6 +38,7 @@ const RAW_FIELDS: [&str; 11] = [
 enum ScalarValue {
     Null,
     Bool(bool),
+    Integer(i64),
     Number(f64),
     Text(String),
     TextList(Vec<String>),
@@ -49,6 +50,7 @@ impl ScalarValue {
         match self {
             Self::Null => Scalar::Null,
             Self::Bool(value) => Scalar::Bool(*value),
+            Self::Integer(value) => Scalar::Number(*value as f64),
             Self::Number(value) => Scalar::Number(*value),
             Self::Text(value) => Scalar::Text(value),
             Self::TextList(values) => Scalar::TextList(values),
@@ -491,6 +493,10 @@ pub(super) fn timeframe_width(timeframe: &str) -> Option<i64> {
 }
 
 pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
+    compile_for_request(workflow, &Value::Null, false)
+}
+
+pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simulation: bool) -> Result<Program<'a>> {
     let graph = WorkflowGraph::compile(workflow)?;
     let config = |id: &str, kind: &str| -> Result<&Value> {
         let definition = graph.node(id);
@@ -616,7 +622,17 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
     }
     let causal_source = source_config["requireCausalSourceClocks"] == true;
     let causal_availability = causal_source && feature_config["preserveSourceAvailability"] == true;
-    let rules = DecisionRules::compile(decision_config, &names, decision_alias, stateful, causal_availability)?;
+    let mut variables = request["parameters"]["workflowVariables"].as_object().cloned().unwrap_or_default();
+    variables.extend(serde_json::Map::from_iter([
+        ("runtimeMode".to_owned(), json!("backtest")),
+        ("symbol".to_owned(), json!(symbol)),
+        ("timeframe".to_owned(), json!(timeframe)),
+        ("timezone".to_owned(), json!("America/New_York")),
+    ]));
+    if simulation {
+        variables.insert("simulationReplay".into(), json!(true));
+    }
+    let rules = DecisionRules::compile(decision_config, &names, decision_alias, stateful, causal_availability, &Value::Object(variables))?;
     if feedback {
         rules.check_feedback_identity()?;
     }
@@ -643,7 +659,10 @@ fn execute(
     if manifest.schema != "ati-recorded-mtf-replay.v1" {
         return Err(invalid("unexpected single-clock recorded manifest version"));
     }
-    let mut program = compile(&workflow)?;
+    let mut program = match report {
+        Some((plan, _, _)) => compile_for_request(&workflow, &plan.request, matches!(plan.task()?, Task::Simulation))?,
+        None => compile(&workflow)?,
+    };
     if program.symbol != manifest.symbol {
         return Err(invalid("single-clock source differs from recorded market data"));
     }

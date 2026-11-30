@@ -452,7 +452,7 @@ fn single_clock_width(request: &Value) -> Option<i64> {
 
 fn native_workflow_width(plan: &Plan) -> Option<i64> {
     single_clock_width(&plan.request).or_else(|| {
-        let program = single_clock::compile(&plan.workflow).ok()?;
+        let program = single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation").ok()?;
         program.requires_context().then(|| single_clock::timeframe_width(program.timeframe)).flatten()
     })
 }
@@ -462,7 +462,7 @@ pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)
     let (plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     if native_workflow_width(&plan).is_some() {
-        let program = single_clock::compile(&plan.workflow)?;
+        let program = single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation")?;
         let primary = program.source();
         let contexts = program.context_sources();
         let include_primary = !contexts.contains(&primary);
@@ -481,7 +481,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
     let task = Task::parse(&plan.kind)?;
     if let Some(width) = native_workflow_width(&plan) {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width)?;
-        let program = single_clock::compile(&workflow)?;
+        let program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
     } else {
@@ -526,7 +526,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     }
     if let Some(width) = native_workflow_width(&plan) {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width)?;
-        let mut program = single_clock::compile(&workflow)?;
+        let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
         let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
