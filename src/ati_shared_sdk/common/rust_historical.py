@@ -8,7 +8,7 @@ import math
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
 from struct import Struct
@@ -215,6 +215,34 @@ def _pack_plan(payload: Mapping[str, Any]) -> bytes:
     return _LENGTH.pack(len(plan)) + plan
 
 
+def _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, end):
+    from .session_risk import no_overnight_rule_params
+
+    if kind == "backtest" and request.get("risk", {}).get("enabled") is False:
+        return None
+    raw = effective_risk_spec
+    if raw is None:
+        raw = workflow.get("runtimeSpecs", {}).get("riskSpec")
+    overnight = no_overnight_rule_params(raw)
+    policy = (overnight or {}).get("fixedSession")
+    if policy is None:
+        return None
+    zone = ZoneInfo(policy["timezone"])
+    opens, closes = (time.fromisoformat(policy[key]) for key in ("open", "close"))
+    weekdays = set(policy["weekdays"])
+    day, last = start.astimezone(zone).date(), end.astimezone(zone).date()
+    rows = []
+    while day <= last:
+        if day.weekday() in weekdays:
+            opened, closed = (int(datetime.combine(day, clock, zone).timestamp()) for clock in (opens, closes))
+            if opened < closed:
+                rows.append([opened, closed])
+        if day == last:
+            break
+        day += timedelta(days=1)
+    return {"policy": policy, "rows": rows}
+
+
 def _encode_plan(
     *, kind: str, run_id: str, workflow: Mapping[str, Any], request: Mapping[str, Any],
     start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
@@ -245,6 +273,8 @@ def _encode_plan(
         payload["inlineStress"] = inline_stress
     if inline_backtest_analysis is not None:
         payload["inlineBacktestAnalysis"] = inline_backtest_analysis
+    if fixed := _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, end):
+        payload["fixedRiskCalendar"] = fixed
     timeframe = request.get("timeframe")
     instrument = _freeze_futures_execution(kind, request)
     if instrument is not None:

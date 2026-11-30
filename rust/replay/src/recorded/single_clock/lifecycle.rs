@@ -785,6 +785,33 @@ impl<'a> SourceSignal<'a> {
         }
     }
 
+    fn bind_observed_next_open(&mut self, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>) -> Result<()> {
+        if self.entry_side().is_none() { return Ok(()); }
+        if !self.row["metadata"]["dailyExecutionClock"].is_null() || !self.row["metadata"]["nextOpenScheduleBinding"].is_null() {
+            return Err(invalid("observed next-open cannot override a bound calendar/daily clock"));
+        }
+        if self.next_open.is_some_and(|next| !next.exact) { return Ok(()); }
+        let previous = match self.next_open {
+            Some(next) => next.epoch,
+            None => {
+                self.row["metadata"]["expectedNextBarOpenEpoch"] = json!(time as f64);
+                time as f64
+            }
+        };
+        self.row["metadata"]["nextBarOpenContract"] = json!("next_observed_open.v1");
+        self.row["metadata"]["nextOpenRevision"] = json!({
+            "from":if self.next_open.is_some() {"exact_next_open.v1"} else {"legacy_next_bar_open"},
+            "to":"next_observed_open.v1",
+        });
+        self.next_open = Some(NextOpen {epoch:previous,exact:false});
+        if let Some(run_id) = run_id {
+            bytes.clear();
+            json!({"runId":run_id,"signal":self.row}).serialize(&mut serde_json::Serializer::with_formatter(&mut *bytes,SpacedJson))?;
+            self.key = format!("{:x}",Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes()));
+        }
+        Ok(())
+    }
+
     fn order(mut self, source_time: i64, source_occurrence: usize, index: usize,
              simulation: bool, side: Side, requires_feedback: bool) -> Result<EntryOrder> {
         let feedback_reference = if requires_feedback {
@@ -900,6 +927,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     pending_risk: Vec<PendingRisk>,
     entry_price_bounds: Option<&'a EntryPriceBounds>,
     entry_geometry: bool,
+    observed_next_open: bool,
     atr: Option<RollingTrueRange>,
     atr_period: usize,
     counts: BTreeMap<i64, u32>,
@@ -1122,6 +1150,7 @@ impl<'a> Ledger<'a> {
             pending_risk,
             entry_price_bounds: None,
             entry_geometry: false,
+            observed_next_open: false,
             atr,
             atr_period,
             counts: BTreeMap::new(),
@@ -1168,6 +1197,7 @@ impl<'a> Ledger<'a> {
         self.session_policy = plan.session_policy.as_ref();
         self.entry_price_bounds = plan.entry_price_bounds.as_ref();
         self.entry_geometry = plan.entry_geometry;
+        self.observed_next_open = plan.observed_next_open;
         if self.entry_geometry && (!matches!(self.exit.stop, Some((_, HardStop::Reference {..})))
             || !matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
             || self.exit.break_even.is_some() || self.exit.trailing.is_some()
@@ -1663,6 +1693,11 @@ impl<'a> Ledger<'a> {
         }
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
+        }
+        if self.observed_next_open {
+            for source in &mut sources {
+                source.bind_observed_next_open(self.run_id, bar.start, &mut self.identity_json)?;
+            }
         }
         let was_flat = self.lot.is_none();
         let has_entry = sources.iter().any(|source| source.entry_side().is_some());

@@ -27,6 +27,13 @@ struct Session {
 
 pub(super) struct Policies(Vec<Policy>);
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::recorded) struct FixedCalendar {
+    policy: Value,
+    rows: Vec<(i64,i64)>,
+}
+
 struct Policy {
     sessions: Arc<[Session]>,
     entry_offset: i64,
@@ -34,6 +41,7 @@ struct Policy {
     deadline_open: bool,
     width: i64,
     rule: &'static str,
+    fixed: Option<Value>,
 }
 
 pub(super) struct Liquidation<'a> {
@@ -117,7 +125,7 @@ impl Session {
 
 fn risk_offsets(params: &Value) -> Result<(f64, f64)> {
     if params.as_object().is_some_and(|map| map.keys().any(|key|
-        !matches!(key.as_str(), "noEntryBeforeCloseMinutes" | "forceCloseBeforeCloseMinutes"))) {
+        !matches!(key.as_str(), "noEntryBeforeCloseMinutes" | "forceCloseBeforeCloseMinutes" | "fixedSession"))) {
         return Err(invalid("unsupported Studio overnight risk schedule"));
     }
     let read = |key, default| if params[key].is_null() { Ok(default) } else {
@@ -131,8 +139,58 @@ fn risk_offsets(params: &Value) -> Result<(f64, f64)> {
     Ok((entry, exit))
 }
 
+fn fixed_identity(value: &Value) -> Value {
+    let mut policy = value.clone();
+    if let Some(days) = policy["weekdays"].as_array_mut() {
+        days.sort_by_key(Value::as_u64);
+    }
+    policy
+}
+
+fn exchange_sessions(execution: &Value, symbol: &str) -> Result<Arc<[Session]>> {
+    let profile = &execution["noOvernightSessionProfile"];
+    if profile["schemaVersion"] != "no-overnight-session-calendar.v1"
+        || profile["source"] != "studio-market-data.exact-session-coverage"
+        || !matches!(profile["session"].as_str(), Some("RTH" | "ETH"))
+        || (!execution["marketSession"].is_null() && execution["marketSession"] != profile["session"]) {
+        return Err(invalid("missing matching frozen Studio calendar proof"));
+    }
+    let rows = execution["noOvernightSessionWindows"].as_array()
+        .ok_or_else(|| invalid("frozen Studio exchange sessions are required"))?;
+    let mut labels = BTreeSet::new();
+    let mut sessions = Vec::new();
+    for row in rows.iter().filter(|row| row["symbol"].as_str().is_none_or(|value| {
+        value.trim().is_empty() || value.trim().eq_ignore_ascii_case(symbol)
+    })) {
+        let (session, label) = Session::parse(row)?;
+        if !labels.insert(label) { return Err(invalid("frozen Studio session labels must be unique")); }
+        sessions.push(session);
+    }
+    sessions.sort_by_key(|session| session.open);
+    if sessions.is_empty() || sessions.windows(2).any(|pair| pair[0].close > pair[1].open) {
+        return Err(invalid("missing or overlapping frozen Studio sessions"));
+    }
+    Ok(sessions.into())
+}
+
+impl FixedCalendar {
+    fn sessions(&self, policy: &Value) -> Result<Arc<[Session]>> {
+        if self.policy != *policy || self.rows.windows(2).any(|rows| rows[0].1 > rows[1].0) {
+            return Err(invalid("fixed risk calendar differs from the frozen account policy"));
+        }
+        let micros = |value: i64| value.checked_mul(MICROS).filter(|&time| DateTime::from_timestamp_micros(time).is_some())
+            .ok_or_else(|| invalid("invalid fixed risk calendar clock"));
+        let sessions = self.rows.iter().map(|&(open,close)| {
+            if open >= close { return Err(invalid("invalid fixed risk session boundaries")); }
+            Ok(Session {open:micros(open)?,close:micros(close)?,intervals:Vec::new()})
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(sessions.into())
+    }
+}
+
 impl Policies {
-    pub(super) fn compile(execution: &Value, risk: Option<&Value>, symbol: &str, width: i64, admission: bool) -> Result<Option<Self>> {
+    pub(super) fn compile(execution: &Value, risk: Option<&Value>, fixed_calendar: Option<&FixedCalendar>,
+                          symbol: &str, width: i64, admission: bool) -> Result<Option<Self>> {
         let mut parameters = Vec::new();
         if !execution["strategySessionClose"].is_null() {
             let cfg: Config = serde_json::from_value(execution["strategySessionClose"].clone())?;
@@ -142,47 +200,36 @@ impl Policies {
                 return Err(invalid("invalid Studio session close contract"));
             }
             parameters.push(("strategy.session_close", cfg.no_entry_before_close_minutes,
-                cfg.force_close_before_close_minutes, cfg.liquidation_price_policy.is_some()));
+                cfg.force_close_before_close_minutes, cfg.liquidation_price_policy.is_some(), None));
         }
-        let mut overnight: Option<(f64,f64)> = None;
+        let mut overnight: Option<(f64,f64,Option<Value>)> = None;
         if let Some(risk) = risk.filter(|spec| spec["enabled"] != false) {
             for group in risk["rules"].as_object().into_iter().flatten().map(|(_, group)|group) {
                 for rule in group.as_array().into_iter().flatten().filter(|rule| rule["type"] == "no_overnight_positions" && rule["enabled"] != false) {
                     let (entry, exit) = risk_offsets(&rule["params"])?;
-                    overnight = Some(overnight.map_or((entry,exit), |(previous_entry,previous_exit)|
-                        (entry.max(previous_entry),exit.max(previous_exit))));
+                    let fixed = rule["params"].get("fixedSession").map(fixed_identity);
+                    overnight = Some(match overnight {
+                        Some((previous_entry,previous_exit,previous_fixed)) if previous_fixed == fixed =>
+                            (entry.max(previous_entry),exit.max(previous_exit),fixed),
+                        Some(_) => return Err(invalid("inconsistent fixed session policies in frozen risk")),
+                        None => (entry,exit,fixed),
+                    });
                 }
             }
         }
-        if let Some((entry, exit)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false)); }
+        if let Some((entry, exit, fixed)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false,fixed)); }
         if parameters.is_empty() { return Ok(None); }
-        if admission && execution["noOvernightSessionWindows"].is_null() { return Ok(None); }
-        let profile = &execution["noOvernightSessionProfile"];
-        if profile["schemaVersion"] != "no-overnight-session-calendar.v1"
-            || profile["source"] != "studio-market-data.exact-session-coverage"
-            || !matches!(profile["session"].as_str(), Some("RTH" | "ETH"))
-            || (!execution["marketSession"].is_null() && execution["marketSession"] != profile["session"]) {
-            return Err(invalid("missing matching frozen Studio calendar proof"));
+        let needs_exchange = parameters.iter().any(|(_,_,_,_,fixed)|fixed.is_none());
+        if admission && needs_exchange && execution["noOvernightSessionWindows"].is_null() {
+            return Ok(None);
         }
-        let rows = execution["noOvernightSessionWindows"].as_array()
-            .ok_or_else(|| invalid("frozen Studio exchange sessions are required"))?;
-        let mut labels = BTreeSet::new();
-        let mut sessions = Vec::new();
-        for row in rows.iter().filter(|row| row["symbol"].as_str().is_none_or(|value| {
-            value.trim().is_empty() || value.trim().eq_ignore_ascii_case(symbol)
-        })) {
-            let (session, label) = Session::parse(row)?;
-            if !labels.insert(label) { return Err(invalid("frozen Studio session labels must be unique")); }
-            sessions.push(session);
-        }
-        sessions.sort_by_key(|session| session.open);
-        if sessions.is_empty() || sessions.windows(2).any(|pair| pair[0].close > pair[1].open) {
-            return Err(invalid("missing or overlapping frozen Studio sessions"));
-        }
-        let sessions: Arc<[_]> = sessions.into();
-        let policies = parameters.into_iter().map(|(rule, entry, exit, deadline_open)| Ok(Policy {
-            sessions:sessions.clone(),entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open,width,rule,
-        })).collect::<Result<Vec<_>>>()?;
+        let exchange = needs_exchange.then(||exchange_sessions(execution,symbol)).transpose()?;
+        let policies = parameters.into_iter().map(|(rule, entry, exit, deadline_open, fixed)| {
+            let sessions = if let Some(policy) = &fixed {
+                fixed_calendar.ok_or_else(||invalid("missing frozen fixed risk calendar"))?.sessions(policy)?
+            } else {exchange.as_ref().expect("frozen exchange sessions").clone()};
+            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open,width,rule,fixed})
+        }).collect::<Result<Vec<_>>>()?;
         Ok(Some(Self(policies)))
     }
 
@@ -222,12 +269,17 @@ impl Policies {
         if time >= cutoff || !session.is_matching(time) || liquidation < session.open {
             return Err(invalid("overnight risk approval conflicts with frozen entry cutoff"));
         }
-        Ok(json!({"ruleId":id,"type":"no_overnight_positions","scope":scope,"decision":"allow",
+        let mut result = json!({"ruleId":id,"type":"no_overnight_positions","scope":scope,"decision":"allow",
             "reason":"inside the selected exchange session","reasonCode":"SESSION_ALLOWED","action":null,
             "metrics":{"symbol":symbol,"calendarSource":"explicit_session_windows","noEntryBeforeCloseMinutes":entry,
                 "forceCloseBeforeCloseMinutes":exit,"timestamp":iso(time),"sessionOpen":iso(session.open),
                 "sessionClose":iso(session.close),"noEntryCutoff":iso(cutoff),"forceCloseCutoff":iso(liquidation),
-                "positionEntry":null,"reasonCode":"SESSION_ALLOWED","evaluated":true}}))
+                "positionEntry":null,"reasonCode":"SESSION_ALLOWED","evaluated":true}});
+        if let Some(fixed) = &policy.fixed {
+            result["metrics"]["fixedSession"] = fixed.clone();
+            result["metrics"]["calendarSource"] = json!("user_fixed_session_clock");
+        }
+        Ok(result)
     }
 }
 

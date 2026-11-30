@@ -38,7 +38,12 @@ pub(in crate::recorded) struct Plan {
     pub(super) session_policy: Option<session::Policies>,
     #[serde(skip)]
     pub(super) entry_price_bounds: Option<EntryPriceBounds>,
+    #[serde(skip)]
     pub(super) entry_geometry: bool,
+    #[serde(skip)]
+    pub(super) observed_next_open: bool,
+    #[serde(skip)]
+    fixed_risk_calendar: Option<session::FixedCalendar>,
     #[serde(skip)]
     account_configuration: Option<Value>,
     chart: Option<Chart>,
@@ -103,7 +108,7 @@ impl Plan {
     pub(in crate::recorded) fn prepared(
         kind: String, run_id: String, request: Value, request_identity: Option<Value>,
         risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>, instrument: Option<Instrument>,
-        account_configuration: Option<Value>, admission: bool,
+        account_configuration: Option<Value>, fixed_risk_calendar: Option<session::FixedCalendar>, admission: bool,
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
@@ -111,6 +116,8 @@ impl Plan {
             account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
             entry_geometry: false,
+            observed_next_open: false,
+            fixed_risk_calendar,
         }.validate(true, admission)
     }
 
@@ -138,7 +145,8 @@ impl Plan {
             .transpose()?.flatten();
         let valid_risk_version = |spec: &Value| matches!(spec["schemaVersion"].as_str(),
             Some("strategy-risk-runtime.v3" | "effective-risk-runtime.v3"));
-        let session_policy = session::Policies::compile(execution, plan.risk_spec.as_ref(), symbol, width, admission)?;
+        let session_policy = session::Policies::compile(execution, plan.risk_spec.as_ref(), plan.fixed_risk_calendar.as_ref(),
+            symbol, width, admission)?;
         let exposure_limits = if execution["hardLimits"].is_null() { HardLimits::default() } else {
             let mut limits = execution["hardLimits"].as_object().cloned().ok_or_else(|| invalid("invalid frozen execution limits"))?;
             if let Some(fraction) = limits.remove("maxDailyLossFraction").filter(|value| !value.is_null()) {
@@ -167,6 +175,12 @@ impl Plan {
         if entry_geometry && (!matches!(fill, FillModel::NextOpen)
             || geometry != &json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill"})) {
             return Err(invalid("unsupported strategy entry geometry"));
+        }
+        let schedule = &execution["strategyNextOpenSchedule"];
+        let observed_next_open = !schedule.is_null();
+        if observed_next_open && (!matches!(fill, FillModel::NextOpen)
+            || schedule != &json!({"schemaVersion":"strategy-next-observed-open.v1"})) {
+            return Err(invalid("unsupported frozen next-open schedule"));
         }
         let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
@@ -231,7 +245,7 @@ impl Plan {
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
-                "strategyEntryPriceBounds" | "strategyEntryGeometry"
+                "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -283,6 +297,7 @@ impl Plan {
         self.session_policy = session_policy;
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
+        self.observed_next_open = observed_next_open;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)

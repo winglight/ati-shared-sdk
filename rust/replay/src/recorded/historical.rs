@@ -49,6 +49,7 @@ struct Plan {
     instrument: Option<single_clock::report::Instrument>,
     inline_stress: Option<crate::simulation_stress::Config>,
     inline_backtest_analysis: Option<crate::backtest_analysis::InlineConfig>,
+    fixed_risk_calendar: Option<single_clock::session::FixedCalendar>,
 }
 
 #[derive(Deserialize)]
@@ -501,7 +502,7 @@ fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64,
     });
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
-        plan.account_configuration, admission,
+        plan.account_configuration, plan.fixed_risk_calendar, admission,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }
