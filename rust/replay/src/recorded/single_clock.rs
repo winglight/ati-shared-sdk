@@ -1414,7 +1414,110 @@ fn execute(
     Ok(())
 }
 
+pub(super) struct PortfolioSignal {
+    pub(super) action: &'static str,
+    pub(super) price: f64,
+    pub(super) feedback_reference: Option<String>,
+}
+
+pub(super) struct PortfolioReplay<'workflow> {
+    program: Program<'workflow>,
+    feedback: Option<feedback::Ledger>,
+    snapshot: Option<feedback::Snapshot>,
+    history: VecDeque<(Bar, Vec<ScalarValue>)>,
+    history_capacity: usize,
+    warmup_count: usize,
+}
+
+impl<'workflow> PortfolioReplay<'workflow> {
+    pub(super) fn new(mut program: Program<'workflow>, bars: &[Bar], start: i64) -> Result<Self> {
+        if program.router.is_some() || program.volatility_gate.is_some() || program.trend_guard.is_some() {
+            return Err(invalid("shared Studio stateful execution requires a supported feedback graph"));
+        }
+        for movement in program.directional_kernels() {
+            movement.initialize(bars);
+        }
+        let warmup_count = bars.partition_point(|bar| bar.start < start);
+        let history_capacity = program.history_capacity();
+        let mut history = VecDeque::new();
+        for (index, &bar) in bars[..warmup_count].iter().enumerate() {
+            let clock = Clock::new(bar, program.symbol, program.timeframe)?;
+            let (row, _) = program.features_at(bar, &clock, index, None, None, false)?;
+            program.retain_decision_row(&mut history, history_capacity, bar, row, true);
+        }
+        let feedback = program.feedback.then(feedback::Ledger::default);
+        Ok(Self { program, feedback, snapshot:None, history, history_capacity, warmup_count })
+    }
+
+    pub(super) fn begin_bar(&mut self) {
+        self.snapshot = self.feedback.as_mut().map(feedback::Ledger::begin_bar);
+    }
+
+    pub(super) fn confirm_entry(&mut self, order: &str, reference: Option<&str>) -> Result<()> {
+        if let Some(feedback) = &mut self.feedback {
+            let reference = reference.filter(|reference| feedback::valid_reference(reference))
+                .ok_or_else(|| invalid("shared Studio fill has no workflow feedback reference"))?;
+            feedback.applied_entry(order, reference);
+        }
+        Ok(())
+    }
+
+    pub(super) fn at_close(&mut self, bar: Bar, scored: usize, quantity: f64, pending_entry: bool,
+                           pending_exit: bool) -> Result<Vec<PortfolioSignal>> {
+        let requires_closed = self.program.steps.iter().any(|step| matches!(step,
+            FeatureStep::Machine { machine, .. } if machine.position_context));
+        if requires_closed && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0 {
+            return Err(invalid("execution_position_closed_bar_required"));
+        }
+        let clock = Clock::new(bar, self.program.symbol, self.program.timeframe)?;
+        let index = self.warmup_count + scored;
+        let position = lifecycle::PositionSnapshot { quantity, pending_entry, pending_exit };
+        let (row, _) = self.program.features_at(bar, &clock, index, self.snapshot.as_ref(), Some(position), false)?;
+        let signal_index = self.program.signal_index(index, scored);
+        let mut signals = self.program.signals(&row, &clock, bar.close, signal_index, &self.history);
+        if self.program.flat_gate() && (quantity != 0.0 || pending_entry || pending_exit) {
+            signals.retain(|signal| !matches!(signal.action, "BUY" | "SELL"));
+        }
+        let signals = signals.into_iter().map(|signal| PortfolioSignal {
+            action:signal.action, price:signal.entry_price,
+            feedback_reference:signal.metadata.as_ref().and_then(|metadata|metadata.get("executionFeedbackRef"))
+                .and_then(|reference|match reference.as_scalar() {
+                    Scalar::Text(value) => Some(value.to_owned()),
+                    _ => None,
+                }),
+        }).collect();
+        self.program.retain_decision_row(&mut self.history, self.history_capacity, bar, row, false);
+        Ok(signals)
+    }
+}
+
 impl<'workflow> Program<'workflow> {
+    pub(super) fn stateful_portfolio(&self) -> bool { self.stateful }
+
+    fn flat_gate(&self) -> bool { self.rules.as_ref().is_some_and(|rules| rules.flat_gate) }
+
+    fn history_capacity(&self) -> usize {
+        self.rules.as_ref().map_or(0, |rules| rules.history_capacity(self.stateful))
+    }
+
+    fn signals<'a>(&'a self, row: &'a [ScalarValue], clock: &'a Clock<'_>, close: f64, index: usize,
+        history: &VecDeque<(Bar, Vec<ScalarValue>)>) -> Vec<decision::Signal<'a>> {
+        if row.is_empty() { return Vec::new(); }
+        if let Some(router) = &self.router { router.signals(row,clock,close) }
+        else { self.rules.as_ref().expect("direct decision rules").signals(row,clock,close,index,history) }
+    }
+
+    fn retain_decision_row(&self, history: &mut VecDeque<(Bar, Vec<ScalarValue>)>, capacity: usize,
+                           bar: Bar, row: Vec<ScalarValue>, warmup: bool) {
+        if capacity > 0 && (!warmup || !self.stateful
+            || matches!(self.steps.last(), Some(FeatureStep::Machine { warmup: true, .. })))
+            && row.len() == self.names.len()
+        {
+            if history.len() == capacity { history.pop_back(); }
+            history.push_front((bar, row));
+        }
+    }
+
     pub(super) fn context_sources(&self) -> BTreeSet<asof::Source<'workflow>> {
         let mut sources = BTreeSet::new();
         for step in &self.steps {

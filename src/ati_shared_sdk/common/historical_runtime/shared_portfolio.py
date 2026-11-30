@@ -41,7 +41,8 @@ def _risk_snapshot(state):
             "action": _account_action(state)}
 
 
-def replay_prepared_portfolio(plan, bars):
+def replay_prepared_portfolio(plan, bars, *, stateful=None):
+    stateful = stateful or {}
     sources = {source["symbol"]: source for source in plan["sources"]}
     opens, closes, signals = defaultdict(dict), defaultdict(dict), defaultdict(list)
     final, active, reserved, exit_next, marks = {}, {}, {}, set(), {}
@@ -210,7 +211,9 @@ def replay_prepared_portfolio(plan, bars):
     for time in sorted(opens.keys() | closes.keys()):
         closing = closes.get(time, {})
         opening = opens.get(time, {})
-        observed_positions = {symbol: active[symbol][1] for symbol in closing if symbol in active}
+        observed_positions = {symbol: active[symbol] for symbol in closing if symbol in active}
+        observed_pending = {symbol: reserved.get(symbol) for symbol in closing if symbol in stateful}
+        observed_exits = exit_next.intersection(closing)
         for symbol in sources:
             if symbol in closing:
                 close_bar(symbol, time, closing[symbol])
@@ -218,6 +221,10 @@ def replay_prepared_portfolio(plan, bars):
             for symbol in sources:
                 if symbol in closing and forced_exit(symbol, time, closing[symbol]["close"]):
                     account_observation(symbol, time, "close")
+        for symbol in closing:
+            if symbol in stateful:
+                signals[symbol, time] = stateful[symbol].at_close(
+                    closing[symbol], observed_positions.get(symbol), observed_pending[symbol], symbol in observed_exits)
         for symbol in sources:
             for signal in signals[symbol, time]:
                 action = signal["action"]
@@ -226,7 +233,7 @@ def replay_prepared_portfolio(plan, bars):
                 if entry and (risk_action := _account_action(risk)) != "allow":
                     emit("BLOCK", time, symbol, signal, **risk_entry(risk_action))
                     continue
-                held = observed_positions.get(symbol)
+                held = observed_positions[symbol][1] if symbol in observed_positions else None
                 if held == "LONG" and action in {"SELL", "EXIT_LONG"} or held == "SHORT" and action in {"BUY", "EXIT_SHORT"}:
                     if symbol in active:
                         exit_next.add(symbol)
@@ -250,6 +257,8 @@ def replay_prepared_portfolio(plan, bars):
                     continue
                 emit("BLOCK", time, symbol, signal, reason=reason)
         for symbol, row in opening.items():
+            if symbol in stateful:
+                stateful[symbol].begin_bar(row)
             marks[symbol] = row["open"]
         if opening:
             account_observation(None, time, "open")
@@ -287,6 +296,8 @@ def replay_prepared_portfolio(plan, bars):
                 if reason is None:
                     active[symbol] = signal, side, time, price
                     confirmed[day(time)] += 1
+                    if symbol in stateful:
+                        stateful[symbol].confirm_entry(signal, side, time)
                     emit("FILL", time, symbol, signal, price=price, quantity=signal["quantity"])
                     emit("ORDER_TERMINAL", time, symbol, signal, state="FILLED", reason="entry_price_touched")
                     account_observation(symbol, time, "post_fill")

@@ -1,6 +1,7 @@
 //! Shared-account execution for independently prepared market and signal streams.
 
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     fs::{self, File},
@@ -163,7 +164,7 @@ impl Action {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Signal {
     source_key: String,
@@ -173,23 +174,25 @@ struct Signal {
     reference_price: Option<f64>,
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
+    feedback_reference: Option<String>,
 }
 
 struct Market<'a> {
     source: &'a Source,
     bars: Vec<Bar>,
     signals: BTreeMap<i64, Vec<&'a Signal>>,
+    workflow: Option<single_clock::PortfolioReplay<'a>>,
 }
 
 #[derive(Default)]
 struct State<'a> {
     mark: Option<f64>,
-    pending: Option<&'a Signal>,
+    pending: Option<Cow<'a, Signal>>,
     exit_on_open: bool,
 }
 
 struct Position<'a> {
-    signal: &'a Signal,
+    signal: Cow<'a, Signal>,
     side: Side,
     quantity: u32,
     entry_time: i64,
@@ -305,7 +308,8 @@ impl Plan {
         }).collect()
     }
 
-    fn bind_market<'a>(&self, source: &'a Source, signals: &'a [Signal], mut bars: Vec<Bar>) -> Result<Market<'a>> {
+    fn bind_market<'a>(&self, source: &'a Source, signals: &'a [Signal], mut bars: Vec<Bar>,
+                       workflow: Option<single_clock::PortfolioReplay<'a>>) -> Result<Market<'a>> {
         bars.drain(..bars.partition_point(|bar| bar.start < self.start));
         if bars.is_empty() {
             return Err(invalid(format!("no observed portfolio bars for {}", source.symbol)));
@@ -317,7 +321,7 @@ impl Plan {
             }
             by_clock.entry(signal.time).or_default().push(signal);
         }
-        Ok(Market { source, bars, signals: by_clock })
+        Ok(Market { source, bars, signals: by_clock, workflow })
     }
 }
 
@@ -334,26 +338,25 @@ impl Source {
         Ok(program)
     }
 
-    fn generate(&self, program: single_clock::Program<'_>, bars: &[Bar], start: i64) -> Result<Vec<Signal>> {
+    fn signal(&self, bar: Bar, occurrence: usize, action: &str, price: f64,
+              feedback_reference: Option<String>) -> Result<Signal> {
+        let action = match action {
+            "BUY" => Action::Buy,
+            "SELL" => Action::Sell,
+            "EXIT_LONG" => Action::ExitLong,
+            "EXIT_SHORT" => Action::ExitShort,
+            _ => return Err(invalid("unsupported portfolio workflow action")),
+        };
         let quantity = self.workflow.as_ref().expect("a compiled source has a workflow").quantity;
+        Ok(Signal {source_key:format!("{}:{}:{}",self.symbol,bar.end,occurrence),
+            time:bar.end, action, quantity:action.entry().map(|_|quantity), reference_price:Some(price),
+            stop_loss:None,take_profit:None,feedback_reference})
+    }
+
+    fn generate(&self, program: single_clock::Program<'_>, bars: &[Bar], start: i64) -> Result<Vec<Signal>> {
         let mut signals = Vec::new();
         program.portfolio_signals(bars, start, |bar, occurrence, action, price| {
-            let action = match action {
-                "BUY" => Action::Buy,
-                "SELL" => Action::Sell,
-                "EXIT_LONG" => Action::ExitLong,
-                "EXIT_SHORT" => Action::ExitShort,
-                _ => return Err(invalid("unsupported portfolio workflow action")),
-            };
-            signals.push(Signal {
-                source_key: format!("{}:{}:{}", self.symbol, bar.end, occurrence),
-                time: bar.end,
-                action,
-                quantity: action.entry().map(|_| quantity),
-                reference_price: Some(price),
-                stop_loss: None,
-                take_profit: None,
-            });
+            signals.push(self.signal(bar, occurrence, action, price, None)?);
             Ok(())
         })?;
         Ok(signals)
@@ -479,7 +482,7 @@ impl<'a> Account<'a> {
             facts["accountRiskRuleId"] = json!(risk.rule_id(action));
         }
         self.trades.push(trade);
-        self.emit(slot, time, "EXIT", position.signal, facts);
+        self.emit(slot, time, "EXIT", &position.signal, facts);
         Ok(())
     }
 
@@ -489,14 +492,14 @@ impl<'a> Account<'a> {
         })
     }
 
-    fn on_signal(&mut self, slot: usize, bar: Bar, signal: &'a Signal, observed_position: Option<Side>) {
+    fn on_signal(&mut self, slot: usize, bar: Bar, signal: Cow<'a, Signal>, observed_position: Option<Side>) {
         let time = bar.end;
-        self.emit(slot, time, "SIGNAL", signal, json!({"action":signal.action.name()}));
+        self.emit(slot, time, "SIGNAL", &signal, json!({"action":signal.action.name()}));
         if let Some(risk) = &self.risk
             && let Some(action) = risk.action()
             && signal.action.entry().is_some()
         {
-            self.emit(slot, time, "BLOCK", signal, json!({"reason":action.entry_block(),"ruleId":risk.rule_id(action)}));
+            self.emit(slot, time, "BLOCK", &signal, json!({"reason":action.entry_block(),"ruleId":risk.rule_id(action)}));
             return;
         }
         if let Some(side) = observed_position {
@@ -504,7 +507,7 @@ impl<'a> Account<'a> {
                 self.states[slot].exit_on_open = true;
             }
             if signal.action.entry().is_some() {
-                self.emit(slot, time, "BLOCK", signal, json!({"reason":"position_already_open"}));
+                self.emit(slot, time, "BLOCK", &signal, json!({"reason":"position_already_open"}));
             }
             return;
         }
@@ -521,7 +524,7 @@ impl<'a> Account<'a> {
             None
         };
         if let Some(reason) = reason {
-            self.emit(slot, time, "BLOCK", signal, json!({"reason":reason}));
+            self.emit(slot, time, "BLOCK", &signal, json!({"reason":reason}));
             return;
         }
         let price = signal.reference_price.unwrap_or(bar.close);
@@ -534,12 +537,12 @@ impl<'a> Account<'a> {
                 }
                 _ => continue,
             };
-            self.emit(slot, time, "BLOCK", signal, json!({"reason":reason,"ruleId":id}));
+            self.emit(slot, time, "BLOCK", &signal, json!({"reason":reason,"ruleId":id}));
             return;
         }
         self.occupied += 1;
+        self.emit(slot, time, "ORDER", &signal, json!({"state":"SUBMITTED","quantity":signal.quantity}));
         self.states[slot].pending = Some(signal);
-        self.emit(slot, time, "ORDER", signal, json!({"state":"SUBMITTED","quantity":signal.quantity}));
     }
 
     fn on_open(&mut self, slot: usize, bar: Bar) -> Result<()> {
@@ -560,16 +563,19 @@ impl<'a> Account<'a> {
         };
         if let Some(reason) = rejected {
             self.occupied -= 1;
-            self.emit(slot, bar.start, "ORDER_TERMINAL", signal, json!({"state":"REJECTED","reason":reason}));
+            self.emit(slot, bar.start, "ORDER_TERMINAL", &signal, json!({"state":"REJECTED","reason":reason}));
         } else {
             if self.positions.insert(slot, Position {
-                signal, side, quantity, entry_time: bar.start, price, liquidation: None,
+                signal:signal.clone(), side, quantity, entry_time: bar.start, price, liquidation: None,
             }).is_some() {
                 return Err(invalid("portfolio entry overlaps an existing instrument lot"));
             }
             *self.confirmed.entry(bar.start.div_euclid(86_400)).or_default() += 1;
-            self.emit(slot, bar.start, "FILL", signal, json!({"price":price,"quantity":quantity}));
-            self.emit(slot, bar.start, "ORDER_TERMINAL", signal, json!({"state":"FILLED","reason":"entry_price_touched"}));
+            if let Some(workflow) = &mut self.markets[slot].workflow {
+                workflow.confirm_entry(&signal.source_key, signal.feedback_reference.as_deref())?;
+            }
+            self.emit(slot, bar.start, "FILL", &signal, json!({"price":price,"quantity":quantity}));
+            self.emit(slot, bar.start, "ORDER_TERMINAL", &signal, json!({"state":"FILLED","reason":"entry_price_touched"}));
             self.check_marked_risk(Some(slot), bar, false, "post_fill")?;
         }
         Ok(())
@@ -628,7 +634,7 @@ impl<'a> Account<'a> {
             for symbol in 0..self.states.len() {
                 if let Some(signal) = self.states[symbol].pending.take() {
                     self.occupied -= 1;
-                    self.emit(symbol, time, "ORDER_TERMINAL", signal,
+                    self.emit(symbol, time, "ORDER_TERMINAL", &signal,
                         json!({"state":"REJECTED","reason":action.entry_block(),"ruleId":rule_id}));
                 }
             }
@@ -716,9 +722,11 @@ impl<'a> Account<'a> {
                 let Reverse((_, _, slot, row)) = pending.pop().expect("queued close");
                 let bar = self.markets[slot].bars[row];
                 let next = self.markets[slot].bars.get(row + 1).copied();
-                let side = self.positions.get(&slot).map(|position| position.side);
+                let holding = self.positions.get(&slot).map(|position| (position.side, f64::from(position.quantity)));
+                let waiting = self.states[slot].pending.is_some();
+                let exiting = self.states[slot].exit_on_open;
                 self.on_close(slot, bar, next.is_none())?;
-                closes.push((slot, side, bar));
+                closes.push((slot, row, holding, waiting, exiting, bar));
                 if let Some(next) = next {
                     pending.push(Reverse((next.start, Phase::Open, slot, row + 1)));
                 }
@@ -726,21 +734,33 @@ impl<'a> Account<'a> {
             // A newly locked lot can still close on another print available
             // in this phase. Lots without a print keep the forced exit.
             if self.risk.is_some() {
-                for &(slot, _, bar) in &closes {
+                for &(slot, _, _, _, _, bar) in &closes {
                     if self.forced_exit(slot, time, bar.close)? {
                         self.check_marked_risk(Some(slot), bar, true, "close")?;
                     }
                 }
             }
-            for &(slot, side, bar) in &closes {
-                let Some(signals) = self.markets[slot].signals.remove(&time) else { continue };
-                for signal in signals {
-                    self.on_signal(slot, bar, signal, side);
+            for &(slot, index, holding, waiting, exiting, bar) in &closes {
+                let market = &mut self.markets[slot];
+                let side = holding.map(|(side, _)|side);
+                if let Some(workflow) = &mut market.workflow {
+                    let quantity = holding.map_or(0.0, |(_, quantity)|quantity);
+                    let observations = workflow.at_close(bar, index, quantity, waiting, exiting)?;
+                    let source = market.source;
+                    for (occurrence, observation) in observations.into_iter().enumerate() {
+                        let signal = source.signal(bar, occurrence, observation.action, observation.price, observation.feedback_reference)?;
+                        self.on_signal(slot, bar, Cow::Owned(signal), side);
+                    }
+                } else if let Some(signals) = market.signals.remove(&time) {
+                    for signal in signals { self.on_signal(slot, bar, Cow::Borrowed(signal), side); }
                 }
             }
             while pending.peek().is_some_and(|item| (item.0).0 == time && (item.0).1 == Phase::Open) {
                 let Reverse((_, _, slot, row)) = pending.pop().expect("queued open");
-                let bar = self.markets[slot].bars[row];
+                let market = &mut self.markets[slot];
+                let bar = market.bars[row];
+                // A fill at this open belongs to the next decision's feedback snapshot.
+                if let Some(workflow) = &mut market.workflow { workflow.begin_bar(); }
                 self.states[slot].mark = Some(bar.open);
                 opens.push((slot, bar));
                 pending.push(Reverse((bar.end, Phase::Close, slot, row)));
@@ -774,14 +794,14 @@ impl<'a> Account<'a> {
                 self.on_open(slot, bar)?;
             }
             let day = opens.first().map(|(_, bar)| market_day(*bar))
-                .or_else(|| closes.first().map(|(_, _, bar)| market_close_day(*bar)))
+                .or_else(|| closes.first().map(|(_, _, _, _, _, bar)| market_close_day(*bar)))
                 .expect("an account clock has an observed market phase");
             self.observe(time, day)?;
         }
         for slot in 0..self.states.len() {
             if let Some(signal) = self.states[slot].pending.take() {
                 self.occupied -= 1;
-                self.emit(slot, self.plan.end, "ORDER_TERMINAL", signal, json!({"state":"END_OF_WINDOW","reason":"end_of_window"}));
+                self.emit(slot, self.plan.end, "ORDER_TERMINAL", &signal, json!({"state":"END_OF_WINDOW","reason":"end_of_window"}));
             }
         }
         if self.occupied != 0 || !self.positions.is_empty() {
@@ -891,23 +911,35 @@ fn replay<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'a>>>, 
             contexts.insert(key, Arc::from(bars.as_slice()));
         }
     }
-    let generated = plan.sources.iter().zip(&rows).zip(programs).map(|((source, bars), program)| {
-        program.map(|mut program| {
+    let mut generated = Vec::with_capacity(programs.len());
+    let mut stateful = Vec::with_capacity(programs.len());
+    for ((source, bars), program) in plan.sources.iter().zip(&rows).zip(programs) {
+        if let Some(mut program) = program {
             for key in program.context_sources() {
                 let data = contexts.get(&key).ok_or_else(|| invalid("missing independent portfolio ASOF source"))?;
                 program.bind_context(key, data);
             }
-            source.generate(program, bars, plan.start)
-        }).transpose()
-    }).collect::<Result<Vec<_>>>()?;
-    let mut keys = BTreeSet::new();
-    let markets = plan.sources.iter().zip(rows).zip(&generated).map(|((source, bars), signals)| {
-        let signals = signals.as_deref().unwrap_or(&source.signals);
-        if signals.iter().any(|signal| !keys.insert(signal.source_key.as_str())) {
-            return Err(invalid("duplicate portfolio signal occurrence"));
+            if program.stateful_portfolio() {
+                generated.push(None);
+                stateful.push(Some(single_clock::PortfolioReplay::new(program, bars, plan.start)?));
+            } else {
+                generated.push(Some(source.generate(program, bars, plan.start)?));
+                stateful.push(None);
+            }
+        } else {
+            generated.push(None);
+            stateful.push(None);
         }
-        plan.bind_market(source, signals, bars)
-    }).collect::<Result<Vec<_>>>()?;
+    }
+    let mut keys = BTreeSet::new();
+    let markets = plan.sources.iter().zip(rows).zip(&generated).zip(stateful)
+        .map(|(((source, bars), signals), workflow)| {
+            let signals = signals.as_deref().unwrap_or(&source.signals);
+            if signals.iter().any(|signal| !keys.insert(signal.source_key.as_str())) {
+                return Err(invalid("duplicate portfolio signal occurrence"));
+            }
+            plan.bind_market(source, signals, bars, workflow)
+        }).collect::<Result<Vec<_>>>()?;
     Account::new(plan, markets, rules).replay()
 }
 
