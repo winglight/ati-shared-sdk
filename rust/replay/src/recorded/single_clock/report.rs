@@ -15,6 +15,7 @@ use super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
         ledger::{ReportExecution, ReportFacts},
+        portfolio::account_risk::Rules as AccountRules,
         studio::{SignalSummary, SingleClockReport, Sources, trace},
     },
 };
@@ -29,6 +30,10 @@ pub(in crate::recorded) struct Plan {
     pub(in crate::recorded) request: Value,
     request_identity: Option<Value>,
     pub(super) risk_spec: Option<Value>,
+    #[serde(skip)]
+    pub(super) account_rules: Option<AccountRules>,
+    #[serde(skip)]
+    account_configuration: Option<Value>,
     chart: Option<Chart>,
     #[serde(skip)]
     pub(in crate::recorded) width: i64,
@@ -90,10 +95,12 @@ impl Plan {
     pub(in crate::recorded) fn prepared(
         kind: String, run_id: String, request: Value, request_identity: Option<Value>,
         risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>, instrument: Option<Instrument>,
+        account_configuration: Option<Value>,
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
+            account_rules: None, account_configuration,
         }.validate(true)
     }
 
@@ -116,6 +123,11 @@ impl Plan {
             None if symbol == "MNQ" => (POINT_VALUE,TICK_SIZE),
             _ => return Err(invalid("missing or invalid frozen Studio instrument economics")),
         };
+        let account_rules = plan.risk_spec.as_ref().filter(|spec| spec["enabled"] != false)
+            .map(|spec| AccountRules::from_effective(spec, execution["initialCash"].as_f64().unwrap_or_default()))
+            .transpose()?.flatten();
+        let valid_risk_version = |spec: &Value| matches!(spec["schemaVersion"].as_str(),
+            Some("strategy-risk-runtime.v3" | "effective-risk-runtime.v3"));
         let fill = &execution["fillModel"];
         let fill = match (simulation, fill) {
             (true, value) if value == "next_bar_open" => FillModel::NextOpen,
@@ -180,16 +192,20 @@ impl Plan {
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
                 "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
-                "slippageTicks" | "commissionMultiplier" | "commissionPerContract"
+                "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
+            || !execution["hardLimits"].is_null() && (account_rules.is_none()
+                || execution["hardLimits"].as_object().is_none_or(|limits| {
+                    limits.keys().any(|key| key != "maxDailyLossFraction" && !limits[key].is_null())
+                }))
         {
             return Err(invalid("unsupported single-clock Studio request"));
         }
         if simulation {
             if (!prepared && plan.input_start.is_none()) || plan.chart.is_some()
                 || plan.backtest_metadata.is_some()
-                || plan.risk_spec.as_ref().is_none_or(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
+                || plan.risk_spec.as_ref().is_none_or(|spec| !valid_risk_version(spec))
                 || request["template"]["templateId"] != "deployment_readiness"
                 || request["template"]["templateIds"] != json!(["deployment_readiness"])
                 || request["template"]["stages"] != json!([])
@@ -197,16 +213,24 @@ impl Plan {
                 || request["template"]["parameterSweep"]["enabled"] == true
                 || request["candidateLedgerCapture"]["enabled"] == true
                 || request["optimizationObjective"] != "balanced_activity"
-                || !request["accountRiskSpec"].is_null()
+                || !request["accountRiskSpec"].is_null() && account_rules.is_none()
+                || account_rules.is_some() && plan.account_configuration.as_ref().is_none_or(|configuration| {
+                    plan.risk_spec.as_ref() != configuration.get("riskSpec")
+                        || configuration["initialCash"] != execution["initialCash"]
+                        || configuration["replayTimeframe"] != request["timeframe"]
+                        || configuration["sessionTimezone"] != "America/Chicago"
+                        || configuration["sessionReopenTime"] != "17:00"
+                })
             {
                 return Err(invalid("unsupported single-clock Studio simulation configuration"));
             }
         } else if plan.input_start.is_some()
-            || !request["risk"]["spec"].is_null()
+            || !request["risk"]["spec"].is_null() && account_rules.is_none()
             || !matches!((request["risk"]["mode"].as_str(), request["risk"]["enabled"].as_bool()),
                 (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
-            || plan.risk_spec.as_ref().is_some_and(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
-            || (prepared && plan.risk_enabled() != plan.risk_spec.is_some())
+            || plan.risk_spec.as_ref().is_some_and(|spec| !valid_risk_version(spec))
+            || (prepared && !plan.risk_enabled() && account_rules.is_none() && plan.risk_spec.is_some())
+            || (prepared && plan.risk_enabled() && plan.risk_spec.is_none())
             || request["parameters"]["workflowVariables"].as_object().is_none_or(|variables| {
                 variables.keys().any(|key| key.starts_with("__") || matches!(key.as_str(),
                     "contractIdentity" | "contract" | "eventTimestamp" | "timestamp" | "triggerTimeframe"
@@ -219,6 +243,7 @@ impl Plan {
         // Simulation's implicit workflow exit engine has no task-local holding rule.
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         self.width = width;
+        self.account_rules = account_rules;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee, max_holding_bars, fill };
         Ok(self)
     }
@@ -395,6 +420,7 @@ impl<'a> Capture<'a> {
             replay: ReportReplay::SingleClock(SingleClockReport {
                 sources: self.sources, trades: self.trades, trace, signals: self.signals,
                 source_digest, risk_spec: self.plan.risk_spec.clone(),
+                account_configuration: self.plan.account_configuration.clone(),
             }),
         })
     }

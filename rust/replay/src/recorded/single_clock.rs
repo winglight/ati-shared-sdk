@@ -881,7 +881,7 @@ impl<'workflow> Program<'workflow> {
         plan: &'a report::Plan, score_start: i64, digest: String,
     ) -> Result<ReportInput> {
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
-        ledger.report_risk = plan.risk_spec.as_ref();
+        ledger.bind_policy(plan)?;
         let mut bars = bars.filter(|row| row.as_ref().map_or(true, |bar| {
             plan.input_start.is_none_or(|lower| bar.start >= lower)
         })).enumerate().peekable();

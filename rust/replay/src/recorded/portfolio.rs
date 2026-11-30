@@ -21,7 +21,7 @@ use crate::{Result, invalid, json_line};
 
 const SCHEMA: &str = "ati-prepared-shared-account.v1";
 
-mod account_risk;
+pub(super) mod account_risk;
 mod backtest_report;
 mod simulation_report;
 mod studio_projection;

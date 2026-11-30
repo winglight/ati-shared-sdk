@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use super::{
     ReportInput, ReportReplay, Sources, Trade, decorate, digest, take_fields, utc_clock,
 };
-use crate::{Result, invalid, recorded::{account::{Step, date}, single_clock::lifecycle::{cooldown_remaining, time_window_metrics}}};
+use crate::{Result, invalid, recorded::{account::{Step, date}, portfolio::account_risk::{Action, Rules, State},
+    single_clock::lifecycle::{cooldown_remaining, time_window_metrics}}};
 
 const VERSION: &str = "simulation-account-rule-evidence.v2";
 const SCOPE: &str = "SHARED_REPLAY_ACCOUNT_DECISIONS";
@@ -84,11 +85,15 @@ impl Audit {
             receipt.advance_count == 2 * bars,
             "account observations fail bar coverage",
         )?;
-        let (risk_spec, non_entry) = match &input.replay {
-            ReportReplay::MarketMomentum { .. } => (None, 0),
-            ReportReplay::SingleClock(report) => (report.risk_spec.as_ref(), report.signals.exits),
+        let (risk_spec, non_entry, account_config) = match &input.replay {
+            ReportReplay::MarketMomentum { .. } => (None, 0, None),
+            ReportReplay::SingleClock(report) => (report.risk_spec.as_ref(), report.signals.exits, report.account_configuration.as_ref()),
         };
-        let config = configuration(input.spec.initial_cash, &request["timeframe"], risk_spec);
+        let config = account_config.cloned().unwrap_or_else(|| configuration(input.spec.initial_cash, &request["timeframe"], risk_spec));
+        require(config["riskSpecDigest"] == digest(&config["riskSpec"])
+            && config["preFoldRiskSpecDigest"] == digest(&config["preFoldRiskSpec"]), "invalid frozen account rule digest")?;
+        let rules = Rules::from_effective(&config["riskSpec"], input.spec.initial_cash)?;
+        let mut account_state = rules.as_ref().map(|rules| State::new(rules, input.spec.initial_cash));
         let config_digest = digest(&config);
         let mut proofs = BTreeMap::new();
         let mut source_stream = Sha256::new();
@@ -129,9 +134,7 @@ impl Audit {
                 Step::Advance { row } => {
                     sequence += 1;
                     require(
-                        row["sequence"] == sequence
-                            && row["balance"] == cash
-                            && row["action"] == "allow",
+                        row["sequence"] == sequence && row["balance"] == cash,
                         "invalid retained account advance",
                     )?;
                     let day = row["sessionDate"]
@@ -141,13 +144,22 @@ impl Audit {
                         session = day;
                         session_balance = cash;
                     }
-                    require(
-                        row["sessionStartBalance"] == session_balance
-                            && !row["hardBreach"].as_bool().unwrap_or(true)
-                            && !row["sessionLocked"].as_bool().unwrap_or(true)
-                            && row["position"] == active.map_or(Value::Null, Trade::position),
-                        "invalid account state transition",
-                    )?;
+                    if let Some(state) = &mut account_state {
+                        let session_day = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")?
+                            .and_hms_opt(0, 0, 0).expect("midnight").and_utc().timestamp().div_euclid(86_400);
+                        let equity = row["equity"].as_f64().filter(|value| value.is_finite())
+                            .ok_or_else(|| invalid("invalid account equity observation"))?;
+                        let transition = state.advance(session_day, equity, cash);
+                        require(row["sessionStartBalance"] == state.session_start_balance()
+                            && row["hardBreach"] == state.halted() && row["sessionLocked"] == state.session_locked()
+                            && row["effectiveDailyLossAmount"] == json!(state.session_loss()) && row["equityFloor"] == json!(state.floor())
+                            && row["newHardBreach"] == transition.new_hard_breach && row["newSessionLock"] == transition.new_session_lock
+                            && row["action"] == state.action().map_or("allow", Action::liquidation), "invalid configured account state transition")?;
+                    } else {
+                        require(row["sessionStartBalance"] == session_balance && row["hardBreach"] == false
+                            && row["sessionLocked"] == false && row["action"] == "allow", "invalid default account state transition")?;
+                    }
+                    require(row["position"] == active.map_or(Value::Null, Trade::position), "invalid account exposure observation")?;
                     if row["phase"] == "post_fill_account_observation" {
                         let lot = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
                         let proof = proofs
@@ -359,6 +371,26 @@ impl Audit {
                     journal.push(row);
                     blocked += 1;
                 }
+                Step::AccountBlocked { time, occurrence } => {
+                    let source = sources.get(&(*time, *occurrence)).ok_or_else(|| invalid("account-blocked source missing"))?;
+                    let key = source.key.as_str();
+                    let proof = proofs.get_mut(key).ok_or_else(|| invalid("account-blocked proof missing"))?;
+                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    let state = prior_observation.filter(|row| row["eventTime"] == close && row["action"] != "allow")
+                        .ok_or_else(|| invalid("account block has no restricted observation"))?;
+                    require(active.is_none() && pending_entry.is_none() && proof["disposition"].is_null(), "invalid account block")?;
+                    sequence += 1;
+                    let admission = event(sequence, "admission", "account_entry_gate", close.clone(), json!({
+                        "sourceSignalKey":key,"allowed":false,"barObservationSequence":state["sequence"],"stateSequence":state["sequence"]}));
+                    proof["admission"] = take_fields(&admission, &["sequence", "phase", "eventTime", "allowed", "barObservationSequence", "stateSequence"]);
+                    journal.push(admission);
+                    sequence += 1;
+                    let row = event(sequence, "disposition", "account_entry_gate", close,
+                        json!({"sourceSignalKey":key,"disposition":"BLOCKED","reason":"account_risk_locked"}));
+                    proof["disposition"] = disposition(&row);
+                    journal.push(row);
+                    blocked += 1;
+                }
                 Step::Fill { time } => {
                     let lot = fills
                         .get(time)
@@ -414,12 +446,13 @@ impl Audit {
                         "journalSequence":sequence,"tradingDay":date(day),"tradingTimezone":"UTC"}));
                     active = Some(lot);
                 }
-                Step::EntryExpired { .. } | Step::EntryEndOfWindow => {
+                Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. } => {
                     let (key, submission) = pending_entry.take()
                         .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
                     require(active.is_none() && unfilled.insert(key), "invalid terminal entry with exposure")?;
                     let (time, state, quantity) = match step {
                         Step::EntryExpired { time } => (utc_clock(*time), "EXPIRED", json!(1.0)),
+                        Step::AccountCancelled { time } => (utc_clock(*time).replace('T', " "), "CANCELLED", json!(1.0)),
                         _ => (utc_clock(input.spec.end), "END_OF_WINDOW", json!(0)),
                     };
                     sequence += 1;

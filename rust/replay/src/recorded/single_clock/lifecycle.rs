@@ -16,6 +16,7 @@ use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
     ledger::{Entry, Exit, Protection, ReportExecution, protective_fill, quantize},
+    portfolio::account_risk,
     studio::{DayEquity, Source, TradeExecution, observed_data_days, trade_row},
 };
 
@@ -191,6 +192,29 @@ impl PositionRisk {
 }
 
 impl Risk {
+    fn compile_effective(spec: &Value) -> Result<(Vec<Self>, Vec<PositionRisk>)> {
+        let groups = spec["rules"].as_object().ok_or_else(|| invalid("missing effective risk groups"))?;
+        let mut rules = Vec::new();
+        for (scope, group) in groups {
+            let group = group.as_array().ok_or_else(|| invalid("invalid effective risk group"))?;
+            for rule in group.iter().filter(|rule| rule["enabled"] != false) {
+                let rule_type = field(rule, "type")?;
+                let (phase, subject) = match (scope.as_str(), rule_type) {
+                    ("preEntry", _) => ("pre_trade", "strategy_portfolio"),
+                    ("order", _) => ("pre_trade", "order_intent"),
+                    ("position", "max_position_age" | "max_unrealized_loss") => ("continuous", "position_group"),
+                    ("position", _) => ("pre_trade", "position_group"),
+                    ("account", "period_loss_limit" | "equity_floor") => continue,
+                    _ => return Err(invalid(format!("unsupported effective risk scope {scope}"))),
+                };
+                rules.push(json!({"ruleId":rule["ruleId"],"ruleType":rule_type,"params":rule["params"],
+                    "action":rule["action"].as_str().unwrap_or("block"),"hardConstraint":rule["hardConstraint"]!=false,
+                    "phase":phase,"subjectScope":subject}));
+            }
+        }
+        Self::compile(&json!({"schemaVersion":"strategy-risk-overlay.v3","enabled":spec["enabled"],"rules":rules}))
+    }
+
     fn compile(config: &Value) -> Result<(Vec<Self>,Vec<PositionRisk>)> {
         if config["schemaVersion"] != "strategy-risk-overlay.v3" {
             return Err(invalid("unsupported single-clock risk version"));
@@ -480,6 +504,8 @@ pub(in crate::recorded) struct Ledger<'a> {
     cash: f64,
     last_realized_loss: Option<i64>,
     account: Option<Account>,
+    account_limits: Option<account_risk::State<'a>>,
+    latest_account_trigger: Option<Value>,
     feedback: Option<super::feedback::Ledger>,
     days: BTreeMap<i64, (usize, f64)>,
     identity_json: Vec<u8>,
@@ -596,6 +622,7 @@ impl<'a> Ledger<'a> {
             cash: terms.initial_cash,
             last_realized_loss: None,
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
+            account_limits: None, latest_account_trigger: None,
             feedback: feedback_enabled.then(super::feedback::Ledger::default),
             days: BTreeMap::new(),
             identity_json: Vec::new(),
@@ -606,6 +633,15 @@ impl<'a> Ledger<'a> {
 
     pub(super) fn feedback_snapshot(&mut self) -> Option<super::feedback::Snapshot> {
         self.feedback.as_mut().map(super::feedback::Ledger::begin_bar)
+    }
+
+    pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
+        self.report_risk = plan.risk_spec.as_ref();
+        if let Some(spec) = self.report_risk {
+            (self.risk, self.position_risk) = Risk::compile_effective(spec)?;
+        }
+        self.account_limits = plan.account_rules.as_ref().map(|rules| account_risk::State::new(rules, self.cash));
+        Ok(())
     }
 
     fn risk_rejection(&self, bar: Bar, price: f64) -> Option<&str> {
@@ -629,8 +665,7 @@ impl<'a> Ledger<'a> {
         }
         let mut decisions = Vec::new();
         for scope in ["preEntry", "order", "position"] {
-            let rules = spec["rules"][scope].as_array().ok_or_else(|| invalid("missing Studio account risk group"))?;
-            for rule in rules {
+            for rule in spec["rules"][scope].as_array().into_iter().flatten() {
                 if rule["enabled"] == false {
                     continue;
                 }
@@ -827,6 +862,61 @@ impl<'a> Ledger<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn account_phase(&mut self, result: &mut Events, clock: &Clock, bar: Bar, risk_bar: Bar,
+                     equity: f64, after_entry: bool, post_fill: bool, referenced: bool) -> Result<()> {
+        let observation = self.account_limits.as_mut().map(|limits| limits.advance(clock.day, equity, self.cash));
+        let state = self.account_limits.as_ref();
+        if let Some(account) = &mut self.account {
+            account.observe(clock, self.lot.as_ref().map(|lot| lot.observation(self.terms.point_value)),
+                self.cash, equity, post_fill, referenced, state.zip(observation.as_ref()))?;
+        }
+        let Some((limits, action)) = state.and_then(|state| state.action().map(|action| (state, action))) else {
+            return Ok(());
+        };
+        let trigger = observation.filter(|observation| observation.new_hard_breach || observation.new_session_lock).map(|_| {
+            let reason = match (action, after_entry) {
+                (account_risk::Action::Halt, false) => format!("intrabar equity {equity:.2} <= trailing floor {:.2}", limits.floor().expect("active floor")),
+                (account_risk::Action::Halt, true) => format!("equity {equity:.2} <= trailing floor {:.2}", limits.floor().expect("active floor")),
+                (account_risk::Action::LockSession, false) => format!("trading-session loss limit triggered by intrabar equity {equity:.2}"),
+                (account_risk::Action::LockSession, true) => format!("trading-session loss limit triggered at equity {equity:.2}"),
+            };
+            json!({"type":"account_risk","ruleId":limits.rule_id(action),"timestamp":utc_clock(bar.start),
+                "sessionDate":super::super::account::date(clock.day),"equity":equity,"balance":self.cash,
+                "equityFloor":limits.floor(),"hardBreach":limits.halted(),"sessionLocked":limits.session_locked(),
+                "action":action.liquidation(),"reason":reason})
+        });
+        if let Some(trigger) = &trigger { self.latest_account_trigger = Some(trigger.clone()); }
+        let liquidated = self.lot.is_some();
+        if let Some(lot) = &self.lot {
+            let threshold = match action {
+                account_risk::Action::Halt => limits.floor().expect("halted account has a floor"),
+                account_risk::Action::LockSession => limits.session_start_balance() - limits.session_loss().expect("locked account has a session limit"),
+            };
+            let level = lot.entry_price + (threshold - self.cash) / (lot.quantity * self.terms.point_value * lot.side.direction());
+            let fill = protective_fill(risk_bar, lot.side, level, self.terms.tick_size, false)
+                .ok_or_else(|| invalid("Account liquidation threshold has no reachable executable tick in the observed bar"))?;
+            let time = if after_entry && bar.start > lot.entry { bar.start } else { bar.end };
+            let rule = match action {
+                account_risk::Action::Halt => "account.maximum_loss_limit",
+                account_risk::Action::LockSession => "optional.daily_loss_limit",
+            };
+            self.settle(result, bar, time, fill.raw_price, action.liquidation(), Some(rule), Some(&fill))?;
+            if let Some(trigger) = &self.latest_account_trigger {
+                result.trades.last_mut().expect("account liquidation produced a trade")["riskTrigger"] = trigger.clone();
+            }
+        } else if after_entry && let Some(trigger) = trigger && let Some(trade) = result.trades.last_mut() {
+            trade["riskTrigger"] = trigger;
+        }
+        if after_entry || liquidated {
+            self.pending_exit = None;
+            if self.pending_entry.take().is_some() && let Some(account) = &mut self.account {
+                account.event(Step::AccountCancelled { time: bar.start });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn close_bar(&mut self, bar: Bar, open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
         let OpenBar { events: mut result, filled: filled_on_open } = open;
         if bar.start < self.score_start {
@@ -846,8 +936,8 @@ impl<'a> Ledger<'a> {
             lot.stop.and_then(|stop| protective_fill(bar, lot.side, stop, self.terms.tick_size, false))
                 .or_else(|| lot.target.and_then(|target| protective_fill(bar, lot.side, target, self.terms.tick_size, true)))
         });
-        let clock = self.account.as_ref().map(|_| Clock::new(bar));
-        if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
+        let clock = (self.account.is_some() || self.account_limits.is_some()).then(|| Clock::new(bar));
+        if let Some(clock) = &clock {
             let equity = self.lot.as_ref().map_or(self.cash, |lot| {
                 // Account risk observes the adverse path bounded by a triggered stop.
                 // A profitable limit fill cannot mask the same bar's adverse extreme.
@@ -855,8 +945,7 @@ impl<'a> Ledger<'a> {
                     .map_or(lot.adverse_price(bar), |fill| fill.raw_price);
                 lot.mark(self.cash, price, self.terms.point_value)
             });
-            account.observe(clock, self.lot.as_ref().map(|lot| lot.observation(self.terms.point_value)),
-                self.cash, equity, filled_on_open, has_entry)?;
+            self.account_phase(&mut result, clock, bar, bar, equity, false, filled_on_open, has_entry)?;
         }
         if let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
             for (occurrence, entry) in sources.iter().filter(|source| source.entry_side().is_some()).enumerate() {
@@ -932,7 +1021,8 @@ impl<'a> Ledger<'a> {
         if was_flat {
             let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
             for (occurrence, (entry, side)) in entries.enumerate() {
-                result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), self.pending_entry.is_some(), false, true, entry.key]));
+                let account_allowed = self.account_limits.as_ref().is_none_or(|limits| limits.action().is_none());
+                result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), self.pending_entry.is_some(), false, account_allowed, entry.key]));
                 if let Some(lot) = &self.lot {
                     if let Some(account) = &mut self.account {
                         result.sources.push((occurrence, Source {
@@ -952,6 +1042,14 @@ impl<'a> Ledger<'a> {
                             order_id: String::new(), risk_decisions: Vec::new(),
                         }));
                         account.event(Step::PendingBlocked { time: bar.start, occurrence });
+                    }
+                    continue;
+                }
+                if !account_allowed {
+                    if let Some(account) = &mut self.account {
+                        result.sources.push((occurrence, Source { key: entry.key, signal: entry.row,
+                            index: self.scored_bars, order_id: String::new(), risk_decisions: Vec::new() }));
+                        account.event(Step::AccountBlocked { time: bar.start, occurrence });
                     }
                     continue;
                 }
@@ -999,13 +1097,13 @@ impl<'a> Ledger<'a> {
                 }
             }
         }
-        if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
+        if let Some(clock) = &clock {
             let filled_at_close = at_close && result.filled;
+            let risk_bar = if filled_at_close { Bar { open: bar.close, high: bar.close, low: bar.close, ..bar } } else { bar };
             let equity = self.lot.as_ref().map_or(self.cash, |lot| {
-                lot.mark(self.cash, if filled_at_close { bar.close } else { lot.adverse_price(bar) }, self.terms.point_value)
+                lot.mark(self.cash, lot.adverse_price(risk_bar), self.terms.point_value)
             });
-            account.observe(clock, self.lot.as_ref().map(|lot| lot.observation(self.terms.point_value)),
-                self.cash, equity, filled_at_close, false)?;
+            self.account_phase(&mut result, clock, bar, risk_bar, equity, true, filled_at_close, false)?;
         }
         if last && self.pending_exit.as_ref().and_then(|(_, _, next_open)| *next_open).is_some_and(|next| next.exact) {
             return Err(invalid("exact_next_bar_open_exit_unavailable"));

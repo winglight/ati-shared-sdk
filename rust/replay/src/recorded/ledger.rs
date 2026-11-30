@@ -347,6 +347,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 pre_equity,
                 filled,
                 signal.is_some(),
+                None,
             )?;
         }
         if let Some((side, _)) = signal {
@@ -422,6 +423,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 post_equity,
                 false,
                 false,
+                None,
             )?;
         }
         let held = self.position.as_ref().map(|position| {

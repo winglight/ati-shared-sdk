@@ -217,6 +217,7 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     from ati_shared_sdk.common.market_data.history_execution import execution_start
     from ati_shared_sdk.common.market_data.references import freeze_native_redis_bar_reads
     from ati_shared_sdk.common.rust_historical import _encode_plan
+    from strategy_studio_service.rust_historical_worker import _frozen_account_risk
     from strategy_studio_service.simulation_run_evidence import expected_request_identity
 
     request = studio.KIND_REQUESTS[kind].model_validate(packet["request"] | {"marketDataSnapshotLocator": locator})
@@ -242,7 +243,8 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     framed = _encode_plan(kind=kind, run_id=packet["runId"],
                           workflow=definition.model_dump(mode="json", by_alias=True, exclude_none=True), request=payload,
                           start=request.start_time, end=request.end_time, report_only=True, chart=chart,
-                          request_identity=identity, backtest_metadata=metadata, execution_start=score_start)
+                          request_identity=identity, backtest_metadata=metadata, execution_start=score_start,
+                          **_frozen_account_risk(kind, definition, request))
     process = await asyncio.create_subprocess_exec(str(args.rust_bin.resolve()), "historical-studio-source-order",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     observed, failure = await process.communicate(framed)
@@ -374,6 +376,19 @@ async def verify(args):
                     packet["request"]["exitEngine"] = {"source": "spec"}
                 if args.acceptance is not None:
                     packet["request"]["acceptanceRequirements"] = args.acceptance
+            if args.account_loss:
+                if args.account_loss == "session":
+                    packet["request"]["execution"]["hardLimits"] = {"maxDailyLossFraction": 0.0004}
+                    rules = [{"ruleId": "frozen.account.session_loss", "type": "period_loss_limit", "params": {
+                        "window": "trading_session", "amount": 60, "action": "flatten_and_lock_session"}}]
+                else:
+                    rules = [{"ruleId": "frozen.account.equity_floor", "type": "equity_floor", "params": {
+                        "amount": 20, "upperLock": args.initial_cash}}]
+                spec = {"schemaVersion": "effective-risk-runtime.v3", "enabled": True, "rules": {"account": rules}}
+                if kind == "backtest":
+                    packet["request"]["risk"]["spec"] = spec
+                else:
+                    packet["request"]["accountRiskSpec"] = spec
             request = studio.KIND_REQUESTS[kind].model_validate(packet["request"])
             if kind == "simulation":
                 runner = studio.StudioSimulationRunner(service, None)
@@ -489,6 +504,7 @@ def main():
     parser.add_argument("--node-overrides", type=json.loads, help="Use an existing backtest workflow override")
     parser.add_argument("--workflow-variables", type=json.loads, help="Freeze backtest workflow variables in the request")
     parser.add_argument("--kind", action="append", choices=("backtest", "simulation"), help="Run only the selected task type")
+    parser.add_argument("--account-loss", choices=("session", "floor"), help="Add a frozen account loss rule")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")

@@ -45,6 +45,7 @@ struct Plan {
     chart: Option<Chart>,
     backtest_metadata: Option<Value>,
     risk_spec: Option<Value>,
+    account_configuration: Option<Value>,
     instrument: Option<single_clock::report::Instrument>,
     inline_stress: Option<crate::simulation_stress::Config>,
 }
@@ -483,7 +484,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width)?;
         let program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
-        program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
+        program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?.bind_policy(&plan)?;
     } else {
         check_request(&plan, task)?;
         compile(&plan.workflow)?;
@@ -499,6 +500,7 @@ fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value
     });
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
+        plan.account_configuration,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }

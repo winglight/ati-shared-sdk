@@ -4,7 +4,7 @@ use chrono::{DateTime, SecondsFormat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{Bar, Side};
+use super::{Bar, Side, portfolio::account_risk::{Action, Observation, State}};
 use crate::{Result, invalid};
 
 const DAY: i64 = 86_400;
@@ -119,6 +119,8 @@ pub(super) enum Step {
     RiskBlocked { time: i64, occurrence: usize },
     Blocked { time: i64, occurrence: usize, blocker: String, after_close_fill: bool },
     PendingBlocked { time: i64, occurrence: usize },
+    AccountBlocked { time: i64, occurrence: usize },
+    AccountCancelled { time: i64 },
     EntryExpired { time: i64 },
     EntryEndOfWindow,
 }
@@ -145,7 +147,7 @@ pub(super) struct Account {
 }
 
 pub(super) struct Clock {
-    day: i64,
+    pub(super) day: i64,
     open_iso: String,
     open_text: String,
     close_text: String,
@@ -184,10 +186,11 @@ impl Account {
     pub fn event(&mut self, event: Step) {
         let before = self.sequence;
         self.sequence += match event {
-            Step::Fill { .. } => 2,
+            Step::Fill { .. } | Step::AccountBlocked { .. } => 2,
             Step::Admission { .. } => 3,
             Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
-            | Step::RiskBlocked { .. } | Step::EntryExpired { .. } | Step::EntryEndOfWindow => 1,
+            | Step::RiskBlocked { .. } | Step::EntryExpired { .. } | Step::EntryEndOfWindow
+            | Step::AccountCancelled { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));
@@ -201,6 +204,7 @@ impl Account {
         equity: f64,
         first_post_fill: bool,
         referenced: bool,
+        limits: Option<(&State<'_>, &Observation)>,
     ) -> Result<()> {
         let new_session = self.day != Some(clock.day);
         if new_session {
@@ -212,20 +216,20 @@ impl Account {
         self.count += 1;
         let source = position.map(|lot| lot.source_key);
         let row = Advance {
-            action: "allow",
+            action: limits.and_then(|(limits, _)| limits.action()).map_or("allow", Action::liquidation),
             balance,
             bar_clock: BarClock {
                 end: clock.explicit_end.then_some(&clock.close_text),
                 timestamp: &clock.open_text,
             },
-            effective_daily_loss_amount: None,
+            effective_daily_loss_amount: limits.and_then(|(limits, _)| limits.session_loss()),
             equity,
-            equity_floor: None,
+            equity_floor: limits.and_then(|(limits, _)| limits.floor()),
             event_time: &clock.close_text,
-            hard_breach: false,
+            hard_breach: limits.is_some_and(|(limits, _)| limits.halted()),
             kind: "advance",
-            new_hard_breach: false,
-            new_session_lock: false,
+            new_hard_breach: limits.is_some_and(|(_, observation)| observation.new_hard_breach),
+            new_session_lock: limits.is_some_and(|(_, observation)| observation.new_session_lock),
             phase: if first_post_fill {
                 "post_fill_account_observation"
             } else {
@@ -240,8 +244,8 @@ impl Account {
             }),
             sequence: self.sequence,
             session_date: &self.day_label,
-            session_locked: false,
-            session_start_balance: self.start_balance,
+            session_locked: limits.is_some_and(|(limits, _)| limits.session_locked()),
+            session_start_balance: limits.map_or(self.start_balance, |(limits, _)| limits.session_start_balance()),
             source_signal_key: source,
             timestamp: &clock.open_iso,
         };
@@ -249,7 +253,8 @@ impl Account {
         serde_json::to_writer(&mut self.canonical, &row)?;
         self.digest.update(&self.canonical);
         self.digest.update(b"\n");
-        if new_session || self.last_balance != balance || first_post_fill || referenced {
+        if new_session || self.last_balance != balance || first_post_fill || referenced
+            || limits.is_some_and(|(_, observation)| observation.changed) {
             self.steps.push((
                 self.sequence - 1,
                 Step::Advance {

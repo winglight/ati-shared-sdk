@@ -84,6 +84,7 @@ pub(super) struct SingleClockReport {
     pub(super) signals: SignalSummary,
     pub(super) source_digest: String,
     pub(super) risk_spec: Option<Value>,
+    pub(super) account_configuration: Option<Value>,
 }
 
 #[derive(Default)]

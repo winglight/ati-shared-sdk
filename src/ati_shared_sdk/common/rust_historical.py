@@ -178,6 +178,8 @@ def _encode_plan(
     backtest_metadata: Mapping[str, Any] | None = None,
     execution_start: datetime | None = None,
     inline_stress: Mapping[str, Any] | None = None,
+    effective_risk_spec: Mapping[str, Any] | None = None,
+    account_configuration: Mapping[str, Any] | None = None,
 ) -> bytes:
     payload = {
         "schemaVersion": HISTORICAL_PLAN_VERSION,
@@ -200,7 +202,11 @@ def _encode_plan(
     instrument = _freeze_futures_execution(kind, request)
     if instrument is not None:
         payload["instrument"] = instrument
-    if timeframe in _FRAME_WIDTHS and (
+    if account_configuration is not None:
+        payload["accountConfiguration"] = account_configuration
+    if effective_risk_spec is not None:
+        payload["riskSpec"] = effective_risk_spec
+    elif timeframe in _FRAME_WIDTHS and (
         kind == "simulation" or (request.get("risk") or {}).get("enabled") is True
     ):
         from ati_shared_sdk.common.strategy_v3_runtime import compile_strategy_v3_risk
@@ -260,10 +266,13 @@ def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str
 async def check_historical_studio(
     executable: Path, *, kind: str, workflow: Mapping[str, Any],
     request: Mapping[str, Any], start: datetime, end: datetime, execution_start: datetime | None = None,
+    effective_risk_spec: Mapping[str, Any] | None = None,
+    account_configuration: Mapping[str, Any] | None = None,
 ) -> None:
     """Check task compatibility before queueing or preparing raw bars."""
     plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
-                        start=start, end=end, execution_start=execution_start)
+                        start=start, end=end, execution_start=execution_start,
+                        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration)
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -298,6 +307,8 @@ async def run_historical_studio(
     backtest_metadata: Mapping[str, Any] | None = None,
     execution_start: datetime | None = None,
     inline_stress: Mapping[str, Any] | None = None,
+    effective_risk_spec: Mapping[str, Any] | None = None,
+    account_configuration: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
     report_decoder: Callable[[bytes], _Report] | None = None,
 ) -> dict[str, Any] | _Report:
@@ -312,6 +323,7 @@ async def run_historical_studio(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
         start=start, end=end, request_identity=request_identity, report_only=report_only,
         chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
+        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
     )
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio", str(output),

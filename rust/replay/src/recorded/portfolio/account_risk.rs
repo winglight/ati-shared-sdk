@@ -6,7 +6,7 @@ use crate::{Result, invalid};
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Rules {
+pub(in crate::recorded) struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     session_loss: Option<SessionLoss>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,7 +30,41 @@ struct EquityFloor {
 }
 
 impl Rules {
-    pub(super) fn validate(&self, initial_cash: f64) -> Result<()> {
+    pub(in crate::recorded) fn from_effective(spec: &Value, initial_cash: f64) -> Result<Option<Self>> {
+        let mut rules = Self { session_loss: None, equity_floor: None };
+        let Some(items) = spec["rules"]["account"].as_array() else { return Ok(None) };
+        for rule in items.iter().filter(|rule| rule["enabled"] != false) {
+            let params = &rule["params"];
+            let id = || rule["ruleId"].as_str().unwrap_or_default().to_owned();
+            let amount = || params["amount"].as_f64().unwrap_or_default();
+            let default_or = |fields: &Value, key: &str, expected: &str| fields[key].is_null() || fields[key] == expected;
+            match rule["type"].as_str() {
+                Some("period_loss_limit") if params["window"] == "trading_session"
+                    && default_or(params, "timezone", "America/Chicago")
+                    && default_or(params, "sessionReopenTime", "17:00")
+                    && default_or(params, "classification", "session_lock")
+                    && default_or(params, "action", "flatten_and_lock_session")
+                    && (default_or(rule, "action", "block") || rule["action"] == "flatten_and_lock_session") => {
+                    rules.session_loss.get_or_insert_with(|| SessionLoss { rule_id: id(), amount: amount() });
+                }
+                Some("equity_floor") if default_or(params, "thresholdMode", "trailing_eod_balance")
+                    && default_or(params, "operator", "lte") && default_or(params, "classification", "hard_breach")
+                    && (params["upperLock"].is_null() || params["upperLock"].is_number())
+                    && (default_or(rule, "action", "block") || rule["action"] == "flatten_and_halt") => {
+                    rules.equity_floor.get_or_insert_with(|| EquityFloor { rule_id: id(), amount: amount(),
+                        upper_lock: params["upperLock"].as_f64() });
+                }
+                _ => return Err(invalid("unsupported effective Studio account rule")),
+            }
+        }
+        if rules.session_loss.is_none() && rules.equity_floor.is_none() {
+            return Ok(None);
+        }
+        rules.validate(initial_cash)?;
+        Ok(Some(rules))
+    }
+
+    pub(in crate::recorded) fn validate(&self, initial_cash: f64) -> Result<()> {
         if self.session_loss.is_none() && self.equity_floor.is_none()
             || self.session_loss.as_ref().is_some_and(|rule| {
                 rule.rule_id.trim().is_empty() || !super::positive(rule.amount)
@@ -49,13 +83,13 @@ impl Rules {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action {
+pub(in crate::recorded) enum Action {
     LockSession,
     Halt,
 }
 
 impl Action {
-    pub(super) fn liquidation(self) -> &'static str {
+    pub(in crate::recorded) fn liquidation(self) -> &'static str {
         match self {
             Self::LockSession => "flatten_and_lock_session",
             Self::Halt => "flatten_and_halt",
@@ -70,7 +104,7 @@ impl Action {
     }
 }
 
-pub(super) struct State<'a> {
+pub(in crate::recorded) struct State<'a> {
     rules: &'a Rules,
     session: Option<i64>,
     session_start_balance: f64,
@@ -81,13 +115,15 @@ pub(super) struct State<'a> {
     session_locked: bool,
 }
 
-pub(super) struct Observation {
-    pub(super) changed: bool,
-    pub(super) breach: Option<(Action, f64)>,
+pub(in crate::recorded) struct Observation {
+    pub(in crate::recorded) changed: bool,
+    pub(in crate::recorded) breach: Option<(Action, f64)>,
+    pub(in crate::recorded) new_hard_breach: bool,
+    pub(in crate::recorded) new_session_lock: bool,
 }
 
 impl<'a> State<'a> {
-    pub(super) fn new(rules: &'a Rules, cash: f64) -> Self {
+    pub(in crate::recorded) fn new(rules: &'a Rules, cash: f64) -> Self {
         Self {
             rules, session: None, session_start_balance: cash, last_balance: cash,
             floor: rules.equity_floor.as_ref().map(|rule| cash - rule.amount),
@@ -96,7 +132,7 @@ impl<'a> State<'a> {
         }
     }
 
-    pub(super) fn action(&self) -> Option<Action> {
+    pub(in crate::recorded) fn action(&self) -> Option<Action> {
         if self.halted {
             Some(Action::Halt)
         } else {
@@ -104,14 +140,14 @@ impl<'a> State<'a> {
         }
     }
 
-    pub(super) fn rule_id(&self, action: Action) -> &'a str {
+    pub(in crate::recorded) fn rule_id(&self, action: Action) -> &'a str {
         match action {
             Action::Halt => &self.rules.equity_floor.as_ref().expect("floor breach owns a rule").rule_id,
             Action::LockSession => &self.rules.session_loss.as_ref().expect("session lock owns a rule").rule_id,
         }
     }
 
-    pub(super) fn advance(&mut self, session: i64, equity: f64, balance: f64) -> Observation {
+    pub(in crate::recorded) fn advance(&mut self, session: i64, equity: f64, balance: f64) -> Observation {
         let rolled = self.session != Some(session);
         if rolled {
             if self.session.is_some() {
@@ -136,10 +172,11 @@ impl<'a> State<'a> {
         } else {
             None
         };
-        Observation { changed: rolled || self.halted != before_halt || self.session_locked != before_lock, breach }
+        Observation { changed: rolled || self.halted != before_halt || self.session_locked != before_lock, breach,
+            new_hard_breach: self.halted && !before_halt, new_session_lock: self.session_locked && !before_lock }
     }
 
-    pub(super) fn snapshot(&self) -> Value {
+    pub(in crate::recorded) fn snapshot(&self) -> Value {
         json!({
             "sessionDate": self.session.map(date),
             "sessionStartBalance": self.session_start_balance,
@@ -149,6 +186,15 @@ impl<'a> State<'a> {
             "action": self.action().map_or("allow", Action::liquidation),
         })
     }
+
+    pub(in crate::recorded) fn session_loss(&self) -> Option<f64> {
+        self.rules.session_loss.as_ref().map(|rule| rule.amount)
+    }
+
+    pub(in crate::recorded) fn floor(&self) -> Option<f64> { self.floor }
+    pub(in crate::recorded) fn session_locked(&self) -> bool { self.session_locked }
+    pub(in crate::recorded) fn halted(&self) -> bool { self.halted }
+    pub(in crate::recorded) fn session_start_balance(&self) -> f64 { self.session_start_balance }
 
     pub(super) fn evidence(&self) -> Value {
         json!({
