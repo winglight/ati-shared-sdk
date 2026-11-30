@@ -16,6 +16,7 @@ pub(super) mod report;
 mod research_session;
 mod row_merge;
 pub(super) mod session;
+mod sizing;
 pub(super) mod stock_fee;
 
 use std::{
@@ -464,7 +465,7 @@ pub(super) struct Execution {
     initial_cash: f64,
     slippage_ticks: f64,
     quantity: f64,
-    signal_quantity: Option<f64>,
+    sizing: sizing::Sizing,
     round_trip_fee: f64,
     slice_fee_per_contract: Option<f64>,
     stock_fees: Option<stock_fee::StockFees>,
@@ -487,7 +488,7 @@ impl Execution {
 impl Default for Execution {
     fn default() -> Self {
         Self {
-            initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0, signal_quantity: None,
+            initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0, sizing: sizing::Sizing::default(),
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, slice_fee_per_contract: Some(super::ledger::FEE_PER_SIDE),
             stock_fees: None, max_holding_bars: 0, fill: FillModel::NextOpen,

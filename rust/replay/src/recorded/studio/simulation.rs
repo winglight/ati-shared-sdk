@@ -395,6 +395,9 @@ pub(super) fn build(
     let exit = json!({"exitEvents":exit_count,"countBasis":"native_held_position_checks"});
     let n = trades.len();
     let closed_positions = input.facts.execution.entries.len();
+    let quantities = || input.facts.execution.entries.iter().map(|entry| entry.quantity);
+    let minimum_fill = quantities().reduce(f64::min);
+    let maximum_fill = quantities().reduce(f64::max);
     let has_fills = n > 0;
     let totals_match =
         |field: &str, total: f64| (trade[field].as_f64().unwrap_or(f64::NAN) - total).abs() <= 0.01;
@@ -520,7 +523,7 @@ pub(super) fn build(
             "emptyExecution":empty_execution,
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
-        "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":has_fills.then_some(input.spec.quantity),"maxFillQuantity":has_fills.then_some(input.spec.quantity),
+        "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":minimum_fill,"maxFillQuantity":maximum_fill,
              "closedPositions":closed_positions,"orderCount":closed_positions + audit.geometry_rejected,
              "estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled - audit.geometry_rejected,
              "partialExitCount":n-closed_positions,"calibrated":false},

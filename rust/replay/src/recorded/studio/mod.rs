@@ -96,6 +96,7 @@ pub(super) struct EntryRejection {
     pub(super) time: i64,
     pub(super) price: f64,
     pub(super) reason: &'static str,
+    pub(super) sizing_side: Option<Side>,
 }
 
 #[derive(Default)]
@@ -260,7 +261,7 @@ fn trades<'a>(
     if entries.len() != input.facts.execution.entries.len() {
         return Err(invalid("Studio entry fills must have unique identities"));
     }
-    let mut remaining: BTreeMap<_, _> = entries.keys().map(|&time| (time, input.spec.quantity)).collect();
+    let mut remaining: BTreeMap<_, _> = entries.iter().map(|(&time, entry)| (time, entry.quantity)).collect();
     let trades = input.facts.execution.exits.iter().enumerate().map(|(index, exit)| {
         let fill = entries.get(&exit.entry_source).ok_or_else(|| invalid("missing report fill"))?;
         let native_entry_protection = exit.time == fill.time

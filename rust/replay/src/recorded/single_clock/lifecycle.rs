@@ -946,6 +946,7 @@ struct Lot {
     entry_raw: f64,
     entry_price: f64,
     quantity: f64,
+    initial_quantity: f64,
     side: Side,
     initial_stop: Option<f64>,
     initial_risk: Option<f64>,
@@ -1586,8 +1587,9 @@ impl<'a> Ledger<'a> {
         let side = order.side;
         let price = self.terms.slipped(raw, side.direction());
         let reference = self.exit.stop.as_ref().and_then(|(_, stop)| stop.reference(&order.references, side));
+        let entry_equity = self.cash + (self.existing_quantity * price - self.existing_cost) * self.terms.point_value;
         let exposure_rejection = self.exposure_limits.measures_exposure().then(|| self.exposure_limits.exposure_rejection(
-            self.cash + (self.existing_quantity * price - self.existing_cost) * self.terms.point_value,
+            entry_equity,
             self.existing_quantity.abs() * price * self.terms.point_value,
             self.terms.quantity * price * self.terms.point_value,
         )).flatten();
@@ -1599,7 +1601,7 @@ impl<'a> Ledger<'a> {
             || self.exposure_limits.rejects_short(side) || exposure_rejection.is_some()
         {
             if self.run_id.is_some() && !self.exposure_limits.rejects_short(side) && let Some(reason) = exposure_rejection {
-                result.entry_rejections.push(EntryRejection { time, price, reason });
+                result.entry_rejections.push(EntryRejection { time, price, reason, sizing_side: None });
             }
             let state = if at_close { "REJECTED" } else { "FILLED" };
             result.events.push(json!(["ORDER_TERMINAL", time, state, false, reason, order.id, order.source_key]));
@@ -1639,12 +1641,40 @@ impl<'a> Ledger<'a> {
         } else {
             (initial_stop, initial_risk)
         };
+        let stop = if trail_selected { trail_stop } else { initial_stop };
+        let sized = self.terms.sizing.fill_quantity(self.terms.quantity, side, price, stop, self.terms.point_value, entry_equity)
+            .and_then(|quantity| {
+                if self.terms.sizing.varies_at_fill() && self.exposure_limits.measures_exposure()
+                    && let Some(reason) = self.exposure_limits.exposure_rejection(
+                        entry_equity, 0.0, quantity * price * self.terms.point_value)
+                {
+                    return Err(reason);
+                }
+                Ok(quantity)
+            });
+        let quantity = match sized {
+            Ok(quantity) => quantity,
+            Err(reason_code) => {
+                if self.run_id.is_some() {
+                    result.entry_rejections.push(EntryRejection { time, price, reason: reason_code, sizing_side: Some(side) });
+                }
+                let state = if at_close { "REJECTED" } else { "FILLED" };
+                result.events.push(json!(["ORDER_TERMINAL", time, state, false, reason, order.id, order.source_key]));
+                if let Some(account) = &mut self.account {
+                    account.event(Step::EntryNotApplied { time, source_key: order.source_key, at_close });
+                }
+                return Ok(false);
+            }
+        };
+        if self.multilot && quantity != 1.0 {
+            return Err(invalid("entry_capacity_requires_one_contract_sizing"));
+        }
         result.filled = true;
-        result.events.push(json!(["FILL", time, price, self.terms.quantity, order.id, order.source_key]));
+        result.events.push(json!(["FILL", time, price, quantity, order.id, order.source_key]));
         let terminal = json!(["ORDER_TERMINAL", time, "FILLED", true, reason, order.id, order.source_key]);
         self.lot = Some(Lot {
-            entry: time, entry_raw: raw, entry_price: price, quantity: self.terms.quantity, side,
-            initial_stop, initial_risk, initial_atr, stop: if trail_selected { trail_stop } else { initial_stop }, target,
+            entry: time, entry_raw: raw, entry_price: price, quantity, initial_quantity: quantity, side,
+            initial_stop, initial_risk, initial_atr, stop, target,
             watermark: price, trailing_updated_stop: trail_selected, triggered_partials: BTreeSet::new(),
             mae: 0.0, mfe: 0.0, bars: 0, order,
             index: self.scored_bars + usize::from(at_close),
@@ -1907,7 +1937,7 @@ impl<'a> Ledger<'a> {
         let mut sources = Vec::with_capacity(signals.len());
         for mut signal in signals {
             if matches!(signal.action,"BUY"|"SELL") {
-                signal.quantity=self.terms.signal_quantity;
+                signal.quantity=self.terms.sizing.signal_quantity();
             }
             sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json,
                 self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some())?);
@@ -2156,7 +2186,7 @@ impl<'a> Ledger<'a> {
                     }
                 }
                 result.events.push(json!(["RISK", bar.start, true, null, order.source_key]));
-                let submitted=self.terms.signal_quantity.unwrap_or(1.0);
+                let submitted=self.terms.sizing.signal_quantity().unwrap_or(1.0);
                 result.events.push(json!(["ORDER", bar.start, "SUBMITTED", submitted, order.id, order.source_key]));
                 if let Some(account) = &mut self.account {
                     account.event(Step::Admission { time: bar.start, occurrence, paired: paired.is_some() });
@@ -2315,9 +2345,11 @@ impl<'a> Ledger<'a> {
         }
         let gross = (price - lot.entry_price) * quantity * lot.side.direction() * self.terms.point_value;
         let fee = if let Some(fees) = self.terms.stock_fees {
-            fees.settlement(self.terms.quantity, quantity, lot.entry_price, price)
-        } else if quantity == self.terms.quantity { self.terms.round_trip_fee } else {
-            let entry_fee = (self.terms.round_trip_fee * 0.5) * quantity / self.terms.quantity;
+            fees.settlement(lot.initial_quantity, quantity, lot.entry_price, price)
+        } else if lot.initial_quantity != self.terms.quantity {
+            (self.terms.slice_fee_per_contract.ok_or_else(|| invalid("sized fill requires linear contract fees"))? * quantity) * 2.0
+        } else if quantity == lot.initial_quantity { self.terms.round_trip_fee } else {
+            let entry_fee = (self.terms.round_trip_fee * 0.5) * quantity / lot.initial_quantity;
             entry_fee + self.terms.slice_fee_per_contract.ok_or_else(|| invalid("partial exit requires linear contract fees"))? * quantity
         };
         let net = gross - fee;
@@ -2326,11 +2358,12 @@ impl<'a> Ledger<'a> {
             self.last_realized_loss = Some(time);
         }
         if let Some(execution) = &mut self.execution {
-            if lot.quantity == self.terms.quantity {
+            if lot.quantity == lot.initial_quantity {
                 execution.entries.push(Entry {
                     time: lot.entry, source: lot.order.source_time, index: lot.index, raw_price: lot.entry_raw,
                     source_occurrence: lot.order.source_occurrence,
-                    price: lot.entry_price, side: lot.side, initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
+                    price: lot.entry_price, quantity: lot.initial_quantity, side: lot.side,
+                    initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
                 });
             }
             execution.exits.push(Exit {
@@ -2357,7 +2390,7 @@ impl<'a> Ledger<'a> {
             let mut timestamp = utc_clock(lot.order.source_time);
             if self.run_id.is_some() { timestamp = timestamp.replace("+00:00","Z"); }
             trade["entryOrder"] = json!({
-                "quantity": self.terms.quantity, "filledEntryQuantity": self.terms.quantity, "timestamp": timestamp,
+                "quantity": lot.initial_quantity, "filledEntryQuantity": lot.initial_quantity, "timestamp": timestamp,
                 "sourceSignalKey": lot.order.source_key, "nativeOrderId": lot.order.id,
             });
             if self.multilot { trade["entryOrder"]["nativeLotId"] = json!(lot.order.id); }

@@ -209,8 +209,13 @@ pub(super) fn build(
         for rejection in &report.entry_rejections {
             let text = format!("Entry blocked: {}", rejection.reason);
             *rejection_counts.entry(text.clone()).or_insert(0) += 1;
-            markers.push(json!({"time":utc_clock(rejection.time),"position":"aboveBar","color":"#dc2626",
-                "shape":"square","text":text,"price":rejection.price}));
+            let (position, color, shape) = match rejection.sizing_side {
+                Some(side) if side.action() == "BUY" => ("belowBar", "#16a34a", "arrowUp"),
+                Some(_) => ("aboveBar", "#dc2626", "arrowDown"),
+                None => ("aboveBar", "#dc2626", "square"),
+            };
+            markers.push(json!({"time":utc_clock(rejection.time),"position":position,"color":color,
+                "shape":shape,"text":text,"price":rejection.price}));
         }
         for &(time, reason) in &report.session_entry_cancellations {
             markers.push(json!({"time":utc_clock(time),"position":"aboveBar","color":"#dc2626",

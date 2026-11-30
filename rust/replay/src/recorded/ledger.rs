@@ -168,6 +168,8 @@ pub(super) struct Entry {
     pub(super) index: usize,
     pub(super) raw_price: f64,
     pub(super) price: f64,
+    #[serde(skip)]
+    pub(super) quantity: f64,
     pub(super) side: Side,
     pub(super) initial_stop: Option<f64>,
     pub(super) regular_hours: bool,
@@ -315,6 +317,7 @@ impl<'a, W: Write> Ledger<'a, W> {
                 index: self.execution.bars,
                 raw_price: bar.open,
                 price,
+                quantity: 1.0,
                 initial_stop: Some(stop),
                 regular_hours: account::regular_hours(bar),
             });

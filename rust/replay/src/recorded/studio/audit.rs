@@ -484,12 +484,14 @@ impl Audit {
                     let submission = if capacity { portfolio_pending.remove(key) } else {
                         pending_entry.take().filter(|(owner,_)|*owner == key).map(|(_,sequence)|sequence)
                     }.ok_or_else(||invalid("fill has no pending entry"))?;
+                    let quantity = lot.fill.quantity;
                     require(
                         lot.fill.time == *time
                             && active.is_none()
                             && lot.fill.time > lot.fill.source
                             && lot.fill.price > 0.0
-                            && lot.row["entryOrder"]["filledEntryQuantity"] == input.spec.quantity,
+                            && quantity > 0.0
+                            && lot.row["entryOrder"]["filledEntryQuantity"] == quantity,
                         "invalid fill identity",
                     )?;
                     let proof = proofs
@@ -507,7 +509,7 @@ impl Audit {
                     if let Some(orders) = &mut orders {
                         let order = orders.iter_mut().rev().find(|order| order["sourceSignalKey"]==key)
                             .ok_or_else(||invalid("simulation analysis fill has no captured order"))?;
-                        order["historicalExecution"] = json!({"state":"FILLED","quantity":input.spec.quantity,"timestamp":at,"price":lot.fill.price});
+                        order["historicalExecution"] = json!({"state":"FILLED","quantity":quantity,"timestamp":at,"price":lot.fill.price});
                     }
                     sequence += 1;
                     journal.push(pending(
@@ -516,7 +518,7 @@ impl Audit {
                         key,
                         "FILLED",
                         Some(submission),
-                        json!(input.spec.quantity),
+                        json!(quantity),
                     ));
                     sequence += 1;
                     proof["fillSequence"] = json!(sequence);
@@ -526,17 +528,17 @@ impl Audit {
                         "fill",
                         "entry_fill",
                         at.replace('T', " "),
-                        json!({"sourceSignalKey":key,"quantity":input.spec.quantity,
+                        json!({"sourceSignalKey":key,"quantity":quantity,
                         "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":timezone}),
                     ));
                     *fill_counts.entry(*day).or_insert(0) += 1;
                     filled_entries.push(json!({"orderId":key,"sourceSignalKey":key,"filledAt":at,
                         "journalSequence":sequence,"tradingDay":date(*day),"tradingTimezone":timezone}));
                     if capacity {
-                        portfolio_lots.push((lot,input.spec.quantity));
+                        portfolio_lots.push((lot,quantity));
                         portfolio_lots.sort_by_key(|(trade,_)|(trade.fill.source,trade.fill.source_occurrence));
                     } else {
-                        active = Some((lot, input.spec.quantity));
+                        active = Some((lot, quantity));
                     }
                 }
                 Step::CapacityCancelled {time,source_key,reason} => {
@@ -612,7 +614,7 @@ impl Audit {
                     let price_delta = lot.exit.price - lot.fill.price;
                     let gross = price_delta * quantity * lot.fill.side.direction() * input.spec.point_value;
                     let expected_fee = input.spec.stock_fees.map_or(input.spec.round_trip_fee * quantity / input.spec.quantity,
-                        |fees| fees.settlement(input.spec.quantity,quantity,lot.fill.price,lot.exit.price));
+                        |fees| fees.settlement(lot.fill.quantity,quantity,lot.fill.price,lot.exit.price));
                     require(
                         lot.exit.price > 0.0
                             && lot.exit.gross == gross
