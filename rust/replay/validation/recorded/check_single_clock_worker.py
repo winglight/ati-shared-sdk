@@ -259,6 +259,41 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     return output, sources
 
 
+async def bind_session_proof(kind, packet, request, locator, bars):
+    from ati_shared_sdk.common.market_data.preparation import (
+        _no_overnight_calendar_hash, prepare_no_overnight_calendar,
+    )
+    from ati_shared_sdk.common.market_data.session_coverage import SessionCoverageAccumulator
+    from ati_shared_sdk.common.strategy_execution import StrategySessionClose
+
+    policy = request.execution.strategySessionClose
+    if policy is None:
+        return request
+    policy = StrategySessionClose.model_validate(policy)
+    symbol, timeframe = request.symbols[0], request.timeframe
+    if symbol != "MNQ":
+        raise ValueError("the recorded calendar proof currently identifies MNQ")
+    key = f"{symbol}|{timeframe}"
+    session = request.execution.marketSession
+    timezone_name = "America/New_York"
+    lower, upper = request.start_time, request.end_time
+    accumulator = SessionCoverageAccumulator(
+        symbol=symbol, timeframe=timeframe, instrument_id="future.MNQ", calendar_code="CME_FUTURES",
+        session=session, timezone_name=timezone_name, start=lower, end=upper,
+        source_version=locator["sourceDatasetVersions"][key], source_manifest=locator["sourceManifestHashes"][key],
+    )
+    accumulator.add_timestamps([row["timestamp"] for row in bars if lower <= row["timestamp"] < upper])
+    windows, profile = await prepare_no_overnight_calendar(
+        None, [(symbol, timeframe)], start=lower, end=upper, session=session, timezone_name=timezone_name,
+        source_result={"coverage": [accumulator.finalize()]},
+        liquidation_offsets=[policy.forceCloseBeforeCloseMinutes],
+    )
+    packet["request"]["execution"].update(noOvernightSessionWindows=windows, noOvernightSessionProfile=profile)
+    prepared = studio.KIND_REQUESTS[kind].model_validate(packet["request"])
+    locator["noOvernightSessionCalendarHash"] = _no_overnight_calendar_hash(prepared.execution)
+    return prepared
+
+
 async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources):
     frozen = args.output / f"{kind}-frozen-task.json"
     frozen.write_text(json.dumps({"kind": kind, "workflow": workflow, "packet": packet, "locator": locator,
@@ -405,6 +440,7 @@ async def verify(args):
                     requirement=runner._source_history_requirement(service.workflow, subscription.node_id),
                 )
             locator = studio.decode_reference_locator(studio.encode_reference_locator(base))
+            request = await bind_session_proof(kind, packet, request, locator, bars)
             for subscription in runner._derive_bar_subscriptions(service.workflow, request):
                 key = f"{subscription.symbol}|{subscription.timeframe}"
                 if key in locator["datasetStartTimes"]:

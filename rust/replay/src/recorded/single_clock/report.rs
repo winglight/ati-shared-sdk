@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid, json_line, plan::{POINT_VALUE, TICK_SIZE, Task}};
 
 use super::{
-    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::Events, timeframe_width,
+    Execution, FillModel, Manifest, SignalTraceTask, lifecycle::Events, session, timeframe_width,
     super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
@@ -34,6 +34,8 @@ pub(in crate::recorded) struct Plan {
     pub(super) account_rules: Option<AccountRules>,
     #[serde(skip)]
     pub(super) exposure_limits: HardLimits,
+    #[serde(skip)]
+    pub(super) session_policy: Option<session::Policy>,
     #[serde(skip)]
     account_configuration: Option<Value>,
     chart: Option<Chart>,
@@ -92,22 +94,22 @@ fn mnq_commission(execution: &Value, quantity: f64) -> Result<f64> {
 impl Plan {
     pub(super) fn load(path: &Path) -> Result<Self> {
         let plan: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-        plan.validate(false)
+        plan.validate(false, false)
     }
 
     pub(in crate::recorded) fn prepared(
         kind: String, run_id: String, request: Value, request_identity: Option<Value>,
         risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>, instrument: Option<Instrument>,
-        account_configuration: Option<Value>,
+        account_configuration: Option<Value>, admission: bool,
     ) -> Result<Self> {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
-            account_rules: None, account_configuration, exposure_limits: HardLimits::default(),
-        }.validate(true)
+            account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
+        }.validate(true, admission)
     }
 
-    fn validate(mut self, prepared: bool) -> Result<Self> {
+    fn validate(mut self, prepared: bool, admission: bool) -> Result<Self> {
         let plan = &self;
         let task = plan.task()?;
         let request = &plan.request;
@@ -131,6 +133,7 @@ impl Plan {
             .transpose()?.flatten();
         let valid_risk_version = |spec: &Value| matches!(spec["schemaVersion"].as_str(),
             Some("strategy-risk-runtime.v3" | "effective-risk-runtime.v3"));
+        let session_policy = session::Policy::compile(execution, symbol, width, admission)?;
         let exposure_limits = if execution["hardLimits"].is_null() { HardLimits::default() } else {
             let mut limits = execution["hardLimits"].as_object().cloned().ok_or_else(|| invalid("invalid frozen execution limits"))?;
             if let Some(fraction) = limits.remove("maxDailyLossFraction").filter(|value| !value.is_null()) {
@@ -211,7 +214,8 @@ impl Plan {
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
                 "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
-                "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits"
+                "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
+                "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -260,6 +264,7 @@ impl Plan {
         self.width = width;
         self.account_rules = account_rules;
         self.exposure_limits = exposure_limits;
+        self.session_policy = session_policy;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)
@@ -310,6 +315,7 @@ impl Plan {
 
 pub(in crate::recorded) struct Capture<'a> {
     entry_rejections: Vec<EntryRejection>,
+    session_entry_cancellations: Vec<i64>,
     plan: &'a Plan,
     start: i64,
     end: i64,
@@ -344,6 +350,7 @@ impl<'a> Capture<'a> {
         let stream = (!report_only).then(|| File::create_new(output.join("events.jsonl")).map(BufWriter::new)).transpose()?;
         Ok(Self {
             entry_rejections: Vec::new(),
+            session_entry_cancellations: Vec::new(),
             plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
             trace: Trace { limit: trace_limit, ..Trace::default() }, account: None,
@@ -391,6 +398,7 @@ impl<'a> Capture<'a> {
         }
         self.trades.extend(step.trades);
         self.entry_rejections.extend(step.entry_rejections);
+        self.session_entry_cancellations.extend(step.session_entry_cancellations);
         if step.observations.is_some() {
             self.account = step.observations;
         }
@@ -442,6 +450,7 @@ impl<'a> Capture<'a> {
                 source_digest, risk_spec: self.plan.risk_spec.clone(),
                 account_configuration: self.plan.account_configuration.clone(),
                 entry_rejections: self.entry_rejections,
+                session_entry_cancellations: self.session_entry_cancellations,
             }),
         })
     }

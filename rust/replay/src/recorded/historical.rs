@@ -481,7 +481,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
     if let Some(width) = native_workflow_width(&plan) {
-        let (start, _, _, workflow, plan) = prepare_single_clock(plan, width)?;
+        let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
         let program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?.bind_policy(&plan)?;
@@ -492,7 +492,7 @@ pub fn check(mut source: impl Read) -> Result<()> {
     Ok(())
 }
 
-fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
+fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
     let execution_start = plan.execution_start.unwrap_or(plan.start);
     let chart = plan.chart.map(|chart| single_clock::report::Chart {
         points: chart.points, window_ends: chart.window_ends,
@@ -500,7 +500,7 @@ fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value
     });
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
-        plan.account_configuration,
+        plan.account_configuration, admission,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }
@@ -527,7 +527,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         return Err(invalid("inline stress is not enabled for the historical task"));
     }
     if let Some(width) = native_workflow_width(&plan) {
-        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width)?;
+        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
         let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;

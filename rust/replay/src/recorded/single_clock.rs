@@ -6,6 +6,7 @@ mod feedback;
 pub(super) mod lifecycle;
 mod machine;
 pub(super) mod report;
+mod session;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},

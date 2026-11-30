@@ -392,6 +392,21 @@ impl Audit {
                     journal.push(row);
                     blocked += 1;
                 }
+                Step::SessionBlocked { time, occurrence } => {
+                    let source = sources.get(&(*time, *occurrence)).ok_or_else(|| invalid("session-blocked source missing"))?;
+                    let key = source.key.as_str();
+                    let proof = proofs.get_mut(key).ok_or_else(|| invalid("session-blocked proof missing"))?;
+                    let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
+                    require(active.is_none() && pending_entry.is_none() && proof["disposition"].is_null()
+                        && prior_observation.is_some_and(|row| row["eventTime"] == close && row["action"] == "allow"),
+                        "invalid session entry block")?;
+                    sequence += 1;
+                    let row = event(sequence, "disposition", "shared_entry_policy", close, json!({
+                        "sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":"session_entry_blocked"}));
+                    proof["disposition"] = disposition(&row);
+                    journal.push(row);
+                    blocked += 1;
+                }
                 Step::Fill { time } => {
                     let lot = fills
                         .get(time)
