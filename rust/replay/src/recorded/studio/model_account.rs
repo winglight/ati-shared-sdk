@@ -166,7 +166,9 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
     let ReportReplay::SingleClock(facts) = &input.replay else { return Ok(None) };
     let Some(configuration) = &facts.account_configuration else { return Ok(None) };
     let request = input.spec.request.as_ref().expect("model report request");
-    if request["execution"]["fillModel"] != "next_bar_open" || configuration["rules"] != json!([])
+    let fill_model = request["execution"]["fillModel"].as_str().unwrap_or_default();
+    let at_close = fill_model == "bar_close";
+    if !matches!(fill_model, "next_bar_open" | "bar_close") || configuration["rules"] != json!([])
         || !configuration["effectiveDailyLossAmount"].is_null()
         || input.facts.execution.entries.len() != trades.len()
         || trades.iter().any(|trade| trade.fill.quantity != trade.row["quantity"].as_f64().unwrap_or_default())
@@ -245,13 +247,10 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
         if active.is_none() && let Some((key, quantity, submitted)) = exit_submission.take() {
             recorder.pending(key, "exit", "FILLED", bar.start, quantity, Some(submitted));
         }
-        if let Some(&(trade, row)) = entry_at.get(&index) {
-            let key = trade.source.key.as_str();
-            if active.is_some() || !filled_keys.insert(key) { return Ok(None); }
-            active = Some(json!({"sourceSignalKey":key,"entryPrice":trade.fill.price,"quantity":trade.fill.quantity,
-                "pointValue":row["pointValue"],"side":trade.fill.side.position()}));
-            recorder.fill(key, trade.fill.time, trade.fill.quantity, trade.fill.price);
-            recorder.pending(key, "entry", "FILLED", trade.fill.time, trade.fill.quantity, entry_submission.take());
+        if !at_close && let Some(&(trade, row)) = entry_at.get(&index) {
+            if active.is_some() || !filled_keys.insert(trade.source.key.as_str()) { return Ok(None); }
+            active = Some(apply_fill(&mut recorder, trade, row));
+            recorder.pending(&trade.source.key, "entry", "FILLED", trade.fill.time, trade.fill.quantity, entry_submission.take());
         }
         recorder.advance(bar, bar.end, active.as_ref(), None)?;
 
@@ -278,10 +277,17 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
             recorder.advance(bar, trade.exit.time, Some(&position), Some(row))?;
         }
 
-        if let Some(&(trade, _)) = submissions.get(&index) {
+        if let Some(&(trade, row)) = submissions.get(&index) {
             let key = trade.source.key.as_str();
             recorder.admit(key, bar.end);
-            entry_submission = Some(recorder.pending(key, "entry", "SUBMITTED", bar.end, trade.fill.quantity, None));
+            if at_close {
+                if active.is_some() || !filled_keys.insert(key) || entry_at.get(&index).is_none_or(|(fill, _)|fill.source.key != key) {
+                    return Ok(None);
+                }
+                active = Some(apply_fill(&mut recorder, trade, row));
+            } else {
+                entry_submission = Some(recorder.pending(key, "entry", "SUBMITTED", bar.end, trade.fill.quantity, None));
+            }
         } else if let Some(order) = orders_at.get(&bar.start) {
             let key = order["sourceSignalKey"].as_str().expect("validated order identity");
             if let Some((blocking_key, _, sequence)) = exit_submission {
@@ -292,6 +298,13 @@ pub(super) fn render(input: &ReportInput, model: &ModelReport, trades: &[Trade<'
     }
     if active.is_some() || entry_submission.is_some() || exit_submission.is_some() { return Ok(None); }
     Ok(Some(recorder.finish(configuration, non_entry)?))
+}
+
+fn apply_fill(recorder: &mut Recorder, trade: &Trade<'_>, row: &Value) -> Value {
+    let key = trade.source.key.as_str();
+    recorder.fill(key, trade.fill.time, trade.fill.quantity, trade.fill.price);
+    json!({"sourceSignalKey":key,"entryPrice":trade.fill.price,"quantity":trade.fill.quantity,
+        "pointValue":row["pointValue"],"side":trade.fill.side.position()})
 }
 
 fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {

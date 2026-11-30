@@ -524,7 +524,8 @@ impl Audit {
                     require(
                         lot.entry.time == *time
                             && active.is_none()
-                            && lot.entry.time > lot.entry.source
+                            && (lot.entry.time > lot.entry.source || input.spec.model_report.is_some()
+                                && execution["fillModel"] == "bar_close" && lot.entry.time == lot.entry.source)
                             && lot.entry.price > 0.0
                             && quantity > 0.0,
                         "invalid fill identity",

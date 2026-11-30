@@ -27,7 +27,9 @@ import validate_local_rust_studio as studio
 def normalize_model_order(order):
     if estimate := order.get("assetSimulation"):
         for key in ("simRunId", "execPlanId"):
-            assert estimate.pop(key) == order["orderLifecycle"].pop(key)
+            identity = estimate.pop(key)
+            if lifecycle := order.get("orderLifecycle"):
+                assert identity == lifecycle.pop(key)
         estimate["diagnostics"].pop("evaluated_at")
 
 
@@ -190,7 +192,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         asset_simulation = None
         use_calibration = getattr(args, "calibrated_simulation", False)
         model_overlay = any((request.ml_decision_overlay, request.ml_signal_score_overlay, request.ml_target_position_overlay))
-        if use_calibration or model_overlay:
+        if use_calibration or model_overlay or getattr(args, "capture_candidate_ledger", False):
             from ati_shared_sdk.common.simulation_model import build_asset_execution_calibration
             from ati_shared_sdk.simulation import SimulationService
 
@@ -366,6 +368,14 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             print(json.dumps({"completeNativeCandidateWorkflowProjection":True,"signals":len(expected["signals"]),
                               "schemaVersion":expected["metrics"]["schemaVersion"]}), flush=True)
 
+    if getattr(args, "capture_candidate_ledger", False):
+        if len(journal.ledgers) != 1:
+            raise ValueError("candidate ledger was not persisted exactly once")
+        run, ledger = journal.ledgers[0]["args"]
+        if run != run_id or not ledger["coverageComplete"]:
+            raise ValueError("candidate ledger identity or coverage invalid")
+        (args.output / "candidate-ledger.python.json").write_text(json.dumps(ledger, allow_nan=False))
+        print(json.dumps({"candidateLedgerRows":ledger["sourceSignalCount"],"coverageComplete":ledger["coverageComplete"]}), flush=True)
     if artifact := getattr(journal, "artifact", None):
         (args.output / f"{kind}-{implementation}-artifact.json").write_text(json.dumps(artifact, allow_nan=False))
     destination = args.output / f"{kind}-{implementation}.json"
@@ -375,7 +385,8 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         destination.write_text(json.dumps(journal.report, allow_nan=False))
     report = json.loads(destination.read_text()) if readback else None
     if getattr(args, "verify_ml_execution", False):
-        calibration = await simulation._native_execution_calibration(run_id, request)
+        model_order_type = "LMT" if request.execution.fill_model == "bar_close" else "MKT"
+        calibration = await simulation._native_execution_calibration(run_id, request, order_type=model_order_type)
         await capture_native_ml_execution(args, run_id, service.workflow, request, market, calibration,
                                           simulation._native_inline_stress_plan(run_id, request))
     return report, perf_counter() - start
@@ -907,6 +918,9 @@ async def verify(args):
                     packet["request"]["optimizationObjective"] = args.optimization_objective
                 if args.signal_target is not None:
                     packet["request"]["template"]["parameterSweep"]["targetSignalsPerDay"] = args.signal_target
+                if args.capture_candidate_ledger:
+                    packet["request"]["workflowVersion"] = 1
+                    packet["request"]["candidateLedgerCapture"] = {"enabled": True}
                 if args.simulation_overlay:
                     overlay = json.loads(args.simulation_overlay.read_text())
                     direct_overlays = ({"mlSignalScoreOverlay"}, {"mlTargetPositionOverlay"})
@@ -1094,6 +1108,8 @@ def main():
     parser.add_argument("--simulation-overlay", type=Path, help="Use a frozen existing simulation ML overlay")
     parser.add_argument("--calibrated-simulation", action="store_true",
                         help="Freeze identical asset execution calibration for both workers")
+    parser.add_argument("--capture-candidate-ledger", action="store_true",
+                        help="Freeze Python candidate counterfactuals from Redis market data")
     parser.add_argument("--verify-ml-projection", action="store_true", help="Compare the standalone native projection of a frozen ML overlay")
     parser.add_argument("--verify-ml-execution", action="store_true", help="Capture native economic evidence for the projected decisions")
     parser.add_argument("--order-reference", type=float, help="Supply an existing matching backtest order frequency")
@@ -1115,6 +1131,8 @@ def main():
         parser.error("--cold-local-output requires cold repetitions")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
+    if args.capture_candidate_ledger and (not args.python_only or args.kind != ["simulation"]):
+        parser.error("--capture-candidate-ledger requires --kind simulation --python-only")
     if args.verify_ml_projection and (not args.python_only or args.kind != ["simulation"] or args.simulation_overlay is None):
         parser.error("--verify-ml-projection requires a frozen overlay and --kind simulation --python-only")
     if args.verify_ml_execution and not args.verify_ml_projection:

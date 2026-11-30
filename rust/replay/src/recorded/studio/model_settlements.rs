@@ -18,7 +18,9 @@ pub(super) fn render(input: &ReportInput, trades: &[Trade<'_>], orders: &Value) 
     if orders.len() != by_source.len() {
         return Err(invalid("model order evidence identity is not unique"));
     }
-    let slippage = &input.spec.request.as_ref().ok_or_else(|| invalid("model execution request missing"))?["execution"]["slippageModel"];
+    let execution = &input.spec.request.as_ref().ok_or_else(|| invalid("model execution request missing"))?["execution"];
+    let slippage = &execution["slippageModel"];
+    let at_close = execution["fillModel"] == "bar_close";
     trades.iter().enumerate().map(|(ordinal, trade)| {
         let (order_ordinal, source) = by_source.get(trade.source.key.as_str())
             .ok_or_else(|| invalid("settled model fill has no candidate order"))?;
@@ -26,8 +28,17 @@ pub(super) fn render(input: &ReportInput, trades: &[Trade<'_>], orders: &Value) 
         let exit = trade.exit;
         let entry_time = utc_clock(fill.time);
         let exit_time = utc_clock(exit.time);
-        let mut entry_order = (*source).clone();
-        entry_order["historicalEntryOrderId"] = json!(format!("baseline:entry:{order_ordinal}"));
+        let mut entry_order = if at_close {
+            let mut order = take_fields(source, &["status", "orderType", "timeInForce", "assetSimulation",
+                "sourceSignalKey", "timestamp", "quantity"]);
+            order["source"] = json!("simulation_execution_model");
+            order["pricingModel"] = json!("order_pricing_effective_entry");
+            order
+        } else {
+            let mut order = (*source).clone();
+            order["historicalEntryOrderId"] = json!(format!("baseline:entry:{order_ordinal}"));
+            order
+        };
         entry_order["fillPrice"] = json!(fill.price);
         entry_order["rawFillPrice"] = json!(fill.raw_price);
         entry_order["filledEntryQuantity"] = json!(fill.quantity);

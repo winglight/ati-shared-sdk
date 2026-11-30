@@ -45,7 +45,7 @@ impl ExitPreview {
             let order = EntryOrder {
                 source_time:bar.start,source_index:index,source_occurrence:0,source_key:signal.key.clone(),id:String::new(),
                 side,symbol:symbol.to_owned(),feedback_reference:None,next_open:None,required_exit:None,
-                references:signal.row["referenceLevels"].clone(),effective_stop:None,route_owner:None,
+                references:signal.row["referenceLevels"].clone(),effective_stop:None,model_limit_price:None,route_owner:None,
             };
             let lot = Lot { entry:bar.start,entry_raw:price,entry_price:price,quantity,initial_quantity:quantity,side,
                 initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,
@@ -111,8 +111,7 @@ impl Position {
                     let (_, conditional) = ledger.exit.exits.iter().find(|(id, _)| id == rule)
                         .ok_or_else(|| invalid("ml_exit_preview_holding_rule_missing"))?;
                     if let ConditionalExit::MaxHolding { bars, seconds } = conditional {
-                        explanation["maxBars"] = json!(if *bars == u64::MAX {0} else {*bars});
-                        explanation["maxSeconds"] = json!(if *seconds == i64::MAX {0} else {*seconds});
+                        holding_limit_facts(&mut explanation, *bars, *seconds);
                     }
                     "risk"
                 }
@@ -174,18 +173,35 @@ impl AppliedExit {
             |(high, low)| (high.max(bar.high), low.min(bar.low))));
     }
 
-    pub(super) fn reverse_decision(&self, lot: &Lot, bar: Bar, rule: &ReverseRule) -> Value {
+    pub(super) fn terminal_decision(
+        &self, lot: &Lot, bar: Bar, rules: &super::ExitRules, decision: &ExitDecision<'_>,
+    ) -> Option<Value> {
         let (high, low) = self.bounds.unwrap_or((bar.high, bar.low));
         let mut explanation = position_facts(lot, bar, high, low);
         let direction = lot.side.direction();
-        explanation["mfePoints"] = json!(((if lot.side == Side::Long {high} else {low}) - lot.entry_price).mul_add(direction, 0.0).max(0.0));
-        explanation["maePoints"] = json!(((if lot.side == Side::Long {low} else {high}) - lot.entry_price).mul_add(-direction, 0.0).max(0.0));
-        reversal_facts(&mut explanation, lot.side, rule);
-        json!({"eeId":null,"action":{"type":"EXIT_POSITION","reason":"reverse_signal",
+        let favorable = if lot.side == Side::Long { high } else { low };
+        let adverse = if lot.side == Side::Long { low } else { high };
+        explanation["mfePoints"] = json!(((favorable-lot.entry_price)*direction).max(0.0));
+        explanation["maePoints"] = json!(((adverse-lot.entry_price)*-direction).max(0.0));
+        let layer = match decision.reason {
+            "reverse_signal" => {
+                reversal_facts(&mut explanation, lot.side, rules.reverse_rule.as_ref()?);
+                "state"
+            }
+            "time_stop_max_holding" => {
+                let (_, limit) = rules.exits.iter().find(|(id, _)| id == decision.rule)?;
+                let ConditionalExit::MaxHolding { bars, seconds } = limit else { return None };
+                holding_limit_facts(&mut explanation, *bars, *seconds);
+                "risk"
+            }
+            _ => return None,
+        };
+        Some(json!({"eeId":null,"action":{"type":"EXIT_POSITION","reason":decision.reason,
             "targetPrice":bar.close,"orderType":null,"quantity":lot.quantity,"closePercent":null},
-            "source":{"layer":"state","ruleId":rule.id,"priority":75},"explanation":explanation,
-            "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}})
+            "source":{"layer":layer,"ruleId":decision.rule,"priority":decision.priority},"explanation":explanation,
+            "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}}))
     }
+
 }
 
 fn position_facts(lot: &Lot, bar: Bar, high: f64, low: f64) -> Value {
@@ -205,4 +221,9 @@ fn reversal_facts(explanation: &mut Value, side: Side, rule: &ReverseRule) {
     explanation["ownerRouteKey"] = Value::Null;
     explanation["ownershipScope"] = json!(if rule.owner_only {"entry_route_only"} else {"any_route"});
     explanation["policy"] = json!(if rule.reduce_only {"reduce_only"} else {"close_only"});
+}
+
+fn holding_limit_facts(explanation: &mut Value, bars: u64, seconds: i64) {
+    explanation["maxBars"] = json!(if bars == u64::MAX {0} else {bars});
+    explanation["maxSeconds"] = json!(if seconds == i64::MAX {0} else {seconds});
 }

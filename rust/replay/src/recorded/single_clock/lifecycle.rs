@@ -805,6 +805,7 @@ struct EntryOrder {
     required_exit: Option<usize>,
     references: Value,
     effective_stop: Option<Value>,
+    model_limit_price: Option<f64>,
     route_owner: Option<super::routing::Ownership>,
 }
 
@@ -945,7 +946,8 @@ impl<'a> SourceSignal<'a> {
         Ok(EntryOrder {
             source_time, source_index: index, source_occurrence, source_key: self.key,
             id: format!("pending-entry-{}", &digest[..16]), side, symbol: self.symbol.to_owned(),
-            feedback_reference, next_open: self.next_open, required_exit: None, references, effective_stop, route_owner,
+            feedback_reference, next_open: self.next_open, required_exit: None, references, effective_stop,
+            model_limit_price: self.row["entryPrice"].as_f64(), route_owner,
         })
     }
 }
@@ -1766,13 +1768,16 @@ impl<'a> Ledger<'a> {
 
     fn fill(&mut self, result: &mut Events, order: EntryOrder, bar: Bar, atr: Option<f64>) -> Result<bool> {
         let at_close = matches!(self.terms.fill, FillModel::BarClose);
-        let (time, raw, reason) = if at_close {
+        let model_at_close = self.projected_model && at_close;
+        let (time, raw, reason) = if model_at_close {
+            (bar.start, order.model_limit_price.ok_or_else(||invalid("legacy simulation order price missing"))?, None)
+        } else if at_close {
             (bar.end, bar.close, None)
         } else {
             (bar.start, bar.open, Some("entry_price_touched"))
         };
         let side = order.side;
-        let price = self.terms.slipped(raw, side.direction());
+        let price = if model_at_close {raw} else {self.terms.slipped(raw, side.direction())};
         let reference = self.exit.stop.as_ref().and_then(|(_, stop)| stop.reference(&order.references, side));
         let entry_equity = self.cash + (self.existing_quantity * price - self.existing_cost) * self.terms.point_value;
         let exposure_rejection = self.exposure_limits.measures_exposure().then(|| self.exposure_limits.exposure_rejection(
@@ -1863,8 +1868,8 @@ impl<'a> Ledger<'a> {
             entry: time, entry_raw: raw, entry_price: price, quantity, initial_quantity: quantity, side,
             initial_stop, initial_risk, initial_atr, stop, target,
             watermark: price, trailing_updated_stop: trail_selected, triggered_partials: BTreeSet::new(),
-            mae: 0.0, mfe: 0.0, bars: 0, order,
-            index: self.scored_bars + usize::from(at_close),
+            mae: 0.0, mfe: 0.0, bars: u64::from(model_at_close), order,
+            index: self.scored_bars + usize::from(at_close && !model_at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
             model_exit: self.projected_model.then(exit_preview::AppliedExit::default),
         });
@@ -2273,16 +2278,9 @@ impl<'a> Ledger<'a> {
             let first_post_fill = filled_on_open && self.lot.is_some();
             self.account_phase(&mut result, clock, bar, bar, equity, false, first_post_fill, has_entry)?;
         }
-        if let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
-            for (occurrence, entry) in sources.iter().filter(|source| source.entry_side().is_some()).enumerate() {
-                result.sources.push((occurrence, Source {
-                    key: entry.key.clone(), signal: entry.row.clone(), index: self.scored_bars,
-                    order_id: String::new(), risk_decisions: Vec::new(),
-                }));
-                account.event(Step::Blocked {
-                    time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: false,
-                });
-            }
+        let model_at_close = self.projected_model && at_close;
+        if !model_at_close {
+            self.record_held_entries(&mut result, bar, &sources);
         }
         self.advance_position_at_close(&mut result, bar, &sources, protection, at_close, daily.map(|clock| (label, clock)))?;
         let target_exit = self.lot.as_ref().is_some_and(|lot| sources.iter().any(|signal| {
@@ -2300,11 +2298,15 @@ impl<'a> Ledger<'a> {
         }
         let reentry = self.same_open_reentry && self.lot.is_some()
             && self.pending_exit.as_ref().is_some_and(|exit| exit.source_index == self.scored_bars);
-        if was_flat || reentry || target_reentry {
+        let close_reentry = model_at_close && self.lot.is_none()
+            && result.trades.last().is_some_and(|trade| trade["exitReason"] == "reverse_signal");
+        if was_flat || reentry || target_reentry || close_reentry {
             let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
             for (occurrence, (entry, side)) in entries.enumerate() {
-                self.advance_entry_candidate(&mut result,bar,entry,side,occurrence,at_close,was_flat,reentry)?;
+                self.advance_entry_candidate(&mut result,bar,entry,side,occurrence,at_close,was_flat || close_reentry,reentry)?;
             }
+        } else if model_at_close {
+            self.record_held_entries(&mut result, bar, &sources);
         }
         if let Some(clock) = &clock {
             let filled_at_close = at_close && result.filled && self.lot.is_some();
@@ -2374,6 +2376,20 @@ impl<'a> Ledger<'a> {
         let observed = if self.daily_clock_owner.is_some() { self.days.values().map(|(count, _)| count).sum() }
             else { self.scored_bars };
         observed_data_days(&self.days, self.terms.initial_cash, observed)
+    }
+
+    fn record_held_entries(&mut self, result: &mut Events, bar: Bar, sources: &[SourceSignal<'_>]) {
+        if let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
+            for (occurrence, entry) in sources.iter().filter(|source| source.entry_side().is_some()).enumerate() {
+                result.sources.push((occurrence, Source {
+                    key: entry.key.clone(), signal: entry.row.clone(), index: self.scored_bars,
+                    order_id: String::new(), risk_decisions: Vec::new(),
+                }));
+                account.event(Step::Blocked {
+                    time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: false,
+                });
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2613,10 +2629,9 @@ impl<'a> Ledger<'a> {
                     };
                     if self.pending_exit.is_none() && quantity > 0.0 {
                         let selected = decision.signal_index.map(|index| &sources[index]);
-                        if decision.reason == "reverse_signal" && let Some(model) = &lot.model_exit {
-                            let rule = self.exit.reverse_rule.as_ref().expect("reversal uses a compiled rule");
-                            let receipt = model.reverse_decision(lot, bar, rule);
-                            lot.model_exit.as_mut().expect("observed model exit context").decision = Some(receipt);
+                        if let Some(model) = &lot.model_exit {
+                            let receipt = model.terminal_decision(lot, bar, &self.exit, &decision);
+                            lot.model_exit.as_mut().expect("observed model exit context").decision = receipt;
                         }
                         let mut next_open = selected.and_then(|signal|signal.next_open);
                         let mut exit_id = None;
@@ -2718,7 +2733,7 @@ impl<'a> Ledger<'a> {
             self.last_realized_loss = Some(time);
         }
         let holding_bars = if self.projected_model {
-            self.scored_bars + 1 + usize::from(matches!(self.terms.fill, FillModel::BarClose)) - lot.index
+            self.scored_bars + 1 - lot.index
         } else {
             lot.bars as usize
         };
@@ -2778,7 +2793,7 @@ impl<'a> Ledger<'a> {
             trade["entryCommission"] = json!(super::super::studio::metrics::round(entry_fee, 6));
             trade["exitCommission"] = json!(super::super::studio::metrics::round(fee - entry_fee, 6));
             if let Some(decision) = lot.model_exit.as_mut().and_then(|model| model.decision.take()) {
-                if reason == "reverse_signal" {
+                if decision["action"]["reason"] == reason {
                     trade["exitEngineDecision"] = decision;
                 } else if reason == "strategy_spec_target_position_transition" {
                     trade["supersededPendingExit"] = json!(true);
