@@ -27,7 +27,7 @@ pub(super) struct Envelope {
     acceptance: Value,
     risk_enabled: bool,
     generated_at: Option<String>,
-    inline_stress: Option<InlineStress>,
+    pub(super) inline_stress: Option<InlineStress>,
     signal_target: Option<Comparison>,
     order_reference: Option<Comparison>,
 }

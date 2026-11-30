@@ -20,17 +20,42 @@ const DESCRIPTION: &str =
 const YEAR: f64 = 365.25;
 const TRADING_YEAR: f64 = 250.0;
 
-const STAGES: [(&str, &[&str]); 6] = [
-    ("historical_data_load", &["market_data"]),
-    ("signal_replay", &["signals"]),
-    ("risk_policy_replay", &["signals", "risk"]),
-    ("exit_engine_replay", &["signals", "exit_engine"]),
-    (
-        "asset_execution_simulation",
-        &["orders", "asset_simulation"],
-    ),
-    ("consolidated_report", &["simulation", "recommendations"]),
-];
+type Stage = (&'static str, &'static [&'static str]);
+const LOAD: Stage = ("historical_data_load", &["market_data"]);
+const SIGNALS: Stage = ("signal_replay", &["signals"]);
+const RISK: Stage = ("risk_policy_replay", &["signals", "risk"]);
+const EXITS: Stage = ("exit_engine_replay", &["signals", "exit_engine"]);
+const EXECUTION: Stage = ("asset_execution_simulation", &["orders", "asset_simulation"]);
+const SWEEP: Stage = ("parameter_sweep", &["signals", "parameters", "counterfactual"]);
+const CONSOLIDATED: Stage = ("consolidated_report", &["simulation", "recommendations"]);
+
+fn analysis_templates(request: &Value) -> (Vec<&str>, Vec<Stage>) {
+    let mut ids: Vec<_> = request["template"]["templateIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if ids.is_empty() {
+        ids.push(TEMPLATE);
+    }
+    if ids == ["all_templates"] {
+        ids = vec![TEMPLATE, "signal_diagnostics", "execution_readiness"];
+    }
+    let mut stages = Vec::new();
+    for id in &ids {
+        let selected: &[Stage] = match *id {
+            "signal_diagnostics" => &[
+                LOAD, SIGNALS, ("signal_spacing_audit", &["signals", "runtime_spacing"]),
+                ("multi_timeframe_alignment", &["signals", "market_regime"]), SWEEP,
+            ],
+            "execution_readiness" => &[LOAD, SIGNALS, EXITS, EXECUTION],
+            _ => &[LOAD, SIGNALS, RISK, EXITS, EXECUTION],
+        };
+        for stage in selected {
+            if !stages.contains(stage) {
+                stages.push(*stage);
+            }
+        }
+    }
+    stages.push(CONSOLIDATED);
+    (ids, stages)
+}
 
 fn window_days(input: &ReportInput) -> f64 {
     ((input.spec.end - input.spec.start) as f64 / 86400.0).max(1.0 / 86400.0)
@@ -185,16 +210,66 @@ fn decimal(value: &Value) -> String {
     value.to_string()
 }
 
+fn objective_description(objective: &str) -> &'static str {
+    match objective {
+        "increase_trade_count" => "increase executable trade activity while preserving risk and closed-trade diagnostics",
+        "decrease_trade_count" => "reduce excessive executable trade activity without collapsing the replay sample",
+        "optimize_ee_rules" => "optimize Exit Engine rule behavior and holding-time outcomes",
+        "optimize_risk_rules" => "optimize Risk Policy gates and pass/block diagnostics",
+        _ => DESCRIPTION,
+    }
+}
+
+fn suggested_number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|number| number.is_finite())
+}
+
+fn suggest_risk_patch(
+    original: &Value, kind: &str, fields: &[&str], transform: impl Fn(f64) -> Value,
+) -> Option<Value> {
+    let mut patched = original.clone();
+    let overlay = patched["schemaVersion"] == "strategy-risk-overlay.v3";
+    let mut rules = patched.get_mut("rules")?;
+    if !overlay {
+        rules = rules.get_mut("preEntry")?;
+    }
+    for rule in rules.as_array_mut()? {
+        let matches = if overlay { rule["ruleType"] == kind && rule["phase"] == "pre_trade" } else { rule["type"] == kind };
+        if matches && let Some((field, value)) = fields.iter().find_map(|field| {
+            suggested_number(&rule["params"][*field]).map(|value| (*field, value))
+        }) {
+            rule["params"][field] = transform(value);
+            return Some(patched);
+        }
+    }
+    None
+}
+
 fn suggested_next_sweep(input: &ReportInput, objective: &str) -> Value {
     let mut candidates = Vec::new();
     if matches!(input.replay, ReportReplay::SingleClock(_)) && objective != super::prop::OBJECTIVE {
-        let mut risk = input.spec.workflow["runtimeSpecs"]["riskSpec"].clone();
-        if let Some(rule) = risk["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
-            rule["ruleType"] == "daily_trade_limit" && rule["enabled"] != false
-                && rule["params"]["maxTradesPerDay"].as_i64().is_some_and(|limit| limit > 0)
-        })) {
-            let limit = rule["params"]["maxTradesPerDay"].as_i64().expect("validated daily limit");
-            rule["params"]["maxTradesPerDay"] = json!((limit - 1).max(1));
+        let risk = &input.spec.workflow["runtimeSpecs"]["riskSpec"];
+        let increasing = objective == "increase_trade_count";
+        if matches!(objective, "balanced_activity" | "increase_trade_count" | "decrease_trade_count" | "optimize_risk_rules")
+            && let Some(risk) = suggest_risk_patch(risk, "entry_location_gate",
+                &["maxDistancePoints", "max_distance_points", "maxDistanceFromReference"],
+                |value| json!(if increasing { value * 1.2 } else { (value * 0.8).max(0.0) }))
+        {
+            candidates.push(json!({
+                "id":if increasing {"suggested_system_risk_looser_entry_location"} else {"suggested_system_risk_tighter_entry_location"},
+                "description":if increasing {
+                    "System-generated: widen entry-location distance by 20% to test whether Risk gating is suppressing valid entries."
+                } else {
+                    "System-generated: tighten entry-location distance by 20% to test whether late entries should be blocked earlier."
+                },
+                "runtimeSpecOverrides":{"riskSpec":risk},
+            }));
+        }
+        if matches!(objective, "balanced_activity" | "decrease_trade_count" | "optimize_risk_rules")
+            && risk["schemaVersion"] == "strategy-risk-overlay.v3"
+            && let Some(risk) = suggest_risk_patch(risk, "daily_trade_limit", &["maxTradesPerDay", "max_trades_per_day"],
+                |value| json!((value as i64).saturating_sub(1).max(1)))
+        {
             candidates.push(json!({
                 "id":"suggested_system_risk_lower_daily_trade_limit",
                 "description":"System-generated: lower the Risk daily trade limit by one to measure sensitivity to trade-frequency control.",
@@ -202,16 +277,19 @@ fn suggested_next_sweep(input: &ReportInput, objective: &str) -> Value {
             }));
         }
         let mut exit = input.spec.workflow["runtimeSpecs"]["eeSpec"].clone();
-        if let Some(rule) = exit["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
+        if matches!(objective, "balanced_activity" | "increase_trade_count" | "decrease_trade_count" | "optimize_ee_rules")
+            && let Some(rule) = exit["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|rule| {
             matches!(rule["semantic"].as_str(), Some("hard_stop.atr_multiple" | "hard_stop.fixed_points" | "hard_stop.percent"))
                 && rule["enabled"] != false
-                && rule["triggerParams"]["value"].as_f64().is_some_and(|value| value > 0.0)
+                && suggested_number(&rule["triggerParams"]["value"]).is_some_and(|value| value > 0.0)
         })) {
-            let value = rule["triggerParams"]["value"].as_f64().expect("validated ATR stop");
-            rule["triggerParams"]["value"] = json!(value * 0.8);
+            let value = suggested_number(&rule["triggerParams"]["value"]).expect("validated stop");
+            rule["triggerParams"]["value"] = json!(value * if increasing { 1.2 } else { 0.8 });
             candidates.push(json!({
-                "id":"suggested_system_ee_tighter_hard_stop",
-                "description":"System-generated: tighten the EE hard-stop distance by 20% to test downside-control sensitivity.",
+                "id":if increasing {"suggested_system_ee_wider_hard_stop"} else {"suggested_system_ee_tighter_hard_stop"},
+                "description":if increasing {
+                    "System-generated: widen the EE hard-stop distance by 20% to test whether exits are cutting trade activity too early."
+                } else {"System-generated: tighten the EE hard-stop distance by 20% to test downside-control sensitivity."},
                 "runtimeSpecOverrides":{"eeSpec":exit},
             }));
         }
@@ -220,7 +298,14 @@ fn suggested_next_sweep(input: &ReportInput, objective: &str) -> Value {
             candidate["rationale"] = json!("RuntimeSpec sensitivity candidate retained as execution/risk context, not as the primary signal-quality fix.");
         }
     }
-    json!({"available":!candidates.is_empty(),"selectionPolicy":"comparable_sample_first","source":"simulation_runner","candidates":candidates})
+    let selection = match objective {
+        "increase_trade_count" => "increase_trade_count_first",
+        "decrease_trade_count" => "decrease_trade_count_first",
+        "optimize_ee_rules" => "exit_engine_quality_first",
+        "optimize_risk_rules" => "risk_policy_quality_first",
+        _ => "comparable_sample_first",
+    };
+    json!({"available":!candidates.is_empty(),"selectionPolicy":selection,"source":"simulation_runner","candidates":candidates})
 }
 
 pub(in crate::recorded) fn runtime_baseline(report: &Value) -> Value {
@@ -382,7 +467,21 @@ pub(super) fn build(
     };
     let mut signal = signals(sources, days, non_entry);
     let objective = request["optimizationObjective"].as_str().unwrap_or(OBJECTIVE);
+    let description = objective_description(objective);
     signal["optimizationObjective"] = json!(objective);
+    signal["primaryObjective"] = json!(description);
+    let sweep = &request["template"]["parameterSweep"];
+    let target = ["targetSignalsPerDay", "target_signals_per_day"].iter()
+        .find_map(|field| suggested_number(&sweep[*field])).filter(|target| *target > 0.0);
+    if let Some(target) = target {
+        let count = signal["signalCount"].as_u64().expect("observed signal count") as f64;
+        let average = count * YEAR / days.max(1.0) / TRADING_YEAR;
+        signal["targetSignalsPerDay"] = json!(target);
+        signal["targetSignalsSource"] = json!("request.template.parameterSweep.targetSignalsPerDay");
+        signal["signalTargetDeviationRatio"] = json!(round((average - target).abs() / target, 4));
+        signal["excessSignalRatio"] = json!(round((average / target - 1.0).max(0.0), 4));
+        signal["signalShortfallRatio"] = json!(round((1.0 - average / target).max(0.0), 4));
+    }
     let risk = risk(&audit);
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
     let order = orders(
@@ -445,7 +544,26 @@ pub(super) fn build(
     let slippage = order["avgExpectedSlippage"]
         .as_f64()
         .expect("slippage pressure");
-    let pressure = flip + (slippage / 10.0).min(1.0);
+    let slippage_pressure = (slippage / 10.0).min(1.0);
+    let mut components = Vec::new();
+    let mut pressure = 0.0;
+    if let Some(target) = target {
+        let average = signal["avgSignalsPerDay"].as_f64().expect("observed average frequency");
+        let target_pressure = (average - target).abs() / target;
+        pressure += target_pressure;
+        components.push(json!({
+            "key":"signal_target_deviation_pressure","value":round(target_pressure,4),
+            "reason":format!("avgSignalsPerDay {} versus target {}", json!(round(average,4)), json!(round(target,4))),
+        }));
+    }
+    pressure += flip;
+    pressure += slippage_pressure;
+    components.extend([
+        json!({"key":"direction_alternation_pressure","value":round(flip,4),
+            "reason":"direction alternation is counted only for raw signal sequences"}),
+        json!({"key":"execution_slippage_pressure","value":round(slippage_pressure,4),
+            "reason":format!("avgExpectedSlippage {} divided by 10.0",json!(round(slippage,4)))}),
+    ]);
     let no_signals = signal["signalCount"] == 0;
     let diagnostic_verdict = if pressure >= 1.0 {
         "not_ready"
@@ -460,9 +578,7 @@ pub(super) fn build(
         confidence = confidence.min(0.58);
     }
     let confidence_model = json!({"meaning":"confidence_in_verdict_not_deployment_probability","formula":"clamp(0.86 - readinessPressure * 0.16, 0.45, 0.92)",
-        "readinessPressure":round(pressure,4),"rawConfidence":round(raw_confidence,4),"finalConfidence":confidence,"components":[
-            {"key":"direction_alternation_pressure","value":round(flip,4),"reason":"direction alternation is counted only for raw signal sequences"},
-            {"key":"execution_slippage_pressure","value":round((slippage/10.0).min(1.0),4),"reason":format!("avgExpectedSlippage {} divided by 10.0",json!(round(slippage,4)))}]});
+        "readinessPressure":round(pressure,4),"rawConfidence":round(raw_confidence,4),"finalConfidence":confidence,"components":components});
     let (prop_evaluation, prop_monte_carlo, prop_optimization) =
         super::prop::simulation(trades, request, input.spec.initial_cash);
     let evaluation_verdict = match prop_evaluation["status"].as_str() {
@@ -496,7 +612,12 @@ pub(super) fn build(
     if summary_verdict != recommendation_verdict {
         (summary, _) = conclusions(&signal, &order, &trade, summary_verdict, &risk["coverage"], false, &acceptance);
     }
-    let staged:Vec<_>=STAGES.iter().map(|(stage,scope)|json!({"stageId":stage,"status":"completed","templateIds":[TEMPLATE],"scope":scope})).collect();
+    let (template_ids, stages) = analysis_templates(request);
+    let template_id = if template_ids.len() > 1 { "all_templates" } else { template_ids[0] };
+    let staged: Vec<_> = stages.iter().map(|(stage, scope)| json!({
+        "stageId":stage,"status":if *stage == SWEEP.0 {"not_configured"} else {"completed"},
+        "templateIds":template_ids,"scope":scope,
+    })).collect();
     let (annual, unavailable_reason) = match data.days.last().and_then(|row| row["equity"].as_f64()) {
         Some(0.0) => (Some(-1.0), None),
         Some(equity) if equity > 0.0 => annualized_growth(input.spec.initial_cash, equity, data.days.len()),
@@ -523,8 +644,8 @@ pub(super) fn build(
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
     let mut report = json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
         "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
-        "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
-          "optimizationObjective":objective,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
+        "template":{"templateId":template_id,"templateIds":template_ids,"stages":stages.iter().map(|(stage,_)|stage).collect::<Vec<_>>(),"executionModel":"single_run_consolidated_experiments",
+          "optimizationObjective":objective,"primaryObjective":description,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
           "taskTemplateHash":request["taskTemplateHash"],"feeProfileId":execution["feeProfileId"]},"verdict":verdict,"confidenceScore":confidence,"displayMetrics":display,"stageSummaries":staged,
         "signalDiagnostics":{"status":"completed","summary":summary,"metrics":signal,
           "baseline":{"experimentId":"baseline","label":if input.spec.request.is_some() {"Current configuration baseline"} else {"Baseline"},"kind":"baseline","signalMetrics":signal,"riskMetrics":risk,"orderMetrics":order,"tradeMetrics":trade,"warnings":[]},

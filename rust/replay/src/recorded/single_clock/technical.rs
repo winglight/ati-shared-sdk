@@ -352,7 +352,7 @@ impl RollingStatistic {
     }
 }
 
-fn precise_sum(values: impl Iterator<Item = f64>, partials: &mut Vec<f64>) -> f64 {
+pub(super) fn precise_sum(values: impl Iterator<Item = f64>, partials: &mut Vec<f64>) -> f64 {
     partials.clear();
     for mut value in values {
         let mut index = 0;

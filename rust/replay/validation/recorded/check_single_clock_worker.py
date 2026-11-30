@@ -438,10 +438,17 @@ async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources
                 if process.returncode:
                     raise RuntimeError(f"{kind} {implementation} exited {process.returncode}: {stderr.decode(errors='replace')}")
                 report_name = "studio-report.json" if direct else f"{kind}-{implementation}.json"
-                reports[implementation] = from_json((target / report_name).read_bytes(), allow_inf_nan=False)
+                body = (target / report_name).read_bytes()
+                received = perf_counter()
+                reports[implementation] = from_json(body, allow_inf_nan=False, cache_strings="keys")
                 read = perf_counter()
                 timings[implementation] = read - started
-                phases[implementation] = {"startupThroughExitSeconds": exited - started, "reportReadbackSeconds": read - exited}
+                phases[implementation] = {
+                    "startupThroughExitSeconds": exited - started,
+                    "reportReadbackSeconds": read - exited,
+                    "reportReadSeconds": received - exited,
+                    "reportDecodeSeconds": read - received,
+                }
                 receipts[implementation] = ({"nativeRedis": True, "preparedSources": native[1]} if direct else
                                             json.loads((target / "worker-receipt.json").read_bytes()))
                 if directory is not None:
@@ -564,6 +571,12 @@ async def verify(args):
                 }
             if kind == "simulation":
                 packet["request"]["execution"]["commissionMultiplier"] = args.commission_multiplier
+                if args.analysis_template:
+                    packet["request"]["template"]["templateIds"] = args.analysis_template
+                if args.optimization_objective:
+                    packet["request"]["optimizationObjective"] = args.optimization_objective
+                if args.signal_target is not None:
+                    packet["request"]["template"]["parameterSweep"]["targetSignalsPerDay"] = args.signal_target
                 if args.simulation_stress:
                     packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 100}
                 if args.simulation_workflow_exits:
@@ -739,6 +752,9 @@ def main():
     parser.add_argument("--observed-study", action="store_true", help="Bind an observed-bar Study policy to isolated prepared data")
     parser.add_argument("--exit-configuration", type=Path, help="Use a frozen task exit engine configuration")
     parser.add_argument("--task-template", help="Materialize an existing Studio run template")
+    parser.add_argument("--analysis-template", action="append", help="Select an existing historical simulation analysis template")
+    parser.add_argument("--optimization-objective", help="Preserve the selected objective in the simulation report")
+    parser.add_argument("--signal-target", type=float, help="Use the existing target signal frequency")
     parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")

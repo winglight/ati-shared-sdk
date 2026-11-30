@@ -834,8 +834,7 @@ async def run_prepared_portfolio(
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)
-        payload = await asyncio.to_thread(output.read_bytes)
-        report = json.loads(payload)
+        report = await asyncio.to_thread(_decode_portfolio_report, output)
         if report["schema"] != "ati-prepared-shared-account-report.v1" or report["symbols"] != [symbol for symbol, _ in traded]:
             raise ValueError("RUST_PORTFOLIO_REPORT_IDENTITY_MISMATCH")
         return report
@@ -881,6 +880,16 @@ def _failure(stderr: bytes) -> ValueError:
     return ValueError(detail or "RUST_STUDIO_PROCESS_FAILED")
 
 
+def _decode_portfolio_report(output: Path) -> dict[str, Any]:
+    payload = output.read_bytes()
+    try:
+        from pydantic_core import from_json
+    except ImportError:
+        # Keep the existing SDK installation compatible with older Pydantic.
+        return json.loads(payload)
+    return from_json(payload, allow_inf_nan=False, cache_strings="keys")
+
+
 def _read_report(
     output: Path, run_id: str, decoder: Callable[[bytes], _Report] | None = None,
 ) -> dict[str, Any] | _Report:
@@ -888,7 +897,7 @@ def _read_report(
     if decoder is None:
         from pydantic_core import from_json
 
-        report = from_json(payload, allow_inf_nan=False)
+        report = from_json(payload, allow_inf_nan=False, cache_strings="keys")
         report_run_id = report.get("runId") if isinstance(report, dict) else None
     else:
         report = decoder(payload)

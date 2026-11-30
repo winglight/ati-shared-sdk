@@ -8,15 +8,18 @@ pub(in crate::recorded) mod daily_clock;
 mod decision;
 pub(super) mod entry_budget;
 mod entry_risk;
+mod feature_decimal;
 mod feedback;
 pub(super) mod lifecycle;
 mod machine;
 pub(super) mod market_close;
+mod multi_asset;
 mod next_open;
 pub(super) mod report;
 mod research_session;
 mod routing;
 mod row_merge;
+mod rolling_statistics;
 pub(super) mod session;
 mod sizing;
 pub(super) mod source_pine;
@@ -25,6 +28,7 @@ mod source_certified;
 mod source_score;
 pub(super) mod stock_fee;
 mod technical;
+mod volume_profile;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -63,6 +67,8 @@ enum ScalarValue {
     Text(String),
     TextList(Vec<String>),
     TextMap(BTreeMap<String, String>),
+    #[serde(skip_deserializing)]
+    Json(Value),
 }
 
 impl ScalarValue {
@@ -75,6 +81,7 @@ impl ScalarValue {
             Self::Text(value) => Scalar::Text(value),
             Self::TextList(values) => Scalar::TextList(values),
             Self::TextMap(values) => Scalar::TextMap(values),
+            Self::Json(_) => Scalar::Null,
         }
     }
 }
@@ -621,7 +628,7 @@ impl Features {
             ScalarValue::Text(clock.timeframe.into()),
             ScalarValue::Text(clock.timestamp.clone()),
             ScalarValue::Text(clock.local_time.clone()),
-            ScalarValue::Number(index as f64),
+            ScalarValue::Integer(index as i64),
             ScalarValue::Number(bar.open),
             ScalarValue::Number(bar.high),
             ScalarValue::Number(bar.low),
@@ -854,6 +861,10 @@ enum FeatureStep<'a> {
     Feedback(feedback::MergeProjection),
     AsOf(asof::Join<'a>),
     RowMerge(row_merge::Merge),
+    MultiAssetAlign(multi_asset::Alignment<'a>),
+    SyntheticSpread(multi_asset::Spread),
+    RollingStatistics(rolling_statistics::RollingStatistics),
+    VolumeProfile(volume_profile::Profile<'a>),
     Transform { features: Features, warmup: bool },
 }
 
@@ -862,6 +873,10 @@ enum FeatureStage<'a> {
     Feedback(feedback::Merge),
     AsOf(asof::Definition<'a>),
     RowMerge(row_merge::Plan<'a>),
+    MultiAssetAlign(multi_asset::Definition<'a>),
+    SyntheticSpread(&'a Value),
+    RollingStatistics(&'a Value),
+    VolumeProfile(volume_profile::Profile<'a>),
     Transform(&'a str, &'a Value),
 }
 
@@ -946,6 +961,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut stage_nodes = BTreeSet::new();
     let mut extra_edges = 0;
     let mut merge_nodes = BTreeSet::new();
+    let mut market_source = None;
     loop {
         match graph.node_type(upstream) {
             "feature.state_machine" => {
@@ -986,11 +1002,41 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 stages.push(FeatureStage::Transform(upstream, config(upstream, "feature.computation_transform")?));
                 upstream = input(upstream, "features", "$")?;
             }
+            "feature.rolling_statistics" => {
+                stage_nodes.insert(upstream);
+                stages.push(FeatureStage::RollingStatistics(config(upstream, "feature.rolling_statistics")?));
+                upstream = input(upstream, "features", "$")?;
+            }
+            "feature.multi_asset_align" => {
+                config(upstream, "feature.multi_asset_align")?;
+                stage_nodes.insert(upstream);
+                let (primary, definition, branches) = multi_asset::Definition::compile(&graph, upstream)?;
+                extra_edges += graph.incoming(upstream).len() - 1;
+                merge_nodes.extend(branches);
+                stages.push(FeatureStage::MultiAssetAlign(definition));
+                upstream = primary;
+            }
+            "feature.synthetic_spread" => {
+                stage_nodes.insert(upstream);
+                stages.push(FeatureStage::SyntheticSpread(config(upstream, "feature.synthetic_spread")?));
+                upstream = input(upstream, "aligned", "$")?;
+            }
+            "feature.volume_profile" => {
+                config(upstream, "feature.volume_profile")?;
+                stage_nodes.insert(upstream);
+                let (primary, detail, profile) = volume_profile::Profile::compile(&graph, upstream)?;
+                market_source = Some(primary);
+                if let Some(detail) = detail {
+                    merge_nodes.insert(detail);
+                    extra_edges += 1;
+                }
+                stages.push(FeatureStage::VolumeProfile(profile));
+                break;
+            }
             _ => break,
         }
     }
-    let feature_config = config(upstream, "feature.indicator_pack")?;
-    let source_node = input(upstream, "bars", "$.data.bars")?;
+    let source_node = if let Some(source) = market_source { source } else { input(upstream, "bars", "$.data.bars")? };
     let source_config = config(source_node, "source.market_bars")?;
     let (symbol, timeframe) = asof::source_identity(source_config)?;
     let width = timeframe_width(timeframe).expect("validated native market resolution");
@@ -1047,7 +1093,11 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
 
-    let features = Features::compile(feature_config, width)?.for_node(upstream);
+    let feature_config = market_source.is_none().then(|| config(upstream, "feature.indicator_pack")).transpose()?;
+    let features = match feature_config {
+        Some(config) => Features::compile(config, width)?.for_node(upstream),
+        None => Features::compile(&json!({"version":"indicator_pack.v2"}), width)?,
+    };
     let mut names = features.names.clone();
     let mut steps = Vec::with_capacity(stages.len());
     let mut warmup = true;
@@ -1083,6 +1133,19 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 names = merged;
                 FeatureStep::RowMerge(projection)
             }
+            FeatureStage::RollingStatistics(config) => {
+                FeatureStep::RollingStatistics(rolling_statistics::RollingStatistics::compile(config, &mut names)?)
+            }
+            FeatureStage::MultiAssetAlign(definition) => {
+                FeatureStep::MultiAssetAlign(definition.bind(&mut names)?)
+            }
+            FeatureStage::SyntheticSpread(config) => {
+                FeatureStep::SyntheticSpread(multi_asset::Spread::compile(config, &mut names)?)
+            }
+            FeatureStage::VolumeProfile(profile) => {
+                names.extend(profile.columns().map(str::to_owned));
+                FeatureStep::VolumeProfile(profile)
+            }
             FeatureStage::Transform(id, config) => {
                 warmup &= !matches!(steps.last(), Some(FeatureStep::Feedback(_)));
                 let transform = Features::compile_computations(config, width, names, true)?.for_node(id);
@@ -1092,7 +1155,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         });
     }
     let causal_source = source_config["requireCausalSourceClocks"] == true;
-    let causal_availability = causal_source && feature_config["preserveSourceAvailability"] == true;
+    let causal_availability = causal_source && feature_config.is_some_and(|config| config["preserveSourceAvailability"] == true);
     let mut variables = request["parameters"]["workflowVariables"].as_object().cloned().unwrap_or_default();
     variables.extend(serde_json::Map::from_iter([
         ("runtimeMode".to_owned(), json!("backtest")),
@@ -1193,6 +1256,7 @@ fn execute(
         return Err(invalid("stateful replay requires a native historical execution owner"));
     }
     let mut scored = 0;
+    let mut decision_rows = 0;
     let mut history = VecDeque::new();
     let history_capacity = program.history_capacity();
     for (index, bar) in bars.into_iter().enumerate() {
@@ -1202,10 +1266,10 @@ fn execute(
         let opened = ledger.as_mut().map(|ledger| ledger.open_bar(bar)).transpose()?;
         let position = (!warmup && program.stateful).then(|| ledger.as_ref().map(lifecycle::Ledger::position_snapshot)).flatten();
         let (row, transitions) = program.features_at(bar, &clock, index, snapshot.as_ref(), position, true)?;
-        let signals = if program.stateful && warmup {
+        let signals = if row.is_empty() || program.stateful && warmup {
             Vec::new()
         } else {
-            let signal_index = program.signal_index(index, scored);
+            let signal_index = program.signal_index(decision_rows, scored);
             if let Some(route) = &mut program.router {
                 route.select(&row,&clock,bar,ledger.as_ref().and_then(lifecycle::Ledger::route_position),position)?;
             }
@@ -1239,6 +1303,7 @@ fn execute(
             }
         }
         json_line(&mut writer, receipt)?;
+        decision_rows += usize::from(!row.is_empty());
         program.retain_decision_row(&mut history, history_capacity, bar, row, warmup);
         scored += usize::from(!warmup);
     }
@@ -1255,6 +1320,7 @@ impl<'workflow> Program<'workflow> {
 
     fn signals<'a>(&'a self, row: &'a [ScalarValue], clock: &'a Clock<'_>, close: f64, index: usize,
         history: &VecDeque<(Bar, Vec<ScalarValue>)>) -> Vec<decision::Signal<'a>> {
+        if row.is_empty() { return Vec::new(); }
         if let Some(router) = &self.router { router.signals(row,clock,close) }
         else { self.rules.as_ref().expect("direct decision rules").signals(row,clock,close,index,history) }
     }
@@ -1271,14 +1337,21 @@ impl<'workflow> Program<'workflow> {
     }
 
     pub(super) fn context_sources(&self) -> BTreeSet<asof::Source<'workflow>> {
-        self.steps.iter().filter_map(|step| match step {
-            FeatureStep::AsOf(join) => Some(join.sources()),
-            _ => None,
-        }).flatten().collect()
+        let mut sources = BTreeSet::new();
+        for step in &self.steps {
+            match step {
+                FeatureStep::AsOf(join) => sources.extend(join.sources()),
+                FeatureStep::MultiAssetAlign(join) => sources.extend(join.sources()),
+                FeatureStep::VolumeProfile(profile) => sources.extend(profile.source()),
+                _ => {}
+            }
+        }
+        sources
     }
 
     pub(super) fn requires_context(&self) -> bool {
-        self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_)))
+        self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_) | FeatureStep::MultiAssetAlign(_))
+            || matches!(step, FeatureStep::VolumeProfile(profile) if profile.source().is_some()))
     }
 
     pub(super) fn bind_cash(&mut self, plan: &report::Plan) -> Result<()> {
@@ -1291,6 +1364,7 @@ impl<'workflow> Program<'workflow> {
             match step {
                 FeatureStep::Transform {features,..} => features.bind_cash(calendar)?,
                 FeatureStep::AsOf(join) => join.bind_cash(calendar)?,
+                FeatureStep::MultiAssetAlign(join) => join.bind_cash(calendar)?,
                 FeatureStep::RowMerge(merge) => merge.bind_cash(calendar)?,
                 _=>{}
             }
@@ -1300,8 +1374,11 @@ impl<'workflow> Program<'workflow> {
 
     pub(super) fn bind_context(&mut self, source: asof::Source<'_>, rows: &Arc<[Bar]>) {
         for step in &mut self.steps {
-            if let FeatureStep::AsOf(join) = step {
-                join.bind_source(source, rows);
+            match step {
+                FeatureStep::AsOf(join) => join.bind_source(source, rows),
+                FeatureStep::MultiAssetAlign(join) => join.bind_source(source, rows),
+                FeatureStep::VolumeProfile(profile) => profile.bind_source(source, rows),
+                _ => {}
             }
         }
     }
@@ -1357,6 +1434,16 @@ impl<'workflow> Program<'workflow> {
                 FeatureStep::RowMerge(merge) => {
                     row = merge.step(row,bar,clock,index)?;
                 }
+                FeatureStep::RollingStatistics(statistics) => {
+                    statistics.step(&mut row)?;
+                }
+                FeatureStep::MultiAssetAlign(join) => {
+                    if !join.step(&mut row, bar, clock)? { return Ok((Vec::new(), transitions)); }
+                }
+                FeatureStep::SyntheticSpread(spread) => {
+                    if !spread.step(&mut row)? { return Ok((Vec::new(), transitions)); }
+                }
+                FeatureStep::VolumeProfile(profile) => profile.step(&mut row, bar, clock)?,
                 FeatureStep::Transform { features, warmup } => {
                     if self.stateful && position.is_none() && !*warmup {
                         break;
@@ -1386,14 +1473,16 @@ impl<'workflow> Program<'workflow> {
         }
         let mut history = VecDeque::new();
         let history_capacity = self.history_capacity();
+        let mut decision_rows = 0;
         for (index, &bar) in bars.iter().enumerate() {
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
             let (row, _) = self.features_at(bar, &clock, index, None, None, false)?;
             if bar.start >= start {
-                for (occurrence, signal) in self.signals(&row, &clock, bar.close, index, &history).iter().enumerate() {
+                for (occurrence, signal) in self.signals(&row, &clock, bar.close, decision_rows, &history).iter().enumerate() {
                     emit(bar, occurrence, signal.action, signal.entry_price)?;
                 }
             }
+            decision_rows += usize::from(!row.is_empty());
             self.retain_decision_row(&mut history, history_capacity, bar, row, bar.start < start);
         }
         Ok(())
@@ -1451,7 +1540,9 @@ impl<'workflow> Program<'workflow> {
             for (kernel, seed) in kernels.into_iter().zip(&seeds) { kernel.bind_seed(seed); }
         }
         let mut bars = buffered.into_iter().map(Ok).chain(source).enumerate().peekable();
+        let preserve_source_ordinal = matches!(plan.mode(), SignalTraceTask::Simulation { .. });
         let mut scored = 0;
+        let mut decision_rows = 0;
         let mut history = VecDeque::new();
         let history_capacity = self.history_capacity();
         let empty_history = VecDeque::new();
@@ -1470,16 +1561,17 @@ impl<'workflow> Program<'workflow> {
             let mut open = ledger.open_source_bar(bar, daily)?;
             let position = (bar.start >= score_start && self.stateful).then(|| ledger.position_snapshot());
             let (row, _) = self.features_at(bar, &clock, index, snapshot.as_ref(), position, false)?;
+            let signal_index = self.signal_index(if preserve_source_ordinal { index } else { decision_rows }, scored);
+            decision_rows += usize::from(!row.is_empty());
             if bar.start < score_start {
                 self.retain_decision_row(&mut history, history_capacity, bar, row, true);
                 continue;
             }
-            let signal_index = self.signal_index(index, scored);
-            if let Some(router) = &mut self.router {
+            if let Some(router) = &mut self.router && !row.is_empty() {
                 router.select(&row,&clock,bar,ledger.route_position(),position)?;
             }
             let mut signals = self.signals(&row, &clock, bar.close, signal_index, &history);
-            if self.flat_gate() && ledger.gate_blocked() {
+            if !row.is_empty() && self.flat_gate() && ledger.gate_blocked() {
                 // The stateful DSL evaluates the previous carry row together
                 // with the current row. The gate records both pre-admission
                 // candidates using their local frame indices and ISO labels.
@@ -1508,6 +1600,7 @@ impl<'workflow> Program<'workflow> {
             match step {
                 FeatureStep::Transform { features, .. } => features.emit_computations(&mut capture)?,
                 FeatureStep::AsOf(join) => join.emit_computations(&mut capture)?,
+                FeatureStep::MultiAssetAlign(join) => join.emit_computations(&mut capture)?,
                 FeatureStep::RowMerge(merge) => merge.emit_computations(&mut capture)?,
                 _ => {}
             }

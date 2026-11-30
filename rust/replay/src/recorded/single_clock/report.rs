@@ -395,16 +395,23 @@ impl Plan {
             return Err(invalid("unsupported single-clock Studio request"));
         }
         if simulation {
+            if ["mlDecisionOverlay", "mlSignalScoreOverlay", "mlTargetPositionOverlay"]
+                .iter().any(|field| !request[*field].is_null())
+            {
+                return Err(invalid("RUST_STUDIO_SIMULATION_ML_OVERLAY_UNSUPPORTED"));
+            }
             if (!prepared && plan.input_start.is_none()) || plan.chart.is_some()
                 || plan.backtest_metadata.is_some()
                 || plan.risk_spec.as_ref().is_none_or(|spec| !valid_risk_version(spec))
-                || request["template"]["templateId"] != "deployment_readiness"
-                || request["template"]["templateIds"] != json!(["deployment_readiness"])
-                || request["template"]["stages"] != json!([])
-                || !request["template"]["profileId"].is_null()
+                || request["template"]["templateIds"].as_array().is_none_or(|ids| {
+                    ids.is_empty() || ids.iter().any(|id| !id.as_str().is_some_and(|id| !id.trim().is_empty()))
+                })
                 || request["template"]["parameterSweep"]["enabled"] == true
+                || request["template"]["parameterSweep"]["candidates"].as_array().is_some_and(|candidates| !candidates.is_empty())
                 || request["candidateLedgerCapture"]["enabled"] == true
-                || request["optimizationObjective"] != "balanced_activity"
+                || !matches!(request["optimizationObjective"].as_str(),
+                    Some("balanced_activity" | "increase_trade_count" | "decrease_trade_count"
+                        | "optimize_ee_rules" | "optimize_risk_rules" | "optimize_order_rules"))
                     && !(prop_template && request["optimizationObjective"] == prop::OBJECTIVE)
                 || (account_rules.is_some() || !request["accountRiskSpec"].is_null())
                     && plan.account_configuration.as_ref().is_none_or(|configuration| {

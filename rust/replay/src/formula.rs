@@ -35,6 +35,19 @@ impl Scalar<'_> {
             _ => None,
         }
     }
+
+    fn numeric_expression(self) -> Option<f64> {
+        if let Self::Text(value) = self {
+            let value = value.trim();
+            // Market-clock values are commonly compared as text.
+            if value.contains(':') || value.as_bytes().get(4) == Some(&b'-') && value.as_bytes().get(7) == Some(&b'-') {
+                return None;
+            }
+            value.parse::<f64>().ok().filter(|number| number.is_finite())
+        } else {
+            self.number()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +83,11 @@ impl Compare {
             });
         }
         let ordering = match (left, right) {
-            (Scalar::Text(left), Scalar::Text(right)) => Some(left.cmp(right)),
+            (Scalar::Text(a), Scalar::Text(b)) => left.numeric_expression().zip(right.numeric_expression())
+                .map_or_else(|| Some(a.cmp(b)), |(a, b)| a.partial_cmp(&b)),
+            (Scalar::Text(_), Scalar::Number(_)) | (Scalar::Number(_), Scalar::Text(_)) =>
+                left.numeric_expression().zip(right.numeric_expression())
+                    .and_then(|(left, right)| left.partial_cmp(&right)),
             (Scalar::TextList(left), Scalar::TextList(right)) => Some(left.cmp(right)),
             (left, right) => left.number().zip(right.number())
                 .and_then(|(left, right)| left.partial_cmp(&right)),
@@ -128,7 +145,7 @@ impl ScalarFunction {
             return Ok(Scalar::Number(arguments.iter().filter(|argument| argument.truth()).count() as f64));
         }
         let numbers = arguments.iter().map(|argument| {
-            argument.number().ok_or_else(|| invalid("historical formula function requires numeric inputs"))
+            argument.numeric_expression().ok_or_else(|| invalid("historical formula function requires numeric inputs"))
         }).collect::<Result<Vec<_>>>()?;
         let first = numbers[0];
         Ok(Scalar::Number(match self {
@@ -315,7 +332,7 @@ impl Expression {
             },
             Self::Window { function, input, length } => function.evaluate(lookup, *input, age, *length),
             Self::Not(operand) => Scalar::Bool(!operand.evaluate(lookup, age)?.truth()),
-            Self::Minus(operand) => operand.evaluate(lookup, age)?.number()
+            Self::Minus(operand) => operand.evaluate(lookup, age)?.numeric_expression()
                 .map_or(Scalar::Null, |value| Scalar::Number(-value)),
             Self::BooleanPair { left, right, conjunction } => {
                 let left = left.evaluate(lookup, age)?.truth();
@@ -324,7 +341,12 @@ impl Expression {
             Self::Arithmetic { left, right, operator } => {
                 let left = left.evaluate(lookup, age)?;
                 let right = right.evaluate(lookup, age)?;
-                let Some((left, right)) = left.number().zip(right.number()) else {
+                let has_text = matches!(left, Scalar::Text(_)) || matches!(right, Scalar::Text(_));
+                let has_bool = matches!(left, Scalar::Bool(_)) || matches!(right, Scalar::Bool(_));
+                let numeric = if has_text && has_bool { None } else {
+                    left.numeric_expression().zip(right.numeric_expression())
+                };
+                let Some((left, right)) = numeric else {
                     return Ok(Scalar::Null);
                 };
                 Scalar::Number(match operator {
@@ -662,6 +684,19 @@ impl Parser<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_operations_accept_decimal_feature_strings() {
+        let names = &["input.mean", "input.zscore", "input.time"];
+        let formula = ScalarFormula::compile(
+            "input.mean + abs(input.zscore) == 12.5 and input.zscore < 0 and input.time == '09:35:00'",
+            names,
+        ).unwrap();
+        let row = [Scalar::Text("10"), Scalar::Text("-2.5"), Scalar::Text("09:35:00")];
+        assert_eq!(formula.evaluate(&row).unwrap(), Scalar::Bool(true));
+        let passthrough = ScalarFormula::compile("input.mean", names).unwrap();
+        assert_eq!(passthrough.evaluate(&row).unwrap(), Scalar::Text("10"));
+    }
 
     #[test]
     fn evaluates_market_clock_and_chained_comparisons() {

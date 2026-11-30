@@ -47,6 +47,8 @@ struct Plan {
     studio_backtest: Option<backtest_report::Envelope>,
     studio_simulation: Option<simulation_report::Envelope>,
     #[serde(default)]
+    compact_studio_output: bool,
+    #[serde(default)]
     context_sources: Vec<ContextSource>,
     sources: Vec<Source>,
 }
@@ -216,6 +218,7 @@ impl Plan {
             || self.studio_chart_points.is_some_and(|n| self.studio_run_id.is_none() || !(100..=50_000).contains(&n))
             || self.studio_backtest.is_some() && self.studio_chart_points.is_none()
             || self.studio_simulation.is_some() && (self.studio_run_id.is_none() || self.studio_backtest.is_some())
+            || self.compact_studio_output && self.studio_backtest.is_none() && self.studio_simulation.is_none()
             || !self.slippage_ticks.is_finite() || self.slippage_ticks < 0.0
             || !self.hard_limits.valid()
         {
@@ -794,6 +797,16 @@ impl<'a> Account<'a> {
         }
         if let Some(studio) = self.studio {
             report["studioProjection"] = studio.finish(self.plan, &self.markets, &report)?;
+        }
+        if self.plan.compact_studio_output {
+            let projection = &mut report["studioProjection"];
+            if projection.get("backtestReport").is_some() || projection.get("simulationReport").is_some() {
+                projection.as_object_mut().expect("native Studio projection").retain(|key, _| matches!(key.as_str(),
+                    "schemaVersion" | "lastPrimaryBarTime" | "backtestReport" | "simulationReport" | "simulationStress"));
+                let keep_events = self.plan.studio_simulation.as_ref().is_some_and(|envelope| envelope.inline_stress.is_some());
+                report.as_object_mut().expect("native shared report").retain(|key, _| matches!(key.as_str(),
+                    "schema" | "symbols" | "studioProjection") || keep_events && key == "events");
+            }
         }
         Ok(report)
     }
