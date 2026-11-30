@@ -144,15 +144,19 @@ impl<'a> Gates<'a> {
     }
 }
 
-fn ai_decision(action: &str, domains: usize, conflict: bool) -> Value {
-    let change_plan = matches!(action, "OPTIMIZE_AND_REBACKTEST" | "TUNE_EXECUTION_AND_RESIMULATE");
-    if conflict || domains > 1 || change_plan {
+pub(crate) fn ai_decision(action: &str, domains: usize, conflict: bool, repair_clear: bool) -> Value {
+    let change_plan = matches!(action, "OPTIMIZE_AND_REBACKTEST" | "TUNE_EXECUTION_AND_RESIMULATE"
+        | "ADJUST_RISK_AND_REBACKTEST" | "ADJUST_RISK_AND_RESIMULATE");
+    if conflict || domains > 1 || change_plan || !repair_clear {
         let mut codes = Vec::new();
         if conflict {
             codes.push("EVIDENCE_CONFLICT");
         }
         if domains > 1 {
-            codes.extend(["MULTIPLE_FAILURE_DOMAINS", "REPAIR_LEVEL_UNCLEAR"]);
+            codes.push("MULTIPLE_FAILURE_DOMAINS");
+        }
+        if !repair_clear {
+            codes.push("REPAIR_LEVEL_UNCLEAR");
         }
         if change_plan {
             codes.push("CHANGE_PLAN_REQUIRED");
@@ -162,11 +166,19 @@ fn ai_decision(action: &str, domains: usize, conflict: bool) -> Value {
             "reasonCodes":codes,"purpose":"区分问题层级，生成最小修改方案，并明确修改后应重新运行的任务。",
             "expectedOutputs":["问题归类","最小 change proposal","具体复测计划"],"blocking":false,
             "cta":{"visible":true,"label":"运行 AI 诊断","creditEstimate":null}})
-    } else {
+    } else if matches!(action, "RUN_SIMULATION" | "OBSERVE_IN_PAPER_TRADING_ENVIRONMENT" | "FIX_AND_RERUN_BACKTEST"
+        | "FIX_AND_RERUN_SIMULATION" | "RETIRE_STRATEGY" | "CREATE_EXTENDED_BACKTEST"
+        | "RERUN_SIMULATION_WITH_MORE_PATHS" | "RUN_SIMULATION_PARAMETER_SWEEP") {
         json!({"status":"NOT_NEEDED","executionStatus":"NOT_RUN","headline":"当前不需要 AI Evaluation",
             "reason":"Report 与 MC 已经给出一致且可直接执行的行动，没有需要 AI 归因的证据冲突。",
             "reasonCodes":["ACTION_CLEAR","NO_EVIDENCE_CONFLICT"],"purpose":null,"expectedOutputs":[],
             "blocking":false,"cta":{"visible":false,"label":null,"creditEstimate":null}})
+    } else {
+        json!({"status":"OPTIONAL","executionStatus":"NOT_RUN","headline":"AI Evaluation 可选",
+            "reason":"当前行动已经确定；如需自然语言解释或修改草案，可以按需运行 AI Evaluation。",
+            "reasonCodes":["ACTION_CLEAR","EXPLANATION_OPTIONAL"],"purpose":"解释证据并生成受约束的修改草案。",
+            "expectedOutputs":["原因解释","可选 change proposal"],"blocking":false,
+            "cta":{"visible":false,"label":"运行可选 AI 分析","creditEstimate":null}})
     }
 }
 
@@ -188,7 +200,7 @@ pub(in crate::simulation_stress) fn final_decision(simulation: &Value, stress: &
         "sourceConclusions":{"report":{"status":"completed","conclusion":baseline},
             "monteCarlo":{"status":"completed","conclusion":stress["verdict"],"analysisId":stress["analysisId"]},
             "aiEvaluation":{"status":"not_run","conclusion":null,"confidenceScore":null,"summary":null,"advisoryOnly":true}},
-        "aiEvaluationDecision":ai_decision(outcome.action,outcome.domains,conflict),
+        "aiEvaluationDecision":ai_decision(outcome.action,outcome.domains,conflict,outcome.domains<=1),
         "actionParameters":outcome.parameters,"changeProposal":null,"templateAssessment":null,
         "cta":{"type":outcome.cta.0,"label":outcome.cta.1,"enabled":!passed},
     })

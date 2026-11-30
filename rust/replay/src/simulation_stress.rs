@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::{Result, invalid};
 
 mod presentation;
+pub(crate) use presentation::ai_decision;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

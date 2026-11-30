@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 mod decision;
 pub(super) use decision::final_decision;
+pub(crate) use decision::ai_decision;
 
 fn fields(value: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().map(|&key| (key.into(), value[key].clone())).collect())

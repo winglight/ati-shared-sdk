@@ -46,7 +46,6 @@ def _stress_timestamp(event):
 async def run_simulation_stress(executable, analysis_id, input_set, config, *, generated_at=None):
     """Pass frozen event evidence to the native simulation analysis kernel."""
     from .monte_carlo.inputs import stable_input_hash
-    from .monte_carlo.schemas import MonteCarloReport
 
     generated_at = generated_at or datetime.now(UTC)
     risk_rows = []
@@ -66,9 +65,50 @@ async def run_simulation_stress(executable, analysis_id, input_set, config, *, g
         "signalDays": [(_stress_timestamp(row) or generated_at).date().isoformat() for row in input_set.signal_events],
         "diagnostics": input_set.simulation_report.get("signalDiagnostics"),
     }
+    return await _run_analysis(executable, "historical-studio-simulation-stress", payload)
+
+
+async def run_backtest_analysis(executable, analysis_id, input_set, config, *, backtest_report,
+                                profile, profile_snapshot=None, generated_at=None):
+    """Build a Studio analysis from the frozen completed backtest inputs."""
+    from .monte_carlo.inputs import stable_input_hash
+
+    def trade_wire(trade):
+        def utc_clock(value):
+            return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value
+
+        entry, exit_clock = utc_clock(trade.entry_time), utc_clock(trade.exit_time)
+        clock = exit_clock or entry
+        return {
+            "quantity": trade.quantity, "pnl": trade.pnl,
+            "entryTime": entry.isoformat() if entry else None,
+            "exitTime": exit_clock.isoformat() if exit_clock else None,
+            "newYorkDay": clock.astimezone(_ZONE).date().isoformat() if clock else None,
+        }
+
+    payload = {
+        "analysisId": analysis_id,
+        "source": {"type": input_set.source_type, "runId": input_set.source_run_id,
+                   "workflowId": input_set.workflow_id, "workflowVersion": input_set.workflow_version,
+                   "inputHash": stable_input_hash(input_set)},
+        "generatedAt": (generated_at or datetime.now(UTC)).isoformat(),
+        "seed": config.seed, "reportSeed": config.seed,
+        "iterationCount": config.iteration_count, "methods": config.methods,
+        "constraints": config.constraints, "stress": config.stress, "sizing": config.position_sizing,
+        "initialCash": input_set.initial_cash, "currentQuantity": input_set.current_quantity,
+        "commission": input_set.commission, "tickValue": input_set.tick_value,
+        "trades": [trade_wire(trade) for trade in input_set.trades], "dailyPnl": input_set.daily_pnl,
+        "backtestReport": backtest_report, "profile": profile, "profileSnapshot": profile_snapshot or None,
+    }
+    return await _run_analysis(executable, "historical-studio-backtest-analysis", payload)
+
+
+async def _run_analysis(executable, command, payload):
+    from .monte_carlo.schemas import MonteCarloReport
+
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=str).encode()
     process = await asyncio.create_subprocess_exec(
-        str(executable), "historical-studio-simulation-stress", stdin=asyncio.subprocess.PIPE,
+        str(executable), command, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:

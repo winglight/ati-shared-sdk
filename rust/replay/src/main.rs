@@ -1,3 +1,4 @@
+mod backtest_analysis;
 mod formula;
 mod indicators;
 mod plan;
@@ -65,6 +66,9 @@ fn run() -> Result<()> {
         }
         if command == "historical-studio-simulation-stress" {
             return simulation_stress::run(io::stdin().lock(), BufWriter::new(io::stdout().lock()));
+        }
+        if command == "historical-studio-backtest-analysis" {
+            return backtest_analysis::run(io::stdin().lock(), BufWriter::new(io::stdout().lock()));
         }
     }
     if let [command, output] = args.as_slice()

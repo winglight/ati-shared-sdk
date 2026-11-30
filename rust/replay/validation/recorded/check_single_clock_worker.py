@@ -70,7 +70,9 @@ class AnalysisJournal(ReportJournal):
         return [StudioBacktestTradeRecord.model_validate(trade) for trade in self.trades.values()]
 
 
-def observe_monte_carlo(runner, output):
+def observe_monte_carlo(runner, output, rust_bin):
+    from ati_shared_sdk.common.monte_carlo.schemas import MonteCarloAnalysisConfig, MonteCarloInputSet
+    from ati_shared_sdk.common.rust_historical import run_backtest_analysis
     from strategy_studio_service.monte_carlo_execution import compute_frozen_analysis
     from strategy_studio_service.monte_carlo_runner import StudioMonteCarloRunner
     from strategy_studio_service.monte_carlo_schemas import StudioMonteCarloAnalysisCreateRequest
@@ -88,7 +90,20 @@ def observe_monte_carlo(runner, output):
                         "fillFailureRates": [0, 0.02, 0.05], "latencySeconds": [0, 5, 30]},
             )
             frozen = await analysis.freeze_inputs(options)
-            output.update(input=frozen["inputSet"], report=compute_frozen_analysis("local-studio-parity", options, frozen))
+            if rust_bin is None:
+                report = compute_frozen_analysis("local-studio-parity", options, frozen)
+            else:
+                normalized = MonteCarloAnalysisConfig(
+                    seed=options.seed, iterationCount=options.iteration_count, methods=options.methods,
+                    constraints=options.constraints, stress=options.stress, positionSizing=options.position_sizing,
+                )
+                result = await run_backtest_analysis(
+                    rust_bin, "local-studio-parity", MonteCarloInputSet.model_validate(frozen["inputSet"]),
+                    normalized, backtest_report=frozen["backtestReport"], profile=options.profile,
+                    profile_snapshot=options.profile_snapshot,
+                )
+                report = result.model_dump(mode="json", by_alias=True)
+            output.update(input=frozen["inputSet"], report=report)
         except Exception as error:
             output["error"] = str(error)
             raise
@@ -110,7 +125,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     backtest = studio.StudioBacktestRunner(service, repository=journal, historical_market_data=market,
                                           rust_historical_worker=adapter)
     if monte_carlo is not None:
-        observe_monte_carlo(backtest, monte_carlo)
+        observe_monte_carlo(backtest, monte_carlo, args.rust_bin if adapter else None)
     start = perf_counter()
     if kind == "backtest":
         summary = studio.StudioBacktestRunSummary.model_validate(held)
@@ -503,7 +518,7 @@ async def verify(args):
                 difference = first_diff(python_analysis, rust_analysis)
                 if difference:
                     raise ValueError(f"Backtest Monte Carlo differs at {difference}")
-                proof["backtestMonteCarlo"] = {"completeAnalysis": True, "iterations": 200}
+                proof["backtestMonteCarlo"] = {"completeAnalysis": True, "nativeAnalysis": True, "iterations": 200}
             if kind == "simulation" and args.simulation_stress:
                 proof["inlineSimulationStress"] = compare_simulation_stress(args.output, packet["runId"])
             (args.output / f"{kind}-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
