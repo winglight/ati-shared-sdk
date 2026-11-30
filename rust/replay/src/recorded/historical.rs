@@ -50,6 +50,7 @@ struct Plan {
     inline_stress: Option<crate::simulation_stress::Config>,
     simulation_order_reference: Option<studio::simulation::OrderReference>,
     simulation_execution_calibration: Option<studio::asset_execution::Calibration>,
+    candidate_workflow_hash: Option<String>,
     inline_backtest_analysis: Option<crate::backtest_analysis::InlineConfig>,
     fixed_risk_calendar: Option<single_clock::session::FixedCalendar>,
     entry_day_calendars: Option<single_clock::entry_budget::DayCalendars>,
@@ -714,6 +715,7 @@ enum LocalModel {
     Disabled,
     Projection,
     Execution,
+    Counterfactual,
 }
 
 pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read, candidate_execution: bool) -> Result<()> {
@@ -721,12 +723,80 @@ pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read, candidate_ex
     run_task(output, source, studio::trace::DEFAULT_LIMIT, mode)
 }
 
+pub(crate) fn run_local_candidate_ledger(output: &Path, source: impl Read) -> Result<()> {
+    run_task(output, source, studio::trace::DEFAULT_LIMIT, LocalModel::Counterfactual)
+}
+
+fn bind_independent_sources(
+    program: &mut single_clock::Program<'_>, plan: &single_clock::report::Plan, end: i64, source: &mut impl Read,
+) -> Result<Option<Vec<Frame>>> {
+    let primary = program.source();
+    let mut buffered_primary = None;
+    if program.requires_context() {
+        let contexts = program.context_sources();
+        let mut series: Vec<_> = contexts.iter().copied().collect();
+        if !contexts.contains(&primary) { series.push(primary); }
+        let catalog = serde_json::to_string(&series)?;
+        ready(format!("READY SOURCES {catalog}\n").as_bytes())?;
+        for (symbol, frame) in contexts {
+            let context_width = single_clock::timeframe_width(frame).expect("validated ASOF timeframe");
+            if (symbol, frame) == primary {
+                let mut input = if plan.daily_clock_owner.is_some() {
+                    Bars::owned_daily(&mut *source, end, plan.tick_size())
+                } else {
+                    Bars::instrument(&mut *source, context_width, end, plan.tick_size())
+                };
+                let frames = std::iter::from_fn(|| input.next_frame()).collect::<Result<Vec<_>>>()?;
+                let rows = frames.iter().map(|frame| frame.bar).collect::<Arc<[_]>>();
+                program.bind_context((symbol, frame), &rows);
+                buffered_primary = Some(frames);
+            } else {
+                let rows = Bars::context(&mut *source, context_width, end).collect::<Result<Arc<[_]>>>()?;
+                program.bind_context((symbol, frame), &rows);
+            }
+        }
+    } else {
+        ready(format!("READY {}\n", program.timeframe).as_bytes())?;
+    }
+    Ok(buffered_primary)
+}
+
+fn model_primary_bars(
+    buffered: Option<Vec<Frame>>, source: &mut impl Read, width: i64, end: i64, tick: f64,
+) -> Result<Vec<Bar>> {
+    let rows = if let Some(frames) = buffered {
+        frames.into_iter().map(|frame| frame.bar).collect()
+    } else {
+        Bars::instrument(&mut *source, width, end, tick).collect::<Result<_>>()?
+    };
+    if source.read(&mut [0])? != 0 { return Err(invalid("RUST_STUDIO_TRAILING_INPUT")); }
+    Ok(rows)
+}
+
 fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: LocalModel) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
-    let local_ml_replay = local_model != LocalModel::Disabled;
+    let counterfactual = local_model == LocalModel::Counterfactual;
+    let candidate_workflow_hash = plan.candidate_workflow_hash.take();
+    if counterfactual != candidate_workflow_hash.is_some() ||
+        candidate_workflow_hash.as_ref().is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|byte|
+            byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+    {
+        return Err(invalid("candidate counterfactual requires its frozen workflow identity"));
+    }
+    if counterfactual {
+        let capture = &plan.request["candidateLedgerCapture"];
+        if plan.kind != "simulation" || capture["enabled"] != true || capture["clockProfile"] != "PRIMARY_BAR"
+            || plan.daily_clock_owner.is_some() || plan.request["workflowVersion"].is_null()
+            || plan.request["marketDataSourceBindings"].as_object().is_some_and(|bindings|!bindings.is_empty())
+        {
+            return Err(invalid("unsupported isolated candidate clock or task"));
+        }
+        plan.request["candidateLedgerCapture"]["enabled"] = json!(false);
+    }
+    let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution);
     let report_request = local_ml_replay.then(|| plan.request.clone());
     let overlay = if local_ml_replay {
         if plan.kind != "simulation" || plan.daily_clock_owner.is_some() {
@@ -778,22 +848,20 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             task_exit_rules(&plan.request, &workflow)?.as_ref())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
-        let mut buffered_primary = None;
+        let buffered_primary = bind_independent_sources(&mut program, &plan, end, &mut source)?;
+        if counterfactual {
+            let rows = model_primary_bars(buffered_primary, &mut source, width, end, plan.tick_size())?;
+            let outcomes = single_clock::counterfactual::replay(&mut program, &workflow, &plan, &rows, start,
+                task_exit_rules(&plan.request, &workflow)?.as_ref(), candidate_workflow_hash.as_deref().expect("validated candidate identity"))?;
+            return studio::write_json(output, "candidate-ledger.json", &outcomes);
+        }
         if let Some(overlay) = overlay {
-            if program.requires_context() {
-                return Err(invalid("ml_local_replay_requires_one_economic_clock"));
-            }
-            ready(format!("READY {}\n", program.timeframe).as_bytes())?;
-            let rows = Bars::instrument(&mut source, width, end, plan.tick_size()).collect::<Result<Vec<_>>>()?;
-            if source.read(&mut [0])? != 0 {
-                return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
-            }
+            let rows = model_primary_bars(buffered_primary, &mut source, width, end, plan.tick_size())?;
             let candidate = overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay."));
             let mut projection = if candidate {
                 let projection = program.candidate_projection(&rows, start, &mut ledger, overlay)?;
                 studio::write_json(output, "candidate-projection.json", &projection)?;
                 if local_model != LocalModel::Execution { return Ok(()); }
-                program = single_clock::compile_for_request(&workflow, &plan.request, true)?;
                 ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
                     task_exit_rules(&plan.request, &workflow)?.as_ref())?;
                 projection
@@ -830,32 +898,6 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             input.spec.simulation_execution_calibration = simulation_execution_calibration;
             return studio::build(input, output, task, true, clock, true, inline_stress, None);
         }
-        if program.requires_context() {
-            let contexts = program.context_sources();
-            let mut series: Vec<_> = contexts.iter().copied().collect();
-            if !contexts.contains(&primary) { series.push(primary); }
-            let catalog = serde_json::to_string(&series)?;
-            ready(format!("READY SOURCES {catalog}\n").as_bytes())?;
-            for (symbol, frame) in contexts {
-                let context_width = single_clock::timeframe_width(frame).expect("validated ASOF timeframe");
-                if (symbol, frame) == primary {
-                    let mut input = if plan.daily_clock_owner.is_some() {
-                        Bars::owned_daily(&mut source, end, plan.tick_size())
-                    } else {
-                        Bars::instrument(&mut source, context_width, end, plan.tick_size())
-                    };
-                    let frames = std::iter::from_fn(|| input.next_frame()).collect::<Result<Vec<_>>>()?;
-                    let rows = frames.iter().map(|frame| frame.bar).collect::<Arc<[_]>>();
-                    program.bind_context((symbol, frame), &rows);
-                    buffered_primary = Some(frames);
-                } else {
-                    let rows = Bars::context(&mut source, context_width, end).collect::<Result<Arc<[_]>>>()?;
-                    program.bind_context((symbol, frame), &rows);
-                }
-            }
-        } else {
-            ready(format!("READY {}\n", program.timeframe).as_bytes())?;
-        }
         let mut input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest, None)?
         } else if plan.daily_clock_owner.is_some() {
@@ -876,6 +918,9 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
         }
         // The worker transport owns the report readback after successful exit.
         return studio::build(input, output, task, report_only, clock, false, inline_stress, inline_backtest_analysis);
+    }
+    if counterfactual || local_ml_replay {
+        return Err(invalid("local model evidence requires a native historical workflow"));
     }
     let (cash, slippage_ticks) = check_request(&plan, task)?;
     if plan.backtest_metadata.is_some() && !matches!(task, Task::Backtest) {

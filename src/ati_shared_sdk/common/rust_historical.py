@@ -496,6 +496,7 @@ def _encode_plan(
     inline_stress: Mapping[str, Any] | None = None,
     simulation_order_reference: Mapping[str, Any] | None = None,
     simulation_execution_calibration: Mapping[str, Any] | None = None,
+    candidate_workflow_hash: str | None = None,
     inline_backtest_analysis: Mapping[str, Any] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
@@ -540,6 +541,8 @@ def _encode_plan(
         payload["simulationOrderReference"] = simulation_order_reference
     if simulation_execution_calibration is not None:
         payload["simulationExecutionCalibration"] = simulation_execution_calibration
+    if candidate_workflow_hash is not None:
+        payload["candidateWorkflowHash"] = candidate_workflow_hash
     if inline_backtest_analysis is not None:
         payload["inlineBacktestAnalysis"] = inline_backtest_analysis
     if fixed := _fixed_risk_calendar(kind, request, workflow, effective_risk_spec, start, end):

@@ -20,8 +20,8 @@ pub(in crate::recorded) struct Packet {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Observation {
-    signal: Value,
+pub(in crate::recorded) struct Observation {
+    pub(in crate::recorded) signal: Value,
     event_time: Option<String>,
     decision_time: Option<String>,
 }
@@ -78,17 +78,15 @@ fn veto(signal: &mut Value, action: &str, reason: &str) {
     signal["reason"] = json!(reason);
 }
 
+#[derive(Default)]
 pub(in crate::recorded) struct ReplayInput {
-    packet: Packet,
+    observations: Vec<Observation>,
     occurrences: BTreeMap<String, usize>,
 }
 
 impl ReplayInput {
-    pub(in crate::recorded) fn new(overlay: Value, symbol: &str) -> Result<Self> {
-        let packet = Packet {
-            overlay:serde_json::from_value(overlay)?, input_signals:Vec::new(), primary_symbol:symbol.to_owned(),
-        };
-        Ok(Self { packet, occurrences:BTreeMap::new() })
+    pub(in crate::recorded) fn observations(self) -> Vec<Observation> {
+        self.observations
     }
 
     pub(in crate::recorded) fn observe(
@@ -106,13 +104,13 @@ impl ReplayInput {
             signal["atr"] = json!(atr);
         }
         let is_entry = matches!(signal["action"].as_str(), Some("BUY" | "SELL" | "LONG" | "SHORT"));
-        self.packet.input_signals.push(Observation { signal,
+        self.observations.push(Observation { signal,
             event_time:is_entry.then(||utc_clock(bar.start)),decision_time:is_entry.then(||utc_clock(bar.end)) });
         Ok(())
     }
 
-    pub(in crate::recorded) fn finish(self) -> Result<Value> {
-        self.packet.project()
+    pub(in crate::recorded) fn project(self, overlay: Value, symbol: &str) -> Result<Value> {
+        Packet {overlay:serde_json::from_value(overlay)?,input_signals:self.observations,primary_symbol:symbol.to_owned()}.project()
     }
 }
 

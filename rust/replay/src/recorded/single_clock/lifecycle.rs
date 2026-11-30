@@ -1935,17 +1935,28 @@ impl<'a> Ledger<'a> {
     }
 
     pub(super) fn open_source_bar(&mut self, bar: Bar, daily: Option<super::daily_clock::Row>) -> Result<OpenBar> {
+        let previous_atr = self.atr.as_mut().and_then(|atr| {
+            let previous = atr.value;
+            atr.step(bar);
+            previous
+        });
+        self.open_observed_bar(bar, daily, previous_atr)
+    }
+
+    pub(super) fn open_counterfactual_bar(&mut self, bar: Bar, previous: Option<f64>, current: Option<f64>) -> Result<OpenBar> {
+        if let Some(atr) = &mut self.atr {
+            atr.value = current;
+        }
+        self.open_observed_bar(bar, None, previous)
+    }
+
+    fn open_observed_bar(&mut self, bar: Bar, daily: Option<super::daily_clock::Row>, previous_atr: Option<f64>) -> Result<OpenBar> {
         let mut result = Events {
             entry_rejections: Vec::new(),
             session_entry_cancellations: Vec::new(),
             events: Vec::new(), trades: Vec::new(), observations: None, prop_path: None, research_observation: None, days: None,
             filled: false, sources: Vec::new(),
         };
-        let previous_atr = self.atr.as_mut().and_then(|atr| {
-            let previous = atr.value;
-            atr.step(bar);
-            previous
-        });
         if bar.start < self.score_start {
             return Ok(OpenBar { events: result, filled: false });
         }
@@ -2160,6 +2171,64 @@ impl<'a> Ledger<'a> {
             sources.push(source);
         }
         self.close_sources(bar, label, daily, open, sources, last)
+    }
+
+    pub(super) fn isolate_candidate(&mut self) {
+        self.projected_model = true;
+        self.risk.retain(|rule| matches!(rule, Risk::Daily { .. } | Risk::LossCooldown { .. }));
+    }
+
+    pub(super) fn bind_candidate_fold(&mut self) {
+        self.projected_model = true;
+    }
+
+    pub(super) fn update_candidate_daily_risk(&self, bar: Bar, event: &mut Value) -> Result<()> {
+        if !matches!(event["decision"].as_str(), Some("allow" | "degrade")) {
+            return Ok(());
+        }
+        let day = bar.end.div_euclid(86_400);
+        let fills = self.counts.get(&day).copied().unwrap_or_default();
+        let reserved = self.reservations + usize::from(self.pending_entry.is_some());
+        let rules = event["ruleResults"].as_array_mut().ok_or_else(||invalid("candidate risk rule evidence missing"))?;
+        let mut updated = Vec::new();
+        let mut blocks = Vec::new();
+        for rule in rules.iter_mut().filter(|rule| rule["type"] == "daily_trade_limit") {
+            let mut rule = rule.take();
+            let maximum = rule["metrics"]["maxTradesPerDay"].as_f64()
+                .ok_or_else(|| invalid("candidate daily risk maximum missing"))?;
+            let filled_limit = f64::from(fills) >= maximum;
+            let reserve_limit = f64::from(fills) + reserved as f64 >= maximum;
+            let (decision, code, reason) = if filled_limit {
+                ("block", "DAILY_ENTRY_FILL_LIMIT", format!("filled entry count {fills} reached max {maximum}"))
+            } else if reserve_limit {
+                ("block", "DAILY_ENTRY_CAPACITY_RESERVED", format!("entry capacity reserved: {fills} filled + {reserved} pending, max {maximum}"))
+            } else {
+                ("allow", "DAILY_ENTRY_FILL_ALLOWED", "daily trade limit passed".to_owned())
+            };
+            rule["decision"] = json!(decision);
+            rule["reasonCode"] = json!(code);
+            rule["reason"] = json!(reason);
+            rule["metrics"]["currentTradesForDay"] = json!(fills);
+            rule["metrics"]["reservedEntrySlots"] = json!(reserved);
+            rule["metrics"]["day"] = json!(super::super::account::date(day));
+            if decision == "block" {
+                blocks.push(json!(reason));
+            }
+            updated.push(rule);
+        }
+        rules.retain(|rule|!rule.is_null());
+        rules.extend(updated);
+        if !blocks.is_empty() {
+            event["decision"] = json!("block");
+            event["reasons"].as_array_mut().expect("candidate risk reasons").extend(blocks);
+        }
+        Ok(())
+    }
+
+    pub(super) fn candidate_initial_risk(&self, signal: &Value) -> Option<f64> {
+        let stop = &self.exit.stop.as_ref()?.1;
+        if !matches!(stop, HardStop::Atr { .. } | HardStop::Fixed(_)) { return None; }
+        stop.distance(signal["entryPrice"].as_f64()?, signal["atr"].as_f64()).filter(|risk| *risk > 0.0)
     }
 
     pub(super) fn observe_candidate_atr(&mut self, bar: Bar) -> Option<f64> {

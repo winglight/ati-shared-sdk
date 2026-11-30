@@ -3,6 +3,7 @@
 mod asof;
 mod cash_session;
 mod cash_features;
+pub(super) mod counterfactual;
 mod decimal;
 pub(in crate::recorded) mod daily_clock;
 mod decision;
@@ -51,6 +52,7 @@ use crate::{
 
 use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Manifest, ReportInput, read, studio};
 use decision::DecisionRules;
+use super::ml_projection::candidate::ReplayInput;
 use machine::Machines;
 
 const RAW_FIELDS: [&str; 11] = [
@@ -1527,31 +1529,41 @@ impl<'workflow> Program<'workflow> {
         Ok(())
     }
 
-    pub(super) fn candidate_projection(
-        &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>, overlay: Value,
-    ) -> Result<Value> {
-        if self.stateful || self.requires_context() {
-            return Err(invalid("independent model candidate proof requires one vectorized market source"));
+    pub(super) fn candidate_scan(
+        &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>,
+    ) -> Result<(ReplayInput, Vec<Option<f64>>)> {
+        if self.stateful {
+            return Err(invalid("model candidate replay requires a vectorized workflow"));
         }
         for kernel in self.directional_kernels() {
             kernel.initialize(bars);
         }
-        let mut input = super::ml_projection::candidate::ReplayInput::new(overlay, self.symbol)?;
+        let mut input = ReplayInput::default();
+        let mut atr_by_bar = Vec::with_capacity(bars.len());
         let mut history = VecDeque::new();
         let capacity = self.history_capacity();
+        let mut decision_rows = 0;
         for (index, &bar) in bars.iter().enumerate() {
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
             let (row, _) = self.features_at(bar, &clock, index, None, None, false)?;
             let atr = ledger.observe_candidate_atr(bar);
+            atr_by_bar.push(atr);
             if bar.start >= start {
-                let signal_index = self.signal_index(index, index);
-                for signal in self.signals(&row, &clock, bar.close, signal_index, &history) {
+                for signal in self.signals(&row, &clock, bar.close, decision_rows, &history) {
                     input.observe(serde_json::to_value(signal)?, bar, atr)?;
                 }
             }
+            decision_rows += usize::from(!row.is_empty());
             self.retain_decision_row(&mut history, capacity, bar, row, bar.start < start);
         }
-        input.finish()
+        Ok((input, atr_by_bar))
+    }
+
+    pub(super) fn candidate_projection(
+        &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>, overlay: Value,
+    ) -> Result<Value> {
+        let (input, _) = self.candidate_scan(bars, start, ledger)?;
+        input.project(overlay, self.symbol)
     }
 
     pub(super) fn source(&self) -> asof::Source<'workflow> {

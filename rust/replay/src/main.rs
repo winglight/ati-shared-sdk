@@ -89,6 +89,11 @@ fn run() -> Result<()> {
             command == "historical-studio-local-ml-candidate-execution");
     }
     if let [command, output] = args.as_slice()
+        && command == "historical-studio-local-candidate-ledger"
+    {
+        return recorded::run_local_candidate_ledger(&PathBuf::from(output), io::stdin().lock());
+    }
+    if let [command, output] = args.as_slice()
         && command == "historical-studio"
     {
         let result = recorded::run_historical(&PathBuf::from(output), io::stdin().lock());

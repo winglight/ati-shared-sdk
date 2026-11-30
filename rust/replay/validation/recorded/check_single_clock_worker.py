@@ -376,6 +376,15 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             raise ValueError("candidate ledger identity or coverage invalid")
         (args.output / "candidate-ledger.python.json").write_text(json.dumps(ledger, allow_nan=False))
         print(json.dumps({"candidateLedgerRows":ledger["sourceSignalCount"],"coverageComplete":ledger["coverageComplete"]}), flush=True)
+        if not args.freeze_candidate_ledger:
+            native_output = args.output / "native-candidate-ledger"
+            await run_native_ml(args, run_id, service.workflow, request, market, native_output, None, counterfactual=True)
+            outcomes = json.loads((native_output / "candidate-ledger.json").read_bytes())
+            if difference := first_diff(ledger["rows"], outcomes["rows"]):
+                raise ValueError(f"Candidate counterfactuals differ at {difference}")
+            if difference := first_diff(ledger, outcomes):
+                raise ValueError(f"Candidate ledger identity differs at {difference}")
+            print(json.dumps({"matchedRustCounterfactuals":len(outcomes["rows"]),"completeCandidateLedger":True}), flush=True)
     if artifact := getattr(journal, "artifact", None):
         (args.output / f"{kind}-{implementation}-artifact.json").write_text(json.dumps(artifact, allow_nan=False))
     destination = args.output / f"{kind}-{implementation}.json"
@@ -392,7 +401,8 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     return report, perf_counter() - start
 
 
-async def run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress=None, candidate_execution=False):
+async def run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress=None,
+                        candidate_execution=False, counterfactual=False):
     from ati_shared_sdk.common.market_data.history_execution import execution_start
     from ati_shared_sdk.common.rust_historical import _encode_plan, _write_series
     from ati_shared_sdk.common.historical_runtime.account_evidence import account_rule_configuration, account_evidence_enabled
@@ -403,14 +413,19 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
     effective = studio.StudioSimulationRunner._effective_risk_spec(workflow, request, account_evidence_inputs=pre_fold)
     account = (account_rule_configuration(effective, request.execution, pre_fold)
                if account_evidence_enabled(request) else None)
+    candidate_workflow_hash = None
+    if counterfactual:
+        serialized_workflow = json.dumps(workflow.model_dump(by_alias=True), ensure_ascii=False, separators=(",", ":"))
+        candidate_workflow_hash = hashlib.sha256(serialized_workflow.encode()).hexdigest()
     frame = _encode_plan(
         kind="simulation", run_id=run_id, workflow=workflow.model_dump(mode="json", by_alias=True, exclude_none=True),
         request=payload, start=request.start_time, end=request.end_time, execution_start=execution_start(request),
         request_identity=expected_request_identity(payload), report_only=False,
         effective_risk_spec=effective, account_configuration=account, simulation_execution_calibration=calibration,
-        inline_stress=inline_stress,
+        inline_stress=inline_stress, candidate_workflow_hash=candidate_workflow_hash,
     )
-    command = "historical-studio-local-ml-candidate-execution" if candidate_execution else "historical-studio-local-ml-replay"
+    command = ("historical-studio-local-candidate-ledger" if counterfactual else
+               "historical-studio-local-ml-candidate-execution" if candidate_execution else "historical-studio-local-ml-replay")
     process = await asyncio.create_subprocess_exec(
         str(args.rust_bin), command, str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -420,13 +435,23 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
         process.stdin.write(frame)
         await process.stdin.drain()
         ready = await process.stdout.readline()
-        if ready != f"READY {request.timeframe}\n".encode():
+        catalog_prefix = b"READY SOURCES "
+        primary = (request.symbols[0], request.timeframe)
+        if ready.startswith(catalog_prefix):
+            sources = [tuple(item) for item in json.loads(ready[len(catalog_prefix):])]
+            if len(set(sources)) != len(sources) or primary not in sources:
+                raise ValueError("unexpected ML replay market source catalog")
+        elif ready == f"READY {request.timeframe}\n".encode():
+            sources = [primary]
+        else:
             process.stdin.close()
             await process.wait()
             raise ValueError((await error).decode(errors="replace") or f"unexpected ML replay receipt {ready!r}")
-        width = studio.StudioBacktestRunner._timeframe_seconds(request.timeframe)
-        await _write_series(process.stdin, market.iter_rust_studio_bars(request, request.symbols[0], request.timeframe),
-                            width, preserve_close_aliases=True)
+        for symbol, timeframe in sources:
+            width = studio.StudioBacktestRunner._timeframe_seconds(timeframe)
+            await _write_series(process.stdin, market.iter_rust_studio_bars(request, symbol, timeframe),
+                                width, preserve_close_aliases=True,
+                                named_source=(symbol, timeframe) if ready.startswith(catalog_prefix) else None)
         process.stdin.close()
         if await process.wait() != 0:
             raise ValueError((await error).decode(errors="replace"))
@@ -1110,6 +1135,8 @@ def main():
                         help="Freeze identical asset execution calibration for both workers")
     parser.add_argument("--capture-candidate-ledger", action="store_true",
                         help="Freeze Python candidate counterfactuals from Redis market data")
+    parser.add_argument("--freeze-candidate-ledger", action="store_true",
+                        help="Save only the Python candidate counterfactual reference")
     parser.add_argument("--verify-ml-projection", action="store_true", help="Compare the standalone native projection of a frozen ML overlay")
     parser.add_argument("--verify-ml-execution", action="store_true", help="Capture native economic evidence for the projected decisions")
     parser.add_argument("--order-reference", type=float, help="Supply an existing matching backtest order frequency")

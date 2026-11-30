@@ -99,10 +99,14 @@ impl serde_json::ser::Formatter for CanonicalJson {
 }
 
 pub(super) fn canonical_json(value: &Value) -> Result<String> {
+    let text = canonical_utf8(value)?;
+    Ok(super::single_clock::lifecycle::ascii_json(&text).into_owned())
+}
+
+pub(super) fn canonical_utf8(value: &Value) -> Result<String> {
     let mut buffer = Vec::new();
     value.serialize(&mut serde_json::Serializer::with_formatter(&mut buffer, CanonicalJson))?;
-    let text = std::str::from_utf8(&buffer)?;
-    Ok(super::single_clock::lifecycle::ascii_json(text).into_owned())
+    Ok(String::from_utf8(buffer)?)
 }
 
 pub(super) fn hash(value: &Value) -> Result<String> {
@@ -340,7 +344,7 @@ impl ProjectedSignals {
     }
 }
 
-fn clock_label(signal: &Value) -> Result<i64> {
+pub(super) fn clock_label(signal: &Value) -> Result<i64> {
     signal["timestamp"].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|clock| clock.timestamp()).ok_or_else(|| invalid("ml_projected_signal_clock_invalid"))
 }
