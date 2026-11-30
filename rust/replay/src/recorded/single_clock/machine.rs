@@ -33,6 +33,8 @@ struct Definition {
     id: String,
     initial_state: String,
     variables: BTreeMap<String, Variable>,
+    #[serde(default)]
+    stores: BTreeMap<String, Value>,
     transitions: Vec<TransitionDefinition>,
 }
 
@@ -78,6 +80,14 @@ struct Machine {
     variables: Vec<ScalarValue>,
     transitions: Vec<Transition>,
     sequence: u64,
+    age: u64,
+}
+
+impl Machine {
+    fn context(&self) -> impl Iterator<Item = ScalarValue> + '_ {
+        [ScalarValue::Text(self.state.clone()),ScalarValue::Number(self.age as f64),ScalarValue::Number(self.sequence as f64)]
+            .into_iter().chain(self.variables.iter().cloned())
+    }
 }
 
 pub(super) struct Machines {
@@ -126,9 +136,10 @@ impl Machines {
         let parameter_names: Vec<_> = parameters.keys().map(|name| format!("parameters.{name}")).collect();
         let mut machine_fields = Vec::new();
         for machine in &machines {
-            if !ids.insert(machine.id.as_str()) || machine.id.is_empty() || machine.initial_state.is_empty() {
+            if !ids.insert(machine.id.as_str()) || machine.id.is_empty() || machine.initial_state.is_empty() || !machine.stores.is_empty() {
                 return Err(invalid("invalid single-clock state machine identity"));
             }
+            machine_fields.extend(["state","stateAgeBars","sequence"].map(|field| format!("machine.{}.{field}",machine.id)));
             machine_fields.extend(machine.variables.keys().map(|name| format!("machine.{}.variables.{name}", machine.id)));
         }
         let global_names: Vec<_> = features.iter().map(String::as_str)
@@ -182,7 +193,7 @@ impl Machines {
                 }
                 transitions.push(Transition { id: transition.id.clone(), from, to: transition.to.clone(), when, assignments });
             }
-            programs.push(Machine { id: machine.id, state: machine.initial_state, variables, transitions, sequence: 0 });
+            programs.push(Machine { id: machine.id, state: machine.initial_state, variables, transitions, sequence: 0, age:0 });
         }
         let exports: Vec<_> = exports.into_iter().map(|(name, source)| {
             if global_names.contains(&name.as_str()) {
@@ -230,10 +241,11 @@ impl Machines {
                 ScalarValue::Number(bar.start as f64), ScalarValue::Number(bar.end as f64),
             ]);
         }
-        let before: Vec<_> = self.machines.iter().flat_map(|machine| machine.variables.iter().cloned()).collect();
+        let before: Vec<_> = self.machines.iter().flat_map(Machine::context).collect();
         for machine in &mut self.machines {
             let inputs: Vec<_> = machine.variables.iter().chain(features.iter()).chain(&self.parameters)
                 .chain(&before).map(ScalarValue::as_scalar).collect();
+            let mut transitioned = false;
             for transition in &machine.transitions {
                 if !transition.from.iter().any(|state| state == "*" || state == &machine.state)
                     || !transition.when.evaluate(&inputs)?.truth()
@@ -247,6 +259,8 @@ impl Machines {
                     machine.variables[slot] = value;
                 }
                 machine.sequence += 1;
+                machine.age = 0;
+                transitioned = true;
                 if record_transitions {
                     trace.push(serde_json::json!({
                         "partitionKey": clock.symbol, "timestamp": clock.timestamp, "barIndex": index,
@@ -257,9 +271,11 @@ impl Machines {
                 machine.state.clone_from(&transition.to);
                 break;
             }
+            if !transitioned { machine.age += 1; }
         }
+        let after: Vec<_> = self.machines.iter().flat_map(Machine::context).collect();
         let inputs: Vec<_> = features.iter().chain(&self.parameters)
-            .chain(self.machines.iter().flat_map(|machine| &machine.variables))
+            .chain(&after)
             .map(ScalarValue::as_scalar).collect();
         let exports = self.exports.iter().map(|(_, formula)| {
             Ok(ScalarValue::from(formula.evaluate(&inputs)?))

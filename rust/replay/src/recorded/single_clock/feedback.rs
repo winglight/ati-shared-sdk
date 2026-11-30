@@ -239,6 +239,10 @@ impl<'a> Observation<'a> {
         self.truncated
     }
 
+    pub(super) fn first_scored(&self) -> Option<i64> {
+        self.first.map(|(time,_,_)| time)
+    }
+
     pub(super) fn emit(&self, capture: &mut Capture<'_>) -> Result<bool> {
         if let Some((first, last, rows)) = self.prefix {
             capture.feature_observation(None, json!({"observation":"prefix", "nodeId":self.node,

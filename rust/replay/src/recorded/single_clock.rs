@@ -14,6 +14,7 @@ pub(super) mod market_close;
 mod next_open;
 pub(super) mod report;
 mod research_session;
+mod routing;
 mod row_merge;
 pub(super) mod session;
 mod sizing;
@@ -807,7 +808,8 @@ pub(super) struct Program<'a> {
     anchor_width: usize,
     steps: Vec<FeatureStep<'a>>,
     names: Vec<String>,
-    rules: DecisionRules,
+    rules: Option<DecisionRules>,
+    router: Option<routing::Router<'a>>,
     lifecycle: bool,
     feedback: bool,
     stateful: bool,
@@ -878,18 +880,23 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let output = graph.output();
     let output_config = config(output, "execution.trade_signal_batch")?;
     let decision = input(output, "decision", "$")?;
-    let decision_config = config(decision, "decision.signal_rule_engine")?;
-    let legacy = matches!(decision_config["version"].as_str(), Some("signal_rule_engine.dsl.v1" | "signal_rule_engine.dsl.v2"));
-    let anchor = if legacy { "features" } else {
-        decision_config["anchorInput"].as_str().ok_or_else(|| invalid("missing historical decision anchor"))?
-    };
+    let routed = if graph.node_type(decision) == "control.position_ownership_gate" {
+        let symbol = workflow["executionProfile"]["symbol"].as_str().ok_or_else(|| invalid("missing routing symbol"))?;
+        Some(routing::Definition::discover(&graph,decision,symbol)?)
+    } else { None };
+    let decision_config = if routed.is_none() { Some(config(decision, "decision.signal_rule_engine")?) } else { None };
+    let direct_named = decision_config.is_some_and(|config| config["version"] == "signal_rule_engine.dsl.v3");
+    let anchor = if direct_named {
+        decision_config.and_then(|config| config["anchorInput"].as_str()).ok_or_else(|| invalid("missing historical decision anchor"))?
+    } else { "features" };
     let mut inputs = BTreeMap::new();
-    for edge in graph.incoming(decision) {
+    if let Some(route) = &routed { inputs.insert(anchor,route.anchor); }
+    for edge in graph.incoming(decision).iter().filter(|_| routed.is_none()) {
         if edge["toInputKey"] != "features" || edge["fromPath"] != "$" || !edge["when"].is_null()
             || !edge["toInputHandle"].is_null() {
             return Err(invalid("unsupported historical decision feature input"));
         }
-        let alias = if legacy { anchor } else {
+        let alias = if !direct_named { anchor } else {
             edge["toInputAlias"].as_str().filter(|value| !value.is_empty())
                 .ok_or_else(|| invalid("historical feature input requires its declared alias"))?
         };
@@ -954,7 +961,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let (symbol, timeframe) = asof::source_identity(source_config)?;
     let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
-    let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, decision, upstream, source_node]).collect();
+    let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, upstream, source_node]).collect();
+    if let Some(route) = &routed { counted.extend(route.nodes.iter().copied()); } else { counted.insert(decision); }
     for node in merge_nodes {
         if counted.insert(node) {
             extra_edges += graph.incoming(node).len();
@@ -981,7 +989,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         extras.push((alias, Features::compile(features,width)?.for_node(node)));
     }
     let node_count = counted.len() + usize::from(feedback);
-    let edge_count = 3 + stages.len() + usize::from(feedback) + extra_edges - shared_features
+    let decision_edges = routed.as_ref().map_or(3, |route| 2 + route.edges);
+    let edge_count = decision_edges + stages.len() + usize::from(feedback) + extra_edges - shared_features
         + inputs.len().saturating_sub(1) + extras.len();
     let evaluation = &workflow["workflowConfig"];
     let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
@@ -991,11 +1000,14 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     } else {
         !feedback && evaluation["evaluationMode"] == "vectorized"
     };
+    let timezone = workflow["executionProfile"]["timezone"].as_str().unwrap_or_default();
+    let supported_timezone = if routed.is_some() { timezone.parse::<chrono_tz::Tz>().is_ok() }
+        else { timezone == "America/New_York" };
     if workflow["nodes"].as_array().map(Vec::len) != Some(node_count)
         || workflow["edges"].as_array().map(Vec::len) != Some(edge_count)
         || !graph.incoming(source_node).is_empty()
-        || !evaluation_supported
-        || workflow["executionProfile"]["timezone"] != "America/New_York"
+        || !evaluation_supported || routed.is_some() && (!stateful || feedback)
+        || !supported_timezone
         || output_config.as_object().is_none_or(|config| !config.is_empty())
     {
         return Err(invalid("unsupported single-clock historical workflow topology"));
@@ -1052,7 +1064,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         ("runtimeMode".to_owned(), json!("backtest")),
         ("symbol".to_owned(), json!(symbol)),
         ("timeframe".to_owned(), json!(timeframe)),
-        ("timezone".to_owned(), json!("America/New_York")),
+        ("timezone".to_owned(), json!(timezone)),
     ]));
     if simulation {
         variables.insert("simulationReplay".into(), json!(true));
@@ -1068,15 +1080,18 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         layouts.insert(alias.to_owned(),layout);
         additional_features.push(branch);
     }
-    let rules = DecisionRules::compile(decision_config, &layouts, stateful, causal_availability, &Value::Object(variables))?;
+    let variables = Value::Object(variables);
+    let rules = decision_config.map(|config| DecisionRules::compile(config, &layouts, stateful, causal_availability, &variables)).transpose()?;
+    let router = routed.map(|route| route.bind(&names,&variables,
+        workflow["workflowId"].as_str().ok_or_else(|| invalid("missing routed workflow identity"))?)).transpose()?;
     if feedback {
-        rules.check_feedback_identity()?;
+        rules.as_ref().expect("direct feedback workfow").check_feedback_identity()?;
     }
     let lifecycle = workflow["tradePlan"].as_object().is_none_or(|plan| plan.is_empty())
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
             specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
         });
-    let program = Program { symbol, timeframe, width, features, additional_features, anchor_width, steps, names, rules, lifecycle, feedback, stateful };
+    let program = Program { symbol, timeframe, width, features, additional_features, anchor_width, steps, names, rules, router, lifecycle, feedback, stateful };
     if let Some(universe) = workflow["universeSpec"]["symbols"].as_array()
         && program.context_sources().iter().any(|(symbol, _)| !universe.iter().any(|asset| asset == symbol))
     {
@@ -1145,7 +1160,7 @@ fn execute(
     }
     let mut scored = 0;
     let mut history = VecDeque::new();
-    let history_capacity = program.rules.history_capacity(program.stateful);
+    let history_capacity = program.history_capacity();
     for (index, bar) in bars.into_iter().enumerate() {
         let clock = Clock::new(bar, program.symbol, program.timeframe)?;
         let warmup = bar.start < score_start;
@@ -1157,7 +1172,10 @@ fn execute(
             Vec::new()
         } else {
             let signal_index = program.signal_index(index, scored);
-            program.rules.signals(&row, &clock, bar.close, signal_index, &history)
+            if let Some(route) = &mut program.router {
+                route.select(&row,&clock,bar,ledger.as_ref().and_then(lifecycle::Ledger::route_position),position)?;
+            }
+            program.signals(&row, &clock, bar.close, signal_index, &history)
         };
         let values: BTreeMap<_, _> = if program.stateful && warmup {
             BTreeMap::new()
@@ -1172,7 +1190,7 @@ fn execute(
             receipt["executionFeedback"] = snapshot.evidence();
         }
         if let Some((ledger, open)) = ledger.as_mut().zip(opened) {
-            let admitted = if program.rules.flat_gate && ledger.gate_blocked() {
+            let admitted = if program.flat_gate() && ledger.gate_blocked() {
                 signals.into_iter().filter(|signal| !matches!(signal.action, "BUY" | "SELL")).collect()
             } else { signals };
             let lifecycle = ledger.close_bar(bar, open, admitted, index + 1 == count)?;
@@ -1195,6 +1213,18 @@ fn execute(
 }
 
 impl<'workflow> Program<'workflow> {
+    fn flat_gate(&self) -> bool { self.rules.as_ref().is_some_and(|rules| rules.flat_gate) }
+
+    fn history_capacity(&self) -> usize {
+        self.rules.as_ref().map_or(0, |rules| rules.history_capacity(self.stateful))
+    }
+
+    fn signals<'a>(&'a self, row: &'a [ScalarValue], clock: &'a Clock<'_>, close: f64, index: usize,
+        history: &VecDeque<(Bar, Vec<ScalarValue>)>) -> Vec<decision::Signal<'a>> {
+        if let Some(router) = &self.router { router.signals(row,clock,close) }
+        else { self.rules.as_ref().expect("direct decision rules").signals(row,clock,close,index,history) }
+    }
+
     fn retain_decision_row(&self, history: &mut VecDeque<(Bar, Vec<ScalarValue>)>, capacity: usize,
                            bar: Bar, row: Vec<ScalarValue>, warmup: bool) {
         if capacity > 0 && (!warmup || !self.stateful
@@ -1307,7 +1337,7 @@ impl<'workflow> Program<'workflow> {
                 row.extend(branch.step(bar, clock, index)?);
             }
         }
-        self.rules.materialize_groups(&mut row)?;
+        if let Some(rules) = &self.rules { rules.materialize_groups(&mut row)?; }
         Ok((row, transitions))
     }
 
@@ -1321,12 +1351,12 @@ impl<'workflow> Program<'workflow> {
             movement.initialize(bars);
         }
         let mut history = VecDeque::new();
-        let history_capacity = self.rules.history_capacity(false);
+        let history_capacity = self.history_capacity();
         for (index, &bar) in bars.iter().enumerate() {
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
             let (row, _) = self.features_at(bar, &clock, index, None, None, false)?;
             if bar.start >= start {
-                for (occurrence, signal) in self.rules.signals(&row, &clock, bar.close, index, &history).iter().enumerate() {
+                for (occurrence, signal) in self.signals(&row, &clock, bar.close, index, &history).iter().enumerate() {
                     emit(bar, occurrence, signal.action, signal.entry_price)?;
                 }
             }
@@ -1365,6 +1395,9 @@ impl<'workflow> Program<'workflow> {
         plan: &'a report::Plan, score_start: i64, digest: String,
     ) -> Result<ReportInput> {
         self.bind_cash(plan)?;
+        if self.router.is_some() && plan.entry_capacity.is_some() {
+            return Err(invalid("routed positions require a single fill-confirmed owner"));
+        }
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
         let mut source = bars.filter(|row| row.as_ref().map_or(true, |bar| {
@@ -1386,7 +1419,7 @@ impl<'workflow> Program<'workflow> {
         let mut bars = buffered.into_iter().map(Ok).chain(source).enumerate().peekable();
         let mut scored = 0;
         let mut history = VecDeque::new();
-        let history_capacity = self.rules.history_capacity(self.stateful);
+        let history_capacity = self.history_capacity();
         let empty_history = VecDeque::new();
         let needs_position = self.steps.iter().any(|step| matches!(step,
             FeatureStep::Machine { machine, .. } if machine.position_context));
@@ -1408,17 +1441,20 @@ impl<'workflow> Program<'workflow> {
                 continue;
             }
             let signal_index = self.signal_index(index, scored);
-            let mut signals = self.rules.signals(&row, &clock, bar.close, signal_index, &history);
-            if self.rules.flat_gate && ledger.gate_blocked() {
+            if let Some(router) = &mut self.router {
+                router.select(&row,&clock,bar,ledger.route_position(),position)?;
+            }
+            let mut signals = self.signals(&row, &clock, bar.close, signal_index, &history);
+            if self.flat_gate() && ledger.gate_blocked() {
                 // The stateful DSL evaluates the previous carry row together
                 // with the current row. The gate records both pre-admission
                 // candidates using their local frame indices and ISO labels.
                 if let Some((previous, features)) = history.front() {
                     let previous_clock = Clock::new(*previous, self.symbol, self.timeframe)?;
-                    let raw = self.rules.signals(features, &previous_clock, previous.close, 0, &empty_history);
+                    let raw = self.signals(features, &previous_clock, previous.close, 0, &empty_history);
                     ledger.record_entry_gate(bar, &mut open, &plan.run_id, raw)?;
                 }
-                let raw = self.rules.signals(&row, &clock, bar.close, usize::from(!history.is_empty()), &history);
+                let raw = self.signals(&row, &clock, bar.close, usize::from(!history.is_empty()), &history);
                 ledger.record_entry_gate(bar, &mut open, &plan.run_id, raw)?;
                 signals.retain(|signal| !matches!(signal.action, "BUY" | "SELL"));
             }
@@ -1453,6 +1489,9 @@ impl<'workflow> Program<'workflow> {
                         truncated |= observation.truncated();
                     }
                 }
+            }
+            if let Some(router) = &self.router {
+                router.emit_observations(&mut capture,&mut observed,&mut truncated)?;
             }
             capture.feature_observation(None, serde_json::json!({
                 "observation":"coverage", "truncated":truncated, "observedNodeCount":observed,

@@ -458,6 +458,9 @@ fn single_clock_width(request: &Value) -> Option<i64> {
 }
 
 fn native_workflow_width(plan: &Plan) -> Option<i64> {
+    if plan.workflow["workflowConfig"]["conditionalRoutingEnabled"] == true {
+        return single_clock::timeframe_width(plan.request["timeframe"].as_str()?);
+    }
     single_clock_width(&plan.request).or_else(|| {
         let program = single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation").ok()?;
         program.requires_context().then(|| single_clock::timeframe_width(program.timeframe)).flatten()

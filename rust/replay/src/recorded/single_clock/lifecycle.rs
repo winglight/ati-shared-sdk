@@ -96,7 +96,7 @@ struct ExitRules {
     trailing: Option<Trailing>,
     exits: Vec<(String, ConditionalExit)>,
     partials: Vec<PartialLevel>,
-    reverse_rule: Option<String>,
+    reverse_rule: Option<(String, bool)>,
 }
 
 enum ProfitTarget {
@@ -252,10 +252,14 @@ impl ExitRules {
         // The alternative signal passes rank against the no-signal exit, which
         // can already be a terminal decision from a marketable new stop.
         if base.as_ref().is_none_or(|decision| decision.priority < 75)
-            && let Some((id, signal_index)) = self.reverse_rule.as_ref().zip(signals.iter().position(|signal| match lot.side {
-                Side::Long => matches!(signal.action, "SELL" | "EXIT_LONG"),
-                Side::Short => matches!(signal.action, "BUY" | "EXIT_SHORT"),
-            }))
+            && let Some((id, owner_only)) = &self.reverse_rule
+            && let Some(signal_index) = signals.iter().position(|signal| {
+                let opposing = match lot.side {
+                    Side::Long => matches!(signal.action, "SELL" | "EXIT_LONG"),
+                    Side::Short => matches!(signal.action, "BUY" | "EXIT_SHORT"),
+                };
+                opposing && (!owner_only || lot.order.route_owner.as_ref().is_some_and(|owner| signal.row["routeKey"] == owner.key))
+            })
         {
             return Some(ExitDecision { signal_index: Some(signal_index), ..ExitDecision::full("reverse_signal", id, 75) });
         }
@@ -783,6 +787,7 @@ struct EntryOrder {
     required_exit: Option<usize>,
     references: Value,
     effective_stop: Option<Value>,
+    route_owner: Option<super::routing::Ownership>,
 }
 
 fn reference_target(order: &EntryOrder, name: &str, tick: f64) -> Option<f64> {
@@ -898,10 +903,12 @@ impl<'a> SourceSignal<'a> {
         let digest = format!("{:x}", Sha256::digest(payload.to_string()));
         let references = self.row.get_mut("referenceLevels").map(Value::take).unwrap_or_default();
         let effective_stop = self.row.get("effectiveStopPrice").filter(|value| !value.is_null()).cloned();
+        let route_owner = self.row["routeKey"].as_str().zip(self.row["routeEpisodeId"].as_str())
+            .map(|(key,episode)| super::routing::Ownership {key:key.to_owned(),episode:episode.to_owned()});
         Ok(EntryOrder {
             source_time, source_index: index, source_occurrence, source_key: self.key,
             id: format!("pending-entry-{}", &digest[..16]), side, symbol: self.symbol.to_owned(),
-            feedback_reference, next_open: self.next_open, required_exit: None, references, effective_stop,
+            feedback_reference, next_open: self.next_open, required_exit: None, references, effective_stop, route_owner,
         })
     }
 }
@@ -1065,8 +1072,9 @@ impl<'a> Ledger<'a> {
                     cash_session_rule = true;
                 }
                 ("hard_stop.atr_multiple", "risk") if stop.is_none() && rule["enabled"] == true
-                    && params["mode"] == "atr_multiple" && params["unit"] == "atr"
-                    && keys(params, &["atrPeriod", "mode", "unit", "value"]) => {
+                    && params["mode"] == "atr_multiple"
+                    && (keys(params, &["atrPeriod", "mode", "value"])
+                        || params["unit"] == "atr" && keys(params, &["atrPeriod", "mode", "unit", "value"])) => {
                     let period = positive_integer(params, "atrPeriod")?;
                     if period > 10_000 {
                         return Err(invalid("single-clock ATR period exceeds retained bar limit"));
@@ -1197,11 +1205,14 @@ impl<'a> Ledger<'a> {
                 }
                 ("reverse_signal.reduce_then_close", "state") if reverse_rule.is_none()
                     && rule["enabled"] == true
-                    && (params == &json!({"mode":"close_immediately","ownershipScope":"any_route","policy":"close_only"})
-                        || params == &json!({"ownershipScope":"any_route","policy":"close_only"})) => {
-                    reverse_rule = Some(id);
+                    && params["policy"] == "close_only"
+                    && matches!(params["ownershipScope"].as_str(),Some("any_route" | "entry_route_only"))
+                    && (params["mode"].is_null() || matches!(params["mode"].as_str(),Some("close_immediately" | "reduce_then_close")))
+                    && params.as_object().is_some_and(|params| params.keys().all(|key|
+                        matches!(key.as_str(),"policy"|"ownershipScope"|"mode"))) => {
+                    reverse_rule = Some((id, params["ownershipScope"] == "entry_route_only"));
                 }
-                _ => return Err(invalid("unsupported single-clock exit rule")),
+                (semantic, _) => return Err(invalid(format!("unsupported historical exit rule {id} ({semantic})"))),
             }
         }
         if terms.max_holding_bars > 0 {
@@ -1849,6 +1860,10 @@ impl<'a> Ledger<'a> {
         }
     }
 
+    pub(super) fn route_position(&self) -> Option<super::routing::Position> {
+        self.lot.as_ref().map(|lot| super::routing::Position {side:lot.side,owner:lot.order.route_owner.clone()})
+    }
+
     pub(super) fn record_entry_gate(&mut self, bar: Bar, open: &mut OpenBar, run_id: &str, candidates: Vec<Signal<'_>>) -> Result<()> {
         let quantity = self.lot.as_ref().map_or(0.0, |lot| lot.quantity);
         for candidate in candidates.iter().filter(|signal| matches!(signal.action, "BUY" | "SELL")) {
@@ -1939,8 +1954,9 @@ impl<'a> Ledger<'a> {
             if matches!(signal.action,"BUY"|"SELL") {
                 signal.quantity=self.terms.sizing.signal_quantity();
             }
-            sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json,
-                self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some())?);
+            let retain_exit = self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some()
+                || signal.route_key.is_some();
+            sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json, retain_exit)?);
         }
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));

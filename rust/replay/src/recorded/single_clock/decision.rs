@@ -395,11 +395,17 @@ pub(super) struct Signal<'a> {
     pub(super) metadata: Option<BTreeMap<&'a str, &'a ScalarValue>>,
     price: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) producer_node_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) quantity: Option<f64>,
     reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference_levels: Option<BTreeMap<&'a str, &'a ScalarValue>>,
     replay_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) route_episode_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) route_key: Option<&'a str>,
     side: &'static str,
     pub(super) symbol: &'a str,
     timeframe: &'a str,
@@ -591,9 +597,10 @@ impl DecisionRules {
                     action: if entry { entry_action } else { exit_action }, bar_index: index,
                     confidence: 1, entry_price: price, reason: matched_ids.join(","), matched_rule_ids: matched_ids,
                     failed_optional_rule_ids: self.legacy.then_some(failed_optional),
-                    metadata: phase.metadata.as_ref().map(bind), price, quantity:None,
+                    metadata: phase.metadata.as_ref().map(bind), price, producer_node_id:None, quantity:None,
                     reference_levels: phase.reference_levels.as_ref().map(bind),
-                    replay_source: self.replay_source, side, symbol: clock.symbol, timeframe: clock.timeframe,
+                    replay_source: self.replay_source, route_episode_id:None, route_key:None,
+                    side, symbol: clock.symbol, timeframe: clock.timeframe,
                     timestamp: Cow::Borrowed(&clock.signal_timestamp),
                 });
             }
