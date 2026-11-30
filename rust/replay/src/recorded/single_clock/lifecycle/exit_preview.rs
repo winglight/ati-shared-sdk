@@ -1,6 +1,10 @@
 //! Signal-time exit diagnostics retained by the legacy simulation report.
 //! The execution ledger reconciles actual fills separately from this diagnostic path.
 
+use chrono::{SecondsFormat, Utc};
+
+use crate::recorded::ml_projection::hash;
+
 use super::{Bar, ConditionalExit, EntryOrder, ExitDecision, HardStop, Ledger, Lot, Result, Side,
     ReverseRule, SourceSignal, invalid, json, quantize, utc_clock, Value};
 
@@ -145,9 +149,13 @@ impl Position {
         } else {
             ("NO_ACTION", "no_rule_triggered", None, 0, "none", None)
         };
+        let context_key = hash(&json!({"sourceSignalKey":lot.order.source_key}))?;
+        let decision_key = hash(&json!({"context":context_key,"timestamp":bar.end}))?;
         events.push(json!({"experimentId":"baseline","timestamp":utc_clock(bar.end),"symbol":lot.order.symbol,
             "side":side.position(),"source":"evaluate_ee","signal":chosen_signal,
-            "decision":{"eeId":null,"action":{"type":action,"reason":reason,"targetPrice":target,
+            "decision":{"eeId":null,"contextId":format!("ee-pos-{}", &context_key[..12]),
+                "decisionId":format!("ee-decision-{}", &decision_key[..12]),
+                "timestamp":Utc::now().to_rfc3339_opts(SecondsFormat::Micros,false),"action":{"type":action,"reason":reason,"targetPrice":target,
                 "orderType":null,"quantity":lot.quantity,"closePercent":null},
             "source":{"layer":layer,"ruleId":rule,"priority":priority},"explanation":explanation,
             "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}}}));

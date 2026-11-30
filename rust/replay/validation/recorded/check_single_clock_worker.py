@@ -170,7 +170,8 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         if monte_carlo is not None:
             adapter = InlineBacktestWorker(args.rust_bin, evidence_root)
         else:
-            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root)
+            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root,
+                                                  local_model_replay=getattr(args, "local_model_worker", False))
     if adapter:
         await adapter.check_request(kind, service.workflow, request)
     journal_type = AnalysisJournal if monte_carlo is not None else ReportJournal
@@ -343,7 +344,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             (args.output / f"simulation-{implementation}-stress.json").write_text(json.dumps(analysis.report, allow_nan=False))
     if summary.status not in {"completed", "passed"} or journal.report is None:
         raise ValueError(f"{implementation} {kind} {summary.status}: {summary.error or summary.status_message}")
-    if getattr(args, "verify_ml_projection", False):
+    if getattr(args, "verify_ml_projection", False) and implementation == "python":
         projection_input = args.output / "ml-projection.input.json"
         projection = await asyncio.create_subprocess_exec(
             str(args.rust_bin), "historical-studio-local-ml-projection",
@@ -393,7 +394,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     else:
         destination.write_text(json.dumps(journal.report, allow_nan=False))
     report = json.loads(destination.read_text()) if readback else None
-    if getattr(args, "verify_ml_execution", False):
+    if getattr(args, "verify_ml_execution", False) and not args.local_model_worker:
         model_order_type = "LMT" if request.execution.fill_model == "bar_close" else "MKT"
         calibration = await simulation._native_execution_calibration(run_id, request, order_type=model_order_type)
         await capture_native_ml_execution(args, run_id, service.workflow, request, market, calibration,
@@ -463,10 +464,12 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
         await error
 
 
-async def capture_native_ml_execution(args, run_id, workflow, request, market, calibration, inline_stress):
-    output = args.output / "native-ml-execution"
-    await run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress,
-                        candidate_execution=request.ml_decision_overlay is not None)
+async def capture_native_ml_execution(args, run_id, workflow, request, market, calibration, inline_stress,
+                                      *, native_worker=False):
+    output = args.output / (run_id if native_worker else "native-ml-execution")
+    if not native_worker:
+        await run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress,
+                            candidate_execution=request.ml_decision_overlay is not None)
     candidate = json.loads((output / "ml-execution-evidence.json").read_bytes())
     legacy = [json.loads(line) for line in
               (args.output / "simulation-python-legacy-events.jsonl").read_text().splitlines()]
@@ -486,10 +489,11 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
         raise ValueError(f"ML candidate order estimates differ at {difference}")
 
     python_exits = [event["facts"] for event in legacy if event["phase"] == "exit"]
-    for event in python_exits:
-        if event["source"] == "evaluate_ee":
-            for key in ("decisionId", "contextId", "timestamp"):
-                event["decision"].pop(key)
+    for exits in (python_exits, candidate["exitEvents"]):
+        for event in exits:
+            if event["source"] == "evaluate_ee":
+                for key in ("decisionId", "contextId", "timestamp"):
+                    event["decision"].pop(key, None)
     if difference := first_diff(python_exits, candidate["exitEvents"]):
         raise ValueError(f"ML signal-time exit events differ at {difference}")
 
@@ -499,7 +503,8 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
     if difference := first_diff(diagnostics, candidate["diagnostics"]):
         raise ValueError(f"ML report diagnostics differ at {difference}")
 
-    native_report = json.loads((output / "studio-report.json").read_bytes())
+    native_path = args.output / "simulation-rust.json" if native_worker else output / "studio-report.json"
+    native_report = json.loads(native_path.read_bytes())
     verified_sections = ("workflow", "window", "template", "verdict", "confidenceScore", "displayMetrics", "stageSummaries",
                          "signalDiagnostics", "riskDiagnostics", "exitDiagnostics", "orderDiagnostics", "recommendations",
                          "runtimeParityShadow", "executionLedgerEvidence", "feeDiagnostics", "fillDiagnostics",
@@ -635,7 +640,7 @@ def transport_receipt(market, sources):
     }
 
 
-def compare_simulation_stress(output, run_id):
+def compare_simulation_stress(output, run_id, *, model=False):
     from ati_shared_sdk.common.monte_carlo.inputs import stable_input_hash
     from ati_shared_sdk.common.monte_carlo.schemas import MonteCarloInputSet
 
@@ -656,7 +661,15 @@ def compare_simulation_stress(output, run_id):
         assert report["finalDecision"]["sourceConclusions"]["monteCarlo"].pop("analysisId") == analysis_id
         report.pop("generatedAt")
         analyses.append(report)
-        execution_inputs.append([input_set.order_events, input_set.risk_events, input_set.signal_events, input_set.exit_events])
+        entries = [getattr(input_set, f"{phase}_events") for phase in ("order", "risk", "signal", "exit")]
+        if model:
+            for order in entries[0]:
+                normalize_model_order(order["payload"])
+            for exit_event in entries[3]:
+                decision = exit_event["payload"].get("decision", {})
+                for key in ("decisionId", "contextId", "timestamp"):
+                    decision.pop(key, None)
+        execution_inputs.append(entries)
     if difference := first_diff(*execution_inputs):
         raise ValueError(f"Inline simulation stress input events differ at {difference}")
     if difference := first_diff(*analyses):
@@ -1044,6 +1057,12 @@ async def verify(args):
             candidate, rust_seconds = await execute(
                 args, "rust", kind, service, market, packet, locator, monte_carlo=rust_analysis,
             )
+            if args.local_model_worker:
+                await capture_native_ml_execution(args, packet["runId"], service.workflow, request, market, None,
+                    args.simulation_stress, native_worker=True)
+                proof = compare_simulation_stress(args.output, packet["runId"], model=True) if args.simulation_stress else {}
+                print(json.dumps({"studioWorker": True, **proof}), flush=True)
+                continue
             trades = candidate["tradeList"] if args.report_only else json.loads(
                 (args.output / packet["runId"] / "trades.json").read_text()
             )
@@ -1139,6 +1158,8 @@ def main():
                         help="Save only the Python candidate counterfactual reference")
     parser.add_argument("--verify-ml-projection", action="store_true", help="Compare the standalone native projection of a frozen ML overlay")
     parser.add_argument("--verify-ml-execution", action="store_true", help="Capture native economic evidence for the projected decisions")
+    parser.add_argument("--local-model-worker", action="store_true",
+                        help="Compare frozen-model execution in both Studio workers")
     parser.add_argument("--order-reference", type=float, help="Supply an existing matching backtest order frequency")
     parser.add_argument("--incompatible-reference", action="store_true", help="Mark the matching backtest risk policy as incompatible")
     parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
@@ -1160,8 +1181,11 @@ def main():
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
     if args.capture_candidate_ledger and (not args.python_only or args.kind != ["simulation"]):
         parser.error("--capture-candidate-ledger requires --kind simulation --python-only")
-    if args.verify_ml_projection and (not args.python_only or args.kind != ["simulation"] or args.simulation_overlay is None):
-        parser.error("--verify-ml-projection requires a frozen overlay and --kind simulation --python-only")
+    if args.verify_ml_projection and (not (args.python_only or args.local_model_worker)
+                                      or args.kind != ["simulation"] or args.simulation_overlay is None):
+        parser.error("--verify-ml-projection requires a frozen simulation overlay and a local validation lane")
+    if args.local_model_worker and (args.python_only or args.report_only or args.cold_repeats or not args.verify_ml_execution):
+        parser.error("--local-model-worker requires retained evidence from both workers and --verify-ml-execution")
     if args.verify_ml_execution and not args.verify_ml_projection:
         parser.error("--verify-ml-execution also requires --verify-ml-projection")
     if args.warmup_skip < 0:

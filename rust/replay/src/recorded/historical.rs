@@ -598,9 +598,20 @@ pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)
     }
 }
 
-pub fn check(mut source: impl Read) -> Result<()> {
-    let (plan, _) = read_plan::<Plan>(&mut source)?;
+pub fn check(source: impl Read) -> Result<()> {
+    check_task(source, false)
+}
+
+pub(crate) fn check_local_model(source: impl Read) -> Result<()> {
+    check_task(source, true)
+}
+
+fn check_task(mut source: impl Read, local_model: bool) -> Result<()> {
+    let (mut plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
+    if local_model {
+        take_local_overlay(&mut plan)?;
+    }
     let task = Task::parse(&plan.kind)?;
     if let Some(owner) = source_execution(&plan, true)? {
         let start = plan.start;
@@ -616,6 +627,9 @@ pub fn check(mut source: impl Read) -> Result<()> {
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
             task_exit_rules(&plan.request, &workflow)?.as_ref())?.bind_policy(&plan)?;
     } else {
+        if local_model {
+            return Err(invalid("local model evidence requires a native historical workflow"));
+        }
         check_request(&plan, task)?;
         compile(&plan.workflow)?;
     }
@@ -727,6 +741,21 @@ pub(crate) fn run_local_candidate_ledger(output: &Path, source: impl Read) -> Re
     run_task(output, source, studio::trace::DEFAULT_LIMIT, LocalModel::Counterfactual)
 }
 
+fn take_local_overlay(plan: &mut Plan) -> Result<Value> {
+    if plan.kind != "simulation" || plan.daily_clock_owner.is_some() {
+        return Err(invalid("ml_local_replay_configuration_invalid"));
+    }
+    let score = plan.request["mlSignalScoreOverlay"].take();
+    let target = plan.request["mlTargetPositionOverlay"].take();
+    let candidate = plan.request["mlDecisionOverlay"].take();
+    match (score, target, candidate) {
+        (Value::Null, Value::Object(target), Value::Null) => Ok(Value::Object(target)),
+        (Value::Object(score), Value::Null, Value::Null) => Ok(Value::Object(score)),
+        (Value::Null, Value::Null, Value::Object(candidate)) => Ok(Value::Object(candidate)),
+        _ => Err(invalid("ml_local_replay_overlay_required")),
+    }
+}
+
 fn bind_independent_sources(
     program: &mut single_clock::Program<'_>, plan: &single_clock::report::Plan, end: i64, source: &mut impl Read,
 ) -> Result<Option<Vec<Frame>>> {
@@ -798,20 +827,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
     }
     let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution);
     let report_request = local_ml_replay.then(|| plan.request.clone());
-    let overlay = if local_ml_replay {
-        if plan.kind != "simulation" || plan.daily_clock_owner.is_some() {
-            return Err(invalid("ml_local_replay_configuration_invalid"));
-        }
-        let score = plan.request["mlSignalScoreOverlay"].take();
-        let target = plan.request["mlTargetPositionOverlay"].take();
-        let candidate = plan.request["mlDecisionOverlay"].take();
-        match (score, target, candidate) {
-            (Value::Null, Value::Object(target), Value::Null) => Some(Value::Object(target)),
-            (Value::Object(score), Value::Null, Value::Null) => Some(Value::Object(score)),
-            (Value::Null, Value::Null, Value::Object(candidate)) => Some(Value::Object(candidate)),
-            _ => return Err(invalid("ml_local_replay_overlay_required")),
-        }
-    } else { None };
+    let overlay = if local_ml_replay { Some(take_local_overlay(&mut plan)?) } else { None };
     let simulation_order_reference = plan.simulation_order_reference.take();
     let simulation_execution_calibration = plan.simulation_execution_calibration.take();
     let task = Task::parse(&plan.kind)?;
@@ -875,6 +891,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             let mut signals = super::ml_projection::ProjectedSignals::new(signals)?;
             let mut input = program.replay_report(&workflow, rows.iter().copied().map(|bar| Ok(bar.into())), ledger, capture,
                 &plan, start, plan_digest, Some(&mut signals))?;
+            let execution_risks = std::mem::take(&mut signals.execution_risks);
             let (signal_events, risk_events, exit_events) = signals.finish()?;
             let super::ReportReplay::SingleClock(facts) = &input.replay else {
                 return Err(invalid("ml_local_replay_report_missing"));
@@ -884,19 +901,26 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             let diagnostics = super::ml_projection::diagnostics(
                 &signal_events, &risk_events, &exit_events, &orders, &projection["metrics"], &plan.request,
                 end - start, simulation_order_reference.as_ref());
-            let path = output.join("ml-execution-evidence.json");
-            let mut receipt = BufWriter::new(fs::File::create_new(path)?);
-            serde_json::to_writer(&mut receipt, &json!({
-                "schemaVersion":"local-frozen-ml-execution-evidence.v1",
-                "projection":projection["metrics"],"signalEvents":signal_events,"riskEvents":risk_events,"orders":orders,
-                "exitEvents":exit_events,"diagnostics":diagnostics,"executionTrace":facts.trace,"tradeList":facts.trades,
-            }))?;
-            receipt.flush()?;
+            if !report_only {
+                let path = output.join("ml-execution-evidence.json");
+                let mut receipt = BufWriter::new(fs::File::create_new(path)?);
+                serde_json::to_writer(&mut receipt, &json!({
+                    "schemaVersion":"local-frozen-ml-execution-evidence.v1",
+                    "projection":projection["metrics"],"signalEvents":signal_events,"riskEvents":risk_events,"orders":orders,
+                    "exitEvents":exit_events,"diagnostics":diagnostics,"executionTrace":facts.trace,"tradeList":facts.trades,
+                }))?;
+                receipt.flush()?;
+            }
+            if source.read(&mut [0])? != 0 {
+                return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
+            }
             input.spec.request = report_request;
-            input.spec.model_report = Some(studio::ModelReport { diagnostics, orders, bars:rows, risk_events, signal_events });
+            input.spec.model_report = Some(studio::ModelReport {
+                diagnostics, orders, bars:rows, risk_events, signal_events, exit_events, execution_risks,
+            });
             input.spec.simulation_order_reference = simulation_order_reference;
             input.spec.simulation_execution_calibration = simulation_execution_calibration;
-            return studio::build(input, output, task, true, clock, true, inline_stress, None);
+            return studio::build(input, output, task, report_only, clock, false, inline_stress, None);
         }
         let mut input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest, None)?

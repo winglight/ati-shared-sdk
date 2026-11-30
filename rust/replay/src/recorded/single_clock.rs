@@ -1651,8 +1651,13 @@ impl<'workflow> Program<'workflow> {
                         if let Some(requirements) = &projected_requirements && matches!(action, "BUY" | "SELL") {
                             event["accountRuleRequirements"] = requirements.clone();
                         }
+                        let mut execution_risk = event.clone();
+                        if matches!(action, "BUY" | "SELL") {
+                            ledger.update_candidate_daily_risk(bar, &mut execution_risk)?;
+                        }
                         eligible.extend(super::ml_projection::executable_signal(signal, &event, &plan.request));
                         projected.risk_events.push(event);
+                        projected.execution_risks.push(execution_risk);
                     }
                     exit_preview.observe(&ledger, bar, &eligible, self.symbol, scored)?;
                     let step = ledger.close_projected_bar(bar, open, eligible, self.symbol, last)?;

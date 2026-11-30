@@ -36,7 +36,7 @@ pub use historical::{
     PLAN_VERSION as HISTORICAL_PLAN_VERSION, check as check_historical, run as run_historical,
 };
 pub(crate) use ml_projection::run as run_ml_projection;
-pub(crate) use historical::{run_local_candidate_ledger, run_local_ml_replay};
+pub(crate) use historical::{check_local_model, run_local_candidate_ledger, run_local_ml_replay};
 pub use studio::run as run_studio;
 pub use portfolio::{run as run_portfolio, run_stream as run_portfolio_stream};
 #[cfg(unix)]

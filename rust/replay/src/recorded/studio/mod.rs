@@ -88,6 +88,8 @@ pub(super) struct ModelReport {
     pub(super) bars: Vec<super::Bar>,
     pub(super) risk_events: Vec<Value>,
     pub(super) signal_events: Vec<Value>,
+    pub(super) exit_events: Vec<Value>,
+    pub(super) execution_risks: Vec<Value>,
 }
 
 pub(super) struct SingleClockReport {
@@ -488,7 +490,12 @@ pub(super) fn build(
                 (simulation::inline_stress(config,&report,&orders)?, orders)
             };
             let mut writer=BufWriter::new(File::create_new(output.join("simulation-stress.json"))?);
-            json_line(&mut writer,json!({"report":stress,"orders":orders}))?;
+            let mut receipt = json!({"report":stress,"orders":orders});
+            if let Some(model) = &input.spec.model_report {
+                receipt["runtimeEvents"] = model_settlements::runtime_events(
+                    model, &report["accountRuleLedger"], &report["tradeList"])?;
+            }
+            json_line(&mut writer, receipt)?;
             writer.flush()?;
         }
         write_report(output, &report, verify_readback)?;

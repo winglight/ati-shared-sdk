@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{Result, invalid};
 
-use super::{ReportInput, Trade, metrics::round, take_fields, utc_clock};
+use super::{ModelReport, ReportInput, Trade, metrics::round, take_fields, utc_clock};
 use super::super::ml_projection::hash;
 
 pub(super) fn render(input: &ReportInput, trades: &[Trade<'_>], orders: &Value) -> Result<Vec<Value>> {
@@ -81,4 +81,35 @@ pub(super) fn render(input: &ReportInput, trades: &[Trade<'_>], orders: &Value) 
             "fillPrice":row["exitPrice"],"pricingModel":price_model,"reason":reason});
         Ok(row)
     }).collect()
+}
+
+
+pub(super) fn runtime_events(model: &ModelReport, account: &Value, trades: &Value) -> Result<Value> {
+    let settled: BTreeMap<_, _> = trades.as_array().ok_or_else(|| invalid("model stress settlements missing"))?
+        .iter().filter_map(|trade| {
+            let entry = &trade["entryOrder"];
+            Some((entry["sourceSignalKey"].as_str()?, &entry["historicalExecution"]))
+        }).collect();
+    let mut orders = model.orders["events"].as_array().ok_or_else(|| invalid("model stress orders missing"))?.clone();
+    for (ordinal, order) in orders.iter_mut().enumerate() {
+        let key = order["sourceSignalKey"].as_str().ok_or_else(|| invalid("model stress order identity missing"))?.to_owned();
+        let proof = &account["sources"][&key];
+        order["historicalEntryOrderId"] = json!(format!("baseline:entry:{ordinal}"));
+        if let Some(fill) = settled.get(key.as_str()) {
+            order["historicalExecution"] = (*fill).clone();
+        } else if order["status"] == "simulated" {
+            let reason = proof["disposition"]["reason"].as_str().filter(|_| proof["disposition"]["kind"] == "SHORT_CIRCUITED");
+            order["historicalExecution"] = json!({"state":"NOT_ADMITTED","reason":reason.unwrap_or("no_causal_entry")});
+        }
+        if proof.is_object() { order["accountRuleEvidence"] = proof.clone(); }
+    }
+    let mut risks = model.execution_risks.clone();
+    for risk in &mut risks {
+        if let Some(key) = risk["sourceSignalKey"].as_str()
+            && let Some(proof) = account["sources"].get(key)
+        {
+            risk["accountRuleEvidence"] = proof.clone();
+        }
+    }
+    Ok(json!({"signals":model.signal_events,"risks":risks,"orders":orders,"exits":model.exit_events}))
 }

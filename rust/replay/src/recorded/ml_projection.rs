@@ -310,6 +310,7 @@ pub(super) struct ProjectedSignals {
     events: Vec<Value>,
     pub(super) risk_events: Vec<Value>,
     pub(super) exit_events: Vec<Value>,
+    pub(super) execution_risks: Vec<Value>,
 }
 
 impl ProjectedSignals {
@@ -319,7 +320,8 @@ impl ProjectedSignals {
             let timestamp = clock_label(&signal)?;
             pending.entry(timestamp).or_default().push(signal);
         }
-        Ok(Self { pending, events: Vec::new(), risk_events: Vec::new(), exit_events: Vec::new() })
+        Ok(Self { pending, events: Vec::new(), risk_events: Vec::new(), exit_events: Vec::new(),
+            execution_risks: Vec::new() })
     }
 
     pub(super) fn at(&mut self, timestamp: i64, atr: Option<f64>) -> Result<Vec<Value>> {

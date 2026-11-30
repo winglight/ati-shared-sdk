@@ -641,14 +641,16 @@ async def check_historical_studio(
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
     source_history_receipt: Mapping[str, Any] | None = None,
+    local_model_replay: bool = False,
 ) -> None:
     """Check task compatibility before queueing or preparing raw bars."""
     plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
                         start=start, end=end, execution_start=execution_start,
                         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
                         daily_clock=_owned_daily_clock(request,start,end), source_history_receipt=source_history_receipt)
+    command = "historical-studio-local-ml-check" if local_model_replay else "historical-studio-check"
     process = await asyncio.create_subprocess_exec(
-        str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
+        str(executable), command, stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -690,6 +692,7 @@ async def run_historical_studio(
     source_history_receipt: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
     report_decoder: Callable[[bytes], _Report] | None = None,
+    local_model_replay: bool = False,
 ) -> dict[str, Any] | _Report:
     """Submit one prepared task and read the native report after successful exit.
 
@@ -716,8 +719,9 @@ async def run_historical_studio(
         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
         daily_clock=daily_clock, source_history_receipt=source_history_receipt, uploaded_bars=uploaded_bars,
     )
+    command = "historical-studio-local-ml-candidate-execution" if local_model_replay else "historical-studio"
     process = await asyncio.create_subprocess_exec(
-        str(executable), "historical-studio", str(output),
+        str(executable), command, str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -782,6 +786,11 @@ async def run_historical_studio(
             if (analysis.get("report", {}).get("analysisId") != inline_stress["analysisId"]
                     or not isinstance(analysis.get("orders"), list)):
                 raise ValueError("RUST_STUDIO_INLINE_STRESS_RECEIPT_INVALID")
+            if local_model_replay and not all(
+                isinstance(analysis.get("runtimeEvents", {}).get(name), list)
+                for name in ("signals", "risks", "orders", "exits")
+            ):
+                raise ValueError("RUST_STUDIO_MODEL_RUNTIME_EVENTS_INVALID")
             report["_nativeInlineStress"] = analysis
         if inline_backtest_analysis is not None:
             sidecar = await asyncio.to_thread((output / "backtest-analysis.json").read_bytes)
