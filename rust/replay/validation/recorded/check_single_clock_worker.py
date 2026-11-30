@@ -348,9 +348,13 @@ async def verify(args):
             market = PreparedData(redis, columnar=not args.row_transport)
             packet = packet_for(args.fixture, workflow, bars, kind)
             packet["request"]["timeframes"] = packet["summary"]["timeframes"] = frames
+            if args.execution_policy:
+                packet["request"]["execution"].update(json.loads(args.execution_policy.read_text()))
             packet["request"]["execution"]["initialCash"] = args.initial_cash
             packet["request"]["execution"]["slippageModel"]["ticks"] = args.slippage_ticks
             packet["request"]["execution"]["defaultQuantity"] = args.quantity
+            if args.hard_limits:
+                packet["request"]["execution"]["hardLimits"] = args.hard_limits
             packet["request"]["execution"]["fillModel"] = {"type": args.fill_model} if kind == "backtest" else args.fill_model
             packet["request"]["execution"]["feeProfileId"] = args.fee_profile if args.commission_model is None else None
             if args.commission_model is not None:
@@ -378,7 +382,7 @@ async def verify(args):
                     packet["request"]["acceptanceRequirements"] = args.acceptance
             if args.account_loss:
                 if args.account_loss == "session":
-                    packet["request"]["execution"]["hardLimits"] = {"maxDailyLossFraction": 0.0004}
+                    packet["request"]["execution"].setdefault("hardLimits", {})["maxDailyLossFraction"] = 0.0004
                     rules = [{"ruleId": "frozen.account.session_loss", "type": "period_loss_limit", "params": {
                         "window": "trading_session", "amount": 60, "action": "flatten_and_lock_session"}}]
                 else:
@@ -505,6 +509,8 @@ def main():
     parser.add_argument("--workflow-variables", type=json.loads, help="Freeze backtest workflow variables in the request")
     parser.add_argument("--kind", action="append", choices=("backtest", "simulation"), help="Run only the selected task type")
     parser.add_argument("--account-loss", choices=("session", "floor"), help="Add a frozen account loss rule")
+    parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
+    parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")

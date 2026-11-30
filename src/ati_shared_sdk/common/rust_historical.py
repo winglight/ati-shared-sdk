@@ -239,7 +239,8 @@ def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str
     if override is not None:
         if not isinstance(override, (int, float)) or not math.isfinite(override):
             raise ValueError("RUST_STUDIO_COMMISSION_INVALID")
-        fee = quantity * max(override, 0)
+        unit_fee = max(override, 0)
+        fee = quantity * unit_fee
     elif profile_id:
         profile = resolve_fee_profile(profile_id)
         components = [component for component in profile.components if not component.asset_classes or "FUT" in component.asset_classes]
@@ -248,19 +249,21 @@ def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str
             raise ValueError("RUST_STUDIO_FEE_PROFILE_UNSUPPORTED")
         fee = float(calculate_fill_fees(
             profile, FeeFill(product=symbol, assetClass="FUT", side="buy", quantity=quantity, price=1)).total)
+        unit_fee = float(calculate_fill_fees(
+            profile, FeeFill(product=symbol, assetClass="FUT", side="buy", quantity=1, price=1)).total)
     else:
         model = str(execution.get("commissionModel") or "none").strip().lower()
         if kind == "simulation" and model in {"ibkr_default", "ibkr", "interactive_brokers"}:
             legacy_product = "".join(character for character in symbol.upper() if character.isalpha())
-            fee = quantity * (0.62 if legacy_product in {"MES", "MNQ", "MYM", "M2K"} else 0.85)
+            unit_fee = 0.62 if legacy_product in {"MES", "MNQ", "MYM", "M2K"} else 0.85
         else:
             from types import SimpleNamespace
             from .historical_runtime.economics import HistoricalEconomicsMixin
 
-            _, rate = HistoricalEconomicsMixin._commission_rate(
+            _, unit_fee = HistoricalEconomicsMixin._commission_rate(
                 SimpleNamespace(commission_per_contract=None, commission_model=model), symbol)
-            fee = quantity * rate
-    return {"symbol": symbol, "pointValue": point, "tickSize": tick, "feePerFill": fee}
+        fee = quantity * unit_fee
+    return {"symbol": symbol, "pointValue": point, "tickSize": tick, "feePerFill": fee, "feePerContract": unit_fee}
 
 
 async def check_historical_studio(

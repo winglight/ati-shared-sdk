@@ -66,8 +66,12 @@ fn risk(audit: &Audit) -> Value {
     let blocked = audit.risk_block_reasons.values().sum::<usize>() + verified;
     let count = audit.checked + blocked;
     let mut blocked_by_rule = BTreeMap::new();
+    let mut input_errors = 0;
     let reasons: Vec<_> = audit.risk_block_reasons.iter().map(|((kind, reason), count)| {
         *blocked_by_rule.entry(kind.as_str()).or_insert(0) += count;
+        if reason == "max risk per trade could not be evaluated: missing stop distance inputs" {
+            input_errors += count;
+        }
         json!({"ruleType":kind,"reason":reason,"count":count})
     }).collect();
     for (&kind, &count) in &audit.verified_blocks {
@@ -77,7 +81,7 @@ fn risk(audit: &Audit) -> Value {
         "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":verified,
         "verifiedBlocksByRuleType":audit.verified_blocks,
         "verifiedCooldownBlocks":audit.verified_blocks.get("cooldown_after_realized_loss").copied().unwrap_or(0),
-        "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
+        "riskEvaluationInputErrors":input_errors,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
 }
 
 fn orders(count: usize, not_filled: usize, days: f64, quantity: f64) -> Value {
@@ -390,6 +394,7 @@ pub(super) fn build(
     let exit_count = trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0) as usize;
     let exit = json!({"exitEvents":exit_count,"countBasis":"native_held_position_checks"});
     let n = trades.len();
+    let closed_positions = input.facts.execution.entries.len();
     let has_fills = n > 0;
     let totals_match =
         |field: &str, total: f64| (trade[field].as_f64().unwrap_or(f64::NAN) - total).abs() <= 0.01;
@@ -402,9 +407,9 @@ pub(super) fn build(
         .values()
         .all(|value| value == true);
     let reconciliation = if passed { "PASS" } else { "INSUFFICIENT" };
-    let ledger_checks = if has_fills {
-        legacy_checks.clone()
-    } else {
+    let causal_complete = audit.causal["status"] == "PASS";
+    let empty_execution = causal_complete && !has_fills;
+    let ledger_checks = if empty_execution {
         Value::Object(
             legacy_checks
                 .as_object()
@@ -413,6 +418,8 @@ pub(super) fn build(
                 .map(|k| (k.clone(), json!(true)))
                 .collect(),
         )
+    } else {
+        legacy_checks.clone()
     };
     let acceptance_req = &request["acceptanceRequirements"];
     let flip = signal["directionAlternationRate"]
@@ -495,12 +502,16 @@ pub(super) fn build(
         "riskDiagnostics":decorate(&risk,json!({"status":if evaluated>0 {"completed"}else{"incomplete_evaluator_coverage"}})),
         "exitDiagnostics":decorate(&exit,json!({"status":"observed_from_signals"})),"orderDiagnostics":decorate(&order,json!({"status":"completed","model":"sim_service.estimate"})),
         "tradeDiagnostics":{"status":trade["status"],"baseline":trade,"candidateComparisons":[],"sampleTrades":&trade_rows[..n.min(20)],"source":"simulation_trade_ledger","pricingModel":"bar_close_exit_ledger"},
-        "recommendations":recommendations,"runtimeParityShadow":null,"executionLedgerEvidence":{"schemaVersion":"simulation-execution-ledger.v2", "status":if passed || !has_fills {"PASS"} else {"FAIL"},
-            "checks":ledger_checks,"missing":[],"reasons":if passed || !has_fills {json!([])} else {json!(["native_ledger_conservation_or_economics_mismatch"])},"emptyExecution":!has_fills,
+        "recommendations":recommendations,"runtimeParityShadow":null,"executionLedgerEvidence":{"schemaVersion":"simulation-execution-ledger.v2",
+            "status":if !causal_complete {"INSUFFICIENT"} else if passed || empty_execution {"PASS"} else {"FAIL"},
+            "checks":ledger_checks,"missing":if causal_complete {json!([])} else {json!(["incomplete_native_causal_population"])},
+            "reasons":if causal_complete && !passed && !empty_execution {json!(["native_ledger_conservation_or_economics_mismatch"])} else {json!([])},
+            "emptyExecution":empty_execution,
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
         "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":has_fills.then_some(input.spec.quantity),"maxFillQuantity":has_fills.then_some(input.spec.quantity),
-             "closedPositions":n,"orderCount":n,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled,"partialExitCount":0,"calibrated":false},
+             "closedPositions":closed_positions,"orderCount":closed_positions,"estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled,
+             "partialExitCount":n-closed_positions,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
         "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},

@@ -429,6 +429,7 @@ pub(super) struct Execution {
     slippage_ticks: f64,
     quantity: f64,
     round_trip_fee: f64,
+    slice_fee_per_contract: Option<f64>,
     point_value: f64,
     tick_size: f64,
     max_holding_bars: u64,
@@ -440,7 +441,8 @@ impl Default for Execution {
         Self {
             initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
-            round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, max_holding_bars: 0, fill: FillModel::NextOpen,
+            round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, slice_fee_per_contract: Some(super::ledger::FEE_PER_SIDE),
+            max_holding_bars: 0, fill: FillModel::NextOpen,
         }
     }
 }

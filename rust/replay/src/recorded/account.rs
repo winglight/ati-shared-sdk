@@ -122,6 +122,7 @@ pub(super) enum Step {
     AccountBlocked { time: i64, occurrence: usize },
     AccountCancelled { time: i64 },
     EntryExpired { time: i64 },
+    EntryNotApplied { time: i64, at_close: bool },
     EntryEndOfWindow,
 }
 
@@ -190,7 +191,7 @@ impl Account {
             Step::Admission { .. } => 3,
             Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
             | Step::RiskBlocked { .. } | Step::EntryExpired { .. } | Step::EntryEndOfWindow
-            | Step::AccountCancelled { .. } => 1,
+            | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),
         };
         self.steps.push((before, event));

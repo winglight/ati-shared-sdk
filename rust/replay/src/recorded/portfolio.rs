@@ -70,12 +70,38 @@ enum CompiledRule<'a> {
     TimeWindowGate { id: &'a str, windows: Vec<TradingWindow> },
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct HardLimits {
+pub(super) struct HardLimits {
     allow_short: Option<bool>,
     max_gross_leverage: Option<f64>,
     max_position_fraction: Option<f64>,
+}
+
+impl HardLimits {
+    pub(super) fn valid(self) -> bool {
+        [self.max_gross_leverage, self.max_position_fraction].into_iter().flatten().all(positive)
+    }
+
+    pub(super) fn rejects_short(self, side: Side) -> bool { self.allow_short == Some(false) && side == Side::Short }
+
+    pub(super) fn measures_exposure(self) -> bool {
+        self.max_gross_leverage.is_some() || self.max_position_fraction.is_some()
+    }
+
+    pub(super) fn exposure_rejection(self, equity: f64, gross: f64, proposed: f64) -> Option<&'static str> {
+        if !positive(equity) || !positive(proposed) || !gross.is_finite() || gross < 0.0 {
+            return Some("invalid_entry_exposure_evidence");
+        }
+        if self.max_gross_leverage.is_some_and(|limit| gross + proposed > equity * limit) {
+            return Some("maxGrossLeverage_exceeded");
+        }
+        // This shared-account owner admits at most one held lot per symbol.
+        if self.max_position_fraction.is_some_and(|limit| proposed > equity * limit) {
+            return Some("maxPositionFraction_exceeded");
+        }
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -191,8 +217,7 @@ impl Plan {
             || self.studio_backtest.is_some() && self.studio_chart_points.is_none()
             || self.studio_simulation.is_some() && (self.studio_run_id.is_none() || self.studio_backtest.is_some())
             || !self.slippage_ticks.is_finite() || self.slippage_ticks < 0.0
-            || [self.hard_limits.max_gross_leverage, self.hard_limits.max_position_fraction].into_iter()
-                .flatten().any(|limit| !positive(limit))
+            || !self.hard_limits.valid()
         {
             return Err(invalid("invalid prepared shared-account plan"));
         }
@@ -549,25 +574,15 @@ impl<'a> Account<'a> {
 
     fn exposure_rejection(&self, slot: usize, side: Side, quantity: u32, price: f64) -> Result<Option<&'static str>> {
         let limits = &self.plan.hard_limits;
-        if limits.allow_short == Some(false) && side == Side::Short {
+        if limits.rejects_short(side) {
             return Ok(Some("short_entries_prohibited"));
         }
-        if limits.max_gross_leverage.is_none() && limits.max_position_fraction.is_none() {
+        if !limits.measures_exposure() {
             return Ok(None);
         }
         let (equity, gross) = self.mark_to_market()?;
         let proposed = f64::from(quantity) * price * self.markets[slot].source.point_value;
-        if equity <= 0.0 || !proposed.is_finite() {
-            return Ok(Some("invalid_entry_exposure_evidence"));
-        }
-        if limits.max_gross_leverage.is_some_and(|limit| gross + proposed > equity * limit) {
-            return Ok(Some("maxGrossLeverage_exceeded"));
-        }
-        // There is at most one held lot for this instrument.
-        if limits.max_position_fraction.is_some_and(|limit| proposed > equity * limit) {
-            return Ok(Some("maxPositionFraction_exceeded"));
-        }
-        Ok(None)
+        Ok(limits.exposure_rejection(equity, gross, proposed))
     }
 
     fn mark_to_market(&self) -> Result<(f64, f64)> {

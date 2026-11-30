@@ -15,8 +15,8 @@ use super::{
         Bar, Display, ReportInput, ReportReplay, ReportSpec,
         account::{AccountReceipt, utc_clock},
         ledger::{ReportExecution, ReportFacts},
-        portfolio::account_risk::Rules as AccountRules,
-        studio::{SignalSummary, SingleClockReport, Sources, trace},
+        portfolio::{HardLimits, account_risk::Rules as AccountRules},
+        studio::{EntryRejection, SignalSummary, SingleClockReport, Sources, trace},
     },
 };
 
@@ -32,6 +32,8 @@ pub(in crate::recorded) struct Plan {
     pub(super) risk_spec: Option<Value>,
     #[serde(skip)]
     pub(super) account_rules: Option<AccountRules>,
+    #[serde(skip)]
+    pub(super) exposure_limits: HardLimits,
     #[serde(skip)]
     account_configuration: Option<Value>,
     chart: Option<Chart>,
@@ -52,6 +54,7 @@ pub(in crate::recorded) struct Instrument {
     point_value: f64,
     tick_size: f64,
     fee_per_fill: f64,
+    fee_per_contract: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -100,7 +103,7 @@ impl Plan {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
-            account_rules: None, account_configuration,
+            account_rules: None, account_configuration, exposure_limits: HardLimits::default(),
         }.validate(true)
     }
 
@@ -128,6 +131,17 @@ impl Plan {
             .transpose()?.flatten();
         let valid_risk_version = |spec: &Value| matches!(spec["schemaVersion"].as_str(),
             Some("strategy-risk-runtime.v3" | "effective-risk-runtime.v3"));
+        let exposure_limits = if execution["hardLimits"].is_null() { HardLimits::default() } else {
+            let mut limits = execution["hardLimits"].as_object().cloned().ok_or_else(|| invalid("invalid frozen execution limits"))?;
+            if let Some(fraction) = limits.remove("maxDailyLossFraction").filter(|value| !value.is_null()) {
+                if fraction.as_f64().is_none_or(|fraction| fraction <= 0.0 || fraction > 1.0) || account_rules.is_none() {
+                    return Err(invalid("frozen daily loss fraction has no valid account binding"));
+                }
+            }
+            let exposure_limits: HardLimits = serde_json::from_value(Value::Object(limits))?;
+            if !exposure_limits.valid() { return Err(invalid("invalid frozen exposure limit")); }
+            exposure_limits
+        };
         let fill = &execution["fillModel"];
         let fill = match (simulation, fill) {
             (true, value) if value == "next_bar_open" => FillModel::NextOpen,
@@ -157,6 +171,11 @@ impl Plan {
             None => mnq_commission(execution, quantity)?,
         };
         let round_trip_fee = (commission * multiplier) * 2.0;
+        let slice_fee_per_contract = match &self.instrument {
+            Some(instrument) => instrument.fee_per_contract.filter(|unit| unit.is_finite() && *unit >= 0.0
+                && (*unit * quantity - instrument.fee_per_fill).abs() <= 1e-9),
+            None => Some(mnq_commission(execution, 1.0)?),
+        }.map(|fee| fee * multiplier);
         if !round_trip_fee.is_finite() {
             return Err(invalid("RUST_STUDIO_COMMISSION_INVALID"));
         }
@@ -195,10 +214,6 @@ impl Plan {
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
-            || !execution["hardLimits"].is_null() && (account_rules.is_none()
-                || execution["hardLimits"].as_object().is_none_or(|limits| {
-                    limits.keys().any(|key| key != "maxDailyLossFraction" && !limits[key].is_null())
-                }))
         {
             return Err(invalid("unsupported single-clock Studio request"));
         }
@@ -244,7 +259,9 @@ impl Plan {
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         self.width = width;
         self.account_rules = account_rules;
-        self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee, max_holding_bars, fill };
+        self.exposure_limits = exposure_limits;
+        self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
+            slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)
     }
 
@@ -292,6 +309,7 @@ impl Plan {
 }
 
 pub(in crate::recorded) struct Capture<'a> {
+    entry_rejections: Vec<EntryRejection>,
     plan: &'a Plan,
     start: i64,
     end: i64,
@@ -325,6 +343,7 @@ impl<'a> Capture<'a> {
         std::fs::create_dir(output)?;
         let stream = (!report_only).then(|| File::create_new(output.join("events.jsonl")).map(BufWriter::new)).transpose()?;
         Ok(Self {
+            entry_rejections: Vec::new(),
             plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
             trace: Trace { limit: trace_limit, ..Trace::default() }, account: None,
@@ -352,7 +371,7 @@ impl<'a> Capture<'a> {
                     _ => exits += 1,
                 }
             }
-            self.trace.event(&self.plan.run_id, bar.end, &row, self.plan.execution.quantity)?;
+            self.trace.event(&self.plan.run_id, bar.end, &row)?;
             if let Some(stream) = &mut self.stream {
                 json_line(stream, row)?;
             }
@@ -371,6 +390,7 @@ impl<'a> Capture<'a> {
             }
         }
         self.trades.extend(step.trades);
+        self.entry_rejections.extend(step.entry_rejections);
         if step.observations.is_some() {
             self.account = step.observations;
         }
@@ -397,7 +417,7 @@ impl<'a> Capture<'a> {
         if let Some(mut stream) = self.stream.take() {
             stream.flush()?;
         }
-        if execution.bars == 0 || execution.entries.len() != self.trades.len() {
+        if execution.bars == 0 || execution.exits.len() != self.trades.len() {
             return Err(invalid("incomplete single-clock Studio report facts"));
         }
         if self.account.is_some() && self.signals.buys + self.signals.sells != self.sources.len() {
@@ -421,6 +441,7 @@ impl<'a> Capture<'a> {
                 sources: self.sources, trades: self.trades, trace, signals: self.signals,
                 source_digest, risk_spec: self.plan.risk_spec.clone(),
                 account_configuration: self.plan.account_configuration.clone(),
+                entry_rejections: self.entry_rejections,
             }),
         })
     }
@@ -438,7 +459,7 @@ struct Trace {
 }
 
 impl Trace {
-    fn event(&mut self, run_id: &str, close: i64, row: &Value, quantity: f64) -> Result<()> {
+    fn event(&mut self, run_id: &str, close: i64, row: &Value) -> Result<()> {
         let kind = row[0].as_str().ok_or_else(|| invalid("missing lifecycle event kind"))?;
         let at = utc_clock(row[1].as_i64().ok_or_else(|| invalid("missing lifecycle event clock"))?);
         let source = row.as_array().and_then(|values| values.last()).and_then(Value::as_str)
@@ -454,7 +475,7 @@ impl Trace {
             "RISK" if row[2] == false => json!({"allowed":false,"ruleId":row[3],"decision":row[4]}),
             "RISK" => json!({"allowed":row[2]}),
             "ORDER" => json!({"state":row[2],"quantity":row[3].as_f64().ok_or_else(|| invalid("missing submitted quantity"))?,"orderId":row[4]}),
-            "FILL" => json!({"price":row[2],"quantity":quantity,"orderId":row[4]}),
+            "FILL" => json!({"price":row[2],"quantity":row[3],"orderId":row[4]}),
             "ORDER_TERMINAL" => {
                 let mut facts = json!({"lifecycleState":row[2],"appliedEntry":row[3],"orderId":row[5]});
                 if !row[4].is_null() {
@@ -465,7 +486,7 @@ impl Trace {
             "EE_DECISION" => json!({"action":row[2],"ruleId":row[3]}),
             "EE" | "EXIT" => json!({
                 "reason":row[2],"ruleId":row[3],"price":row[4],"grossPnl":row[5],"commission":row[6],
-                "netPnl":row[7],"orderId":row[8],"tradeId":row[9],"quantity":quantity,
+                "netPnl":row[7],"orderId":row[8],"tradeId":row[9],"quantity":row[10],
             }),
             _ => return Err(invalid("unsupported Studio lifecycle event")),
         };

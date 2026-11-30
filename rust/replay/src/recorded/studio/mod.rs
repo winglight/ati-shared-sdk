@@ -85,6 +85,13 @@ pub(super) struct SingleClockReport {
     pub(super) source_digest: String,
     pub(super) risk_spec: Option<Value>,
     pub(super) account_configuration: Option<Value>,
+    pub(super) entry_rejections: Vec<EntryRejection>,
+}
+
+pub(super) struct EntryRejection {
+    pub(super) time: i64,
+    pub(super) price: f64,
+    pub(super) reason: &'static str,
 }
 
 #[derive(Default)]
@@ -105,8 +112,8 @@ struct Trade<'a> {
 }
 
 impl Trade<'_> {
-    fn position(&self) -> Value {
-        json!({"sourceSignalKey":self.source.key,"side":self.fill.side.position(),"quantity":self.row["quantity"],
+    fn position(&self, quantity: f64) -> Value {
+        json!({"sourceSignalKey":self.source.key,"side":self.fill.side.position(),"quantity":quantity,
                "entryPrice":self.fill.price,"pointValue":self.row["pointValue"]})
     }
 }
@@ -246,20 +253,26 @@ fn trades<'a>(
         .iter()
         .map(|entry| (entry.time, entry))
         .collect();
-    if entries.len() != input.facts.execution.exits.len() {
-        return Err(invalid("Studio requires all entry lots to be settled"));
+    if entries.len() != input.facts.execution.entries.len() {
+        return Err(invalid("Studio entry fills must have unique identities"));
     }
-    let mut consumed = std::collections::BTreeSet::new();
-    input.facts.execution.exits.iter().enumerate().map(|(index, exit)| {
+    let mut remaining: BTreeMap<_, _> = entries.keys().map(|&time| (time, input.spec.quantity)).collect();
+    let trades = input.facts.execution.exits.iter().enumerate().map(|(index, exit)| {
         let fill = entries.get(&exit.entry_time).ok_or_else(|| invalid("missing report fill"))?;
-        if !consumed.insert(exit.entry_time) || exit.time <= fill.time {
-            return Err(invalid("invalid or repeated report settlement"));
+        if exit.time <= fill.time {
+            return Err(invalid("invalid report settlement time"));
         }
         let source = sources.get(&(fill.source, fill.source_occurrence)).ok_or_else(|| invalid("missing report source"))?;
+        let open_quantity = remaining.get_mut(&exit.entry_time).expect("quantity for saved entry fill");
         if let ReportReplay::SingleClock(report) = &input.replay {
             let row = report.trades.get(index).ok_or_else(|| invalid("missing native trade detail"))?;
+            let settled = row["quantity"].as_f64().filter(|quantity| *quantity > 0.0 && *quantity <= *open_quantity)
+                .ok_or_else(|| invalid("native settlement quantity exceeds its fill"))?;
+            *open_quantity -= settled;
             return Ok(Trade { fill, exit, source, row: row.clone() });
         }
+        if *open_quantity <= 0.0 { return Err(invalid("repeated report settlement")); }
+        *open_quantity = 0.0;
         let rule = exit.protection.as_ref().map(|_| exit.reason.as_str());
         let mut row = trade_row(TradeExecution {
             index, side: fill.side, entry_time: fill.time, exit_time: exit.time,
@@ -277,7 +290,11 @@ fn trades<'a>(
                 "experimentId":"baseline","maePoints":-exit.mae.abs(),"mfePoints":exit.mfe}));
         }
         Ok(Trade { fill, exit, source, row })
-    }).collect()
+    }).collect::<Result<Vec<_>>>()?;
+    if remaining.values().any(|quantity| *quantity != 0.0) {
+        return Err(invalid("Studio requires all entry lots to be settled"));
+    }
+    Ok(trades)
 }
 
 fn request(input: &ReportInput, simulation: bool) -> Result<Value> {

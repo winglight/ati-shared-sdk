@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END, HORIZONS, PREPARED_SOURCE, sample_indices};
 use super::utc_z;
 use serde::Serialize;
@@ -122,16 +124,18 @@ pub(super) fn build(
     let count = trades.len();
     let risk: Vec<_> = trades.iter().filter_map(|trade| {
         let risk = &trade.row["initialStopRisk"];
-        risk["initialRiskPoints"].as_f64().filter(|points| *points > 0.0)
-            .zip(risk["initialRiskAmount"].as_f64().filter(|amount| *amount > 0.0))
+        let quantity = trade.row["quantity"].as_f64().filter(|quantity| *quantity > 0.0)?;
+        let points = risk["initialRiskPoints"].as_f64().filter(|points| *points > 0.0)?;
+        let amount = risk["initialRiskAmount"].as_f64().filter(|amount| *amount > 0.0)?;
+        Some((quantity, points, amount))
     }).collect();
     let observed = risk.len();
-    let quantity = input.spec.quantity;
-    let weighted_risk: f64 = risk.iter().map(|&(points, _)| points * quantity).sum();
-    let total_amount: f64 = risk.iter().map(|&(_, amount)| amount).sum();
+    let settled_quantity: f64 = risk.iter().map(|&(quantity, _, _)| quantity).sum();
+    let weighted_risk: f64 = risk.iter().map(|&(quantity, points, _)| quantity * points).sum();
+    let total_amount: f64 = risk.iter().map(|&(_, _, amount)| amount).sum();
     let risk_summary = json!({"schemaVersion":"initial-stop-risk.v1","basis":"CLOSED_LOT_QUANTITY","state":if observed == 0 {"UNKNOWN"} else if observed == count {"COMPLETE"} else {"PARTIAL"},
-        "closedLots":count,"observedLots":observed,"unknownLots":count-observed,"meanInitialRiskPoints":(observed>0).then(||weighted_risk/(quantity * observed as f64)),
-        "meanInitialRiskAmount":(observed>0).then(||mean(total_amount,observed)),"maxInitialRiskAmount":risk.into_iter().map(|(_, amount)|amount).reduce(f64::max),
+        "closedLots":count,"observedLots":observed,"unknownLots":count-observed,"meanInitialRiskPoints":(settled_quantity>0.0).then(||weighted_risk/settled_quantity),
+        "meanInitialRiskAmount":(observed>0).then(||mean(total_amount,observed)),"maxInitialRiskAmount":risk.into_iter().map(|(_, _, amount)|amount).reduce(f64::max),
         "interpretation":"DESCRIPTIVE_NOT_PAIRED_ENTRIES_OR_PORTFOLIO_RISK","includesGapSlippageAndFees":false});
     let profit: f64 = data.wins.iter().sum();
     let loss: f64 = data.losses.iter().sum();
@@ -151,12 +155,29 @@ pub(super) fn build(
         "orderRunnerExitProtection":{"planned":0,"filled":0,"fallbackUsed":0,"avgAttempts":0.0,"avgRealizedSlippageTicks":0.0}});
 
     let mut markers = Vec::with_capacity(count * 2);
+    let mut last_entry = None;
     for trade in trades {
         let buy = trade.fill.side.action() == "BUY";
-        markers.push(json!({"time":utc_clock(trade.fill.time),"position":if buy{"belowBar"}else{"aboveBar"},"color":if buy{"#16a34a"}else{"#dc2626"},
-            "shape":if buy{"arrowUp"}else{"arrowDown"},"text":format!("{} entry",trade.fill.side.position()),"price":trade.fill.price}));
+        if last_entry != Some(trade.fill.time) {
+            markers.push(json!({"time":utc_clock(trade.fill.time),"position":if buy{"belowBar"}else{"aboveBar"},"color":if buy{"#16a34a"}else{"#dc2626"},
+                "shape":if buy{"arrowUp"}else{"arrowDown"},"text":format!("{} entry",trade.fill.side.position()),"price":trade.fill.price}));
+            last_entry = Some(trade.fill.time);
+        }
         markers.push(json!({"time":utc_clock(trade.exit.time),"position":if buy{"aboveBar"}else{"belowBar"},"color":"#2563eb",
             "shape":if buy{"arrowDown"}else{"arrowUp"},"text":format!("exit {:.2}",trade.exit.net),"price":trade.exit.price,"tradeId":trade.row["tradeId"]}));
+    }
+    if let ReportReplay::SingleClock(report) = &input.replay {
+        let mut rejection_counts = BTreeMap::new();
+        for rejection in &report.entry_rejections {
+            let text = format!("Entry blocked: {}", rejection.reason);
+            *rejection_counts.entry(text.clone()).or_insert(0) += 1;
+            markers.push(json!({"time":utc_clock(rejection.time),"position":"aboveBar","color":"#dc2626",
+                "shape":"square","text":text,"price":rejection.price}));
+        }
+        if !rejection_counts.is_empty() {
+            markers.sort_by_cached_key(|marker| marker["time"].as_str().unwrap_or_default().to_owned());
+            execution["entryRejections"] = json!(rejection_counts);
+        }
     }
     let (mut equity, mut drawdown) = (Vec::new(), Vec::new());
     let points = input.display.as_ref().map_or(5000, |display| display.points);
@@ -174,6 +195,8 @@ pub(super) fn build(
     let mut chart = Vec::new();
     let mut buy_and_hold = Vec::new();
     let mut entry_rows = Vec::new();
+    let comparison_quantity = trades.iter().find_map(|trade| trade.row["quantity"].as_f64().filter(|quantity| *quantity > 0.0))
+        .unwrap_or(input.spec.quantity);
     if let Some(display) = &input.display {
         let initial = display.sampled.first().expect("validated chart");
         for index in sample_indices(display.sampled.len(), display.points) {
@@ -193,7 +216,7 @@ pub(super) fn build(
                 closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
             });
             buy_and_hold.push(Point { time: utc_clock(bar.start),
-                value: input.spec.initial_cash + (bar.close - initial.close) * quantity * input.spec.point_value });
+                value: input.spec.initial_cash + (bar.close - initial.close) * comparison_quantity * input.spec.point_value });
         }
         for trade in trades {
             let closes = if display.virtual_windows {

@@ -116,8 +116,8 @@ def project_event(event):
         "ORDER_TERMINAL": ("lifecycleState", "appliedEntry", "reason", "orderId"),
         "FILL": ("price", "quantity", "orderId"),
         "EE_DECISION": ("action", "ruleId"),
-        "EE": ("reason", "ruleId", "price", "grossPnl", "commission", "netPnl", "orderId", "tradeId"),
-        "EXIT": ("reason", "ruleId", "price", "grossPnl", "commission", "netPnl", "orderId", "tradeId"),
+        "EE": ("reason", "ruleId", "price", "grossPnl", "commission", "netPnl", "orderId", "tradeId", "quantity"),
+        "EXIT": ("reason", "ruleId", "price", "grossPnl", "commission", "netPnl", "orderId", "tradeId", "quantity"),
     }
     return [kind, epoch(event["timestamp"]), *(facts.get(key) for key in fields[kind]), event["sourceKey"]]
 

@@ -104,7 +104,7 @@ impl Audit {
                 "sourceIdentity":identity,"configurationDigest":config_digest,"orderIdentity":null})).is_none(),"duplicate source occurrence")?;
         }
         let fills: BTreeMap<_, _> = trades.iter().map(|t| (t.fill.time, t)).collect();
-        let settlements: BTreeMap<_, _> = trades.iter().map(|t| (t.exit.time, t)).collect();
+        let mut settlements = trades.iter();
         let mut journal = Vec::new();
         let mut risk_block_reasons = BTreeMap::new();
         let mut verified_checks = BTreeMap::new();
@@ -116,7 +116,7 @@ impl Audit {
         let (mut sequence, mut checked, mut blocked, mut advances) = (0, 0, 0, 0);
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
-        let mut active: Option<&Trade> = None;
+        let mut active: Option<(&Trade, f64)> = None;
         let mut cash = input.spec.initial_cash;
         let mut orders = capture_orders.then(Vec::new);
         let mut last_loss = None;
@@ -124,6 +124,7 @@ impl Audit {
         let mut session_balance = input.spec.initial_cash;
         let mut settled = BTreeSet::new();
         let mut unfilled = BTreeSet::new();
+        let mut missing_account_evidence = Vec::new();
         for (before, step) in &receipt.steps {
             require(
                 *before >= sequence,
@@ -159,9 +160,9 @@ impl Audit {
                         require(row["sessionStartBalance"] == session_balance && row["hardBreach"] == false
                             && row["sessionLocked"] == false && row["action"] == "allow", "invalid default account state transition")?;
                     }
-                    require(row["position"] == active.map_or(Value::Null, Trade::position), "invalid account exposure observation")?;
+                    require(row["position"] == active.map_or(Value::Null, |(lot, quantity)| lot.position(quantity)), "invalid account exposure observation")?;
                     if row["phase"] == "post_fill_account_observation" {
-                        let lot = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
+                        let (lot, _) = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
                         let proof = proofs
                             .get_mut(lot.source.key.as_str())
                             .ok_or_else(|| invalid("post-fill advance has no proof"))?;
@@ -201,7 +202,7 @@ impl Audit {
                             .ok_or_else(|| invalid("missing native risk rejection"))?;
                         let result = &decision["result"];
                         match result["type"].as_str() {
-                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position")) => {
+                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
                             }
@@ -327,7 +328,7 @@ impl Audit {
                         .ok_or_else(|| invalid("blocked proof missing"))?;
                     let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
                     require(
-                        active.is_some_and(|trade| trade.source.key == *blocker)
+                        active.is_some_and(|(trade, _)| trade.source.key == *blocker)
                             && proof["disposition"].is_null()
                             && prior_observation.is_some_and(|row| row["eventTime"] == close),
                         "blocked entry does not have its referenced lot",
@@ -404,7 +405,7 @@ impl Audit {
                             && active.is_none()
                             && lot.fill.time > lot.fill.source
                             && lot.fill.price > 0.0
-                            && lot.row["quantity"] == input.spec.quantity,
+                            && lot.row["entryOrder"]["filledEntryQuantity"] == input.spec.quantity,
                         "invalid fill identity",
                     )?;
                     let proof = proofs
@@ -444,39 +445,45 @@ impl Audit {
                     *fill_counts.entry(day).or_insert(0) += 1;
                     filled_entries.push(json!({"orderId":key,"sourceSignalKey":key,"filledAt":at,
                         "journalSequence":sequence,"tradingDay":date(day),"tradingTimezone":"UTC"}));
-                    active = Some(lot);
+                    active = Some((lot, input.spec.quantity));
                 }
-                Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. } => {
+                Step::EntryExpired { .. } | Step::EntryEndOfWindow | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } => {
                     let (key, submission) = pending_entry.take()
                         .ok_or_else(|| invalid("terminal entry is missing its submission"))?;
                     require(active.is_none() && unfilled.insert(key), "invalid terminal entry with exposure")?;
                     let (time, state, quantity) = match step {
                         Step::EntryExpired { time } => (utc_clock(*time), "EXPIRED", json!(1.0)),
                         Step::AccountCancelled { time } => (utc_clock(*time).replace('T', " "), "CANCELLED", json!(1.0)),
+                        Step::EntryNotApplied { time, at_close } => {
+                            // At the open a market order may touch before the
+                            // stop validation rejects the proposed position.
+                            if !at_close { missing_account_evidence.push("missing_native_unfilled_disposition"); }
+                            (utc_clock(*time).replace('T', " "), if *at_close { "REJECTED" } else { "FILLED" }, json!(1.0))
+                        }
                         _ => (utc_clock(input.spec.end), "END_OF_WINDOW", json!(0)),
                     };
                     sequence += 1;
                     journal.push(pending(sequence, time, key, state, Some(submission), quantity));
                 }
                 Step::Settlement { time } => {
-                    let lot = active
-                        .take()
-                        .ok_or_else(|| invalid("settlement has no active lot"))?;
+                    let (entry, open_quantity) = active.ok_or_else(|| invalid("settlement has no active lot"))?;
+                    let lot = settlements.next().ok_or_else(|| invalid("settlement has no report trade"))?;
                     let key = lot.source.key.as_str();
+                    let quantity = lot.row["quantity"].as_f64().filter(|quantity| *quantity > 0.0 && *quantity <= open_quantity)
+                        .ok_or_else(|| invalid("settlement exceeds observed account exposure"))?;
                     require(
-                        settlements.contains_key(time)
-                            && lot.exit.time == *time
-                            && settled.insert(key)
+                        lot.exit.time == *time && entry.fill.time == lot.fill.time && entry.source.key == key
+                            && settled.insert(lot.row["tradeId"].as_str().ok_or_else(|| invalid("missing native settlement identity"))?)
                             && lot.fill.time >= input.spec.start
                             && *time <= input.facts.execution.last_bar + input.spec.primary_bar_seconds,
                         "settlement failed causal identity or chronology",
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
-                    let gross = price_delta * input.spec.quantity * lot.fill.side.direction() * input.spec.point_value;
+                    let gross = price_delta * quantity * lot.fill.side.direction() * input.spec.point_value;
                     require(
                         lot.exit.price > 0.0
                             && lot.exit.gross == gross
-                            && lot.exit.fee == input.spec.round_trip_fee
+                            && (lot.exit.fee - input.spec.round_trip_fee * quantity / input.spec.quantity).abs() <= 1e-9
                             && lot.exit.net == gross - lot.exit.fee,
                         "settlement economics do not reconcile",
                     )?;
@@ -488,7 +495,9 @@ impl Audit {
                     )?;
                     sequence += 1;
                     journal.push(event(sequence,"settlement","realized_settlement",lot.row["exitTime"].as_str().expect("native exit clock").to_owned(),
-                        json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":input.spec.quantity,"balance":cash,"position":lot.position()})));
+                        json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":quantity,"balance":cash,"position":lot.position(quantity)})));
+                    let remaining = open_quantity - quantity;
+                    active = (remaining > 0.0).then_some((entry, remaining));
                 }
             }
         }
@@ -506,7 +515,7 @@ impl Audit {
                 && active.is_none()
                 && pending_entry.is_none()
                 && settled.len() == trades.len()
-                && checked == trades.len() + not_filled
+                && checked == filled_entries.len() + not_filled
                 && blocked + checked + risk_blocked == sources.len()
                 && proofs.iter().all(|(&key, proof)| {
                     !proof["disposition"].is_null()
@@ -563,12 +572,14 @@ impl Audit {
             "startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),"timeframe":request["timeframe"],"observedBars":bars,"expectedBars":bars,
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
         let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked+risk_blocked,"orderEvents":checked,"tradeEvents":trades.len(),
-            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":trades.len(),"notAdmitted":blocked,"notFilled":not_filled,"rejectedOrders":0});
+            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked,"notFilled":not_filled,"rejectedOrders":0});
+        let account_passed = missing_account_evidence.is_empty();
+        let status = if account_passed { "PASS" } else { "INSUFFICIENT" };
         let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
-            "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":true,"filledEntryConservation":true});
-        let summary = json!({"schemaVersion":VERSION,"status":"PASS","scope":SCOPE,"crossRunnerParity":false,
-            "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":[],"reasons":[]});
+            "tradeChronology":true,"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":true});
+        let summary = json!({"schemaVersion":VERSION,"status":status,"scope":SCOPE,"crossRunnerParity":false,
+            "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":missing_account_evidence,"reasons":[]});
         let identity = input.spec.request_identity.clone().unwrap_or_else(|| json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
             "workflowHash":null,"requestHash":digest(request),"candidateHash":null,"planHash":null,"engineDigest":null,"executionContractHash":null,
             "sourceFingerprint":null,"window":{"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end)}}));
@@ -584,10 +595,11 @@ impl Audit {
             "sourceStreamDigest":source_digest,"countsDigest":digest(&counts),"causalChecksDigest":digest(&checks),
             "accountSummaryDigest":digest(&summary),"coverage":population});
         attestation["receiptDigest"] = json!(digest(&attestation));
-        let causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":"PASS","scope":"SHARED_HISTORICAL_REPLAY_STREAM",
-            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":[],"reasons":[],"issueCounts":{},
-            "sourceStreamDigest":attestation["sourceStreamDigest"],"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+input.spec.primary_bar_seconds),
-            "counts":counts,"accountRuleEvidence":summary,"accountAuditReceipt":attestation});
+        let mut causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":status,"scope":"SHARED_HISTORICAL_REPLAY_STREAM",
+            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":[],"issueCounts":{},
+            "sourceStreamDigest":source_digest,"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+input.spec.primary_bar_seconds),
+            "counts":counts,"accountRuleEvidence":summary});
+        if account_passed { causal["accountAuditReceipt"] = attestation; }
         Ok(Self {
             account,
             causal,
