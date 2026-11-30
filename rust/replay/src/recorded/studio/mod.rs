@@ -461,6 +461,10 @@ pub(super) fn build(
             let rows = model_settlements::render(&input, &trades, &model.orders)?;
             if let Some(account) = model_account::render(&input, model, &trades, &rows)? {
                 if let Some(causal) = model_account::causal(&report, model, &account, &rows)? {
+                    if causal["status"] == "INSUFFICIENT" {
+                        report["executionLedgerEvidence"]["status"] = json!("INSUFFICIENT");
+                        report["executionLedgerEvidence"]["missing"] = json!(["incomplete_native_causal_population"]);
+                    }
                     report["causalEvidence"] = causal;
                 }
                 report["accountRuleLedger"] = account;

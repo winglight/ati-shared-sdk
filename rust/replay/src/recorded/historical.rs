@@ -706,18 +706,27 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
 }
 
 pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit: usize) -> Result<()> {
-    run_task(output, source, trace_limit, false)
+    run_task(output, source, trace_limit, LocalModel::Disabled)
 }
 
-pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read) -> Result<()> {
-    run_task(output, source, studio::trace::DEFAULT_LIMIT, true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalModel {
+    Disabled,
+    Projection,
+    Execution,
 }
 
-fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_replay: bool) -> Result<()> {
+pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read, candidate_execution: bool) -> Result<()> {
+    let mode = if candidate_execution { LocalModel::Execution } else { LocalModel::Projection };
+    run_task(output, source, studio::trace::DEFAULT_LIMIT, mode)
+}
+
+fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: LocalModel) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
+    let local_ml_replay = local_model != LocalModel::Disabled;
     let report_request = local_ml_replay.then(|| plan.request.clone());
     let overlay = if local_ml_replay {
         if plan.kind != "simulation" || plan.daily_clock_owner.is_some() {
@@ -765,7 +774,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
-        let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
+        let mut ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
             task_exit_rules(&plan.request, &workflow)?.as_ref())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
@@ -779,12 +788,19 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
             if source.read(&mut [0])? != 0 {
                 return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
             }
-            if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
-                let projection = program.candidate_projection(&rows, start, ledger, overlay)?;
-                return studio::write_json(output, "candidate-projection.json", &projection);
-            }
-            let split = rows.partition_point(|bar| bar.start < start);
-            let mut projection = super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?;
+            let candidate = overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay."));
+            let mut projection = if candidate {
+                let projection = program.candidate_projection(&rows, start, &mut ledger, overlay)?;
+                studio::write_json(output, "candidate-projection.json", &projection)?;
+                if local_model != LocalModel::Execution { return Ok(()); }
+                program = single_clock::compile_for_request(&workflow, &plan.request, true)?;
+                ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
+                    task_exit_rules(&plan.request, &workflow)?.as_ref())?;
+                projection
+            } else {
+                let split = rows.partition_point(|bar| bar.start < start);
+                super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?
+            };
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
                 return Err(invalid("ml_projected_signals_invalid"));
             };

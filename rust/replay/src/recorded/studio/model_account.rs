@@ -313,11 +313,16 @@ pub(super) fn causal(report: &Value, model: &ModelReport, account: &Value, trade
     let mut risks = BTreeMap::new();
     let mut non_entry = 0;
     let mut blocked = 0;
+    let mut vetted_holds = Vec::new();
+    let mut accepted_holds = Vec::new();
     for risk in &model.risk_events {
         let key = field(risk, "sourceSignalKey")?;
         let order_identity = take_fields(risk, &["sourceSignalKey", "timestamp", "symbol", "side"]);
-        if order_identity != take_fields(&risk["signal"], &["sourceSignalKey", "timestamp", "symbol", "side"])
-            || risks.insert(key, order_identity).is_some()
+        let mut signal_identity = take_fields(&risk["signal"], &["sourceSignalKey", "timestamp", "symbol", "side"]);
+        if let Some(action) = risk["signal"]["action"].as_str() {
+            signal_identity["side"] = json!(action);
+        }
+        if order_identity != signal_identity || risks.insert(key, order_identity).is_some()
         {
             return Ok(None);
         }
@@ -327,6 +332,10 @@ pub(super) fn causal(report: &Value, model: &ModelReport, account: &Value, trade
         match risk["side"].as_str() {
             Some("BUY" | "SELL") if proofs.contains_key(key) => {}
             Some("EXIT_LONG" | "EXIT_SHORT") if !proofs.contains_key(key) => non_entry += 1,
+            Some("HOLD") if risk["signal"]["modelDecision"]["action"] == "VETO" && !proofs.contains_key(key) => {
+                vetted_holds.push(key);
+                if decision != "block" { accepted_holds.push(key); }
+            }
             _ => return Ok(None),
         }
     }
@@ -363,19 +372,24 @@ pub(super) fn causal(report: &Value, model: &ModelReport, account: &Value, trade
             return Ok(None);
         }
     }
-    if !filled.is_empty() || risks.len() != orders.len() + non_entry + blocked {
+    if !filled.is_empty() || risks.len() != orders.len() + non_entry + blocked + accepted_holds.len() {
         return Ok(None);
     }
-    let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,
-        "riskDecisionsSupported":true,"orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,
+    let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":vetted_holds.is_empty(),
+        "riskDecisionsSupported":true,"orderSourceCoverage":accepted_holds.is_empty(),"admissionClassified":true,"tradeSourceCoverage":true,
         "uniqueTradeEvents":true,"filledEntryConservation":true,"entryIdentityMatches":true,"tradeChronology":true,
         "tradeEconomics":true,"accountRuleEvidence":true});
-    Ok(Some(json!({"schemaVersion":"simulation-causal-evidence.v2","status":"PASS",
+    let missing_count = vetted_holds.len() + accepted_holds.len();
+    let missing = vetted_holds.iter().map(|key|format!("riskSourceCoverage:{key}:unsupported_source_action"))
+        .chain(accepted_holds.iter().map(|key|format!("orderSourceCoverage:{key}:missing_entry_disposition")))
+        .take(50).collect::<Vec<_>>();
+    let issue_counts = if missing_count == 0 { json!({}) } else { json!({"missing":missing_count}) };
+    Ok(Some(json!({"schemaVersion":"simulation-causal-evidence.v2","status":if missing.is_empty() {"PASS"} else {"INSUFFICIENT"},
         "scope":"INTERNAL_SIMULATION_CAUSAL_ACCOUNTING","source":"native_full_baseline_event_ledgers","crossRunnerParity":false,
         "checks":checks,"counts":{"sourceOccurrences":risks.len(),"riskEvents":model.risk_events.len(),
             "orderEvents":orders.len(),"tradeEvents":trades.len(),"riskBlocked":blocked,"nonEntrySignals":non_entry,
             "filledEntries":fills,"notAdmitted":not_admitted,"notFilled":0,"rejectedOrders":rejected},
-        "missing":[],"reasons":[],"issueCounts":{},"accountRuleEvidence":{"schemaVersion":VERSION,
+        "missing":missing,"reasons":[],"issueCounts":issue_counts,"accountRuleEvidence":{"schemaVersion":VERSION,
             "status":"PASS","scope":"ACCOUNT_DECISION_ATTESTATION","crossRunnerParity":false,
             "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":0,"missing":[],"reasons":[]}})))
 }

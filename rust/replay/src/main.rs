@@ -83,9 +83,10 @@ fn run() -> Result<()> {
         }
     }
     if let [command, output] = args.as_slice()
-        && command == "historical-studio-local-ml-replay"
+        && (command == "historical-studio-local-ml-replay" || command == "historical-studio-local-ml-candidate-execution")
     {
-        return recorded::run_local_ml_replay(&PathBuf::from(output), io::stdin().lock());
+        return recorded::run_local_ml_replay(&PathBuf::from(output), io::stdin().lock(),
+            command == "historical-studio-local-ml-candidate-execution");
     }
     if let [command, output] = args.as_slice()
         && command == "historical-studio"

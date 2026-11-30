@@ -381,7 +381,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     return report, perf_counter() - start
 
 
-async def run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress=None):
+async def run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress=None, candidate_execution=False):
     from ati_shared_sdk.common.market_data.history_execution import execution_start
     from ati_shared_sdk.common.rust_historical import _encode_plan, _write_series
     from ati_shared_sdk.common.historical_runtime.account_evidence import account_rule_configuration, account_evidence_enabled
@@ -399,8 +399,9 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
         effective_risk_spec=effective, account_configuration=account, simulation_execution_calibration=calibration,
         inline_stress=inline_stress,
     )
+    command = "historical-studio-local-ml-candidate-execution" if candidate_execution else "historical-studio-local-ml-replay"
     process = await asyncio.create_subprocess_exec(
-        str(args.rust_bin), "historical-studio-local-ml-replay", str(output),
+        str(args.rust_bin), command, str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     error = asyncio.create_task(process.stderr.read())
@@ -428,7 +429,8 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
 
 async def capture_native_ml_execution(args, run_id, workflow, request, market, calibration, inline_stress):
     output = args.output / "native-ml-execution"
-    await run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress)
+    await run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress,
+                        candidate_execution=request.ml_decision_overlay is not None)
     candidate = json.loads((output / "ml-execution-evidence.json").read_bytes())
     legacy = [json.loads(line) for line in
               (args.output / "simulation-python-legacy-events.jsonl").read_text().splitlines()]
@@ -910,8 +912,6 @@ async def verify(args):
                     direct_overlays = ({"mlSignalScoreOverlay"}, {"mlTargetPositionOverlay"})
                     if set(overlay) not in direct_overlays + ({"mlDecisionOverlay"},):
                         raise ValueError("expected one frozen simulation overlay")
-                    if args.verify_ml_execution and set(overlay) not in direct_overlays:
-                        raise ValueError("standalone execution requires a signal-score or target-position overlay")
                     packet["request"].update(overlay)
                 if args.simulation_stress:
                     packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 100}

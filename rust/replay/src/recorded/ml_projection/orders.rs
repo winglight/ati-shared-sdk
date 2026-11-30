@@ -131,14 +131,19 @@ pub(in crate::recorded) fn execution_signal(risk: &Value, request: &Value) -> Va
     let mut signal = risk["signal"].clone();
     signal["riskDecision"] = risk["decision"].clone();
     signal["riskAdjustments"] = risk["adjustments"].clone();
-    if request["exitEngine"]["source"] != "strategy_signal" {
-        if let Some(row) = signal.as_object_mut() {
-            row.retain(|key, _| !matches!(key.as_str(),
-                "stopLoss" | "stop_loss" | "stopPrice" | "stop_price" | "takeProfits" | "take_profit_targets"
-                | "takeProfit" | "take_profit" | "targetPrice" | "target_price" | "atrMultiple" | "atr_multiple"
-                | "stopDistancePoints" | "stop_distance_points" | "hardStopPoints" | "initialRiskPoints"));
-        }
-        signal["exitPrioritySource"] = json!("runtime_ee_spec");
-    }
+    runtime_exit_priority(&mut signal, request);
     signal
+}
+
+pub(in crate::recorded) fn runtime_exit_priority(signal: &mut Value, request: &Value) {
+    if request["exitEngine"]["source"] == "strategy_signal" {
+        return;
+    }
+    if let Some(row) = signal.as_object_mut() {
+        row.retain(|key, _| !matches!(key.as_str(),
+            "stopLoss" | "stop_loss" | "stopPrice" | "stop_price" | "takeProfits" | "take_profit_targets"
+            | "takeProfit" | "take_profit" | "targetPrice" | "target_price" | "atrMultiple" | "atr_multiple"
+            | "stopDistancePoints" | "stop_distance_points" | "hardStopPoints" | "initialRiskPoints"));
+    }
+    signal["exitPrioritySource"] = json!("runtime_ee_spec");
 }

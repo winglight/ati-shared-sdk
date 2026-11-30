@@ -8,6 +8,7 @@ struct Position {
     lot: Lot,
     high: f64,
     low: f64,
+    stop_rule: Option<String>,
 }
 
 #[derive(Default)]
@@ -18,28 +19,27 @@ pub(in crate::recorded::single_clock) struct ExitPreview {
 
 impl ExitPreview {
     pub(in crate::recorded::single_clock) fn observe(
-        &mut self, ledger: &Ledger<'_>, bar: Bar, source: Option<Value>, symbol: &str, index: usize,
+        &mut self, ledger: &Ledger<'_>, bar: Bar, raw_sources: &[Value], symbol: &str, index: usize,
     ) -> Result<()> {
-        let source = source.map(|signal| Ledger::projected_source(bar, signal, symbol)).transpose()?;
-        let sources = source.as_slice();
+        let sources = raw_sources.iter().map(|signal| Ledger::projected_source(bar, signal.clone(), symbol))
+            .collect::<Result<Vec<_>>>()?;
         if let Some(position) = &mut self.position {
-            let reason = position.evaluate(ledger, bar, sources, &mut self.events)?;
+            let reason = position.evaluate(ledger, bar, &sources, &mut self.events)?;
             if let Some(reason) = reason {
                 self.position = None;
                 if reason != "reverse_signal" { return Ok(()); }
             }
         }
-        if let Some(signal) = &source
-            && let Some(position) = &self.position
-            && signal.row["targetPositionTransition"] == true
-            && signal.row["targetPosition"].as_i64().is_some_and(|target| target as f64 != position.lot.side.direction())
+        if let Some(position) = &self.position
+            && sources.iter().any(|signal| signal.row["targetPositionTransition"] == true
+                && signal.row["targetPosition"].as_i64().is_some_and(|target| target as f64 != position.lot.side.direction()))
         {
             self.events.push(json!({"experimentId":"baseline","timestamp":utc_clock(bar.end),"symbol":symbol,
                 "side":position.lot.side.position(),"source":"strategy_spec_target_position_adapter",
                 "decision":{"action":{"type":"EXIT_POSITION"},"source":{"owner":"StrategySpec","ruleId":"target-position-transition"}}}));
             self.position = None;
         }
-        if self.position.is_none() && let Some(signal) = sources.first() && let Some(side) = signal.entry_side() {
+        if self.position.is_none() && let Some((signal,side)) = sources.iter().find_map(|signal| signal.entry_side().map(|side|(signal,side))) {
             let price = signal.row["entryPrice"].as_f64().ok_or_else(|| invalid("ml_exit_preview_price_missing"))?;
             let quantity = signal.row["quantity"].as_f64().unwrap_or(1.0);
             let order = EntryOrder {
@@ -51,8 +51,8 @@ impl ExitPreview {
                 initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,
                 trailing_updated_stop:false,triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
                 regular_hours:false,model_exit:None };
-            let mut position = Position {lot, high:bar.high, low:bar.low};
-            if position.evaluate(ledger, bar, sources, &mut self.events)?.is_none() {
+            let mut position = Position {lot, high:bar.high, low:bar.low, stop_rule:None};
+            if position.evaluate(ledger, bar, &sources, &mut self.events)?.is_none() {
                 self.position = Some(position);
             }
         }
@@ -84,8 +84,17 @@ impl Position {
         let hard_stop = raw_stop.map(|stop| quantize(stop, tick, side == Side::Short));
         let mut explanation = position_facts(lot, bar, self.high, self.low);
         let terminal = ledger.exit.terminal(lot, bar, atr, hard_stop, signals, None, tick);
+        let crossed = lot.stop.filter(|stop| (bar.close - stop) * direction <= 0.0);
         let mut chosen_signal = None;
-        let (action, reason, rule, priority, layer, target) = if let Some(ExitDecision { reason, rule, priority, signal_index, partial, .. }) = terminal {
+        let (action, reason, rule, priority, layer, target) = if let Some(stop) = crossed
+            && terminal.as_ref().is_none_or(|decision| decision.priority < 95)
+        {
+            explanation["stopThresholdPrice"] = json!(stop);
+            explanation["breachPoints"] = json!((bar.close-stop).abs());
+            explanation["sourceStop"] = json!("currentStopPrice");
+            explanation["sourceStopRuleId"] = json!(self.stop_rule);
+            ("EXIT_POSITION", "current_stop_crossed", self.stop_rule.as_deref(), 95, "risk", Some(stop))
+        } else if let Some(ExitDecision { reason, rule, priority, signal_index, partial, .. }) = terminal {
             if partial.is_some() {
                 return Err(invalid("ml_exit_preview_partial_exit_not_covered"));
             }
@@ -131,6 +140,7 @@ impl Position {
             if stop.priority != 60 { return Err(invalid("ml_exit_preview_profit_stop_not_covered")); }
             add_stop_facts(&mut explanation, raw_stop, Some(stop.price), tick);
             let (action, _) = adjustment.apply(lot);
+            self.stop_rule = Some(stop.rule.to_owned());
             let reason = if action == "PLACE_STOP" {"initial_stop"} else {"tighten_stop"};
             (action, reason, Some(stop.rule), stop.priority, "risk", Some(stop.price))
         } else {

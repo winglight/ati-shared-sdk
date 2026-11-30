@@ -2173,7 +2173,11 @@ impl<'a> Ledger<'a> {
         let mut rules = Vec::new();
         let mut reasons = Vec::new();
         let source = if matches!(action, "EXIT_LONG" | "EXIT_SHORT") {
-            "strategy_spec_target_position_adapter"
+            if signal["targetPositionTransition"] == true {
+                "strategy_spec_target_position_adapter"
+            } else {
+                "explicit_exit_signal"
+            }
         } else if let Some(spec) = self.report_risk.filter(|spec| spec.as_object().is_some_and(|spec| !spec.is_empty())) {
             match self.exit.stop.as_ref().map(|(_, stop)| stop) {
                 Some(HardStop::Atr { multiplier }) => enriched["atrMultiple"] = json!(multiplier),
@@ -2210,13 +2214,13 @@ impl<'a> Ledger<'a> {
             "decision":decision,"source":source,"reasons":reasons,"ruleResults":rules,"adjustments":{},"signal":enriched}))
     }
 
-    pub(super) fn close_projected_bar(&mut self, bar: Bar, open: OpenBar, signal: Option<Value>,
+    pub(super) fn close_projected_bar(&mut self, bar: Bar, open: OpenBar, signals: Vec<Value>,
                                       symbol: &str, last: bool) -> Result<Events> {
         if bar.start < self.score_start {
             return Ok(open.events);
         }
-        let sources = signal.map(|signal| Self::projected_source(bar, signal, symbol)).transpose()?
-            .into_iter().collect();
+        let sources = signals.into_iter().map(|signal| Self::projected_source(bar, signal, symbol))
+            .collect::<Result<Vec<_>>>()?;
         self.close_sources(bar, bar.start, None, open, sources, last)
     }
 

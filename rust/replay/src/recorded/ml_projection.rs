@@ -12,7 +12,7 @@ use crate::{Result, invalid};
 pub(super) mod candidate;
 mod orders;
 
-pub(super) use orders::{estimate_orders, execution_signal};
+pub(super) use orders::estimate_orders;
 
 
 #[derive(Deserialize)]
@@ -302,7 +302,7 @@ pub(crate) fn run(source: impl Read, output: impl Write) -> Result<()> {
 }
 
 pub(super) struct ProjectedSignals {
-    pending: BTreeMap<i64, Value>,
+    pending: BTreeMap<i64, Vec<Value>>,
     events: Vec<Value>,
     pub(super) risk_events: Vec<Value>,
     pub(super) exit_events: Vec<Value>,
@@ -310,24 +310,26 @@ pub(super) struct ProjectedSignals {
 
 impl ProjectedSignals {
     pub(super) fn new(signals: Vec<Value>) -> Result<Self> {
-        let mut pending = BTreeMap::new();
+        let mut pending = BTreeMap::<i64, Vec<Value>>::new();
         for signal in signals {
             let timestamp = clock_label(&signal)?;
-            if pending.insert(timestamp, signal).is_some() {
-                return Err(invalid("ml_projected_signal_clock_duplicate"));
-            }
+            pending.entry(timestamp).or_default().push(signal);
         }
         Ok(Self { pending, events: Vec::new(), risk_events: Vec::new(), exit_events: Vec::new() })
     }
 
-    pub(super) fn at(&mut self, timestamp: i64, atr: Option<f64>) -> Result<Option<Value>> {
-        let Some(mut signal) = self.pending.remove(&timestamp) else { return Ok(None) };
-        signal["sourceSignalKey"] = json!(occurrence_key(&signal)?);
-        if let Some(atr) = atr {
-            signal["atr"] = json!(atr);
+    pub(super) fn at(&mut self, timestamp: i64, atr: Option<f64>) -> Result<Vec<Value>> {
+        let mut batch = self.pending.remove(&timestamp).unwrap_or_default();
+        for signal in &mut batch {
+            if signal["sourceSignalKey"].is_null() {
+                signal["sourceSignalKey"] = json!(occurrence_key(signal)?);
+            }
+            if signal["atr"].is_null() && let Some(atr) = atr {
+                signal["atr"] = json!(atr);
+            }
         }
-        self.events.push(signal.clone());
-        Ok(Some(signal))
+        self.events.extend(batch.iter().cloned());
+        Ok(batch)
     }
 
     pub(super) fn finish(self) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
@@ -370,8 +372,11 @@ pub(super) fn diagnostics(
     }
     signal["replaySources"] = json!(sources);
     set_signal_target(&mut signal, request, days);
-    let overlay = if metrics["schemaVersion"] == "ml-target-position-overlay.v1" {
+    let schema = metrics["schemaVersion"].as_str().unwrap_or_default();
+    let overlay = if schema == "ml-target-position-overlay.v1" {
         "mlTargetPositionOverlay"
+    } else if schema.starts_with("ml-candidate-decision-overlay.") {
+        "mlDecisionOverlay"
     } else {
         "mlSignalScoreOverlay"
     };
@@ -398,4 +403,28 @@ pub(super) fn diagnostics(
     set_order_reference(&mut order, reference);
     json!({"signalMetrics":signal,"riskDiagnostics":risk,"orderDiagnostics":order,
         "exitDiagnostics":{"status":"observed_from_signals","exitEvents":exit_events.len()}})
+}
+
+pub(super) fn executable_signal(signal: Value, risk: &Value, request: &Value) -> Option<Value> {
+    if matches!(risk["decision"].as_str(), Some("allow" | "degrade")) {
+        return matches!(signal["action"].as_str(), Some("BUY" | "SELL" | "EXIT_LONG" | "EXIT_SHORT"))
+            .then(|| orders::execution_signal(risk, request));
+    }
+    if signal["targetPositionTransition"] == true {
+        let previous = signal["previousTargetPosition"].as_i64();
+        let target = signal["targetPosition"].as_i64();
+        if matches!((previous, target), (Some(1), Some(-1)) | (Some(-1), Some(1))) {
+            let mut signal = signal;
+            let action = if previous == Some(1) {"EXIT_LONG"} else {"EXIT_SHORT"};
+            signal["action"] = json!(action);
+            signal["side"] = json!(action);
+            signal["targetPosition"] = json!(0);
+            signal["riskDecision"] = risk["decision"].clone();
+            signal["riskBlockedTargetPosition"] = json!(target);
+            signal["reason"] = json!("target_position_reversal_entry_blocked_by_risk");
+            orders::runtime_exit_priority(&mut signal, request);
+            return Some(signal);
+        }
+    }
+    None
 }

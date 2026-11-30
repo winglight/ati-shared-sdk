@@ -1528,7 +1528,7 @@ impl<'workflow> Program<'workflow> {
     }
 
     pub(super) fn candidate_projection(
-        &mut self, bars: &[Bar], start: i64, mut ledger: lifecycle::Ledger<'_>, overlay: Value,
+        &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>, overlay: Value,
     ) -> Result<Value> {
         if self.stateful || self.requires_context() {
             return Err(invalid("independent model candidate proof requires one vectorized market source"));
@@ -1631,22 +1631,19 @@ impl<'workflow> Program<'workflow> {
             let mut open = ledger.open_source_bar(bar, daily)?;
             if let Some(projected) = &mut projected_signals {
                 if bar.start >= score_start {
-                    let signal = projected.at(bar.start, ledger.current_atr())?;
-                    let mut preview_signal = None;
-                    if let Some(signal) = &signal {
-                        let mut event = ledger.projected_risk(bar, signal, &plan.request)?;
-                        if event["decision"] == "allow" {
-                            preview_signal = Some(super::ml_projection::execution_signal(&event, &plan.request));
-                        }
-                        if let Some(requirements) = &projected_requirements
-                            && matches!(signal["action"].as_str(), Some("BUY" | "SELL"))
-                        {
+                    let batch = projected.at(bar.start, ledger.current_atr())?;
+                    let mut eligible = Vec::new();
+                    for signal in batch {
+                        let mut event = ledger.projected_risk(bar, &signal, &plan.request)?;
+                        let action = signal["action"].as_str().unwrap_or_default();
+                        if let Some(requirements) = &projected_requirements && matches!(action, "BUY" | "SELL") {
                             event["accountRuleRequirements"] = requirements.clone();
                         }
+                        eligible.extend(super::ml_projection::executable_signal(signal, &event, &plan.request));
                         projected.risk_events.push(event);
                     }
-                    exit_preview.observe(&ledger, bar, preview_signal, self.symbol, scored)?;
-                    let step = ledger.close_projected_bar(bar, open, signal, self.symbol, last)?;
+                    exit_preview.observe(&ledger, bar, &eligible, self.symbol, scored)?;
+                    let step = ledger.close_projected_bar(bar, open, eligible, self.symbol, last)?;
                     capture.observe(bar, scored, step)?;
                     scored += 1;
                 }
