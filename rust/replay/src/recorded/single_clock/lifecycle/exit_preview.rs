@@ -1,0 +1,164 @@
+//! Signal-time exit diagnostics retained by the legacy simulation report.
+//! The execution ledger reconciles actual fills separately from this diagnostic path.
+
+use super::{Bar, ConditionalExit, EntryOrder, ExitDecision, HardStop, Ledger, Lot, Result, Side,
+    SourceSignal, invalid, json, quantize, utc_clock, Value};
+
+struct Position {
+    lot: Lot,
+    high: f64,
+    low: f64,
+}
+
+#[derive(Default)]
+pub(in crate::recorded::single_clock) struct ExitPreview {
+    position: Option<Position>,
+    pub(in crate::recorded::single_clock) events: Vec<Value>,
+}
+
+impl ExitPreview {
+    pub(in crate::recorded::single_clock) fn observe(
+        &mut self, ledger: &Ledger<'_>, bar: Bar, source: Option<Value>, symbol: &str, index: usize,
+    ) -> Result<()> {
+        let source = source.map(|signal| Ledger::projected_source(bar, signal, symbol)).transpose()?;
+        let sources = source.as_slice();
+        if let Some(position) = &mut self.position {
+            let reason = position.evaluate(ledger, bar, sources, &mut self.events)?;
+            if let Some(reason) = reason {
+                self.position = None;
+                if reason != "reverse_signal" { return Ok(()); }
+            }
+        }
+        if let Some(signal) = &source
+            && let Some(position) = &self.position
+            && signal.row["targetPositionTransition"] == true
+            && signal.row["targetPosition"].as_i64().is_some_and(|target| target as f64 != position.lot.side.direction())
+        {
+            self.events.push(json!({"experimentId":"baseline","timestamp":utc_clock(bar.end),"symbol":symbol,
+                "side":position.lot.side.position(),"source":"strategy_spec_target_position_adapter",
+                "decision":{"action":{"type":"EXIT_POSITION"},"source":{"owner":"StrategySpec","ruleId":"target-position-transition"}}}));
+            self.position = None;
+        }
+        if self.position.is_none() && let Some(signal) = sources.first() && let Some(side) = signal.entry_side() {
+            let price = signal.row["entryPrice"].as_f64().ok_or_else(|| invalid("ml_exit_preview_price_missing"))?;
+            let quantity = signal.row["quantity"].as_f64().unwrap_or(1.0);
+            let order = EntryOrder {
+                source_time:bar.start,source_index:index,source_occurrence:0,source_key:signal.key.clone(),id:String::new(),
+                side,symbol:symbol.to_owned(),feedback_reference:None,next_open:None,required_exit:None,
+                references:signal.row["referenceLevels"].clone(),effective_stop:None,route_owner:None,
+            };
+            let lot = Lot { entry:bar.start,entry_raw:price,entry_price:price,quantity,initial_quantity:quantity,side,
+                initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,
+                trailing_updated_stop:false,triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
+                regular_hours:false };
+            let mut position = Position {lot, high:bar.high, low:bar.low};
+            if position.evaluate(ledger, bar, sources, &mut self.events)?.is_none() {
+                self.position = Some(position);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Position {
+    fn evaluate(
+        &mut self, ledger: &Ledger<'_>, bar: Bar, signals: &[SourceSignal<'_>], events: &mut Vec<Value>,
+    ) -> Result<Option<&'static str>> {
+        let lot = &mut self.lot;
+        let atr = ledger.current_atr();
+        let tick = ledger.terms.tick_size;
+        let side = lot.side;
+        let direction = side.direction();
+        let movement = (bar.close - lot.entry_price) * direction;
+        lot.bars += 1;
+        self.high = self.high.max(bar.high);
+        self.low = self.low.min(bar.low);
+        lot.watermark = if side == Side::Long { self.high } else { self.low };
+        lot.observe_excursion(bar.high);
+        lot.observe_excursion(bar.low);
+        let raw_stop = ledger.exit.stop.as_ref().and_then(|(_, stop)| {
+            let distance = stop.distance(lot.entry_price, atr)?;
+            let raw = lot.entry_price - direction * distance;
+            lot.initial_risk.get_or_insert(distance);
+            Some(raw)
+        });
+        let hard_stop = raw_stop.map(|stop| quantize(stop, tick, side == Side::Short));
+        let mut explanation = json!({"currentPrice":bar.close,"entryPrice":lot.entry_price,
+            "currentRR":lot.initial_risk.filter(|risk| *risk>0.0).map_or(0.0,|risk|movement/risk),
+            "initialRiskPoints":lot.initial_risk,"unrealizedPnLPoints":movement,"holdingBars":lot.bars,
+            "holdingSeconds":bar.end-lot.entry,"highWatermark":self.high,"lowWatermark":self.low,
+            "mfePoints":lot.mfe,"maePoints":lot.mae,"previousStopPrice":lot.stop,"previousTakeProfitPrice":lot.target});
+        let terminal = ledger.exit.terminal(lot, bar, atr, hard_stop, signals, None, tick);
+        let mut chosen_signal = None;
+        let (action, reason, rule, priority, layer, target) = if let Some(ExitDecision { reason, rule, priority, signal_index, partial, .. }) = terminal {
+            if partial.is_some() {
+                return Err(invalid("ml_exit_preview_partial_exit_not_covered"));
+            }
+            let mut target = Some(bar.close);
+            let layer = match reason {
+                "reverse_signal" => {
+                    let signal = &signals[signal_index.expect("reverse signal owner")];
+                    let ownership = ledger.exit.reverse_rule.as_ref().expect("compiled reverse rule");
+                    explanation["positionSide"] = json!(side.position().to_ascii_lowercase());
+                    explanation["signalSide"] = json!(if side == Side::Long {"short"} else {"long"});
+                    explanation["signalAction"] = json!(if side == Side::Long {"SELL"} else {"BUY"});
+                    explanation["signalRouteKey"] = signal.row["routeKey"].clone();
+                    explanation["ownerRouteKey"] = Value::Null;
+                    explanation["ownershipScope"] = json!(if ownership.owner_only {"entry_route_only"} else {"any_route"});
+                    explanation["policy"] = json!(if ownership.reduce_only {"reduce_only"} else {"close_only"});
+                    chosen_signal = Some(&signal.row);
+                    "state"
+                }
+                "time_stop_max_holding" => {
+                    let (_, conditional) = ledger.exit.exits.iter().find(|(id, _)| id == rule)
+                        .ok_or_else(|| invalid("ml_exit_preview_holding_rule_missing"))?;
+                    if let ConditionalExit::MaxHolding { bars, seconds } = conditional {
+                        explanation["maxBars"] = json!(if *bars == u64::MAX {0} else {*bars});
+                        explanation["maxSeconds"] = json!(if *seconds == i64::MAX {0} else {*seconds});
+                    }
+                    "risk"
+                }
+                "atr_hard_stop_crossed" | "hard_stop_crossed" | "percent_hard_stop_crossed" => {
+                    target = hard_stop;
+                    add_stop_facts(&mut explanation, raw_stop, hard_stop, tick);
+                    let stop = &ledger.exit.stop.as_ref().expect("compiled hard stop").1;
+                    let distance = stop.distance(lot.entry_price, atr);
+                    explanation["hardStopPoints"] = json!(distance);
+                    explanation["rawHardStopPoints"] = json!(distance);
+                    if let HardStop::Atr { multiplier } = stop {
+                        explanation["atr"] = json!(atr);
+                        explanation["atrMultiple"] = json!(multiplier);
+                    }
+                    if let HardStop::Percent(percent) = stop { explanation["percent"] = json!(percent); }
+                    "risk"
+                }
+                _ => return Err(invalid(format!("ml_exit_preview_rule_not_covered:{reason}"))),
+            };
+            ("EXIT_POSITION", reason, Some(rule), priority, layer, target)
+        } else if let Some(adjustment) = ledger.exit.protection_adjustment(lot, hard_stop, bar.close, atr, tick) {
+            let super::ProtectionAdjustment::Stop(stop) = adjustment else {
+                return Err(invalid("ml_exit_preview_target_update_not_covered"));
+            };
+            if stop.priority != 60 { return Err(invalid("ml_exit_preview_profit_stop_not_covered")); }
+            add_stop_facts(&mut explanation, raw_stop, Some(stop.price), tick);
+            let (action, _) = adjustment.apply(lot);
+            let reason = if action == "PLACE_STOP" {"initial_stop"} else {"tighten_stop"};
+            (action, reason, Some(stop.rule), stop.priority, "risk", Some(stop.price))
+        } else {
+            ("NO_ACTION", "no_rule_triggered", None, 0, "none", None)
+        };
+        events.push(json!({"experimentId":"baseline","timestamp":utc_clock(bar.end),"symbol":lot.order.symbol,
+            "side":side.position(),"source":"evaluate_ee","signal":chosen_signal,
+            "decision":{"eeId":null,"action":{"type":action,"reason":reason,"targetPrice":target,
+                "orderType":null,"quantity":lot.quantity,"closePercent":null},
+            "source":{"layer":layer,"ruleId":rule,"priority":priority},"explanation":explanation,
+            "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}}}));
+        Ok((action == "EXIT_POSITION").then_some(reason))
+    }
+}
+
+fn add_stop_facts(explanation: &mut Value, raw: Option<f64>, stop: Option<f64>, tick: f64) {
+    explanation["rawStopThresholdPrice"] = json!(raw);
+    explanation["stopThresholdPrice"] = json!(stop);
+    explanation["priceIncrement"] = json!(tick);
+}

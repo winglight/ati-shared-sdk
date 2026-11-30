@@ -78,28 +78,66 @@ fn window_days(input: &ReportInput) -> f64 {
 }
 
 fn signals(sources: &Sources, days: f64, non_entry: usize) -> Value {
-    let n = sources.len() + non_entry;
-    let raw: Vec<_> = sources
-        .values()
-        .map(|source| &source.signal["action"])
-        .collect();
-    let annual = n as f64 * YEAR / days.max(1.0);
-    let flips = raw
-        .windows(2)
-        .filter(|window| window[0] != window[1])
-        .count();
-    let adj = raw.len().saturating_sub(1);
-    let denominator = adj.max(1) as f64;
+    let mut metrics = signal_statistics(sources.len() + non_entry,
+        sources.values().filter_map(|source| source.signal["action"].as_str()), days);
+    metrics["replaySources"] = json!(["shared_historical_workflow_replay"]);
+    metrics["countBasis"] = json!("complete_source_occurrences");
+    metrics
+}
+
+pub(in crate::recorded) fn signal_statistics<'a>(
+    count: usize, sides: impl IntoIterator<Item = &'a str>, days: f64,
+) -> Value {
+    let annual = count as f64 * YEAR / days.max(1.0);
+    let (mut buys, mut sells, mut flips, mut repeats) = (0, 0, 0, 0);
+    let mut previous = None;
+    for side in sides {
+        match side {
+            "BUY" => buys += 1,
+            "SELL" => sells += 1,
+            _ => continue,
+        }
+        if let Some(previous) = previous {
+            if previous == side { repeats += 1; } else { flips += 1; }
+        }
+        previous = Some(side);
+    }
+    let denominator = (flips + repeats).max(1) as f64;
     let flip_ratio = round(flips as f64 / denominator, 4);
-    let repeat_ratio = round((adj - flips) as f64 / denominator, 4);
-    let buys = raw.iter().filter(|x| ***x == "BUY").count();
-    json!({"signalCount":n,"replaySources":["shared_historical_workflow_replay"],"windowDays":round(days.max(1.0),2),
+    let repeat_ratio = round(repeats as f64 / denominator, 4);
+    json!({"signalCount":count,"windowDays":round(days.max(1.0),2),
         "calendarDaysPerYear":YEAR,"tradingDaysPerYear":TRADING_YEAR,"annualizedSignals":round(annual,4),"avgSignalsPerDay":round(annual/TRADING_YEAR,4),
         "targetSignalsPerDay":null,"targetSignalsSource":"not_configured","targetSignalsComparable":true,"targetSignalsCompatibility":"comparable",
         "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"signalTargetDeviationRatio":null,"excessSignalRatio":null,"signalShortfallRatio":null,
         "directionAlternationRate":flip_ratio,"directionRepeatRate":repeat_ratio,"trendFlipRate":flip_ratio,"sameDirectionRepeatRate":repeat_ratio,
         "directionSequencePolicy":"raw_signal_sequence","trendStabilityAssessment":"direction_sequence_diagnostic",
-        "buySignals":buys,"sellSignals":raw.len()-buys,"countBasis":"complete_source_occurrences"})
+        "buySignals":buys,"sellSignals":sells})
+}
+
+pub(in crate::recorded) fn set_signal_target(signal: &mut Value, request: &Value, days: f64) -> Option<f64> {
+    let objective = request["optimizationObjective"].as_str().unwrap_or(OBJECTIVE);
+    signal["optimizationObjective"] = json!(objective);
+    signal["primaryObjective"] = json!(objective_description(objective));
+    let sweep = &request["template"]["parameterSweep"];
+    let target = ["targetSignalsPerDay", "target_signals_per_day"].iter()
+        .find_map(|field| suggested_number(&sweep[*field])).filter(|target| *target > 0.0);
+    if let Some(target) = target {
+        let count = signal["signalCount"].as_u64().expect("observed signal count") as f64;
+        let average = count * YEAR / days.max(1.0) / TRADING_YEAR;
+        signal["targetSignalsPerDay"] = json!(target);
+        signal["targetSignalsSource"] = json!("request.template.parameterSweep.targetSignalsPerDay");
+        signal["signalTargetDeviationRatio"] = json!(round((average - target).abs() / target, 4));
+        signal["excessSignalRatio"] = json!(round((average / target - 1.0).max(0.0), 4));
+        signal["signalShortfallRatio"] = json!(round((1.0 - average / target).max(0.0), 4));
+    }
+    target
+}
+
+pub(in crate::recorded) fn set_order_reference(order: &mut Value, reference: Option<&OrderReference>) {
+    order["referenceOrdersPerDay"] = reference.map_or(Value::Null, |item| json!(item.value));
+    order["referenceOrdersSource"] = json!(reference.map_or("not_configured", |item| &item.source));
+    order["referenceComparable"] = json!(reference.is_none_or(|item| item.comparable));
+    order["referenceCompatibility"] = json!(reference.map_or("comparable", |item| &item.compatibility));
 }
 
 fn risk(audit: &Audit) -> Value {
@@ -469,20 +507,7 @@ pub(super) fn build(
     let mut signal = signals(sources, days, non_entry);
     let objective = request["optimizationObjective"].as_str().unwrap_or(OBJECTIVE);
     let description = objective_description(objective);
-    signal["optimizationObjective"] = json!(objective);
-    signal["primaryObjective"] = json!(description);
-    let sweep = &request["template"]["parameterSweep"];
-    let target = ["targetSignalsPerDay", "target_signals_per_day"].iter()
-        .find_map(|field| suggested_number(&sweep[*field])).filter(|target| *target > 0.0);
-    if let Some(target) = target {
-        let count = signal["signalCount"].as_u64().expect("observed signal count") as f64;
-        let average = count * YEAR / days.max(1.0) / TRADING_YEAR;
-        signal["targetSignalsPerDay"] = json!(target);
-        signal["targetSignalsSource"] = json!("request.template.parameterSweep.targetSignalsPerDay");
-        signal["signalTargetDeviationRatio"] = json!(round((average - target).abs() / target, 4));
-        signal["excessSignalRatio"] = json!(round((average / target - 1.0).max(0.0), 4));
-        signal["signalShortfallRatio"] = json!(round((1.0 - average / target).max(0.0), 4));
-    }
+    let target = set_signal_target(&mut signal, request, days);
     let risk = risk(&audit);
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
     let mut order = orders(
@@ -493,11 +518,8 @@ pub(super) fn build(
     );
     let mut order_gap = None;
     let mut order_gap_ratio = None;
+    set_order_reference(&mut order, input.spec.simulation_order_reference.as_ref());
     if let Some(reference) = &input.spec.simulation_order_reference {
-        order["referenceOrdersPerDay"] = json!(reference.value);
-        order["referenceOrdersSource"] = json!(reference.source);
-        order["referenceComparable"] = json!(reference.comparable);
-        order["referenceCompatibility"] = json!(reference.compatibility);
         let average = order["avgOrdersPerDay"].as_f64().expect("observed order frequency");
         let gap = round(average - reference.value, 4);
         order_gap = Some(gap);

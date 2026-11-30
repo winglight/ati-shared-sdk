@@ -931,7 +931,19 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     };
     let output = graph.output();
     let output_config = config(output, "execution.trade_signal_batch")?;
-    let decision = input(output, "decision", "$")?;
+    let mut decision = input(output, "decision", "$")?;
+    let mut signal_guards = Vec::new();
+    while graph.node_type(decision) == "risk.signal_guardrails" {
+        config(decision, "risk.signal_guardrails")?;
+        if !workflow["runtimeSemanticsSpec"].is_null() {
+            return Err(invalid("workflow_semantic_owner_conflict"));
+        }
+        if graph.incoming(decision).len() != 1 {
+            return Err(invalid("historical signal guardrails with snapshot inputs require a native snapshot source"));
+        }
+        signal_guards.push(decision);
+        decision = input(decision, "decision", "$")?;
+    }
     let routed = if graph.node_type(decision) == "control.position_ownership_gate" {
         let symbol = workflow["executionProfile"]["symbol"].as_str().ok_or_else(|| invalid("missing routing symbol"))?;
         Some(routing::Definition::discover(&graph,decision,symbol)?)
@@ -1057,7 +1069,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let (symbol, timeframe) = asof::source_identity(source_config)?;
     let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
-    let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, upstream, source_node]).collect();
+    let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, upstream, source_node])
+        .chain(signal_guards.iter().copied()).collect();
     if let Some(route) = &routed { counted.extend(route.nodes.iter().copied()); } else { counted.insert(decision); }
     for node in merge_nodes {
         if counted.insert(node) {
@@ -1086,7 +1099,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     }
     let node_count = counted.len() + usize::from(feedback);
     let decision_edges = routed.as_ref().map_or(3, |route| 2 + route.edges);
-    let edge_count = decision_edges + stages.len() + usize::from(feedback) + extra_edges - shared_features
+    let edge_count = decision_edges + signal_guards.len() + stages.len() + usize::from(feedback) + extra_edges - shared_features
         + inputs.len().saturating_sub(1) + extras.len();
     let evaluation = &workflow["workflowConfig"];
     let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
@@ -1541,7 +1554,7 @@ impl<'workflow> Program<'workflow> {
     pub(super) fn replay_report<'a>(
         mut self, workflow: &Value, bars: impl Iterator<Item = Result<super::historical::Frame>>,
         mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
-        plan: &'a report::Plan, score_start: i64, digest: String, mut projected_signals: Option<BTreeMap<i64, Value>>,
+        plan: &'a report::Plan, score_start: i64, digest: String, mut projected_signals: Option<&mut super::ml_projection::ProjectedSignals>,
     ) -> Result<ReportInput> {
         self.bind_cash(plan)?;
         if self.router.is_some() && plan.entry_capacity.is_some() {
@@ -1575,6 +1588,9 @@ impl<'workflow> Program<'workflow> {
         let empty_history = VecDeque::new();
         let needs_position = self.steps.iter().any(|step| matches!(step,
             FeatureStep::Machine { machine, .. } if machine.position_context));
+        let projected_requirements = projected_signals.as_ref()
+            .and_then(|_| plan.projected_account_requirements());
+        let mut exit_preview = lifecycle::ExitPreview::default();
         while let Some((index, source)) = bars.next() {
             let super::historical::Frame {bar, daily, daily_evidence} = source?;
             let last = bars.peek().is_none();
@@ -1588,7 +1604,22 @@ impl<'workflow> Program<'workflow> {
             let mut open = ledger.open_source_bar(bar, daily)?;
             if let Some(projected) = &mut projected_signals {
                 if bar.start >= score_start {
-                    let step = ledger.close_projected_bar(bar, open, projected.remove(&bar.start), self.symbol, last)?;
+                    let signal = projected.at(bar.start, ledger.current_atr())?;
+                    let mut preview_signal = None;
+                    if let Some(signal) = &signal {
+                        let mut event = ledger.projected_risk(bar, signal, &plan.request)?;
+                        if event["decision"] == "allow" {
+                            preview_signal = Some(super::ml_projection::execution_signal(&event, &plan.request));
+                        }
+                        if let Some(requirements) = &projected_requirements
+                            && matches!(signal["action"].as_str(), Some("BUY" | "SELL"))
+                        {
+                            event["accountRuleRequirements"] = requirements.clone();
+                        }
+                        projected.risk_events.push(event);
+                    }
+                    exit_preview.observe(&ledger, bar, preview_signal, self.symbol, scored)?;
+                    let step = ledger.close_projected_bar(bar, open, signal, self.symbol, last)?;
                     capture.observe(bar, scored, step)?;
                     scored += 1;
                 }
@@ -1630,8 +1661,8 @@ impl<'workflow> Program<'workflow> {
             scored += 1;
             self.retain_decision_row(&mut history, history_capacity, bar, row, false);
         }
-        if projected_signals.is_some_and(|signals| !signals.is_empty()) {
-            return Err(invalid("ml_projected_signal_unobserved"));
+        if let Some(projected) = projected_signals {
+            projected.exit_events = exit_preview.events;
         }
         self.features.emit_computations(&mut capture)?;
         for step in &self.steps {

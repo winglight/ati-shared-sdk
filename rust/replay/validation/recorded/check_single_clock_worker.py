@@ -193,7 +193,8 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
                     if use_calibration:
                         assert trade_candidate["symbol"] == request.symbols[0]
                         assert trade_candidate["strategy_id"] == request.workflow_id
-                        assert trade_candidate["order_type"] == "MKT"
+                        model_order_type = "LMT" if model_overlay and request.execution.fill_model == "bar_close" else "MKT"
+                        assert trade_candidate["order_type"] == model_order_type
                         rows = [{"requestedPrice": 100, "fillPrice": 100.25 + (index % 4) * 0.25,
                                  "orderedQuantity": 1, "filledQuantity": 1,
                                  "realizedPnl": -2 if index % 4 == 0 else 1}
@@ -269,6 +270,29 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
                 }, allow_nan=False))
                 return result
 
+            def _build_risk_events(self, signals, experiment_id, workflow, request):
+                events = super()._build_risk_events(signals, experiment_id, workflow, request)
+                if getattr(args, "verify_ml_execution", False):
+                    path = args.output / "ml-risk-stage.python.json"
+                    path.write_text(json.dumps([studio.json_value(event) for event in events], allow_nan=False))
+                return events
+
+            async def _build_order_events(self, run_id, signals, request, workflow, experiment_id, **options):
+                events = await super()._build_order_events(run_id, signals, request, workflow, experiment_id, **options)
+                if getattr(args, "verify_ml_execution", False):
+                    stable = [studio.json_value(event) for event in events]
+                    for event in stable:
+                        if simulation := event.get("assetSimulation"):
+                            for key in ("simRunId", "execPlanId"):
+                                assert simulation[key] == event["orderLifecycle"][key]
+                                simulation.pop(key)
+                                event["orderLifecycle"].pop(key)
+                            simulation["diagnostics"].pop("evaluated_at")
+                    (args.output / "ml-order-stage.python.json").write_text(json.dumps({
+                        "events":stable, "metrics":self._order_metrics(events, request),
+                    }, allow_nan=False))
+                return events
+
             async def _persist_baseline_events(self, run_id, baseline):
                 await super()._persist_baseline_events(run_id, baseline)
                 if not model_overlay:
@@ -340,23 +364,28 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         destination.write_text(json.dumps(journal.report, allow_nan=False))
     report = json.loads(destination.read_text()) if readback else None
     if getattr(args, "verify_ml_execution", False):
-        await capture_native_ml_execution(args, run_id, service.workflow, request, market)
+        calibration = await simulation._native_execution_calibration(run_id, request)
+        await capture_native_ml_execution(args, run_id, service.workflow, request, market, calibration)
     return report, perf_counter() - start
 
 
-async def capture_native_ml_execution(args, run_id, workflow, request, market):
+async def capture_native_ml_execution(args, run_id, workflow, request, market, calibration):
     from ati_shared_sdk.common.market_data.history_execution import execution_start
     from ati_shared_sdk.common.rust_historical import _encode_plan, _write_series
-    from strategy_studio_service.rust_historical_worker import _frozen_account_risk
+    from ati_shared_sdk.common.historical_runtime.account_evidence import account_rule_configuration, account_evidence_enabled
     from strategy_studio_service.simulation_run_evidence import expected_request_identity
 
     output = args.output / "native-ml-execution"
     payload = request.model_dump(mode="json", by_alias=True)
+    pre_fold = {}
+    effective = studio.StudioSimulationRunner._effective_risk_spec(workflow, request, account_evidence_inputs=pre_fold)
+    account = (account_rule_configuration(effective, request.execution, pre_fold)
+               if account_evidence_enabled(request) else None)
     frame = _encode_plan(
         kind="simulation", run_id=run_id, workflow=workflow.model_dump(mode="json", by_alias=True, exclude_none=True),
         request=payload, start=request.start_time, end=request.end_time, execution_start=execution_start(request),
         request_identity=expected_request_identity(payload), report_only=False,
-        **_frozen_account_risk("simulation", workflow, request),
+        effective_risk_spec=effective, account_configuration=account, simulation_execution_calibration=calibration,
     )
     process = await asyncio.create_subprocess_exec(
         str(args.rust_bin), "historical-studio-local-ml-replay", str(output),
@@ -387,6 +416,32 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market):
     legacy = [json.loads(line) for line in
               (args.output / "simulation-python-legacy-events.jsonl").read_text().splitlines()]
 
+    python_signals = [event["facts"] for event in legacy if event["phase"] == "signal"]
+    if difference := first_diff(python_signals, candidate["signalEvents"]):
+        raise ValueError(f"ML enriched signal events differ at {difference}")
+
+    python_risk = json.loads((args.output / "ml-risk-stage.python.json").read_bytes())
+    if difference := first_diff(python_risk, candidate["riskEvents"]):
+        raise ValueError(f"ML pre-execution risk events differ at {difference}")
+
+    python_orders = json.loads((args.output / "ml-order-stage.python.json").read_bytes())
+    if difference := first_diff(python_orders, candidate["orders"]):
+        raise ValueError(f"ML candidate order estimates differ at {difference}")
+
+    python_exits = [event["facts"] for event in legacy if event["phase"] == "exit"]
+    for event in python_exits:
+        if event["source"] == "evaluate_ee":
+            for key in ("decisionId", "contextId", "timestamp"):
+                event["decision"].pop(key)
+    if difference := first_diff(python_exits, candidate["exitEvents"]):
+        raise ValueError(f"ML signal-time exit events differ at {difference}")
+
+    python_report = json.loads((args.output / "simulation-python.json").read_bytes())
+    diagnostics = {key: python_report[key] for key in ("riskDiagnostics", "orderDiagnostics", "exitDiagnostics")}
+    diagnostics["signalMetrics"] = python_report["signalDiagnostics"]["metrics"]
+    if difference := first_diff(diagnostics, candidate["diagnostics"]):
+        raise ValueError(f"ML report diagnostics differ at {difference}")
+
     def timestamp(value):
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC).isoformat()
 
@@ -416,7 +471,9 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market):
                   for event in candidate["executionTrace"]["events"] if event["kind"] == "FILL"]
     if difference := first_diff(python_fills, rust_fills):
         raise ValueError(f"ML fills differ at {difference}")
-    proof = {"matchedFills": len(rust_fills), "matchedSettlements": len(rust_trades), "scoredBars": candidate["executionTrace"]["observedBars"]}
+    proof = {"matchedEnrichedSignals": len(python_signals), "matchedRiskEvents": len(python_risk),
+             "matchedOrderEstimates": len(python_orders["events"]), "matchedExitEvents": len(python_exits), "matchedFills": len(rust_fills),
+             "matchedSettlements": len(rust_trades), "matchedDiagnosticSections": len(diagnostics), "scoredBars": candidate["executionTrace"]["observedBars"]}
     (output / "economic-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
     print(json.dumps(proof), flush=True)
 

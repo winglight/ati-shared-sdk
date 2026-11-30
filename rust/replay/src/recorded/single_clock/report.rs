@@ -470,6 +470,13 @@ impl Plan {
         Ok(())
     }
 
+    pub(super) fn projected_account_requirements(&self) -> Option<Value> {
+        self.account_configuration.as_ref().map(|configuration| json!({
+            "configurationDigest":super::super::studio::digest(configuration),
+            "rules":configuration["rules"],
+        }))
+    }
+
     pub(in crate::recorded) fn tick_size(&self) -> f64 { self.execution.tick_size }
 
     pub(in crate::recorded) fn risk_enabled(&self) -> bool {

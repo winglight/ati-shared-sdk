@@ -3,6 +3,10 @@
 #[path = "capacity.rs"]
 pub(in crate::recorded) mod capacity;
 
+mod exit_preview;
+
+pub(super) use exit_preview::ExitPreview;
+
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, VecDeque}, io::Write};
 
 use chrono::NaiveTime;
@@ -391,6 +395,16 @@ pub(in crate::recorded) fn time_window_metrics(params: &Value, stamp: i64, dayli
 
 pub(in crate::recorded) fn cooldown_remaining(last_loss: Option<i64>, now: i64, seconds: f64) -> f64 {
     last_loss.map_or(0.0, |at| (seconds - (now-at) as f64).max(0.0))
+}
+
+#[derive(Clone, Copy)]
+enum RiskEvaluation<'a> {
+    Admission(Option<&'a str>),
+    Candidate,
+}
+
+impl RiskEvaluation<'_> {
+    fn candidate(self) -> bool { matches!(self, Self::Candidate) }
 }
 
 enum Risk {
@@ -1513,27 +1527,35 @@ impl<'a> Ledger<'a> {
     }
 
     fn risk_rejection(&self, bar: Bar, price: f64, signal: &Value) -> Option<&str> {
-        let day = bar.start.div_euclid(86400);
         self.risk.iter().find_map(|risk| {
-            let (rule, blocked) = match risk {
-                Risk::MarketClose { rule, position } => (rule, self.market_close
-                    .and_then(|rules|rules.get(rule)).and_then(|policy|policy.disposition(bar.start,
-                        if *position {"position"} else {"preEntry"})).unwrap_or(true)),
-                Risk::Daily { rule, maximum } => (rule, self.counts.get(&day).copied().unwrap_or(0) as usize + self.reservations >= *maximum as usize),
-                Risk::OpenPositions {rule,maximum} => (rule,self.existing_quantity != 0.0 && *maximum <= 1),
-                Risk::Notional { rule, maximum } => (rule, price.abs() * self.terms.quantity > *maximum),
-                Risk::PerTrade { rule, limit } => (rule, self.trade_risk(*limit, signal, price).blocked()),
-                Risk::OrderQuantity {rule,maximum} => (rule,self.terms.quantity>*maximum),
-                Risk::ProductPosition {rule,limit} => (rule,limit.blocked(signal["symbol"].as_str().unwrap_or_default(),self.terms.quantity)),
-                Risk::SymbolPosition {rule,maximum} => (rule,self.existing_quantity.abs()+self.terms.quantity>*maximum),
-                Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
-                Risk::LossCooldown {rule,seconds} => (rule, cooldown_remaining(self.last_realized_loss,bar.start,*seconds)>0.0),
-                Risk::Predicate {rule,predicate} => (rule, !predicate.evaluate(&self.entry_risk_context(signal)).allowed),
-                Risk::ReferenceDistance {rule,distance,..} => (rule, !distance.evaluate(&self.entry_risk_context(signal)).allowed),
-                Risk::PositionBudget {rule,budget} => (rule, !budget.evaluate(&self.entry_risk_context(signal), self.terms.point_value).allowed),
-            };
-            blocked.then_some(rule.as_str())
+            let (rule, blocked) = self.risk_result(risk, bar, price, signal, false);
+            blocked.then_some(rule)
         })
+    }
+
+    fn risk_result<'r>(&self, risk: &'r Risk, bar: Bar, price: f64, signal: &Value,
+                       candidate: bool) -> (&'r str, bool) {
+        let day = bar.start.div_euclid(86400);
+        let existing = if candidate { 0.0 } else { self.existing_quantity };
+        let fills = if candidate { 0 } else { self.counts.get(&day).copied().unwrap_or(0) as usize + self.reservations };
+        let (rule, blocked) = match risk {
+            Risk::MarketClose { rule, position } => (rule, self.market_close
+                .and_then(|rules|rules.get(rule)).and_then(|policy|policy.disposition(bar.start,
+                    if *position {"position"} else {"preEntry"})).unwrap_or(true)),
+            Risk::Daily { rule, maximum } => (rule, fills >= *maximum as usize),
+            Risk::OpenPositions {rule,maximum} => (rule,existing != 0.0 && *maximum <= 1),
+            Risk::Notional { rule, maximum } => (rule, price.abs() * self.terms.quantity > *maximum),
+            Risk::PerTrade { rule, limit } => (rule, self.trade_risk(*limit, signal, price).blocked()),
+            Risk::OrderQuantity {rule,maximum} => (rule,self.terms.quantity>*maximum),
+            Risk::ProductPosition {rule,limit} => (rule,limit.blocked(signal["symbol"].as_str().unwrap_or_default(),self.terms.quantity)),
+            Risk::SymbolPosition {rule,maximum} => (rule,existing.abs()+self.terms.quantity>*maximum),
+            Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
+            Risk::LossCooldown {rule,seconds} => (rule, !candidate && cooldown_remaining(self.last_realized_loss,bar.start,*seconds)>0.0),
+            Risk::Predicate {rule,predicate} => (rule, !predicate.evaluate(&self.entry_risk_context(signal)).allowed),
+            Risk::ReferenceDistance {rule,distance,..} => (rule, !distance.evaluate(&self.entry_risk_context(signal)).allowed),
+            Risk::PositionBudget {rule,budget} => (rule, !budget.evaluate(&self.entry_risk_context(signal), self.terms.point_value).allowed),
+        };
+        (rule, blocked)
     }
 
     fn entry_risk_context(&self, original: &Value) -> Value {
@@ -1546,11 +1568,23 @@ impl<'a> Ledger<'a> {
             "hasOpenPosition":false,"timeframe":signal["timeframe"],"tradingTimezone":"UTC"})
     }
 
-    fn risk_decisions(&self, bar: Bar, price: f64, signal: &Value, rejected_by: Option<&str>) -> Result<Vec<Value>> {
+    fn risk_decisions(&self, bar: Bar, price: f64, signal: &Value, evaluation: RiskEvaluation<'_>) -> Result<Vec<Value>> {
         let Some(spec) = self.report_risk else { return Ok(Vec::new()) };
         if spec["enabled"] == false {
             return Ok(Vec::new());
         }
+        let candidate = evaluation.candidate();
+        let existing = if candidate { 0.0 } else { self.existing_quantity };
+        let reservations = if candidate { 0 } else { self.reservations };
+        let last_loss = if candidate { None } else { self.last_realized_loss };
+        let blocked_candidates: BTreeSet<&str> = if candidate {
+            self.risk.iter().filter_map(|risk| {
+                let (id, blocked) = self.risk_result(risk, bar, price, signal, true);
+                blocked.then_some(id)
+            }).collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut decisions = Vec::new();
         for scope in ["preEntry", "order", "position"] {
             for rule in spec["rules"][scope].as_array().into_iter().flatten() {
@@ -1574,14 +1608,17 @@ impl<'a> Ledger<'a> {
                     let result = policy.evidence(id, scope, bar.start)?;
                     let blocked = result["decision"] == "block";
                     decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
-                    if blocked { return Ok(decisions); }
+                    if blocked && !candidate { return Ok(decisions); }
                     continue;
                 }
-                let blocked = rejected_by == Some(id);
+                let blocked = match evaluation {
+                    RiskEvaluation::Admission(rejected_by) => rejected_by == Some(id),
+                    RiskEvaluation::Candidate => blocked_candidates.contains(id),
+                };
                 if kind == "position_limit" {
                     let result = ProductPositionLimit::compile(params).evidence(id,scope,field(signal,"symbol")?,self.terms.quantity);
                     decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
-                    if blocked { return Ok(decisions); }
+                    if blocked && !candidate { return Ok(decisions); }
                     continue;
                 }
                 if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate" | "max_open_positions"
@@ -1602,26 +1639,26 @@ impl<'a> Ledger<'a> {
                     result["reason"] = json!(decision.reason);
                     result["metrics"] = decision.metrics;
                     decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
-                    if blocked { return Ok(decisions); }
+                    if blocked && !candidate { return Ok(decisions); }
                     continue;
                 }
                 let (reason, metrics) = match kind {
                     "daily_trade_limit" => {
                         let day = bar.start.div_euclid(86_400);
-                        let fills = self.counts.get(&day).copied().unwrap_or(0);
+                        let fills = if candidate { 0 } else { self.counts.get(&day).copied().unwrap_or(0) };
                         let maximum = positive_number(params, "maxTradesPerDay")?;
                         if blocked {
                             if f64::from(fills) >= maximum {
                                 result["reason"] = json!(format!("filled entry count {fills} reached max {maximum}"));
                             } else {
-                                let reserved = self.reservations;
+                                let reserved = reservations;
                                 result["reason"] = json!(format!("entry capacity reserved: {fills} filled + {reserved} pending, max {maximum}"));
                             }
                         }
                         ("daily trade limit passed", json!({
                             "currentTradesForDay": fills,
                             "maxTradesPerDay": maximum,
-                            "day": super::super::account::date(day), "reservedEntrySlots": self.reservations,
+                            "day": super::super::account::date(day), "reservedEntrySlots": reservations,
                             "countBasis": "CONFIRMED_ENTRY_FILLS",
                         }))
                     }
@@ -1637,11 +1674,11 @@ impl<'a> Ledger<'a> {
                     }
                     "cooldown_after_realized_loss" => {
                         let seconds = positive_number(params,"cooldownSeconds")?;
-                        let remaining = cooldown_remaining(self.last_realized_loss,bar.start,seconds);
+                        let remaining = cooldown_remaining(last_loss,bar.start,seconds);
                         result["action"] = json!(if blocked {"BLOCK"}else{"ALLOW"});
                         if blocked {result["reason"]=json!("realized-loss cooldown active");}
                         ("realized-loss cooldown passed",json!({"cooldownSeconds":seconds,"remainingSeconds":remaining,
-                            "lastRealizedLossAt":self.last_realized_loss.map(utc_clock)}))
+                            "lastRealizedLossAt":last_loss.map(utc_clock)}))
                     }
                     "max_notional" => {
                         let maximum = positive_number(params, "maxNotional")?;
@@ -1687,7 +1724,7 @@ impl<'a> Ledger<'a> {
                     "max_symbol_position" => {
                         let maximum=positive_number(params,"maxSymbolPosition")?;
                         let quantity=self.terms.quantity;
-                        let current = self.existing_quantity.abs();
+                        let current = existing.abs();
                         let proposed = current + quantity;
                         if blocked {
                             result["reason"]=json!(format!("symbol position {} exceeds max {}",risk_amount(proposed),risk_amount(maximum)));
@@ -1699,8 +1736,8 @@ impl<'a> Ledger<'a> {
                         let maximum = positive_number(params,"maxOpenPositions")?;
                         if blocked { result["reason"] = json!(format!("open positions 1 reached or exceeds max {maximum}")); }
                         ("max open positions passed",json!({
-                            "currentOpenPositions":usize::from(self.existing_quantity != 0.0),"proposedOpenPositions":1,
-                            "maxOpenPositions":maximum,"currentSymbolPosition":self.existing_quantity,"isReducingExistingPosition":false,
+                            "currentOpenPositions":usize::from(existing != 0.0),"proposedOpenPositions":1,
+                            "maxOpenPositions":maximum,"currentSymbolPosition":existing,"isReducingExistingPosition":false,
                         }))
                     },
                     _ => return Err(invalid(format!("unsupported Studio account risk evidence rule {kind}"))),
@@ -1718,7 +1755,7 @@ impl<'a> Ledger<'a> {
                 decisions.push(json!({
                     "ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result,
                 }));
-                if blocked {
+                if blocked && !candidate {
                     return Ok(decisions);
                 }
             }
@@ -2118,28 +2155,77 @@ impl<'a> Ledger<'a> {
         self.close_sources(bar, label, daily, open, sources, last)
     }
 
+    pub(super) fn current_atr(&self) -> Option<f64> {
+        self.atr.as_ref().and_then(|atr| atr.value)
+    }
+
+    pub(super) fn projected_risk(&self, bar: Bar, signal: &Value, request: &Value) -> Result<Value> {
+        let action = field(signal, "action")?;
+        let quantity = request["execution"]["defaultQuantity"].as_f64().filter(|quantity| *quantity != 0.0).unwrap_or(1.0);
+        let mut enriched = signal.clone();
+        let mut rules = Vec::new();
+        let mut reasons = Vec::new();
+        let source = if matches!(action, "EXIT_LONG" | "EXIT_SHORT") {
+            "strategy_spec_target_position_adapter"
+        } else if let Some(spec) = self.report_risk.filter(|spec| spec.as_object().is_some_and(|spec| !spec.is_empty())) {
+            match self.exit.stop.as_ref().map(|(_, stop)| stop) {
+                Some(HardStop::Atr { multiplier }) => enriched["atrMultiple"] = json!(multiplier),
+                Some(HardStop::Fixed(distance)) => enriched["stopDistancePoints"] = json!(distance),
+                _ => {}
+            }
+            if spec["enabled"] == false {
+                let reason = "runtimeSpecs.riskSpec is disabled.";
+                reasons.push(reason.to_owned());
+                rules.push(json!({"ruleId":spec["riskSpecId"].as_str().unwrap_or("risk.spec.disabled"),
+                    "type":"risk_spec_enabled","decision":"block","reason":reason}));
+            } else {
+                let price = signal["price"].as_f64().ok_or_else(|| invalid("ml_projected_risk_price_invalid"))?;
+                for mut rule in self.risk_decisions(bar, price, &enriched, RiskEvaluation::Candidate)? {
+                    let rule = rule["result"].take();
+                    if rule["decision"] == "block" {
+                        reasons.push(field(&rule, "reason")?.to_owned());
+                    }
+                    rules.push(rule);
+                }
+            }
+            "runtime_risk_spec"
+        } else {
+            reasons.push("workflow output did not include preEntryRisk".to_owned());
+            "missing_workflow_risk_decision"
+        };
+        let decision = match source {
+            "missing_workflow_risk_decision" => "not_evaluated",
+            _ if reasons.is_empty() => "allow",
+            _ => "block",
+        };
+        Ok(json!({"experimentId":"baseline","sourceSignalKey":signal["sourceSignalKey"],
+            "timestamp":signal["timestamp"],"symbol":signal["symbol"],"side":action,"quantity":quantity,
+            "decision":decision,"source":source,"reasons":reasons,"ruleResults":rules,"adjustments":{},"signal":enriched}))
+    }
+
     pub(super) fn close_projected_bar(&mut self, bar: Bar, open: OpenBar, signal: Option<Value>,
                                       symbol: &str, last: bool) -> Result<Events> {
         if bar.start < self.score_start {
             return Ok(open.events);
         }
-        let sources = if let Some(signal) = signal {
-            let action = match signal["action"].as_str() {
-                Some("BUY") => "BUY",
-                Some("SELL") => "SELL",
-                Some("EXIT_LONG") => "EXIT_LONG",
-                Some("EXIT_SHORT") => "EXIT_SHORT",
-                _ => return Err(invalid("ml_projected_signal_action_invalid")),
-            };
-            if signal["symbol"] != symbol {
-                return Err(invalid("ml_projected_signal_symbol_mismatch"));
-            }
-            let key = super::super::ml_projection::occurrence_key(&signal)?;
-            vec![SourceSignal {row:signal, key, action, symbol, timestamp:bar.start, next_open:None}]
-        } else {
-            Vec::new()
-        };
+        let sources = signal.map(|signal| Self::projected_source(bar, signal, symbol)).transpose()?
+            .into_iter().collect();
         self.close_sources(bar, bar.start, None, open, sources, last)
+    }
+
+    fn projected_source<'s>(bar: Bar, signal: Value, symbol: &'s str) -> Result<SourceSignal<'s>> {
+        let action = match signal["action"].as_str() {
+            Some("BUY") => "BUY",
+            Some("SELL") => "SELL",
+            Some("EXIT_LONG") => "EXIT_LONG",
+            Some("EXIT_SHORT") => "EXIT_SHORT",
+            _ => return Err(invalid("ml_projected_signal_action_invalid")),
+        };
+        if signal["symbol"] != symbol {
+            return Err(invalid("ml_projected_signal_symbol_mismatch"));
+        }
+        let key = field(&signal, "sourceSignalKey")?.to_owned();
+        Ok(SourceSignal {row:signal, key, action, symbol, timestamp:bar.start, next_open:None})
     }
 
     fn close_sources(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,
@@ -2385,7 +2471,7 @@ impl<'a> Ledger<'a> {
         match self.risk_rejection(bar, price, &entry.row) {
             Some(rule) => {
                 if self.execution.is_some() {
-                    let decisions = self.risk_decisions(bar, price, &entry.row, Some(rule))?;
+                    let decisions = self.risk_decisions(bar, price, &entry.row, RiskEvaluation::Admission(Some(rule)))?;
                     let decision = decisions.last().ok_or_else(|| invalid("missing Studio risk rejection evidence"))?;
                     if decision["ruleId"] != rule || decision["result"]["decision"] != "block" {
                         return Err(invalid("Studio risk rejection differs from evaluated rule"));
@@ -2406,7 +2492,7 @@ impl<'a> Ledger<'a> {
             }
             None => {
                 let captured = if self.execution.is_some() {
-                    Some((entry.row.clone(), self.risk_decisions(bar, price, &entry.row, None)?))
+                    Some((entry.row.clone(), self.risk_decisions(bar, price, &entry.row, RiskEvaluation::Admission(None))?))
                 } else { None };
                 let paired_fill_key = if let Some(run_id) = self.run_id && paired.is_some() {
                     let exit_id = self.pending_exit.as_ref().and_then(|exit|exit.id.as_deref())

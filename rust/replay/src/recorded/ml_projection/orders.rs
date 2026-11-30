@@ -1,0 +1,136 @@
+//! Candidate order diagnostics for historical model replay. Actual fills are owned by the ledger.
+
+use serde_json::{Value, json};
+
+use crate::{Result, invalid};
+
+use super::super::studio::{asset_execution::{Calibration, Estimate}, metrics::round};
+
+const CALENDAR_DAYS: f64 = 365.25;
+const TRADING_DAYS: f64 = 250.0;
+
+pub(in crate::recorded) fn estimate_orders(
+    risk_events: &[Value], request: &Value, run_id: &str, start: i64, end: i64, calibration: Option<&Calibration>,
+) -> Result<Value> {
+    let execution = &request["execution"];
+    let slippage = execution["slippageTicks"].as_array().ok_or_else(|| invalid("ml_order_slippage_scenarios_missing"))?;
+    let max_slippage = slippage.iter().filter_map(Value::as_f64).reduce(f64::max).unwrap_or(0.0);
+    let mut orders = Vec::new();
+    let mut totals = [0.0; 3];
+    let mut simulated = 0;
+    for risk in risk_events {
+        if !matches!(risk["side"].as_str(), Some("BUY" | "SELL")) || risk["decision"] != "allow" {
+            continue;
+        }
+        let price = risk["signal"]["price"].as_f64().ok_or_else(|| invalid("ml_order_price_missing"))?;
+        let quantity = risk["quantity"].as_f64().ok_or_else(|| invalid("ml_order_quantity_missing"))?;
+        let estimate = Estimate::new(quantity, price, price, calibration);
+        let signal = execution_signal(risk, request);
+        let market = execution["fillModel"] == "next_bar_open";
+        let order_type = if market { "MKT" } else { "LMT" };
+        let pricing = if market {
+            json!({"status":"priced","entryMode":"MARKET","limitFormula":null,"fallback":null,"fallbackApplied":false,
+                "limitPrice":null,"effectiveEntryPrice":price,"pricingSource":"historical_signal_price",
+                "reason":"No entry pricing policy configured; market order uses historical signal price for asset-level simulation."})
+        } else {
+            json!({"status":"priced","entryMode":"DIRECT_LIMIT","limitFormula":"last","fallback":"REJECT_IF_NO_PRICE",
+                "fallbackApplied":false,"limitPrice":price,"effectiveEntryPrice":price,
+                "pricingSource":"historical_last_proxy","reason":"Order pricing resolved."})
+        };
+        let mut checks = vec![
+            check("order_type", "allow", "order type is supported", json!({})),
+            check("time_in_force", "allow", "time-in-force is supported", json!({})),
+            check("quantity", if quantity > 0.0 {"allow"} else {"reject"},
+                if quantity > 0.0 {"quantity is positive"} else {"quantity must be positive"}, json!({"quantity":quantity})),
+            check("live_permission", "allow", "live order permission passed", json!({"allowLiveOrders":false,"channel":"paper"})),
+        ];
+        if !market {
+            checks.push(check("limit_price", if price > 0.0 {"allow"} else {"reject"},
+                if price > 0.0 {"limit price is available"} else {"limit order requires a positive limit price"}, json!({"limitPrice":price})));
+        }
+        checks.push(check("quote_freshness", "not_configured", "quote freshness guard is not configured",
+            json!({"rejectIfStaleQuoteSeconds":0.0})));
+        let fillability = if market {
+            json!({"status":"market_order","reason":"market order is treated as immediately executable by the asset execution estimator",
+                "observedQuote":{"ask":null,"bid":null}})
+        } else {
+            json!({"status":"not_evaluated","reason":"limit fillability requires bid/ask quote inputs in replay signal",
+                "limitPrice":price,"observedQuote":{"ask":null,"bid":null}})
+        };
+        let mut order = json!({"sourceSignalKey":risk["sourceSignalKey"],"experimentId":"baseline",
+            "timestamp":risk["timestamp"],"symbol":risk["symbol"],"side":risk["side"],
+            "quantity":quantity,"orderType":order_type,"timeInForce":"DAY","orderMode":"PAPER_OR_RESEARCH_ONLY",
+            "channel":"paper","allowLiveOrders":false,"requiresHumanReview":true,
+            "orderGuard":{"maxSlippageTicks":max_slippage,"rejectIfStaleQuoteSeconds":0.0},
+            "orderPricing":pricing,"orderRunnerPlan":null,"attachedOrders":[],
+            "commissionModel":execution["commissionModel"],"fillModel":execution["fillModel"],
+            "slippageTicks":slippage,"entryPrice":price,"orderSpec":{},"signal":signal});
+        let errors = checks.iter().filter(|check| check["decision"] == "reject")
+            .filter_map(|check| check["reason"].as_str()).collect::<Vec<_>>();
+        if errors.is_empty() {
+            order["brokerValidation"] = json!({"decision":"allow","reason":"broker simulation validation passed",
+                "checks":checks,"routing":{"route":null,"venue":null}});
+            order["status"] = json!("simulated");
+            let timestamp = risk["timestamp"].as_str().ok_or_else(|| invalid("ml_order_timestamp_missing"))?;
+            let key = risk["sourceSignalKey"].as_str().ok_or_else(|| invalid("ml_order_source_identity_missing"))?;
+            let side = risk["side"].as_str().ok_or_else(|| invalid("ml_order_side_missing"))?;
+            let trace_id = format!("{run_id}:baseline:{timestamp}:{side}:{key}");
+            let warnings = if calibration.is_none() {
+                vec!["calibration profile ignored: insufficient or invalid empirical samples"]
+            } else { Vec::new() };
+            order["assetSimulation"] = json!({"model":"sim_service.estimate","status":"ok","cacheHit":false,
+                "summary":estimate.summary(),"recommendations":estimate.recommendations(),
+                "diagnostics":{"latency_ms":20,"weights_effective_n":null,"warnings":warnings,
+                    "calibrated":calibration.is_some(),"calibrationSampleCount":calibration.map(Calibration::sample_count),
+                    "calibrationSource":calibration.map(|_| "orders.order_fills"),
+                    "source":"ati_shared_sdk.simulation.service.SimulationService.estimate",
+                    "decisionTraceId":trace_id,"signalTimestamp":timestamp}});
+
+            order["orderLifecycle"] = json!({"state":"submitted","terminal":false,"source":"asset_simulation",
+                "reason":"submitted to asset-level execution estimator","estimateStatus":"ok","fillability":fillability});
+            totals[0] += estimate.slippage;
+            totals[1] += estimate.fill_probability;
+            totals[2] += estimate.loss_probability;
+            simulated += 1;
+        } else {
+            let reason = errors.join("; ");
+            order["brokerValidation"] = json!({"decision":"reject","reason":reason,"checks":checks,
+                "routing":{"route":null,"venue":null}});
+            order["status"] = json!("rejected_by_broker_simulation");
+            order["rejectionReason"] = json!(reason);
+            order["assetSimulation"] = Value::Null;
+            order["orderLifecycle"] = json!({"state":"rejected","terminal":true,
+                "source":"broker_simulation_validation","reason":reason,"fillability":fillability});
+        }
+        orders.push(order);
+    }
+    let days = ((end - start) as f64 / 86_400.0).max(1.0 / 86_400.0);
+    let annual = orders.len() as f64 / days * CALENDAR_DAYS;
+    let [slippage, fill, loss] = totals.map(|amount| round(amount / simulated.max(1) as f64, 4));
+    Ok(json!({"events":orders,"metrics":{
+        "orderEvents":orders.len(),"windowDays":round(days,2),"annualizedOrders":round(annual,4),
+        "avgOrdersPerDay":round(annual/TRADING_DAYS,4),"simulatedOrderEvents":simulated,
+        "rejectedOrderEvents":orders.len()-simulated,"assetSimulationTimeouts":0,
+        "avgExpectedSlippage":slippage,"avgFillProbability":fill,"avgPLoss":loss,
+    }}))
+}
+
+fn check(name: &str, decision: &str, reason: &str, metrics: Value) -> Value {
+    json!({"check":name,"decision":decision,"reason":reason,"metrics":metrics})
+}
+
+pub(in crate::recorded) fn execution_signal(risk: &Value, request: &Value) -> Value {
+    let mut signal = risk["signal"].clone();
+    signal["riskDecision"] = risk["decision"].clone();
+    signal["riskAdjustments"] = risk["adjustments"].clone();
+    if request["exitEngine"]["source"] != "strategy_signal" {
+        if let Some(row) = signal.as_object_mut() {
+            row.retain(|key, _| !matches!(key.as_str(),
+                "stopLoss" | "stop_loss" | "stopPrice" | "stop_price" | "takeProfits" | "take_profit_targets"
+                | "takeProfit" | "take_profit" | "targetPrice" | "target_price" | "atrMultiple" | "atr_multiple"
+                | "stopDistancePoints" | "stop_distance_points" | "hardStopPoints" | "initialRiskPoints"));
+        }
+        signal["exitPrioritySource"] = json!("runtime_ee_spec");
+    }
+    signal
+}

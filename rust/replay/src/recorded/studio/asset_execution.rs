@@ -16,6 +16,8 @@ pub(in crate::recorded) struct Calibration {
 }
 
 impl Calibration {
+    pub(in crate::recorded) fn sample_count(&self) -> usize { self.sample_count }
+
     pub(in crate::recorded) fn valid(&self) -> bool {
         self.min_samples == 20 && self.sample_count >= self.min_samples
             && self.avg_abs_slippage.is_finite() && self.avg_abs_slippage >= 0.0
@@ -24,15 +26,15 @@ impl Calibration {
     }
 }
 
-pub(super) struct Estimate {
-    pub(super) slippage: f64,
-    pub(super) loss_probability: f64,
-    pub(super) fill_probability: f64,
+pub(in crate::recorded) struct Estimate {
+    pub(in crate::recorded) slippage: f64,
+    pub(in crate::recorded) loss_probability: f64,
+    pub(in crate::recorded) fill_probability: f64,
     pnl: f64,
 }
 
 impl Estimate {
-    pub(super) fn new(quantity: f64, entry: f64, mark: f64, calibration: Option<&Calibration>) -> Self {
+    pub(in crate::recorded) fn new(quantity: f64, entry: f64, mark: f64, calibration: Option<&Calibration>) -> Self {
         let gap = (entry - mark).abs();
         let slippage = calibration.map_or_else(|| round(0.25 + quantity * 0.5 + gap, 2).max(1.0),
             |profile| profile.avg_abs_slippage);
@@ -47,7 +49,7 @@ impl Estimate {
         }
     }
 
-    fn summary(&self) -> Value {
+    pub(in crate::recorded) fn summary(&self) -> Value {
         json!({
             "ev_pnl":self.pnl,
             "p_loss":self.loss_probability,
@@ -56,6 +58,15 @@ impl Estimate {
             "expected_slippage":self.slippage,
             "fill_prob_30s":self.fill_probability,
         })
+    }
+
+    pub(in crate::recorded) fn recommendations(&self) -> Value {
+        let high = self.loss_probability >= 0.25;
+        json!({"exit_urgency":if high {"high"} else {"normal"},"suggested_exec_plan":{
+            "plan_type":"time_sliced","slices":if high {1} else {3},"slice_interval_s":if high {3} else {5},
+            "order_type":if high {"MARKET"} else {"LIMIT"},"limit_offset_ticks":if high {0} else {1},
+            "fallback":{"order_type":"MARKET","after_s":if high {8} else {12}},
+        }})
     }
 
     pub(super) fn preview(&self) -> Value {

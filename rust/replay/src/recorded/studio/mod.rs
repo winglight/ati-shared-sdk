@@ -200,7 +200,7 @@ pub(super) fn trade_row(trade: TradeExecution<'_>) -> Value {
     })
 }
 
-fn digest(value: &Value) -> String {
+pub(super) fn digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string()))
 }
 

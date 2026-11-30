@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid};
 
 mod candidate;
+mod orders;
+
+pub(super) use orders::{estimate_orders, execution_signal};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -292,6 +295,48 @@ pub(crate) fn run(source: impl Read, output: impl Write) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct ProjectedSignals {
+    pending: BTreeMap<i64, Value>,
+    events: Vec<Value>,
+    pub(super) risk_events: Vec<Value>,
+    pub(super) exit_events: Vec<Value>,
+}
+
+impl ProjectedSignals {
+    pub(super) fn new(signals: Vec<Value>) -> Result<Self> {
+        let mut pending = BTreeMap::new();
+        for signal in signals {
+            let timestamp = clock_label(&signal)?;
+            if pending.insert(timestamp, signal).is_some() {
+                return Err(invalid("ml_projected_signal_clock_duplicate"));
+            }
+        }
+        Ok(Self { pending, events: Vec::new(), risk_events: Vec::new(), exit_events: Vec::new() })
+    }
+
+    pub(super) fn at(&mut self, timestamp: i64, atr: Option<f64>) -> Result<Option<Value>> {
+        let Some(mut signal) = self.pending.remove(&timestamp) else { return Ok(None) };
+        signal["sourceSignalKey"] = json!(occurrence_key(&signal)?);
+        if let Some(atr) = atr {
+            signal["atr"] = json!(atr);
+        }
+        self.events.push(signal.clone());
+        Ok(Some(signal))
+    }
+
+    pub(super) fn finish(self) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
+        if !self.pending.is_empty() {
+            return Err(invalid("ml_projected_signal_clock_unconsumed"));
+        }
+        Ok((self.events, self.risk_events, self.exit_events))
+    }
+}
+
+fn clock_label(signal: &Value) -> Result<i64> {
+    signal["timestamp"].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|clock| clock.timestamp()).ok_or_else(|| invalid("ml_projected_signal_clock_invalid"))
+}
+
 pub(super) fn project_market_bars(overlay: Value, symbol: &str, bars: &[super::Bar]) -> Result<Value> {
     let bars = bars.iter().map(|bar| {
         let timestamp = DateTime::from_timestamp(bar.start, 0).ok_or_else(|| invalid("ml_signal_source_timestamp_invalid"))?;
@@ -299,4 +344,52 @@ pub(super) fn project_market_bars(overlay: Value, symbol: &str, bars: &[super::B
         Ok(ClockedBar {timestamp, close_time, close:bar.close})
     }).collect::<Result<Vec<_>>>()?;
     project(Packet { symbol: symbol.to_owned(), bars, overlay: serde_json::from_value(overlay)? })
+}
+
+pub(super) fn diagnostics(
+    signals: &[Value], risk_events: &[Value], exit_events: &[Value], orders: &Value, metrics: &Value,
+    request: &Value, duration: i64, reference: Option<&super::studio::simulation::OrderReference>,
+) -> Value {
+    use super::studio::{metrics::{mean, round}, simulation::{set_order_reference, set_signal_target, signal_statistics}};
+
+    let days = duration as f64 / 86_400.0;
+    let mut signal = signal_statistics(signals.len(), signals.iter().filter_map(|item| item["action"].as_str()), days);
+    let mut sources = BTreeMap::new();
+    for signal in signals {
+        if let Some(source) = signal["replaySource"].as_str().or_else(|| signal["source"].as_str())
+            .map(str::trim).filter(|source| !source.is_empty())
+        {
+            *sources.entry(source).or_insert(0) += 1;
+        }
+    }
+    signal["replaySources"] = json!(sources);
+    set_signal_target(&mut signal, request, days);
+    let overlay = if metrics["schemaVersion"] == "ml-target-position-overlay.v1" {
+        "mlTargetPositionOverlay"
+    } else {
+        "mlSignalScoreOverlay"
+    };
+    signal[overlay] = metrics.clone();
+
+    let mut evaluated = 0;
+    let (mut allowed, mut blocked, mut degraded) = (0, 0, 0);
+    for event in risk_events {
+        match event["decision"].as_str() {
+            Some("not_evaluated") => continue,
+            Some("allow" | "allowed") => allowed += 1,
+            Some("block") => blocked += 1,
+            Some("degrade") => degraded += 1,
+            _ => {}
+        }
+        evaluated += 1;
+    }
+    let risk = json!({"status": if evaluated > 0 {"completed"} else {"incomplete_evaluator_coverage"},
+        "riskEvents":risk_events.len(),"evaluatedEvents":evaluated,"allowed":allowed,"degraded":degraded,"blocked":blocked,
+        "coverage":round(mean(evaluated as f64, risk_events.len()),4)});
+    let mut order = orders["metrics"].clone();
+    order["status"] = json!("completed");
+    order["model"] = json!("sim_service.estimate");
+    set_order_reference(&mut order, reference);
+    json!({"signalMetrics":signal,"riskDiagnostics":risk,"orderDiagnostics":order,
+        "exitDiagnostics":{"status":"observed_from_signals","exitEvents":exit_events.len()}})
 }

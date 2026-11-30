@@ -781,21 +781,24 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
                 return Err(invalid("ml_projected_signals_invalid"));
             };
-            let signals = signals.into_iter().map(|signal| {
-                let timestamp = signal["timestamp"].as_str().and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                    .ok_or_else(|| invalid("ml_projected_signal_clock_invalid"))?.timestamp();
-                Ok((timestamp, signal))
-            }).collect::<Result<BTreeMap<_, _>>>()?;
+            let mut signals = super::ml_projection::ProjectedSignals::new(signals)?;
             let input = program.replay_report(&workflow, rows.into_iter().map(|bar| Ok(bar.into())), ledger, capture,
-                &plan, start, plan_digest, Some(signals))?;
+                &plan, start, plan_digest, Some(&mut signals))?;
+            let (signal_events, risk_events, exit_events) = signals.finish()?;
             let super::ReportReplay::SingleClock(facts) = input.replay else {
                 return Err(invalid("ml_local_replay_report_missing"));
             };
+            let orders = super::ml_projection::estimate_orders(
+                &risk_events, &plan.request, &input.spec.run_id, start, end, simulation_execution_calibration.as_ref())?;
+            let diagnostics = super::ml_projection::diagnostics(
+                &signal_events, &risk_events, &exit_events, &orders, &projection["metrics"], &plan.request,
+                end - start, simulation_order_reference.as_ref());
             let path = output.join("ml-execution-evidence.json");
             let mut receipt = BufWriter::new(fs::File::create_new(path)?);
             serde_json::to_writer(&mut receipt, &json!({
                 "schemaVersion":"local-frozen-ml-execution-evidence.v1",
-                "projection":projection["metrics"],"executionTrace":facts.trace,"tradeList":facts.trades,
+                "projection":projection["metrics"],"signalEvents":signal_events,"riskEvents":risk_events,"orders":orders,
+                "exitEvents":exit_events,"diagnostics":diagnostics,"executionTrace":facts.trace,"tradeList":facts.trades,
             }))?;
             return receipt.flush().map_err(Into::into);
         }
