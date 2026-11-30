@@ -264,7 +264,7 @@ fn trades<'a>(
             && exit.raw_price == fill.price
             && matches!(&input.replay, ReportReplay::SingleClock(_))
             && matches!(exit.reason.as_str(), "required_reference_take_profit_missing" | "invalid_reference_take_profit"
-                | "required_reference_stop_missing" | "reference_stop_crossed");
+                | "required_reference_stop_missing" | "invalid_reference_stop" | "reference_stop_crossed");
         if exit.time < fill.time || (exit.time == fill.time && !native_entry_protection) {
             return Err(invalid("invalid report settlement time"));
         }

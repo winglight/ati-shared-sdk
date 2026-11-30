@@ -469,6 +469,20 @@ async def verify(args):
                     packet["request"]["exitEngine"] = {"source": "spec"}
                 if args.acceptance is not None:
                     packet["request"]["acceptanceRequirements"] = args.acceptance
+            if args.exit_configuration:
+                requested_exit = json.loads(args.exit_configuration.read_text())
+                if requested_exit["source"] == "scenario":
+                    from ati_shared_sdk.common.risk_ee_spec import build_exit_scenario_ee_spec
+
+                    settings = requested_exit["scenarioParams"]
+                    spec = build_exit_scenario_ee_spec(
+                        requested_exit["scenarioType"], workflow_id=workflow["workflowId"],
+                        symbols=[primary_symbol], timeframe=timeframe, fixed_stop_points=settings["fixedStopPoints"],
+                        risk_ratio=settings["riskRatio"], atr_period=settings["atrPeriod"],
+                        atr_multiple=settings["atrMultiple"], activate_at_rr=settings["activateAtRR"],
+                    )
+                    requested_exit["compiledSpec"] = spec.model_dump(mode="json", by_alias=True)
+                packet["request"]["exitEngine"] = requested_exit
             if args.account_loss:
                 if args.account_loss == "session":
                     packet["request"]["execution"].setdefault("hardLimits", {})["maxDailyLossFraction"] = 0.0004
@@ -601,6 +615,7 @@ def main():
     parser.add_argument("--account-loss", choices=("session", "floor"), help="Add a frozen account loss rule")
     parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
     parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")
+    parser.add_argument("--exit-configuration", type=Path, help="Use a frozen task exit engine configuration")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")

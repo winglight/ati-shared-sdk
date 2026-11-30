@@ -486,7 +486,8 @@ pub fn check(mut source: impl Read) -> Result<()> {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
         let program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
-        program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?.bind_policy(&plan)?;
+        program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
+            task_exit_rules(&plan.request, &workflow)?.as_ref())?.bind_policy(&plan)?;
     } else {
         check_request(&plan, task)?;
         compile(&plan.workflow)?;
@@ -505,6 +506,61 @@ fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64,
         plan.account_configuration, plan.fixed_risk_calendar, admission,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
+}
+
+pub(super) fn task_exit_rules(request: &Value, workflow: &Value) -> Result<Option<Value>> {
+    let exit = &request["exitEngine"];
+    let compiled = &exit["compiledSpec"];
+    let lifecycle = |rules: Vec<Value>| json!({"schemaVersion":"strategy-exit-lifecycle.v3","rules":rules});
+    if exit["source"] == "strategy_signal" {
+        let reachable = workflow["nodes"].as_array().into_iter().flatten()
+            .filter(|node| node["type"] == "decision.signal_rule_engine" && node["enabled"] != false)
+            .any(|node| node["config"]["featureSets"].as_array().into_iter().flatten()
+                .any(|group| group["exitRules"].as_array().into_iter().flatten().any(|rule| rule["enabled"] != false)));
+        if !reachable { return Err(invalid("strategy signal exit requires a reachable exit rule")); }
+        return Ok(Some(lifecycle(vec![json!({
+            "ruleId":"reverse_signal.reduce_then_close","semantic":"reverse_signal.reduce_then_close",
+            "layer":"state","enabled":true,
+            "triggerParams":{"mode":"close_immediately","policy":"close_only","ownershipScope":"any_route"},
+        })])));
+    }
+    if compiled.is_null() { return Ok(None); }
+    let strategy = &compiled["strategyEESpec"];
+    let supported = compiled["schemaVersion"] == "ee.v2" && compiled["enabled"] == true
+        && compiled["mode"] == "strategy_first" && compiled["accountEESpec"].is_null()
+        && strategy["scope"] == "strategy_position" && strategy["target"]["symbols"] == request["symbols"]
+        && strategy["target"]["positionScope"] == "strategy_symbol_position"
+        && strategy["runtime"] == json!({"evaluationFrequency":"on_bar_close","timeframe":request["timeframe"],
+            "priceSource":"close","allowIntrabarRiskExit":true,"allowIntrabarProfitUpdate":false})
+        && strategy["arbitration"] == json!({"decisionPolicy":"highest_priority",
+            "profitLayerMayOnlyTightenRisk":true,"oneCloseActionPerEvaluation":true});
+    if !supported { return Err(invalid("unsupported frozen task exit lifecycle")); }
+    let mut rules = Vec::new();
+    for layer in ["risk", "profit", "state"] {
+        let items = strategy["layers"][layer].as_array().ok_or_else(||invalid("missing frozen exit layer"))?;
+        for rule in items {
+            if rule["enabled"] == false { continue; }
+            let id = rule["ruleId"].as_str().ok_or_else(||invalid("missing frozen exit rule identity"))?;
+            let mut params = rule["params"].as_object().cloned().ok_or_else(||invalid("invalid frozen exit parameters"))?;
+            let defaults = match (layer,id,rule["type"].as_str()) {
+                ("risk", "hard_stop.fixed_points" | "hard_stop.atr_multiple", Some("hardStop")) =>
+                    json!({"orderType":"stop_market","triggerMode":"realtime_price"}),
+                ("profit", "take_profit.rr", Some("takeProfit")) =>
+                    json!({"action":"exit_position","orderType":"limit","triggerMode":"realtime_price"}),
+                ("profit", "trailing_stop.atr", Some("trailingStop")) =>
+                    json!({"monotonic":true,"triggerMode":"bar_close_confirmed","monitorTimeframe":request["timeframe"]}),
+                ("state", "reverse_signal.reduce_then_close", Some("reverseSignal")) => json!({}),
+                _ => return Err(invalid("unsupported rule in frozen task exit lifecycle")),
+            };
+            for (key, expected) in defaults.as_object().expect("known exit defaults") {
+                if params.remove(key).as_ref() != Some(expected) {
+                    return Err(invalid("unsupported order or price mode in frozen task exit rule"));
+                }
+            }
+            rules.push(json!({"ruleId":id,"semantic":id,"layer":layer,"enabled":true,"triggerParams":params}));
+        }
+    }
+    Ok(Some(lifecycle(rules)))
 }
 
 pub(super) fn ready(receipt: &[u8]) -> Result<()> {
@@ -537,7 +593,8 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
-        let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled())?;
+        let ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
+            task_exit_rules(&plan.request, &workflow)?.as_ref())?;
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
         let mut buffered_primary = None;

@@ -6,6 +6,7 @@ mod entry_risk;
 mod feedback;
 pub(super) mod lifecycle;
 mod machine;
+mod next_open;
 pub(super) mod report;
 pub(super) mod session;
 
@@ -739,7 +740,8 @@ fn execute(
     }
     let digest = format!("{:x}", Sha256::digest(manifest_bytes));
     if let Some((plan, report_only, started)) = report {
-        let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled())?;
+        let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled(),
+            super::historical::task_exit_rules(&plan.request, &workflow)?.as_ref())?;
         let capture = report::Capture::new(output, plan, score_start, input_end, report_only, super::studio::trace::DEFAULT_LIMIT)?;
         let input = program.replay_report(&workflow, bars.into_iter().map(Ok), ledger, capture, plan, score_start, digest)?;
         return studio::build(input, output, plan.task()?, report_only, started, true, None, None);
@@ -748,7 +750,7 @@ fn execute(
         Some(SignalTraceTask::Simulation { input_start }) => input_start,
         _ => None,
     };
-    let mut ledger = mode.map(|task| program.ledger(&workflow, score_start, task, Execution::default(), true)).transpose()?;
+    let mut ledger = mode.map(|task| program.ledger(&workflow, score_start, task, Execution::default(), true, None)).transpose()?;
     let mut writer = BufWriter::new(File::options().write(true).create_new(true).open(output)?);
     let bars: Vec<_> = bars.into_iter().filter(|bar| lower.is_none_or(|start| bar.start >= start)).collect();
     let count = bars.len();
@@ -915,7 +917,7 @@ impl<'workflow> Program<'workflow> {
 
     pub(super) fn ledger<'a>(
         &self, workflow: &Value, score_start: i64, task: SignalTraceTask<'a>, execution: Execution,
-        risk_enabled: bool,
+        risk_enabled: bool, exit_override: Option<&Value>,
     ) -> Result<lifecycle::Ledger<'a>> {
         if !self.lifecycle {
             return Err(invalid("single-clock lifecycle requires the native strategy exit and risk contracts"));
@@ -929,7 +931,7 @@ impl<'workflow> Program<'workflow> {
                 None
             }
         };
-        lifecycle::Ledger::compile(workflow, score_start, run_id, execution, risk_enabled, self.feedback)
+        lifecycle::Ledger::compile(workflow, score_start, run_id, execution, risk_enabled, self.feedback, exit_override)
     }
 
     #[allow(clippy::too_many_arguments)]

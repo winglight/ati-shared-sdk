@@ -41,7 +41,7 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) entry_geometry: bool,
     #[serde(skip)]
-    pub(super) observed_next_open: bool,
+    pub(super) next_open_schedule: Option<super::next_open::Schedule>,
     #[serde(skip)]
     fixed_risk_calendar: Option<session::FixedCalendar>,
     #[serde(skip)]
@@ -116,7 +116,7 @@ impl Plan {
             account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
             entry_geometry: false,
-            observed_next_open: false,
+            next_open_schedule: None,
             fixed_risk_calendar,
         }.validate(true, admission)
     }
@@ -176,10 +176,8 @@ impl Plan {
             || geometry != &json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill"})) {
             return Err(invalid("unsupported strategy entry geometry"));
         }
-        let schedule = &execution["strategyNextOpenSchedule"];
-        let observed_next_open = !schedule.is_null();
-        if observed_next_open && (!matches!(fill, FillModel::NextOpen)
-            || schedule != &json!({"schemaVersion":"strategy-next-observed-open.v1"})) {
+        let next_open_schedule = super::next_open::Schedule::compile(&execution["strategyNextOpenSchedule"],request,symbol)?;
+        if next_open_schedule.is_some() && !matches!(fill, FillModel::NextOpen) {
             return Err(invalid("unsupported frozen next-open schedule"));
         }
         let exit_engine = &request["exitEngine"];
@@ -216,11 +214,16 @@ impl Plan {
         } else {
             execution["maxHoldingBars"].as_u64().ok_or_else(|| invalid("RUST_STUDIO_MAX_HOLDING_BARS_INVALID"))?
         };
-        if !(simulation && exit_engine.is_null())
-            && (exit_engine["source"] != "spec" || exit_engine["evaluationFrequency"] != "on_bar_close"
-                || ["overrideId", "scenarioType", "scenarioParams", "compiledSpec"].iter()
-                    .any(|&key| !exit_engine[key].is_null()))
-        {
+        let supported_exit = match exit_engine["source"].as_str() {
+            Some("spec") => exit_engine["scenarioType"].is_null() && exit_engine["scenarioParams"].is_null()
+                && (exit_engine["compiledSpec"].is_null() || exit_engine["compiledSpec"].is_object()),
+            Some("strategy_signal") => exit_engine["scenarioType"] == "strategy_signal" && exit_engine["scenarioParams"].is_null(),
+            Some("scenario") => matches!(exit_engine["scenarioType"].as_str(),Some("fixed" | "atr" | "trail_atr"))
+                && exit_engine["scenarioParams"].is_object() && exit_engine["compiledSpec"].is_object(),
+            _ => false,
+        };
+        if !(simulation && exit_engine.is_null()) && (!supported_exit || exit_engine["evaluationFrequency"] != "on_bar_close"
+            || !exit_engine["overrideId"].is_null()) {
             return Err(invalid("RUST_STUDIO_EXIT_ENGINE_OVERRIDE_UNSUPPORTED"));
         }
         let timeframes = &request["timeframes"];
@@ -297,7 +300,7 @@ impl Plan {
         self.session_policy = session_policy;
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
-        self.observed_next_open = observed_next_open;
+        self.next_open_schedule = next_open_schedule;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
             slice_fee_per_contract, max_holding_bars, fill };
         Ok(self)
@@ -504,16 +507,19 @@ impl Trace {
     fn event(&mut self, run_id: &str, close: i64, row: &Value) -> Result<()> {
         let kind = row[0].as_str().ok_or_else(|| invalid("missing lifecycle event kind"))?;
         let at = utc_clock(row[1].as_i64().ok_or_else(|| invalid("missing lifecycle event clock"))?);
-        let source = row.as_array().and_then(|values| values.last()).and_then(Value::as_str)
-            .ok_or_else(|| invalid("missing lifecycle source key"))?;
+        let source = row.as_array().and_then(|values| values.last()).and_then(Value::as_str);
+        if source.is_none() && kind != "NEXT_OPEN_SCHEDULE" {
+            return Err(invalid("missing lifecycle source key"));
+        }
         let mut facts = match kind {
             "SIGNAL" => {
-                self.source_digest.update(source.as_bytes());
+                self.source_digest.update(source.expect("validated signal source").as_bytes());
                 json!({"barIndex":row[2],"action":row[3],"symbol":row[4]})
             }
             "OPPORTUNITY" => json!({"positionOpen":row[2],"pendingEntry":row[3],"pendingExit":row[4],"accountAllowed":row[5]}),
             "EXECUTION_GATE" => json!({"contract":"flat_no_pending.v1", "positionQuantity":row[2],
                 "pendingEntry":row[3],"pendingExit":row[4]}),
+            "NEXT_OPEN_SCHEDULE" => row[2].clone(),
             "RISK" if row[2] == false => json!({"allowed":false,"ruleId":row[3],"decision":row[4]}),
             "RISK" => json!({"allowed":row[2]}),
             "ORDER" => json!({"state":row[2],"quantity":row[3].as_f64().ok_or_else(|| invalid("missing submitted quantity"))?,"orderId":row[4]}),
@@ -541,7 +547,7 @@ impl Trace {
         } else {
             at
         };
-        self.record(run_id, kind, Some(time), Some(source), facts)
+        self.record(run_id, kind, Some(time), source, facts)
     }
 
     fn record(&mut self, run_id: &str, kind: &str, time: Option<String>, source: Option<&str>, facts: Value) -> Result<()> {

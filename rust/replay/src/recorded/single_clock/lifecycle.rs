@@ -11,7 +11,8 @@ use crate::{
     Result, invalid,
 };
 
-use super::{Execution, FillModel, decision::Signal, entry_risk::{self, PositionBudget, Predicate, ReferenceDistance}, session::{Liquidation, Policies}};
+use super::{Execution, FillModel, decision::Signal, entry_risk::{self, PositionBudget, Predicate, ReferenceDistance},
+    next_open::{Clock as NextOpen, Schedule}, session::{Liquidation, Policies}};
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
@@ -720,9 +721,6 @@ fn reference_target_error(target: Option<f64>, price: f64, side: Side) -> Option
     }
 }
 
-#[derive(Clone, Copy)]
-struct NextOpen { epoch: f64, exact: bool }
-
 impl NextOpen {
     fn parse(metadata: Option<&BTreeMap<&str, &super::ScalarValue>>, time: i64) -> Result<Option<Self>> {
         let Some(metadata) = metadata else { return Ok(None) };
@@ -762,7 +760,7 @@ fn serialize_signal_key(run_id: &str, signal: &Signal<'_>, bytes: &mut Vec<u8>) 
 }
 
 impl<'a> SourceSignal<'a> {
-    fn new(mut signal: Signal<'a>, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>) -> Result<Self> {
+    fn new(mut signal: Signal<'a>, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>, retain_exit: bool) -> Result<Self> {
         let next_open = NextOpen::parse(signal.metadata.as_ref(), time)?;
         signal.timestamp = Cow::Owned(signal.timestamp.replace('T', " "));
         bytes.clear();
@@ -773,7 +771,7 @@ impl<'a> SourceSignal<'a> {
             bytes.extend_from_slice(b":0");
         }
         let key = format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes()));
-        let row = if matches!(signal.action, "BUY" | "SELL") { serde_json::to_value(&signal)? } else { Value::Null };
+        let row = if matches!(signal.action, "BUY" | "SELL") || retain_exit { serde_json::to_value(&signal)? } else { Value::Null };
         Ok(Self { row, key, action: signal.action, symbol: signal.symbol, next_open })
     }
 
@@ -785,31 +783,17 @@ impl<'a> SourceSignal<'a> {
         }
     }
 
-    fn bind_observed_next_open(&mut self, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>) -> Result<()> {
-        if self.entry_side().is_none() { return Ok(()); }
-        if !self.row["metadata"]["dailyExecutionClock"].is_null() || !self.row["metadata"]["nextOpenScheduleBinding"].is_null() {
-            return Err(invalid("observed next-open cannot override a bound calendar/daily clock"));
-        }
-        if self.next_open.is_some_and(|next| !next.exact) { return Ok(()); }
-        let previous = match self.next_open {
-            Some(next) => next.epoch,
-            None => {
-                self.row["metadata"]["expectedNextBarOpenEpoch"] = json!(time as f64);
-                time as f64
-            }
-        };
-        self.row["metadata"]["nextBarOpenContract"] = json!("next_observed_open.v1");
-        self.row["metadata"]["nextOpenRevision"] = json!({
-            "from":if self.next_open.is_some() {"exact_next_open.v1"} else {"legacy_next_bar_open"},
-            "to":"next_observed_open.v1",
-        });
-        self.next_open = Some(NextOpen {epoch:previous,exact:false});
+    fn bind_schedule(&mut self, schedule: &Schedule, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>) -> Result<Option<Value>> {
+        if self.entry_side().is_none() { return Ok(None); }
+        let changed = matches!(schedule, Schedule::Observed) && self.next_open.is_none_or(|next| next.exact);
+        let binding = schedule.bind(&mut self.row, &mut self.next_open, time)?;
+        if !changed && binding.is_none() { return Ok(None); }
         if let Some(run_id) = run_id {
             bytes.clear();
             json!({"runId":run_id,"signal":self.row}).serialize(&mut serde_json::Serializer::with_formatter(&mut *bytes,SpacedJson))?;
             self.key = format!("{:x}",Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes()));
         }
-        Ok(())
+        Ok(binding)
     }
 
     fn order(mut self, source_time: i64, source_occurrence: usize, index: usize,
@@ -927,7 +911,8 @@ pub(in crate::recorded) struct Ledger<'a> {
     pending_risk: Vec<PendingRisk>,
     entry_price_bounds: Option<&'a EntryPriceBounds>,
     entry_geometry: bool,
-    observed_next_open: bool,
+    next_open_schedule: Option<&'a Schedule>,
+    unwrapped_signal: bool,
     atr: Option<RollingTrueRange>,
     atr_period: usize,
     counts: BTreeMap<i64, u32>,
@@ -957,9 +942,9 @@ pub(in crate::recorded) struct Ledger<'a> {
 impl<'a> Ledger<'a> {
     pub(super) fn compile(
         workflow: &Value, score_start: i64, run_id: Option<&'a str>, terms: Execution,
-        risk_enabled: bool, feedback_enabled: bool,
+        risk_enabled: bool, feedback_enabled: bool, exit_override: Option<&Value>,
     ) -> Result<Self> {
-        let config = &workflow["runtimeSpecs"]["eeSpec"];
+        let config = exit_override.unwrap_or(&workflow["runtimeSpecs"]["eeSpec"]);
         if config["schemaVersion"] != "strategy-exit-lifecycle.v3" {
             return Err(invalid("single-clock lifecycle requires exit lifecycle v3"));
         }
@@ -1150,7 +1135,8 @@ impl<'a> Ledger<'a> {
             pending_risk,
             entry_price_bounds: None,
             entry_geometry: false,
-            observed_next_open: false,
+            next_open_schedule: None,
+            unwrapped_signal: run_id.is_some() && workflow["workflowConfig"]["evaluationMode"] == "stateful",
             atr,
             atr_period,
             counts: BTreeMap::new(),
@@ -1197,7 +1183,7 @@ impl<'a> Ledger<'a> {
         self.session_policy = plan.session_policy.as_ref();
         self.entry_price_bounds = plan.entry_price_bounds.as_ref();
         self.entry_geometry = plan.entry_geometry;
-        self.observed_next_open = plan.observed_next_open;
+        self.next_open_schedule = plan.next_open_schedule.as_ref();
         if self.entry_geometry && (!matches!(self.exit.stop, Some((_, HardStop::Reference {..})))
             || !matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
             || self.exit.break_even.is_some() || self.exit.trailing.is_some()
@@ -1463,13 +1449,18 @@ impl<'a> Ledger<'a> {
             if let Some((stop_id, HardStop::Reference { .. })) = self.exit.stop.as_ref() {
                 let stop_failure = match initial_stop {
                     None => Some("required_reference_stop_missing"),
-                    Some(stop) if (price - stop) * side.direction() <= 0.0 => Some("reference_stop_crossed"),
+                    Some(stop) if (price - stop) * side.direction() <= 0.0 => Some("invalid_reference_stop"),
                     _ => None,
                 };
                 if let Some(reason) = stop_failure { return Some((reason, stop_id.clone())); }
             }
             reference_target_error(target, price, side).map(|reason| (reason, id))
         });
+        let (initial_stop, initial_risk) = if entry_protection.as_ref().is_some_and(|(reason, _)| *reason == "invalid_reference_stop") {
+            (None, None)
+        } else {
+            (initial_stop, initial_risk)
+        };
         result.filled = true;
         result.events.push(json!(["FILL", time, price, self.terms.quantity, order.id, order.source_key]));
         let terminal = json!(["ORDER_TERMINAL", time, "FILLED", true, reason, order.id, order.source_key]);
@@ -1689,15 +1680,11 @@ impl<'a> Ledger<'a> {
         let at_close = matches!(self.terms.fill, FillModel::BarClose);
         let mut sources = Vec::with_capacity(signals.len());
         for signal in signals {
-            sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json)?);
+            sources.push(SourceSignal::new(signal, self.run_id, bar.start, &mut self.identity_json,
+                self.next_open_schedule.is_some())?);
         }
         for source in &sources {
             result.events.push(json!(["SIGNAL", bar.start, self.scored_bars, source.action, source.symbol, source.key]));
-        }
-        if self.observed_next_open {
-            for source in &mut sources {
-                source.bind_observed_next_open(self.run_id, bar.start, &mut self.identity_json)?;
-            }
         }
         let was_flat = self.lot.is_none();
         let has_entry = sources.iter().any(|source| source.entry_side().is_some());
@@ -1753,6 +1740,7 @@ impl<'a> Ledger<'a> {
                     lot.initial_stop = stop;
                 }
                 let adjustment = self.exit.protection_adjustment(lot, stop, bar.close, atr, self.terms.tick_size);
+                let mut exit_binding = None;
                 let (action, rule) = if let Some(decision) = self.exit.terminal(lot, bar, atr, stop, &sources, adjustment.as_ref(), self.terms.tick_size) {
                     let (action, quantity) = match decision.partial {
                         Some((level, ratio)) => {
@@ -1765,14 +1753,44 @@ impl<'a> Ledger<'a> {
                         None => ("EXIT_POSITION", lot.quantity),
                     };
                     if self.pending_exit.is_none() && quantity > 0.0 {
+                        let mut next_open = decision.next_open;
+                        if !at_close && let Some(schedule) = self.next_open_schedule {
+                            let selected = match sources.as_slice() {
+                                [only] if self.unwrapped_signal => Some(only),
+                                many => many.iter().find(|source| source.action == match lot.side {
+                                    Side::Long => "EXIT_LONG", Side::Short => "EXIT_SHORT",
+                                }),
+                            };
+                            let mut exit = selected.map_or_else(||json!({}), |signal|signal.row.clone());
+                            next_open = selected.and_then(|signal|signal.next_open);
+                            if self.run_id.is_none() && let Some(signal) = selected {
+                                exit["sourceSignalKey"] = json!(signal.key);
+                                exit["barIndex"] = json!(self.scored_bars);
+                            }
+                            exit["symbol"] = json!(lot.order.symbol);
+                            exit["action"] = json!(if lot.side == Side::Long {"SELL"} else {"BUY"});
+                            exit["intent"] = json!("EXIT");
+                            exit["quantity"] = json!(quantity);
+                            exit["reason"] = json!(decision.reason);
+                            exit["eeRuleId"] = json!(decision.rule);
+                            if let Some(mut binding) = schedule.bind(&mut exit, &mut next_open, bar.end)? {
+                                let payload = json!({"kind":"exit","signal":exit,"barIndex":self.scored_bars,
+                                    "timestamp":utc_clock(bar.end).replace("+00:00","Z")});
+                                let digest = format!("{:x}",Sha256::digest(payload.to_string()));
+                                binding["orderId"] = json!(format!("pending-exit-{}",&digest[..16]));
+                                binding["intent"] = json!("EXIT");
+                                exit_binding = Some(json!(["NEXT_OPEN_SCHEDULE",bar.end,binding,null]));
+                            }
+                        }
                         self.pending_exit = Some(PendingExit { reason: decision.reason, rule: decision.rule.to_owned(),
-                            next_open: decision.next_open, quantity });
+                            next_open, quantity });
                     }
                     (action, Some(decision.rule))
                 } else {
                     adjustment.map_or(("NO_ACTION", None), |adjustment| adjustment.apply(lot))
                 };
                 result.events.push(json!(["EE_DECISION", bar.end, action, rule, lot.order.source_key]));
+                result.events.extend(exit_binding);
                 if at_close && let Some(exit) = self.pending_exit.take() {
                     self.settle_quantity(&mut result, bar, bar.end, bar.close, exit.reason, Some(&exit.rule), None, Some(exit.quantity))?;
                 }
@@ -1780,7 +1798,12 @@ impl<'a> Ledger<'a> {
         }
         if was_flat {
             let entries = sources.into_iter().filter_map(|source| source.entry_side().map(|side| (source, side)));
-            for (occurrence, (entry, side)) in entries.enumerate() {
+            for (occurrence, (mut entry, side)) in entries.enumerate() {
+                if let Some(schedule) = self.next_open_schedule
+                    && let Some(mut binding) = entry.bind_schedule(schedule,self.run_id,bar.start,&mut self.identity_json)? {
+                    binding["intent"] = json!("ENTRY");
+                    result.events.push(json!(["NEXT_OPEN_SCHEDULE",bar.end,binding,entry.key]));
+                }
                 let account_allowed = self.account_limits.as_ref().is_none_or(|limits| limits.action().is_none());
                 result.events.push(json!(["OPPORTUNITY", bar.end, self.lot.is_some(), self.pending_entry.is_some(), false, account_allowed, entry.key]));
                 if let Some(lot) = &self.lot {
@@ -1933,7 +1956,7 @@ impl<'a> Ledger<'a> {
         let immediate_protection = time == lot.entry
             && matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
             && matches!(reason, "required_reference_take_profit_missing" | "invalid_reference_take_profit"
-                | "required_reference_stop_missing" | "reference_stop_crossed");
+                | "required_reference_stop_missing" | "invalid_reference_stop" | "reference_stop_crossed");
         if time <= lot.entry && !immediate_protection {
             return Err(invalid("Historical position exit must be later than its entry."));
         }
