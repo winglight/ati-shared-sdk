@@ -5,7 +5,7 @@ use std::{
     os::unix::net::UnixStream, path::Path, time::Duration,
 };
 
-use arrow_array::{Array, BooleanArray, Float64Array, RecordBatch, cast::AsArray, types::{Int8Type, Int16Type,
+use arrow_array::{Array, BooleanArray, Float64Array, LargeStringArray, RecordBatch, StringArray, cast::AsArray, types::{Int8Type, Int16Type,
     Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type}};
 use arrow_ipc::reader::StreamReader;
@@ -16,12 +16,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
 use super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, COLUMNAR_SOURCE, EXPLICIT_END, portfolio,
-    historical::{self, BAR_BYTES, MAX_BATCH, MAX_ROWS}, single_clock::timeframe_width};
+    historical::{self, BAR_BYTES, CHART_FIELDS, MAX_BATCH, MAX_CHART_FIELDS_BYTES, MAX_ROWS}, single_clock::timeframe_width};
 
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 const MGET_BATCH: usize = 4;
 const KEY_PREFIX: &str = "cloud:studio-md:query:payload:";
 const READ_SEMANTICS: &str = "market-bars-read.v2";
+const OHLCV_FIELDS: [&str; 6] = ["timestamp", "open", "high", "low", "close", "volume"];
 const CLOCK_FIELDS: [&str; 11] = ["end", "availableAt", "available_at", "is_closed", "isClosed", "closed",
     "availableAtSource", "availabilityDerivation", "aggregationBoundary", "barTimeSemantics", "sourceDailyPolicy"];
 
@@ -73,7 +74,10 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
         return Err(invalid("frozen Redis source order does not match the historical plan"));
     }
     for source in &sources { source.validate()?; }
-    let transport = RedisBars::new(socket, sources, ttl_seconds, is_portfolio)?;
+    let chart_source_count = if is_portfolio && task["studioBacktest"].is_object() {
+        task["sources"].as_array().expect("validated portfolio sources").len()
+    } else { 0 };
+    let transport = RedisBars::new(socket, sources, ttl_seconds, is_portfolio, chart_source_count)?;
     let source = Cursor::new(framed).chain(transport);
     if is_portfolio { portfolio::run_studio_stream(output, source) }
     else { historical::run_with_trace_limit(output, source, trace_limit) }
@@ -103,7 +107,7 @@ impl Source {
         Ok(())
     }
 
-    fn decode(&self, chunk: &Chunk, payload: Vec<u8>, portfolio: bool) -> Result<Vec<u8>> {
+    fn decode(&self, chunk: &Chunk, payload: Vec<u8>, portfolio: bool, chart: bool) -> Result<Vec<u8>> {
         if format!("{:x}", Sha256::digest(&payload)) != chunk.checksum {
             return Err(invalid("prepared Redis bar payload checksum mismatch"));
         }
@@ -134,10 +138,14 @@ impl Source {
             count += batch.num_rows();
             if count > chunk.rows { return Err(invalid("Redis bar payload row count mismatch")); }
             let columns = Series::new(&batch)?;
+            let extra_fields = if chart { batch.schema_ref().fields().iter().zip(batch.columns())
+                .filter(|(field, _)| !OHLCV_FIELDS.contains(&field.name().as_str()))
+                .collect::<Vec<_>>() } else { Vec::new() };
             for start in (0..batch.num_rows()).step_by(MAX_BATCH) {
                 let offset = output.len();
                 output.extend_from_slice(&0_u32.to_le_bytes());
                 let mut emitted = 0_u32;
+                let mut chart_bytes = Vec::new();
                 for index in start..(start + MAX_BATCH).min(batch.num_rows()) {
                     let label = timestamp_at(columns.times, index)?;
                     if previous.map_or(label != chunk.first, |prior| label <= prior) || label.rem_euclid(width) != 0 {
@@ -152,11 +160,27 @@ impl Source {
                     output.extend_from_slice(&clock.to_le_bytes());
                     for price in columns.prices { output.extend_from_slice(&price.value(index).to_le_bytes()); }
                     output.extend_from_slice(&columns.volume(index).to_le_bytes());
-                    output.push(columns.flags(index, close)? | columnar);
+                    let mut flags = columns.flags(index, close)? | columnar;
+                    if !extra_fields.is_empty() {
+                        let fields = extra_fields.iter().map(|(field, column)| {
+                            Ok((field.name().clone(), chart_value(column.as_ref(), index)?))
+                        }).collect::<Result<serde_json::Map<_, _>>>()?;
+                        let encoded = serde_json::to_vec(&fields)?;
+                        if encoded.len() > MAX_CHART_FIELDS_BYTES {
+                            return Err(invalid("RUST_STUDIO_CHART_FIELDS_TOO_LARGE"));
+                        }
+                        chart_bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                        chart_bytes.extend_from_slice(&encoded);
+                        flags |= CHART_FIELDS;
+                    }
+                    output.push(flags);
                     emitted += 1;
                 }
                 if emitted == 0 { output.truncate(offset); }
-                else { output[offset..offset + 4].copy_from_slice(&emitted.to_le_bytes()); }
+                else {
+                    output[offset..offset + 4].copy_from_slice(&emitted.to_le_bytes());
+                    output.append(&mut chart_bytes);
+                }
             }
         }
         if count != chunk.rows || previous != Some(chunk.last) {
@@ -164,6 +188,22 @@ impl Source {
         }
         Ok(output)
     }
+}
+
+fn chart_value(column: &dyn Array, index: usize) -> Result<Value> {
+    if column.is_null(index) { return Ok(Value::Null); }
+    let value = match column.data_type() {
+        DataType::Timestamp(_, _) => {
+            let clock = chrono::DateTime::from_timestamp(timestamp_at(column, index)?, 0)
+                .ok_or_else(|| invalid("invalid prepared chart timestamp"))?;
+            Value::String(clock.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        }
+        DataType::Boolean => Value::Bool(column.as_any().downcast_ref::<BooleanArray>().expect("typed closure").value(index)),
+        DataType::Utf8 => Value::String(column.as_any().downcast_ref::<StringArray>().expect("typed metadata").value(index).to_owned()),
+        DataType::LargeUtf8 => Value::String(column.as_any().downcast_ref::<LargeStringArray>().expect("typed metadata").value(index).to_owned()),
+        _ => return Err(invalid("unsupported frozen Redis chart metadata type")),
+    };
+    Ok(value)
 }
 
 struct Series<'a> {
@@ -334,18 +374,20 @@ struct RedisBars {
     blobs: VecDeque<Vec<u8>>,
     wire: Cursor<Vec<u8>>,
     portfolio: bool,
+    chart_source_count: usize,
 }
 
 impl RedisBars {
-    fn new(socket: &Path, sources: Vec<Source>, ttl: u64, portfolio: bool) -> Result<Self> {
+    fn new(socket: &Path, sources: Vec<Source>, ttl: u64, portfolio: bool, chart_source_count: usize) -> Result<Self> {
         Ok(Self { client: Redis::connect(socket)?, sources: sources.into(), ttl: ttl.to_string(), cursor: 0,
-            group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()), portfolio })
+            group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()), portfolio, chart_source_count })
     }
 
     fn next_bytes(&mut self) -> Result<Option<Vec<u8>>> {
         while let Some(source) = self.sources.front() {
             if self.cursor == source.chunks.len() {
                 self.sources.pop_front();
+                self.chart_source_count = self.chart_source_count.saturating_sub(1);
                 self.cursor = 0;
                 return Ok(Some(0_u32.to_le_bytes().to_vec()));
             }
@@ -355,7 +397,7 @@ impl RedisBars {
                 self.blobs = self.client.get(&source.chunks[self.cursor..until])?;
             }
             let payload = self.blobs.pop_front().expect("complete Redis MGET group");
-            let bytes = source.decode(&source.chunks[self.cursor], payload, self.portfolio)?;
+            let bytes = source.decode(&source.chunks[self.cursor], payload, self.portfolio, self.chart_source_count > 0)?;
             self.cursor += 1;
             if self.blobs.is_empty() {
                 self.client.renew(&source.chunks[self.group_start..self.cursor], &self.ttl)?;

@@ -27,6 +27,8 @@ _BAR = Struct("<qi5dB")
 _DAILY_FIELDS = Struct("<qqq32s")
 _MAX_BATCH = 8192
 _MAX_PLAN_BYTES = 512 * 1024
+_MAX_CHART_FIELDS_BYTES = 32_768
+_CHART_BASE_FIELDS = frozenset(("timestamp", "time", "symbol", "timeframe", "open", "high", "low", "close", "volume"))
 _ZONE = ZoneInfo("America/New_York")
 _Report = TypeVar("_Report")
 
@@ -246,7 +248,7 @@ def _encode_columns(batch: HistoricalBarColumns, width: int, flags: int = 0) -> 
 
 
 async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0,
-                        daily_clock=None):
+                        daily_clock=None, chart_start=None):
     previous_hour = None
     offset = 0
     previous_daily = None
@@ -298,13 +300,22 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                 flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
                 if preserve_close_aliases:
                     flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
+                if chart_start is not None and label >= chart_start and row.keys() - _CHART_BASE_FIELDS:
+                    from pydantic_core import to_json
+
+                    additional_fields = to_json({key: value for key, value in row.items() if key not in _CHART_BASE_FIELDS})
+                    if len(additional_fields) > _MAX_CHART_FIELDS_BYTES:
+                        raise ValueError("RUST_STUDIO_CHART_FIELDS_TOO_LARGE")
+                    flags |= 64
+                    evidence_rows.extend(_LENGTH.pack(len(additional_fields)))
+                    evidence_rows.extend(additional_fields)
                 _BAR.pack_into(
                     packet, start, label, seconds,
                     row["open"], row["high"], row["low"], row["close"], row["volume"], flags,
                 )
             writer.write(packet)
             if evidence_rows:
-                # The bounded report projection follows the entire fixed-width batch.
+                # Optional row evidence follows the fixed-width batch.
                 writer.write(evidence_rows)
             await writer.drain()
     writer.write(_LENGTH.pack(0))
@@ -869,14 +880,16 @@ async def run_prepared_portfolio(
         process.stdin.write(packet)
         await process.stdin.drain()
         header = await process.stdout.readline()
-        if not header:
+        if not header or header.startswith(b"CPU_SECONDS "):
             await process.wait()
             raise _failure(await stderr)
         if json.loads(header) != {"schema": PREPARED_PORTFOLIO_PLAN_VERSION, "sources": [list(pair) for pair in pairs]}:
             raise ValueError("RUST_PORTFOLIO_SOURCE_RECEIPT_MISMATCH")
+        chart_start = plan["start"] if plan.get("studioBacktest") is not None else None
         for symbol, timeframe in pairs:
             await _write_series(process.stdin, read_batches(symbol, timeframe), widths[timeframe],
-                                preserve_close_aliases=True, named_source=(symbol, timeframe), columnar_flag=32)
+                                preserve_close_aliases=True, named_source=(symbol, timeframe), columnar_flag=32,
+                                chart_start=chart_start if (symbol, timeframe) in traded else None)
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)

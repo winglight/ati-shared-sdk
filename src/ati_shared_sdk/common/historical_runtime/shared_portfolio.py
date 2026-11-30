@@ -5,7 +5,10 @@ from datetime import UTC, datetime
 from math import isfinite
 
 from ..prop_evaluation import AccountRuleState, historical_account_limit_fill, historical_position_equity_observation
-from ..risk_runtime import evaluate_daily_trade_limit_rule, evaluate_max_notional_rule, evaluate_time_window_gate_rule
+from ..risk_runtime import (
+    evaluate_daily_trade_limit_rule, evaluate_max_notional_rule, evaluate_max_order_quantity_rule,
+    evaluate_max_symbol_position_rule, evaluate_time_window_gate_rule,
+)
 from .bar_coverage import timeframe_step
 from .economics import frozen_entry_limit_reason
 from .models import StudioBacktestExecutionConfig
@@ -62,8 +65,9 @@ def replay_prepared_portfolio(plan, bars, *, stateful=None):
     risk = _account_rule_state(risk_config, balance)
     liquidate = {}
 
-    def entry_rule_block(row, signal):
+    def entry_rule_block(symbol, row, signal):
         evidence = {"timestamp": datetime.fromtimestamp(row["time"], UTC),
+                    "symbol": symbol,
                     "entryPrice": signal.get("referencePrice") or row["close"],
                     "quantity": signal["quantity"]}
         for rule in plan.get("entryRules", []):
@@ -71,6 +75,14 @@ def replay_prepared_portfolio(plan, bars, *, stateful=None):
             if kind == "max_notional":
                 result = evaluate_max_notional_rule(rule_id=rule["ruleId"], rule_type=kind, scope="order",
                     signal=evidence, params={"maxNotional": rule["maximum"]}, default_quantity=signal["quantity"])
+            elif kind == "max_order_quantity":
+                result = evaluate_max_order_quantity_rule(rule_id=rule["ruleId"], rule_type=kind, scope="order",
+                    signal=evidence, params={"maxQuantity": rule["maximum"]}, default_quantity=signal["quantity"])
+            elif kind == "max_symbol_position":
+                # The shared account only routes a new entry once this symbol is flat.
+                result = evaluate_max_symbol_position_rule(rule_id=rule["ruleId"], rule_type=kind, scope="position",
+                    signal=evidence, params={"maxSymbolPosition": rule["maximum"]}, positions_by_symbol={},
+                    default_quantity=signal["quantity"])
             else:
                 result = evaluate_time_window_gate_rule(rule_id=rule["ruleId"], rule_type=kind, scope="preEntry",
                     signal=evidence, params={"timezone": "America/New_York", "windows": rule["windows"]})
@@ -228,7 +240,7 @@ def replay_prepared_portfolio(plan, bars, *, stateful=None):
         for symbol in sources:
             for signal in signals[symbol, time]:
                 action = signal["action"]
-                emit("SIGNAL", time, symbol, signal, action=action)
+                emit("SIGNAL", time, symbol, signal, action=action, **(signal.get("route") or {}))
                 entry = action in {"BUY", "SELL"}
                 if entry and (risk_action := _account_action(risk)) != "allow":
                     emit("BLOCK", time, symbol, signal, **risk_entry(risk_action))
@@ -248,7 +260,7 @@ def replay_prepared_portfolio(plan, bars, *, stateful=None):
                 elif limited(time):
                     reason = "daily_trade_limit"
                 else:
-                    block = entry_rule_block(closing[symbol], signal)
+                    block = entry_rule_block(symbol, closing[symbol], signal)
                     if block is not None:
                         emit("BLOCK", time, symbol, signal, **block)
                         continue

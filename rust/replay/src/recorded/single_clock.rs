@@ -52,7 +52,7 @@ use crate::{
     plan::Task, workflow::WorkflowGraph,
 };
 
-use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Manifest, ReportInput, read, studio};
+use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Manifest, ReportInput, Side, read, studio};
 use decision::DecisionRules;
 use super::ml_projection::candidate::ReplayInput;
 use machine::Machines;
@@ -1414,10 +1414,25 @@ fn execute(
     Ok(())
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PortfolioRoute {
+    pub(super) route_key: String,
+    pub(super) route_episode_id: String,
+    pub(super) producer_node_id: String,
+}
+
 pub(super) struct PortfolioSignal {
     pub(super) action: &'static str,
     pub(super) price: f64,
     pub(super) feedback_reference: Option<String>,
+    pub(super) route: Option<PortfolioRoute>,
+}
+
+pub(super) struct PortfolioHolding {
+    pub(super) side: Side,
+    pub(super) quantity: f64,
+    pub(super) route: Option<PortfolioRoute>,
 }
 
 pub(super) struct PortfolioReplay<'workflow> {
@@ -1431,7 +1446,7 @@ pub(super) struct PortfolioReplay<'workflow> {
 
 impl<'workflow> PortfolioReplay<'workflow> {
     pub(super) fn new(mut program: Program<'workflow>, bars: &[Bar], start: i64) -> Result<Self> {
-        if program.router.is_some() || program.volatility_gate.is_some() || program.trend_guard.is_some() {
+        if program.volatility_gate.is_some() || program.trend_guard.is_some() {
             return Err(invalid("shared Studio stateful execution requires a supported feedback graph"));
         }
         for movement in program.directional_kernels() {
@@ -1462,8 +1477,8 @@ impl<'workflow> PortfolioReplay<'workflow> {
         Ok(())
     }
 
-    pub(super) fn at_close(&mut self, bar: Bar, scored: usize, quantity: f64, pending_entry: bool,
-                           pending_exit: bool) -> Result<Vec<PortfolioSignal>> {
+    pub(super) fn at_close(&mut self, bar: Bar, scored: usize, holding: Option<&PortfolioHolding>,
+                           pending_entry: bool, pending_exit: bool) -> Result<Vec<PortfolioSignal>> {
         let requires_closed = self.program.steps.iter().any(|step| matches!(step,
             FeatureStep::Machine { machine, .. } if machine.position_context));
         if requires_closed && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0 {
@@ -1471,8 +1486,17 @@ impl<'workflow> PortfolioReplay<'workflow> {
         }
         let clock = Clock::new(bar, self.program.symbol, self.program.timeframe)?;
         let index = self.warmup_count + scored;
+        let quantity = holding.map_or(0.0, |holding| holding.quantity);
         let position = lifecycle::PositionSnapshot { quantity, pending_entry, pending_exit };
         let (row, _) = self.program.features_at(bar, &clock, index, self.snapshot.as_ref(), Some(position), false)?;
+        if let Some(router) = &mut self.program.router && !row.is_empty() {
+            let routing_position = holding.map(|holding| routing::Position { side:holding.side,
+                owner:holding.route.as_ref().map(|route|routing::Ownership {
+                    key:route.route_key.clone(), episode:route.route_episode_id.clone(),
+                }),
+            });
+            router.select(&row, &clock, bar, routing_position, Some(position))?;
+        }
         let signal_index = self.program.signal_index(index, scored);
         let mut signals = self.program.signals(&row, &clock, bar.close, signal_index, &self.history);
         if self.program.flat_gate() && (quantity != 0.0 || pending_entry || pending_exit) {
@@ -1484,6 +1508,10 @@ impl<'workflow> PortfolioReplay<'workflow> {
                 .and_then(|reference|match reference.as_scalar() {
                     Scalar::Text(value) => Some(value.to_owned()),
                     _ => None,
+                }),
+            route:signal.route_key.zip(signal.route_episode_id).zip(signal.producer_node_id)
+                .map(|((key, episode), producer)| PortfolioRoute {
+                    route_key:key.to_owned(), route_episode_id:episode.to_owned(), producer_node_id:producer.to_owned(),
                 }),
         }).collect();
         self.program.retain_decision_row(&mut self.history, self.history_capacity, bar, row, false);
@@ -1531,6 +1559,17 @@ impl<'workflow> Program<'workflow> {
         }
         sources.extend(self.trend_guard.iter().flat_map(trend_guard::Guard::sources));
         sources
+    }
+
+    pub(super) fn context_end(&self, key: asof::Source<'_>, final_label: i64) -> i64 {
+        let uses_distribution = self.steps.iter().any(|step| matches!(step,
+            FeatureStep::VolumeProfile(profile) if profile.source() == Some(key)));
+        if uses_distribution {
+            let width = timeframe_width(self.timeframe).expect("validated primary timeframe");
+            let detail = timeframe_width(key.1).expect("validated detail timeframe");
+            return final_label.div_euclid(width) * width + width - detail;
+        }
+        final_label
     }
 
     pub(super) fn requires_context(&self) -> bool {
@@ -1653,7 +1692,7 @@ impl<'workflow> Program<'workflow> {
     }
 
     pub(super) fn portfolio_signals(
-        mut self, bars: &[Bar], start: i64, mut emit: impl FnMut(Bar, usize, &str, f64) -> Result<()>,
+        mut self, bars: &[Bar], start: i64, mut emit: impl FnMut(Bar, usize, &'static str, f64) -> Result<()>,
     ) -> Result<()> {
         if self.stateful || self.volatility_gate.is_some() || self.trend_guard.is_some() {
             return Err(invalid("portfolio signal generation requires a supported vectorized workflow"));
@@ -1796,7 +1835,7 @@ impl<'workflow> Program<'workflow> {
             .and_then(|_| plan.projected_account_requirements());
         let mut exit_preview = lifecycle::ExitPreview::default();
         while let Some((index, source)) = bars.next() {
-            let super::historical::Frame {bar, daily, daily_evidence} = source?;
+            let super::historical::Frame {bar, daily, daily_evidence, ..} = source?;
             let last = bars.peek().is_none();
             if bar.start >= score_start && last && needs_position
                 && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0

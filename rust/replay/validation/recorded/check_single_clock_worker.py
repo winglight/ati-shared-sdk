@@ -66,9 +66,10 @@ class PreparedData(studio.HistoricalMarketDataPipeline):
         self.batch_sizes = []
         self.columnar_batches = 0
 
-    async def iter_rust_studio_bars(self, request, symbol, timeframe):
+    async def iter_rust_studio_bars(self, request, symbol, timeframe, *, columnar=True, final_label=None):
         self.sources.append((symbol, timeframe))
-        async for batch in super().iter_rust_studio_bars(request, symbol, timeframe, columnar=self.columnar):
+        async for batch in super().iter_rust_studio_bars(
+                request, symbol, timeframe, columnar=columnar and self.columnar, final_label=final_label):
             self.batch_sizes.append(len(batch))
             self.columnar_batches += isinstance(batch, HistoricalBarColumns)
             yield batch
@@ -369,7 +370,13 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         if analysis is not None and analysis.report is not None:
             (args.output / f"simulation-{implementation}-stress.json").write_text(json.dumps(analysis.report, allow_nan=False))
     if summary.status not in {"completed", "passed"} or journal.report is None:
+        if (expected := getattr(args, "expect_rejection", None)) and summary.status == "failed" and journal.report is None:
+            message = str(summary.error or summary.status_message)
+            if expected in message:
+                return {"status": summary.status, "error": message}, perf_counter() - start
         raise ValueError(f"{implementation} {kind} {summary.status}: {summary.error or summary.status_message}")
+    if getattr(args, "expect_rejection", None):
+        raise ValueError(f"{implementation} {kind} unexpectedly generated a Studio report")
     if getattr(args, "verify_ml_projection", False) and implementation == "python":
         projection_input = args.output / "ml-projection.input.json"
         projection = await asyncio.create_subprocess_exec(
@@ -767,8 +774,12 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     if process.returncode != 0:
         raise ValueError(f"native source-order admission failed: {failure.decode(errors='replace')}")
     sources = json.loads(observed)
+    from strategy_studio_service.market_data_alignment import prepared_volume_profile_read_bounds
+
+    final_labels, _ = prepared_volume_profile_read_bounds(definition, request)
     reads = freeze_native_redis_bar_reads(locator, sources=sources, end=request.end_time,
-                                         bindings=getattr(request, "market_data_source_bindings", None))
+                                         bindings=getattr(request, "market_data_source_bindings", None),
+                                         final_labels=final_labels)
     output = args.output / f"{kind}-native-redis-task.json"
     output.write_text(json.dumps({"schema":"ati-studio-redis-bars.v1", "task":json.loads(framed[4:]),
                                   "sources":reads, "ttlSeconds":30*86400, "traceLimit":args.trace_limit}, allow_nan=False))
@@ -1100,6 +1111,11 @@ async def verify(args):
             candidate, rust_seconds = await execute(
                 args, "rust", kind, service, market, packet, locator, monte_carlo=rust_analysis,
             )
+            if args.expect_rejection:
+                proof = {"expectedRejection": args.expect_rejection, "python": reference, "rust": candidate}
+                (args.output / f"{kind}-rejection.json").write_text(json.dumps(proof, indent=2))
+                print(json.dumps(proof), flush=True)
+                continue
             if args.local_candidate_worker:
                 proof = compare_candidate_reports(reference, candidate, args.output)
                 if args.simulation_stress:
@@ -1220,6 +1236,7 @@ def main():
     parser.add_argument("--incompatible-reference", action="store_true", help="Mark the matching backtest risk policy as incompatible")
     parser.add_argument("--risk-configuration", type=Path, help="Apply a frozen effective risk snapshot")
     parser.add_argument("--python-only", action="store_true")
+    parser.add_argument("--expect-rejection", help="Require both Studio workers to reject the data for this reason")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")
     parser.add_argument("--cold-local-output", action="store_true", help="Write and read reports on the worker's local temporary filesystem before archiving")

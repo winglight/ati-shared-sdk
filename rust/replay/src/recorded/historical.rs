@@ -395,16 +395,21 @@ pub(super) struct Bars<'a, R> {
     tick_size: f64,
     owned_daily:bool,
     expected_open:Option<i64>,
+    preserve_chart_fields: bool,
 }
+
+pub(super) const CHART_FIELDS: u8 = 64;
+pub(super) const MAX_CHART_FIELDS_BYTES: usize = 32_768;
 
 pub(super) struct Frame {
     pub(super) bar:Bar,
     pub(super) daily:Option<single_clock::daily_clock::Row>,
     pub(super) daily_evidence: Option<Box<single_clock::daily_clock::Evidence>>,
+    pub(super) chart_fields: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 impl From<Bar> for Frame {
-    fn from(bar:Bar)->Self { Self {bar,daily:None,daily_evidence:None} }
+    fn from(bar:Bar)->Self { Self {bar,daily:None,daily_evidence:None,chart_fields:None} }
 }
 
 impl<'a, R: Read> Bars<'a, R> {
@@ -412,11 +417,17 @@ impl<'a, R: Read> Bars<'a, R> {
         Self {
             source, step, upper, previous: None, count: 0, batch: Vec::new(), index: 0,
             complete: false, preserve_close_aliases: false, tick_size: 0.25,owned_daily:false,expected_open:None,
+            preserve_chart_fields: false,
         }
     }
 
     pub(super) fn instrument(source: &'a mut R, step: i64, upper: i64, tick_size: f64) -> Self {
         Self { tick_size, preserve_close_aliases: true, ..Self::new(source, step, upper) }
+    }
+
+    pub(super) fn with_chart_fields(mut self) -> Self {
+        self.preserve_chart_fields = true;
+        self
     }
 
     pub(super) fn context(source: &'a mut R, step: i64, upper: i64) -> Self {
@@ -457,6 +468,9 @@ impl<'a, R: Read> Bars<'a, R> {
         if self.preserve_close_aliases {
             allowed_flags |= CLOSED_SNAKE_CASE | CLOSED_PLAIN | super::COLUMNAR_SOURCE;
         }
+        if self.preserve_chart_fields {
+            allowed_flags |= CHART_FIELDS;
+        }
         let end = time.checked_add(self.step).ok_or_else(|| invalid("RUST_STUDIO_BAR_INVALID"))?;
         if time % self.step != 0
             || self.previous.is_some_and(|previous| previous >= time)
@@ -493,14 +507,25 @@ impl<'a, R: Read> Bars<'a, R> {
             row.validate_evidence(time, &evidence)?;
             (Some(row), Some(Box::new(evidence)))
         } else { (None, None) };
+        let chart_fields = if source_flags & CHART_FIELDS != 0 {
+            source_flags &= !CHART_FIELDS;
+            let size = length(self.source)?;
+            if !(1..=MAX_CHART_FIELDS_BYTES).contains(&size) {
+                return Err(invalid("RUST_STUDIO_CHART_FIELDS_TOO_LARGE"));
+            }
+            let mut extension = vec![0; size];
+            self.source.read_exact(&mut extension)?;
+            Some(Box::new(serde_json::from_slice(&extension)?))
+        } else { None };
         self.previous = Some(time);
         self.count += 1;
-        Ok(Some(Frame {bar:Bar { start: time, end, open, high, low, close, ny_close_second: clock, volume, source_flags },daily,daily_evidence}))
+        Ok(Some(Frame {bar:Bar { start: time, end, open, high, low, close, ny_close_second: clock, volume, source_flags },
+            daily,daily_evidence,chart_fields}))
     }
 }
 
 impl<R: Read> Bars<'_,R> {
-    fn next_frame(&mut self) -> Option<Result<Frame>> {
+    pub(super) fn next_frame(&mut self) -> Option<Result<Frame>> {
         if self.complete {
             return None;
         }
@@ -810,7 +835,8 @@ fn bind_independent_sources(
                 program.bind_context((symbol, frame), &rows);
                 buffered_primary = Some(frames);
             } else {
-                let rows = Bars::context(&mut *source, context_width, end).collect::<Result<Arc<[_]>>>()?;
+                let upper = program.context_end((symbol, frame), end);
+                let rows = Bars::context(&mut *source, context_width, upper).collect::<Result<Arc<[_]>>>()?;
                 program.bind_context((symbol, frame), &rows);
             }
         }

@@ -420,7 +420,8 @@ def _set_study_simulation_sessions(request):
 
 
 class HistoricalMarketDataPipeline:
-    async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str, *, columnar: bool = True):
+    async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str, *, columnar: bool = True,
+                                   final_label: datetime | None = None):
         """Stream the existing prepared source, including its frozen warmup prefix."""
         from ati_shared_sdk.common.market_data.warmup_prefix import FIELD as WARMUP_FIELD, read_prefix, request_prefixes
 
@@ -441,7 +442,7 @@ class HistoricalMarketDataPipeline:
         start = max(clock(manifest["startTime"]), clock(manifest["datasetStartTimes"][key]))
         # The ordinary worker includes a bar on the requested final label
         # when that label is inside the source's half-open coverage.
-        end = min(request.end_time + timedelta(microseconds=1), clock(manifest["endTime"]),
+        end = min((request.end_time if final_label is None else final_label) + timedelta(microseconds=1), clock(manifest["endTime"]),
                   clock(manifest["datasetEndTimes"][key]))
         _validate_bound_source_manifest(manifest, getattr(request, "market_data_source_bindings", None))
         version, checksum = manifest["sourceDatasetVersions"][key], manifest["sourceManifestHashes"][key]

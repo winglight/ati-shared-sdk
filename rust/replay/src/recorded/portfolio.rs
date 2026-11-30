@@ -65,11 +65,14 @@ struct ContextSource {
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum EntryRule {
     MaxNotional { rule_id: String, maximum: f64 },
+    MaxOrderQuantity { rule_id: String, maximum: f64 },
+    MaxSymbolPosition { rule_id: String, maximum: f64 },
     TimeWindowGate { rule_id: String, windows: Vec<Value> },
 }
 
 enum CompiledRule<'a> {
     MaxNotional { id: &'a str, maximum: f64 },
+    QuantityLimit { id: &'a str, maximum: f64, reason: &'static str },
     TimeWindowGate { id: &'a str, windows: Vec<TradingWindow> },
 }
 
@@ -175,14 +178,18 @@ struct Signal {
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
     feedback_reference: Option<String>,
+    route: Option<single_clock::PortfolioRoute>,
 }
 
 struct Market<'a> {
     source: &'a Source,
     bars: Vec<Bar>,
+    chart_fields: ChartFields,
     signals: BTreeMap<i64, Vec<&'a Signal>>,
     workflow: Option<single_clock::PortfolioReplay<'a>>,
 }
+
+type ChartFields = BTreeMap<i64, Box<serde_json::Map<String, Value>>>;
 
 #[derive(Default)]
 struct State<'a> {
@@ -281,6 +288,13 @@ impl Plan {
             EntryRule::MaxNotional { rule_id, maximum } if !rule_id.is_empty() && positive(*maximum) => {
                 Ok(CompiledRule::MaxNotional { id: rule_id, maximum: *maximum })
             }
+            EntryRule::MaxOrderQuantity { rule_id, maximum } | EntryRule::MaxSymbolPosition { rule_id, maximum }
+                if !rule_id.is_empty() && positive(*maximum) =>
+            {
+                let reason = if matches!(rule, EntryRule::MaxOrderQuantity { .. }) { "max_order_quantity" }
+                    else { "max_symbol_position" };
+                Ok(CompiledRule::QuantityLimit { id: rule_id, maximum: *maximum, reason })
+            }
             EntryRule::TimeWindowGate { rule_id, windows } if !rule_id.is_empty() && !windows.is_empty() => {
                 let windows = windows.iter().map(TradingWindow::parse).collect::<Result<_>>()?;
                 Ok(CompiledRule::TimeWindowGate { id: rule_id, windows })
@@ -321,7 +335,7 @@ impl Plan {
             }
             by_clock.entry(signal.time).or_default().push(signal);
         }
-        Ok(Market { source, bars, signals: by_clock, workflow })
+        Ok(Market { source, bars, chart_fields: ChartFields::new(), signals: by_clock, workflow })
     }
 }
 
@@ -338,9 +352,8 @@ impl Source {
         Ok(program)
     }
 
-    fn signal(&self, bar: Bar, occurrence: usize, action: &str, price: f64,
-              feedback_reference: Option<String>) -> Result<Signal> {
-        let action = match action {
+    fn signal(&self, bar: Bar, occurrence: usize, signal: single_clock::PortfolioSignal) -> Result<Signal> {
+        let action = match signal.action {
             "BUY" => Action::Buy,
             "SELL" => Action::Sell,
             "EXIT_LONG" => Action::ExitLong,
@@ -349,14 +362,16 @@ impl Source {
         };
         let quantity = self.workflow.as_ref().expect("a compiled source has a workflow").quantity;
         Ok(Signal {source_key:format!("{}:{}:{}",self.symbol,bar.end,occurrence),
-            time:bar.end, action, quantity:action.entry().map(|_|quantity), reference_price:Some(price),
-            stop_loss:None,take_profit:None,feedback_reference})
+            time:bar.end, action, quantity:action.entry().map(|_|quantity), reference_price:Some(signal.price),
+            stop_loss:None,take_profit:None,feedback_reference:signal.feedback_reference,route:signal.route})
     }
 
     fn generate(&self, program: single_clock::Program<'_>, bars: &[Bar], start: i64) -> Result<Vec<Signal>> {
         let mut signals = Vec::new();
         program.portfolio_signals(bars, start, |bar, occurrence, action, price| {
-            signals.push(self.signal(bar, occurrence, action, price, None)?);
+            signals.push(self.signal(bar, occurrence, single_clock::PortfolioSignal {
+                action, price, feedback_reference:None, route:None,
+            })?);
             Ok(())
         })?;
         Ok(signals)
@@ -494,7 +509,9 @@ impl<'a> Account<'a> {
 
     fn on_signal(&mut self, slot: usize, bar: Bar, signal: Cow<'a, Signal>, observed_position: Option<Side>) {
         let time = bar.end;
-        self.emit(slot, time, "SIGNAL", &signal, json!({"action":signal.action.name()}));
+        let mut facts = signal.route.as_ref().map_or_else(||json!({}), |route|json!(route));
+        facts["action"] = json!(signal.action.name());
+        self.emit(slot, time, "SIGNAL", &signal, facts);
         if let Some(risk) = &self.risk
             && let Some(action) = risk.action()
             && signal.action.entry().is_some()
@@ -532,6 +549,7 @@ impl<'a> Account<'a> {
         for rule in &self.entry_rules {
             let (id, reason) = match rule {
                 CompiledRule::MaxNotional { id, maximum } if (price * quantity).abs() > *maximum => (*id, "max_notional"),
+                CompiledRule::QuantityLimit { id, maximum, reason } if quantity > *maximum => (*id, *reason),
                 CompiledRule::TimeWindowGate { id, windows } if !windows.iter().any(|window| window.contains(bar)) => {
                     (*id, "time_window_gate")
                 }
@@ -722,7 +740,9 @@ impl<'a> Account<'a> {
                 let Reverse((_, _, slot, row)) = pending.pop().expect("queued close");
                 let bar = self.markets[slot].bars[row];
                 let next = self.markets[slot].bars.get(row + 1).copied();
-                let holding = self.positions.get(&slot).map(|position| (position.side, f64::from(position.quantity)));
+                let holding = self.positions.get(&slot).map(|position| single_clock::PortfolioHolding {
+                    side:position.side, quantity:f64::from(position.quantity), route:position.signal.route.clone(),
+                });
                 let waiting = self.states[slot].pending.is_some();
                 let exiting = self.states[slot].exit_on_open;
                 self.on_close(slot, bar, next.is_none())?;
@@ -740,15 +760,15 @@ impl<'a> Account<'a> {
                     }
                 }
             }
-            for &(slot, index, holding, waiting, exiting, bar) in &closes {
+            for (slot, index, holding, waiting, exiting, bar) in &closes {
+                let (slot, index, waiting, exiting, bar) = (*slot, *index, *waiting, *exiting, *bar);
                 let market = &mut self.markets[slot];
-                let side = holding.map(|(side, _)|side);
+                let side = holding.as_ref().map(|position|position.side);
                 if let Some(workflow) = &mut market.workflow {
-                    let quantity = holding.map_or(0.0, |(_, quantity)|quantity);
-                    let observations = workflow.at_close(bar, index, quantity, waiting, exiting)?;
+                    let observations = workflow.at_close(bar, index, holding.as_ref(), waiting, exiting)?;
                     let source = market.source;
                     for (occurrence, observation) in observations.into_iter().enumerate() {
-                        let signal = source.signal(bar, occurrence, observation.action, observation.price, observation.feedback_reference)?;
+                        let signal = source.signal(bar, occurrence, observation)?;
                         self.on_signal(slot, bar, Cow::Owned(signal), side);
                     }
                 } else if let Some(signals) = market.signals.remove(&time) {
@@ -842,7 +862,7 @@ pub fn run(manifest: &Path, output: &Path) -> Result<()> {
     let rules = plan.compile_entry_rules()?;
     let directory = manifest.parent().unwrap_or_else(|| Path::new("."));
     let rows = plan.read_files(directory)?;
-    write_json(output, replay(&plan, programs, rules, rows, BTreeMap::new())?)
+    write_json(output, replay(&plan, programs, rules, rows, BTreeMap::new(), BTreeMap::new())?)
 }
 
 pub fn run_stream(output: &Path, source: impl Read) -> Result<()> {
@@ -886,10 +906,25 @@ fn read_stream(source: impl Read) -> Result<Value> {
     let rules = plan.compile_entry_rules()?;
     let pairs: Vec<_> = plan.source_order().collect();
     ready(format!("{}\n", json!({"schema":SCHEMA,"sources":pairs})).as_bytes())?;
+    let mut chart_fields = BTreeMap::new();
     let rows = plan.sources.iter().map(|source| {
         let width = source.width();
         let latest_open = plan.end.checked_sub(width).ok_or_else(|| invalid("invalid portfolio window"))?;
-        Bars::instrument(&mut wire, width, latest_open, source.tick_size).collect::<Result<Vec<_>>>()
+        let bars = Bars::instrument(&mut wire, width, latest_open, source.tick_size);
+        if plan.studio_backtest.is_none() {
+            return bars.collect::<Result<Vec<_>>>();
+        }
+        let mut bars = bars.with_chart_fields();
+        let mut fields = ChartFields::new();
+        let rows = std::iter::from_fn(|| bars.next_frame()).map(|frame| {
+            let frame = frame?;
+            if let Some(additional) = frame.chart_fields {
+                fields.insert(frame.bar.start, additional);
+            }
+            Ok(frame.bar)
+        }).collect::<Result<Vec<_>>>()?;
+        chart_fields.insert(source.symbol.as_str(), fields);
+        Ok(rows)
     }).collect::<Result<Vec<_>>>()?;
     let contexts = plan.context_sources.iter().map(|source| {
         let width = timeframe_width(&source.timeframe).expect("validated context timeframe");
@@ -899,11 +934,12 @@ fn read_stream(source: impl Read) -> Result<Value> {
     if wire.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    replay(&plan, programs, rules, rows, contexts)
+    replay(&plan, programs, rules, rows, contexts, chart_fields)
 }
 
 fn replay<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'a>>>, rules: Vec<CompiledRule<'a>>,
-             rows: Vec<Vec<Bar>>, mut contexts: BTreeMap<(&'a str, &'a str), Arc<[Bar]>>) -> Result<Value> {
+             rows: Vec<Vec<Bar>>, mut contexts: BTreeMap<(&'a str, &'a str), Arc<[Bar]>>,
+             mut chart_fields: BTreeMap<&str, ChartFields>) -> Result<Value> {
     let needed: BTreeSet<_> = programs.iter().flatten().flat_map(single_clock::Program::context_sources).collect();
     for (source, bars) in plan.sources.iter().zip(&rows) {
         let key = (source.symbol.as_str(), source.timeframe.as_str());
@@ -938,7 +974,9 @@ fn replay<'a>(plan: &'a Plan, programs: Vec<Option<single_clock::Program<'a>>>, 
             if signals.iter().any(|signal| !keys.insert(signal.source_key.as_str())) {
                 return Err(invalid("duplicate portfolio signal occurrence"));
             }
-            plan.bind_market(source, signals, bars, workflow)
+            let mut market = plan.bind_market(source, signals, bars, workflow)?;
+            market.chart_fields = chart_fields.remove(source.symbol.as_str()).unwrap_or_default();
+            Ok(market)
         }).collect::<Result<Vec<_>>>()?;
     Account::new(plan, markets, rules).replay()
 }

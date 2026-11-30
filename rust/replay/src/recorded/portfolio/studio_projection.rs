@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
 
-use super::{Market, Plan, backtest_report, simulation_report, super::{COLUMNAR_SOURCE, HORIZONS, account::utc_clock, sample_indices,
+use super::{Market, Plan, backtest_report, simulation_report, super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END,
+    HORIZONS, account::utc_clock, sample_indices,
     single_clock::lifecycle::ascii_json, studio::observed_data_days}};
 
 const TRACE_LIMIT: usize = 10_000;
@@ -98,16 +99,27 @@ impl<'a> Capture<'a> {
                 let rows = sample_indices(market.bars.len(), points).map(|index| {
                     let row = market.bars[index];
                     let stamp = utc_clock(row.start).replace("+00:00", "Z");
-                    json!({"timestamp":stamp,"time":stamp,"symbol":symbol,"timeframe":timeframe,
-                        "open":row.open,"high":row.high,"low":row.low,"close":row.close,"volume":row.volume})
+                    let mut fields = market.chart_fields.get(&row.start).map(|fields| fields.as_ref().clone())
+                        .unwrap_or_else(|| {
+                            let mut original = serde_json::Map::new();
+                            if row.source_flags & EXPLICIT_END != 0 {
+                                original.insert("end".into(), json!(utc_clock(row.end).replace("+00:00", "Z")));
+                            }
+                            for (flag, key) in [(CLOSED, "isClosed"), (CLOSED_SNAKE_CASE, "is_closed"), (CLOSED_PLAIN, "closed")] {
+                                if row.source_flags & flag != 0 { original.insert(key.into(), Value::Bool(true)); }
+                            }
+                            original
+                        });
+                    let mut typed = json!({"timestamp":stamp,"time":stamp,"symbol":symbol,"timeframe":timeframe,
+                        "open":row.open,"high":row.high,"low":row.low,"close":row.close,"volume":row.volume});
+                    fields.append(typed.as_object_mut().expect("chart OHLCV fields"));
+                    Value::Object(fields)
                 }).collect::<Vec<_>>();
                 (symbol, rows)
             }).collect();
             projection["chartBarsBySymbol"] = json!(charts);
             if let Some(envelope) = &plan.studio_backtest {
-                if markets.iter().flat_map(|market| &market.bars).all(|bar| bar.source_flags & COLUMNAR_SOURCE != 0) {
-                    return backtest_report::build(envelope, plan, markets, points, ledger, projection, &data_days.returns);
-                }
+                return backtest_report::build(envelope, plan, markets, points, ledger, projection, &data_days.returns);
             }
         }
         Ok(projection)

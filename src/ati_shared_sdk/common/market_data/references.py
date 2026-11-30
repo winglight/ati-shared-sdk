@@ -891,7 +891,7 @@ def _coverage_references(
     return selected
 
 
-def freeze_native_redis_bar_reads(locator, *, sources, end, bindings=None):
+def freeze_native_redis_bar_reads(locator, *, sources, end, bindings=None, final_labels=None):
     """Freeze this reader's selected immutable Redis payloads for the native worker."""
     from zoneinfo import ZoneInfo
     from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
@@ -915,7 +915,8 @@ def freeze_native_redis_bar_reads(locator, *, sources, end, bindings=None):
         if (manifest.get("datasetEndExclusive") or {}).get(key, True) is not True:
             raise ValueError("native Redis reads require an end-exclusive dataset")
         start = max(_coverage_timestamp(manifest["startTime"]), _coverage_timestamp(manifest["datasetStartTimes"][key]))
-        upper = min(end + timedelta(microseconds=1), _coverage_timestamp(manifest["endTime"]),
+        final_label = (final_labels or {}).get((symbol, timeframe), end)
+        upper = min(_coverage_timestamp(final_label) + timedelta(microseconds=1), _coverage_timestamp(manifest["endTime"]),
                     _coverage_timestamp(manifest["datasetEndTimes"][key]))
         version, checksum = manifest["sourceDatasetVersions"][key], manifest["sourceManifestHashes"][key]
         binding = (bindings or {}).get(key, {})
