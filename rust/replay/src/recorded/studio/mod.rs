@@ -86,7 +86,7 @@ pub(super) struct SingleClockReport {
     pub(super) risk_spec: Option<Value>,
     pub(super) account_configuration: Option<Value>,
     pub(super) entry_rejections: Vec<EntryRejection>,
-    pub(super) session_entry_cancellations: Vec<i64>,
+    pub(super) session_entry_cancellations: Vec<(i64, &'static str)>,
 }
 
 pub(super) struct EntryRejection {

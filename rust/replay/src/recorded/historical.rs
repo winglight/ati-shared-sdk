@@ -52,6 +52,7 @@ struct Plan {
     fixed_risk_calendar: Option<single_clock::session::FixedCalendar>,
     entry_day_calendars: Option<single_clock::entry_budget::DayCalendars>,
     market_close_clocks: Option<single_clock::market_close::Rules>,
+    cash_session_closes: Option<Vec<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -505,7 +506,8 @@ fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64,
     });
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
-        plan.account_configuration, plan.fixed_risk_calendar, plan.entry_day_calendars, plan.market_close_clocks, admission,
+        plan.account_configuration, plan.fixed_risk_calendar, plan.entry_day_calendars, plan.market_close_clocks,
+        plan.cash_session_closes, admission,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }

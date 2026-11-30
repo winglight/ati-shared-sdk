@@ -444,7 +444,12 @@ async def verify(args):
             packet["request"]["execution"]["defaultQuantity"] = args.quantity
             if args.hard_limits:
                 packet["request"]["execution"]["hardLimits"] = args.hard_limits
-            packet["request"]["execution"]["fillModel"] = {"type": args.fill_model} if kind == "backtest" else args.fill_model
+            if kind == "backtest":
+                packet["request"]["execution"]["fillModel"] = {
+                    **packet["request"]["execution"].get("fillModel", {}), "type": args.fill_model,
+                }
+            else:
+                packet["request"]["execution"]["fillModel"] = args.fill_model
             packet["request"]["execution"]["feeProfileId"] = args.fee_profile if args.commission_model is None else None
             if args.commission_model is not None:
                 packet["request"]["execution"]["commissionModel"] = args.commission_model

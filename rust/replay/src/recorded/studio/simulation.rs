@@ -410,6 +410,7 @@ pub(super) fn build(
         .all(|value| value == true);
     let reconciliation = if passed { "PASS" } else { "INSUFFICIENT" };
     let causal_complete = audit.causal["status"] == "PASS";
+    let causal_contradiction = audit.causal["status"] == "FAIL";
     let empty_execution = causal_complete && !has_fills;
     let ledger_checks = if empty_execution {
         Value::Object(
@@ -505,9 +506,10 @@ pub(super) fn build(
         "exitDiagnostics":decorate(&exit,json!({"status":"observed_from_signals"})),"orderDiagnostics":decorate(&order,json!({"status":"completed","model":"sim_service.estimate"})),
         "tradeDiagnostics":{"status":trade["status"],"baseline":trade,"candidateComparisons":[],"sampleTrades":&trade_rows[..n.min(20)],"source":"simulation_trade_ledger","pricingModel":"bar_close_exit_ledger"},
         "recommendations":recommendations,"runtimeParityShadow":null,"executionLedgerEvidence":{"schemaVersion":"simulation-execution-ledger.v2",
-            "status":if !causal_complete {"INSUFFICIENT"} else if passed || empty_execution {"PASS"} else {"FAIL"},
-            "checks":ledger_checks,"missing":if causal_complete {json!([])} else {json!(["incomplete_native_causal_population"])},
-            "reasons":if causal_complete && !passed && !empty_execution {json!(["native_ledger_conservation_or_economics_mismatch"])} else {json!([])},
+            "status":if causal_contradiction {"FAIL"} else if !causal_complete {"INSUFFICIENT"} else if passed || empty_execution {"PASS"} else {"FAIL"},
+            "checks":ledger_checks,"missing":if causal_complete || causal_contradiction {json!([])} else {json!(["incomplete_native_causal_population"])},
+            "reasons":if causal_contradiction {json!(["contradictory_native_causal_population"])}
+                else if causal_complete && !passed && !empty_execution {json!(["native_ledger_conservation_or_economics_mismatch"])} else {json!([])},
             "emptyExecution":empty_execution,
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},

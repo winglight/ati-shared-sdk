@@ -128,6 +128,11 @@ impl Audit {
         let mut unfilled = BTreeSet::new();
         let mut geometry_rejected = 0;
         let mut missing_account_evidence = Vec::new();
+        let mut inconsistent_admissions = Vec::new();
+        let mut paired_orders = BTreeSet::new();
+        let mut paired_fills = 0;
+        let mut paired_rejections = 0;
+        let mut undisposed_sources = BTreeSet::new();
         for (before, step) in &receipt.steps {
             require(
                 *before >= sequence,
@@ -180,7 +185,7 @@ impl Audit {
                     journal.push(row.clone());
                     advances += 1;
                 }
-                Step::Admission { time, occurrence } | Step::RiskBlocked { time, occurrence } => {
+                Step::Admission { time, occurrence, paired } | Step::RiskBlocked { time, occurrence, paired } => {
                     let allowed = matches!(step, Step::Admission { .. });
                     let source = sources
                         .get(&(*time, *occurrence))
@@ -191,9 +196,9 @@ impl Audit {
                         .ok_or_else(|| invalid("admission has no proof"))?;
                     let close = utc_clock(time + input.spec.primary_bar_seconds).replace('T', " ");
                     require(
-                        active.is_none()
+                        active.is_some() == *paired
                             && pending_entry.is_none()
-                            && proof["disposition"].is_null()
+                            && proof["disposition"].is_null() != *paired
                             && prior_observation.is_some_and(|row| row["eventTime"] == close),
                         "invalid account admission context",
                     )?;
@@ -261,6 +266,10 @@ impl Audit {
                             }
                             _ => return Err(invalid("unsupported native risk rejection")),
                         }
+                        if *paired {
+                            paired_rejections += 1;
+                            continue;
+                        }
                         sequence += 1;
                         let row = event(sequence,"disposition","shared_entry_policy",close,
                             json!({"sourceSignalKey":key,"disposition":"SHORT_CIRCUITED","reason":"risk_blocked"}));
@@ -278,38 +287,45 @@ impl Audit {
                             "historicalExecution":{"state":"NOT_FILLED","reason":"historical_lifecycle_not_filled"},
                             "executionPreview":super::simulation::preview(quantity)}));
                     }
-                    sequence += 1;
-                    let row = event(
-                        sequence,
-                        "admission",
-                        "account_entry_gate",
-                        close.clone(),
-                        json!({"sourceSignalKey":key,"allowed":true,
-                        "barObservationSequence":observation,"stateSequence":observation}),
-                    );
-                    proof["admission"] = take_fields(
-                        &row,
-                        &[
-                            "sequence",
-                            "phase",
-                            "eventTime",
-                            "allowed",
-                            "barObservationSequence",
-                            "stateSequence",
-                        ],
-                    );
+                    if *paired {
+                        // The reference recorder marks the original held-position context before EE admits the reentry.
+                        // Its account-audit failure is part of the persisted report, alongside the applied fill.
+                        paired_orders.insert(key);
+                        inconsistent_admissions.push(format!("{key}:pending_entry_without_account_admission"));
+                    } else {
+                        sequence += 1;
+                        let row = event(
+                            sequence,
+                            "admission",
+                            "account_entry_gate",
+                            close.clone(),
+                            json!({"sourceSignalKey":key,"allowed":true,
+                            "barObservationSequence":observation,"stateSequence":observation}),
+                        );
+                        proof["admission"] = take_fields(
+                            &row,
+                            &[
+                                "sequence",
+                                "phase",
+                                "eventTime",
+                                "allowed",
+                                "barObservationSequence",
+                                "stateSequence",
+                            ],
+                        );
+                        journal.push(row);
+                        sequence += 1;
+                        let row = event(
+                            sequence,
+                            "disposition",
+                            "account_entry_gate",
+                            close,
+                            json!({"sourceSignalKey":key,"disposition":"ADMITTED","reason":"account_gate_allowed"}),
+                        );
+                        proof["disposition"] = disposition(&row);
+                        journal.push(row);
+                    }
                     proof["orderIdentity"] = proof["sourceIdentity"].clone();
-                    journal.push(row);
-                    sequence += 1;
-                    let row = event(
-                        sequence,
-                        "disposition",
-                        "account_entry_gate",
-                        close,
-                        json!({"sourceSignalKey":key,"disposition":"ADMITTED","reason":"account_gate_allowed"}),
-                    );
-                    proof["disposition"] = disposition(&row);
-                    journal.push(row);
                     sequence += 1;
                     pending_entry = Some((key, sequence));
                     journal.push(pending(
@@ -414,6 +430,10 @@ impl Audit {
                     }
                     blocked += 1;
                 }
+                Step::Unadmitted { time, occurrence } => {
+                    let key = sources.get(&(*time,*occurrence)).ok_or_else(||invalid("unadmitted source missing"))?.key.as_str();
+                    require(undisposed_sources.insert(key),"duplicate unadmitted source")?;
+                }
                 Step::Fill { time, day, timezone } => {
                     let lot = fills
                         .get(time)
@@ -437,6 +457,10 @@ impl Audit {
                         proof["riskDecision"]["allowed"] == true && proof["fillSequence"].is_null(),
                         "fill has invalid admission proof",
                     )?;
+                    if paired_orders.contains(key) {
+                        paired_fills += 1;
+                        inconsistent_admissions.push(format!("{key}:fill_without_prior_account_admission"));
+                    }
                     let at = utc_clock(*time);
                     if let Some(orders) = &mut orders {
                         let order = orders.last_mut().filter(|order| order["sourceSignalKey"]==key)
@@ -552,9 +576,9 @@ impl Audit {
                 && pending_entry.is_none()
                 && settled.len() == trades.len()
                 && checked == filled_entries.len() + not_filled
-                && blocked + checked + risk_blocked == sources.len()
+                && blocked + checked + risk_blocked + undisposed_sources.len() == sources.len() + paired_orders.len() + paired_rejections
                 && proofs.iter().all(|(&key, proof)| {
-                    !proof["disposition"].is_null()
+                    (!proof["disposition"].is_null() || undisposed_sources.contains(key))
                         && (proof["orderIdentity"].is_null()
                             || unfilled.contains(key)
                             || settled_at_entry.contains(key)
@@ -609,15 +633,17 @@ impl Audit {
             "startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),"timeframe":request["timeframe"],"observedBars":bars,"expectedBars":bars,
             "economicDigest":format!("{:x}",economic.finalize()),"accountLedgerDigest":account_digest});
         let counts = json!({"sourceOccurrences":sources.len()+non_entry,"riskEvents":checked+risk_blocked,"orderEvents":checked,"tradeEvents":trades.len(),
-            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked,
+            "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked-paired_orders.len()-paired_rejections+undisposed_sources.len(),
             "notFilled":not_filled-geometry_rejected,"rejectedOrders":0});
-        let account_passed = missing_account_evidence.is_empty();
-        let status = if account_passed { "PASS" } else { "INSUFFICIENT" };
+        inconsistent_admissions.extend(std::iter::repeat_n("short_circuited_source_filled".to_owned(), paired_fills));
+        missing_account_evidence.extend(std::iter::repeat_n("missing_native_source_disposition", undisposed_sources.len()));
+        let account_passed = missing_account_evidence.is_empty() && inconsistent_admissions.is_empty();
+        let status = if !inconsistent_admissions.is_empty() {"FAIL"} else if account_passed {"PASS"} else {"INSUFFICIENT"};
         let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
             "tradeChronology":settled_at_entry.is_empty(),"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":true});
         let summary = json!({"schemaVersion":VERSION,"status":status,"scope":SCOPE,"crossRunnerParity":false,
-            "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":missing_account_evidence,"reasons":[]});
+            "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":missing_account_evidence,"reasons":inconsistent_admissions});
         let identity = input.spec.request_identity.clone().unwrap_or_else(|| json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
             "workflowHash":null,"requestHash":digest(request),"candidateHash":null,"planHash":null,"engineDigest":null,"executionContractHash":null,
             "sourceFingerprint":null,"window":{"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end)}}));
@@ -634,7 +660,7 @@ impl Audit {
             "accountSummaryDigest":digest(&summary),"coverage":population});
         attestation["receiptDigest"] = json!(digest(&attestation));
         let mut causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":status,"scope":"SHARED_HISTORICAL_REPLAY_STREAM",
-            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":[],"issueCounts":{},
+            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":inconsistent_admissions,"issueCounts":{},
             "sourceStreamDigest":source_digest,"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(input.facts.execution.last_bar+input.spec.primary_bar_seconds),
             "counts":counts,"accountRuleEvidence":summary});
         if account_passed { causal["accountAuditReceipt"] = attestation; }

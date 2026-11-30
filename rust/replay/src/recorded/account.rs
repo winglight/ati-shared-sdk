@@ -119,13 +119,14 @@ pub(super) enum Step {
     Advance { row: serde_json::Value },
     Fill { time: i64, day: i64, timezone: String },
     Settlement { time: i64 },
-    Admission { time: i64, occurrence: usize },
-    RiskBlocked { time: i64, occurrence: usize },
+    Admission { time: i64, occurrence: usize, paired: bool },
+    RiskBlocked { time: i64, occurrence: usize, paired: bool },
     Blocked { time: i64, occurrence: usize, blocker: String, after_close_fill: bool },
     PendingBlocked { time: i64, occurrence: usize },
     AccountBlocked { time: i64, occurrence: usize },
     PolicyBlocked { time: i64, occurrence: usize, reason: &'static str },
     EntryRejected { time: i64 },
+    Unadmitted { time: i64, occurrence: usize },
     AccountCancelled { time: i64 },
     EntryExpired { time: i64 },
     EntryNotApplied { time: i64, at_close: bool },
@@ -195,9 +196,11 @@ impl Account {
         let before = self.sequence;
         self.sequence += match event {
             Step::Fill { .. } | Step::AccountBlocked { .. } => 2,
-            Step::Admission { .. } => 3,
+            Step::Admission { paired, .. } => if paired { 1 } else { 3 },
+            Step::RiskBlocked { paired, .. } => usize::from(!paired),
+            Step::Unadmitted { .. } => 0,
             Step::Settlement { .. } | Step::Blocked { .. } | Step::PendingBlocked { .. }
-            | Step::RiskBlocked { .. } | Step::EntryExpired { .. } | Step::EntryEndOfWindow
+            | Step::EntryExpired { .. } | Step::EntryEndOfWindow
             | Step::AccountCancelled { .. } | Step::EntryNotApplied { .. } | Step::GeometryRejected { .. }
             | Step::PolicyBlocked { .. } | Step::EntryRejected { .. } => 1,
             Step::Advance { .. } => unreachable!("use observation to bind an advance"),

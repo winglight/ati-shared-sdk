@@ -41,6 +41,10 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) entry_geometry: bool,
     #[serde(skip)]
+    pub(super) same_open_reentry: bool,
+    #[serde(skip)]
+    pub(super) cash_session: Option<super::cash_session::Schedule>,
+    #[serde(skip)]
     pub(super) next_open_schedule: Option<super::next_open::Schedule>,
     #[serde(skip)]
     fixed_risk_calendar: Option<session::FixedCalendar>,
@@ -116,14 +120,20 @@ impl Plan {
         risk_spec: Option<Value>, chart: Option<Chart>, backtest_metadata: Option<Value>, instrument: Option<Instrument>,
         account_configuration: Option<Value>, fixed_risk_calendar: Option<session::FixedCalendar>,
         entry_day_calendars: Option<super::entry_budget::DayCalendars>,
-        market_close_clocks: Option<super::market_close::Rules>, admission: bool,
+        market_close_clocks: Option<super::market_close::Rules>,
+        cash_session_closes: Option<Vec<i64>>, admission: bool,
     ) -> Result<Self> {
+        let cash_session = cash_session_closes.map(|closes| {
+            let end = DateTime::parse_from_rfc3339(request["endTime"].as_str()
+                .ok_or_else(||invalid("missing cash session request end"))?)?.timestamp();
+            super::cash_session::Schedule::compile(closes, end)
+        }).transpose()?;
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
             account_rules: None, account_configuration, exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
-            entry_geometry: false,
+            entry_geometry: false, same_open_reentry: false, cash_session,
             next_open_schedule: None,
             fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
         }.validate(true, admission)
@@ -170,10 +180,26 @@ impl Plan {
         let fill = match (simulation, fill) {
             (true, value) if value == "next_bar_open" => FillModel::NextOpen,
             (true, value) if value == "bar_close" => FillModel::BarClose,
-            (false, value) if value == &json!({"type":"next_bar_open"}) => FillModel::NextOpen,
-            (false, value) if value == &json!({"type":"bar_close"}) => FillModel::BarClose,
+            (false, value) if value["type"] == "next_bar_open" && value.as_object().is_some_and(|keys| {
+                keys.keys().all(|key| matches!(key.as_str(), "type" | "sameOpenReentry"))
+                    && value.get("sameOpenReentry").is_none_or(Value::is_boolean)
+            }) => FillModel::NextOpen,
+            (false, value) if value == &json!({"type":"bar_close"}) || value == &json!({"type":"bar_close","sameOpenReentry":false}) => FillModel::BarClose,
             _ => return Err(invalid("unsupported single-clock Studio fill model")),
         };
+        let same_open_reentry = if simulation { execution["sameOpenReentry"] == true } else {
+            execution["fillModel"]["sameOpenReentry"] == true
+        };
+        let cash_session = execution["cashSessionHold"] == "next_cash_close_next_open.v1";
+        if cash_session != plan.cash_session.is_some() || cash_session && (!same_open_reentry || width != 60
+            || execution["flattenAtEnd"] != false || !execution["strategyNextOpenSchedule"].is_null()
+            || !execution["strategySessionClose"].is_null()
+            || execution["maxHoldingBars"].as_u64().is_some_and(|bars|bars > 0)) {
+            return Err(invalid("invalid cash session hold configuration"));
+        }
+        if same_open_reentry && !matches!(fill, FillModel::NextOpen) {
+            return Err(invalid("sameOpenReentry requires next-open market fills"));
+        }
         if !execution["strategySessionEntryLimit"].is_null() && !matches!(fill, FillModel::NextOpen) {
             return Err(invalid("source session limit requires single-position next_bar_open"));
         }
@@ -244,7 +270,7 @@ impl Plan {
         });
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
             || request["symbols"] != json!([symbol]) || !valid_frames
-            || execution["flattenAtEnd"] != true
+            || !cash_session && execution["flattenAtEnd"] != true
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw")
             || request["taskTemplateId"] != "run_template.default"
@@ -260,7 +286,7 @@ impl Plan {
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
                 "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
-                "strategyEntryCountLimit" | "strategySessionEntryLimit"
+                "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -312,6 +338,7 @@ impl Plan {
         self.session_policy = session_policy;
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
+        self.same_open_reentry = same_open_reentry;
         self.next_open_schedule = next_open_schedule;
         self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, point_value, tick_size, round_trip_fee,
@@ -364,7 +391,7 @@ impl Plan {
 
 pub(in crate::recorded) struct Capture<'a> {
     entry_rejections: Vec<EntryRejection>,
-    session_entry_cancellations: Vec<i64>,
+    session_entry_cancellations: Vec<(i64, &'static str)>,
     plan: &'a Plan,
     start: i64,
     end: i64,

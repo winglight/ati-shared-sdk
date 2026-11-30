@@ -349,6 +349,17 @@ def _freeze_market_close_clocks(effective_risk_spec, request, start, end):
     return rules
 
 
+def _freeze_cash_session_closes(request, start, end):
+    if (request.get("execution") or {}).get("cashSessionHold") != "next_cash_close_next_open.v1":
+        return None
+    from .strategy_semantics.indicator_kernels.cash_session import _schedule
+
+    closes = sorted({int(closed.timestamp()) for year in range(start.year, end.year + 2)
+                     for _, closed, _ in _schedule(year).values() if start <= closed})
+    boundary = next((index for index, value in enumerate(closes) if value > end.timestamp()), len(closes))
+    return closes[:boundary + 2]
+
+
 def _encode_plan(
     *, kind: str, run_id: str, workflow: Mapping[str, Any], request: Mapping[str, Any],
     start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
@@ -383,6 +394,8 @@ def _encode_plan(
         payload["fixedRiskCalendar"] = fixed
     if entry_calendars := _freeze_entry_day_calendars(request, start, end):
         payload["entryDayCalendars"] = entry_calendars
+    if cash_closes := _freeze_cash_session_closes(request, start, end):
+        payload["cashSessionCloses"] = cash_closes
     timeframe = request.get("timeframe")
     instrument = _freeze_futures_execution(kind, request)
     if instrument is not None:

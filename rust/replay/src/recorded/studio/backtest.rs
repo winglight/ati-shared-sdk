@@ -199,9 +199,9 @@ pub(super) fn build(
             markers.push(json!({"time":utc_clock(rejection.time),"position":"aboveBar","color":"#dc2626",
                 "shape":"square","text":text,"price":rejection.price}));
         }
-        for &time in &report.session_entry_cancellations {
+        for &(time, reason) in &report.session_entry_cancellations {
             markers.push(json!({"time":utc_clock(time),"position":"aboveBar","color":"#dc2626",
-                "shape":"square","text":"Pending entry cancelled: session deadline"}));
+                "shape":"square","text":format!("Pending entry cancelled: {reason}")}));
         }
         if !rejection_counts.is_empty() || !report.session_entry_cancellations.is_empty() {
             markers.sort_by_cached_key(|marker| marker["time"].as_str().unwrap_or_default().to_owned());

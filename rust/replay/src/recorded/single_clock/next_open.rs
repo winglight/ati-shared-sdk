@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Clock {
     pub(super) epoch: f64,
     pub(super) exact: bool,

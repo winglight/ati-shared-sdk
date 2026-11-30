@@ -398,7 +398,7 @@ impl<'a, W: Write> Ledger<'a, W> {
         }
         if let Some((side, reference)) = signal.filter(|_| was_flat) {
             if let Some(account) = &mut self.account {
-                account.event(Step::Admission { time, occurrence: 0 });
+                account.event(Step::Admission { time, occurrence: 0, paired: false });
             }
             json_line(
                 self.out,

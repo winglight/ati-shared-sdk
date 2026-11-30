@@ -1,6 +1,7 @@
 //! Local evidence for single-clock historical workflow decisions.
 
 mod asof;
+mod cash_session;
 mod decision;
 pub(super) mod entry_budget;
 mod entry_risk;
