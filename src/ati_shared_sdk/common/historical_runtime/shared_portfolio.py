@@ -6,6 +6,7 @@ from math import isfinite
 
 from ..prop_evaluation import AccountRuleState, historical_account_limit_fill, historical_position_equity_observation
 from ..risk_runtime import evaluate_daily_trade_limit_rule, evaluate_max_notional_rule, evaluate_time_window_gate_rule
+from .bar_coverage import timeframe_step
 from .economics import frozen_entry_limit_reason
 from .models import StudioBacktestExecutionConfig
 from .prices import adverse_slippage_price, protective_bar_fill
@@ -45,7 +46,7 @@ def replay_prepared_portfolio(plan, bars):
     opens, closes, signals = defaultdict(dict), defaultdict(dict), defaultdict(list)
     final, active, reserved, exit_next, marks = {}, {}, {}, set(), {}
     for symbol, source in sources.items():
-        width = int(source["timeframe"].removesuffix("m")) * 60
+        width = int(timeframe_step(source["timeframe"]).total_seconds())
         for row in bars[symbol]:
             opens[row["time"]][symbol] = row
             closes[row["time"] + width][symbol] = row

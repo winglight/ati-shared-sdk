@@ -132,6 +132,7 @@ pub(super) struct SignalSummary {
     pub(super) buys: usize,
     pub(super) sells: usize,
     pub(super) exits: usize,
+    pub(super) unclassified: usize,
     pub(super) first: Option<i64>,
     pub(super) last: Option<i64>,
 }

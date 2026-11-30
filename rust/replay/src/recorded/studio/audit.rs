@@ -105,7 +105,7 @@ impl Audit {
             "account observations fail bar coverage")?;
         let (risk_spec, non_entry, account_config) = match &input.replay {
             ReportReplay::MarketMomentum { .. } => (None, 0, None),
-            ReportReplay::SingleClock(report) => (report.risk_spec.as_ref(), report.signals.exits, report.account_configuration.as_ref()),
+            ReportReplay::SingleClock(report) => (report.risk_spec.as_ref(), report.signals.exits + report.signals.unclassified, report.account_configuration.as_ref()),
         };
         let mut config = account_config.cloned().unwrap_or_else(|| configuration(input.spec.initial_cash, &request["timeframe"], risk_spec));
         if capacity { config["entryCapacitySpec"] = request["execution"]["entryCapacitySpec"].clone(); }

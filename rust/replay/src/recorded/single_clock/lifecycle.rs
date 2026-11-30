@@ -2148,11 +2148,12 @@ impl<'a> Ledger<'a> {
     }
 
     pub(super) fn close_bar(&mut self, bar: Bar, open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
-        self.close_source_bar(bar, bar.start, None, open, signals, last)
+        self.close_source_bar(bar, bar.start, None, open, signals, last, None)
     }
 
     pub(super) fn close_source_bar(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,
-                                   open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
+                                   open: OpenBar, signals: Vec<Signal<'_>>, last: bool,
+                                   volatility_rejection: Option<&(Vec<&'static str>, Value)>) -> Result<Events> {
         if label < self.score_start {
             return Ok(open.events);
         }
@@ -2164,6 +2165,24 @@ impl<'a> Ledger<'a> {
             let retain_exit = self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some()
                 || signal.route_key.is_some() || daily.is_some();
             let mut source = SourceSignal::new(signal, self.run_id, label, &mut self.identity_json, retain_exit)?;
+            if let Some((reasons, diagnostics)) = volatility_rejection && source.entry_side().is_some() {
+                source.row["_runtimeRiskInputAction"] = json!(source.action);
+                source.row["action"] = json!("HOLD");
+                source.row["side"] = json!("HOLD");
+                source.row["reason"] = json!("volatility_range_gate blocked entry");
+                source.row["volatilityRangeGate"] = json!({"decision":"block","reasons":reasons,"diagnostics":diagnostics});
+                source.row["preEntryRisk"] = json!({"decision":"block","source":"risk.volatility_range_gate",
+                    "reason":"low_volatility_compression","reasons":reasons,"diagnostics":diagnostics});
+                source.action = "HOLD";
+                if let Some(run_id) = self.run_id {
+                    source.key = rehashed_signal(run_id, &source.row, &mut self.identity_json)?;
+                } else {
+                    self.identity_json.clear();
+                    serde_json::to_writer(&mut self.identity_json, &source.row)?;
+                    self.identity_json.extend_from_slice(b":0");
+                    source.key = format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(&self.identity_json)?).as_bytes()));
+                }
+            }
             if let Some(clock) = daily {
                 let owner = self.daily_clock_owner.ok_or_else(|| invalid("daily_clock_owner_receipt_mismatch"))?;
                 source.bind_daily(clock, label, owner, self.run_id, &mut self.identity_json)?;

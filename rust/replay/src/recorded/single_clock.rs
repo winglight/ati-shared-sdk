@@ -30,6 +30,7 @@ mod source_certified;
 mod source_score;
 pub(super) mod stock_fee;
 mod technical;
+mod volatility_gate;
 mod volume_profile;
 
 use std::{
@@ -857,6 +858,7 @@ pub(super) struct Program<'a> {
     lifecycle: bool,
     feedback: bool,
     stateful: bool,
+    volatility_gate: Option<volatility_gate::Gate>,
 }
 
 enum FeatureStep<'a> {
@@ -935,16 +937,36 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let output_config = config(output, "execution.trade_signal_batch")?;
     let mut decision = input(output, "decision", "$")?;
     let mut signal_guards = Vec::new();
-    while graph.node_type(decision) == "risk.signal_guardrails" {
-        config(decision, "risk.signal_guardrails")?;
+    let mut volatility_guard = None;
+    while matches!(graph.node_type(decision), "risk.signal_guardrails" | "risk.volatility_range_gate") {
+        let kind = graph.node_type(decision);
+        let guard = config(decision, kind)?;
         if !workflow["runtimeSemanticsSpec"].is_null() {
             return Err(invalid("workflow_semantic_owner_conflict"));
         }
-        if graph.incoming(decision).len() != 1 {
-            return Err(invalid("historical signal guardrails with snapshot inputs require a native snapshot source"));
-        }
+        let upstream = if kind == "risk.volatility_range_gate" {
+            let valid_inputs = graph.incoming(decision).len() == 2 && graph.incoming(decision).iter().all(|edge| {
+                let path = match edge["toInputKey"].as_str() {
+                    Some("bars") => "$.data.bars",
+                    Some("decision") => "$",
+                    _ => return false,
+                };
+                edge["fromPath"] == path && edge["when"].is_null()
+                    && edge["toInputHandle"].is_null() && edge["toInputAlias"].is_null()
+            });
+            let bars = graph.single_input(decision, "bars")?;
+            if !valid_inputs || volatility_guard.replace((bars, guard)).is_some() {
+                return Err(invalid("unsupported historical volatility range gate topology"));
+            }
+            graph.single_input(decision, "decision")?
+        } else {
+            if graph.incoming(decision).len() != 1 {
+                return Err(invalid("historical signal guardrails with snapshot inputs require a native snapshot source"));
+            }
+            input(decision, "decision", "$")?
+        };
         signal_guards.push(decision);
-        decision = input(decision, "decision", "$")?;
+        decision = upstream;
     }
     let routed = if graph.node_type(decision) == "control.position_ownership_gate" {
         let symbol = workflow["executionProfile"]["symbol"].as_str().ok_or_else(|| invalid("missing routing symbol"))?;
@@ -1101,7 +1123,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     }
     let node_count = counted.len() + usize::from(feedback);
     let decision_edges = routed.as_ref().map_or(3, |route| 2 + route.edges);
-    let edge_count = decision_edges + signal_guards.len() + stages.len() + usize::from(feedback) + extra_edges - shared_features
+    let edge_count = decision_edges + signal_guards.len() + usize::from(volatility_guard.is_some()) + stages.len() + usize::from(feedback) + extra_edges - shared_features
         + inputs.len().saturating_sub(1) + extras.len();
     let evaluation = &workflow["workflowConfig"];
     let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
@@ -1224,7 +1246,14 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
             specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
         });
-    let program = Program { symbol, timeframe, width, features, additional_features, anchor_width, steps, names, rules, router, lifecycle, feedback, stateful };
+    let volatility_gate = if let Some((bar_source, guard)) = volatility_guard {
+        if bar_source != source_node || stateful || router.is_some() {
+            return Err(invalid("historical volatility range gate requires vectorized primary bars"));
+        }
+        volatility_gate::Gate::compile(guard, width)?
+    } else { None };
+    let program = Program { symbol, timeframe, width, features, additional_features, anchor_width,
+        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate };
     if let Some(universe) = workflow["universeSpec"]["symbols"].as_array()
         && program.context_sources().iter().any(|(symbol, _)| !universe.iter().any(|asset| asset == symbol))
     {
@@ -1247,6 +1276,9 @@ fn execute(
         Some((plan, _, _)) => compile_for_request(&workflow, &plan.request, matches!(plan.task()?, Task::Simulation))?,
         None => compile(&workflow)?,
     };
+    if report.is_none() && program.volatility_gate.is_some() {
+        return Err(invalid("historical volatility range gate requires Studio execution terms"));
+    }
     if program.symbol != manifest.symbol {
         return Err(invalid("single-clock source differs from recorded market data"));
     }
@@ -1506,8 +1538,8 @@ impl<'workflow> Program<'workflow> {
     pub(super) fn portfolio_signals(
         mut self, bars: &[Bar], start: i64, mut emit: impl FnMut(Bar, usize, &str, f64) -> Result<()>,
     ) -> Result<()> {
-        if self.stateful {
-            return Err(invalid("stateful decisions cannot use precomputed portfolio signals"));
+        if self.stateful || self.volatility_gate.is_some() {
+            return Err(invalid("portfolio signal generation requires a supported vectorized workflow"));
         }
         for movement in self.directional_kernels() {
             movement.initialize(bars);
@@ -1532,8 +1564,8 @@ impl<'workflow> Program<'workflow> {
     pub(super) fn candidate_scan(
         &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>,
     ) -> Result<(ReplayInput, Vec<Option<f64>>)> {
-        if self.stateful {
-            return Err(invalid("model candidate replay requires a vectorized workflow"));
+        if self.stateful || self.volatility_gate.is_some() {
+            return Err(invalid("model candidate replay requires a supported vectorized workflow"));
         }
         for kernel in self.directional_kernels() {
             kernel.initialize(bars);
@@ -1618,6 +1650,19 @@ impl<'workflow> Program<'workflow> {
             }
             for (kernel, seed) in kernels.into_iter().zip(&seeds) { kernel.bind_seed(seed); }
         }
+        if let Some(gate) = &mut self.volatility_gate {
+            if projected_signals.is_some() || plan.daily_clock_owner.is_some() {
+                return Err(invalid("historical volatility range gate requires the native workflow clock"));
+            }
+            buffered.extend(source.by_ref().collect::<Result<Vec<_>>>()?);
+            let scored_start = buffered.partition_point(|frame| frame.bar.start < score_start);
+            let mut deltas = buffered[scored_start..].windows(2)
+                .map(|pair| pair[1].bar.start - pair[0].bar.start).collect::<Vec<_>>();
+            let middle = deltas.len() / 2;
+            if !deltas.is_empty() {
+                gate.use_interval(*deltas.select_nth_unstable(middle).1);
+            }
+        }
         let mut bars = buffered.into_iter().map(Ok).chain(source).enumerate().peekable();
         let preserve_source_ordinal = matches!(plan.mode(), SignalTraceTask::Simulation { .. });
         let mut scored = 0;
@@ -1639,6 +1684,9 @@ impl<'workflow> Program<'workflow> {
                 return Err(invalid("execution_position_closed_bar_required"));
             }
             let clock = Clock::new(bar, self.symbol, self.timeframe)?;
+            if bar.start >= score_start && let Some(gate) = &mut self.volatility_gate {
+                gate.observe(bar);
+            }
             let snapshot = (bar.start >= score_start).then(|| ledger.feedback_snapshot()).flatten();
             let mut open = ledger.open_source_bar(bar, daily)?;
             if let Some(projected) = &mut projected_signals {
@@ -1693,10 +1741,12 @@ impl<'workflow> Program<'workflow> {
             }
             if let Some(clock) = daily {
                 let decision_bar = clock.closing_view(bar);
-                let step = ledger.close_source_bar(decision_bar, bar.start, daily, open, signals, last)?;
+                let step = ledger.close_source_bar(decision_bar, bar.start, daily, open, signals, last, None)?;
                 capture.observe_source(decision_bar, bar, scored, step, daily_evidence)?;
             } else {
-                let step = ledger.close_bar(bar, open, signals, last)?;
+                let gate = self.volatility_gate.as_ref().filter(|_| signals.iter().any(|signal| matches!(signal.action, "BUY" | "SELL")))
+                    .and_then(|gate| gate.rejection(scored));
+                let step = ledger.close_source_bar(bar, bar.start, None, open, signals, last, gate.as_ref())?;
                 capture.observe(bar, scored, step)?;
             }
             scored += 1;

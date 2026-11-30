@@ -577,13 +577,14 @@ impl<'a> Capture<'a> {
             };
             display.observe_with_evidence(index, chart_bar, chart_entry, evidence)?;
         }
-        let (mut buys, mut sells, mut exits) = (0, 0, 0);
+        let (mut buys, mut sells, mut exits, mut unclassified) = (0, 0, 0, 0);
         for row in step.events {
             if row[0] == "SIGNAL" {
                 match row[3].as_str() {
                     Some("BUY") => buys += 1,
                     Some("SELL") => sells += 1,
-                    _ => exits += 1,
+                    Some("EXIT_LONG" | "EXIT_SHORT") => exits += 1,
+                    _ => unclassified += 1,
                 }
             }
             self.trace.event(&self.plan.run_id, bar.end, &row)?;
@@ -591,13 +592,14 @@ impl<'a> Capture<'a> {
                 json_line(stream, row)?;
             }
         }
-        if buys + sells + exits > 0 {
+        if buys + sells + exits + unclassified > 0 {
             self.signals.bars += 1;
             self.signals.first.get_or_insert(bar.start);
             self.signals.last = Some(bar.start);
             self.signals.buys += buys;
             self.signals.sells += sells;
             self.signals.exits += exits;
+            self.signals.unclassified += unclassified;
         }
         for (occurrence, source) in step.sources {
             if self.sources.insert((bar.start, occurrence), source).is_some() {

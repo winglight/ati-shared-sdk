@@ -536,7 +536,7 @@ pub(super) fn build(
     let days = window_days(input);
     let non_entry = match &input.replay {
         ReportReplay::MarketMomentum { .. } => 0,
-        ReportReplay::SingleClock(report) => report.signals.exits,
+        ReportReplay::SingleClock(report) => report.signals.exits + report.signals.unclassified,
     };
     let model = input.spec.model_report.as_ref().map(|model| &model.diagnostics);
     let mut signal = model.map_or_else(|| signals(sources, days, non_entry), |diagnostics| diagnostics["signalMetrics"].clone());

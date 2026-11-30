@@ -335,15 +335,15 @@ pub(super) fn build(
                 "horizons":horizons}));
         }
     }
-    let (signal_count, entries, exits, first, last) = match &input.replay {
+    let (signal_count, entries, exits, unclassified, first, last) = match &input.replay {
         ReportReplay::MarketMomentum { decisions, .. } => (
-            decisions.len(), decisions.len(), 0,
+            decisions.len(), decisions.len(), 0, 0,
             decisions.first().map(|decision| decision.time),
             decisions.last().map(|decision| decision.time),
         ),
         ReportReplay::SingleClock(report) => (
             report.signals.bars, report.signals.buys + report.signals.sells, report.signals.exits,
-            report.signals.first, report.signals.last,
+            report.signals.unclassified, report.signals.first, report.signals.last,
         ),
     };
     let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
@@ -351,7 +351,7 @@ pub(super) fn build(
     let mut fields = json!({"runId":input.spec.run_id,"batchId":metadata["batchId"],"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
-        "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":0,
+        "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":unclassified,
           "evaluatedBars":native.bars,"firstSignalTime":first.map(utc_clock),"lastSignalTime":last.map(utc_clock),"entryRows":entry_rows},
         "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":metadata["eeVariantId"],"triggerCounts":data.trigger_counts,
           "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
