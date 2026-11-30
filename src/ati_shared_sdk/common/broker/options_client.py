@@ -184,7 +184,7 @@ class OptionsReadClientMixin:
         except (httpx.TransportError, ServiceDiscoveryError, BrokerConnectionError) as exc:
             # Only fixed read endpoints receive transport-stage diagnostics. Do not
             # expose exception text/URLs, infer DNS failures, or retry requests.
-            read_paths = {"/history", "/underlying/history", "/snapshots"}
+            read_paths = {"/history", "/underlying/history", "/snapshots", "/calendar", "/capabilities"}
             message = "Options read transport is unavailable."
             if path in read_paths:
                 kind = next((label for error_type, label in (

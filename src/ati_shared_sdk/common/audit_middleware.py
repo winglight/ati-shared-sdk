@@ -84,6 +84,13 @@ def _classify_failure(stage: str, status_code: int, detail: str | None) -> str |
     if status_code == 499:
         return "client_disconnected"
     detail_text = (detail or "").strip().lower()
+    if status_code == 503:
+        if 'broker_options_transport_unavailable' in detail_text:
+            return 'broker_options_transport_unavailable'
+        if 'auth_unavailable' in detail_text:
+            return 'auth_store_unavailable'
+        if 'contract qualification' in detail_text and ('timed out' in detail_text or 'unavailable' in detail_text):
+            return 'broker_qualification_unavailable'
     if stage == "risk_pipeline" and status_code == 503:
         if "not configured" in detail_text or "unavailable" in detail_text:
             return "dependency_not_ready_or_unavailable"
@@ -106,8 +113,8 @@ def _classify_failure(stage: str, status_code: int, detail: str | None) -> str |
             return "service_not_ready"
         if "unavailable" in detail_text:
             return "dependency_not_ready_or_unavailable"
-    if stage == "infra" and status_code == 503:
-        if "simulation service is not ready" in detail_text:
+    if status_code == 503:
+        if stage == "infra" and "simulation service is not ready" in detail_text:
             return "service_not_ready"
     if status_code >= 500:
         return "server_error"
