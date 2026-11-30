@@ -124,7 +124,6 @@ impl Plan {
             (false, value) if value == &json!({"type":"bar_close"}) => FillModel::BarClose,
             _ => return Err(invalid("unsupported single-clock Studio fill model")),
         };
-        let analyses = &request["postRunAnalyses"];
         let exit_engine = &request["exitEngine"];
         let initial_cash = execution["initialCash"].as_f64()
             .filter(|cash| cash.is_finite() && *cash > 0.0).ok_or_else(|| invalid("RUST_STUDIO_CASH_INVALID"))?;
@@ -198,7 +197,6 @@ impl Plan {
                 || request["template"]["parameterSweep"]["enabled"] == true
                 || request["candidateLedgerCapture"]["enabled"] == true
                 || request["optimizationObjective"] != "balanced_activity"
-                || analyses["monteCarloStress"]["enabled"] != false
                 || !request["accountRiskSpec"].is_null()
             {
                 return Err(invalid("unsupported single-clock Studio simulation configuration"));
@@ -209,7 +207,6 @@ impl Plan {
                 (Some("disabled"), Some(false)) | (Some("strategy_spec"), Some(true)))
             || plan.risk_spec.as_ref().is_some_and(|spec| spec["schemaVersion"] != "strategy-risk-runtime.v3")
             || (prepared && plan.risk_enabled() != plan.risk_spec.is_some())
-            || request["parameters"]["nodeOverrides"] != json!({})
             || request["parameters"]["workflowVariables"] != json!({})
             || request["parameters"]["strategyInputs"] != json!({})
         {

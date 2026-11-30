@@ -21,8 +21,8 @@ HISTORICAL_PLAN_VERSION = "ati-studio-historical-plan.v2"
 PREPARED_PORTFOLIO_PLAN_VERSION = "ati-prepared-shared-account.v1"
 
 _FRAMES = (("15m", 900), ("5m", 300), ("1m", 60))
-_FRAME_WIDTHS = dict(_FRAMES)
-_SINGLE_FRAME_HEADERS = {f"READY {frame}\n".encode(): (frame, width) for frame, width in _FRAMES}
+_FRAME_WIDTHS = dict(_FRAMES) | {"30m": 1800, "1h": 3600}
+_SINGLE_FRAME_HEADERS = {f"READY {frame}\n".encode(): (frame, width) for frame, width in _FRAME_WIDTHS.items()}
 _LENGTH = Struct("<I")
 _BAR = Struct("<qi5dB")
 _MAX_BATCH = 8192
@@ -176,6 +176,8 @@ def _encode_plan(
     start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
     report_only: bool = False, chart: Mapping[str, Any] | None = None,
     backtest_metadata: Mapping[str, Any] | None = None,
+    execution_start: datetime | None = None,
+    inline_stress: Mapping[str, Any] | None = None,
 ) -> bytes:
     payload = {
         "schemaVersion": HISTORICAL_PLAN_VERSION,
@@ -190,6 +192,10 @@ def _encode_plan(
         "chart": chart,
         "backtestMetadata": backtest_metadata,
     }
+    if execution_start is not None and execution_start != start:
+        payload["executionStart"] = _epoch(execution_start)
+    if inline_stress is not None:
+        payload["inlineStress"] = inline_stress
     timeframe = request.get("timeframe")
     instrument = _freeze_futures_execution(kind, request)
     if instrument is not None:
@@ -253,11 +259,11 @@ def _freeze_futures_execution(kind: str, request: Mapping[str, Any]) -> dict[str
 
 async def check_historical_studio(
     executable: Path, *, kind: str, workflow: Mapping[str, Any],
-    request: Mapping[str, Any], start: datetime, end: datetime,
+    request: Mapping[str, Any], start: datetime, end: datetime, execution_start: datetime | None = None,
 ) -> None:
     """Check task compatibility before queueing or preparing raw bars."""
     plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
-                        start=start, end=end)
+                        start=start, end=end, execution_start=execution_start)
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -290,6 +296,8 @@ async def run_historical_studio(
     report_only: bool = False,
     chart: Mapping[str, Any] | None = None,
     backtest_metadata: Mapping[str, Any] | None = None,
+    execution_start: datetime | None = None,
+    inline_stress: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
     report_decoder: Callable[[bytes], _Report] | None = None,
 ) -> dict[str, Any] | _Report:
@@ -298,10 +306,12 @@ async def run_historical_studio(
     The caller owns source binding and output storage. Each iterator is fully
     consumed before its end marker, and each write waits for pipe backpressure.
     """
+    if inline_stress is not None and (kind != "simulation" or report_decoder is not None):
+        raise ValueError("RUST_STUDIO_INLINE_STRESS_REQUIRES_SIMULATION_REPORT")
     plan = _encode_plan(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
         start=start, end=end, request_identity=request_identity, report_only=report_only,
-        chart=chart, backtest_metadata=backtest_metadata,
+        chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
     )
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio", str(output),
@@ -352,7 +362,15 @@ async def run_historical_studio(
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)
-        return await asyncio.to_thread(_read_report, output, run_id, report_decoder)
+        report = await asyncio.to_thread(_read_report, output, run_id, report_decoder)
+        if inline_stress is not None:
+            sidecar = await asyncio.to_thread((output / "simulation-stress.json").read_bytes)
+            analysis = json.loads(sidecar)
+            if (analysis.get("report", {}).get("analysisId") != inline_stress["analysisId"]
+                    or not isinstance(analysis.get("orders"), list)):
+                raise ValueError("RUST_STUDIO_INLINE_STRESS_RECEIPT_INVALID")
+            report["_nativeInlineStress"] = analysis
+        return report
     except (BrokenPipeError, ConnectionResetError) as error:
         await process.wait()
         raise _failure(await stderr) from error
@@ -380,7 +398,7 @@ async def run_prepared_portfolio(
     on_cpu_seconds: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Replay prepared workflows or signals on named, frozen market streams."""
-    widths = dict(_FRAMES)
+    widths = _FRAME_WIDTHS
     if plan.get("schema") != PREPARED_PORTFOLIO_PLAN_VERSION:
         raise ValueError("RUST_PORTFOLIO_PLAN_VERSION_MISMATCH")
     traded = [(source["symbol"], source["timeframe"]) for source in plan["sources"]]

@@ -10,6 +10,8 @@ use super::{
     take_fields,
 };
 use crate::Result;
+use crate::simulation_stress::{Config as StressConfig, Input as StressInput};
+use chrono::{SecondsFormat, Utc};
 
 const TEMPLATE: &str = "deployment_readiness";
 const OBJECTIVE: &str = "balanced_activity";
@@ -73,7 +75,8 @@ fn risk(audit: &Audit) -> Value {
     }
     json!({"riskEvents":count,"evaluatedEvents":count,"blocked":blocked,"allowed":audit.checked,"degraded":0,"coverage":if count>0 {1.0} else {0.0},
         "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":verified,
-        "verifiedBlocksByRuleType":audit.verified_blocks,"verifiedCooldownBlocks":0,
+        "verifiedBlocksByRuleType":audit.verified_blocks,
+        "verifiedCooldownBlocks":audit.verified_blocks.get("cooldown_after_realized_loss").copied().unwrap_or(0),
         "riskEvaluationInputErrors":0,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
 }
 
@@ -81,9 +84,7 @@ fn orders(count: usize, not_filled: usize, days: f64, quantity: f64) -> Value {
     let filled = count - not_filled;
     let annual = (count as f64 / days) * YEAR;
     // SDK asset preview for a market order at the signal mark, without calibration.
-    let slippage = round(0.25 + quantity * 0.5, 2).max(1.0);
-    let p_loss = round(0.08 + quantity.min(10.0) * 0.03, 4).min(0.95);
-    let fill = round(0.98 - quantity.min(10.0) * 0.03, 4).max(0.05);
+    let (slippage, p_loss, fill) = preview_values(quantity);
     let aggregate = |value| mean(std::iter::repeat_n(value, count).sum(), count);
     json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/TRADING_YEAR,4),
         "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":aggregate(slippage),
@@ -91,6 +92,33 @@ fn orders(count: usize, not_filled: usize, days: f64, quantity: f64) -> Value {
         "source":"shared_historical_order_lifecycle","countBasis":"native_admitted_entry_intents","previewEstimatesComputed":true,
         "previewAggregation":"native_sdk_summary_only","observedEntryFillRate":mean(filled as f64,count),"referenceOrdersPerDay":null,
         "referenceOrdersSource":"not_configured","referenceComparable":true,"referenceCompatibility":"comparable"})
+}
+
+fn preview_values(quantity: f64) -> (f64,f64,f64) {
+    (round(0.25+quantity*0.5,2).max(1.0), round(0.08+quantity.min(10.0)*0.03,4).min(0.95),
+        round(0.98-quantity.min(10.0)*0.03,4).max(0.05))
+}
+
+pub(super) fn inline_stress(config: StressConfig, report: &Value, orders: &[Value]) -> Result<Value> {
+    let commission = report["tradeDiagnostics"]["baseline"]["commission"].as_f64().expect("settled fee total")
+        / orders.len().max(1) as f64;
+    let rows = orders.iter().take(5_000).map(|order| {
+        decorate(order,json!({"commission":commission,"assetSimulation":{"summary":order["executionPreview"]["summary"]}}))
+    }).collect();
+    let source=json!({"type":"studio_simulation","runId":report["runId"],"workflowId":report["workflow"]["workflowId"],
+        "workflowVersion":report["workflow"]["workflowVersion"]});
+    StressInput {analysis_id:config.analysis_id,source,generated_at:Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),
+        seed:config.seed,iteration_count:config.iteration_count,methods:config.methods,constraints:config.constraints,stress:config.stress,
+        orders:rows,risks:Vec::new(),signal_days:Vec::new(),diagnostics:report["signalDiagnostics"].clone()}.evaluate()
+}
+
+pub(super) fn preview(quantity: f64) -> Value {
+    let (slippage,loss,fill)=preview_values(quantity);
+    let expected_pnl=-slippage;
+    json!({"schemaVersion":"shared-execution-preview.v1","source":"native_sdk_asset_preview",
+        "summary":{"ev_pnl":expected_pnl,"p_loss":loss,"var_95":round(expected_pnl-slippage*6.0,2),
+            "es_95":round(expected_pnl-slippage*8.0,2),"expected_slippage":slippage,"fill_prob_30s":fill},
+        "units":{"fill_prob_30s":"RATIO","p_loss":"RATIO","expected_slippage":"ASSET_PREVIEW_MODEL_NATIVE"}})
 }
 
 pub(in crate::recorded) fn accept(
@@ -264,7 +292,7 @@ pub(in crate::recorded) fn conclusions(
         "No parameter candidates were configured, so unselected parameter suggestions are next experiments rather than verified conclusions."
     ]);
     let mut recommendations = Vec::new();
-    let priority = if verdict == "not_ready" {"high"} else {"medium"};
+    let priority = if acceptance["diagnosticVerdict"] == "not_ready" {"high"} else {"medium"};
     let more_trades = signal["optimizationObjective"] == "increase_trade_count";
     if let Some((avg, reference)) = orders["avgOrdersPerDay"].as_f64().zip(reference) {
         let ratio = avg / reference;
@@ -329,7 +357,8 @@ pub(super) fn build(
     request: &Value,
     window: Value,
     trace: &Value,
-) -> Result<Value> {
+    capture_orders: bool,
+) -> Result<(Value,Option<Vec<Value>>)> {
     let full_execution = request["execution"]
         .as_object()
         .expect("simulation request execution");
@@ -340,7 +369,7 @@ pub(super) fn build(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     );
-    let audit = Audit::build(input, sources, trades, request, &execution)?;
+    let audit = Audit::build(input, sources, trades, request, &execution, capture_orders)?;
     let days = window_days(input);
     let non_entry = match &input.replay {
         ReportReplay::MarketMomentum { .. } => 0,
@@ -454,7 +483,7 @@ pub(super) fn build(
            json!({"ordersPerDayDelta":null,"ordersPerDayDeltaRatio":null})),
         "tradeActivity":decorate(&take_fields(&trade,&["closedTrades","tradesPerYear","source","pricingModel"]),
            json!({"avgClosedTradesPerDay":round(trade["tradesPerYear"].as_f64().expect("trades/year")/TRADING_YEAR,4)})),"candidateComparisons":[]});
-    Ok(json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
+    let report = json!({"runId":input.spec.run_id,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"]},
         "window":decorate(&window,json!({"symbols":request["symbols"],"timeframes":request["timeframes"],"primaryBars":input.facts.execution.bars})),
         "template":{"templateId":TEMPLATE,"templateIds":[TEMPLATE],"stages":STAGES.map(|(stage,_)|stage),"executionModel":"single_run_consolidated_experiments",
           "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"taskTemplateId":request["taskTemplateId"],"taskTemplateVersion":request["taskTemplateVersion"],
@@ -476,5 +505,6 @@ pub(super) fn build(
         "accountRuleLedger":audit.account,"request":take_fields(request,&["workflowId","workflowVersion","symbols","timeframe","timeframes","startTime","endTime","execution","marketDataSnapshotLocator","marketDataAdjustmentView"]),
         "tradeList":trade_rows,"curves":{"dataDayEquity":data.days},"sessionEquityContract":{"status":"UNAVAILABLE","reason":"native_session_recording_unavailable"},
         "dataDayEquityContract":data.day_contract,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
-        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"propFirmOptimization":null}))
+        "propFirmEvaluation":null,"propFirmMonteCarlo":null,"propFirmOptimization":null});
+    Ok((report,audit.orders))
 }

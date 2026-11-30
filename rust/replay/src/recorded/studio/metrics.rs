@@ -25,7 +25,7 @@ pub(super) struct Data {
     pub wins: Vec<f64>,
     pub losses: Vec<f64>,
     pub closed_drawdown: f64,
-    pub exit_reasons: BTreeMap<&'static str, usize>,
+    pub exit_reasons: BTreeMap<String, usize>,
     pub trigger_counts: BTreeMap<String, usize>,
     pub exit_stats: Vec<Value>,
     pub session_stats: Vec<Value>,
@@ -51,8 +51,8 @@ impl Data {
             ending += trade.exit.net;
             peak = peak.max(ending);
             closed_drawdown = closed_drawdown.max(peak - ending);
-            let reason = trade.exit.reason;
-            *exit_reasons.entry(reason).or_insert(0) += 1;
+            let reason = trade.exit.reason.as_str();
+            *exit_reasons.entry(reason.to_owned()).or_insert(0) += 1;
             let rule = trade.row["eeRuleId"].as_str();
             if let Some(rule) = rule {
                 *trigger_counts.entry(rule.to_owned()).or_insert(0) += 1;

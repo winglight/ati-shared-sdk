@@ -112,27 +112,38 @@ impl Position {
 }
 
 pub(super) fn stop_fill(bar: Bar, side: Side, theoretical_price: f64) -> Option<Protection> {
+    protective_fill(bar, side, theoretical_price, TICK_SIZE, false)
+}
+
+pub(super) fn protective_fill(bar: Bar, side: Side, theoretical_price: f64, tick: f64, target: bool) -> Option<Protection> {
     let short = side == Side::Short;
-    let stop = on_grid(theoretical_price, short);
-    let touched = if short { bar.high >= stop } else { bar.low <= stop };
+    let higher = short != target;
+    let level = quantize(theoretical_price, tick, higher);
+    let touched = if higher { bar.high >= level } else { bar.low <= level };
     if !touched {
         return None;
     }
-    let raw = if short { stop.max(bar.open) } else { stop.min(bar.open) };
+    let raw = if higher { level.max(bar.open) } else { level.min(bar.open) };
     Some(Protection {
         raw_price: raw.clamp(bar.low, bar.high),
         theoretical_price,
-        order_price: stop,
-        reason: "stop_loss",
+        order_price: level,
+        reason: if target {"take_profit"} else {"stop_loss"},
     })
 }
 
 pub(super) fn on_grid(price: f64, up: bool) -> f64 {
-    let ticks = price / TICK_SIZE;
+    quantize(price, TICK_SIZE, up)
+}
+
+pub(super) fn quantize(price: f64, tick: f64, up: bool) -> f64 {
+    let ticks = price / tick;
+    let exact = ticks.round();
+    let ticks = if (ticks-exact).abs() <= 1e-9 { exact } else { ticks };
     if up {
-        ticks.ceil() * TICK_SIZE
+        ticks.ceil() * tick
     } else {
-        ticks.floor() * TICK_SIZE
+        ticks.floor() * tick
     }
 }
 
@@ -172,7 +183,7 @@ pub(super) struct Exit {
     pub(super) entry_time: i64,
     pub(super) raw_price: f64,
     pub(super) price: f64,
-    pub(super) reason: &'static str,
+    pub(super) reason: String,
     pub(super) gross: f64,
     pub(super) fee: f64,
     pub(super) net: f64,
@@ -461,7 +472,7 @@ impl<'a, W: Write> Ledger<'a, W> {
             entry_time: position.entry_time,
             raw_price,
             price,
-            reason,
+            reason: reason.to_owned(),
             gross,
             fee,
             net,

@@ -11,10 +11,11 @@ from pathlib import Path
 import pyarrow
 from strategy_studio_service.schemas import StrategyStudioWorkflowDefinition
 from strategy_studio_service.workflow_engine import StrategyStudioWorkflowEngine
+from ati_shared_sdk.common.workflow_timeframes import require_fixed_bar_timeframe_seconds
 
 
 def read_bars(fixture, symbol, timeframe):
-    width = timedelta(minutes=int(timeframe.removesuffix("m")))
+    width = timedelta(seconds=require_fixed_bar_timeframe_seconds(timeframe))
     result = []
     with pyarrow.ipc.open_stream(str(fixture / f"{timeframe}.arrow")) as stream:
         for batch in stream:

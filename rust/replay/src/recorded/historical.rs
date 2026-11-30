@@ -36,6 +36,7 @@ struct Plan {
     kind: String,
     run_id: String,
     start: i64,
+    execution_start: Option<i64>,
     end: i64,
     workflow: Value,
     request: Value,
@@ -45,6 +46,7 @@ struct Plan {
     backtest_metadata: Option<Value>,
     risk_spec: Option<Value>,
     instrument: Option<single_clock::report::Instrument>,
+    inline_stress: Option<crate::simulation_stress::Config>,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +233,7 @@ fn check_envelope(plan: &Plan) -> Result<()> {
         || plan.run_id.len() > 128
         || !plan.run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         || plan.end <= plan.start
+        || plan.execution_start.is_some_and(|start| start < plan.start || start > plan.end)
         || [plan.start, plan.end].iter().any(|&t| DateTime::from_timestamp(t, 0).is_none())
         || plan.request["workflowId"].as_str().is_none_or(str::is_empty)
         || plan.request["workflowId"] != plan.workflow["workflowId"]
@@ -262,15 +265,12 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
     let ticks = plan.request["execution"]["slippageModel"]["ticks"].as_f64()
         .filter(|ticks| matches!(*ticks, 0.0 | 1.0 | 2.0))
         .ok_or_else(|| invalid("RUST_STUDIO_SLIPPAGE_UNSUPPORTED"))?;
-    let (defaults, post) = match task {
-        Task::Backtest => (include_str!("studio/contracts/backtest-request.json"), "monteCarlo"),
-        Task::Simulation => (include_str!("studio/contracts/simulation-request.json"), "monteCarloStress"),
+    let defaults = match task {
+        Task::Backtest => include_str!("studio/contracts/backtest-request.json"),
+        Task::Simulation => include_str!("studio/contracts/simulation-request.json"),
     };
     let mut defaults: Value = serde_json::from_str(defaults)?;
     let mut actual = plan.request.clone();
-    if matches!(task, Task::Simulation) && actual["postRunAnalyses"][post]["enabled"] != false {
-        return Err(invalid("RUST_STUDIO_POST_RUN_ANALYSIS_UNSUPPORTED"));
-    }
     for value in [&mut defaults, &mut actual] {
         if let Some(context) = value.get_mut("workerContext").and_then(Value::as_object_mut) {
             for key in [
@@ -492,14 +492,15 @@ pub fn check(mut source: impl Read) -> Result<()> {
 }
 
 fn prepare_single_clock(plan: Plan, width: i64) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
+    let execution_start = plan.execution_start.unwrap_or(plan.start);
     let chart = plan.chart.map(|chart| single_clock::report::Chart {
         points: chart.points, window_ends: chart.window_ends,
-        estimated_bars: chart.estimated_bars.unwrap_or_else(|| ((plan.end - plan.start + width - 1) / width + 1) as usize),
+        estimated_bars: chart.estimated_bars.unwrap_or_else(|| ((plan.end - execution_start + width - 1) / width + 1) as usize),
     });
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
     )?;
-    Ok((plan.start, plan.end, plan.report_only, plan.workflow, report))
+    Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }
 
 pub(super) fn ready(receipt: &[u8]) -> Result<()> {
@@ -516,9 +517,13 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
 pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit: usize) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
-    let (plan, plan_digest) = read_plan::<Plan>(&mut source)?;
+    let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
+    let inline_stress = plan.inline_stress.take();
+    if inline_stress.is_some() && (!matches!(task,Task::Simulation) || plan.request["postRunAnalyses"]["monteCarloStress"]["enabled"]!=true) {
+        return Err(invalid("inline stress is not enabled for the historical task"));
+    }
     if let Some(width) = native_workflow_width(&plan) {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width)?;
         let mut program = single_clock::compile(&workflow)?;
@@ -558,7 +563,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
         }
         // The worker transport owns the report readback after successful exit.
-        return studio::build(input, output, task, report_only, clock, false);
+        return studio::build(input, output, task, report_only, clock, false, inline_stress);
     }
     let (cash, slippage_ticks) = check_request(&plan, task)?;
     if plan.backtest_metadata.is_some() && !matches!(task, Task::Backtest) {
@@ -593,7 +598,8 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     let input = replay_bars(
         &evidence,
         ReportSpec {
-            start: plan.start, end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id, initial_cash: cash, slippage_ticks,
+            start: plan.execution_start.unwrap_or(plan.start), end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id,
+            initial_cash: cash, slippage_ticks,
             quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: Some(plan.request), request_identity: plan.request_identity,
@@ -607,7 +613,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     if source.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    studio::build(input, output, task, plan.report_only, clock, false)
+    studio::build(input, output, task, plan.report_only, clock, false, inline_stress)
 }
 
 #[cfg(test)]

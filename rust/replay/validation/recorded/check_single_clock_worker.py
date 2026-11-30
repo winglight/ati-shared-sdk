@@ -118,10 +118,30 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         await backtest._run(run_id)
     else:
         summary = studio.StudioSimulationRunSummary.model_validate(held)
-        journal = studio.SimulationJournal(request, summary)
-        simulation = studio.StudioSimulationRunner(service, journal, backtest_runner=backtest,
-                                                     historical_market_data=market, rust_historical_worker=adapter)
+        if getattr(args, "simulation_stress", False):
+            from check_local_shared_account_studio import AnalysisJournal as SimulationAnalysisJournal, AnalysisRepository
+
+            analysis = AnalysisRepository()
+            journal = SimulationAnalysisJournal(request, summary)
+
+            class CapturedSimulationRunner(studio.StudioSimulationRunner):
+                def _monte_carlo_input_from_runtime_details(self, **options):
+                    value = super()._monte_carlo_input_from_runtime_details(**options)
+                    (args.output / f"simulation-{implementation}-stress-input.json").write_text(
+                        value.model_dump_json(by_alias=True, exclude_none=True))
+                    return value
+
+            simulation = CapturedSimulationRunner(service, journal, backtest_runner=backtest,
+                                                   historical_market_data=market, rust_historical_worker=adapter,
+                                                   monte_carlo_repository=analysis)
+        else:
+            analysis = None
+            journal = studio.SimulationJournal(request, summary)
+            simulation = studio.StudioSimulationRunner(service, journal, backtest_runner=backtest,
+                                                       historical_market_data=market, rust_historical_worker=adapter)
         await simulation._run(run_id)
+        if analysis is not None and analysis.report is not None:
+            (args.output / f"simulation-{implementation}-stress.json").write_text(json.dumps(analysis.report, allow_nan=False))
     if summary.status not in {"completed", "passed"} or journal.report is None:
         raise ValueError(f"{implementation} {kind} {summary.status}: {summary.error or summary.status_message}")
     destination = args.output / f"{kind}-{implementation}.json"
@@ -142,6 +162,32 @@ def transport_receipt(market, sources):
         "preparedBatchSizes": market.batch_sizes,
         "columnarBatchCount": market.columnar_batches,
     }
+
+
+def compare_simulation_stress(output, run_id):
+    from ati_shared_sdk.common.monte_carlo.inputs import stable_input_hash
+    from ati_shared_sdk.common.monte_carlo.schemas import MonteCarloInputSet
+
+    analyses, execution_inputs = [], []
+    native = json.loads((output / run_id / "simulation-stress.json").read_text())
+    for implementation in ("python", "rust"):
+        report = json.loads((output / f"simulation-{implementation}-stress.json").read_text())
+        input_set = MonteCarloInputSet.model_validate_json(
+            (output / f"simulation-{implementation}-stress-input.json").read_bytes())
+        assert report["source"].pop("inputHash") == stable_input_hash(input_set)
+        analysis_id = report.pop("analysisId")
+        assert report["compareMetrics"].pop("analysisId") == analysis_id
+        assert report["finalDecision"]["sourceConclusions"]["monteCarlo"].pop("analysisId") == analysis_id
+        if implementation == "rust":
+            assert native["report"]["analysisId"] == analysis_id
+        report.pop("generatedAt")
+        analyses.append(report)
+        execution_inputs.append([input_set.order_events, input_set.risk_events, input_set.signal_events, input_set.exit_events])
+    if difference := first_diff(*execution_inputs):
+        raise ValueError(f"Inline simulation stress input events differ at {difference}")
+    if difference := first_diff(*analyses):
+        raise ValueError(f"Inline simulation stress report differs at {difference}")
+    return {"completeAnalysis": True, "sameRustProcess": True, "iterations": 100}
 
 
 async def frozen_worker(frozen, output, implementation, binary, socket):
@@ -168,6 +214,7 @@ async def frozen_worker(frozen, output, implementation, binary, socket):
 
 
 async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
+    from ati_shared_sdk.common.market_data.history_execution import execution_start
     from ati_shared_sdk.common.market_data.references import freeze_native_redis_bar_reads
     from ati_shared_sdk.common.rust_historical import _encode_plan
     from strategy_studio_service.simulation_run_evidence import expected_request_identity
@@ -176,12 +223,13 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     service = studio.FrozenStudioContext(workflow)
     runner = studio.StudioBacktestRunner(service)
     definition = service.workflow
+    score_start = execution_start(request)
     chart = metadata = identity = None
     if kind == "backtest":
         definition = runner._apply_node_overrides(definition, request.parameters.node_overrides)
         definition = runner._project_workflow_symbols_for_backtest(definition, request)
         width = runner._timeframe_seconds(request.timeframe)
-        estimate = ceil((request.end_time - request.start_time).total_seconds() / width) + 1
+        estimate = ceil((request.end_time - score_start).total_seconds() / width) + 1
         limit = runner._configured_full_workflow_signal_max_bars()
         windows = (runner._virtual_chunk_windows(request, runner._derive_bar_subscriptions(definition, request), limit=limit)
                    if estimate > limit > 0 else ())
@@ -194,7 +242,7 @@ async def freeze_native_redis_worker(args, kind, workflow, packet, locator):
     framed = _encode_plan(kind=kind, run_id=packet["runId"],
                           workflow=definition.model_dump(mode="json", by_alias=True, exclude_none=True), request=payload,
                           start=request.start_time, end=request.end_time, report_only=True, chart=chart,
-                          request_identity=identity, backtest_metadata=metadata)
+                          request_identity=identity, backtest_metadata=metadata, execution_start=score_start)
     process = await asyncio.create_subprocess_exec(str(args.rust_bin.resolve()), "historical-studio-source-order",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     observed, failure = await process.communicate(framed)
@@ -313,8 +361,12 @@ async def verify(args):
             packet["request"]["postRunAnalyses"] = {key: {"enabled": False}}
             if kind == "backtest" and args.backtest_monte_carlo:
                 packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 200}
+            if kind == "backtest" and args.node_overrides:
+                packet["request"]["parameters"] = {"nodeOverrides": args.node_overrides}
             if kind == "simulation":
                 packet["request"]["execution"]["commissionMultiplier"] = args.commission_multiplier
+                if args.simulation_stress:
+                    packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 100}
                 if args.simulation_workflow_exits:
                     packet["request"]["exitEngine"] = {"source": "spec"}
                 if args.acceptance is not None:
@@ -335,6 +387,19 @@ async def verify(args):
                 key = f"{subscription.symbol}|{subscription.timeframe}"
                 if key in locator["datasetStartTimes"]:
                     locator["datasetStartTimes"][key] = lower_for(subscription).astimezone(UTC).isoformat()
+            if args.warmup_skip:
+                from ati_shared_sdk.common.market_data.history_execution import HISTORY_EXECUTION_VERSION
+
+                start = request.start_time.isoformat()
+                scoring_bars = [row for row in bars if row["timestamp"] >= request.start_time]
+                if args.warmup_skip >= len(scoring_bars):
+                    raise ValueError("frozen warmup must retain a scored bar")
+                boundary = scoring_bars[args.warmup_skip]["timestamp"].isoformat()
+                locator["historyPreparation"] = {
+                    "version": HISTORY_EXECUTION_VERSION, "requestedStartTime": start,
+                    "evaluationStartTime": boundary, "executionStartTime": boundary,
+                    "warmupSkippedInterval": {"startTime": start, "endTime": boundary, "endExclusive": True},
+                }
             locator = studio.encode_reference_locator(locator)
             if args.cold_repeats:
                 measurements[kind] = await compare_cold(args, kind, workflow, packet, locator, timeframe, sources)
@@ -378,6 +443,8 @@ async def verify(args):
                 if difference:
                     raise ValueError(f"Backtest Monte Carlo differs at {difference}")
                 proof["backtestMonteCarlo"] = {"completeAnalysis": True, "iterations": 200}
+            if kind == "simulation" and args.simulation_stress:
+                proof["inlineSimulationStress"] = compare_simulation_stress(args.output, packet["runId"])
             (args.output / f"{kind}-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
             print(json.dumps({"kind": kind, **proof}), flush=True)
     if measurements:
@@ -413,18 +480,25 @@ def main():
     parser.add_argument("--fill-model", choices=("next_bar_open", "bar_close"), default="next_bar_open")
     parser.add_argument("--simulation-workflow-exits", action="store_true", help="Explicitly select the workflow exit engine in simulation")
     parser.add_argument("--backtest-monte-carlo", action="store_true", help="Compare the existing post-run analysis on each replay's persisted output")
+    parser.add_argument("--simulation-stress", action="store_true", help="Compare native same-process inline simulation stress")
     parser.add_argument("--max-notional", type=float)
     parser.add_argument("--acceptance", type=json.loads, help="Override simulation task acceptance requirements")
+    parser.add_argument("--node-overrides", type=json.loads, help="Use an existing backtest workflow override")
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")
     parser.add_argument("--trace-limit", type=int, metavar="5000..10000",
                         help="Retain a larger event trace for direct Redis parity checks")
+    parser.add_argument("--warmup-skip", type=int, default=0, help="Freeze a later scoring boundary in the prepared source")
     args = parser.parse_args()
     if args.native_redis_cold and (args.cold_repeats <= 0 or args.row_transport):
         parser.error("--native-redis-cold requires cold repetitions and the prepared Redis schema")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
+    if args.warmup_skip < 0:
+        parser.error("--warmup-skip must be nonnegative")
+    if args.simulation_stress and (args.cold_repeats or args.report_only or args.python_only):
+        parser.error("--simulation-stress requires both worker lanes and retained native evidence")
     if args.trace_limit is not None and (not args.native_redis_cold or not 5_000 <= args.trace_limit <= 10_000):
         parser.error("--trace-limit must be between 5000 and 10000 and requires --native-redis-cold")
     asyncio.run(verify(args))

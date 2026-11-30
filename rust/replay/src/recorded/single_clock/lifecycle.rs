@@ -15,7 +15,7 @@ use super::{Execution, FillModel, decision::Signal};
 use super::super::{
     Bar, Side,
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
-    ledger::{Entry, Exit, Protection, ReportExecution, on_grid, stop_fill},
+    ledger::{Entry, Exit, Protection, ReportExecution, protective_fill, quantize},
     studio::{DayEquity, Source, TradeExecution, observed_data_days, trade_row},
 };
 
@@ -72,9 +72,34 @@ impl HardStop {
 
 struct ExitRules {
     stop: Option<(String, HardStop)>,
+    target: Option<(String, ProfitTarget)>,
     holding_rule: Option<(String, u64, i64)>,
     task_holding: Option<(u64, String)>,
     reverse_rule: Option<String>,
+}
+
+enum ProfitTarget {
+    Rr(f64),
+    Points { long: f64, short: f64 },
+    Percent(f64),
+}
+
+impl ProfitTarget {
+    fn distance(&self, price: f64, side: Side, initial_risk: Option<f64>) -> Option<f64> {
+        match self {
+            Self::Percent(percent) => Some((price * percent).abs()),
+            Self::Rr(rr) => initial_risk.filter(|risk| *risk>0.0).map(|risk|risk*rr),
+            Self::Points {long,short} => initial_risk.filter(|risk| *risk>0.0).map(|_|if side==Side::Long {*long}else{*short}),
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Percent(_) => "take_profit_percent",
+            Self::Rr(_) => "take_profit_rr",
+            Self::Points {..} => "take_profit_fixed_points",
+        }
+    }
 }
 
 pub(in crate::recorded) struct TradingWindow {
@@ -135,28 +160,64 @@ pub(in crate::recorded) fn time_window_metrics(params: &Value, stamp: i64, dayli
     Ok((false, metrics))
 }
 
+pub(in crate::recorded) fn cooldown_remaining(last_loss: Option<i64>, now: i64, seconds: f64) -> f64 {
+    last_loss.map_or(0.0, |at| (seconds - (now-at) as f64).max(0.0))
+}
+
 enum Risk {
     Daily { rule: String, maximum: u32 },
     Notional { rule: String, maximum: f64 },
+    OrderQuantity { rule: String, maximum: f64 },
+    SymbolPosition { rule: String, maximum: f64 },
     Window { rule: String, windows: Vec<TradingWindow> },
+    LossCooldown { rule: String, seconds: f64 },
+}
+
+enum PositionRisk {
+    Age { rule: String, seconds: f64 },
+    UnrealizedLoss { rule: String, maximum: f64 },
+}
+
+impl PositionRisk {
+    fn exit(&self, age: f64, pnl: f64) -> Option<(String,String)> {
+        match self {
+            Self::Age {rule,seconds} if age>=*seconds => Some((rule.clone(),format!(
+                "position age {}s reaches max {}s",risk_amount(age),risk_amount(*seconds)))),
+            Self::UnrealizedLoss {rule,maximum} if pnl<= -*maximum => Some((rule.clone(),format!(
+                "unrealized PnL {} breaches max loss {}",risk_amount(pnl),risk_amount(*maximum)))),
+            _ => None,
+        }
+    }
 }
 
 impl Risk {
-    fn compile(config: &Value) -> Result<Vec<Self>> {
+    fn compile(config: &Value) -> Result<(Vec<Self>,Vec<PositionRisk>)> {
         if config["schemaVersion"] != "strategy-risk-overlay.v3" {
             return Err(invalid("unsupported single-clock risk version"));
         }
         if config["enabled"] == false {
-            return Ok(Vec::new());
+            return Ok((Vec::new(),Vec::new()));
         }
         let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock risk rules"))?;
         let mut result = Vec::new();
+        let mut position = Vec::new();
         for rule in rules {
             if rule["enabled"] == false {
                 continue;
             }
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["params"];
+            if rule["phase"] == "continuous" && rule["subjectScope"] == "position_group"
+                && rule["action"]=="block" && rule["hardConstraint"]==true {
+                position.push(match field(rule,"ruleType")? {
+                    "max_position_age" if keys(params,&["maxAgeSeconds"]) =>
+                        PositionRisk::Age {rule:id,seconds:positive_number(params,"maxAgeSeconds")?},
+                    "max_unrealized_loss" if keys(params,&["maxUnrealizedLoss"]) =>
+                        PositionRisk::UnrealizedLoss {rule:id,maximum:positive_number(params,"maxUnrealizedLoss")?},
+                    _ => return Err(invalid(format!("unsupported single-clock position risk rule {id}"))),
+                });
+                continue;
+            }
             if rule["phase"] != "pre_trade" || rule["action"] != "block" || rule["hardConstraint"] != true {
                 return Err(invalid("unsupported single-clock risk phase"));
             }
@@ -170,8 +231,17 @@ impl Risk {
                     let maximum = positive_integer(params, "maxTradesPerDay")?;
                     Self::Daily { rule: id, maximum: maximum.try_into()? }
                 }
+                ("cooldown_after_realized_loss", "strategy_portfolio") if keys(params, &["cooldownSeconds"]) => {
+                    Self::LossCooldown {rule:id,seconds:positive_number(params,"cooldownSeconds")?}
+                }
                 ("max_notional", "order_intent") if keys(params, &["maxNotional"]) => {
                     Self::Notional { rule: id, maximum: positive_number(params, "maxNotional")? }
+                }
+                ("max_order_quantity","order_intent") if keys(params,&["maxQuantity"]) => {
+                    Self::OrderQuantity {rule:id,maximum:positive_number(params,"maxQuantity")?}
+                }
+                ("max_symbol_position","position_group") if keys(params,&["maxSymbolPosition"]) => {
+                    Self::SymbolPosition {rule:id,maximum:positive_number(params,"maxSymbolPosition")?}
                 }
                 ("time_window_gate", "strategy_portfolio") if params["timezone"] == "America/New_York"
                     && keys(params, &["timezone", "sessions", "windows"]) => {
@@ -193,9 +263,12 @@ impl Risk {
             };
             result.push(compiled);
         }
-        // Strategy portfolio rules are evaluated before order-intent rules.
-        result.sort_by_key(|risk| matches!(risk, Self::Notional { .. }));
-        Ok(result)
+        result.sort_by_key(|risk| match risk {
+            Self::Notional {..} | Self::OrderQuantity {..} => 1,
+            Self::SymbolPosition {..} => 2,
+            _ => 0,
+        });
+        Ok((result,position))
     }
 }
 
@@ -366,6 +439,7 @@ struct Lot {
     initial_stop: Option<f64>,
     initial_risk: Option<f64>,
     stop: Option<f64>,
+    target: Option<f64>,
     mae: f64,
     mfe: f64,
     bars: u64,
@@ -392,6 +466,7 @@ impl Lot {
 pub(in crate::recorded) struct Ledger<'a> {
     exit: ExitRules,
     risk: Vec<Risk>,
+    position_risk: Vec<PositionRisk>,
     atr: Option<RollingTrueRange>,
     counts: BTreeMap<i64, u32>,
     lot: Option<Lot>,
@@ -403,6 +478,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     scored_bars: usize,
     terms: Execution,
     cash: f64,
+    last_realized_loss: Option<i64>,
     account: Option<Account>,
     feedback: Option<super::feedback::Ledger>,
     days: BTreeMap<i64, (usize, f64)>,
@@ -422,9 +498,11 @@ impl<'a> Ledger<'a> {
         }
         let rules = config["rules"].as_array().ok_or_else(|| invalid("missing single-clock exit rules"))?;
         let mut stop = None;
+        let mut target = None;
         let mut holding_rule = None;
         let mut reverse_rule = None;
         for rule in rules {
+            if rule["enabled"] == false { continue; }
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["triggerParams"];
             match (field(rule, "semantic")?, field(rule, "layer")?) {
@@ -447,6 +525,28 @@ impl<'a> Ledger<'a> {
                     && params["mode"] == "percent" && params["unit"] == "percent"
                     && keys(params, &["mode", "unit", "value"]) => {
                     stop = Some((id, HardStop::Percent(positive_number(params, "value")?)));
+                }
+                ("take_profit.rr","profit") if target.is_none() && rule["enabled"]==true
+                    && params["mode"]=="risk_reward" && keys(params,&["mode","rr"]) => {
+                    target=Some((id,ProfitTarget::Rr(positive_number(params,"rr")?)));
+                }
+                ("take_profit.percent","profit") if target.is_none() && rule["enabled"]==true
+                    && params["mode"]=="percent"
+                    && params.as_object().is_some_and(|fields| fields.keys().all(|key|matches!(key.as_str(),"mode"|"percent"|"pct"|"value"))) => {
+                    let percent=["percent","pct","value"].into_iter().find_map(|key|positive_number(params,key).ok())
+                        .ok_or_else(||invalid("take profit percent requires a positive rate"))?;
+                    target=Some((id,ProfitTarget::Percent(percent)));
+                }
+                ("take_profit.fixed_points","profit") if target.is_none() && rule["enabled"]==true
+                    && params["mode"]=="fixed_points" && (keys(params,&["mode","value"]) || keys(params,&["mode","valueBySide"])) => {
+                    let (long,short)=if let Some(values)=params.get("valueBySide") {
+                        if !keys(values,&["long","short"]) { return Err(invalid("take profit requires both side distances")); }
+                        (positive_number(values,"long")?,positive_number(values,"short")?)
+                    } else {
+                        let value=positive_number(params,"value")?;
+                        (value,value)
+                    };
+                    target=Some((id,ProfitTarget::Points {long,short}));
                 }
                 ("time_stop.max_holding", "risk") if holding_rule.is_none() && rule["enabled"] == true
                     && params.as_object().is_some_and(|values| !values.is_empty()
@@ -471,7 +571,8 @@ impl<'a> Ledger<'a> {
             }
             (terms.max_holding_bars, id)
         });
-        let risk = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? } else { Vec::new() };
+        let (risk,position_risk) = if risk_enabled { Risk::compile(&workflow["runtimeSpecs"]["riskSpec"])? }
+            else { (Vec::new(),Vec::new()) };
         let atr = match stop.as_ref() {
             Some((_, HardStop::Atr { period, .. })) => Some(RollingTrueRange {
                 period: *period, sums: VecDeque::from([0.0]), previous: None, running: 0.0, value: None,
@@ -479,8 +580,9 @@ impl<'a> Ledger<'a> {
             _ => None,
         };
         Ok(Self {
-            exit: ExitRules { stop, holding_rule, task_holding, reverse_rule },
+            exit: ExitRules { stop, target, holding_rule, task_holding, reverse_rule },
             risk,
+            position_risk,
             atr,
             counts: BTreeMap::new(),
             lot: None,
@@ -492,6 +594,7 @@ impl<'a> Ledger<'a> {
             scored_bars: 0,
             terms,
             cash: terms.initial_cash,
+            last_realized_loss: None,
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
             feedback: feedback_enabled.then(super::feedback::Ledger::default),
             days: BTreeMap::new(),
@@ -511,7 +614,9 @@ impl<'a> Ledger<'a> {
             let (rule, blocked) = match risk {
                 Risk::Daily { rule, maximum } => (rule, self.counts.get(&day).copied().unwrap_or(0) >= *maximum),
                 Risk::Notional { rule, maximum } => (rule, price.abs() * self.terms.quantity > *maximum),
+                Risk::OrderQuantity {rule,maximum} | Risk::SymbolPosition {rule,maximum} => (rule,self.terms.quantity>*maximum),
                 Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
+                Risk::LossCooldown {rule,seconds} => (rule, cooldown_remaining(self.last_realized_loss,bar.start,*seconds)>0.0),
             };
             blocked.then_some(rule.as_str())
         })
@@ -531,9 +636,11 @@ impl<'a> Ledger<'a> {
                 }
                 let id = field(rule, "ruleId")?;
                 let kind = field(rule, "type")?;
+                if matches!(kind,"max_position_age"|"max_unrealized_loss") {continue;}
                 let params = &rule["params"];
                 let blocked = rejected_by == Some(id);
-                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate") {
+                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate"
+                    | "cooldown_after_realized_loss" | "max_order_quantity" | "max_symbol_position") {
                     return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
                 }
                 let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":if blocked {"block"} else {"allow"}});
@@ -562,6 +669,14 @@ impl<'a> Ledger<'a> {
                         }
                         ("signal timestamp is inside an allowed trading window", metrics)
                     }
+                    "cooldown_after_realized_loss" => {
+                        let seconds = positive_number(params,"cooldownSeconds")?;
+                        let remaining = cooldown_remaining(self.last_realized_loss,bar.start,seconds);
+                        result["action"] = json!(if blocked {"BLOCK"}else{"ALLOW"});
+                        if blocked {result["reason"]=json!("realized-loss cooldown active");}
+                        ("realized-loss cooldown passed",json!({"cooldownSeconds":seconds,"remainingSeconds":remaining,
+                            "lastRealizedLossAt":self.last_realized_loss.map(utc_clock)}))
+                    }
                     "max_notional" => {
                         let maximum = positive_number(params, "maxNotional")?;
                         let notional = price.abs() * self.terms.quantity;
@@ -571,6 +686,23 @@ impl<'a> Ledger<'a> {
                         ("max notional passed", json!({
                             "quantity":self.terms.quantity,"entryPrice":price,"notional":notional,"maxNotional":maximum
                         }))
+                    }
+                    "max_order_quantity" => {
+                        let maximum=positive_number(params,"maxQuantity")?;
+                        let quantity=self.terms.quantity;
+                        if blocked {
+                            result["reason"]=json!(format!("order quantity {} exceeds max {}",risk_amount(quantity),risk_amount(maximum)));
+                        }
+                        ("max order quantity passed",json!({"quantity":quantity,"maxQuantity":maximum}))
+                    }
+                    "max_symbol_position" => {
+                        let maximum=positive_number(params,"maxSymbolPosition")?;
+                        let quantity=self.terms.quantity;
+                        if blocked {
+                            result["reason"]=json!(format!("symbol position {} exceeds max {}",risk_amount(quantity),risk_amount(maximum)));
+                        }
+                        ("max symbol position passed",json!({"currentPosition":0.0,"quantity":quantity,
+                            "proposedPosition":quantity,"maxSymbolPosition":maximum}))
                     }
                     "max_open_positions" => ("max open positions passed", json!({
                         "currentOpenPositions":0,"proposedOpenPositions":1,"maxOpenPositions":positive_number(params, "maxOpenPositions")?,
@@ -606,13 +738,17 @@ impl<'a> Ledger<'a> {
         let side = order.side;
         let price = raw + side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
         let initial_risk = self.exit.stop.as_ref().and_then(|(_, stop)| stop.distance(price, atr));
-        let stop = initial_risk.map(|risk| on_grid(price - side.direction() * risk, side == Side::Short));
+        let stop = initial_risk.map(|risk| quantize(price - side.direction() * risk, self.terms.tick_size, side == Side::Short));
+        let target = self.exit.target.as_ref().and_then(|(_, rule)| match rule {
+            ProfitTarget::Percent(_) => None,
+            _ => rule.distance(price, side, initial_risk).map(|distance| price + side.direction() * distance),
+        });
         result.filled = true;
         result.events.push(json!(["FILL", time, price, self.terms.quantity, order.id, order.source_key]));
         result.events.push(json!(["ORDER_TERMINAL", time, "FILLED", true, reason, order.id, order.source_key]));
         self.lot = Some(Lot {
             entry: time, entry_raw: raw, entry_price: price, quantity: self.terms.quantity, side,
-            initial_stop: stop, initial_risk, stop, mae: 0.0, mfe: 0.0, bars: 0, order,
+            initial_stop: stop, initial_risk, stop, target, mae: 0.0, mfe: 0.0, bars: 0, order,
             index: self.scored_bars + usize::from(at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
         });
@@ -707,12 +843,16 @@ impl<'a> Ledger<'a> {
         let was_flat = self.lot.is_none();
         let has_entry = sources.iter().any(|source| source.entry_side().is_some());
         let protection = self.lot.as_ref().and_then(|lot| {
-            lot.stop.and_then(|stop| stop_fill(bar, lot.side, stop))
+            lot.stop.and_then(|stop| protective_fill(bar, lot.side, stop, self.terms.tick_size, false))
+                .or_else(|| lot.target.and_then(|target| protective_fill(bar, lot.side, target, self.terms.tick_size, true)))
         });
         let clock = self.account.as_ref().map(|_| Clock::new(bar));
         if let Some((account, clock)) = self.account.as_mut().zip(clock.as_ref()) {
             let equity = self.lot.as_ref().map_or(self.cash, |lot| {
-                let price = protection.as_ref().map_or(lot.adverse_price(bar), |fill| fill.raw_price);
+                // Account risk observes the adverse path bounded by a triggered stop.
+                // A profitable limit fill cannot mask the same bar's adverse extreme.
+                let price = protection.as_ref().filter(|fill| fill.reason=="stop_loss")
+                    .map_or(lot.adverse_price(bar), |fill| fill.raw_price);
                 lot.mark(self.cash, price, self.terms.point_value)
             });
             account.observe(clock, self.lot.as_ref().map(|lot| lot.observation(self.terms.point_value)),
@@ -736,12 +876,16 @@ impl<'a> Ledger<'a> {
             lot.mfe = lot.mfe.max(movement);
             if let Some(fill) = protection {
                 self.settle(&mut result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
+            } else if let Some((rule,reason)) = self.position_risk.iter().find_map(|rule|rule.exit(
+                (bar.end-lot.entry) as f64, (bar.close-lot.entry_price)*lot.quantity*direction*self.terms.point_value,
+            )) {
+                self.settle(&mut result,bar,bar.end,bar.close,&reason,Some(&rule),None)?;
             } else {
                 lot.bars += 1;
                 let risk = self.exit.stop.as_ref().and_then(|(_, stop)| {
                     stop.distance(lot.entry_price, self.atr.as_ref().and_then(|atr| atr.value))
                 });
-                let stop = risk.map(|points| on_grid(lot.entry_price - direction * points, lot.side == Side::Short));
+                let stop = risk.map(|points| quantize(lot.entry_price - direction * points, self.terms.tick_size, lot.side == Side::Short));
                 if lot.initial_risk.is_none() {
                     lot.initial_risk = risk;
                     lot.initial_stop = stop;
@@ -766,6 +910,12 @@ impl<'a> Ledger<'a> {
                         self.pending_exit = Some(("reverse_signal", rule.clone(), signal.next_open));
                     }
                     ("EXIT_POSITION", Some(rule.as_str()))
+                } else if let Some((rule, target)) = self.exit.target.as_ref().filter(|(_, target)| {
+                    target.distance(lot.entry_price, lot.side, lot.initial_risk)
+                        .is_some_and(|distance| (bar.close-lot.entry_price)*direction>=distance)
+                }) {
+                    self.pending_exit = Some((target.reason(),rule.clone(),None));
+                    ("EXIT_POSITION",Some(rule.as_str()))
                 } else if let Some(stop) = stop.filter(|stop| lot.stop.is_none_or(|current| (stop - current) * direction > 0.0)) {
                     let action = if lot.stop.is_some() { "MOVE_STOP" } else { "PLACE_STOP" };
                     lot.stop = Some(stop);
@@ -885,18 +1035,24 @@ impl<'a> Ledger<'a> {
     }
 
     fn settle(
-        &mut self, output: &mut Events, bar: Bar, time: i64, raw: f64, reason: &'static str,
+        &mut self, output: &mut Events, bar: Bar, time: i64, raw: f64, reason: &str,
         rule: Option<&str>, protection: Option<&Protection>,
     ) -> Result<()> {
         let lot = self.lot.take().ok_or_else(|| invalid("single-clock settlement has no lot"))?;
         if time <= lot.entry {
             return Err(invalid("Historical position exit must be later than its entry."));
         }
-        let price = raw - lot.side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
+        let mut price = raw - lot.side.direction() * self.terms.slippage_ticks.ceil() * self.terms.tick_size;
+        if let Some(target) = protection.filter(|fill| fill.reason=="take_profit") {
+            price = if lot.side==Side::Long { price.max(target.order_price) } else { price.min(target.order_price) };
+        }
         let gross = (price - lot.entry_price) * lot.quantity * lot.side.direction() * self.terms.point_value;
         let fee = self.terms.round_trip_fee;
         let net = gross - fee;
         self.cash += net;
+        if net < 0.0 {
+            self.last_realized_loss = Some(time);
+        }
         if let Some(execution) = &mut self.execution {
             execution.entries.push(Entry {
                 time: lot.entry, source: lot.order.source_time, index: lot.index, raw_price: lot.entry_raw,
@@ -905,7 +1061,7 @@ impl<'a> Ledger<'a> {
             });
             execution.exits.push(Exit {
                 time, local_day: market_day(bar), entry_time: lot.entry, raw_price: raw, price,
-                reason, gross, fee, net, cash: self.cash, mae: lot.mae, mfe: lot.mfe,
+                reason: reason.to_owned(), gross, fee, net, cash: self.cash, mae: lot.mae, mfe: lot.mfe,
                 holding_bars: lot.bars as usize, protection: protection.cloned(),
             });
         }

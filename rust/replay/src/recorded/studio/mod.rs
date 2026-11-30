@@ -259,14 +259,14 @@ fn trades<'a>(
             let row = report.trades.get(index).ok_or_else(|| invalid("missing native trade detail"))?;
             return Ok(Trade { fill, exit, source, row: row.clone() });
         }
-        let rule = exit.protection.as_ref().map(|_| exit.reason);
+        let rule = exit.protection.as_ref().map(|_| exit.reason.as_str());
         let mut row = trade_row(TradeExecution {
             index, side: fill.side, entry_time: fill.time, exit_time: exit.time,
             quantity: input.spec.quantity,
             symbol: input.spec.symbol(), point_value: input.spec.point_value, tick_size: input.spec.tick_size,
             entry_price: fill.price, exit_price: exit.price, raw_entry: fill.raw_price, raw_exit: exit.raw_price,
             slippage_ticks: input.spec.slippage_ticks, net: exit.net, gross: exit.gross, fee: exit.fee,
-            mae: exit.mae, mfe: exit.mfe, reason: exit.reason, rule,
+            mae: exit.mae, mfe: exit.mfe, reason: &exit.reason, rule,
             initial_stop: fill.initial_stop, initial_risk: fill.initial_stop.map(|stop| (fill.price - stop).abs()),
             protection: exit.protection.as_ref(),
         });
@@ -331,11 +331,12 @@ pub fn run(
     let clock = Instant::now();
     fs::create_dir(output)?;
     let input = execute(fixture, &output.join("rust-features"), smoke, true)?;
-    build(input, output, task, report_only, clock, true)
+    build(input, output, task, report_only, clock, true, None)
 }
 
 pub(super) fn build(
     mut input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant, verify_readback: bool,
+    inline_stress: Option<crate::simulation_stress::Config>,
 ) -> Result<()> {
     let native = clock.elapsed().as_secs_f64();
     let report_started = Instant::now();
@@ -358,16 +359,28 @@ pub(super) fn build(
         ReportReplay::MarketMomentum { economics, .. } => trace::build(&input, economics, sources, &trades, output, report_only)?,
         ReportReplay::SingleClock(_) => single_clock_trace.expect("captured single-clock trace"),
     };
+    let requested = request["startTime"].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map_or(input.spec.start, |value| value.timestamp());
     let window = json!({"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),
-        "requestedStartTime":utc_clock(input.spec.start),"executionStartTime":utc_clock(input.spec.start),"warmupSkippedInterval":null});
+        "requestedStartTime":utc_clock(requested),"executionStartTime":utc_clock(input.spec.start),
+        "warmupSkippedInterval":(requested<input.spec.start).then(||json!({
+            "startTime":utc_clock(requested),"endTime":utc_clock(input.spec.start),"endExclusive":true,
+        }))});
     let data = metrics::Data::new(&input, &trades)?;
     let generated_at = || json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
     let fields = if simulation {
-        let mut report = simulation::build(&input, sources, &trades, &data, &request, window, &trace)?;
+        let (mut report,analysis_orders) = simulation::build(&input, sources, &trades, &data, &request, window, &trace, inline_stress.is_some())?;
         report["executionTrace"] = trace;
         report["generatedAt"] = generated_at();
         if input.spec.request.is_some() {
             report["runtimeBaseline"] = simulation::runtime_baseline(&report);
+        }
+        if let Some(config)=inline_stress {
+            let orders=analysis_orders.expect("native inline analysis order evidence");
+            let stress=simulation::inline_stress(config,&report,&orders)?;
+            let mut writer=BufWriter::new(File::create_new(output.join("simulation-stress.json"))?);
+            json_line(&mut writer,json!({"report":stress,"orders":orders}))?;
+            writer.flush()?;
         }
         write_report(output, &report, verify_readback)?;
         report.as_object().expect("Studio report object").keys().cloned().collect::<Vec<_>>()

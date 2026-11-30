@@ -12,7 +12,7 @@ use crate::{Result, invalid, recorded::{
     studio::{decorate, take_fields, metrics::{Bucket, annualized_growth, mean, moments, round},
         simulation::{accept, conclusions, runtime_baseline}},
 }};
-use crate::simulation_stress::{Input as StressInput, RiskEvent};
+use crate::simulation_stress::{Config as InlineStress, Input as StressInput, RiskEvent};
 
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
@@ -39,17 +39,6 @@ struct Comparison {
     source: String,
     comparable: bool,
     compatibility: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all="camelCase", deny_unknown_fields)]
-struct InlineStress {
-    analysis_id: String,
-    seed: Value,
-    iteration_count: usize,
-    methods: Vec<String>,
-    constraints: Value,
-    stress: Value,
 }
 
 #[derive(Default)]

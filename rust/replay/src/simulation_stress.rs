@@ -9,6 +9,17 @@ use crate::{Result, invalid};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Config {
+    pub(crate) analysis_id: String,
+    pub(crate) seed: Value,
+    pub(crate) iteration_count: usize,
+    pub(crate) methods: Vec<String>,
+    pub(crate) constraints: Value,
+    pub(crate) stress: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Input {
     pub(crate) analysis_id: String,
     pub(crate) source: Value,

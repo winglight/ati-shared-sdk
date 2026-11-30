@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use super::{
     ReportInput, ReportReplay, Sources, Trade, decorate, digest, take_fields, utc_clock,
 };
-use crate::{Result, invalid, recorded::{account::{Step, date}, single_clock::lifecycle::time_window_metrics}};
+use crate::{Result, invalid, recorded::{account::{Step, date}, single_clock::lifecycle::{cooldown_remaining, time_window_metrics}}};
 
 const VERSION: &str = "simulation-account-rule-evidence.v2";
 const SCOPE: &str = "SHARED_REPLAY_ACCOUNT_DECISIONS";
@@ -66,6 +66,7 @@ pub(super) struct Audit {
     pub not_filled: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
     pub verified_blocks: BTreeMap<&'static str, usize>,
+    pub orders: Option<Vec<Value>>,
 }
 
 impl Audit {
@@ -75,6 +76,7 @@ impl Audit {
         trades: &[Trade<'_>],
         request: &Value,
         execution: &Value,
+        capture_orders: bool,
     ) -> Result<Self> {
         let receipt = input.facts.account.as_ref().ok_or_else(|| invalid("missing account receipt"))?;
         let bars = input.facts.execution.bars;
@@ -111,6 +113,8 @@ impl Audit {
         let mut pending_entry: Option<(&str, usize)> = None;
         let mut active: Option<&Trade> = None;
         let mut cash = input.spec.initial_cash;
+        let mut orders = capture_orders.then(Vec::new);
+        let mut last_loss = None;
         let mut session = "";
         let mut session_balance = input.spec.initial_cash;
         let mut settled = BTreeSet::new();
@@ -185,9 +189,23 @@ impl Audit {
                             .ok_or_else(|| invalid("missing native risk rejection"))?;
                         let result = &decision["result"];
                         match result["type"].as_str() {
-                            Some("max_notional") => {
+                            Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
-                                *risk_block_reasons.entry(("max_notional".to_owned(), reason.to_owned())).or_insert(0) += 1;
+                                *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
+                            }
+                            Some("cooldown_after_realized_loss") => {
+                                let rule = config["riskSpec"]["rules"]["preEntry"].as_array()
+                                    .and_then(|rules|rules.iter().find(|rule|rule["ruleId"]==decision["ruleId"]))
+                                    .ok_or_else(||invalid("realized loss cooldown has no frozen rule"))?;
+                                let seconds = rule["params"]["cooldownSeconds"].as_f64()
+                                    .ok_or_else(||invalid("missing frozen cooldown duration"))?;
+                                let remaining = cooldown_remaining(last_loss,*time,seconds);
+                                require(remaining>0.0 && decision["ruleDigest"]==digest(rule)
+                                    && result["reason"]=="realized-loss cooldown active" && result["action"]=="BLOCK"
+                                    && result["metrics"]==json!({"cooldownSeconds":seconds,"remainingSeconds":remaining,
+                                        "lastRealizedLossAt":last_loss.map(utc_clock)}),
+                                    "realized loss cooldown does not reconcile with settled trades")?;
+                                *verified_blocks.entry("cooldown_after_realized_loss").or_insert(0) += 1;
                             }
                             Some(kind @ ("daily_trade_limit" | "time_window_gate")) => {
                                 let rules = config["riskSpec"]["rules"]["preEntry"].as_array()
@@ -235,6 +253,14 @@ impl Audit {
                     }
                     let observation = prior_observation.and_then(|row| row["sequence"].as_u64())
                         .ok_or_else(|| invalid("admission observation has no sequence"))?;
+                    if let Some(orders) = &mut orders {
+                        let quantity = source.signal["quantity"].as_f64().filter(|quantity|*quantity>0.0)
+                            .unwrap_or(input.spec.quantity);
+                        orders.push(json!({"sourceSignalKey":key,"timestamp":utc_clock(*time),"symbol":input.spec.symbol(),
+                            "side":source.signal["action"],"quantity":quantity,"status":"simulated","experimentId":"baseline",
+                            "historicalExecution":{"state":"NOT_FILLED","reason":"historical_lifecycle_not_filled"},
+                            "executionPreview":super::simulation::preview(quantity)}));
+                    }
                     sequence += 1;
                     let row = event(
                         sequence,
@@ -357,6 +383,11 @@ impl Audit {
                         "fill has invalid admission proof",
                     )?;
                     let at = utc_clock(*time);
+                    if let Some(orders) = &mut orders {
+                        let order = orders.last_mut().filter(|order| order["sourceSignalKey"]==key)
+                            .ok_or_else(||invalid("simulation analysis fill has no captured order"))?;
+                        order["historicalExecution"] = json!({"state":"FILLED","quantity":input.spec.quantity,"timestamp":at,"price":lot.fill.price});
+                    }
                     sequence += 1;
                     journal.push(pending(
                         sequence,
@@ -417,6 +448,7 @@ impl Audit {
                         "settlement economics do not reconcile",
                     )?;
                     cash += lot.exit.net;
+                    if lot.exit.net < 0.0 { last_loss = Some(*time); }
                     require(
                         cash == lot.exit.cash,
                         "settlement balance does not reconcile",
@@ -427,7 +459,14 @@ impl Audit {
                 }
             }
         }
-        let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_checks.len();
+        if let Some(orders)=&mut orders {
+            for order in orders {
+                let source=order["sourceSignalKey"].as_str().expect("reported native order source");
+                order["accountRuleEvidence"]=proofs.get(source)
+                    .ok_or_else(||invalid("simulation analysis order has no account proof"))?.clone();
+            }
+        }
+        let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_blocks.values().sum::<usize>();
         let not_filled = unfilled.len();
         require(
             sequence <= receipt.final_sequence
@@ -523,6 +562,7 @@ impl Audit {
             not_filled,
             risk_block_reasons,
             verified_blocks,
+            orders,
         })
     }
 }
