@@ -19,6 +19,10 @@ mod routing;
 mod row_merge;
 pub(super) mod session;
 mod sizing;
+pub(super) mod source_pine;
+mod source_observed;
+mod source_certified;
+mod source_score;
 pub(super) mod stock_fee;
 mod technical;
 
@@ -1533,6 +1537,7 @@ impl<'workflow> Program<'workflow> {
                 "observation":"coverage", "truncated":truncated, "observedNodeCount":observed,
             }))?;
         }
+        capture.open_entries = ledger.open_entries();
         let execution = ledger.execution.ok_or_else(|| invalid("missing Studio execution facts"))?;
         capture.finish(execution, workflow.clone(), digest)
     }

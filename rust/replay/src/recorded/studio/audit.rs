@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use super::{
     ReportInput, ReportReplay, Sources, Trade, decorate, digest, take_fields, utc_clock,
 };
-use crate::{Result, invalid, recorded::{account::{Step, date}, portfolio::account_risk::{Action, Rules, State},
+use crate::{Result, invalid, recorded::{account::{Step, date}, ledger::Entry, portfolio::account_risk::{Action, Rules, State},
     single_clock::lifecycle::{cooldown_remaining, time_window_metrics}}};
 
 const VERSION: &str = "simulation-account-rule-evidence.v2";
@@ -73,6 +73,19 @@ pub(super) struct Audit {
     pub orders: Option<Vec<Value>>,
 }
 
+#[derive(Clone, Copy)]
+struct Fill<'a> {
+    key: &'a str,
+    entry: &'a Entry,
+}
+
+impl Fill<'_> {
+    fn position(self, quantity: f64, point_value: f64) -> Value {
+        json!({"sourceSignalKey":self.key,"side":self.entry.side.position(),"quantity":quantity,
+            "entryPrice":self.entry.price,"pointValue":point_value})
+    }
+}
+
 impl Audit {
     pub fn build(
         input: &ReportInput,
@@ -109,7 +122,13 @@ impl Audit {
             require(proofs.insert(source.key.as_str(), json!({"schemaVersion":VERSION,"sourceSignalKey":source.key,
                 "sourceIdentity":identity,"configurationDigest":config_digest,"orderIdentity":null})).is_none(),"duplicate source occurrence")?;
         }
-        let fills: BTreeMap<_, _> = trades.iter().map(|t| (t.source.key.as_str(), t)).collect();
+        let fills: BTreeMap<_, _> = input.facts.execution.entries.iter().map(|entry| {
+            let source = sources.get(&(entry.source, entry.source_occurrence))
+                .ok_or_else(|| invalid("account fill has no source"))?;
+            let key = source.key.as_str();
+            Ok::<_, Box<dyn std::error::Error>>((key, Fill { key, entry }))
+        }).collect::<Result<_>>()?;
+        let settled_sources: BTreeSet<_> = trades.iter().map(|trade|trade.source.key.as_str()).collect();
         let mut settlements = trades.iter();
         let mut journal = Vec::new();
         let mut risk_block_reasons = BTreeMap::new();
@@ -122,8 +141,8 @@ impl Audit {
         let (mut sequence, mut checked, mut blocked, mut advances) = (0, 0, 0, 0);
         let mut prior_observation: Option<&Value> = None;
         let mut pending_entry: Option<(&str, usize)> = None;
-        let mut active: Option<(&Trade, f64)> = None;
-        let mut portfolio_lots = Vec::<(&Trade<'_>,f64)>::new();
+        let mut active: Option<(Fill<'_>, f64)> = None;
+        let mut portfolio_lots = Vec::<(Fill<'_>,f64)>::new();
         let mut portfolio_pending = BTreeMap::<&str,usize>::new();
         let requested_size=request["execution"]["researchQuantity"]["fixed"].as_f64().unwrap_or(1.0);
         let submitted_quantity=json!(requested_size);
@@ -182,10 +201,18 @@ impl Audit {
                             && row["sessionLocked"] == false && row["action"] == "allow", "invalid default account state transition")?;
                     }
                     if capacity {
-                        let positions: Vec<_> = portfolio_lots.iter().map(|(lot,quantity)|lot.position(*quantity)).collect();
+                        let positions: Vec<_> = portfolio_lots.iter().map(|(lot,quantity)|lot.position(*quantity,input.spec.point_value)).collect();
                         require(row["position"].is_null() && row["positions"] == json!(positions), "invalid retained portfolio exposure")?;
+                        if portfolio_lots.iter().any(|(lot,_)| !settled_sources.contains(lot.key))
+                            && !inconsistent_admissions.iter().any(|reason| reason == "observed_portfolio_population_mismatch") {
+                            inconsistent_admissions.push("observed_portfolio_population_mismatch".to_owned());
+                        }
                     } else {
-                        require(row["position"] == active.map_or(Value::Null, |(lot, quantity)| lot.position(quantity)), "invalid account exposure observation")?;
+                        require(row["position"] == active.map_or(Value::Null, |(lot, quantity)| lot.position(quantity,input.spec.point_value)), "invalid account exposure observation")?;
+                        if active.is_some_and(|(lot,_)| !settled_sources.contains(lot.key))
+                            && !inconsistent_admissions.iter().any(|reason| reason == "observed_position_source_mismatch") {
+                            inconsistent_admissions.push("observed_position_source_mismatch".to_owned());
+                        }
                     }
                     if row["phase"] == "post_fill_account_observation" {
                         let keys: Vec<&str> = if capacity {
@@ -193,7 +220,7 @@ impl Audit {
                                 .iter().map(|key|key.as_str().ok_or_else(||invalid("malformed portfolio post-fill key"))).collect::<Result<_>>()?
                         } else {
                             let (lot, _) = active.ok_or_else(|| invalid("post-fill advance has no lot"))?;
-                            vec![lot.source.key.as_str()]
+                            vec![lot.key]
                         };
                         for key in keys {
                             let proof = proofs.get_mut(key).ok_or_else(||invalid("post-fill advance has no proof"))?;
@@ -388,7 +415,7 @@ impl Audit {
                         .ok_or_else(|| invalid("blocked proof missing"))?;
                     let close = utc_clock(time + decision_delay).replace('T', " ");
                     require(
-                        active.is_some_and(|(trade, _)| trade.source.key == *blocker)
+                        active.is_some_and(|(fill, _)| fill.key == *blocker)
                             && proof["disposition"].is_null()
                             && prior_observation.is_some_and(|row| row["eventTime"] == close),
                         "blocked entry does not have its referenced lot",
@@ -473,7 +500,7 @@ impl Audit {
                         }
                         require(proof["entryCapacityObservation"].is_object(), "missing capacity source block observation")?;
                     } else if !matches!(*reason, "session_entry_blocked" | "market_close_entry_blocked") {
-                        missing_account_evidence.push("unsupported_shared_short_circuit");
+                        missing_account_evidence.push("unsupported_shared_short_circuit".to_owned());
                     }
                     blocked += 1;
                 }
@@ -482,21 +509,23 @@ impl Audit {
                     require(undisposed_sources.insert(key),"duplicate unadmitted source")?;
                 }
                 Step::Fill { time, day, timezone, source_key } => {
-                    let lot = fills
+                    let lot = *fills
                         .get(source_key.as_str())
                         .ok_or_else(|| invalid("account fill has no native receipt"))?;
-                    let key = lot.source.key.as_str();
+                    let key = lot.key;
+                    if !settled_sources.contains(key) {
+                        missing_account_evidence.push(format!("{key}:missing_account_fill_trade"));
+                    }
                     let submission = if capacity { portfolio_pending.remove(key) } else {
                         pending_entry.take().filter(|(owner,_)|*owner == key).map(|(_,sequence)|sequence)
                     }.ok_or_else(||invalid("fill has no pending entry"))?;
-                    let quantity = lot.fill.quantity;
+                    let quantity = lot.entry.quantity;
                     require(
-                        lot.fill.time == *time
+                        lot.entry.time == *time
                             && active.is_none()
-                            && lot.fill.time > lot.fill.source
-                            && lot.fill.price > 0.0
-                            && quantity > 0.0
-                            && lot.row["entryOrder"]["filledEntryQuantity"] == quantity,
+                            && lot.entry.time > lot.entry.source
+                            && lot.entry.price > 0.0
+                            && quantity > 0.0,
                         "invalid fill identity",
                     )?;
                     let proof = proofs
@@ -514,7 +543,7 @@ impl Audit {
                     if let Some(orders) = &mut orders {
                         let order = orders.iter_mut().rev().find(|order| order["sourceSignalKey"]==key)
                             .ok_or_else(||invalid("simulation analysis fill has no captured order"))?;
-                        order["historicalExecution"] = json!({"state":"FILLED","quantity":quantity,"timestamp":at,"price":lot.fill.price});
+                        order["historicalExecution"] = json!({"state":"FILLED","quantity":quantity,"timestamp":at,"price":lot.entry.price});
                     }
                     sequence += 1;
                     journal.push(pending(
@@ -534,14 +563,14 @@ impl Audit {
                         "entry_fill",
                         at.replace('T', " "),
                         json!({"sourceSignalKey":key,"quantity":quantity,
-                        "price":lot.fill.price,"orderIdentity":identity,"tradingTimezone":timezone}),
+                        "price":lot.entry.price,"orderIdentity":identity,"tradingTimezone":timezone}),
                     ));
                     *fill_counts.entry(*day).or_insert(0) += 1;
                     filled_entries.push(json!({"orderId":key,"sourceSignalKey":key,"filledAt":at,
                         "journalSequence":sequence,"tradingDay":date(*day),"tradingTimezone":timezone}));
                     if capacity {
                         portfolio_lots.push((lot,quantity));
-                        portfolio_lots.sort_by_key(|(trade,_)|(trade.fill.source,trade.fill.source_occurrence));
+                        portfolio_lots.sort_by_key(|(fill,_)|(fill.entry.source,fill.entry.source_occurrence));
                     } else {
                         active = Some((lot, quantity));
                     }
@@ -580,7 +609,7 @@ impl Audit {
                         Step::EntryNotApplied { time, at_close, .. } => {
                             // At the open a market order may touch before the
                             // stop validation rejects the proposed position.
-                            if !at_close { missing_account_evidence.push("missing_native_unfilled_disposition"); }
+                            if !at_close { missing_account_evidence.push("missing_native_unfilled_disposition".to_owned()); }
                             (utc_clock(*time).replace('T', " "), if *at_close { "REJECTED" } else { "FILLED" }, submitted_quantity.clone())
                         }
                         Step::GeometryRejected { time, reason, geometry, .. } => {
@@ -600,17 +629,18 @@ impl Audit {
                 Step::Settlement { time } => {
                     let lot = settlements.next().ok_or_else(|| invalid("settlement has no report trade"))?;
                     let key = lot.source.key.as_str();
-                    let capacity_index = portfolio_lots.iter().position(|(trade,_)|trade.source.key == key);
+                    let capacity_index = portfolio_lots.iter().position(|(fill,_)|fill.key == key);
                     let (entry, open_quantity) = capacity_index.map(|index|portfolio_lots[index]).or(active)
                         .ok_or_else(||invalid("settlement has no active lot"))?;
                     if lot.fill.time == *time {
                         settled_at_entry.insert(key);
-                        missing_account_evidence.push("missing_first_post_fill_observation");
+                        missing_account_evidence.push("missing_first_post_fill_observation".to_owned());
                     }
                     let quantity = lot.row["quantity"].as_f64().filter(|quantity| *quantity > 0.0 && *quantity <= open_quantity)
                         .ok_or_else(|| invalid("settlement exceeds observed account exposure"))?;
                     require(
-                        lot.exit.time == *time && entry.fill.time == lot.fill.time && entry.source.key == key
+                        lot.exit.time == *time && entry.entry.time == lot.fill.time && entry.key == key
+                            && lot.row["entryOrder"]["filledEntryQuantity"] == lot.fill.quantity
                             && settled.insert(lot.row["tradeId"].as_str().ok_or_else(|| invalid("missing native settlement identity"))?)
                             && lot.fill.time >= input.spec.start
                             && *time <= final_decision,
@@ -654,11 +684,17 @@ impl Audit {
         }
         let risk_blocked = risk_block_reasons.values().sum::<usize>() + verified_blocks.values().sum::<usize>();
         let not_filled = unfilled.len();
+        let open_quantities: BTreeMap<_, _> = active.into_iter().chain(portfolio_lots)
+            .map(|(lot, quantity)| ((lot.entry.source,lot.entry.source_occurrence),quantity)).collect();
+        let terminal: BTreeMap<_, _> = match &input.replay {
+            ReportReplay::SingleClock(report) => report.open_entries.iter()
+                .map(|entry| ((entry.source,entry.occurrence),entry.quantity)).collect(),
+            ReportReplay::MarketMomentum { .. } => BTreeMap::new(),
+        };
         require(
             sequence <= receipt.final_sequence
-                && active.is_none()
                 && pending_entry.is_none()
-                && portfolio_pending.is_empty() && portfolio_lots.is_empty()
+                && portfolio_pending.is_empty() && open_quantities == terminal
                 && settled.len() == trades.len()
                 && checked == filled_entries.len() + not_filled
                 && blocked + checked + risk_blocked + undisposed_sources.len() == sources.len() + paired_orders.len() + paired_rejections
@@ -721,13 +757,15 @@ impl Audit {
             "riskBlocked":risk_blocked,"nonEntrySignals":non_entry,"filledEntries":filled_entries.len(),"notAdmitted":blocked-paired_orders.len()-paired_rejections+undisposed_sources.len(),
             "notFilled":not_filled-geometry_rejected-portfolio_cancellations,"rejectedOrders":0});
         inconsistent_admissions.extend(std::iter::repeat_n("short_circuited_source_filled".to_owned(), paired_fills));
-        missing_account_evidence.extend(std::iter::repeat_n("missing_native_source_disposition", undisposed_sources.len()));
+        missing_account_evidence.extend(std::iter::repeat_n("missing_native_source_disposition".to_owned(), undisposed_sources.len()));
         let account_passed = missing_account_evidence.is_empty() && inconsistent_admissions.is_empty();
-        let status = if !inconsistent_admissions.is_empty() {"FAIL"} else if account_passed {"PASS"} else {"INSUFFICIENT"};
+        let account_status = if !inconsistent_admissions.is_empty() {"FAIL"} else if account_passed {"PASS"} else {"INSUFFICIENT"};
+        let fills_conserved = terminal.is_empty();
+        let status = if account_passed && !fills_conserved { "FAIL" } else { account_status };
         let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
-            "tradeChronology":settled_at_entry.is_empty(),"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":true});
-        let summary = json!({"schemaVersion":VERSION,"status":status,"scope":SCOPE,"crossRunnerParity":false,
+            "tradeChronology":settled_at_entry.is_empty(),"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":fills_conserved});
+        let summary = json!({"schemaVersion":VERSION,"status":account_status,"scope":SCOPE,"crossRunnerParity":false,
             "deferredRuleCount":0,"dischargedRuleCount":0,"retainedObservationCount":advances,"missing":missing_account_evidence,"reasons":inconsistent_admissions});
         let identity = input.spec.request_identity.clone().unwrap_or_else(|| json!({"tenantId":"","userId":"","workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
             "workflowHash":null,"requestHash":digest(request),"candidateHash":null,"planHash":null,"engineDigest":null,"executionContractHash":null,
@@ -744,11 +782,12 @@ impl Audit {
             "sourceStreamDigest":source_digest,"countsDigest":digest(&counts),"causalChecksDigest":digest(&checks),
             "accountSummaryDigest":digest(&summary),"coverage":population});
         attestation["receiptDigest"] = json!(digest(&attestation));
+        let reasons = if account_passed && !fills_conserved { vec!["filledEntryConservation".to_owned()] } else { inconsistent_admissions };
         let mut causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":status,"scope":"SHARED_HISTORICAL_REPLAY_STREAM",
-            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":inconsistent_admissions,"issueCounts":{},
+            "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":reasons,"issueCounts":{},
             "sourceStreamDigest":source_digest,"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(final_decision),
             "counts":counts,"accountRuleEvidence":summary});
-        if account_passed { causal["accountAuditReceipt"] = attestation; }
+        if status == "PASS" { causal["accountAuditReceipt"] = attestation; }
         Ok(Self {
             account,
             causal,

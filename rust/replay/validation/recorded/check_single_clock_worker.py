@@ -2,15 +2,19 @@
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime
 import hashlib
 import json
 from math import ceil
 from pathlib import Path
 from statistics import median
+from shutil import copytree
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
+from pydantic_core import from_json
 from redis.asyncio import Redis
 
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
@@ -413,33 +417,42 @@ async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources
     samples = []
     for index in range(args.cold_repeats):
         order = ("python", "rust") if index % 2 == 0 else ("rust", "python")
-        reports, timings, receipts = {}, {}, {}
+        reports, timings, receipts, phases = {}, {}, {}, {}
         for implementation in order:
-            target = args.output / f"{kind}-{index + 1}-{implementation}"
-            started = perf_counter()
-            direct = native is not None and implementation == "rust"
-            command = ([str(args.rust_bin.resolve()), "historical-studio-local-redis", str(native[0]),
-                        str(args.redis_socket), str(target)] if direct else
-                       [sys.executable, __file__, "_frozen-worker", str(frozen), str(target), implementation,
-                        str(args.rust_bin.resolve()), str(args.redis_socket)])
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await process.communicate()
-            if process.returncode:
-                raise RuntimeError(f"{kind} {implementation} exited {process.returncode}: {stderr.decode(errors='replace')}")
-            report_name = "studio-report.json" if direct else f"{kind}-{implementation}.json"
-            reports[implementation] = json.loads((target / report_name).read_bytes())
-            timings[implementation] = perf_counter() - started
-            receipts[implementation] = ({"nativeRedis": True, "preparedSources": native[1]} if direct else
-                                        json.loads((target / "worker-receipt.json").read_bytes()))
+            retained = args.output / f"{kind}-{index + 1}-{implementation}"
+            scratch = TemporaryDirectory(prefix="studio-cold-output-") if args.cold_local_output else nullcontext()
+            with scratch as directory:
+                target = Path(directory) / "report" if directory is not None else retained
+                started = perf_counter()
+                direct = native is not None and implementation == "rust"
+                command = ([str(args.rust_bin.resolve()), "historical-studio-local-redis", str(native[0]),
+                            str(args.redis_socket), str(target)] if direct else
+                           [sys.executable, __file__, "_frozen-worker", str(frozen), str(target), implementation,
+                            str(args.rust_bin.resolve()), str(args.redis_socket)])
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await process.communicate()
+                exited = perf_counter()
+                if process.returncode:
+                    raise RuntimeError(f"{kind} {implementation} exited {process.returncode}: {stderr.decode(errors='replace')}")
+                report_name = "studio-report.json" if direct else f"{kind}-{implementation}.json"
+                reports[implementation] = from_json((target / report_name).read_bytes(), allow_inf_nan=False)
+                read = perf_counter()
+                timings[implementation] = read - started
+                phases[implementation] = {"startupThroughExitSeconds": exited - started, "reportReadbackSeconds": read - exited}
+                receipts[implementation] = ({"nativeRedis": True, "preparedSources": native[1]} if direct else
+                                            json.loads((target / "worker-receipt.json").read_bytes()))
+                if directory is not None:
+                    copytree(target, retained)
         candidate = reports["rust"]
         proof = compare(reports["python"], candidate, candidate["tradeList"])
         inner_timings = {lane: receipt.pop("executeAndWriteSeconds") for lane, receipt in receipts.items()
                          if "executeAndWriteSeconds" in receipt}
         sample = {"order": order, "pythonSeconds": timings["python"], "rustSeconds": timings["rust"],
-                  "workerExecuteAndWriteSeconds": inner_timings, **proof, **receipts["rust"]}
+                  "workerExecuteAndWriteSeconds": inner_timings, "freshProcessTiming": phases,
+                  "containerLocalReportFiles": args.cold_local_output, **proof, **receipts["rust"]}
         samples.append(sample)
         print(json.dumps({"kind": kind, "freshProcess": True, "repetition": index + 1, **sample}), flush=True)
     baseline = median(sample["pythonSeconds"] for sample in samples)
@@ -701,12 +714,15 @@ def main():
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--cold-repeats", type=int, default=0, help="Alternate fresh worker processes with the same frozen Redis task")
     parser.add_argument("--native-redis-cold", action="store_true", help="Time the Rust process reading pinned Redis payloads directly")
+    parser.add_argument("--cold-local-output", action="store_true", help="Write and read reports on the worker's local temporary filesystem before archiving")
     parser.add_argument("--trace-limit", type=int, metavar="5000..10000",
                         help="Retain a larger event trace for direct Redis parity checks")
     parser.add_argument("--warmup-skip", type=int, default=0, help="Freeze a later scoring boundary in the prepared source")
     args = parser.parse_args()
     if args.native_redis_cold and (args.cold_repeats <= 0 or args.row_transport):
         parser.error("--native-redis-cold requires cold repetitions and the prepared Redis schema")
+    if args.cold_local_output and args.cold_repeats <= 0:
+        parser.error("--cold-local-output requires cold repetitions")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
     if args.warmup_skip < 0:

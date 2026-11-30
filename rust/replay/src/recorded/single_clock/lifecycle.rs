@@ -21,7 +21,7 @@ use super::super::{
     account::{Account, AccountReceipt, Clock, PositionObservation, Step, market_day, regular_hours, utc_clock},
     ledger::{Entry, Exit, Protection, ReportExecution, protective_fill, quantize},
     portfolio::{HardLimits, account_risk},
-    studio::{DayEquity, EntryRejection, Source, TradeExecution, observed_data_days, prop::{self, Point, ReplayPath}, trade_row},
+    studio::{DayEquity, EntryRejection, OpenEntry, Source, TradeExecution, observed_data_days, prop::{self, Point, ReplayPath}, trade_row},
 };
 
 struct RollingTrueRange {
@@ -997,6 +997,17 @@ struct Lot {
 struct PendingExit { id: Option<String>, reason: &'static str, rule: Option<String>, next_open: Option<NextOpen>, quantity: f64, source_index: usize }
 
 impl Lot {
+    fn open_entry(&self) -> OpenEntry {
+        OpenEntry {source:self.order.source_time,occurrence:self.order.source_occurrence,
+            filled_at:self.entry,side:self.side,price:self.entry_price,quantity:self.quantity}
+    }
+
+    fn fill_receipt(&self) -> Entry {
+        Entry {time:self.entry,source:self.order.source_time,source_occurrence:self.order.source_occurrence,
+            index:self.index,raw_price:self.entry_raw,price:self.entry_price,quantity:self.initial_quantity,
+            side:self.side,initial_stop:self.initial_stop,regular_hours:self.regular_hours}
+    }
+
     fn observe_excursion(&mut self, price: f64) {
         let movement = (price - self.entry_price) * self.side.direction();
         self.mae = self.mae.max(-movement);
@@ -1026,6 +1037,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     entry_geometry: bool,
     next_open_schedule: Option<&'a Schedule>,
     daily_clock_owner: Option<&'a super::daily_clock::Owner>,
+    prepaid_source_fee: Option<f64>,
     same_open_reentry: bool,
     cash_session_rule: bool,
     capacity: Option<capacity::CapacityBook>,
@@ -1055,6 +1067,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     exposure_limits: HardLimits,
     session_policy: Option<&'a Policies>,
     requested_end: Option<i64>,
+    flatten_at_end: bool,
     latest_account_trigger: Option<Value>,
     prop_path: Option<ReplayPath>,
     research_equity: bool,
@@ -1067,6 +1080,94 @@ pub(in crate::recorded) struct Ledger<'a> {
 }
 
 impl<'a> Ledger<'a> {
+    pub(super) fn source_owned(workflow: &Value, start: i64, plan: &'a super::report::Plan,
+                               owner: &super::source_pine::Contract) -> Result<Self> {
+        let expected_point_value = if plan.request["symbols"][0] == "MNQ" { 2.0 } else { 20.0 };
+        if plan.execution.point_value != expected_point_value {
+            return Err(invalid("source_execution_point_value_mismatch"));
+        }
+        let exit = json!({"schemaVersion":"strategy-exit-lifecycle.v3","rules":[]});
+        let mut ledger = Self::compile(workflow, start, Some(&plan.run_id), plan.execution, false, false, Some(&exit))?;
+        ledger.execution = Some(ReportExecution::new(plan.execution.initial_cash));
+        ledger.bind_policy(plan)?;
+        ledger.prepaid_source_fee = Some(owner.fee_per_side);
+        Ok(ledger)
+    }
+
+    pub(super) fn source_position(&self) -> Option<super::source_pine::Position> {
+        self.lot.as_ref().map(|lot| super::source_pine::Position { entered:lot.entry, side:lot.side, price:lot.entry_price })
+    }
+
+    pub(super) fn open_entries(&self) -> Vec<OpenEntry> {
+        match &self.capacity {
+            Some(book) => book.open_entries(),
+            None => self.lot.iter().map(Lot::open_entry).collect(),
+        }
+    }
+
+    pub(super) fn source_bar(&mut self, state: &mut super::source_pine::State, owner: &super::source_pine::Contract,
+                             symbol: &'a str, bar: Bar, fixed_quantity: bool,
+                             mut scoring: Option<&mut super::source_score::Ledger>) -> Result<Events> {
+        if let Some(score) = scoring.as_deref_mut() {
+            score.before_bar(bar, self.cash, self.source_position(), self.terms.point_value)?;
+        }
+        let mut result = self.open_bar(bar)?.events;
+        if let Some(fill) = state.old_protection(self.source_position(), bar)? {
+            self.settle(&mut result, bar, fill.time, fill.price, fill.reason, Some("source-pine-atr-bracket"), None)?;
+        }
+        if let Some(lot) = &mut self.lot {
+            lot.observe_excursion(bar.close);
+            lot.bars += 1;
+        }
+        let close_equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
+        let decision = if scoring.as_ref().is_some_and(|score| score.exhausts_at(close_equity)) {
+            super::source_pine::Decision::default()
+        } else {
+            state.close(self.source_position(), bar)?
+        };
+        let entry = decision.entry.map(|side| {
+            let action = if side == Side::Long { "BUY" } else { "SELL" };
+            let row = json!({"action":action,"side":side.position(),"intent":"OPEN",
+                "quantity":if fixed_quantity {json!(1.0)} else {json!(1)},"orderType":"MKT",
+                "timestamp":utc_clock(bar.start).replace('T'," "),"symbol":symbol,"producerNodeId":"source-pine-ema-reclaim",
+                "metadata":{"sourceExecutionContractHash":owner.contract_hash,"sourceExecutionHistoryBindingHash":owner.history_binding_hash}});
+            let key = rehashed_signal(self.run_id.expect("source-owned backtest run"), &row, &mut self.identity_json)?;
+            result.events.push(json!(["SIGNAL",bar.start,self.scored_bars,action,symbol,key]));
+            Ok::<_,Box<dyn std::error::Error>>((side,SourceSignal {row,key,action,symbol,timestamp:bar.start,next_open:None}))
+        }).transpose()?;
+        if let Some(fill) = &decision.exit {
+            self.settle(&mut result, bar, fill.time, fill.price, fill.reason, Some("source-pine-atr-bracket"), None)?;
+        } else if entry.is_some() && self.lot.is_some() {
+            self.settle(&mut result, bar, bar.end, bar.close, "source_reverse", Some("source-pine-entry-reversal"), None)?;
+        }
+        let entry_suppressed = entry.is_some() && scoring.as_ref().is_some_and(|score| score.exhausts_at(self.cash));
+        if let Some((side, source)) = entry.filter(|_| !entry_suppressed) {
+            self.advance_entry_candidate(&mut result, bar, source, side, 0, true, true, false)?;
+        }
+        state.after_close(self.source_position(), decision);
+        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
+        if let Some(score) = scoring {
+            score.after_bar(bar, self.cash, equity, &result.events, &result.trades, entry_suppressed)?;
+        }
+        self.observe_equity(bar, None, equity);
+        self.scored_bars += 1;
+        Ok(result)
+    }
+
+    pub(super) fn source_accounting(&self, owner: &super::source_pine::Contract, bar: Bar) -> Value {
+        let position = self.lot.as_ref();
+        let mut accounting = json!({"schemaVersion":"source-execution-accounting.v1",
+            "contractHash":owner.contract_hash,"bindingHash":owner.history_binding_hash,"lastTimestamp":utc_clock(bar.end),
+            "cash":self.cash,"equity":position.map_or(self.cash, |lot|lot.mark(self.cash,bar.close,self.terms.point_value)),
+            "openEntryCommission":position.map_or(0.0, |_| owner.fee_per_side),
+            "positionQuantity":position.map_or(0.0, |lot|lot.quantity),"positionSide":position.map(|lot|lot.side.position()),
+            "entryPrice":position.map(|lot|lot.entry_price),"pointValue":self.terms.point_value,"lastMark":bar.close});
+        if let Some(hash) = &owner.fee_override_hash {
+            accounting["sourceFeeOverrideHash"] = json!(hash);
+        }
+        accounting
+    }
+
     pub(super) fn compile(
         workflow: &Value, score_start: i64, run_id: Option<&'a str>, terms: Execution,
         risk_enabled: bool, feedback_enabled: bool, exit_override: Option<&Value>,
@@ -1277,7 +1378,7 @@ impl<'a> Ledger<'a> {
             pending_risk,
             entry_price_bounds: None,
             entry_geometry: false,
-            next_open_schedule: None, daily_clock_owner: None,
+            next_open_schedule: None, daily_clock_owner: None, prepaid_source_fee: None,
             entry_budget: super::entry_budget::Ledger::default(),
             market_close: None,
             first_market_close: None,
@@ -1303,7 +1404,7 @@ impl<'a> Ledger<'a> {
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
             account_limits: None, latest_account_trigger: None, prop_path: None, research_equity:false, research_close:None,
             exposure_limits: HardLimits::default(),
-            session_policy: None, requested_end: None,
+            session_policy: None, requested_end: None, flatten_at_end: true,
             feedback: feedback_enabled.then(super::feedback::Ledger::default),
             days: BTreeMap::new(),
             identity_json: Vec::new(),
@@ -1318,6 +1419,7 @@ impl<'a> Ledger<'a> {
 
     pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
         self.report_risk = plan.risk_spec.as_ref();
+        self.flatten_at_end = plan.request["execution"]["flattenAtEnd"] != false;
         self.research_equity = plan.research_session.is_some();
         self.research_close = plan.research_session.as_ref().and_then(super::research_session::Plan::terminal_close);
         self.prop_path = (plan.request["taskTemplateId"] == prop::TEMPLATE && self.run_id.is_some())
@@ -1725,6 +1827,12 @@ impl<'a> Ledger<'a> {
             index: self.scored_bars + usize::from(at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
         });
+        if let Some(execution) = &mut self.execution {
+            execution.entries.push(self.lot.as_ref().expect("applied entry owns a lot").fill_receipt());
+        }
+        if let Some(fee) = self.prepaid_source_fee {
+            self.cash -= fee;
+        }
         if let Some(feedback) = &mut self.feedback {
             let order = &self.lot.as_ref().expect("applied entry owns the lot").order;
             let reference = order.feedback_reference.as_deref().expect("admitted entry owns the feedback reference");
@@ -2070,14 +2178,19 @@ impl<'a> Ledger<'a> {
             return Err(invalid("exact_next_bar_open_exit_unavailable"));
         }
         let mut terminal_start=None;
-        if boundary && self.lot.is_some() && self.cash_session.is_none() {
-            terminal_start=Some(result.trades.len());
-            if let Some((policy, lot)) = self.session_policy.zip(self.lot.as_ref()) {
+        if boundary && let Some(lot) = &self.lot {
+            if last && self.cash_session.is_some() {
+                return Err(invalid("cash_session_hold_exit_open_not_observed"));
+            }
+            if (last || self.flatten_at_end) && let Some(policy) = self.session_policy {
                 policy.assert_complete(lot.entry, self.requested_end.unwrap_or(bar.end))?;
             }
-            self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
-            if let Some(path) = &mut self.prop_path {
-                path.points.push(Point::bar(bar.end, self.cash));
+            if self.flatten_at_end {
+                terminal_start=Some(result.trades.len());
+                self.settle(&mut result, bar, bar.end, bar.close, "flatten_at_end", None, None)?;
+                if let Some(path) = &mut self.prop_path {
+                    path.points.push(Point::bar(bar.end, self.cash));
+                }
             }
         }
         let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
@@ -2223,7 +2336,8 @@ impl<'a> Ledger<'a> {
             }
             return Ok(());
         }
-        let price = entry.row["entryPrice"].as_f64().ok_or_else(|| invalid("single-clock entry price missing"))?;
+        let price = entry.row["entryPrice"].as_f64().or_else(|| self.prepaid_source_fee.map(|_| bar.close))
+            .ok_or_else(|| invalid("single-clock entry price missing"))?;
         match self.risk_rejection(bar, price, &entry.row) {
             Some(rule) => {
                 if self.execution.is_some() {
@@ -2425,10 +2539,11 @@ impl<'a> Ledger<'a> {
         let lot = self.lot.as_mut().ok_or_else(|| invalid("single-clock settlement has no lot"))?;
         let quantity = quantity.unwrap_or(lot.quantity);
         if quantity <= 0.0 || quantity > lot.quantity { return Err(invalid("settlement exceeds the open lot quantity")); }
-        let immediate_protection = time == lot.entry
-            && matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
+        let immediate_protection = time == lot.entry && (self.prepaid_source_fee.is_some() && bar.start >= lot.entry
+            ||
+            matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
             && matches!(reason, "required_reference_take_profit_missing" | "invalid_reference_take_profit"
-                | "required_reference_stop_missing" | "invalid_reference_stop" | "reference_stop_crossed");
+                | "required_reference_stop_missing" | "invalid_reference_stop" | "reference_stop_crossed"));
         if time <= lot.entry && !immediate_protection {
             return Err(invalid("Historical position exit must be later than its entry."));
         }
@@ -2447,18 +2562,13 @@ impl<'a> Ledger<'a> {
         };
         let net = gross - fee;
         self.cash += net;
+        if let Some(fee) = self.prepaid_source_fee {
+            self.cash += fee;
+        }
         if net < 0.0 {
             self.last_realized_loss = Some(time);
         }
         if let Some(execution) = &mut self.execution {
-            if lot.quantity == lot.initial_quantity {
-                execution.entries.push(Entry {
-                    time: lot.entry, source: lot.order.source_time, index: lot.index, raw_price: lot.entry_raw,
-                    source_occurrence: lot.order.source_occurrence,
-                    price: lot.entry_price, quantity: lot.initial_quantity, side: lot.side,
-                    initial_stop: lot.initial_stop, regular_hours: lot.regular_hours,
-                });
-            }
             execution.exits.push(Exit {
                 time, local_day: market_day(bar), settlement_day: super::super::account::market_time_day(bar, time),
                 entry_time: lot.entry, entry_source: (lot.order.source_time, lot.order.source_occurrence), raw_price: raw, price,

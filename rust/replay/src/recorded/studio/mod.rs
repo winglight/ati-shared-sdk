@@ -5,6 +5,7 @@ mod backtest;
 pub(super) mod metrics;
 pub(super) mod prop;
 pub(super) mod simulation;
+mod source_window;
 pub(super) mod trace;
 
 use std::{
@@ -88,8 +89,20 @@ pub(super) struct SingleClockReport {
     pub(super) account_configuration: Option<Value>,
     pub(super) prop_path: Option<prop::ReplayPath>,
     pub(super) research_equity: Option<DayEquity>,
+    pub(super) source_accounting: Option<Value>,
+    pub(super) open_entries: Vec<OpenEntry>,
+    pub(super) source_scoring: Option<Value>,
     pub(super) entry_rejections: Vec<EntryRejection>,
     pub(super) session_entry_cancellations: Vec<(i64, &'static str)>,
+}
+
+pub(super) struct OpenEntry {
+    pub(super) source: i64,
+    pub(super) occurrence: usize,
+    pub(super) filled_at: i64,
+    pub(super) side: Side,
+    pub(super) price: f64,
+    pub(super) quantity: f64,
 }
 
 pub(super) struct EntryRejection {
@@ -301,8 +314,18 @@ fn trades<'a>(
         }
         Ok(Trade { fill, exit, source, row })
     }).collect::<Result<Vec<_>>>()?;
+    if let ReportReplay::SingleClock(report) = &input.replay {
+        for open in &report.open_entries {
+            let key = (open.source, open.occurrence);
+            let saved = entries.get(&key).ok_or_else(|| invalid("open position has no native fill"))?;
+            if saved.time != open.filled_at || saved.price != open.price || saved.side != open.side
+                || remaining.remove(&key) != Some(open.quantity) {
+                return Err(invalid("Studio open position does not reconcile with its entry and settlements"));
+            }
+        }
+    }
     if remaining.values().any(|quantity| *quantity != 0.0) {
-        return Err(invalid("Studio requires all entry lots to be settled"));
+        return Err(invalid("Studio report has missing terminal positions"));
     }
     Ok(trades)
 }
@@ -397,7 +420,21 @@ pub(super) fn build(
         }))});
     let data = metrics::Data::new(&input, &trades)?;
     let generated_at = || json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
-    let fields = if simulation {
+    let source_scoring = match &input.replay {
+        ReportReplay::SingleClock(report) if report.source_scoring.is_some() => Some(report),
+        _ => None,
+    };
+    let fields = if let Some(scoring) = source_scoring {
+        let mut report = source_window::build(&input, scoring, &trades, &request)?;
+        report["engineeringPerformance"] = backtest::engineering_performance(native, report_started.elapsed().as_secs_f64());
+        if !report_only { write_json(output, "execution-trace.json", &trace)?; }
+        report["generatedAt"] = generated_at();
+        if inline_backtest_analysis.is_some() {
+            return Err(invalid("source scoring requires its own inline analysis basis"));
+        }
+        write_report(output, &report, verify_readback)?;
+        report.as_object().expect("source score report object").keys().cloned().collect::<Vec<_>>()
+    } else if simulation {
         let (mut report,analysis_orders) = simulation::build(&input, sources, &trades, &data, &request, window, &trace, inline_stress.is_some())?;
         report["executionTrace"] = trace;
         report["generatedAt"] = generated_at();

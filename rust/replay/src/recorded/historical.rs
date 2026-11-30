@@ -56,6 +56,8 @@ struct Plan {
     cash_feature_calendar: Option<Vec<(i64,i64)>>,
     daily_clock_owner: Option<single_clock::daily_clock::Owner>,
     observed_bar_day_policy_hash: Option<String>,
+    source_execution_receipt: Option<single_clock::source_pine::HistoryReceipt>,
+    certified_source_calendar_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -507,10 +509,33 @@ fn native_workflow_width(plan: &Plan) -> Option<i64> {
     })
 }
 
+fn source_execution(plan: &Plan, admission: bool) -> Result<Option<single_clock::source_pine::Contract>> {
+    let execution = &plan.request["execution"];
+    if execution["sourceExecutionContract"].is_null() {
+        if plan.source_execution_receipt.is_some() || ["sourceExecutionHistoryBinding", "sourceExecutionFeeOverride",
+            "sourceScoringContract", "sourceSelectionBinding"].iter().any(|&key| !execution[key].is_null())
+        {
+            return Err(invalid("source_execution_history_without_contract"));
+        }
+        return Ok(None);
+    }
+    if plan.kind != "backtest" || single_clock_width(&plan.request).is_none() || plan.daily_clock_owner.is_some() {
+        return Err(invalid("source_execution_requires_single_instrument_backtest"));
+    }
+    single_clock::source_pine::Contract::validate(&plan.request, &plan.workflow, plan.source_execution_receipt.as_ref(),
+        plan.certified_source_calendar_hash.as_deref(),
+        plan.risk_spec.as_ref(), admission).map(Some)
+}
+
 #[cfg(unix)]
 pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)>> {
     let (plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
+    if source_execution(&plan, false)?.is_some() {
+        let symbol = plan.request["symbols"][0].as_str().expect("validated source symbol");
+        let timeframe = plan.request["timeframe"].as_str().expect("validated source timeframe");
+        return Ok(vec![(symbol.to_owned(), timeframe.to_owned())]);
+    }
     if native_workflow_width(&plan).is_some() {
         let program = single_clock::compile_for_request(&plan.workflow, &plan.request, plan.kind == "simulation")?;
         let primary = program.source();
@@ -529,6 +554,12 @@ pub fn check(mut source: impl Read) -> Result<()> {
     let (plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
+    if let Some(owner) = source_execution(&plan, true)? {
+        let start = plan.start;
+        let width = single_clock_width(&plan.request).expect("validated source timeframe");
+        let (_, _, _, workflow, terms) = prepare_single_clock(plan, width, true)?;
+        return owner.check(&workflow, start, &terms);
+    }
     if let Some(width) = native_workflow_width(&plan) {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
@@ -637,6 +668,18 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     if inline_backtest_analysis.is_some() && (!matches!(task, Task::Backtest)
         || plan.request["postRunAnalyses"]["monteCarlo"]["enabled"] != true) {
         return Err(invalid("inline backtest analysis is not enabled for the historical task"));
+    }
+    if let Some(owner) = source_execution(&plan, false)? {
+        let start = plan.start;
+        let width = single_clock_width(&plan.request).expect("validated source timeframe");
+        let (_, end, report_only, workflow, terms) = prepare_single_clock(plan, width, false)?;
+        let timeframe = terms.request["timeframe"].as_str().expect("validated source timeframe");
+        let capture = single_clock::report::Capture::new(output, &terms, start, end, report_only, trace_limit)?;
+        ready(format!("READY {timeframe}\n").as_bytes())?;
+        let bars = Bars::instrument(&mut source, width, end, terms.tick_size());
+        let input = owner.replay(workflow, bars, &terms, capture, start, plan_digest)?;
+        if source.read(&mut [0])? != 0 { return Err(invalid("RUST_STUDIO_TRAILING_INPUT")); }
+        return studio::build(input, output, task, report_only, clock, false, None, inline_backtest_analysis);
     }
     if let Some(width) = native_workflow_width(&plan) {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;

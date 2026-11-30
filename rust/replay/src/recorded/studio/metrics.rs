@@ -74,7 +74,17 @@ impl Data {
             exit_buckets.entry(rule.unwrap_or(reason).to_owned()).or_default().trade(trade);
             sessions[usize::from(!trade.fill.regular_hours)].trade(trade);
         }
-        if ending != equity {
+        if let ReportReplay::SingleClock(report) = &input.replay && let Some(accounting) = &report.source_accounting {
+            let prepaid = accounting["openEntryCommission"].as_f64().ok_or_else(||invalid("missing source prepaid fee"))?;
+            let cash = accounting["cash"].as_f64().ok_or_else(||invalid("missing source cash"))?;
+            let marked = accounting["equity"].as_f64().ok_or_else(||invalid("missing source equity"))?;
+            if (cash - (ending - prepaid)).abs() > 1e-8 || (marked - equity).abs() > 1e-8 {
+                return Err(invalid("source_execution_report_accounting_cash_mismatch"));
+            }
+            fees += prepaid;
+            ending = marked;
+        } else if ending != equity && !(matches!(&input.replay,
+            ReportReplay::SingleClock(report) if !report.open_entries.is_empty()) && !research_session) {
             return Err(invalid(
                 "settled cash does not reconcile with last data day",
             ));

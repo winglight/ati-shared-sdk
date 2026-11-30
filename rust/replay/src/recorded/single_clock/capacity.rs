@@ -46,6 +46,10 @@ impl CapacityBook {
         Self { slots: Vec::with_capacity(spec.max_concurrent_entries), spec, observed_fills: BTreeSet::new() }
     }
 
+    pub(super) fn open_entries(&self) -> Vec<OpenEntry> {
+        self.slots.iter().filter_map(|slot| slot.lot.as_ref()).map(Lot::open_entry).collect()
+    }
+
     fn observation(&self) -> Value {
         let open: Vec<_> = self.slots.iter().filter_map(|slot|slot.lot.as_ref()).map(|lot|lot.order.source_key.as_str()).collect();
         let pending: Vec<_> = self.slots.iter().filter_map(|slot|slot.pending.as_ref()).collect();
@@ -262,21 +266,27 @@ impl Ledger<'_> {
         }
         self.observe_capacity_account(book,result,bar,false,None,opened)?;
         let mut terminal_start=None;
-        if last || self.research_close == Some(bar.end) {
-            terminal_start=Some(result.trades.len());
+        if last || self.flatten_at_end && self.research_close == Some(bar.end) {
             if book.slots.iter().any(|slot|slot.exit.as_ref().and_then(|exit|exit.next_open).is_some_and(|clock|clock.exact)) {
                 return Err(invalid("exact_next_bar_open_exit_unavailable"));
             }
-            let flattening = book.slots.iter().any(|slot|slot.lot.is_some());
+            for lot in book.slots.iter().filter_map(|slot| slot.lot.as_ref()) {
+                if let Some(policy) = self.session_policy {
+                    policy.assert_complete(lot.entry,self.requested_end.unwrap_or(bar.end))?;
+                }
+            }
+            let flattening = self.flatten_at_end && book.slots.iter().any(|slot|slot.lot.is_some());
             let (cancel_at, cancel_reason) = if flattening { (bar.start, "flatten_at_end") } else { (bar.end, "end_of_window") };
             self.cancel_capacity_orders(book,result,cancel_at,cancel_reason);
-            for slot in book.slots.drain(..) {
-                self.load_slot(slot);
-                if let Some(lot) = &self.lot {
-                    if let Some(policy) = self.session_policy { policy.assert_complete(lot.entry,self.requested_end.unwrap_or(bar.end))?; }
-                    self.settle(result,bar,bar.end,bar.close,"flatten_at_end",None,None)?;
+            if self.flatten_at_end {
+                terminal_start = Some(result.trades.len());
+                for slot in book.slots.drain(..) {
+                    self.load_slot(slot);
+                    if self.lot.is_some() {
+                        self.settle(result,bar,bar.end,bar.close,"flatten_at_end",None,None)?;
+                    }
+                    self.pending_exit = None;
                 }
-                self.pending_exit = None;
             }
         }
         let equity = book.slots.iter().filter_map(|slot|slot.lot.as_ref())

@@ -6,7 +6,7 @@ use super::{
     ReportInput, ReportReplay, Sources, Trade,
     audit::Audit,
     decorate,
-    metrics::{Data, mean, round, trade_metrics},
+    metrics::{Data, annualized_growth, mean, round, trade_metrics},
     take_fields,
 };
 use crate::Result;
@@ -394,16 +394,26 @@ pub(super) fn build(
     let exit_count = trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0) as usize;
     let exit = json!({"exitEvents":exit_count,"countBasis":"native_held_position_checks"});
     let n = trades.len();
-    let closed_positions = input.facts.execution.entries.len();
-    let quantities = || input.facts.execution.entries.iter().map(|entry| entry.quantity);
-    let minimum_fill = quantities().reduce(f64::min);
-    let maximum_fill = quantities().reduce(f64::max);
+    let mut settled_quantities = BTreeMap::<_, f64>::new();
+    for trade in trades {
+        *settled_quantities.entry((trade.fill.source, trade.fill.source_occurrence)).or_default() +=
+            trade.row["quantity"].as_f64().expect("validated settlement quantity");
+    }
+    let closed_positions = settled_quantities.len();
+    let minimum_fill = settled_quantities.values().copied().reduce(f64::min);
+    let maximum_fill = settled_quantities.values().copied().reduce(f64::max);
     let has_fills = n > 0;
     let totals_match =
         |field: &str, total: f64| (trade[field].as_f64().unwrap_or(f64::NAN) - total).abs() <= 0.01;
     let closed_without_fill = audit.geometry_rejected + audit.portfolio_cancellations;
     let admission_complete = closed_without_fill == 0;
-    let legacy_checks = json!({"causalAdmissionComplete":admission_complete,"allOrdersClosed":has_fills && admission_complete,"filledQuantitiesMatch":has_fills,
+    let entry_fills = &input.facts.execution.entries;
+    let quantities_match = has_fills && entry_fills.iter().all(|fill| {
+        settled_quantities.get(&(fill.source,fill.source_occurrence)).is_none_or(|quantity|
+            (quantity - fill.quantity).abs() <= f64::max(1e-8, quantity.abs().max(fill.quantity.abs()) * 1e-9))
+    });
+    let legacy_checks = json!({"causalAdmissionComplete":admission_complete,
+        "allOrdersClosed":has_fills && admission_complete && closed_positions == entry_fills.len(),"filledQuantitiesMatch":quantities_match,
         "perTradeFeesMatch":has_fills,"perTradeNetPnlMatches":has_fills,"aggregateNetPnlMatches":totals_match("totalPnl",data.net_sum),
         "aggregateFeesMatch":totals_match("commission",data.fees)});
     let passed = legacy_checks
@@ -414,7 +424,7 @@ pub(super) fn build(
     let reconciliation = if passed { "PASS" } else { "INSUFFICIENT" };
     let causal_complete = audit.causal["status"] == "PASS";
     let causal_contradiction = audit.causal["status"] == "FAIL";
-    let empty_execution = causal_complete && !has_fills;
+    let empty_execution = causal_complete && entry_fills.is_empty() && !has_fills;
     let ledger_checks = if empty_execution {
         Value::Object(
             legacy_checks
@@ -486,16 +496,14 @@ pub(super) fn build(
         (summary, _) = conclusions(&signal, &order, &trade, summary_verdict, &risk["coverage"], false, &acceptance);
     }
     let staged:Vec<_>=STAGES.iter().map(|(stage,scope)|json!({"stageId":stage,"status":"completed","templateIds":[TEMPLATE],"scope":scope})).collect();
-    let annual = if data.ending == 0.0 {
-        Some(-1.0)
-    } else if data.ending < 0.0 {
-        None
-    } else {
-        data.annualized
+    let (annual, unavailable_reason) = match data.days.last().and_then(|row| row["equity"].as_f64()) {
+        Some(0.0) => (Some(-1.0), None),
+        Some(equity) if equity > 0.0 => annualized_growth(input.spec.initial_cash, equity, data.days.len()),
+        _ => (None, None),
     };
     let mut display = json!({"tradingDays":data.days.len(),"annualizedReturn":annual,
         "riskEnabled":input.spec.workflow["runtimeSpecs"]["riskSpec"].as_object().is_some_and(|spec|!spec.is_empty() && spec.get("enabled")!=Some(&json!(false)))});
-    if let Some(reason) = data.annualized_reason {
+    if let Some(reason) = unavailable_reason {
         display["annualizedReturnUnavailableReason"] = json!(reason);
     }
     let trade_rows: Vec<_> = trades.iter().map(|row| &row.row).collect();
@@ -533,7 +541,7 @@ pub(super) fn build(
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
         "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":minimum_fill,"maxFillQuantity":maximum_fill,
-             "closedPositions":closed_positions,"orderCount":closed_positions + closed_without_fill,
+             "closedPositions":closed_positions,"orderCount":entry_fills.len() + closed_without_fill,
              "estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled - closed_without_fill,
              "partialExitCount":n-closed_positions,"calibrated":false},
         "eventReconciliation":{"status":reconciliation,"checks":legacy_checks,"source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},

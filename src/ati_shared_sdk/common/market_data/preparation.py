@@ -422,6 +422,8 @@ def _set_study_simulation_sessions(request):
 class HistoricalMarketDataPipeline:
     async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str, *, columnar: bool = True):
         """Stream the existing prepared source, including its frozen warmup prefix."""
+        from ati_shared_sdk.common.market_data.warmup_prefix import FIELD as WARMUP_FIELD, read_prefix, request_prefixes
+
         locator = request.market_data_snapshot_locator
         manifest = decode_reference_locator(locator)
         key = f"{symbol}|{timeframe}"
@@ -441,11 +443,7 @@ class HistoricalMarketDataPipeline:
         # when that label is inside the source's half-open coverage.
         end = min(request.end_time + timedelta(microseconds=1), clock(manifest["endTime"]),
                   clock(manifest["datasetEndTimes"][key]))
-        binding = (getattr(request, "market_data_source_bindings", None) or {}).get(key) or {}
-        profile = (manifest.get("datasetProfiles") or {}).get(key) or {}
-        if (binding.get("sourceVersionId") not in (None, manifest["sourceDatasetVersions"][key])
-                or binding.get("datasetId") not in (None, profile.get("datasetId"))):
-            raise ValueError("RUST_STUDIO_SOURCE_BINDING_MISMATCH")
+        _validate_bound_source_manifest(manifest, getattr(request, "market_data_source_bindings", None))
         version, checksum = manifest["sourceDatasetVersions"][key], manifest["sourceManifestHashes"][key]
         count = sum(reference["rowCount"] for reference in manifest["references"] if reference["datasetKey"] == key)
         if count != (manifest.get("datasetRowCounts") or {}).get(key):
@@ -454,6 +452,10 @@ class HistoricalMarketDataPipeline:
         if daily_clock is not None and (symbol, timeframe) != (request.symbols[0], request.timeframe):
             daily_clock = None
         owner_ref = daily_clock.get("ownerRef") if isinstance(daily_clock, Mapping) else getattr(daily_clock, "ownerRef", None)
+        if key in request_prefixes(request, manifest=manifest):
+            prefix = manifest[WARMUP_FIELD][key]
+            if start <= clock(prefix["firstEvaluationTime"]) < end:
+                yield await read_prefix(self._cache_reader, key, prefix)
         async for batch in self._cache_reader.iter_bar_batches(
             locator, symbol=symbol, timeframe=timeframe, start=start, end=end,
             source_version=version, source_manifest=checksum, columnar=columnar and daily_clock is None,
@@ -752,6 +754,12 @@ class HistoricalMarketDataPipeline:
         warmup_bindings = request_prefixes(request)
         if daily_clock_owner_ref is not None and warmup_bindings:
             raise ValueError("daily_clock_cross_source_warmup_unsupported")
+        for key in warmup_bindings:
+            dataset = tuple(key.split("|"))
+            if dataset in unique:
+                # The explicit bounded prefix supplies the compiled warmup for this
+                # dataset. The scoring source starts at the immutable score boundary.
+                normalized_starts[dataset] = request.start_time
         key = (
             *((("legacyCatalogSourcePin", json.dumps(legacy_catalog_pin, sort_keys=True)),) if legacy_catalog_pin is not None else ()),
             *((("sourceIdentityPolicy", json.dumps(source_policy, sort_keys=True)),) if source_policy is not None else ()),

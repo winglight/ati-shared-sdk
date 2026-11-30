@@ -367,7 +367,7 @@ impl Plan {
             && execution["entryCapacitySpec"].is_null();
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
             || request["symbols"] != json!([symbol]) || !valid_frames
-            || !cash_session && execution["flattenAtEnd"] != true
+            || !execution["flattenAtEnd"].is_null() && !execution["flattenAtEnd"].is_boolean()
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw"
                 || stock && matches!(request["marketDataAdjustmentView"].as_str(), Some("qfq_split" | "hfq_split")))
@@ -387,6 +387,8 @@ impl Plan {
                 "strategyEntryPriceBounds" | "strategyEntryGeometry" | "strategyNextOpenSchedule" |
                 "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
                 | "researchSessionWindows" | "researchBarCoveragePolicy" | "researchQuantity" | "dailyExecutionClock" | "researchObservedBarPolicy"
+                | "sourceExecutionContract" | "sourceExecutionHistoryBinding" | "sourceExecutionFeeOverride" | "sourceScoringContract"
+                | "sourceScoreCalendar" | "sourceSelectionBinding"
             ) && !execution[key].is_null()))
             || execution["allowPyramiding"] == true
         {
@@ -510,6 +512,9 @@ pub(in crate::recorded) struct Capture<'a> {
     account: Option<AccountReceipt>,
     prop_path: Option<prop::ReplayPath>,
     research_equity: Option<research_session::Book<'a>>,
+    pub(super) source_accounting: Option<Value>,
+    pub(super) open_entries: Vec<super::super::studio::OpenEntry>,
+    pub(super) source_scoring: Option<Value>,
 }
 
 impl<'a> Capture<'a> {
@@ -536,7 +541,8 @@ impl<'a> Capture<'a> {
             plan, start, end, stride, display, stream, chart_entry_close: None,
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
             trace: Trace { limit: trace_limit, ..Trace::default() }, account: None, prop_path: None,
-            research_equity: plan.research_session.as_ref().map(research_session::Book::new),
+            research_equity: plan.research_session.as_ref().map(research_session::Book::new), source_accounting:None,
+            open_entries:Vec::new(), source_scoring:None,
         })
     }
 
@@ -654,6 +660,9 @@ impl<'a> Capture<'a> {
                 account_configuration: self.plan.account_configuration.clone(),
                 prop_path: self.prop_path,
                 research_equity,
+                source_accounting: self.source_accounting,
+                open_entries: self.open_entries,
+                source_scoring: self.source_scoring,
                 entry_rejections: self.entry_rejections,
                 session_entry_cancellations: self.session_entry_cancellations,
             }),

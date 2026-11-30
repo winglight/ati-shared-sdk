@@ -82,6 +82,20 @@ def _observed_bar_day_binding(request, start, end):
     return manifest["observedBarDayPolicyHash"]
 
 
+def _certified_source_calendar_hash(request):
+    execution = request.get("execution") or {}
+    calendar = execution.get("sourceScoreCalendar")
+    if not isinstance(calendar, Mapping) or calendar.get("schemaVersion") != "source-score-calendar.v1":
+        return None
+    from .source_score_calendar import SourceScoreCalendar
+    from .source_scoring import SourceScoringContract
+
+    score = SourceScoringContract.model_validate(execution.get("sourceScoringContract"))
+    source = SourceScoreCalendar(score, calendar, expected_calendar_hash=score.sourceCalendarHash,
+                                 history_binding=execution.get("sourceExecutionHistoryBinding"))
+    return source.hash
+
+
 def _stress_timestamp(event):
     raw = event.get("eventTime")
     if isinstance(raw, str):
@@ -472,6 +486,7 @@ def _encode_plan(
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
     daily_clock=None,
+    source_history_receipt: Mapping[str, Any] | None = None,
 ) -> bytes:
     payload = {
         "schemaVersion": HISTORICAL_PLAN_VERSION,
@@ -493,6 +508,10 @@ def _encode_plan(
                                       for key in ("dailyClockOwnerRef", "sourceVersionId", "ownerHash")}
     if observed_binding := _observed_bar_day_binding(request, start, end):
         payload["observedBarDayPolicyHash"] = observed_binding
+    if source_history_receipt is not None:
+        payload["sourceExecutionReceipt"] = source_history_receipt
+    if calendar_hash := _certified_source_calendar_hash(request):
+        payload["certifiedSourceCalendarHash"] = calendar_hash
     if inline_stress is not None:
         payload["inlineStress"] = inline_stress
     if inline_backtest_analysis is not None:
@@ -592,12 +611,13 @@ async def check_historical_studio(
     request: Mapping[str, Any], start: datetime, end: datetime, execution_start: datetime | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
+    source_history_receipt: Mapping[str, Any] | None = None,
 ) -> None:
     """Check task compatibility before queueing or preparing raw bars."""
     plan = _encode_plan(kind=kind, run_id="admission", workflow=workflow, request=request,
                         start=start, end=end, execution_start=execution_start,
                         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
-                        daily_clock=_owned_daily_clock(request,start,end))
+                        daily_clock=_owned_daily_clock(request,start,end), source_history_receipt=source_history_receipt)
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -636,6 +656,7 @@ async def run_historical_studio(
     on_backtest_analysis: Callable[[dict[str, Any]], None] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
+    source_history_receipt: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
     report_decoder: Callable[[bytes], _Report] | None = None,
 ) -> dict[str, Any] | _Report:
@@ -654,7 +675,8 @@ async def run_historical_studio(
         start=start, end=end, request_identity=request_identity, report_only=report_only,
         chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
         inline_backtest_analysis=inline_backtest_analysis,
-        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration, daily_clock=daily_clock,
+        effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
+        daily_clock=daily_clock, source_history_receipt=source_history_receipt,
     )
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio", str(output),

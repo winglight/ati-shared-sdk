@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END, HORIZONS, PREPARED_SOURCE, sample_indices};
+use super::super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, EXPLICIT_END, HORIZONS, PREPARED_SOURCE, Side, sample_indices};
 use super::utc_z;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -104,6 +104,13 @@ struct ChartBar {
     daily_evidence: Option<Box<super::super::single_clock::daily_clock::Evidence>>,
 }
 
+fn entry_marker(time: i64, side: Side, price: f64) -> Value {
+    let buy = side == Side::Long;
+    json!({"time":utc_clock(time),"position":if buy {"belowBar"} else {"aboveBar"},
+        "color":if buy {"#16a34a"} else {"#dc2626"},"shape":if buy {"arrowUp"} else {"arrowDown"},
+        "text":format!("{} entry",side.position()),"price":price})
+}
+
 pub(super) fn build(
     input: &ReportInput,
     trades: &[Trade<'_>],
@@ -146,6 +153,9 @@ pub(super) fn build(
         "totalPnl":total_pnl,"commissionToPnlRatio":if total_pnl.abs()>1e-9 {data.fees/total_pnl.abs()} else {0.0},
         "maxDrawdown":native.max_drawdown,"maxDrawdownPct":native.max_drawdown_pct,"commission":data.fees,
         "commissionModel":request["execution"]["commissionModel"],"feeProfileId":request["execution"]["feeProfileId"],"slippage":input.spec.slippage_ticks});
+    if let ReportReplay::SingleClock(report) = &input.replay && let Some(accounting) = &report.source_accounting {
+        execution["sourceExecutionAccounting"] = accounting.clone();
+    }
     let mut unavailable = serde_json::Map::new();
     if let Some(reason) = data.annualized_reason {
         unavailable.insert("annualizedReturn".into(), json!(reason));
@@ -202,13 +212,17 @@ pub(super) fn build(
     for trade in trades {
         let buy = trade.fill.side.action() == "BUY";
         if marked_entries.insert((trade.fill.source,trade.fill.source_occurrence)) {
-            markers.push(json!({"time":utc_clock(trade.fill.time),"position":if buy{"belowBar"}else{"aboveBar"},"color":if buy{"#16a34a"}else{"#dc2626"},
-                "shape":if buy{"arrowUp"}else{"arrowDown"},"text":format!("{} entry",trade.fill.side.position()),"price":trade.fill.price}));
+            markers.push(entry_marker(trade.fill.time, trade.fill.side, trade.fill.price));
         }
         markers.push(json!({"time":utc_clock(trade.exit.time),"position":if buy{"aboveBar"}else{"belowBar"},"color":"#2563eb",
             "shape":if buy{"arrowDown"}else{"arrowUp"},"text":format!("exit {:.2}",trade.exit.net),"price":trade.exit.price,"tradeId":trade.row["tradeId"]}));
     }
     if let ReportReplay::SingleClock(report) = &input.replay {
+        for entry in &report.open_entries {
+            if marked_entries.insert((entry.source, entry.occurrence)) {
+                markers.push(entry_marker(entry.filled_at, entry.side, entry.price));
+            }
+        }
         let mut rejection_counts = BTreeMap::new();
         for rejection in &report.entry_rejections {
             let text = format!("Entry blocked: {}", rejection.reason);
@@ -228,6 +242,9 @@ pub(super) fn build(
         if !rejection_counts.is_empty() || !report.session_entry_cancellations.is_empty() {
             markers.sort_by_cached_key(|marker| marker["time"].as_str().unwrap_or_default().to_owned());
             execution["entryRejections"] = json!(rejection_counts);
+        }
+        if !report.open_entries.is_empty() {
+            markers.sort_by_cached_key(|marker| marker["time"].as_str().unwrap_or_default().to_owned());
         }
     }
     if !request["execution"]["entryCapacitySpec"].is_null() {
