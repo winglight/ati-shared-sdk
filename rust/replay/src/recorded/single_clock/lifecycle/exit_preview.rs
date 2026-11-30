@@ -2,7 +2,7 @@
 //! The execution ledger reconciles actual fills separately from this diagnostic path.
 
 use super::{Bar, ConditionalExit, EntryOrder, ExitDecision, HardStop, Ledger, Lot, Result, Side,
-    SourceSignal, invalid, json, quantize, utc_clock, Value};
+    ReverseRule, SourceSignal, invalid, json, quantize, utc_clock, Value};
 
 struct Position {
     lot: Lot,
@@ -50,7 +50,7 @@ impl ExitPreview {
             let lot = Lot { entry:bar.start,entry_raw:price,entry_price:price,quantity,initial_quantity:quantity,side,
                 initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,
                 trailing_updated_stop:false,triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
-                regular_hours:false };
+                regular_hours:false,model_exit:None };
             let mut position = Position {lot, high:bar.high, low:bar.low};
             if position.evaluate(ledger, bar, sources, &mut self.events)?.is_none() {
                 self.position = Some(position);
@@ -69,7 +69,6 @@ impl Position {
         let tick = ledger.terms.tick_size;
         let side = lot.side;
         let direction = side.direction();
-        let movement = (bar.close - lot.entry_price) * direction;
         lot.bars += 1;
         self.high = self.high.max(bar.high);
         self.low = self.low.min(bar.low);
@@ -83,11 +82,7 @@ impl Position {
             Some(raw)
         });
         let hard_stop = raw_stop.map(|stop| quantize(stop, tick, side == Side::Short));
-        let mut explanation = json!({"currentPrice":bar.close,"entryPrice":lot.entry_price,
-            "currentRR":lot.initial_risk.filter(|risk| *risk>0.0).map_or(0.0,|risk|movement/risk),
-            "initialRiskPoints":lot.initial_risk,"unrealizedPnLPoints":movement,"holdingBars":lot.bars,
-            "holdingSeconds":bar.end-lot.entry,"highWatermark":self.high,"lowWatermark":self.low,
-            "mfePoints":lot.mfe,"maePoints":lot.mae,"previousStopPrice":lot.stop,"previousTakeProfitPrice":lot.target});
+        let mut explanation = position_facts(lot, bar, self.high, self.low);
         let terminal = ledger.exit.terminal(lot, bar, atr, hard_stop, signals, None, tick);
         let mut chosen_signal = None;
         let (action, reason, rule, priority, layer, target) = if let Some(ExitDecision { reason, rule, priority, signal_index, partial, .. }) = terminal {
@@ -99,13 +94,7 @@ impl Position {
                 "reverse_signal" => {
                     let signal = &signals[signal_index.expect("reverse signal owner")];
                     let ownership = ledger.exit.reverse_rule.as_ref().expect("compiled reverse rule");
-                    explanation["positionSide"] = json!(side.position().to_ascii_lowercase());
-                    explanation["signalSide"] = json!(if side == Side::Long {"short"} else {"long"});
-                    explanation["signalAction"] = json!(if side == Side::Long {"SELL"} else {"BUY"});
-                    explanation["signalRouteKey"] = signal.row["routeKey"].clone();
-                    explanation["ownerRouteKey"] = Value::Null;
-                    explanation["ownershipScope"] = json!(if ownership.owner_only {"entry_route_only"} else {"any_route"});
-                    explanation["policy"] = json!(if ownership.reduce_only {"reduce_only"} else {"close_only"});
+                    reversal_facts(&mut explanation, side, ownership);
                     chosen_signal = Some(&signal.row);
                     "state"
                 }
@@ -161,4 +150,49 @@ fn add_stop_facts(explanation: &mut Value, raw: Option<f64>, stop: Option<f64>, 
     explanation["rawStopThresholdPrice"] = json!(raw);
     explanation["stopThresholdPrice"] = json!(stop);
     explanation["priceIncrement"] = json!(tick);
+}
+
+#[derive(Default)]
+pub(super) struct AppliedExit {
+    bounds: Option<(f64, f64)>,
+    pub(super) decision: Option<Value>,
+}
+
+impl AppliedExit {
+    pub(super) fn observe(&mut self, bar: Bar) {
+        self.bounds = Some(self.bounds.map_or((bar.high, bar.low),
+            |(high, low)| (high.max(bar.high), low.min(bar.low))));
+    }
+
+    pub(super) fn reverse_decision(&self, lot: &Lot, bar: Bar, rule: &ReverseRule) -> Value {
+        let (high, low) = self.bounds.unwrap_or((bar.high, bar.low));
+        let mut explanation = position_facts(lot, bar, high, low);
+        let direction = lot.side.direction();
+        explanation["mfePoints"] = json!(((if lot.side == Side::Long {high} else {low}) - lot.entry_price).mul_add(direction, 0.0).max(0.0));
+        explanation["maePoints"] = json!(((if lot.side == Side::Long {low} else {high}) - lot.entry_price).mul_add(-direction, 0.0).max(0.0));
+        reversal_facts(&mut explanation, lot.side, rule);
+        json!({"eeId":null,"action":{"type":"EXIT_POSITION","reason":"reverse_signal",
+            "targetPrice":bar.close,"orderType":null,"quantity":lot.quantity,"closePercent":null},
+            "source":{"layer":"state","ruleId":rule.id,"priority":75},"explanation":explanation,
+            "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}})
+    }
+}
+
+fn position_facts(lot: &Lot, bar: Bar, high: f64, low: f64) -> Value {
+    let movement = (bar.close - lot.entry_price) * lot.side.direction();
+    json!({"currentPrice":bar.close,"entryPrice":lot.entry_price,
+        "currentRR":lot.initial_risk.filter(|risk| *risk>0.0).map_or(0.0,|risk|movement/risk),
+        "initialRiskPoints":lot.initial_risk,"unrealizedPnLPoints":movement,"holdingBars":lot.bars,
+        "holdingSeconds":bar.end-lot.entry,"highWatermark":high,"lowWatermark":low,
+        "mfePoints":lot.mfe,"maePoints":lot.mae,"previousStopPrice":lot.stop,"previousTakeProfitPrice":lot.target})
+}
+
+fn reversal_facts(explanation: &mut Value, side: Side, rule: &ReverseRule) {
+    explanation["positionSide"] = json!(side.position().to_ascii_lowercase());
+    explanation["signalSide"] = json!(if side == Side::Long {"short"} else {"long"});
+    explanation["signalAction"] = json!(if side == Side::Long {"SELL"} else {"BUY"});
+    explanation["signalRouteKey"] = Value::Null;
+    explanation["ownerRouteKey"] = Value::Null;
+    explanation["ownershipScope"] = json!(if rule.owner_only {"entry_route_only"} else {"any_route"});
+    explanation["policy"] = json!(if rule.reduce_only {"reduce_only"} else {"close_only"});
 }

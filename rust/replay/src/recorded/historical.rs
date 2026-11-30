@@ -718,15 +718,18 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
+    let report_request = local_ml_replay.then(|| plan.request.clone());
     let overlay = if local_ml_replay {
-        if plan.kind != "simulation" || plan.daily_clock_owner.is_some() || !plan.request["mlDecisionOverlay"].is_null() {
+        if plan.kind != "simulation" || plan.daily_clock_owner.is_some() {
             return Err(invalid("ml_local_replay_configuration_invalid"));
         }
         let score = plan.request["mlSignalScoreOverlay"].take();
         let target = plan.request["mlTargetPositionOverlay"].take();
-        match (score, target) {
-            (Value::Null, Value::Object(target)) => Some(Value::Object(target)),
-            (Value::Object(score), Value::Null) => Some(Value::Object(score)),
+        let candidate = plan.request["mlDecisionOverlay"].take();
+        match (score, target, candidate) {
+            (Value::Null, Value::Object(target), Value::Null) => Some(Value::Object(target)),
+            (Value::Object(score), Value::Null, Value::Null) => Some(Value::Object(score)),
+            (Value::Null, Value::Null, Value::Object(candidate)) => Some(Value::Object(candidate)),
             _ => return Err(invalid("ml_local_replay_overlay_required")),
         }
     } else { None };
@@ -776,16 +779,20 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
             if source.read(&mut [0])? != 0 {
                 return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
             }
+            if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
+                let projection = program.candidate_projection(&rows, start, ledger, overlay)?;
+                return studio::write_json(output, "candidate-projection.json", &projection);
+            }
             let split = rows.partition_point(|bar| bar.start < start);
             let mut projection = super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?;
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
                 return Err(invalid("ml_projected_signals_invalid"));
             };
             let mut signals = super::ml_projection::ProjectedSignals::new(signals)?;
-            let input = program.replay_report(&workflow, rows.into_iter().map(|bar| Ok(bar.into())), ledger, capture,
+            let mut input = program.replay_report(&workflow, rows.iter().copied().map(|bar| Ok(bar.into())), ledger, capture,
                 &plan, start, plan_digest, Some(&mut signals))?;
             let (signal_events, risk_events, exit_events) = signals.finish()?;
-            let super::ReportReplay::SingleClock(facts) = input.replay else {
+            let super::ReportReplay::SingleClock(facts) = &input.replay else {
                 return Err(invalid("ml_local_replay_report_missing"));
             };
             let orders = super::ml_projection::estimate_orders(
@@ -800,7 +807,12 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
                 "projection":projection["metrics"],"signalEvents":signal_events,"riskEvents":risk_events,"orders":orders,
                 "exitEvents":exit_events,"diagnostics":diagnostics,"executionTrace":facts.trace,"tradeList":facts.trades,
             }))?;
-            return receipt.flush().map_err(Into::into);
+            receipt.flush()?;
+            input.spec.request = report_request;
+            input.spec.model_report = Some(studio::ModelReport { diagnostics, orders, bars:rows, risk_events, signal_events });
+            input.spec.simulation_order_reference = simulation_order_reference;
+            input.spec.simulation_execution_calibration = simulation_execution_calibration;
+            return studio::build(input, output, task, true, clock, true, inline_stress, None);
         }
         if program.requires_context() {
             let contexts = program.context_sources();
@@ -888,7 +900,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_ml_repla
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, simulation_order_reference, simulation_execution_calibration,
-            record_account: matches!(task, Task::Simulation),
+            model_report: None, record_account: matches!(task, Task::Simulation),
             trace_limit,
             manifest_digest: plan_digest, workflow: plan.workflow,
         },

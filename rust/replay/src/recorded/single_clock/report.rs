@@ -666,6 +666,7 @@ impl<'a> Capture<'a> {
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),
                 simulation_order_reference: None,
                 simulation_execution_calibration: None,
+                model_report: None,
                 record_account: false, trace_limit, manifest_digest, workflow,
             },
             facts: ReportFacts { schema: "ati-local-single-clock-studio.v1", execution, account: self.account },

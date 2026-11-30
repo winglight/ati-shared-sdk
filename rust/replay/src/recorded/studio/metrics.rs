@@ -71,7 +71,8 @@ impl Data {
             if let Some(rule) = rule {
                 *trigger_counts.entry(rule.to_owned()).or_insert(0) += 1;
             }
-            exit_buckets.entry(rule.unwrap_or(reason).to_owned()).or_default().trade(trade);
+            let method = if input.spec.model_report.is_some() { reason } else { rule.unwrap_or(reason) };
+            exit_buckets.entry(method.to_owned()).or_default().trade(trade);
             sessions[usize::from(!trade.fill.regular_hours)].trade(trade);
         }
         if let ReportReplay::SingleClock(report) = &input.replay && let Some(accounting) = &report.source_accounting {

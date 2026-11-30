@@ -1006,6 +1006,7 @@ struct Lot {
     order: EntryOrder,
     index: usize,
     regular_hours: bool,
+    model_exit: Option<exit_preview::AppliedExit>,
 }
 
 struct PendingExit { id: Option<String>, reason: &'static str, rule: Option<String>, next_open: Option<NextOpen>, quantity: f64, source_index: usize }
@@ -1865,6 +1866,7 @@ impl<'a> Ledger<'a> {
             mae: 0.0, mfe: 0.0, bars: 0, order,
             index: self.scored_bars + usize::from(at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
+            model_exit: self.projected_model.then(exit_preview::AppliedExit::default),
         });
         if let Some(execution) = &mut self.execution {
             execution.entries.push(self.lot.as_ref().expect("applied entry owns a lot").fill_receipt());
@@ -2153,6 +2155,11 @@ impl<'a> Ledger<'a> {
             sources.push(source);
         }
         self.close_sources(bar, label, daily, open, sources, last)
+    }
+
+    pub(super) fn observe_candidate_atr(&mut self, bar: Bar) -> Option<f64> {
+        if let Some(atr) = &mut self.atr { atr.step(bar); }
+        self.current_atr()
     }
 
     pub(super) fn current_atr(&self) -> Option<f64> {
@@ -2570,6 +2577,9 @@ impl<'a> Ledger<'a> {
                 }
             } else {
                 lot.bars += 1;
+                if let Some(model) = &mut lot.model_exit {
+                    model.observe(bar);
+                }
                 lot.watermark = if lot.side == Side::Long { lot.watermark.max(bar.high) } else { lot.watermark.min(bar.low) };
                 let atr = self.atr.as_ref().and_then(|atr| atr.value);
                 let risk = self.exit.stop.as_ref().and_then(|(_, stop)| stop.distance(lot.entry_price, atr));
@@ -2599,6 +2609,11 @@ impl<'a> Ledger<'a> {
                     };
                     if self.pending_exit.is_none() && quantity > 0.0 {
                         let selected = decision.signal_index.map(|index| &sources[index]);
+                        if decision.reason == "reverse_signal" && let Some(model) = &lot.model_exit {
+                            let rule = self.exit.reverse_rule.as_ref().expect("reversal uses a compiled rule");
+                            let receipt = model.reverse_decision(lot, bar, rule);
+                            lot.model_exit.as_mut().expect("observed model exit context").decision = Some(receipt);
+                        }
                         let mut next_open = selected.and_then(|signal|signal.next_open);
                         let mut exit_id = None;
                         if !at_close && (self.next_open_schedule.is_some() || self.same_open_reentry && self.run_id.is_some() || daily.is_some()) {
@@ -2758,6 +2773,13 @@ impl<'a> Ledger<'a> {
             } * quantity / lot.initial_quantity;
             trade["entryCommission"] = json!(super::super::studio::metrics::round(entry_fee, 6));
             trade["exitCommission"] = json!(super::super::studio::metrics::round(fee - entry_fee, 6));
+            if let Some(decision) = lot.model_exit.as_mut().and_then(|model| model.decision.take()) {
+                if reason == "reverse_signal" {
+                    trade["exitEngineDecision"] = decision;
+                } else if reason == "strategy_spec_target_position_transition" {
+                    trade["supersededPendingExit"] = json!(true);
+                }
+            }
         }
         self.closed_trades += 1;
         output.trades.push(trade);

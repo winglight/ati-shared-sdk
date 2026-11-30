@@ -11,8 +11,8 @@ use super::{
     take_fields,
 };
 use crate::Result;
-use crate::simulation_stress::{Config as StressConfig, Input as StressInput};
-use chrono::{SecondsFormat, Utc};
+use crate::simulation_stress::{Config as StressConfig, Input as StressInput, RiskEvent};
+use chrono::{DateTime, SecondsFormat, Utc};
 
 const TEMPLATE: &str = "deployment_readiness";
 const OBJECTIVE: &str = "balanced_activity";
@@ -188,6 +188,40 @@ pub(super) fn inline_stress(config: StressConfig, report: &Value, orders: &[Valu
         seed:config.seed,iteration_count:config.iteration_count,methods:config.methods,constraints:config.constraints,stress:config.stress,
         orders:rows,risks:Vec::new(),signal_days:Vec::new(),diagnostics:report["signalDiagnostics"].clone(),
         report_context:None}.evaluate_inline(report)
+}
+
+pub(super) fn model_inline_stress(config: StressConfig, report: &Value, model: &super::ModelReport) -> Result<(Value, Vec<Value>)> {
+    let orders = model.orders["events"].as_array().ok_or_else(|| crate::invalid("model stress requires estimated orders"))?;
+    let commission = report["tradeDiagnostics"]["baseline"]["commission"].as_f64().unwrap_or_default()
+        / orders.len().max(1) as f64;
+    let rows = orders.iter().take(5_000).enumerate().map(|(index, event)| {
+        let payload = decorate(event, json!({"commission":commission}));
+        model_stress_row("order", index, event, payload)
+    }).collect::<Vec<_>>();
+    let risks = model.risk_events.iter().take(5_000).enumerate().map(|(index, risk)| RiskEvent {
+        row:model_stress_row("risk", index, risk, risk.clone()),
+        new_york_date: model_stress_clock(risk).map(|time|time.with_timezone(&chrono_tz::America::New_York).date_naive().to_string()),
+    }).collect();
+    let signal_days = model.signal_events.iter().take(5_000).filter_map(model_stress_clock)
+        .map(|time|time.date_naive().to_string()).collect();
+    let source = json!({"type":"studio_simulation","runId":report["runId"],"workflowId":report["workflow"]["workflowId"],
+        "workflowVersion":report["workflow"]["workflowVersion"]});
+    let output = StressInput {analysis_id:config.analysis_id,source,
+        generated_at:Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),
+        seed:config.seed,iteration_count:config.iteration_count,methods:config.methods,constraints:config.constraints,
+        stress:config.stress,orders:rows,risks,signal_days,diagnostics:report["signalDiagnostics"].clone(),report_context:None}
+        .evaluate_inline(report)?;
+    Ok((output, orders.clone()))
+}
+
+fn model_stress_row(prefix: &str, index: usize, event: &Value, payload: Value) -> Value {
+    let ordinal = index + 1;
+    json!({"id":format!("runtime_{prefix}_{ordinal}"),"eventTime":event["timestamp"],
+        "symbol":event["symbol"],"side":event["side"],"payload":payload})
+}
+
+fn model_stress_clock(row: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok().map(|time|time.with_timezone(&Utc))
 }
 
 pub(in crate::recorded) fn accept(
@@ -504,18 +538,15 @@ pub(super) fn build(
         ReportReplay::MarketMomentum { .. } => 0,
         ReportReplay::SingleClock(report) => report.signals.exits,
     };
-    let mut signal = signals(sources, days, non_entry);
+    let model = input.spec.model_report.as_ref().map(|model| &model.diagnostics);
+    let mut signal = model.map_or_else(|| signals(sources, days, non_entry), |diagnostics| diagnostics["signalMetrics"].clone());
     let objective = request["optimizationObjective"].as_str().unwrap_or(OBJECTIVE);
     let description = objective_description(objective);
     let target = set_signal_target(&mut signal, request, days);
-    let risk = risk(&audit);
+    let risk = model.map_or_else(|| risk(&audit), |diagnostics| without_keys(&diagnostics["riskDiagnostics"], &["status"]));
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
-    let mut order = orders(
-        audit.checked,
-        audit.not_filled,
-        days,
-        audit.preview_totals,
-    );
+    let mut order = model.map_or_else(|| orders(audit.checked, audit.not_filled, days, audit.preview_totals),
+        |diagnostics| without_keys(&diagnostics["orderDiagnostics"], &["status", "model"]));
     let mut order_gap = None;
     let mut order_gap_ratio = None;
     set_order_reference(&mut order, input.spec.simulation_order_reference.as_ref());
@@ -525,9 +556,14 @@ pub(super) fn build(
         order_gap = Some(gap);
         order_gap_ratio = Some(round(gap / reference.value, 4));
     }
-    let trade = trade_metrics(input, trades, data, days);
-    let exit_count = trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0) as usize;
-    let exit = json!({"exitEvents":exit_count,"countBasis":"native_held_position_checks"});
+    let mut trade = trade_metrics(input, trades, data, days);
+    if model.is_some() {
+        trade.as_object_mut().expect("trade metrics object").remove("drawdownBasis");
+        trade["maxDrawdownPct"] = json!(round(data.closed_drawdown / input.spec.initial_cash, 6));
+    }
+    let exit = model.map_or_else(|| json!({"exitEvents":trace["counts"]["EE_DECISION"].as_u64().unwrap_or(0),
+        "countBasis":"native_held_position_checks"}), |diagnostics| without_keys(&diagnostics["exitDiagnostics"], &["status"]));
+    let exit_count = exit["exitEvents"].as_u64().expect("exit diagnostics count") as usize;
     let n = trades.len();
     let mut settled_quantities = BTreeMap::<_, f64>::new();
     for trade in trades {
@@ -714,6 +750,11 @@ pub(super) fn build(
         "accountRuleLedger":audit.account,"request":report_request,
         "tradeList":trade_rows,"acceptance":acceptance,"execution":execution,"activityDiagnostics":activity,
         "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo,"propFirmOptimization":prop_optimization});
+    if model.is_some() {
+        let estimates = order["simulatedOrderEvents"].as_u64().unwrap_or(0);
+        report["fillDiagnostics"]["estimatedOrderCount"] = json!(estimates);
+        report["fillDiagnostics"]["unfilledCandidateCount"] = json!(estimates.saturating_sub(entry_fills.len() as u64));
+    }
     if data.research_session {
         report["sessionEquityContract"] = data.day_contract.clone();
         report["curves"] = json!({"sessionEquity":data.days});
@@ -723,4 +764,12 @@ pub(super) fn build(
         report["dataDayEquityContract"] = data.day_contract.clone();
     }
     Ok((report,audit.orders))
+}
+
+fn without_keys(value: &Value, keys: &[&str]) -> Value {
+    let mut filtered = value.as_object().expect("model diagnostics object").clone();
+    for key in keys {
+        filtered.remove(*key);
+    }
+    Value::Object(filtered)
 }

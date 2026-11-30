@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 
 use crate::{Result, invalid};
 
-use super::{confidence_filter, hash, parse_clock, probability};
+use super::{canonical_json, confidence_filter, hash, identified_occurrence, parse_clock, probability};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Packet {
+pub(in crate::recorded) struct Packet {
     overlay: Overlay,
     input_signals: Vec<Observation>,
     primary_symbol: String,
@@ -78,8 +78,46 @@ fn veto(signal: &mut Value, action: &str, reason: &str) {
     signal["reason"] = json!(reason);
 }
 
+pub(in crate::recorded) struct ReplayInput {
+    packet: Packet,
+    occurrences: BTreeMap<String, usize>,
+}
+
+impl ReplayInput {
+    pub(in crate::recorded) fn new(overlay: Value, symbol: &str) -> Result<Self> {
+        let packet = Packet {
+            overlay:serde_json::from_value(overlay)?, input_signals:Vec::new(), primary_symbol:symbol.to_owned(),
+        };
+        Ok(Self { packet, occurrences:BTreeMap::new() })
+    }
+
+    pub(in crate::recorded) fn observe(
+        &mut self, mut signal: Value, bar: super::super::Bar, atr: Option<f64>,
+    ) -> Result<()> {
+        use super::super::account::utc_clock;
+
+        signal["experimentId"] = json!("baseline");
+        signal["timestamp"] = json!(utc_clock(bar.start));
+        let canonical = canonical_json(&signal)?;
+        let occurrence = self.occurrences.entry(canonical.clone()).or_insert(0);
+        signal["sourceSignalKey"] = json!(identified_occurrence(&canonical, *occurrence));
+        *occurrence += 1;
+        if signal["atr"].is_null() && let Some(atr) = atr {
+            signal["atr"] = json!(atr);
+        }
+        let is_entry = matches!(signal["action"].as_str(), Some("BUY" | "SELL" | "LONG" | "SHORT"));
+        self.packet.input_signals.push(Observation { signal,
+            event_time:is_entry.then(||utc_clock(bar.start)),decision_time:is_entry.then(||utc_clock(bar.end)) });
+        Ok(())
+    }
+
+    pub(in crate::recorded) fn finish(self) -> Result<Value> {
+        self.packet.project()
+    }
+}
+
 impl Packet {
-    pub(super) fn project(self) -> Result<Value> {
+    pub(in crate::recorded) fn project(self) -> Result<Value> {
         let Overlay {
             schema_version, source_run_id, source_run_hash, model_strategy_id, stage_attempt_id,
             candidate_models_hash, decision_policy_hash, dataset_hash, coverage_complete,

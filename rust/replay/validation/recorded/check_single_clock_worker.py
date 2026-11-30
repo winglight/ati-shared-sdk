@@ -24,6 +24,13 @@ from freeze_single_clock_task import packet_for, read_bars
 import validate_local_rust_studio as studio
 
 
+def normalize_model_order(order):
+    if estimate := order.get("assetSimulation"):
+        for key in ("simRunId", "execPlanId"):
+            assert estimate.pop(key) == order["orderLifecycle"].pop(key)
+        estimate["diagnostics"].pop("evaluated_at")
+
+
 class PreparedData(studio.HistoricalMarketDataPipeline):
     def __init__(self, redis, *, columnar):
         super().__init__(query_client=None, cache_reader=studio.StudioMarketDataReferenceReader(studio.RedisManager(redis)))
@@ -282,12 +289,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
                 if getattr(args, "verify_ml_execution", False):
                     stable = [studio.json_value(event) for event in events]
                     for event in stable:
-                        if simulation := event.get("assetSimulation"):
-                            for key in ("simRunId", "execPlanId"):
-                                assert simulation[key] == event["orderLifecycle"][key]
-                                simulation.pop(key)
-                                event["orderLifecycle"].pop(key)
-                            simulation["diagnostics"].pop("evaluated_at")
+                        normalize_model_order(event)
                     (args.output / "ml-order-stage.python.json").write_text(json.dumps({
                         "events":stable, "metrics":self._order_metrics(events, request),
                     }, allow_nan=False))
@@ -355,6 +357,15 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         (args.output / "ml-projection.rust.json").write_bytes(native)
         print(json.dumps({"completeMlProjection":True,"sourceDecisions":expected["metrics"]["matchedHoldoutDecisions"],
                           "signals":len(expected["signals"]),"schemaVersion":expected["metrics"]["schemaVersion"]}), flush=True)
+        if request.ml_decision_overlay is not None:
+            native_candidate = args.output / "native-ml-candidates"
+            await run_native_ml(args, run_id, service.workflow, request, market, native_candidate, None)
+            derived = json.loads((native_candidate / "candidate-projection.json").read_bytes())
+            if difference := first_diff(expected, derived):
+                raise ValueError(f"ML candidate source workflow replay differs at {difference}")
+            print(json.dumps({"completeNativeCandidateWorkflowProjection":True,"signals":len(expected["signals"]),
+                              "schemaVersion":expected["metrics"]["schemaVersion"]}), flush=True)
+
     if artifact := getattr(journal, "artifact", None):
         (args.output / f"{kind}-{implementation}-artifact.json").write_text(json.dumps(artifact, allow_nan=False))
     destination = args.output / f"{kind}-{implementation}.json"
@@ -365,17 +376,17 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     report = json.loads(destination.read_text()) if readback else None
     if getattr(args, "verify_ml_execution", False):
         calibration = await simulation._native_execution_calibration(run_id, request)
-        await capture_native_ml_execution(args, run_id, service.workflow, request, market, calibration)
+        await capture_native_ml_execution(args, run_id, service.workflow, request, market, calibration,
+                                          simulation._native_inline_stress_plan(run_id, request))
     return report, perf_counter() - start
 
 
-async def capture_native_ml_execution(args, run_id, workflow, request, market, calibration):
+async def run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress=None):
     from ati_shared_sdk.common.market_data.history_execution import execution_start
     from ati_shared_sdk.common.rust_historical import _encode_plan, _write_series
     from ati_shared_sdk.common.historical_runtime.account_evidence import account_rule_configuration, account_evidence_enabled
     from strategy_studio_service.simulation_run_evidence import expected_request_identity
 
-    output = args.output / "native-ml-execution"
     payload = request.model_dump(mode="json", by_alias=True)
     pre_fold = {}
     effective = studio.StudioSimulationRunner._effective_risk_spec(workflow, request, account_evidence_inputs=pre_fold)
@@ -386,6 +397,7 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
         request=payload, start=request.start_time, end=request.end_time, execution_start=execution_start(request),
         request_identity=expected_request_identity(payload), report_only=False,
         effective_risk_spec=effective, account_configuration=account, simulation_execution_calibration=calibration,
+        inline_stress=inline_stress,
     )
     process = await asyncio.create_subprocess_exec(
         str(args.rust_bin), "historical-studio-local-ml-replay", str(output),
@@ -412,6 +424,11 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
             process.kill()
             await process.wait()
         await error
+
+
+async def capture_native_ml_execution(args, run_id, workflow, request, market, calibration, inline_stress):
+    output = args.output / "native-ml-execution"
+    await run_native_ml(args, run_id, workflow, request, market, output, calibration, inline_stress)
     candidate = json.loads((output / "ml-execution-evidence.json").read_bytes())
     legacy = [json.loads(line) for line in
               (args.output / "simulation-python-legacy-events.jsonl").read_text().splitlines()]
@@ -425,6 +442,8 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
         raise ValueError(f"ML pre-execution risk events differ at {difference}")
 
     python_orders = json.loads((args.output / "ml-order-stage.python.json").read_bytes())
+    for event in candidate["orders"]["events"]:
+        normalize_model_order(event)
     if difference := first_diff(python_orders, candidate["orders"]):
         raise ValueError(f"ML candidate order estimates differ at {difference}")
 
@@ -441,6 +460,52 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
     diagnostics["signalMetrics"] = python_report["signalDiagnostics"]["metrics"]
     if difference := first_diff(diagnostics, candidate["diagnostics"]):
         raise ValueError(f"ML report diagnostics differ at {difference}")
+
+    native_report = json.loads((output / "studio-report.json").read_bytes())
+    verified_sections = ("workflow", "window", "template", "verdict", "confidenceScore", "displayMetrics", "stageSummaries",
+                         "signalDiagnostics", "riskDiagnostics", "exitDiagnostics", "orderDiagnostics", "recommendations",
+                         "runtimeParityShadow", "executionLedgerEvidence", "feeDiagnostics", "fillDiagnostics",
+                         "eventReconciliation", "executionTrace", "request", "curves", "sessionEquityContract",
+                         "dataDayEquityContract", "acceptance", "execution", "activityDiagnostics", "propFirmEvaluation",
+                         "propFirmMonteCarlo", "propFirmOptimization", "runtimeBaseline", "accountRuleLedger", "causalEvidence")
+    for report in (python_report, native_report):
+        report["runtimeBaseline"].pop("generatedAt", None)
+    for section in verified_sections:
+        if difference := first_diff(python_report[section], native_report[section], f"$.{section}"):
+            raise ValueError(f"ML Studio report section differs at {difference}")
+    if difference := first_diff(python_report["tradeDiagnostics"]["baseline"], native_report["tradeDiagnostics"]["baseline"]):
+        raise ValueError(f"ML Studio trade metrics differ at {difference}")
+
+    def settlement_projection(trades):
+        for row in trades:
+            if decision := row.get("exitEngineDecision"):
+                for key in ("decisionId", "contextId", "timestamp"):
+                    decision.pop(key, None)
+            normalize_model_order(row["entryOrder"])
+        return trades
+
+    python_settlements = settlement_projection(python_report["tradeList"])
+    native_settlements = settlement_projection(native_report["tradeList"])
+    if difference := first_diff(python_settlements, native_settlements):
+        raise ValueError(f"ML Studio settlement report differs at {difference}")
+
+    for report in (python_report, native_report):
+        report.pop("generatedAt")
+        settlement_projection(report["tradeDiagnostics"]["sampleTrades"])
+    if difference := first_diff(python_report, native_report):
+        raise ValueError(f"Complete ML Studio report differs at {difference}")
+
+    if inline_stress is not None:
+        reference_analysis = json.loads((args.output / "simulation-python-stress.json").read_bytes())
+        native_analysis = json.loads((output / "simulation-stress.json").read_bytes())["report"]
+        for report in (reference_analysis, native_analysis):
+            identity = report.pop("analysisId")
+            assert report["compareMetrics"].pop("analysisId") == identity
+            assert report["finalDecision"]["sourceConclusions"]["monteCarlo"].pop("analysisId") == identity
+            report["source"].pop("inputHash", None)
+            report.pop("generatedAt")
+        if difference := first_diff(reference_analysis, native_analysis):
+            raise ValueError(f"ML inline stress report differs at {difference}")
 
     def timestamp(value):
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC).isoformat()
@@ -473,7 +538,9 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
         raise ValueError(f"ML fills differ at {difference}")
     proof = {"matchedEnrichedSignals": len(python_signals), "matchedRiskEvents": len(python_risk),
              "matchedOrderEstimates": len(python_orders["events"]), "matchedExitEvents": len(python_exits), "matchedFills": len(rust_fills),
-             "matchedSettlements": len(rust_trades), "matchedDiagnosticSections": len(diagnostics), "scoredBars": candidate["executionTrace"]["observedBars"]}
+             "matchedSettlements": len(rust_trades), "matchedDiagnosticSections": len(diagnostics),
+             "matchedStudioReportSections": len(verified_sections),
+             "matchedSettlementReportRows": len(native_settlements), "completeStudioReport": True, "completeInlineStress": inline_stress is not None, "scoredBars": candidate["executionTrace"]["observedBars"]}
     (output / "economic-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
     print(json.dumps(proof), flush=True)
 
@@ -1054,7 +1121,7 @@ def main():
         parser.error("--verify-ml-execution also requires --verify-ml-projection")
     if args.warmup_skip < 0:
         parser.error("--warmup-skip must be nonnegative")
-    if args.simulation_stress and (args.cold_repeats or args.report_only or args.python_only):
+    if args.simulation_stress and (args.cold_repeats or args.report_only or args.python_only and not args.verify_ml_execution):
         parser.error("--simulation-stress requires both worker lanes and retained native evidence")
     if args.trace_limit is not None and (not args.native_redis_cold or not 5_000 <= args.trace_limit <= 10_000):
         parser.error("--trace-limit must be between 5000 and 10000 and requires --native-redis-cold")

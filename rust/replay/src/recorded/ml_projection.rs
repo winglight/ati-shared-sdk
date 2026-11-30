@@ -9,10 +9,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
 
-mod candidate;
+pub(super) mod candidate;
 mod orders;
 
 pub(super) use orders::{estimate_orders, execution_signal};
+
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -97,24 +98,29 @@ impl serde_json::ser::Formatter for CanonicalJson {
     }
 }
 
-fn canonical_json(value: &Value) -> Result<String> {
+pub(super) fn canonical_json(value: &Value) -> Result<String> {
     let mut buffer = Vec::new();
     value.serialize(&mut serde_json::Serializer::with_formatter(&mut buffer, CanonicalJson))?;
     let text = std::str::from_utf8(&buffer)?;
     Ok(super::single_clock::lifecycle::ascii_json(text).into_owned())
 }
 
-fn hash(value: &Value) -> Result<String> {
+pub(super) fn hash(value: &Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(canonical_json(value)?.as_bytes())))
 }
 
 pub(in crate::recorded) fn occurrence_key(signal: &Value) -> Result<String> {
-    let json = canonical_json(signal)?;
-    let mut digest = Sha256::new();
-    digest.update(json.as_bytes());
-    digest.update(b":0");
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(identified_occurrence(&canonical_json(signal)?, 0))
 }
+
+fn identified_occurrence(canonical: &str, ordinal: usize) -> String {
+    let mut digest = Sha256::new();
+    digest.update(canonical.as_bytes());
+    digest.update(b":");
+    digest.update(ordinal.to_string().as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
 
 fn confidence_filter(receipt: &Value, policy: &Value) -> Result<Value> {
     let mut action = "HOLD";

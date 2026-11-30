@@ -1527,6 +1527,33 @@ impl<'workflow> Program<'workflow> {
         Ok(())
     }
 
+    pub(super) fn candidate_projection(
+        &mut self, bars: &[Bar], start: i64, mut ledger: lifecycle::Ledger<'_>, overlay: Value,
+    ) -> Result<Value> {
+        if self.stateful || self.requires_context() {
+            return Err(invalid("independent model candidate proof requires one vectorized market source"));
+        }
+        for kernel in self.directional_kernels() {
+            kernel.initialize(bars);
+        }
+        let mut input = super::ml_projection::candidate::ReplayInput::new(overlay, self.symbol)?;
+        let mut history = VecDeque::new();
+        let capacity = self.history_capacity();
+        for (index, &bar) in bars.iter().enumerate() {
+            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
+            let (row, _) = self.features_at(bar, &clock, index, None, None, false)?;
+            let atr = ledger.observe_candidate_atr(bar);
+            if bar.start >= start {
+                let signal_index = self.signal_index(index, index);
+                for signal in self.signals(&row, &clock, bar.close, signal_index, &history) {
+                    input.observe(serde_json::to_value(signal)?, bar, atr)?;
+                }
+            }
+            self.retain_decision_row(&mut history, capacity, bar, row, bar.start < start);
+        }
+        input.finish()
+    }
+
     pub(super) fn source(&self) -> asof::Source<'workflow> {
         (self.symbol, self.timeframe)
     }

@@ -4,6 +4,8 @@ pub(super) mod asset_execution;
 mod audit;
 mod backtest;
 pub(super) mod metrics;
+mod model_account;
+mod model_settlements;
 pub(super) mod prop;
 pub(super) mod simulation;
 mod source_window;
@@ -79,6 +81,14 @@ pub(super) struct Source {
 }
 
 pub(super) type Sources = BTreeMap<(i64, usize), Source>;
+
+pub(super) struct ModelReport {
+    pub(super) diagnostics: Value,
+    pub(super) orders: Value,
+    pub(super) bars: Vec<super::Bar>,
+    pub(super) risk_events: Vec<Value>,
+    pub(super) signal_events: Vec<Value>,
+}
 
 pub(super) struct SingleClockReport {
     pub(super) sources: Sources,
@@ -363,7 +373,7 @@ fn append_historical_model_fields(report: &mut Value, metadata: &Value) {
     }
 }
 
-fn write_json(output: &Path, name: &str, value: &impl serde::Serialize) -> Result<()> {
+pub(super) fn write_json(output: &Path, name: &str, value: &impl serde::Serialize) -> Result<()> {
     let mut stream = BufWriter::with_capacity(128 * 1024, File::create_new(output.join(name))?);
     json_line(&mut stream, value)?;
     stream.flush()?;
@@ -433,6 +443,7 @@ pub(super) fn build(
         ReportReplay::SingleClock(report) if report.source_scoring.is_some() => Some(report),
         _ => None,
     };
+    let mut model_rows = None;
     let fields = if let Some(scoring) = source_scoring {
         let mut report = source_window::build(&input, scoring, &trades, &request)?;
         report["engineeringPerformance"] = backtest::engineering_performance(native, report_started.elapsed().as_secs_f64());
@@ -444,15 +455,34 @@ pub(super) fn build(
         write_report(output, &report, verify_readback)?;
         report.as_object().expect("source score report object").keys().cloned().collect::<Vec<_>>()
     } else if simulation {
-        let (mut report,analysis_orders) = simulation::build(&input, sources, &trades, &data, &request, window, &trace, inline_stress.is_some())?;
-        report["executionTrace"] = trace;
+        let capture_orders = inline_stress.is_some() && input.spec.model_report.is_none();
+        let (mut report,analysis_orders) = simulation::build(&input, sources, &trades, &data, &request, window, &trace, capture_orders)?;
+        if let Some(model) = &input.spec.model_report {
+            let rows = model_settlements::render(&input, &trades, &model.orders)?;
+            if let Some(account) = model_account::render(&input, model, &trades, &rows)? {
+                if let Some(causal) = model_account::causal(&report, model, &account, &rows)? {
+                    report["causalEvidence"] = causal;
+                }
+                report["accountRuleLedger"] = account;
+            }
+            report["tradeList"] = json!(rows);
+            report["tradeDiagnostics"]["sampleTrades"] = json!(&rows[..rows.len().min(20)]);
+            model_rows = Some(rows);
+            report["executionTrace"] = Value::Null;
+        } else {
+            report["executionTrace"] = trace;
+        }
         report["generatedAt"] = generated_at();
         if input.spec.request.is_some() {
             report["runtimeBaseline"] = simulation::runtime_baseline(&report);
         }
         if let Some(config)=inline_stress {
-            let orders=analysis_orders.expect("native inline analysis order evidence");
-            let stress=simulation::inline_stress(config,&report,&orders)?;
+            let (stress, orders) = if let Some(model) = &input.spec.model_report {
+                simulation::model_inline_stress(config, &report, model)?
+            } else {
+                let orders = analysis_orders.expect("native inline analysis order evidence");
+                (simulation::inline_stress(config,&report,&orders)?, orders)
+            };
             let mut writer=BufWriter::new(File::create_new(output.join("simulation-stress.json"))?);
             json_line(&mut writer,json!({"report":stress,"orders":orders}))?;
             writer.flush()?;
@@ -475,7 +505,7 @@ pub(super) fn build(
         fields.sort_unstable();
         fields
     };
-    let rows = json!(trades.iter().map(|trade| &trade.row).collect::<Vec<_>>());
+    let rows = model_rows.map_or_else(|| json!(trades.iter().map(|trade| &trade.row).collect::<Vec<_>>()), Value::Array);
     write_json(output, "trades.json", &rows)?;
     if verify_readback {
         let trade_readback: Value = serde_json::from_slice(&fs::read(output.join("trades.json"))?)?;

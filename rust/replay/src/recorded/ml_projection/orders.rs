@@ -1,9 +1,11 @@
 //! Candidate order diagnostics for historical model replay. Actual fills are owned by the ledger.
 
+use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::{Result, invalid};
 
+use super::hash;
 use super::super::studio::{asset_execution::{Calibration, Estimate}, metrics::round};
 
 const CALENDAR_DAYS: f64 = 365.25;
@@ -75,19 +77,25 @@ pub(in crate::recorded) fn estimate_orders(
             let key = risk["sourceSignalKey"].as_str().ok_or_else(|| invalid("ml_order_source_identity_missing"))?;
             let side = risk["side"].as_str().ok_or_else(|| invalid("ml_order_side_missing"))?;
             let trace_id = format!("{run_id}:baseline:{timestamp}:{side}:{key}");
+            let identity = hash(&json!(trace_id))?;
+            let simulation_id = format!("sr_{}", &identity[..12]);
+            let plan_id = format!("ep_{}", &identity[12..24]);
+            let evaluated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
             let warnings = if calibration.is_none() {
                 vec!["calibration profile ignored: insufficient or invalid empirical samples"]
             } else { Vec::new() };
             order["assetSimulation"] = json!({"model":"sim_service.estimate","status":"ok","cacheHit":false,
+                "simRunId":simulation_id,"execPlanId":plan_id,
                 "summary":estimate.summary(),"recommendations":estimate.recommendations(),
-                "diagnostics":{"latency_ms":20,"weights_effective_n":null,"warnings":warnings,
+                "diagnostics":{"latency_ms":20,"weights_effective_n":null,"warnings":warnings,"evaluated_at":evaluated_at,
                     "calibrated":calibration.is_some(),"calibrationSampleCount":calibration.map(Calibration::sample_count),
                     "calibrationSource":calibration.map(|_| "orders.order_fills"),
                     "source":"ati_shared_sdk.simulation.service.SimulationService.estimate",
                     "decisionTraceId":trace_id,"signalTimestamp":timestamp}});
 
             order["orderLifecycle"] = json!({"state":"submitted","terminal":false,"source":"asset_simulation",
-                "reason":"submitted to asset-level execution estimator","estimateStatus":"ok","fillability":fillability});
+                "reason":"submitted to asset-level execution estimator","estimateStatus":"ok","fillability":fillability,
+                "simRunId":simulation_id,"execPlanId":plan_id});
             totals[0] += estimate.slippage;
             totals[1] += estimate.fill_probability;
             totals[2] += estimate.loss_probability;
