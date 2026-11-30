@@ -354,6 +354,14 @@ pub(super) fn take_fields(value: &Value, keys: &[&str]) -> Value {
     )
 }
 
+fn append_historical_model_fields(report: &mut Value, metadata: &Value) {
+    for field in ["historicalBarModel", "historicalBarModelDisclosure"] {
+        if let Some(value) = metadata.get(field) {
+            report[field] = value.clone();
+        }
+    }
+}
+
 fn write_json(output: &Path, name: &str, value: &impl serde::Serialize) -> Result<()> {
     let mut stream = BufWriter::with_capacity(128 * 1024, File::create_new(output.join(name))?);
     json_line(&mut stream, value)?;

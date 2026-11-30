@@ -36,6 +36,15 @@ pub(crate) struct Input {
     pub(crate) risks: Vec<RiskEvent>,
     pub(crate) signal_days: Vec<String>,
     pub(crate) diagnostics: Value,
+    pub(crate) report_context: Option<ReportContext>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReportContext {
+    simulation: Option<Value>,
+    profile: String,
+    profile_snapshot: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +56,18 @@ pub(crate) struct RiskEvent {
 
 pub(crate) fn run(reader: impl Read, mut writer: impl Write) -> Result<()> {
     let input: Input = serde_json::from_reader(reader)?;
-    serde_json::to_writer(&mut writer, &input.evaluate()?)?;
+    let report = match &input.report_context {
+        Some(context) => {
+            let mut report = input.evaluate_report(context.simulation.as_ref())?;
+            report["profile"] = json!(context.profile);
+            if let Some(snapshot) = &context.profile_snapshot {
+                report["profileSnapshot"] = snapshot.clone();
+            }
+            report
+        }
+        None => input.evaluate()?,
+    };
+    serde_json::to_writer(&mut writer, &report)?;
     writer.flush()?;
     Ok(())
 }
@@ -316,12 +336,18 @@ impl Input {
     }
 
     pub(crate) fn evaluate_inline(&self, simulation: &Value) -> Result<Value> {
+        self.evaluate_report(Some(simulation))
+    }
+
+    fn evaluate_report(&self, simulation: Option<&Value>) -> Result<Value> {
         let mut report = self.evaluate()?;
         report["calculations"] = presentation::calculations(&report);
-        let decision = presentation::final_decision(simulation, &report);
-        report["proposedAction"] = decision["primaryAction"].clone();
-        report["aiEvaluationDecision"] = decision["aiEvaluationDecision"].clone();
-        report["finalDecision"] = decision;
+        if let Some(simulation) = simulation {
+            let decision = presentation::final_decision(simulation, &report);
+            report["proposedAction"] = decision["primaryAction"].clone();
+            report["aiEvaluationDecision"] = decision["aiEvaluationDecision"].clone();
+            report["finalDecision"] = decision;
+        }
         Ok(report)
     }
 

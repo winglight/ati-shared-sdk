@@ -43,6 +43,14 @@ fn process_cpu_seconds() -> Result<f64> {
     Ok(seconds(usage.ru_utime) + seconds(usage.ru_stime))
 }
 
+fn analysis_receipt(result: Result<()>) -> Result<()> {
+    #[cfg(unix)]
+    if let Ok(seconds) = process_cpu_seconds() {
+        eprintln!("CPU_SECONDS {seconds:.6}");
+    }
+    result
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     #[cfg(unix)]
@@ -65,10 +73,10 @@ fn run() -> Result<()> {
             return recorded::check_historical(io::stdin().lock());
         }
         if command == "historical-studio-simulation-stress" {
-            return simulation_stress::run(io::stdin().lock(), BufWriter::new(io::stdout().lock()));
+            return analysis_receipt(simulation_stress::run(io::stdin().lock(), BufWriter::new(io::stdout().lock())));
         }
         if command == "historical-studio-backtest-analysis" {
-            return backtest_analysis::run(io::stdin().lock(), BufWriter::new(io::stdout().lock()));
+            return analysis_receipt(backtest_analysis::run(io::stdin().lock(), BufWriter::new(io::stdout().lock())));
         }
     }
     if let [command, output] = args.as_slice()

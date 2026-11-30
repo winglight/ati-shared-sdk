@@ -138,7 +138,7 @@ pub(super) fn build(input: &ReportInput, recorded: &SingleClockReport, trades: &
         execution["termination"] = termination.clone();
         window["requestedEndTime"] = requested_end.clone();
     }
-    Ok(json!({"runId":input.spec.run_id,"batchId":null,
+    let mut fields = json!({"runId":input.spec.run_id,"batchId":meta["batchId"],
         "workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],
             "name":input.spec.workflow["name"],"specHash":meta["specHash"],"auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":window,
@@ -159,5 +159,7 @@ pub(super) fn build(input: &ReportInput, recorded: &SingleClockReport, trades: &
             "completeExchangeSessions":false,"boundaryDatesMayBePartial":true,"scoreContractHash":score["contractHash"],"initialCash":initial},
         "notes":["tradeList retains full historical lifecycle economics; score statistics use sourceScoreAccounting only.",
             "Observed date segments may be partial; daily risk statistics are unavailable and CAGR uses actual elapsed calendar time.",
-            "No terminal liquidation or synthetic boundary trade is created."]}))
+            "No terminal liquidation or synthetic boundary trade is created."]});
+    super::append_historical_model_fields(&mut fields, meta);
+    Ok(fields)
 }

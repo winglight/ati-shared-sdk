@@ -505,6 +505,8 @@ async def verify(args):
         for kind in args.kind or ("backtest", "simulation"):
             market = PreparedData(redis, columnar=not args.row_transport)
             packet = packet_for(args.fixture, workflow, bars, kind)
+            if kind == "backtest" and args.batch_id:
+                packet["summary"]["batchId"] = args.batch_id
             packet["request"]["timeframes"] = packet["summary"]["timeframes"] = frames
             if args.execution_policy:
                 packet["request"]["execution"].update(json.loads(args.execution_policy.read_text()))
@@ -704,6 +706,7 @@ def main():
     parser.add_argument("--node-overrides", type=json.loads, help="Use an existing backtest workflow override")
     parser.add_argument("--workflow-variables", type=json.loads, help="Freeze backtest workflow variables in the request")
     parser.add_argument("--kind", action="append", choices=("backtest", "simulation"), help="Run only the selected task type")
+    parser.add_argument("--batch-id", help="Verify a backtest report retains its existing batch identity")
     parser.add_argument("--account-loss", choices=("session", "floor"), help="Add a frozen account loss rule")
     parser.add_argument("--hard-limits", type=json.loads, help="Use frozen execution exposure limits")
     parser.add_argument("--execution-policy", type=Path, help="Use existing frozen execution policy fields from JSON")

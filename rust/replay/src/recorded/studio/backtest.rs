@@ -327,7 +327,7 @@ pub(super) fn build(
     };
     let metadata = input.spec.backtest_metadata.as_ref().unwrap_or(&Value::Null);
     let (prop_evaluation, prop_monte_carlo) = super::prop::backtest(input, request)?;
-    let mut fields = json!({"runId":input.spec.run_id,"batchId":null,"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
+    let mut fields = json!({"runId":input.spec.run_id,"batchId":metadata["batchId"],"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
         "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
         "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":0,
@@ -337,6 +337,7 @@ pub(super) fn build(
         "request":request,"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
         "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":request["execution"]["feeProfileId"]},
         "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo});
+    super::append_historical_model_fields(&mut fields, metadata);
     let equity_key = if data.research_session { "sessionEquityContract" } else { "dataDayEquityContract" };
     fields[equity_key] = data.day_contract.clone();
     let Value::Object(fields) = fields else { unreachable!("backtest report fields") };

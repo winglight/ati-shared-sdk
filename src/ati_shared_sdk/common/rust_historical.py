@@ -108,7 +108,8 @@ def _stress_timestamp(event):
     return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
 
 
-async def run_simulation_stress(executable, analysis_id, input_set, config, *, generated_at=None):
+async def run_simulation_stress(executable, analysis_id, input_set, config, *, generated_at=None,
+                                report_context=None, on_cpu_seconds=None):
     """Pass frozen event evidence to the native simulation analysis kernel."""
     from .monte_carlo.inputs import stable_input_hash
 
@@ -130,12 +131,15 @@ async def run_simulation_stress(executable, analysis_id, input_set, config, *, g
         "signalDays": [(_stress_timestamp(row) or generated_at).date().isoformat() for row in input_set.signal_events],
         "diagnostics": input_set.simulation_report.get("signalDiagnostics"),
     }
-    return await _run_analysis(executable, "historical-studio-simulation-stress", payload)
+    if report_context is not None:
+        payload["reportContext"] = report_context
+    return await _run_analysis(executable, "historical-studio-simulation-stress", payload,
+                               on_cpu_seconds=on_cpu_seconds)
 
 
 async def run_backtest_analysis(executable, analysis_id, input_set, config, *, backtest_report,
                                 profile, profile_snapshot=None, generated_at=None,
-                                batch_input=None, batch_id=None):
+                                batch_input=None, batch_id=None, on_cpu_seconds=None):
     """Build a Studio analysis from the frozen completed backtest inputs."""
     from .monte_carlo.inputs import stable_input_hash
 
@@ -172,10 +176,11 @@ async def run_backtest_analysis(executable, analysis_id, input_set, config, *, b
     source_batch = input_set if input_set.source_type == "backtest_batch" else batch_input
     if source_batch is not None:
         payload.update(batchRuns=source_batch.batch_runs, batchMetadata=source_batch.metadata, batchId=batch_id)
-    return await _run_analysis(executable, "historical-studio-backtest-analysis", payload)
+    return await _run_analysis(executable, "historical-studio-backtest-analysis", payload,
+                               on_cpu_seconds=on_cpu_seconds)
 
 
-async def _run_analysis(executable, command, payload):
+async def _run_analysis(executable, command, payload, *, on_cpu_seconds=None):
     from .monte_carlo.schemas import MonteCarloReport
 
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=str).encode()
@@ -183,16 +188,22 @@ async def _run_analysis(executable, command, payload):
         str(executable), command, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
+    stderr = b""
+    interrupted = 0.0
     try:
-        report, error = await process.communicate(encoded)
+        report, stderr = await process.communicate(encoded)
         if process.returncode != 0:
-            raise _failure(error)
+            raise _failure(b"\n".join(line for line in stderr.splitlines() if not line.startswith(b"CPU_SECONDS ")))
         return MonteCarloReport.model_validate_json(report)
     finally:
         if process.returncode is None:
+            if on_cpu_seconds is not None:
+                interrupted = _running_cpu_seconds(process.pid)
             with suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
+        if on_cpu_seconds is not None:
+            on_cpu_seconds(_reported_cpu_seconds(stderr, interrupted))
 
 
 def _epoch(clock: datetime) -> int:

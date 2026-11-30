@@ -271,7 +271,7 @@ fn inline_stress(config: &InlineStress, report: &Value, book: &Book<'_>, events:
     StressInput {analysis_id:config.analysis_id.clone(),source,generated_at:Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),
         seed:config.seed.clone(),iteration_count:config.iteration_count,methods:config.methods.clone(),constraints:config.constraints.clone(),
         stress:config.stress.clone(),orders,risks,signal_days:book.signals.iter().take(5_000).map(|row|date(clock(row,"time").div_euclid(86_400))).collect(),
-        diagnostics:report["signalDiagnostics"].clone()}.evaluate_inline(report)
+        diagnostics:report["signalDiagnostics"].clone(),report_context:None}.evaluate_inline(report)
 }
 
 pub(super) fn build(envelope: &Envelope, plan: &Plan, markets: &[Market<'_>], ledger: &Value, projection: &Value) -> Result<(Value,Option<Value>)> {
