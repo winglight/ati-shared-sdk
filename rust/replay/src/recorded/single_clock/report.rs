@@ -33,6 +33,8 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) research_session: Option<research_session::Plan>,
     #[serde(skip)]
+    pub(super) cash_feature_calendar: Option<super::cash_features::Calendar>,
+    #[serde(skip)]
     pub(super) account_rules: Option<AccountRules>,
     #[serde(skip)]
     pub(super) exposure_limits: HardLimits,
@@ -127,7 +129,7 @@ impl Plan {
         account_configuration: Option<Value>, fixed_risk_calendar: Option<session::FixedCalendar>,
         entry_day_calendars: Option<super::entry_budget::DayCalendars>,
         market_close_clocks: Option<super::market_close::Rules>,
-        cash_session_closes: Option<Vec<i64>>, admission: bool,
+        cash_session_closes: Option<Vec<i64>>, cash_feature_calendar: Option<Vec<(i64,i64)>>, admission: bool,
     ) -> Result<Self> {
         let cash_session = cash_session_closes.map(|closes| {
             let end = DateTime::parse_from_rfc3339(request["endTime"].as_str()
@@ -137,7 +139,9 @@ impl Plan {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
-            account_rules: None, account_configuration, research_session:None, exposure_limits: HardLimits::default(), session_policy: None,
+            account_rules: None, account_configuration, research_session:None,
+            cash_feature_calendar:cash_feature_calendar.map(super::cash_features::Calendar::compile).transpose()?,
+            exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
             entry_geometry: false, same_open_reentry: false, entry_capacity: None, cash_session,
             next_open_schedule: None,

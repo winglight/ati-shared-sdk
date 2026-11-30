@@ -53,6 +53,7 @@ struct Plan {
     entry_day_calendars: Option<single_clock::entry_budget::DayCalendars>,
     market_close_clocks: Option<single_clock::market_close::Rules>,
     cash_session_closes: Option<Vec<i64>>,
+    cash_feature_calendar: Option<Vec<(i64,i64)>>,
 }
 
 #[derive(Deserialize)]
@@ -487,8 +488,9 @@ pub fn check(mut source: impl Read) -> Result<()> {
     let task = Task::parse(&plan.kind)?;
     if let Some(width) = native_workflow_width(&plan) {
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
-        let program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
+        let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         plan.check_source(program.source())?;
+        program.bind_cash(&plan)?;
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
             task_exit_rules(&plan.request, &workflow)?.as_ref())?.bind_policy(&plan)?;
     } else {
@@ -507,7 +509,7 @@ fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64,
     let report = single_clock::report::Plan::prepared(
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
         plan.account_configuration, plan.fixed_risk_calendar, plan.entry_day_calendars, plan.market_close_clocks,
-        plan.cash_session_closes, admission,
+        plan.cash_session_closes, plan.cash_feature_calendar, admission,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }

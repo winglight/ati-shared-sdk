@@ -154,6 +154,16 @@ impl<'a> Plan<'a> {
 }
 
 impl Merge {
+    pub(super) fn bind_cash(&mut self, calendar: Option<&super::cash_features::Calendar>) -> Result<()> {
+        for (pack,transforms) in &mut self.branches {
+            pack.bind_cash(calendar)?;
+            for transform in transforms {
+                transform.bind_cash(calendar)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn step(&mut self, primary: Vec<ScalarValue>, bar: Bar, clock: &Clock<'_>, index: usize) -> Result<Vec<ScalarValue>> {
         let mut rows = Vec::with_capacity(self.branches.len() + 1);
         rows.push(primary);

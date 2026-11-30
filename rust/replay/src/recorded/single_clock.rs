@@ -2,6 +2,7 @@
 
 mod asof;
 mod cash_session;
+mod cash_features;
 mod decision;
 pub(super) mod entry_budget;
 mod entry_risk;
@@ -170,6 +171,7 @@ struct Features {
 }
 
 enum FeatureComputation {
+    Cash(cash_features::Kernel),
     Indicator { kernel: IndicatorKernel, close: usize, outputs: usize },
     Formula { inputs: Vec<usize>, program: ScalarFormula },
 }
@@ -285,6 +287,20 @@ impl Features {
                 }
                 let inputs = computation.inputs.values().map(slot).collect::<Result<_>>()?;
                 (FeatureComputation::Formula { inputs, program }, vec![output.clone()])
+            } else if !transform && computation.kind == "indicator" && computation.implementation["version"] == "1.0.0"
+                && matches!(implementation, "us_cash_session_ohlc" | "us_cash_prior_session_poc") {
+                let (ports, outputs): (&[&str], &[&str]) = if implementation=="us_cash_session_ohlc" {
+                    (&["open","high","low","close"], &["open","high","low","close","ibs"])
+                } else { (&["open","high","low","close","volume"],&["poc"]) };
+                if computation.inputs.len()!=ports.len() || ports.iter().any(|&port| {
+                    computation.inputs.get(port).is_none_or(|input|input["type"]!="series" || input["ref"]!=format!("bar.{port}"))
+                }) || computation.outputs.len()!=outputs.len() {
+                    return Err(invalid("US cash feature inputs must use the original 1m market bar"));
+                }
+                let outputs = outputs.iter().map(|output|computation.outputs.get(*output).cloned()
+                    .ok_or_else(||invalid("missing US cash feature output"))).collect::<Result<Vec<_>>>()?;
+                let kernel=cash_features::Kernel::compile(implementation,width,&computation.parameters)?;
+                (FeatureComputation::Cash(kernel),outputs)
             } else if !transform && computation.kind == "indicator" && computation.implementation["version"] == "1.0.0" {
                 let outputs = if implementation == "macd" {
                     ["line", "signal", "histogram"].into_iter().map(|name| {
@@ -354,9 +370,19 @@ impl Features {
         self.compute(bar, row)
     }
 
+    fn bind_cash(&mut self, calendar: Option<&cash_features::Calendar>) -> Result<()> {
+        for computation in &mut self.computations {
+            if let FeatureComputation::Cash(kernel)=computation {
+                kernel.bind(calendar)?;
+            }
+        }
+        Ok(())
+    }
+
     fn compute(&mut self, bar: Bar, mut row: Vec<ScalarValue>) -> Result<Vec<ScalarValue>> {
         for computation in &mut self.computations {
             match computation {
+                FeatureComputation::Cash(kernel) => kernel.append(bar,&mut row)?,
                 FeatureComputation::Indicator { kernel, close, outputs } => {
                     if let Scalar::Number(close) = row[*close].as_scalar() {
                         kernel.append(Bar { close, ..bar }, &mut row);
@@ -873,6 +899,23 @@ impl<'workflow> Program<'workflow> {
         self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_)))
     }
 
+    pub(super) fn bind_cash(&mut self, plan: &report::Plan) -> Result<()> {
+        let calendar=plan.cash_feature_calendar.as_ref();
+        self.features.bind_cash(calendar)?;
+        for features in &mut self.additional_features {
+            features.bind_cash(calendar)?;
+        }
+        for step in &mut self.steps {
+            match step {
+                FeatureStep::Transform {features,..} => features.bind_cash(calendar)?,
+                FeatureStep::AsOf(join) => join.bind_cash(calendar)?,
+                FeatureStep::RowMerge(merge) => merge.bind_cash(calendar)?,
+                _=>{}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_context(&mut self, source: asof::Source<'_>, rows: &Arc<[Bar]>) {
         for step in &mut self.steps {
             if let FeatureStep::AsOf(join) = step {
@@ -985,6 +1028,7 @@ impl<'workflow> Program<'workflow> {
         mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
         plan: &'a report::Plan, score_start: i64, digest: String,
     ) -> Result<ReportInput> {
+        self.bind_cash(plan)?;
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
         let mut bars = bars.filter(|row| row.as_ref().map_or(true, |bar| {

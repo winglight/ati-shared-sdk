@@ -101,6 +101,9 @@ async def run_backtest_analysis(executable, analysis_id, input_set, config, *, b
         "trades": [trade_wire(trade) for trade in input_set.trades], "dailyPnl": input_set.daily_pnl,
         "backtestReport": backtest_report, "profile": profile, "profileSnapshot": profile_snapshot or None,
     }
+    frozen_request = (backtest_report or {}).get("request") or {}
+    if frozen_request.get("taskTemplateId") == "run_template.topstep_50k_combine":
+        payload["equityCurve"] = input_set.equity_curve
     source_batch = input_set if input_set.source_type == "backtest_batch" else batch_input
     if source_batch is not None:
         payload.update(batchRuns=source_batch.batch_runs, batchMetadata=source_batch.metadata, batchId=batch_id)
@@ -360,6 +363,30 @@ def _freeze_cash_session_closes(request, start, end):
     return closes[:boundary + 2]
 
 
+def _freeze_cash_feature_calendar(workflow, request, start, end):
+    cash = {"us_cash_session_ohlc", "us_cash_prior_session_poc"}
+    if not any(
+        computation.get("implementation", {}).get("name") in cash
+        for node in workflow.get("nodes", [])
+        if node.get("type") == "feature.indicator_pack" and node.get("enabled") is not False
+        for computation in ((node.get("config") or {}).get("computations") or [])
+    ):
+        return None
+    from .strategy_semantics.indicator_kernels.cash_session import _schedule
+
+    if locator := request.get("marketDataSnapshotLocator"):
+        from .market_data.references import _coverage_timestamp, _decode_locator
+
+        dates = (_decode_locator(locator).get("datasetStartTimes") or {}).values()
+        start = min([start, *(_coverage_timestamp(date) for date in dates)])
+    # Include the calendar before the first retained bar for the prior-session POC.
+    return sorted(
+        (int(opened.timestamp()), int(closed.timestamp()))
+        for year in range(max(start.year - 1, 1), end.year + 1)
+        for opened, closed, _ in _schedule(year).values()
+    )
+
+
 def _encode_plan(
     *, kind: str, run_id: str, workflow: Mapping[str, Any], request: Mapping[str, Any],
     start: datetime, end: datetime, request_identity: Mapping[str, Any] | None = None,
@@ -396,6 +423,8 @@ def _encode_plan(
         payload["entryDayCalendars"] = entry_calendars
     if cash_closes := _freeze_cash_session_closes(request, start, end):
         payload["cashSessionCloses"] = cash_closes
+    if cash_calendar := _freeze_cash_feature_calendar(workflow, request, start, end):
+        payload["cashFeatureCalendar"] = cash_calendar
     timeframe = request.get("timeframe")
     instrument = _freeze_instrument_execution(kind, request, workflow)
     if instrument is not None:

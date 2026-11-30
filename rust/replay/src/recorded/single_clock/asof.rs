@@ -171,6 +171,13 @@ impl<'a> Definition<'a> {
 }
 
 impl<'a> Join<'a> {
+    pub(super) fn bind_cash(&mut self, calendar: Option<&super::cash_features::Calendar>) -> Result<()> {
+        for context in &mut self.context {
+            context.features.bind_cash(calendar)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn sources(&self) -> impl Iterator<Item = Source<'a>> + '_ {
         self.context.iter().map(|item| item.source)
     }
