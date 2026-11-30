@@ -35,7 +35,7 @@ pub(super) fn calculations(report: &Value) -> Value {
     let cost = &report["costStress"];
     let intraday = &report["intradayStopRules"];
     let candidates = collection(&intraday["candidates"]);
-    json!([quality, {
+    let mut calculation = json!([quality, {
         "id":"trade_reshuffle_drawdown","name":"交易顺序与路径回撤","purpose":"改变同一组交易的先后顺序，估计路径相关的最大回撤范围。",
         "method":{"type":"trade_reshuffle","note":"Total PnL is not compared because reshuffling does not change it."},"coverage":coverage,
         "result":{"observedMaxDrawdownPct":drawdown["originalMaxDrawdownPct"],"p90MaxDrawdownPct":drawdown["p90MaxDrawdownPct"],
@@ -78,5 +78,16 @@ pub(super) fn calculations(report: &Value) -> Value {
         "result":{"status":intraday["status"],"candidates":candidates},
         "conclusion":if candidates.is_empty() {"not_evaluated"} else {"warning"},
         "impact":"候选只能加入 Simulation 实验，未经 replay 验证不能直接修改 Strategy。","limitations":[],
-    }])
+    }]);
+    let risk = &report["compareMetrics"]["overfitRisk"];
+    if !risk.is_null() && risk != "unknown" {
+        calculation.as_array_mut().expect("analysis calculations array").push(json!({
+            "id":"batch_robustness","name":"参数、窗口与 OOS 稳健性",
+            "purpose":"把 batch 参数平台和窗口稳定性作为同一 Backtest MC 的证据。",
+            "method":{"type":"integrated_batch_evidence"},"coverage":{"runCount":report["compareMetrics"]["runCount"]},
+            "result":{"overfitRisk":risk},"conclusion":match risk.as_str(){Some("high")=>"fail",Some("medium")=>"warning",_=>"pass"},
+            "impact":"高过拟合风险阻止进入 Simulation。","limitations":[],
+        }));
+    }
+    calculation
 }

@@ -180,6 +180,8 @@ pub(super) struct Entry {
 pub(super) struct Exit {
     pub(super) time: i64,
     pub(super) local_day: i64,
+    #[serde(skip)]
+    pub(super) settlement_day: i64,
     pub(super) entry_time: i64,
     pub(super) raw_price: f64,
     pub(super) price: f64,
@@ -471,6 +473,7 @@ impl<'a, W: Write> Ledger<'a, W> {
         self.execution.exits.push(Exit {
             time,
             local_day: account::market_close_day(bar),
+            settlement_day: account::market_time_day(bar, time),
             entry_time: position.entry_time,
             raw_price,
             price,

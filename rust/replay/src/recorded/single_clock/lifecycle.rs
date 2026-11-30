@@ -1917,7 +1917,8 @@ impl<'a> Ledger<'a> {
                 });
             }
             execution.exits.push(Exit {
-                time, local_day: market_day(bar), entry_time: lot.entry, raw_price: raw, price,
+                time, local_day: market_day(bar), settlement_day: super::super::account::market_time_day(bar, time),
+                entry_time: lot.entry, raw_price: raw, price,
                 reason: reason.to_owned(), gross, fee, net, cash: self.cash, mae: lot.mae, mfe: lot.mfe,
                 holding_bars: lot.bars as usize, protection: protection.cloned(),
             });

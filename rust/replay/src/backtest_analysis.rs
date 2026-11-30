@@ -1,3 +1,4 @@
+mod batch;
 mod decision;
 mod intraday;
 mod mean;
@@ -14,12 +15,12 @@ use crate::{Result, invalid, json_line};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Trade {
-    quantity: f64,
-    pnl: f64,
-    entry_time: Option<String>,
-    exit_time: Option<String>,
-    new_york_day: Option<String>,
+pub(crate) struct Trade {
+    pub(crate) quantity: f64,
+    pub(crate) pnl: f64,
+    pub(crate) entry_time: Option<String>,
+    pub(crate) exit_time: Option<String>,
+    pub(crate) new_york_day: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,9 +46,38 @@ struct Input {
     backtest_report: Option<Value>,
     profile: Option<String>,
     profile_snapshot: Option<Value>,
+    #[serde(default)]
+    batch_runs: Vec<Value>,
+    #[serde(default)]
+    batch_metadata: Value,
+    batch_id: Option<String>,
 }
 
-fn number(value: &Value) -> Option<f64> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InlineConfig {
+    analysis_id: String,
+    seed: i128,
+    report_seed: Value,
+    iteration_count: usize,
+    methods: Vec<String>,
+    constraints: Value,
+    stress: Value,
+    sizing: Value,
+    profile: String,
+}
+
+pub(crate) struct Baseline {
+    pub(crate) report: Value,
+    pub(crate) initial_cash: f64,
+    pub(crate) current_quantity: f64,
+    pub(crate) commission: f64,
+    pub(crate) tick_value: f64,
+    pub(crate) trades: Vec<Trade>,
+    pub(crate) daily_pnl: Vec<Value>,
+}
+
+pub(crate) fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
         .or_else(|| value.as_bool().map(|value| f64::from(u8::from(value)))).filter(|value| value.is_finite())
 }
@@ -103,7 +133,8 @@ fn cost_stress(input: &Input, pnls: &[f64], cash: f64) -> Value {
 
 impl Input {
     fn evaluate(&self) -> Result<Value> {
-        if self.analysis_id.is_empty() || !(100..=20_000).contains(&self.iteration_count) || self.source["type"] != "backtest" {
+        if self.analysis_id.is_empty() || !(100..=20_000).contains(&self.iteration_count)
+            || !matches!(self.source["type"].as_str(), Some("backtest" | "backtest_batch")) {
             return Err(invalid("invalid backtest Monte Carlo input"));
         }
         if self.seed.checked_add(7919).is_none() { return Err(invalid("backtest Monte Carlo seed exceeds the native integer range")); }
@@ -111,6 +142,9 @@ impl Input {
         let mut report = json!({"analysisId":self.analysis_id,"source":self.source,"generatedAt":self.generated_at,
             "config":{"seed":self.report_seed,"iterationCount":self.iteration_count,"algorithmVersion":"mc.v6","methods":self.methods},
             "reliability":{},"drawdown":{},"riskOfRuin":{},"costStress":{},"overfit":{},"recommendations":[]});
+        if self.source["type"] == "backtest_batch" {
+            return Ok(batch::evaluate(report, &self.batch_runs, &self.batch_metadata));
+        }
         if count < 10 {
             report["verdict"] = json!("blocked");
             report["sampleQuality"] = json!({"status":"insufficient_sample","tradeCount":count,"dailyReturnCount":self.daily_pnl.len(),
@@ -176,10 +210,18 @@ impl Input {
     }
 }
 
-pub(crate) fn run(input: impl Read, mut output: impl Write) -> Result<()> {
-    let input: Input = serde_json::from_reader(input)?;
+fn full_report(input: Input) -> Result<Value> {
     let mut report = input.evaluate()?;
-    report["calculations"] = presentation::calculations(&report);
+    if let Some(batch_id) = input.batch_id.as_deref() {
+        let batch_report = batch::evaluate(json!({"analysisId":format!("{}_batch", input.analysis_id)}),
+            &input.batch_runs, &input.batch_metadata);
+        batch::integrate(&mut report, &batch_report, batch_id, &input.batch_metadata);
+    }
+    report["calculations"] = if input.source["type"] == "backtest_batch" {
+        batch::calculations(&report)
+    } else {
+        presentation::calculations(&report)
+    };
     if let Some(profile) = input.profile {
         report["profile"] = json!(profile);
     }
@@ -192,7 +234,30 @@ pub(crate) fn run(input: impl Read, mut output: impl Write) -> Result<()> {
         report["aiEvaluationDecision"] = decision["aiEvaluationDecision"].clone();
         report["finalDecision"] = decision;
     }
-    json_line(&mut output, report)?;
+    Ok(report)
+}
+
+impl InlineConfig {
+    pub(crate) fn analyze(self, baseline: Baseline) -> Result<Value> {
+        use chrono::{SecondsFormat, Utc};
+
+        let base = baseline.report;
+        let source = json!({"type":"backtest","runId":base["runId"],"workflowId":base["workflow"]["workflowId"],
+            "workflowVersion":base["workflow"]["workflowVersion"]});
+        full_report(Input {
+            analysis_id:self.analysis_id,source,generated_at:Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),
+            seed:self.seed,report_seed:self.report_seed,iteration_count:self.iteration_count,methods:self.methods,
+            constraints:self.constraints,stress:self.stress,sizing:self.sizing,profile:Some(self.profile),profile_snapshot:None,
+            initial_cash:baseline.initial_cash,current_quantity:baseline.current_quantity,commission:baseline.commission,
+            tick_value:baseline.tick_value,trades:baseline.trades,daily_pnl:baseline.daily_pnl,backtest_report:Some(base),
+            batch_runs:Vec::new(),batch_metadata:Value::Null,batch_id:None,
+        })
+    }
+}
+
+pub(crate) fn run(input: impl Read, mut output: impl Write) -> Result<()> {
+    let input: Input = serde_json::from_reader(input)?;
+    json_line(&mut output, full_report(input)?)?;
     output.flush()?;
     Ok(())
 }

@@ -464,6 +464,8 @@ pub(super) struct Program<'a> {
     pub(super) timeframe: &'a str,
     width: i64,
     features: Features,
+    additional_features: Vec<Features>,
+    anchor_width: usize,
     steps: Vec<FeatureStep<'a>>,
     names: Vec<String>,
     rules: DecisionRules,
@@ -521,8 +523,22 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let output_config = config(output, "execution.trade_signal_batch")?;
     let decision = input(output, "decision", "$")?;
     let decision_config = config(decision, "decision.signal_rule_engine")?;
-    let decision_alias = graph.sole_edge(decision, "features", "$")?["toInputAlias"].as_str();
-    let mut upstream = graph.single_input(decision, "features")?;
+    let anchor = decision_config["anchorInput"].as_str().ok_or_else(|| invalid("missing historical decision anchor"))?;
+    let mut inputs = BTreeMap::new();
+    for edge in graph.incoming(decision) {
+        if edge["toInputKey"] != "features" || edge["fromPath"] != "$" || !edge["when"].is_null()
+            || !edge["toInputHandle"].is_null() {
+            return Err(invalid("unsupported historical decision feature input"));
+        }
+        let alias = edge["toInputAlias"].as_str().filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("historical feature input requires its declared alias"))?;
+        let node = edge["fromNodeId"].as_str().ok_or_else(|| invalid("missing historical feature input"))?;
+        if inputs.insert(alias, node).is_some() {
+            return Err(invalid("duplicate historical feature input alias"));
+        }
+    }
+    let anchor_node = *inputs.get(anchor).ok_or_else(|| invalid("missing historical decision anchor input"))?;
+    let mut upstream = anchor_node;
     let mut stages = Vec::new();
     let mut feedback = false;
     let mut stage_nodes = BTreeSet::new();
@@ -563,9 +579,31 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let feature_config = config(upstream, "feature.indicator_pack")?;
     let source_node = input(upstream, "bars", "$.data.bars")?;
     let source_config = config(source_node, "source.market_bars")?;
-    let shared_source = usize::from(stage_nodes.contains(source_node));
+    let (symbol, timeframe) = asof::source_identity(source_config)?;
+    let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
-    let node_count = 4 + stage_nodes.len() + usize::from(feedback) - shared_source - shared_features;
+    let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, decision, upstream, source_node]).collect();
+    let mut extras = Vec::new();
+    let mut extra_packs = BTreeSet::new();
+    for (&alias, &node) in &inputs {
+        if alias == anchor || node == anchor_node {
+            continue;
+        }
+        if !extra_packs.insert(node) || counted.contains(node) {
+            return Err(invalid("unsupported shared branch in named historical feature inputs"));
+        }
+        let features = config(node, "feature.indicator_pack")?;
+        let source = input(node, "bars", "$.data.bars")?;
+        let branch_source = config(source, "source.market_bars")?;
+        if !graph.incoming(source).is_empty() || asof::source_identity(branch_source)? != (symbol,timeframe) {
+            return Err(invalid("named historical feature inputs require the same primary bar clock"));
+        }
+        counted.extend([node, source]);
+        extras.push((alias, Features::compile(features,width)?));
+    }
+    let node_count = counted.len() + usize::from(feedback);
+    let edge_count = 3 + stages.len() + usize::from(feedback) + extra_edges - shared_features
+        + inputs.len().saturating_sub(1) + extras.len();
     let evaluation = &workflow["workflowConfig"];
     let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
     let evaluation_supported = if stateful {
@@ -575,7 +613,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         !feedback && evaluation["evaluationMode"] == "vectorized"
     };
     if workflow["nodes"].as_array().map(Vec::len) != Some(node_count)
-        || workflow["edges"].as_array().map(Vec::len) != Some(3 + stages.len() + usize::from(feedback) + extra_edges - shared_features)
+        || workflow["edges"].as_array().map(Vec::len) != Some(edge_count)
         || !graph.incoming(source_node).is_empty()
         || !evaluation_supported
         || workflow["executionProfile"]["timezone"] != "America/New_York"
@@ -584,8 +622,6 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
 
-    let (symbol, timeframe) = asof::source_identity(source_config)?;
-    let width = timeframe_width(timeframe).expect("validated native market resolution");
     let features = Features::compile(feature_config, width)?;
     let mut names = features.names.clone();
     let mut steps = Vec::with_capacity(stages.len());
@@ -637,7 +673,18 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     if simulation {
         variables.insert("simulationReplay".into(), json!(true));
     }
-    let rules = DecisionRules::compile(decision_config, &names, decision_alias, stateful, causal_availability, &Value::Object(variables))?;
+    let anchor_width = names.len();
+    let mut layouts: BTreeMap<String,Vec<String>> = inputs.iter().filter(|(_, node)| **node == anchor_node)
+        .map(|(&alias, _)| (alias.to_owned(),names.clone())).collect();
+    let mut additional_features = Vec::with_capacity(extras.len());
+    for (alias, branch) in extras {
+        let mut layout = vec![String::new(); names.len()];
+        layout.extend(branch.names.iter().cloned());
+        names.extend(branch.names.iter().map(|field| format!("{alias}.{field}")));
+        layouts.insert(alias.to_owned(),layout);
+        additional_features.push(branch);
+    }
+    let rules = DecisionRules::compile(decision_config, &layouts, stateful, causal_availability, &Value::Object(variables))?;
     if feedback {
         rules.check_feedback_identity()?;
     }
@@ -645,7 +692,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         && workflow["runtimeSpecs"].as_object().is_some_and(|specs| {
             specs.keys().all(|key| matches!(key.as_str(), "riskSpec" | "eeSpec"))
         });
-    let program = Program { symbol, timeframe, width, features, steps, names, rules, lifecycle, feedback, stateful };
+    let program = Program { symbol, timeframe, width, features, additional_features, anchor_width, steps, names, rules, lifecycle, feedback, stateful };
     if let Some(universe) = workflow["universeSpec"]["symbols"].as_array()
         && program.context_sources().iter().any(|(symbol, _)| !universe.iter().any(|asset| asset == symbol))
     {
@@ -695,7 +742,7 @@ fn execute(
         let ledger = program.ledger(&workflow, score_start, plan.mode(), plan.execution, plan.risk_enabled())?;
         let capture = report::Capture::new(output, plan, score_start, input_end, report_only, super::studio::trace::DEFAULT_LIMIT)?;
         let input = program.replay_report(&workflow, bars.into_iter().map(Ok), ledger, capture, plan, score_start, digest)?;
-        return studio::build(input, output, plan.task()?, report_only, started, true, None);
+        return studio::build(input, output, plan.task()?, report_only, started, true, None, None);
     }
     let lower = match mode {
         Some(SignalTraceTask::Simulation { input_start }) => input_start,
@@ -831,6 +878,13 @@ impl<'workflow> Program<'workflow> {
                 }
             }
         }
+        if !self.additional_features.is_empty() {
+            row.resize(self.anchor_width, ScalarValue::Null);
+            for branch in &mut self.additional_features {
+                row.extend(branch.step(bar, clock, index)?);
+            }
+        }
+        self.rules.materialize_groups(&mut row)?;
         Ok((row, transitions))
     }
 

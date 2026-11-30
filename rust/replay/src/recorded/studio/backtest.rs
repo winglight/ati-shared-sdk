@@ -20,6 +20,31 @@ pub(super) struct Report {
     chart: Chart,
 }
 
+impl Report {
+    pub(super) fn inline_baseline(&self, input: &ReportInput, data: &Data, trades: &[Trade<'_>]) -> crate::backtest_analysis::Baseline {
+        use crate::backtest_analysis::{Baseline, Trade as AnalysisTrade, number};
+
+        let report = Value::Object(["runId", "request", "workflow", "universe", "execution", "trades", "propFirmEvaluation"]
+            .into_iter().filter_map(|key| self.fields.get(key).map(|value| (key.to_owned(), value.clone()))).collect());
+        let execution = &report["execution"];
+        let submitted = &report["request"]["execution"];
+        let point = number(&execution["pointValue"]).filter(|value| *value != 0.0)
+            .or_else(|| number(&submitted["pointValue"])).unwrap_or(1.0);
+        let tick = number(&execution["tickValue"])
+            .unwrap_or_else(|| number(&submitted["slippageModel"]["tickSize"]).unwrap_or(0.25) * point);
+        Baseline {
+            report, initial_cash:input.spec.initial_cash,current_quantity:input.spec.quantity,
+            commission:data.fees,tick_value:if tick > 0.0 {tick} else {1.0},
+            daily_pnl:self.curves.daily_pnl.clone(),
+            trades:trades.iter().map(|trade| AnalysisTrade {
+                quantity:trade.row["quantity"].as_f64().expect("settled trade quantity"),pnl:trade.exit.net,
+                entry_time:Some(utc_clock(trade.fill.time)),exit_time:Some(utc_clock(trade.exit.time)),
+                new_york_day:Some(super::super::account::date(trade.exit.settlement_day)),
+            }).collect(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Curves {

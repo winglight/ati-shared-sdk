@@ -23,6 +23,10 @@ pub(super) fn market_close_day(bar: Bar) -> i64 {
     (local_open_clock(bar) + bar.end - bar.start).div_euclid(DAY)
 }
 
+pub(super) fn market_time_day(bar: Bar, epoch: i64) -> i64 {
+    (local_open_clock(bar) + epoch - bar.start).div_euclid(DAY)
+}
+
 pub(super) fn regular_hours(bar: Bar) -> bool {
     let clock = local_open_clock(bar);
     (clock.div_euclid(DAY) + 3).rem_euclid(7) < 5

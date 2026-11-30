@@ -70,39 +70,64 @@ class AnalysisJournal(ReportJournal):
         return [StudioBacktestTradeRecord.model_validate(trade) for trade in self.trades.values()]
 
 
-def observe_monte_carlo(runner, output, rust_bin):
-    from ati_shared_sdk.common.monte_carlo.schemas import MonteCarloAnalysisConfig, MonteCarloInputSet
-    from ati_shared_sdk.common.rust_historical import run_backtest_analysis
+def backtest_analysis_options(run_id, request):
+    from strategy_studio_service.monte_carlo_schemas import StudioMonteCarloAnalysisCreateRequest
+
+    config = request.post_run_analyses.monte_carlo
+    assert config.enabled
+    return StudioMonteCarloAnalysisCreateRequest(
+        sourceType="backtest", sourceRunId=run_id, seed=config.seed,
+        iterationCount=config.iteration_count, profile=config.profile, methods=config.methods,
+        constraints=config.constraints, positionSizing=config.position_sizing,
+        stress=config.stress or {"slippageTicks":[0,1,2,4], "commissionMultipliers":[1,1.5,2],
+                                 "fillFailureRates":[0,0.02,0.05], "latencySeconds":[0,5,30]},
+    )
+
+
+class InlineBacktestWorker(studio.RustHistoricalWorker):
+    def __init__(self, rust_bin, evidence_root):
+        super().__init__(rust_bin, evidence_root=evidence_root)
+        self.analysis = None
+
+    async def execute(self, kind, run_id, workflow, request, market_data, **options):
+        config = backtest_analysis_options(run_id, request)
+        inline = {"analysisId":"local-studio-parity","seed":config.seed,"reportSeed":config.seed,
+                  "iterationCount":config.iteration_count,"methods":config.methods,"constraints":config.constraints,
+                  "stress":config.stress,"sizing":config.position_sizing,"profile":config.profile}
+
+        def receive(report):
+            self.analysis = report
+
+        return await super().execute(
+            kind, run_id, workflow, request, market_data, inline_backtest_analysis=inline,
+            on_backtest_analysis=receive, **options,
+        )
+
+
+def observe_monte_carlo(runner, output, adapter):
+    from ati_shared_sdk.common.monte_carlo.inputs import stable_input_hash
+    from ati_shared_sdk.common.monte_carlo.schemas import MonteCarloInputSet, MonteCarloReport
     from strategy_studio_service.monte_carlo_execution import compute_frozen_analysis
     from strategy_studio_service.monte_carlo_runner import StudioMonteCarloRunner
-    from strategy_studio_service.monte_carlo_schemas import StudioMonteCarloAnalysisCreateRequest
 
     analysis = StudioMonteCarloRunner(None, backtest_runner=runner)
 
     async def after_completion(run_id, request):
         try:
-            config = request.post_run_analyses.monte_carlo
-            assert config.enabled
-            options = StudioMonteCarloAnalysisCreateRequest(
-                sourceType="backtest", sourceRunId=run_id, seed=config.seed,
-                iterationCount=config.iteration_count, profile=config.profile,
-                stress={"slippageTicks": [0, 1, 2, 4], "commissionMultipliers": [1, 1.5, 2],
-                        "fillFailureRates": [0, 0.02, 0.05], "latencySeconds": [0, 5, 30]},
-            )
+            options = backtest_analysis_options(run_id, request)
             frozen = await analysis.freeze_inputs(options)
-            if rust_bin is None:
+            if adapter is None:
                 report = compute_frozen_analysis("local-studio-parity", options, frozen)
             else:
-                normalized = MonteCarloAnalysisConfig(
-                    seed=options.seed, iterationCount=options.iteration_count, methods=options.methods,
-                    constraints=options.constraints, stress=options.stress, positionSizing=options.position_sizing,
-                )
-                result = await run_backtest_analysis(
-                    rust_bin, "local-studio-parity", MonteCarloInputSet.model_validate(frozen["inputSet"]),
-                    normalized, backtest_report=frozen["backtestReport"], profile=options.profile,
-                    profile_snapshot=options.profile_snapshot,
-                )
-                report = result.model_dump(mode="json", by_alias=True)
+                input_set = MonteCarloInputSet.model_validate(frozen["inputSet"])
+                native = adapter.analysis
+                expected = {"type":"backtest","runId":run_id,"workflowId":input_set.workflow_id,
+                            "workflowVersion":input_set.workflow_version}
+                if native is None or native["source"] != expected:
+                    raise ValueError("Native inline Backtest analysis does not identify its input run")
+                report = MonteCarloReport.model_validate(
+                    native | {"source": expected | {"inputHash":stable_input_hash(input_set)}},
+                ).model_dump(mode="json", by_alias=True)
             output.update(input=frozen["inputSet"], report=report)
         except Exception as error:
             output["error"] = str(error)
@@ -117,7 +142,12 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     run_id = packet["runId"]
     held = packet["summary"] | {"symbols": request.symbols, "startTime": request.start_time, "endTime": request.end_time}
     evidence_root = None if args.report_only else args.output
-    adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root) if implementation == "rust" else None
+    adapter = None
+    if implementation == "rust":
+        if monte_carlo is not None:
+            adapter = InlineBacktestWorker(args.rust_bin, evidence_root)
+        else:
+            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root)
     if adapter:
         await adapter.check_request(kind, service.workflow, request)
     journal_type = AnalysisJournal if monte_carlo is not None else ReportJournal
@@ -125,7 +155,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     backtest = studio.StudioBacktestRunner(service, repository=journal, historical_market_data=market,
                                           rust_historical_worker=adapter)
     if monte_carlo is not None:
-        observe_monte_carlo(backtest, monte_carlo, args.rust_bin if adapter else None)
+        observe_monte_carlo(backtest, monte_carlo, adapter)
     start = perf_counter()
     if kind == "backtest":
         summary = studio.StudioBacktestRunSummary.model_validate(held)
@@ -518,7 +548,7 @@ async def verify(args):
                 difference = first_diff(python_analysis, rust_analysis)
                 if difference:
                     raise ValueError(f"Backtest Monte Carlo differs at {difference}")
-                proof["backtestMonteCarlo"] = {"completeAnalysis": True, "nativeAnalysis": True, "iterations": 200}
+                proof["backtestMonteCarlo"] = {"completeAnalysis": True, "sameRustProcess": True, "iterations": 200}
             if kind == "simulation" and args.simulation_stress:
                 proof["inlineSimulationStress"] = compare_simulation_stress(args.output, packet["runId"])
             (args.output / f"{kind}-parity.json").write_text(json.dumps(proof, indent=2) + "\n")

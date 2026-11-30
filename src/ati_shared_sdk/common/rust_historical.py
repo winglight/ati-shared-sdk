@@ -69,7 +69,8 @@ async def run_simulation_stress(executable, analysis_id, input_set, config, *, g
 
 
 async def run_backtest_analysis(executable, analysis_id, input_set, config, *, backtest_report,
-                                profile, profile_snapshot=None, generated_at=None):
+                                profile, profile_snapshot=None, generated_at=None,
+                                batch_input=None, batch_id=None):
     """Build a Studio analysis from the frozen completed backtest inputs."""
     from .monte_carlo.inputs import stable_input_hash
 
@@ -100,6 +101,9 @@ async def run_backtest_analysis(executable, analysis_id, input_set, config, *, b
         "trades": [trade_wire(trade) for trade in input_set.trades], "dailyPnl": input_set.daily_pnl,
         "backtestReport": backtest_report, "profile": profile, "profileSnapshot": profile_snapshot or None,
     }
+    source_batch = input_set if input_set.source_type == "backtest_batch" else batch_input
+    if source_batch is not None:
+        payload.update(batchRuns=source_batch.batch_runs, batchMetadata=source_batch.metadata, batchId=batch_id)
     return await _run_analysis(executable, "historical-studio-backtest-analysis", payload)
 
 
@@ -218,6 +222,7 @@ def _encode_plan(
     backtest_metadata: Mapping[str, Any] | None = None,
     execution_start: datetime | None = None,
     inline_stress: Mapping[str, Any] | None = None,
+    inline_backtest_analysis: Mapping[str, Any] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
 ) -> bytes:
@@ -238,6 +243,8 @@ def _encode_plan(
         payload["executionStart"] = _epoch(execution_start)
     if inline_stress is not None:
         payload["inlineStress"] = inline_stress
+    if inline_backtest_analysis is not None:
+        payload["inlineBacktestAnalysis"] = inline_backtest_analysis
     timeframe = request.get("timeframe")
     instrument = _freeze_futures_execution(kind, request)
     if instrument is not None:
@@ -350,6 +357,8 @@ async def run_historical_studio(
     backtest_metadata: Mapping[str, Any] | None = None,
     execution_start: datetime | None = None,
     inline_stress: Mapping[str, Any] | None = None,
+    inline_backtest_analysis: Mapping[str, Any] | None = None,
+    on_backtest_analysis: Callable[[dict[str, Any]], None] | None = None,
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
@@ -362,10 +371,13 @@ async def run_historical_studio(
     """
     if inline_stress is not None and (kind != "simulation" or report_decoder is not None):
         raise ValueError("RUST_STUDIO_INLINE_STRESS_REQUIRES_SIMULATION_REPORT")
+    if inline_backtest_analysis is not None and kind != "backtest":
+        raise ValueError("RUST_STUDIO_INLINE_ANALYSIS_REQUIRES_BACKTEST_REPORT")
     plan = _encode_plan(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
         start=start, end=end, request_identity=request_identity, report_only=report_only,
         chart=chart, backtest_metadata=backtest_metadata, execution_start=execution_start, inline_stress=inline_stress,
+        inline_backtest_analysis=inline_backtest_analysis,
         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
     )
     process = await asyncio.create_subprocess_exec(
@@ -425,6 +437,14 @@ async def run_historical_studio(
                     or not isinstance(analysis.get("orders"), list)):
                 raise ValueError("RUST_STUDIO_INLINE_STRESS_RECEIPT_INVALID")
             report["_nativeInlineStress"] = analysis
+        if inline_backtest_analysis is not None:
+            sidecar = await asyncio.to_thread((output / "backtest-analysis.json").read_bytes)
+            analysis = json.loads(sidecar)
+            if (analysis.get("analysisId") != inline_backtest_analysis["analysisId"]
+                    or analysis.get("source", {}).get("runId") != run_id):
+                raise ValueError("RUST_STUDIO_INLINE_BACKTEST_ANALYSIS_RECEIPT_INVALID")
+            if on_backtest_analysis is not None:
+                on_backtest_analysis(analysis)
         return report
     except (BrokenPipeError, ConnectionResetError) as error:
         await process.wait()

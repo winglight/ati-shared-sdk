@@ -19,7 +19,7 @@ struct Config {
     entry_execution_gate: Option<String>,
     require_causal_availability: Option<bool>,
     feature_set_combine: BTreeMap<String, Combine>,
-    feature_sets: [RuleGroup; 1],
+    feature_sets: Vec<RuleGroup>,
     #[serde(default)]
     parameters: BTreeMap<String, Value>,
     #[serde(default)]
@@ -44,7 +44,8 @@ impl Default for Alignment {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuleGroup {
-    input_alias: String,
+    input_alias: Option<String>,
+    input_aliases: Option<Vec<String>>,
     entry_combine: Combine,
     exit_combine: Combine,
     entry_rules: Vec<RuleDefinition>,
@@ -57,8 +58,18 @@ struct RuleGroup {
     exit_must: BTreeSet<String>,
 }
 
+impl RuleGroup {
+    fn aliases(&self) -> Vec<&str> {
+        let names: Vec<_> = self.input_aliases.iter().flatten().map(|name| name.trim())
+            .filter(|name| !name.is_empty()).collect();
+        if !names.is_empty() { return names; }
+        self.input_alias.as_deref().map(str::trim).filter(|name| !name.is_empty()).into_iter().collect()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 enum Combine { All, Any, NOfAll }
 
 #[derive(Deserialize)]
@@ -326,6 +337,10 @@ impl Phase {
         };
         (applicable && accepted).then_some(ids)
     }
+
+    fn applies(&self, side: &str) -> bool {
+        self.rules.iter().any(|rule| rule.side.is_empty() || rule.side == side || rule.side == "both")
+    }
 }
 
 pub(super) struct DecisionRules {
@@ -333,6 +348,11 @@ pub(super) struct DecisionRules {
     sides: Vec<(&'static str, &'static str, &'static str)>,
     entry: Phase,
     exit: Phase,
+    groups: Vec<(Phase, Phase)>,
+    entry_combine: Combine,
+    exit_combine: Combine,
+    merges: Vec<(String, Vec<usize>)>,
+    features_width: usize,
 }
 
 // The declaration order also supplies the sorted keys used by source identities.
@@ -366,13 +386,14 @@ impl DecisionRules {
         }
     }
 
-    pub(super) fn compile(config: &Value, names: &[String], edge_alias: Option<&str>, stateful: bool,
+    pub(super) fn compile(config: &Value, layouts: &BTreeMap<String, Vec<String>>, stateful: bool,
                          causal_availability: bool, runtime: &Value) -> Result<Self> {
         let config: Config = serde_json::from_value(config.clone())?;
-        let [group] = config.feature_sets;
         if config.version != "signal_rule_engine.dsl.v3" || config.alignment.mode != "exact"
             || config.alignment.on_missing != "unknown" || config.unknown_policy != "no_signal"
-            || config.anchor_input != group.input_alias || edge_alias != Some(group.input_alias.as_str())
+            || !layouts.contains_key(&config.anchor_input)
+            || config.feature_sets.iter().flat_map(RuleGroup::aliases).collect::<BTreeSet<_>>()
+                != layouts.keys().map(String::as_str).collect()
             || config.require_causal_availability == Some(true) && !causal_availability
             || config.feature_set_combine.iter().any(|(key, combine)| !matches!(key.as_str(), "entry" | "exit") || matches!(combine, Combine::NOfAll))
         {
@@ -389,20 +410,74 @@ impl DecisionRules {
             "long_short" => vec![("long", "BUY", "EXIT_LONG"), ("short", "SELL", "EXIT_SHORT")],
             _ => return Err(invalid("unsupported single-clock signal direction")),
         };
-        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let template_names: Vec<_> = layouts[&config.anchor_input].iter().map(String::as_str).collect();
         let parameters = Parameters { node: &config.parameters, runtime };
+        let compile_template = |template| Phase::compile(Combine::All, Vec::new(), template, &template_names,
+            &config.anchor_input, None, BTreeSet::new(), &parameters, &sides);
+        let entry = compile_template(config.signal_template)?;
+        let exit = compile_template(config.exit_signal_template)?;
+        let mut groups = Vec::with_capacity(config.feature_sets.len());
+        let mut group_names = BTreeSet::new();
+        let mut merges = Vec::new();
+        let features_width = layouts.values().map(Vec::len).max().unwrap_or(0);
+        for group in config.feature_sets {
+            let aliases = group.aliases();
+            let name = aliases.join("+");
+            if aliases.is_empty() || !group_names.insert(name.clone()) {
+                return Err(invalid("duplicate historical signal group alias"));
+            }
+            let names: Vec<_> = if let [alias] = aliases.as_slice() {
+                layouts[*alias].iter().map(String::as_str).collect()
+            } else {
+                let mut slots = BTreeMap::<&str,Vec<usize>>::new();
+                for alias in aliases {
+                    for (index, field) in layouts[alias].iter().enumerate().filter(|(_,field)| !field.is_empty()) {
+                        slots.entry(field.as_str()).or_default().push(index);
+                    }
+                }
+                let mut names = vec!["";features_width + merges.len()];
+                for (field, slots) in slots {
+                    if let [slot] = slots.as_slice() {
+                        names[*slot] = field;
+                    } else {
+                        merges.push((field.to_owned(),slots));
+                        names.push(field);
+                    }
+                }
+                names
+            };
+            groups.push((
+                Phase::compile(group.entry_combine,group.entry_rules,Template::default(),&names,&name,
+                    group.entry_minimum_matches,group.entry_must,&parameters,&sides)?,
+                Phase::compile(group.exit_combine,group.exit_rules,Template::default(),&names,&name,
+                    group.exit_minimum_matches,group.exit_must,&parameters,&sides)?,
+            ));
+        }
         Ok(Self {
-            flat_gate,
-            entry: Phase::compile(group.entry_combine, group.entry_rules, config.signal_template, &names, &group.input_alias,
-                group.entry_minimum_matches, group.entry_must, &parameters, &sides)?,
-            exit: Phase::compile(group.exit_combine, group.exit_rules, config.exit_signal_template, &names, &group.input_alias,
-                group.exit_minimum_matches, group.exit_must, &parameters, &sides)?,
-            sides,
+            flat_gate, entry, exit, groups, sides,
+            entry_combine:config.feature_set_combine.get("entry").copied().unwrap_or(Combine::All),
+            exit_combine:config.feature_set_combine.get("exit").copied().unwrap_or(Combine::Any),
+            merges,features_width,
         })
     }
 
+    pub(super) fn materialize_groups(&self, row: &mut Vec<ScalarValue>) -> Result<()> {
+        if self.merges.is_empty() { return Ok(()); }
+        row.resize(self.features_width, ScalarValue::Null);
+        for (field, slots) in &self.merges {
+            let mut values = slots.iter().map(|&slot| &row[slot]).filter(|value| !matches!(value, ScalarValue::Null));
+            let first = values.next().unwrap_or(&ScalarValue::Null);
+            if values.any(|value| !equal(first.as_scalar(), value.as_scalar())) {
+                return Err(invalid(format!("historical decision feature collision: {field}")));
+            }
+            row.push(first.clone());
+        }
+        Ok(())
+    }
+
     pub(super) fn history_capacity(&self, stateful: bool) -> usize {
-        let lookback = self.entry.rules.iter().chain(&self.exit.rules).map(|rule| rule.lookback).max().unwrap_or(0);
+        let lookback = self.groups.iter().flat_map(|(entry, exit)| entry.rules.iter().chain(&exit.rules))
+            .map(|rule| rule.lookback).max().unwrap_or(0);
         if stateful { lookback.min(1).max(usize::from(self.flat_gate)) } else { lookback }
     }
 
@@ -411,7 +486,21 @@ impl DecisionRules {
         let mut signals = Vec::new();
         for (entry, phase) in [(true, &self.entry), (false, &self.exit)] {
             for &(side, entry_action, exit_action) in &self.sides {
-                let Some(matched_ids) = phase.match_rules(side, row, history) else { continue };
+                let mut matching = Vec::new();
+                let (mut passes, mut applicable) = (0, 0);
+                for (entry_group, exit_group) in &self.groups {
+                    let group = if entry { entry_group } else { exit_group };
+                    if let Some(ids) = group.match_rules(side, row, history) {
+                        matching.extend(ids);
+                        passes += 1;
+                        applicable += 1;
+                    } else if group.applies(side) {
+                        applicable += 1;
+                    }
+                }
+                let combine = if entry { self.entry_combine } else { self.exit_combine };
+                if passes == 0 || matches!(combine, Combine::All) && passes != applicable { continue; }
+                let matched_ids = matching;
                 let price = phase.price_by_side.as_ref().and_then(|prices| prices.get(side)).or(phase.price.as_ref())
                     .and_then(|value| match value.read(row).as_scalar() {
                     Scalar::Number(value) => Some(value),

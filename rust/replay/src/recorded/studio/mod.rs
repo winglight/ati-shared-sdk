@@ -355,12 +355,13 @@ pub fn run(
     let clock = Instant::now();
     fs::create_dir(output)?;
     let input = execute(fixture, &output.join("rust-features"), smoke, true)?;
-    build(input, output, task, report_only, clock, true, None)
+    build(input, output, task, report_only, clock, true, None, None)
 }
 
 pub(super) fn build(
     mut input: ReportInput, output: &Path, task: Task, report_only: bool, clock: Instant, verify_readback: bool,
     inline_stress: Option<crate::simulation_stress::Config>,
+    inline_backtest_analysis: Option<crate::backtest_analysis::InlineConfig>,
 ) -> Result<()> {
     let native = clock.elapsed().as_secs_f64();
     let report_started = Instant::now();
@@ -414,6 +415,10 @@ pub(super) fn build(
             backtest::engineering_performance(native, report_started.elapsed().as_secs_f64()));
         report.fields.insert("executionTrace".into(), trace);
         report.fields.insert("generatedAt".into(), generated_at());
+        if let Some(config) = inline_backtest_analysis {
+            let analysis = config.analyze(report.inline_baseline(&input, &data, &trades))?;
+            write_json(output, "backtest-analysis.json", &analysis)?;
+        }
         write_report(output, &report, verify_readback)?;
         let mut fields = report.fields.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
         fields.extend(["chart".into(), "curves".into()]);

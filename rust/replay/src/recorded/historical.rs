@@ -48,6 +48,7 @@ struct Plan {
     account_configuration: Option<Value>,
     instrument: Option<single_clock::report::Instrument>,
     inline_stress: Option<crate::simulation_stress::Config>,
+    inline_backtest_analysis: Option<crate::backtest_analysis::InlineConfig>,
 }
 
 #[derive(Deserialize)]
@@ -523,8 +524,13 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     check_envelope(&plan)?;
     let task = Task::parse(&plan.kind)?;
     let inline_stress = plan.inline_stress.take();
+    let inline_backtest_analysis = plan.inline_backtest_analysis.take();
     if inline_stress.is_some() && (!matches!(task,Task::Simulation) || plan.request["postRunAnalyses"]["monteCarloStress"]["enabled"]!=true) {
         return Err(invalid("inline stress is not enabled for the historical task"));
+    }
+    if inline_backtest_analysis.is_some() && (!matches!(task, Task::Backtest)
+        || plan.request["postRunAnalyses"]["monteCarlo"]["enabled"] != true) {
+        return Err(invalid("inline backtest analysis is not enabled for the historical task"));
     }
     if let Some(width) = native_workflow_width(&plan) {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
@@ -565,7 +571,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
             return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
         }
         // The worker transport owns the report readback after successful exit.
-        return studio::build(input, output, task, report_only, clock, false, inline_stress);
+        return studio::build(input, output, task, report_only, clock, false, inline_stress, inline_backtest_analysis);
     }
     let (cash, slippage_ticks) = check_request(&plan, task)?;
     if plan.backtest_metadata.is_some() && !matches!(task, Task::Backtest) {
@@ -615,7 +621,7 @@ pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit
     if source.read(&mut [0])? != 0 {
         return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
     }
-    studio::build(input, output, task, plan.report_only, clock, false, inline_stress)
+    studio::build(input, output, task, plan.report_only, clock, false, inline_stress, inline_backtest_analysis)
 }
 
 #[cfg(test)]
