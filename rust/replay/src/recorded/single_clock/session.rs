@@ -190,6 +190,66 @@ fn parse_sessions(rows: &Value, symbol: &str) -> Result<Arc<[Session]>> {
     Ok(sessions.into())
 }
 
+pub(super) struct CandidateCalendar(Arc<[Session]>);
+
+impl CandidateCalendar {
+    pub(super) fn from_request(request: &Value, symbol: &str) -> Result<Self> {
+        parse_sessions(&request["execution"]["researchSessionWindows"], symbol).map(Self)
+    }
+
+    pub(super) fn validate(&self, bar: Bar, candidate: &Value) -> Result<f64> {
+        if candidate["candidateClockProfile"] != "RTH_1M_TO_5M_V1" {
+            return Err(invalid("candidate_clock_metadata_profile_mismatch"));
+        }
+        if candidate["candidateTimeframe"] != "5m" {
+            return Err(invalid("candidate_clock_metadata_timeframe_mismatch"));
+        }
+        let label = bar.start * MICROS;
+        let completion = bar.end * MICROS;
+        let event = stamp(&candidate["candidateEventTime"])?;
+        let available = candidate.get("candidateAvailableAt").map(stamp).transpose()?.unwrap_or(completion);
+        if available != completion || completion != label + 60 * MICROS || event != completion - 300 * MICROS {
+            return Err(invalid("candidate_clock_execution_alignment_invalid"));
+        }
+        let session = self.0.partition_point(|session| session.open <= label).checked_sub(1)
+            .map(|index| &self.0[index]).filter(|session| label < session.close)
+            .ok_or_else(|| invalid("candidate_clock_bound_session_missing"))?;
+        if event < session.open + 900 * MICROS || available >= session.close || (event - session.open) % (300 * MICROS) != 0 {
+            return Err(invalid("candidate_clock_session_alignment_invalid"));
+        }
+        candidate["candidateAtr20"].as_f64().filter(|atr| atr.is_finite() && *atr > 0.0)
+            .ok_or_else(|| invalid("candidate_clock_native_atr20_missing_or_invalid"))
+    }
+}
+
+#[cfg(test)]
+mod candidate_clock_tests {
+    use super::*;
+
+    #[test]
+    fn rth_candidate_validates_independent_identity_before_early_close() {
+        let request = json!({"execution":{"researchSessionWindows":[{
+            "sessionOpen":"2025-11-28T14:30:00Z", "sessionClose":"2025-11-28T18:00:00Z", "symbol":"MNQ"
+        }]}});
+        let calendar = CandidateCalendar::from_request(&request, "MNQ").unwrap();
+        let bar_at = |clock: &str| {
+            let start = DateTime::parse_from_rfc3339(clock).unwrap().timestamp();
+            Bar {start, end:start+60, open:100.0, high:101.0, low:99.0, close:100.0,
+                volume:1.0, ny_close_second:0, source_flags:0}
+        };
+        let mut metadata = json!({"candidateTimeframe":"5m","candidateClockProfile":"RTH_1M_TO_5M_V1",
+            "candidateEventTime":"2025-11-28T14:45:00Z","candidateAtr20":5.25});
+        let accepted = bar_at("2025-11-28T14:49:00Z");
+        assert_eq!(calendar.validate(accepted, &metadata).unwrap(), 5.25);
+        metadata["candidateAvailableAt"] = json!("2025-11-28T14:51:00Z");
+        assert!(calendar.validate(accepted, &metadata).unwrap_err().to_string().contains("execution_alignment"));
+        metadata["candidateAvailableAt"] = json!("2025-11-28T18:00:00Z");
+        metadata["candidateEventTime"] = json!("2025-11-28T17:55:00Z");
+        assert!(calendar.validate(bar_at("2025-11-28T17:59:00Z"), &metadata)
+            .unwrap_err().to_string().contains("session_alignment"));
+    }
+}
+
 impl FixedCalendar {
     fn sessions(&self, policy: &Value) -> Result<Arc<[Session]>> {
         if self.policy != *policy || self.rows.windows(2).any(|rows| rows[0].1 > rows[1].0) {

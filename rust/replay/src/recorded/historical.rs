@@ -785,12 +785,24 @@ fn take_candidate_capture(plan: &mut Plan, admission: bool) -> Result<(String, O
     let source_identity = plan.candidate_source_identity.take();
     let capture = &plan.request["candidateLedgerCapture"];
     let has_binding = plan.request["marketDataSourceBindings"].as_object().is_some_and(|bindings| !bindings.is_empty());
-    if plan.kind != "simulation" || capture["enabled"] != true || capture["clockProfile"] != "PRIMARY_BAR"
+    let alternate_clock = capture["clockProfile"] == "RTH_1M_TO_5M_V1";
+    if plan.kind != "simulation" || capture["enabled"] != true || !matches!(capture["clockProfile"].as_str(),
+        Some("PRIMARY_BAR" | "RTH_1M_TO_5M_V1"))
         || plan.daily_clock_owner.is_some() || plan.request["workflowVersion"].is_null()
         || has_binding != source_identity.is_some() && !(admission && plan.request["marketDataSnapshotLocator"].is_null())
         || source_identity.as_ref().is_some_and(|identity| identity["endExclusive"] != true)
     {
         return Err(invalid("unsupported isolated candidate clock or task"));
+    }
+    if alternate_clock {
+        if plan.request["timeframe"] != "1m" {
+            return Err(invalid("candidate_clock_profile_timeframe_mismatch"));
+        }
+        let symbol = plan.request["symbols"][0].as_str().ok_or_else(|| invalid("candidate_clock_requires_bound_source"))?;
+        let binding = &plan.request["marketDataSourceBindings"][format!("{symbol}|1m")];
+        if binding["sourceVersionId"].as_str().is_none_or(str::is_empty) {
+            return Err(invalid("candidate_clock_requires_bound_source"));
+        }
     }
     plan.request["candidateLedgerCapture"]["enabled"] = json!(false);
     Ok((hash, source_identity))

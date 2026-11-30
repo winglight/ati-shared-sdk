@@ -1005,7 +1005,7 @@ async def verify(args):
                     packet["request"]["template"]["parameterSweep"]["targetSignalsPerDay"] = args.signal_target
                 if args.capture_candidate_ledger:
                     packet["request"]["workflowVersion"] = 1
-                    packet["request"]["candidateLedgerCapture"] = {"enabled": True}
+                    packet["request"]["candidateLedgerCapture"] = {"enabled": True, "clockProfile": args.candidate_clock_profile}
                 if args.simulation_overlay:
                     overlay = json.loads(args.simulation_overlay.read_text())
                     direct_overlays = ({"mlSignalScoreOverlay"}, {"mlTargetPositionOverlay"})
@@ -1222,6 +1222,7 @@ def main():
                         help="Freeze Python candidate counterfactuals from Redis market data")
     parser.add_argument("--bound-candidate-sources", action="store_true",
                         help="Include the frozen Redis source identity in candidate capture")
+    parser.add_argument("--candidate-clock-profile", choices=("PRIMARY_BAR", "RTH_1M_TO_5M_V1"), default="PRIMARY_BAR")
     parser.add_argument("--local-candidate-worker", action="store_true",
                         help="Run candidate capture through both Studio workers and compare persistence")
     parser.add_argument("--with-candidate-report", action="store_true",

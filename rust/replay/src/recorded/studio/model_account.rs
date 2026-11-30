@@ -350,6 +350,7 @@ pub(super) fn causal(report: &Value, model: &ModelReport, account: &Value, trade
     let mut blocked = 0;
     let mut vetted_holds = Vec::new();
     let mut accepted_holds = Vec::new();
+    let mut unevaluated_entries = Vec::new();
     for risk in &model.risk_events {
         let key = field(risk, "sourceSignalKey")?;
         let order_identity = take_fields(risk, &["sourceSignalKey", "timestamp", "symbol", "side"]);
@@ -365,7 +366,11 @@ pub(super) fn causal(report: &Value, model: &ModelReport, account: &Value, trade
         if !matches!(decision, "allow" | "block" | "degrade") { return Ok(None); }
         blocked += usize::from(decision == "block");
         match risk["side"].as_str() {
-            Some("BUY" | "SELL") if proofs.contains_key(key) => {}
+            Some("BUY" | "SELL") if proofs.contains_key(key) => {
+                if risk["ruleResults"].as_array().is_none_or(Vec::is_empty) {
+                    unevaluated_entries.push(key);
+                }
+            }
             Some("EXIT_LONG" | "EXIT_SHORT") if !proofs.contains_key(key) => non_entry += 1,
             Some("HOLD") if risk["signal"]["modelDecision"]["action"] == "VETO" && !proofs.contains_key(key) => {
                 vetted_holds.push(key);
@@ -411,12 +416,14 @@ pub(super) fn causal(report: &Value, model: &ModelReport, account: &Value, trade
         return Ok(None);
     }
     let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":vetted_holds.is_empty(),
-        "riskDecisionsSupported":true,"orderSourceCoverage":accepted_holds.is_empty(),"admissionClassified":true,"tradeSourceCoverage":true,
+        "riskDecisionsSupported":unevaluated_entries.is_empty(),"orderSourceCoverage":accepted_holds.is_empty(),
+        "admissionClassified":true,"tradeSourceCoverage":true,
         "uniqueTradeEvents":true,"filledEntryConservation":true,"entryIdentityMatches":true,"tradeChronology":true,
         "tradeEconomics":true,"accountRuleEvidence":true});
-    let missing_count = vetted_holds.len() + accepted_holds.len();
+    let missing_count = vetted_holds.len() + accepted_holds.len() + unevaluated_entries.len();
     let missing = vetted_holds.iter().map(|key|format!("riskSourceCoverage:{key}:unsupported_source_action"))
         .chain(accepted_holds.iter().map(|key|format!("orderSourceCoverage:{key}:missing_entry_disposition")))
+        .chain(unevaluated_entries.iter().map(|key|format!("riskDecisionsSupported:{key}:missing_evaluated_risk_rules")))
         .take(50).collect::<Vec<_>>();
     let issue_counts = if missing_count == 0 { json!({}) } else { json!({"missing":missing_count}) };
     Ok(Some(json!({"schemaVersion":"simulation-causal-evidence.v2","status":if missing.is_empty() {"PASS"} else {"INSUFFICIENT"},

@@ -806,6 +806,7 @@ struct EntryOrder {
     references: Value,
     effective_stop: Option<Value>,
     model_limit_price: Option<f64>,
+    candidate_atr: Option<f64>,
     route_owner: Option<super::routing::Ownership>,
 }
 
@@ -961,7 +962,9 @@ impl<'a> SourceSignal<'a> {
             source_time, source_index: index, source_occurrence, source_key: self.key,
             id: format!("pending-entry-{}", &digest[..16]), side, symbol: self.symbol.to_owned(),
             feedback_reference, next_open: self.next_open, required_exit: None, references, effective_stop,
-            model_limit_price: self.row["entryPrice"].as_f64(), route_owner,
+            model_limit_price: self.row["entryPrice"].as_f64(),
+            candidate_atr: self.row["metadata"]["candidateAtr20"].as_f64(),
+            route_owner,
         })
     }
 }
@@ -1082,6 +1085,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     first_market_close: Option<&'a super::market_close::Policy>,
     atr: Option<RollingTrueRange>,
     atr_period: usize,
+    candidate_entry_atr: bool,
     counts: BTreeMap<i64, u32>,
     lot: Option<Lot>,
     pending_entry: Option<EntryOrder>,
@@ -1441,6 +1445,7 @@ impl<'a> Ledger<'a> {
             days: BTreeMap::new(),
             identity_json: Vec::new(),
             projected_model: false,
+            candidate_entry_atr: false,
             execution: None,
             report_risk: None,
         })
@@ -1452,6 +1457,7 @@ impl<'a> Ledger<'a> {
 
     pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
         self.report_risk = plan.risk_spec.as_ref();
+        self.candidate_entry_atr = plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1";
         self.flatten_at_end = plan.request["execution"]["flattenAtEnd"] != false;
         self.research_equity = plan.research_session.is_some();
         self.research_close = plan.research_session.as_ref().and_then(super::research_session::Plan::terminal_close);
@@ -1781,6 +1787,10 @@ impl<'a> Ledger<'a> {
     }
 
     fn fill(&mut self, result: &mut Events, order: EntryOrder, bar: Bar, atr: Option<f64>) -> Result<bool> {
+        let atr = if self.candidate_entry_atr {
+            Some(order.candidate_atr.filter(|atr| atr.is_finite() && *atr > 0.0)
+                .ok_or_else(|| invalid("candidate_clock_native_atr20_missing_or_invalid"))?)
+        } else { atr };
         let at_close = matches!(self.terms.fill, FillModel::BarClose);
         let model_at_close = self.projected_model && at_close;
         let (time, raw, reason) = if model_at_close {

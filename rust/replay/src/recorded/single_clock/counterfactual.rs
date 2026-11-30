@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
 
-use super::{Program, report::Plan};
+use super::{Program, report::Plan, session::CandidateCalendar};
 use super::super::{Bar, account::utc_clock, ml_projection::{canonical_utf8, clock_label, executable_signal, hash},
     studio::{metrics::round, take_fields}};
 
@@ -19,20 +19,31 @@ pub(in crate::recorded) fn replay(
     scan.bind_policy(plan)?;
     let (source, atr) = program.candidate_scan(bars, start, &mut scan)?;
     let mut batches = BTreeMap::<i64, Vec<Value>>::new();
-    let signals = source.observations().into_iter().map(|observation| observation.signal).collect::<Vec<_>>();
-    for signal in &signals {
-        batches.entry(clock_label(signal)?).or_default().push(signal.clone());
+    let alternate_clock = plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1";
+    let calendar = alternate_clock.then(|| CandidateCalendar::from_request(&plan.request, program.source().0)).transpose()?;
+    let mut signals = Vec::new();
+    for observation in source.observations() {
+        let mut signal = observation.signal;
+        let clock = clock_label(&signal)?;
+        if let Some(calendar) = &calendar && matches!(signal["action"].as_str(), Some("BUY" | "SELL")) {
+            let index = bars.binary_search_by_key(&clock, |bar| bar.start)
+                .map_err(|_| invalid("candidate_clock_native_atr20_bar_missing"))?;
+            signal["atr"] = json!(calendar.validate(bars[index], &signal["metadata"])?);
+        }
+        batches.entry(clock).or_default().push(signal.clone());
+        signals.push(signal);
     }
     let timeframe = program.source().1;
     let risks = risk_before_candidates(program, workflow, plan, bars, start, &atr, batches, exit_override)?;
     let mut rows = Vec::with_capacity(risks.len());
     for (source_index, signal, risk_event) in risks {
         let source_bar = bars[source_index];
-        let event_time = utc_clock(source_bar.start);
+        let event_time = utc_clock(if alternate_clock { source_bar.end - 300 } else { source_bar.start });
+        let candidate_timeframe = if alternate_clock { "5m" } else { timeframe };
         let side = if signal["action"] == "BUY" {"LONG"} else {"SHORT"};
         let ordinal = rows.len()+1;
         let identity = json!({"sourceRunId":plan.run_id,"ordinal":ordinal,"eventTime":event_time,
-            "symbol":signal["symbol"],"timeframe":timeframe,"side":side});
+            "symbol":signal["symbol"],"timeframe":candidate_timeframe,"side":side});
         let candidate_id = format!("candidate_{}", &hash(&identity)?[..24]);
         let initial_risk = scan.candidate_initial_risk(&signal)
             .ok_or_else(|| invalid("candidate_ledger_capture_initial_risk_unavailable"))?;
@@ -54,17 +65,27 @@ pub(in crate::recorded) fn replay(
         for key in ["preEntryRisk", "riskDecision", "riskAdjustments"] {
             signal_context.remove(key);
         }
-        rows.push(json!({"candidateId":candidate_id,"sourceOrdinal":ordinal,"eventTime":event_time,
-            "availableAt":utc_clock(source_bar.end),"symbol":signal["symbol"],"timeframe":timeframe,"side":side,
+        let mut row = json!({"candidateId":candidate_id,"sourceOrdinal":ordinal,"eventTime":event_time,
+            "availableAt":utc_clock(source_bar.end),"symbol":signal["symbol"],"timeframe":candidate_timeframe,"side":side,
             "signalContext":signal_context,"riskStateBeforeCandidate":take_fields(&risk_event,
                 &["decision","source","quantity","reasons","ruleResults","adjustments"]),
             "acceptedByRule":matches!(risk_event["decision"].as_str(),Some("allow" | "degrade")),
-            "netRAfterEe":round(pnl/risk,10),"profitableAfterCosts":pnl>0.0,"outcomeAvailableAt":utc_clock(observed)}));
+            "netRAfterEe":round(pnl/risk,10),"profitableAfterCosts":pnl>0.0,"outcomeAvailableAt":utc_clock(observed)});
+        if alternate_clock {
+            row["executionEventTime"] = json!(utc_clock(source_bar.start));
+            row["executionAvailableAt"] = json!(utc_clock(source_bar.end));
+            row["executionTimeframe"] = json!(timeframe);
+        }
+        rows.push(row);
     }
     if rows.is_empty() { return Err(invalid("candidate_ledger_capture_requires_entry_candidates")); }
     let mut envelope = json!({"schemaVersion":"candidate-ledger.v1","upstreamStrategySpecRef":{
         "strategyId":plan.request["workflowId"],"version":plan.request["workflowVersion"],"specHash":workflow_hash},
         "sourceRunId":plan.run_id,"sourceSignalCount":rows.len(),"droppedCandidateCount":0,"coverageComplete":true,"rows":rows});
+    if alternate_clock {
+        envelope["candidateClockProfile"] = plan.request["candidateLedgerCapture"]["clockProfile"].clone();
+        envelope["executionTimeframe"] = json!(timeframe);
+    }
     if let Some(identity) = source_identity {
         envelope["sourceIdentity"] = identity.clone();
     }
