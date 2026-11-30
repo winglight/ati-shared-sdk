@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import nullcontext
 from datetime import UTC, datetime
+import gc
 import hashlib
 import json
 from math import ceil
@@ -12,7 +13,7 @@ from statistics import median
 from shutil import copytree
 import sys
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, thread_time
 
 from pydantic_core import from_json
 from redis.asyncio import Redis
@@ -846,15 +847,22 @@ async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources
                     raise RuntimeError(f"{kind} {implementation} exited {process.returncode}: {stderr.decode(errors='replace')}")
                 report_name = "studio-report.json" if direct else f"{kind}-{implementation}.json"
                 body = (target / report_name).read_bytes()
+                collections = [generation["collections"] for generation in gc.get_stats()]
+                decode_cpu_started = thread_time()
                 received = perf_counter()
                 reports[implementation] = from_json(body, allow_inf_nan=False, cache_strings="keys")
                 read = perf_counter()
+                decode_cpu = thread_time() - decode_cpu_started
+                collections = [generation["collections"] - before
+                               for generation, before in zip(gc.get_stats(), collections, strict=True)]
                 timings[implementation] = read - started
                 phases[implementation] = {
                     "startupThroughExitSeconds": exited - started,
                     "reportReadbackSeconds": read - exited,
                     "reportReadSeconds": received - exited,
                     "reportDecodeSeconds": read - received,
+                    "reportDecodeThreadCpuSeconds": decode_cpu,
+                    "reportDecodeGcCollections": collections,
                 }
                 receipts[implementation] = ({"nativeRedis": True, "preparedSources": native[1]} if direct else
                                             json.loads((target / "worker-receipt.json").read_bytes()))

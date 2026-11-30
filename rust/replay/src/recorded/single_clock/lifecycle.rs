@@ -868,6 +868,12 @@ fn rehashed_signal(run_id: &str, signal: &Value, bytes: &mut Vec<u8>) -> Result<
     Ok(format!("{:x}",Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes())))
 }
 
+#[derive(Default)]
+pub(super) struct WorkflowGuards<'a, 'workflow> {
+    pub(super) volatility: Option<&'a (Vec<&'static str>, Value)>,
+    pub(super) trend: Option<&'a super::trend_guard::Guard<'workflow>>,
+}
+
 impl<'a> SourceSignal<'a> {
     fn new(mut signal: Signal<'a>, run_id: Option<&str>, time: i64, bytes: &mut Vec<u8>, retain_exit: bool) -> Result<Self> {
         let next_open = NextOpen::parse(signal.metadata.as_ref(), time)?;
@@ -882,6 +888,14 @@ impl<'a> SourceSignal<'a> {
         let key = format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(bytes)?).as_bytes()));
         let row = if matches!(signal.action, "BUY" | "SELL") || retain_exit { serde_json::to_value(&signal)? } else { Value::Null };
         Ok(Self { row, key, action: signal.action, symbol: signal.symbol, timestamp: time, next_open })
+    }
+
+    fn reject_workflow_entry(&mut self, reason: &str) {
+        self.row["_runtimeRiskInputAction"] = json!(self.action);
+        self.row["action"] = json!("HOLD");
+        self.row["side"] = json!("HOLD");
+        self.row["reason"] = json!(reason);
+        self.action = "HOLD";
     }
 
     fn bind_daily(&mut self, daily: super::daily_clock::Row, label: i64, owner: &super::daily_clock::Owner,
@@ -2148,12 +2162,12 @@ impl<'a> Ledger<'a> {
     }
 
     pub(super) fn close_bar(&mut self, bar: Bar, open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
-        self.close_source_bar(bar, bar.start, None, open, signals, last, None)
+        self.close_source_bar(bar, bar.start, None, open, signals, last, WorkflowGuards::default())
     }
 
     pub(super) fn close_source_bar(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,
                                    open: OpenBar, signals: Vec<Signal<'_>>, last: bool,
-                                   volatility_rejection: Option<&(Vec<&'static str>, Value)>) -> Result<Events> {
+                                   guards: WorkflowGuards<'_, '_>) -> Result<Events> {
         if label < self.score_start {
             return Ok(open.events);
         }
@@ -2165,15 +2179,19 @@ impl<'a> Ledger<'a> {
             let retain_exit = self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some()
                 || signal.route_key.is_some() || daily.is_some();
             let mut source = SourceSignal::new(signal, self.run_id, label, &mut self.identity_json, retain_exit)?;
-            if let Some((reasons, diagnostics)) = volatility_rejection && source.entry_side().is_some() {
-                source.row["_runtimeRiskInputAction"] = json!(source.action);
-                source.row["action"] = json!("HOLD");
-                source.row["side"] = json!("HOLD");
-                source.row["reason"] = json!("volatility_range_gate blocked entry");
-                source.row["volatilityRangeGate"] = json!({"decision":"block","reasons":reasons,"diagnostics":diagnostics});
-                source.row["preEntryRisk"] = json!({"decision":"block","source":"risk.volatility_range_gate",
-                    "reason":"low_volatility_compression","reasons":reasons,"diagnostics":diagnostics});
-                source.action = "HOLD";
+            if source.entry_side().is_some() && (guards.trend.is_some() || guards.volatility.is_some()) {
+                if let Some(trend) = guards.trend {
+                    source.row["preEntryRisk"] = trend.evaluate(bar, &source.row);
+                    if source.row["preEntryRisk"]["decision"] == "block" {
+                        source.reject_workflow_entry("trend_guardrails blocked entry");
+                    }
+                }
+                if let Some((reasons, diagnostics)) = guards.volatility && source.entry_side().is_some() {
+                    source.reject_workflow_entry("volatility_range_gate blocked entry");
+                    source.row["volatilityRangeGate"] = json!({"decision":"block","reasons":reasons,"diagnostics":diagnostics});
+                    source.row["preEntryRisk"] = json!({"decision":"block","source":"risk.volatility_range_gate",
+                        "reason":"low_volatility_compression","reasons":reasons,"diagnostics":diagnostics});
+                }
                 if let Some(run_id) = self.run_id {
                     source.key = rehashed_signal(run_id, &source.row, &mut self.identity_json)?;
                 } else {

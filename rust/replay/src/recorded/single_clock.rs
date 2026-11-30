@@ -30,6 +30,7 @@ mod source_certified;
 mod source_score;
 pub(super) mod stock_fee;
 mod technical;
+mod trend_guard;
 mod volatility_gate;
 mod volume_profile;
 
@@ -859,6 +860,7 @@ pub(super) struct Program<'a> {
     feedback: bool,
     stateful: bool,
     volatility_gate: Option<volatility_gate::Gate>,
+    trend_guard: Option<trend_guard::Guard<'a>>,
 }
 
 enum FeatureStep<'a> {
@@ -938,7 +940,11 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut decision = input(output, "decision", "$")?;
     let mut signal_guards = Vec::new();
     let mut volatility_guard = None;
-    while matches!(graph.node_type(decision), "risk.signal_guardrails" | "risk.volatility_range_gate") {
+    let mut trend_guard = None;
+    let mut trend_nodes = BTreeSet::new();
+    while matches!(graph.node_type(decision),
+        "risk.signal_guardrails" | "risk.volatility_range_gate" | "risk.trend_guardrails")
+    {
         let kind = graph.node_type(decision);
         let guard = config(decision, kind)?;
         if !workflow["runtimeSemanticsSpec"].is_null() {
@@ -957,6 +963,25 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             let bars = graph.single_input(decision, "bars")?;
             if !valid_inputs || volatility_guard.replace((bars, guard)).is_some() {
                 return Err(invalid("unsupported historical volatility range gate topology"));
+            }
+            graph.single_input(decision, "decision")?
+        } else if kind == "risk.trend_guardrails" {
+            if trend_guard.replace(guard).is_some() {
+                return Err(invalid("multiple historical trend guards"));
+            }
+            for edge in graph.incoming(decision) {
+                let port = edge["toInputKey"].as_str().unwrap_or_default();
+                if !matches!(port, "decision" | "features" | "featuresList" | "trendFeatures" | "trendFeaturesList")
+                    || edge["fromPath"] != "$" || !edge["when"].is_null() || !edge["toInputHandle"].is_null()
+                {
+                    return Err(invalid("historical trend guard requires native feature sources"));
+                }
+                if port == "decision" { continue; }
+                let pack = edge["fromNodeId"].as_str().expect("validated trend feature node");
+                config(pack, "feature.indicator_pack")?;
+                let source = input(pack, "bars", "$.data.bars")?;
+                config(source, "source.market_bars")?;
+                trend_nodes.extend([pack,source]);
             }
             graph.single_input(decision, "decision")?
         } else {
@@ -1121,9 +1146,13 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         counted.extend([node, source]);
         extras.push((alias, Features::compile(features,width)?.for_node(node)));
     }
+    for node in trend_nodes {
+        if counted.insert(node) { extra_edges += graph.incoming(node).len(); }
+    }
     let node_count = counted.len() + usize::from(feedback);
     let decision_edges = routed.as_ref().map_or(3, |route| 2 + route.edges);
-    let edge_count = decision_edges + signal_guards.len() + usize::from(volatility_guard.is_some()) + stages.len() + usize::from(feedback) + extra_edges - shared_features
+    let guard_edges = signal_guards.iter().map(|node| graph.incoming(node).len()).sum::<usize>();
+    let edge_count = decision_edges + guard_edges + stages.len() + usize::from(feedback) + extra_edges - shared_features
         + inputs.len().saturating_sub(1) + extras.len();
     let evaluation = &workflow["workflowConfig"];
     let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
@@ -1252,8 +1281,14 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         }
         volatility_gate::Gate::compile(guard, width)?
     } else { None };
+    let trend_guard = trend_guard.map(|guard| {
+        if stateful || router.is_some() {
+            return Err(invalid("historical trend guard requires vectorized decisions"));
+        }
+        trend_guard::Guard::compile(workflow, guard, (symbol,timeframe))
+    }).transpose()?;
     let program = Program { symbol, timeframe, width, features, additional_features, anchor_width,
-        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate };
+        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate, trend_guard };
     if let Some(universe) = workflow["universeSpec"]["symbols"].as_array()
         && program.context_sources().iter().any(|(symbol, _)| !universe.iter().any(|asset| asset == symbol))
     {
@@ -1276,8 +1311,8 @@ fn execute(
         Some((plan, _, _)) => compile_for_request(&workflow, &plan.request, matches!(plan.task()?, Task::Simulation))?,
         None => compile(&workflow)?,
     };
-    if report.is_none() && program.volatility_gate.is_some() {
-        return Err(invalid("historical volatility range gate requires Studio execution terms"));
+    if report.is_none() && (program.volatility_gate.is_some() || program.trend_guard.is_some()) {
+        return Err(invalid("historical workflow guards require Studio execution terms"));
     }
     if program.symbol != manifest.symbol {
         return Err(invalid("single-clock source differs from recorded market data"));
@@ -1380,30 +1415,6 @@ fn execute(
 }
 
 impl<'workflow> Program<'workflow> {
-    fn flat_gate(&self) -> bool { self.rules.as_ref().is_some_and(|rules| rules.flat_gate) }
-
-    fn history_capacity(&self) -> usize {
-        self.rules.as_ref().map_or(0, |rules| rules.history_capacity(self.stateful))
-    }
-
-    fn signals<'a>(&'a self, row: &'a [ScalarValue], clock: &'a Clock<'_>, close: f64, index: usize,
-        history: &VecDeque<(Bar, Vec<ScalarValue>)>) -> Vec<decision::Signal<'a>> {
-        if row.is_empty() { return Vec::new(); }
-        if let Some(router) = &self.router { router.signals(row,clock,close) }
-        else { self.rules.as_ref().expect("direct decision rules").signals(row,clock,close,index,history) }
-    }
-
-    fn retain_decision_row(&self, history: &mut VecDeque<(Bar, Vec<ScalarValue>)>, capacity: usize,
-                           bar: Bar, row: Vec<ScalarValue>, warmup: bool) {
-        if capacity > 0 && (!warmup || !self.stateful
-            || matches!(self.steps.last(), Some(FeatureStep::Machine { warmup: true, .. })))
-            && row.len() == self.names.len()
-        {
-            if history.len() == capacity { history.pop_back(); }
-            history.push_front((bar, row));
-        }
-    }
-
     pub(super) fn context_sources(&self) -> BTreeSet<asof::Source<'workflow>> {
         let mut sources = BTreeSet::new();
         for step in &self.steps {
@@ -1415,11 +1426,13 @@ impl<'workflow> Program<'workflow> {
                 _ => {}
             }
         }
+        sources.extend(self.trend_guard.iter().flat_map(trend_guard::Guard::sources));
         sources
     }
 
     pub(super) fn requires_context(&self) -> bool {
-        self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_) | FeatureStep::MultiAssetAlign(_))
+        self.trend_guard.as_ref().is_some_and(|guard| guard.sources().next().is_some())
+            || self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_) | FeatureStep::MultiAssetAlign(_))
             || matches!(step, FeatureStep::VolumeProfile(profile) if profile.source().is_some())
             || matches!(step, FeatureStep::MarketRegime(classifier) if classifier.sources().next().is_some()))
     }
@@ -1444,6 +1457,7 @@ impl<'workflow> Program<'workflow> {
     }
 
     pub(super) fn bind_context(&mut self, source: asof::Source<'_>, rows: &Arc<[Bar]>) {
+        if let Some(guard) = &mut self.trend_guard { guard.bind_source(source, rows); }
         for step in &mut self.steps {
             match step {
                 FeatureStep::AsOf(join) => join.bind_source(source, rows),
@@ -1538,7 +1552,7 @@ impl<'workflow> Program<'workflow> {
     pub(super) fn portfolio_signals(
         mut self, bars: &[Bar], start: i64, mut emit: impl FnMut(Bar, usize, &str, f64) -> Result<()>,
     ) -> Result<()> {
-        if self.stateful || self.volatility_gate.is_some() {
+        if self.stateful || self.volatility_gate.is_some() || self.trend_guard.is_some() {
             return Err(invalid("portfolio signal generation requires a supported vectorized workflow"));
         }
         for movement in self.directional_kernels() {
@@ -1564,7 +1578,7 @@ impl<'workflow> Program<'workflow> {
     pub(super) fn candidate_scan(
         &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>,
     ) -> Result<(ReplayInput, Vec<Option<f64>>)> {
-        if self.stateful || self.volatility_gate.is_some() {
+        if self.stateful || self.volatility_gate.is_some() || self.trend_guard.is_some() {
             return Err(invalid("model candidate replay requires a supported vectorized workflow"));
         }
         for kernel in self.directional_kernels() {
@@ -1630,6 +1644,9 @@ impl<'workflow> Program<'workflow> {
         self.bind_cash(plan)?;
         if self.router.is_some() && plan.entry_capacity.is_some() {
             return Err(invalid("routed positions require a single fill-confirmed owner"));
+        }
+        if self.trend_guard.is_some() && (projected_signals.is_some() || plan.daily_clock_owner.is_some()) {
+            return Err(invalid("historical trend guard requires the native intraday workflow clock"));
         }
         ledger.projected_model = projected_signals.is_some();
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
@@ -1741,12 +1758,13 @@ impl<'workflow> Program<'workflow> {
             }
             if let Some(clock) = daily {
                 let decision_bar = clock.closing_view(bar);
-                let step = ledger.close_source_bar(decision_bar, bar.start, daily, open, signals, last, None)?;
+                let step = ledger.close_source_bar(decision_bar, bar.start, daily, open, signals, last, lifecycle::WorkflowGuards::default())?;
                 capture.observe_source(decision_bar, bar, scored, step, daily_evidence)?;
             } else {
                 let gate = self.volatility_gate.as_ref().filter(|_| signals.iter().any(|signal| matches!(signal.action, "BUY" | "SELL")))
                     .and_then(|gate| gate.rejection(scored));
-                let step = ledger.close_source_bar(bar, bar.start, None, open, signals, last, gate.as_ref())?;
+                let guards = lifecycle::WorkflowGuards { volatility:gate.as_ref(), trend:self.trend_guard.as_ref() };
+                let step = ledger.close_source_bar(bar, bar.start, None, open, signals, last, guards)?;
                 capture.observe(bar, scored, step)?;
             }
             scored += 1;

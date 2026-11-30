@@ -323,6 +323,25 @@ fn suggested_next_sweep(input: &ReportInput, objective: &str) -> Value {
     if matches!(input.replay, ReportReplay::SingleClock(_)) && objective != super::prop::OBJECTIVE {
         let risk = &input.spec.workflow["runtimeSpecs"]["riskSpec"];
         let increasing = objective == "increase_trade_count";
+        if !increasing && let Some(guard) = input.spec.workflow["nodes"].as_array().into_iter().flatten()
+            .find(|node| node["type"] == "risk.trend_guardrails" && node["enabled"] != false)
+            && let Some(id) = guard["nodeId"].as_str()
+        {
+            for (field, suggestion, description, rationale) in [
+                ("requireMtfAlignment", "suggested_require_mtf_alignment",
+                    "Suggested comparable sweep: require configured multi-timeframe trend alignment.",
+                    "Tests whether missing higher-timeframe confirmation is a strategy-quality issue rather than a downstream Risk-only throttle."),
+                ("blockOnMissingHtf", "suggested_block_missing_htf_context",
+                    "Suggested structural sweep: block entries when configured higher-timeframe context is missing.",
+                    "Separates true trend-context availability from downstream order and runtime risk behavior."),
+            ] {
+                if guard["config"][field] != true {
+                    candidates.push(json!({"id":suggestion,"description":description,"rationale":rationale,
+                        "nodeOverrides":{(id):{(field):true}}}));
+                }
+            }
+        }
+
         if matches!(objective, "balanced_activity" | "increase_trade_count" | "decrease_trade_count" | "optimize_risk_rules")
             && let Some(risk) = suggest_risk_patch(risk, "entry_location_gate",
                 &["maxDistancePoints", "max_distance_points", "maxDistanceFromReference"],
@@ -368,7 +387,9 @@ fn suggested_next_sweep(input: &ReportInput, objective: &str) -> Value {
         }
         for candidate in &mut candidates {
             candidate["generatedBy"] = json!("simulation_runner.suggested_next_sweep");
-            candidate["rationale"] = json!("RuntimeSpec sensitivity candidate retained as execution/risk context, not as the primary signal-quality fix.");
+            if candidate.get("rationale").is_none() {
+                candidate["rationale"] = json!("RuntimeSpec sensitivity candidate retained as execution/risk context, not as the primary signal-quality fix.");
+            }
         }
     }
     let selection = match objective {
