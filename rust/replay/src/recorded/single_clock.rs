@@ -936,11 +936,17 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         graph.single_input(id, port)
     };
     let output = graph.output();
+    if graph.node_type(output) == "decision.agent_signal" {
+        return compile_unconfigured_agent(workflow, &graph, output, None);
+    }
     let output_config = config(output, "execution.trade_signal_batch")?;
     let projection = graph.incoming(output).first().and_then(|edge| edge["fromPath"].as_str())
         .filter(|path| matches!(*path, "$" | "$.data"))
         .ok_or_else(|| invalid("historical trade signal batch requires a decision projection"))?;
     let mut decision = input(output, "decision", projection)?;
+    if graph.node_type(decision) == "decision.agent_signal" && output_config.as_object().is_some_and(|fields| fields.is_empty()) {
+        return compile_unconfigured_agent(workflow, &graph, decision, Some(output));
+    }
     let mut signal_guards = Vec::new();
     let mut volatility_guard = None;
     let mut trend_guard = None;
@@ -1346,6 +1352,59 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     Ok(program)
 }
 
+fn compile_unconfigured_agent<'a>(
+    workflow: &'a Value, graph: &WorkflowGraph<'a>, decision: &'a str, batch: Option<&'a str>,
+) -> Result<Program<'a>> {
+    let node = graph.node(decision);
+    let config = &node["config"];
+    if node["enabled"] != true || config["version"] != "agent_signal.v1"
+        || config["decisionContract"] != "decision.agent_signal.v1"
+        || config["prompt"].as_str().is_none_or(|prompt| prompt.trim().is_empty())
+        || !workflow["runtimeSemanticsSpec"].is_null()
+    {
+        return Err(invalid("invalid Studio historical Agent Signal configuration"));
+    }
+    let source = graph.single_input(decision, "bars")?;
+    let mut nodes = BTreeSet::from([source, decision]);
+    nodes.extend(batch);
+    for edge in graph.incoming(decision) {
+        let from = edge["fromNodeId"].as_str().expect("validated workflow source");
+        let path = edge["fromPath"].as_str();
+        let valid = match edge["toInputKey"].as_str() {
+            Some("bars") => matches!(path, Some("$" | "$.data" | "$.data.bars")) && from == source,
+            Some("position" | "context") => {
+                matches!(path, Some("$" | "$.data")) && graph.node_type(from) == "source.account_positions"
+                    && graph.node(from)["enabled"] == true && graph.incoming(from).is_empty()
+                    && nodes.insert(from)
+            }
+            _ => false,
+        };
+        if !valid || !edge["when"].is_null() || !edge["toInputAlias"].is_null() || !edge["toInputHandle"].is_null() {
+            return Err(invalid("unsupported Studio historical Agent Signal input"));
+        }
+    }
+    if graph.node_type(source) != "source.market_bars" || graph.node(source)["enabled"] != true
+        || !graph.incoming(source).is_empty()
+        || workflow["nodes"].as_array().expect("validated nodes").iter().any(|node| {
+            node["enabled"] != false && !nodes.contains(node["nodeId"].as_str().expect("validated node identity"))
+        })
+    {
+        return Err(invalid("unsupported Studio historical Agent Signal workflow"));
+    }
+    let (symbol, timeframe) = asof::source_identity(&graph.node(source)["config"])?;
+    let width = timeframe_width(timeframe).expect("validated native market resolution");
+    let features = Features::compile(&json!({"version":"indicator_pack.v2"}), width)?;
+    let names = features.names.clone();
+    // Studio's historical runners have no agent provider, so this node returns
+    // HOLD for every bar. The trading service owns the configured provider.
+    Ok(Program {
+        symbol, timeframe, width, features, additional_features: Vec::new(), anchor_width: names.len(),
+        steps: Vec::new(), names, rules: None, router: None, lifecycle: true, feedback: false,
+        stateful: workflow["workflowConfig"]["evaluationMode"] == "stateful_bar",
+        volatility_gate: None, trend_guard: None,
+    })
+}
+
 fn execute(
     fixture: &Path, workflow: &Path, output: &Path, mode: Option<SignalTraceTask<'_>>,
     report: Option<(&report::Plan, bool, Instant)>,
@@ -1581,7 +1640,7 @@ impl<'workflow> Program<'workflow> {
         history: &VecDeque<(Bar, Vec<ScalarValue>)>) -> Vec<decision::Signal<'a>> {
         if row.is_empty() { return Vec::new(); }
         if let Some(router) = &self.router { router.signals(row,clock,close) }
-        else { self.rules.as_ref().expect("direct decision rules").signals(row,clock,close,index,history) }
+        else { self.rules.as_ref().map_or_else(Vec::new, |rules| rules.signals(row,clock,close,index,history)) }
     }
 
     fn retain_decision_row(&self, history: &mut VecDeque<(Bar, Vec<ScalarValue>)>, capacity: usize,
