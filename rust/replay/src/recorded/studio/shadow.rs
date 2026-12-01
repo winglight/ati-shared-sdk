@@ -36,7 +36,7 @@ pub(in crate::recorded) fn validate_supported(request: &Value, workflow: &Value)
     if input.is_null() { return Ok(()); }
     if input["schemaVersion"] != "unified-runtime-shadow-input.v1"
         || input.as_object().is_none_or(|fields| fields.iter().any(|(name, value)| {
-            !matches!(name.as_str(), "schemaVersion" | "runManifest" | "effectiveRuntimePlan")
+            !matches!(name.as_str(), "schemaVersion" | "runManifest" | "effectiveRuntimePlan" | "profileSnapshots")
                 && !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
         }))
         || workflow["nodes"].as_array().is_none_or(|nodes| !nodes.iter().any(|node| {
@@ -92,19 +92,65 @@ fn input_hash(manifest: &Value, plan: &Value) -> Result<String> {
     hash(&Value::Object(input))
 }
 
+fn runner_profile(execution: &Value, kind: &str, simulation: bool) -> Value {
+    let mut result = match (kind, simulation) {
+        ("fee", _) => json!({"commissionModel":execution["commissionModel"]}),
+        ("cost", true) => json!({"slippageTicks":execution["slippageTicks"]}),
+        ("cost", false) => json!({"slippageModel":nested_profile(execution["slippageModel"].clone())}),
+        ("fill", true) => json!({"fillModel":execution["fillModel"]}),
+        ("fill", false) => json!({"fillModel":nested_profile(execution["fillModel"].clone())}),
+        ("execution", true) => json!({"initialCash":execution["initialCash"],"defaultQuantity":execution["defaultQuantity"]}),
+        ("execution", false) => json!({"initialCash":execution["initialCash"],"defaultQuantity":execution["defaultQuantity"],
+            "currency":execution["currency"],"allowPyramiding":execution["allowPyramiding"],"flattenAtEnd":execution["flattenAtEnd"]}),
+        _ => unreachable!("fixed Studio shadow profile kinds"),
+    };
+    if (kind, simulation) == ("fee", false) && !execution["commissionPerContract"].is_null() {
+        result["commissionPerContract"] = execution["commissionPerContract"].clone();
+    }
+    canonical_evidence(&result)
+}
+
+fn nested_profile(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(fields.into_iter().filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key, nested_profile(value))).collect()),
+        Value::Array(items) => Value::Array(items.into_iter().map(nested_profile).collect()),
+        value => value,
+    }
+}
+
 fn capture(request: &Value, run_id: &str, captured_at: &Value, simulation: bool, layers: Vec<Value>) -> Result<Value> {
     let input = &request["unifiedRuntimeShadow"];
     let manifest = &input["runManifest"];
     let plan = &input["effectiveRuntimePlan"];
     let environment = if simulation { "simulation" } else { "backtest" };
     let profiles = plan["profileRefs"].as_array().ok_or_else(|| invalid("missing Studio runtime shadow profiles"))?;
+    let execution = &request["execution"];
+    let snapshots = input["profileSnapshots"].as_array().filter(|items| !items.is_empty());
     for (kind, key) in [("fee","feeProfileId"),("cost","costProfileId"),("fill","fillProfileId"),("execution","executionProfileId")] {
-        let identity = &request["execution"][key];
+        let identity = &execution[key];
         if identity.as_str().is_none_or(str::is_empty) {
             return Ok(failed("UnifiedRuntimeContractError", &format!("runner execution config is missing explicit {kind}ProfileId")));
         }
-        if !profiles.iter().any(|row| row["kind"] == kind && row["profileId"] == *identity) {
+        let Some(profile) = profiles.iter().find(|row| row["kind"] == kind && row["profileId"] == *identity) else {
             return Ok(failed("UnifiedRuntimeContractError", &format!("runner {kind}ProfileId does not match EffectiveRuntimePlan")));
+        };
+        if let Some(snapshots) = snapshots {
+            let invalid_contract = || failed("ValidationError", "Unified runtime shadow input failed strict contract validation.");
+            let Some(snapshot) = snapshots.iter().find(|row| row["kind"] == kind) else {
+                return Ok(invalid_contract());
+            };
+            let snapshot_hash = hash(&Value::Object(project(snapshot, &["kind","profileId","version","config"])))?;
+            if snapshots.len() != 4 || snapshot["schemaVersion"] != "runtime-model-profile-snapshot.v1"
+                || snapshot["profileId"] != *identity || snapshot["version"] != profile["version"]
+                || snapshot["contentHash"] != profile["contentHash"] || snapshot["contentHash"] != snapshot_hash
+            {
+                return Ok(invalid_contract());
+            }
+            if snapshot["config"] != runner_profile(execution, kind, simulation) {
+                return Ok(failed("UnifiedRuntimeContractError",
+                    &format!("runner {kind} profile config does not match profileSnapshot")));
+            }
         }
     }
     if manifest["schemaVersion"] != "run-manifest.v1" || plan["schemaVersion"] != "effective-runtime-plan.v1"
