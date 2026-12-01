@@ -445,7 +445,7 @@ impl Plan {
                     "contractIdentity" | "contract" | "eventTimestamp" | "timestamp" | "triggerTimeframe"
                     | "marketRegimeCheckpoints" | "stateMachineCheckpoints" | "stateMachinePreviousRows"))
             })
-            || request["parameters"]["strategyInputs"] != json!({})
+            || request["parameters"]["strategyInputs"].as_object().is_none()
         {
             return Err(invalid("unsupported single-clock Studio backtest configuration"));
         }

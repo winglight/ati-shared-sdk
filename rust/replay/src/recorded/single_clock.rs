@@ -912,6 +912,7 @@ pub(super) fn compile(workflow: &Value) -> Result<Program<'_>> {
 
 pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simulation: bool) -> Result<Program<'a>> {
     let graph = WorkflowGraph::compile(workflow)?;
+    validate_strategy_inputs(workflow, &request["parameters"]["strategyInputs"])?;
     if simulation && workflow["workflowConfig"]["evaluationMode"] == "vectorized"
         && workflow["nodes"].as_array().into_iter().flatten().filter(|node| node["enabled"] == true)
             .map(|node| &node["config"])
@@ -1390,6 +1391,33 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         return Err(invalid("historical observation source is outside the workflow universe"));
     }
     Ok(program)
+}
+
+pub(super) fn validate_strategy_inputs(workflow: &Value, inputs: &Value) -> Result<()> {
+    let Some(inputs) = inputs.as_object().filter(|inputs| !inputs.is_empty()) else { return Ok(()); };
+    let nodes = workflow["nodes"].as_array().ok_or_else(|| invalid("missing historical workflow nodes"))?;
+    for node in nodes.iter().filter(|node| node["enabled"] != false) {
+        let kind = node["type"].as_str().unwrap_or_default();
+        let keys: &[&str] = match kind {
+            "source.market_bars" => &["bars", "bar", "symbol", "timeframe", "barsBySubscription"],
+            "source.market_quote" => &["quote"],
+            "source.account_positions" => &["positions"],
+            "feature.state_machine" | "feature.execution_feedback" | "source.execution_feedback" => &[
+                "executionFeedbackSnapshot", "executionPositionContextSnapshot", "entryCapacitySnapshot", "bar",
+            ],
+            "source.position_context" => &["positionContext", "position", "bar"],
+            // The supported EE analysis consumers alter the scalar decision
+            // summary. Historical execution uses the retained vector rows.
+            "content.news_fetch" => continue,
+            _ => continue,
+        };
+        let node_override = kind.starts_with("source.")
+            && node["nodeId"].as_str().is_some_and(|id| inputs.contains_key(id));
+        if node_override || keys.iter().any(|key| inputs.contains_key(*key)) {
+            return Err(invalid("RUST_STUDIO_STRATEGY_INPUT_OVERRIDES_HISTORICAL_SOURCE"));
+        }
+    }
+    Ok(())
 }
 
 fn compile_unconfigured_agent<'a>(
@@ -1987,9 +2015,9 @@ impl<'workflow> Program<'workflow> {
             .and_then(|_| plan.projected_account_requirements());
         let mut exit_preview = lifecycle::ExitPreview::default();
         while let Some((index, source)) = bars.next() {
-            let super::historical::Frame {bar, daily, daily_evidence, chart_fields} = source?;
-            ledger.average_volume = chart_fields.as_ref().and_then(|fields| fields.get("averageVolume"))
-                .and_then(lifecycle::numeric).filter(|volume| *volume > 0.0);
+            let frame = source?;
+            ledger.average_volume = frame.average_volume();
+            let super::historical::Frame {bar, daily, daily_evidence, chart_fields} = frame;
             let last = bars.peek().is_none();
             if bar.start >= score_start && last && needs_position
                 && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0

@@ -353,6 +353,13 @@ fn check_envelope(plan: &Plan, admission: bool) -> Result<()> {
 }
 
 fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
+    if matches!(task, Task::Backtest) {
+        let strategy_inputs = &plan.request["parameters"]["strategyInputs"];
+        if !strategy_inputs.is_object() {
+            return Err(invalid("RUST_STUDIO_STRATEGY_INPUTS_INVALID"));
+        }
+        single_clock::validate_strategy_inputs(&plan.workflow, strategy_inputs)?;
+    }
     if plan.risk_spec.as_ref().is_some_and(|risk| {
         risk["schemaVersion"] != "strategy-risk-runtime.v3"
             || risk["rules"].as_object().is_none_or(|groups| {
@@ -375,6 +382,9 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
     let mut actual = plan.request.clone();
     let frozen_coverage = !actual["execution"]["researchBarCoveragePolicy"].is_null();
     for value in [&mut defaults, &mut actual] {
+        if matches!(task, Task::Backtest) {
+            value["parameters"]["strategyInputs"] = json!({});
+        }
         if let Some(context) = value.get_mut("workerContext").and_then(Value::as_object_mut) {
             for key in [
                 "__cloudTenantId__", "cloudTenantId", "tenantId", "__cloudUserId__", "cloudUserId", "userId",
@@ -466,6 +476,13 @@ pub(super) struct Frame {
 
 impl From<Bar> for Frame {
     fn from(bar:Bar)->Self { Self {bar,daily:None,daily_evidence:None,chart_fields:None} }
+}
+
+impl Frame {
+    pub(super) fn average_volume(&self) -> Option<f64> {
+        self.chart_fields.as_ref().and_then(|fields| fields.get("averageVolume"))
+            .and_then(single_clock::lifecycle::numeric).filter(|volume| *volume > 0.0)
+    }
 }
 
 impl<'a, R: Read> Bars<'a, R> {
@@ -652,6 +669,7 @@ fn source_execution(plan: &Plan, admission: bool) -> Result<Option<single_clock:
     if single_clock_width(&plan.request).is_none() || plan.daily_clock_owner.is_some() {
         return Err(invalid("source_execution_requires_single_instrument_historical_clock"));
     }
+    single_clock::validate_strategy_inputs(&plan.workflow, &plan.request["parameters"]["strategyInputs"])?;
     single_clock::source_pine::Contract::validate(&plan.request, &plan.workflow, plan.source_execution_receipt.as_ref(),
         plan.certified_source_calendar_hash.as_deref(),
         plan.risk_spec.as_ref(), admission).map(Some)
@@ -959,16 +977,17 @@ fn bind_independent_sources(
     Ok(buffered_primary)
 }
 
-fn model_primary_bars(
+fn model_primary_frames(
     buffered: Option<Vec<Frame>>, source: &mut impl Read, width: i64, end: i64, tick: f64,
-) -> Result<Vec<Bar>> {
-    let rows = if let Some(frames) = buffered {
-        frames.into_iter().map(|frame| frame.bar).collect()
+) -> Result<Vec<Frame>> {
+    let frames = if let Some(frames) = buffered {
+        frames
     } else {
-        Bars::instrument(&mut *source, width, end, tick).collect::<Result<_>>()?
+        let mut bars = Bars::instrument(&mut *source, width, end, tick).with_chart_fields();
+        std::iter::from_fn(|| bars.next_frame()).collect::<Result<_>>()?
     };
     if source.read(&mut [0])? != 0 { return Err(invalid("RUST_STUDIO_TRAILING_INPUT")); }
-    Ok(rows)
+    Ok(frames)
 }
 
 fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelReplay) -> Result<()> {
@@ -1021,7 +1040,8 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let primary = program.source();
         let buffered_primary = bind_independent_sources(&mut program, &plan, end, &mut source)?;
         if counterfactual || overlay.is_some() {
-            let rows = model_primary_bars(buffered_primary, &mut source, width, end, plan.tick_size())?;
+            let frames = model_primary_frames(buffered_primary, &mut source, width, end, plan.tick_size())?;
+            let rows: Vec<_> = frames.iter().map(|frame| frame.bar).collect();
             let mut projection = if let Some(overlay) = overlay {
                 if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
                     let projection = program.candidate_projection(&rows, start, &mut ledger, overlay, &plan.request)?;
@@ -1038,7 +1058,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
                 }
             } else {
                 let (hash, source_identity) = candidate_context.as_ref().expect("validated candidate context");
-                let (outcomes, signals) = single_clock::counterfactual::replay(&mut program, &workflow, &plan, &rows, start,
+                let (outcomes, signals) = single_clock::counterfactual::replay(&mut program, &workflow, &plan, (&rows, &frames), start,
                     task_exit_rules(&plan.request, &workflow)?.as_ref(), hash, source_identity.as_ref())?;
                 studio::write_json(output, "candidate-ledger.json", &outcomes)?;
                 if mode == ModelReplay::Counterfactual { return Ok(()); }
@@ -1049,12 +1069,12 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
             };
             if capture_model_candidates {
                 let (hash, identity) = candidate_context.as_ref().expect("validated candidate context");
-                let outcomes = single_clock::counterfactual::capture(&program, &workflow, &plan, &rows, start,
+                let outcomes = single_clock::counterfactual::capture(&program, &workflow, &plan, (&rows, &frames), start,
                     task_exit_rules(&plan.request, &workflow)?.as_ref(), (hash, identity.as_ref()), &signals, None)?;
                 studio::write_json(output, "candidate-ledger.json", &outcomes)?;
             }
             let mut signals = super::ml_projection::ProjectedSignals::new(signals)?;
-            let mut input = program.replay_report(&workflow, rows.iter().copied().map(|bar| Ok(bar.into())), ledger, capture,
+            let mut input = program.replay_report(&workflow, frames.into_iter().map(Ok), ledger, capture,
                 &plan, start, plan_digest, Some(&mut signals))?;
             let execution_risks = std::mem::take(&mut signals.execution_risks);
             let (signal_events, risk_events, exit_events) = signals.finish()?;

@@ -3088,7 +3088,7 @@ fn positive_integer(value: &Value, key: &str) -> Result<u64> {
     value[key].as_u64().filter(|&value| value > 0).ok_or_else(|| invalid(format!("invalid single-clock integer {key}")))
 }
 
-pub(super) fn numeric(value: &Value) -> Option<f64> {
+pub(in crate::recorded) fn numeric(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|value| value.is_finite())
 }
 

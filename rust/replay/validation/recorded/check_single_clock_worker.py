@@ -1002,10 +1002,11 @@ async def verify(args):
             packet["request"]["postRunAnalyses"] = {key: {"enabled": False}}
             if kind == "backtest" and args.backtest_monte_carlo:
                 packet["request"]["postRunAnalyses"][key] = {"enabled": True, "iterationCount": 200}
-            if kind == "backtest" and (args.node_overrides or args.workflow_variables):
+            if kind == "backtest" and (args.node_overrides or args.workflow_variables or args.strategy_inputs):
                 packet["request"]["parameters"] = {
                     "nodeOverrides": args.node_overrides or {},
                     "workflowVariables": args.workflow_variables or {},
+                    "strategyInputs": args.strategy_inputs or {},
                 }
             if kind == "simulation":
                 packet["request"]["execution"]["commissionMultiplier"] = args.commission_multiplier
@@ -1222,6 +1223,7 @@ def main():
     parser.add_argument("--acceptance", type=json.loads, help="Override simulation task acceptance requirements")
     parser.add_argument("--node-overrides", type=json.loads, help="Use an existing backtest workflow override")
     parser.add_argument("--workflow-variables", type=json.loads, help="Freeze backtest workflow variables in the request")
+    parser.add_argument("--strategy-inputs", type=json.loads, help="Freeze backtest strategy inputs in the request")
     parser.add_argument("--kind", action="append", choices=("backtest", "simulation"), help="Run only the selected task type")
     parser.add_argument("--batch-id", help="Verify a backtest report retains its existing batch identity")
     parser.add_argument("--uploaded-dataset", action="store_true", help="Compare the existing uploaded-data Backtest task")

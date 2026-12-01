@@ -8,32 +8,36 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid};
 
 use super::{Program, report::Plan, session::CandidateCalendar};
-use super::super::{Bar, account::utc_clock, ml_projection::{bind_projected_signal, canonical_utf8, clock_label, executable_signal, hash},
+use super::super::{Bar, account::utc_clock, historical::Frame,
+    ml_projection::{bind_projected_signal, canonical_utf8, clock_label, executable_signal, hash},
     studio::{metrics::round, take_fields}};
 
 pub(in crate::recorded) fn replay(
-    program: &mut Program<'_>, workflow: &Value, plan: &Plan, bars: &[Bar], start: i64,
+    program: &mut Program<'_>, workflow: &Value, plan: &Plan, source: (&[Bar], &[Frame]), start: i64,
     exit_override: Option<&Value>, workflow_hash: &str, source_identity: Option<&Value>,
 ) -> Result<(Value, Vec<Value>)> {
     let mut scan = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     scan.bind_policy(plan)?;
-    let (mut source, atr) = program.candidate_scan(bars, start, &mut scan)?;
+    let (bars, _) = source;
+    let (mut decisions, atr) = program.candidate_scan(bars, start, &mut scan)?;
     if plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1" {
         let calendar = CandidateCalendar::from_request(&plan.request, program.source().0)?;
-        source.bind_rth_clock(bars, &calendar)?;
+        decisions.bind_rth_clock(bars, &calendar)?;
     }
-    let signals = source.observations().into_iter().map(|observation| observation.signal).collect::<Vec<_>>();
-    let envelope = capture(program, workflow, plan, bars, start, exit_override,
+    let signals = decisions.observations().into_iter().map(|observation| observation.signal).collect::<Vec<_>>();
+    let envelope = capture(program, workflow, plan, source, start, exit_override,
         (workflow_hash,source_identity), &signals, Some(&atr))?;
     Ok((envelope, signals))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::recorded) fn capture(
-    program: &Program<'_>, workflow: &Value, plan: &Plan, bars: &[Bar], start: i64,
+    program: &Program<'_>, workflow: &Value, plan: &Plan, source: (&[Bar], &[Frame]), start: i64,
     exit_override: Option<&Value>, (workflow_hash, source_identity): (&str, Option<&Value>), signals: &[Value],
     observed_atr: Option<&[Option<f64>]>,
 ) -> Result<Value> {
+    let (bars, frames) = source;
+    let average_volumes: Vec<_> = frames.iter().map(Frame::average_volume).collect();
     let mut scan = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     scan.bind_policy(plan)?;
     let computed_atr;
@@ -51,7 +55,7 @@ pub(in crate::recorded) fn capture(
     }
     let alternate_clock = plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1";
     let timeframe = program.source().1;
-    let risks = risk_before_candidates(program, workflow, plan, bars, start, atr, batches, exit_override)?;
+    let risks = risk_before_candidates(program, workflow, plan, (bars, &average_volumes), start, atr, batches, exit_override)?;
     let mut rows = Vec::with_capacity(risks.len());
     for (source_index, signal, risk_event) in risks {
         let source_bar = bars[source_index];
@@ -62,7 +66,7 @@ pub(in crate::recorded) fn capture(
         let identity = json!({"sourceRunId":plan.run_id,"ordinal":ordinal,"eventTime":event_time,
             "symbol":signal["symbol"],"timeframe":candidate_timeframe,"side":side});
         let candidate_id = format!("candidate_{}", &hash(&identity)?[..24]);
-        let settlements = isolated_settlements(program, workflow, plan, bars, atr, source_index, &signal, exit_override)?;
+        let settlements = isolated_settlements(program, workflow, plan, (bars, &average_volumes), atr, source_index, &signal, exit_override)?;
         let first = settlements.first().ok_or_else(|| invalid("candidate_ledger_capture_requires_one_closed_counterfactual_trade"))?;
         let initial_risk = scan.candidate_initial_risk(&signal, first["entryPrice"].as_f64().unwrap_or_default())
             .ok_or_else(|| invalid("candidate_ledger_capture_initial_risk_unavailable"))?;
@@ -112,14 +116,16 @@ pub(in crate::recorded) fn capture(
 
 #[allow(clippy::too_many_arguments)]
 fn risk_before_candidates(
-    program: &Program<'_>, workflow: &Value, plan: &Plan, bars: &[Bar], start: i64, atr: &[Option<f64>],
+    program: &Program<'_>, workflow: &Value, plan: &Plan, source: (&[Bar], &[Option<f64>]), start: i64, atr: &[Option<f64>],
     mut batches: BTreeMap<i64, Vec<Value>>, exit_override: Option<&Value>,
 ) -> Result<Vec<(usize, Value, Value)>> {
+    let (bars, average_volumes) = source;
     let mut ledger = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     ledger.bind_policy(plan)?;
     ledger.bind_model_projection();
     let mut risks = Vec::new();
     for (index, &bar) in bars.iter().enumerate() {
+        ledger.average_volume = average_volumes[index];
         let open = ledger.open_counterfactual_bar(bar, index.checked_sub(1).and_then(|prior| atr[prior]), atr[index])?;
         let mut eligible = Vec::new();
         for mut signal in batches.remove(&bar.start).unwrap_or_default() {
@@ -138,14 +144,16 @@ fn risk_before_candidates(
 
 #[allow(clippy::too_many_arguments)]
 fn isolated_settlements(
-    program: &Program<'_>, workflow: &Value, plan: &Plan, bars: &[Bar], atr: &[Option<f64>], source_index: usize,
+    program: &Program<'_>, workflow: &Value, plan: &Plan, source: (&[Bar], &[Option<f64>]), atr: &[Option<f64>], source_index: usize,
     signal: &Value, exit_override: Option<&Value>,
 ) -> Result<Vec<Value>> {
+    let (bars, average_volumes) = source;
     let mut ledger = program.ledger(workflow, bars[source_index].start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     ledger.bind_policy(plan)?;
     ledger.isolate_candidate();
     let mut settlements = Vec::new();
     for (index, &bar) in bars.iter().enumerate().skip(source_index) {
+        ledger.average_volume = average_volumes[index];
         let open = ledger.open_counterfactual_bar(bar, index.checked_sub(1).and_then(|prior| atr[prior]), atr[index])?;
         let batch = if index == source_index {vec![signal.clone()]} else {Vec::new()};
         let result = ledger.close_projected_bar(bar, open, batch, program.source().0, index+1==bars.len())?;
