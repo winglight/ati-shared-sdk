@@ -21,6 +21,7 @@ def tool(name, method, path, description):
 TOOLS = (
     tool('chain', 'GET', '/research/chain', 'Read the complete mirrored native option chain for a neutral US stock or ETF symbol and expiry range. Source clocks and missing facts remain explicit. No account readiness, import, basket or order prerequisite.'),
     tool('strategy_templates', 'GET', '/research/templates', 'Read all original 21 strategy templates for the selected underlying; no trade authority.'),
+    tool('trade_idea', 'POST', '/research/trade-idea', 'Evaluate a short-dated stock/ETF option idea in one request. Provide structured filters and a template or natural-language intent. Returns the first eligible ranked research combination, fixed-leg reference prices, coverage and stage timings within one decision budget. No order or automatic adoption.'),
     tool('strategy_scan', 'POST', '/research/scan', 'Generate ephemeral ranked candidates using the original strategy compiler and filters. Preserve denominator, exclusions, missing data and source clocks; never save a combination or submit an order.'),
     tool('strategy_advice', 'POST', '/research/advice', 'Generate configured AI or native GEX strategy suggestions. Explicit user adoption is separate; no order or risk changes.'),
     tool('valuation', 'POST', '/research/valuation', 'Evaluate native American-model prices and Greeks, including explicit underlying/IV scenarios. Premarket preparation is allowed with sourced ETH inputs; modeled values are not executable quotes.'),
