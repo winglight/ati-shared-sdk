@@ -196,8 +196,7 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
         if monte_carlo is not None:
             adapter = InlineBacktestWorker(args.rust_bin, evidence_root)
         else:
-            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root,
-                local_legacy_replay=getattr(args, "local_model_worker", False) or getattr(args, "local_candidate_worker", False))
+            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root)
     if adapter:
         started = perf_counter()
         try:

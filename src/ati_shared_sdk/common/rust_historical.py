@@ -663,7 +663,6 @@ async def check_historical_studio(
     effective_risk_spec: Mapping[str, Any] | None = None,
     account_configuration: Mapping[str, Any] | None = None,
     source_history_receipt: Mapping[str, Any] | None = None,
-    local_model_replay: bool = False,
     candidate_workflow_hash: str | None = None,
     candidate_source_identity: Mapping[str, Any] | None = None,
 ) -> None:
@@ -673,10 +672,8 @@ async def check_historical_studio(
                         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
                         daily_clock=_owned_daily_clock(request,start,end), source_history_receipt=source_history_receipt,
                         candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity)
-    command = ("historical-studio-local-candidate-report-check" if candidate_workflow_hash is not None else
-               "historical-studio-local-ml-check" if local_model_replay else "historical-studio-check")
     process = await asyncio.create_subprocess_exec(
-        str(executable), command, stdin=asyncio.subprocess.PIPE,
+        str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -718,7 +715,6 @@ async def run_historical_studio(
     source_history_receipt: Mapping[str, Any] | None = None,
     on_cpu_seconds: Callable[[float], None] | None = None,
     report_decoder: Callable[[bytes], _Report] | None = None,
-    local_model_replay: bool = False,
     candidate_workflow_hash: str | None = None,
     candidate_source_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | _Report:
@@ -748,10 +744,8 @@ async def run_historical_studio(
         daily_clock=daily_clock, source_history_receipt=source_history_receipt, uploaded_bars=uploaded_bars,
         candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity,
     )
-    command = ("historical-studio-local-candidate-report" if candidate_workflow_hash is not None else
-               "historical-studio-local-ml-candidate-execution" if local_model_replay else "historical-studio")
     process = await asyncio.create_subprocess_exec(
-        str(executable), command, str(output),
+        str(executable), "historical-studio", str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -829,7 +823,10 @@ async def run_historical_studio(
             if (analysis.get("report", {}).get("analysisId") != inline_stress["analysisId"]
                     or not isinstance(analysis.get("orders"), list)):
                 raise ValueError("RUST_STUDIO_INLINE_STRESS_RECEIPT_INVALID")
-            if (local_model_replay or candidate_workflow_hash is not None) and not all(
+            model_replay = any(request.get(field) is not None for field in (
+                "mlDecisionOverlay", "mlSignalScoreOverlay", "mlTargetPositionOverlay",
+            ))
+            if (model_replay or candidate_workflow_hash is not None) and not all(
                 isinstance(analysis.get("runtimeEvents", {}).get(name), list)
                 for name in ("signals", "risks", "orders", "exits")
             ):

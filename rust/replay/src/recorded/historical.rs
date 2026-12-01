@@ -620,8 +620,9 @@ fn source_execution(plan: &Plan, admission: bool) -> Result<Option<single_clock:
 
 #[cfg(unix)]
 pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)>> {
-    let (plan, _) = read_plan::<Plan>(&mut source)?;
+    let (mut plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
+    take_replay_configuration(&mut plan, ModelReplay::Task, false)?;
     if source_execution(&plan, false)?.is_some() {
         let symbol = plan.request["symbols"][0].as_str().expect("validated source symbol");
         let timeframe = plan.request["timeframe"].as_str().expect("validated source timeframe");
@@ -642,15 +643,15 @@ pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)
 }
 
 pub fn check(source: impl Read) -> Result<()> {
-    check_task(source, LocalModel::Disabled)
+    check_task(source, ModelReplay::Task)
 }
 
 pub(crate) fn check_local_model(source: impl Read) -> Result<()> {
-    check_task(source, LocalModel::Execution)
+    check_task(source, ModelReplay::Execution)
 }
 
 pub(crate) fn check_local_candidate_report(source: impl Read) -> Result<()> {
-    check_task(source, LocalModel::CandidateReport)
+    check_task(source, ModelReplay::CandidateReport)
 }
 
 fn has_frozen_model_overlay(request: &Value) -> bool {
@@ -658,19 +659,10 @@ fn has_frozen_model_overlay(request: &Value) -> bool {
         .iter().any(|field| !request[*field].is_null())
 }
 
-fn check_task(mut source: impl Read, local_model: LocalModel) -> Result<()> {
+fn check_task(mut source: impl Read, mode: ModelReplay) -> Result<()> {
     let (mut plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
-    match local_model {
-        LocalModel::Execution => { take_local_overlay(&mut plan)?; }
-        LocalModel::CandidateReport => {
-            take_candidate_capture(&mut plan, true)?;
-            if has_frozen_model_overlay(&plan.request) {
-                take_local_overlay(&mut plan)?;
-            }
-        }
-        _ => {}
-    }
+    let configuration = take_replay_configuration(&mut plan, mode, true)?;
     let task = Task::parse(&plan.kind)?;
     if let Some(owner) = source_execution(&plan, true)? {
         let start = plan.start;
@@ -686,8 +678,8 @@ fn check_task(mut source: impl Read, local_model: LocalModel) -> Result<()> {
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
             task_exit_rules(&plan.request, &workflow)?.as_ref())?.bind_policy(&plan)?;
     } else {
-        if local_model != LocalModel::Disabled {
-            return Err(invalid("local historical evidence requires a native historical workflow"));
+        if configuration.original_request.is_some() {
+            return Err(invalid("model replay and candidate capture require a native historical workflow"));
         }
         check_request(&plan, task)?;
         compile(&plan.workflow)?;
@@ -780,12 +772,12 @@ pub fn run(output: &Path, source: impl Read) -> Result<()> {
 }
 
 pub(super) fn run_with_trace_limit(output: &Path, source: impl Read, trace_limit: usize) -> Result<()> {
-    run_task(output, source, trace_limit, LocalModel::Disabled)
+    run_task(output, source, trace_limit, ModelReplay::Task)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LocalModel {
-    Disabled,
+enum ModelReplay {
+    Task,
     Projection,
     Execution,
     Counterfactual,
@@ -793,16 +785,51 @@ enum LocalModel {
 }
 
 pub(crate) fn run_local_ml_replay(output: &Path, source: impl Read, candidate_execution: bool) -> Result<()> {
-    let mode = if candidate_execution { LocalModel::Execution } else { LocalModel::Projection };
+    let mode = if candidate_execution { ModelReplay::Execution } else { ModelReplay::Projection };
     run_task(output, source, studio::trace::DEFAULT_LIMIT, mode)
 }
 
 pub(crate) fn run_local_candidate_ledger(output: &Path, source: impl Read) -> Result<()> {
-    run_task(output, source, studio::trace::DEFAULT_LIMIT, LocalModel::Counterfactual)
+    run_task(output, source, studio::trace::DEFAULT_LIMIT, ModelReplay::Counterfactual)
 }
 
 pub(crate) fn run_local_candidate_report(output: &Path, source: impl Read) -> Result<()> {
-    run_task(output, source, studio::trace::DEFAULT_LIMIT, LocalModel::CandidateReport)
+    run_task(output, source, studio::trace::DEFAULT_LIMIT, ModelReplay::CandidateReport)
+}
+
+struct ReplayConfiguration {
+    mode: ModelReplay,
+    original_request: Option<Value>,
+    candidate_context: Option<(String, Option<Value>)>,
+    overlay: Option<Value>,
+}
+
+fn take_replay_configuration(plan: &mut Plan, mode: ModelReplay, admission: bool) -> Result<ReplayConfiguration> {
+    let has_overlay = has_frozen_model_overlay(&plan.request);
+    let mode = match mode {
+        ModelReplay::Task if plan.request["candidateLedgerCapture"]["enabled"] == true => ModelReplay::CandidateReport,
+        ModelReplay::Task if has_overlay => ModelReplay::Execution,
+        other => other,
+    };
+    let original_request = (mode != ModelReplay::Task).then(|| plan.request.clone());
+    if original_request.is_some() && !plan.request["execution"]["sourceExecutionContract"].is_null() {
+        return Err(invalid("model replay and candidate capture require a native historical workflow"));
+    }
+    let candidate_context = if matches!(mode, ModelReplay::Counterfactual | ModelReplay::CandidateReport) {
+        Some(take_candidate_capture(plan, admission)?)
+    } else {
+        if plan.candidate_workflow_hash.is_some() || plan.candidate_source_identity.is_some() {
+            return Err(invalid("candidate context requires candidate capture"));
+        }
+        None
+    };
+    let overlay = if matches!(mode, ModelReplay::Projection | ModelReplay::Execution)
+        || mode == ModelReplay::CandidateReport && has_overlay {
+        Some(take_local_overlay(plan)?)
+    } else {
+        None
+    };
+    Ok(ReplayConfiguration { mode, original_request, candidate_context, overlay })
 }
 
 fn take_candidate_capture(plan: &mut Plan, admission: bool) -> Result<(String, Option<Value>)> {
@@ -905,24 +932,16 @@ fn model_primary_bars(
     Ok(rows)
 }
 
-fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: LocalModel) -> Result<()> {
+fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelReplay) -> Result<()> {
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
-    let counterfactual = matches!(local_model, LocalModel::Counterfactual | LocalModel::CandidateReport);
-    let report_request = (local_model != LocalModel::Disabled).then(|| plan.request.clone());
-    let candidate_context = if counterfactual {
-        Some(take_candidate_capture(&mut plan, false)?)
-    } else {
-        if plan.candidate_workflow_hash.is_some() || plan.candidate_source_identity.is_some() {
-            return Err(invalid("candidate context requires candidate capture"));
-        }
-        None
-    };
-    let capture_model_candidates = local_model == LocalModel::CandidateReport && has_frozen_model_overlay(&plan.request);
-    let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution) || capture_model_candidates;
-    let overlay = if local_ml_replay { Some(take_local_overlay(&mut plan)?) } else { None };
+    let ReplayConfiguration { mode, original_request: report_request, candidate_context, overlay } =
+        take_replay_configuration(&mut plan, mode, false)?;
+    let counterfactual = candidate_context.is_some();
+    let capture_model_candidates = mode == ModelReplay::CandidateReport && overlay.is_some();
+    let model_replay = overlay.is_some();
     let simulation_order_reference = plan.simulation_order_reference.take();
     let simulation_execution_calibration = plan.simulation_execution_calibration.take();
     let task = Task::parse(&plan.kind)?;
@@ -967,10 +986,10 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             let mut projection = if let Some(overlay) = overlay {
                 if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
                     let projection = program.candidate_projection(&rows, start, &mut ledger, overlay, &plan.request)?;
-                    if !report_only || local_model == LocalModel::Projection {
+                    if !report_only || mode == ModelReplay::Projection {
                         studio::write_json(output, "candidate-projection.json", &projection)?;
                     }
-                    if local_model == LocalModel::Projection { return Ok(()); }
+                    if mode == ModelReplay::Projection { return Ok(()); }
                     ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
                         task_exit_rules(&plan.request, &workflow)?.as_ref())?;
                     projection
@@ -983,7 +1002,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
                 let (outcomes, signals) = single_clock::counterfactual::replay(&mut program, &workflow, &plan, &rows, start,
                     task_exit_rules(&plan.request, &workflow)?.as_ref(), hash, source_identity.as_ref())?;
                 studio::write_json(output, "candidate-ledger.json", &outcomes)?;
-                if local_model == LocalModel::Counterfactual { return Ok(()); }
+                if mode == ModelReplay::Counterfactual { return Ok(()); }
                 json!({"signals":signals})
             };
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
@@ -1058,7 +1077,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
         // The worker transport owns the report readback after successful exit.
         return studio::build(input, output, task, report_only, clock, false, inline_stress, inline_backtest_analysis);
     }
-    if counterfactual || local_ml_replay {
+    if counterfactual || model_replay {
         return Err(invalid("local model evidence requires a native historical workflow"));
     }
     let (cash, slippage_ticks) = check_request(&plan, task)?;
