@@ -327,12 +327,7 @@ impl ProjectedSignals {
     pub(super) fn at(&mut self, timestamp: i64, atr: Option<f64>) -> Result<Vec<Value>> {
         let mut batch = self.pending.remove(&timestamp).unwrap_or_default();
         for signal in &mut batch {
-            if signal["sourceSignalKey"].is_null() {
-                signal["sourceSignalKey"] = json!(occurrence_key(signal)?);
-            }
-            if signal["atr"].is_null() && let Some(atr) = atr {
-                signal["atr"] = json!(atr);
-            }
+            bind_projected_signal(signal, atr)?;
         }
         self.events.extend(batch.iter().cloned());
         Ok(batch)
@@ -344,6 +339,16 @@ impl ProjectedSignals {
         }
         Ok((self.events, self.risk_events, self.exit_events))
     }
+}
+
+pub(super) fn bind_projected_signal(signal: &mut Value, atr: Option<f64>) -> Result<()> {
+    if signal["sourceSignalKey"].is_null() {
+        signal["sourceSignalKey"] = json!(occurrence_key(signal)?);
+    }
+    if signal["atr"].is_null() && let Some(atr) = atr {
+        signal["atr"] = json!(atr);
+    }
+    Ok(())
 }
 
 pub(super) fn clock_label(signal: &Value) -> Result<i64> {

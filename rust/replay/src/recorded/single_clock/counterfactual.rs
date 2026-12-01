@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::{Result, invalid};
 
 use super::{Program, report::Plan, session::CandidateCalendar};
-use super::super::{Bar, account::utc_clock, ml_projection::{canonical_utf8, clock_label, executable_signal, hash},
+use super::super::{Bar, account::utc_clock, ml_projection::{bind_projected_signal, canonical_utf8, clock_label, executable_signal, hash},
     studio::{metrics::round, take_fields}};
 
 pub(in crate::recorded) fn replay(
@@ -40,6 +40,7 @@ pub(in crate::recorded) fn capture(
     let atr = match observed_atr {
         Some(values) => values,
         None => {
+            scan.bind_model_projection();
             computed_atr = bars.iter().map(|&bar| scan.observe_candidate_atr(bar)).collect::<Vec<_>>();
             &computed_atr
         }
@@ -61,10 +62,10 @@ pub(in crate::recorded) fn capture(
         let identity = json!({"sourceRunId":plan.run_id,"ordinal":ordinal,"eventTime":event_time,
             "symbol":signal["symbol"],"timeframe":candidate_timeframe,"side":side});
         let candidate_id = format!("candidate_{}", &hash(&identity)?[..24]);
-        let initial_risk = scan.candidate_initial_risk(&signal)
-            .ok_or_else(|| invalid("candidate_ledger_capture_initial_risk_unavailable"))?;
         let settlements = isolated_settlements(program, workflow, plan, bars, atr, source_index, &signal, exit_override)?;
         let first = settlements.first().ok_or_else(|| invalid("candidate_ledger_capture_requires_one_closed_counterfactual_trade"))?;
+        let initial_risk = scan.candidate_initial_risk(&signal, first["entryPrice"].as_f64().unwrap_or_default())
+            .ok_or_else(|| invalid("candidate_ledger_capture_initial_risk_unavailable"))?;
         let quantity: f64 = settlements.iter().map(|trade| trade["quantity"].as_f64().unwrap_or_default()).sum();
         let original = first["entryOrder"]["filledEntryQuantity"].as_f64().unwrap_or_default();
         if quantity <= 0.0 || (quantity-original).abs() > 1e-8 {
@@ -116,12 +117,13 @@ fn risk_before_candidates(
 ) -> Result<Vec<(usize, Value, Value)>> {
     let mut ledger = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     ledger.bind_policy(plan)?;
-    ledger.bind_candidate_fold();
+    ledger.bind_model_projection();
     let mut risks = Vec::new();
     for (index, &bar) in bars.iter().enumerate() {
         let open = ledger.open_counterfactual_bar(bar, index.checked_sub(1).and_then(|prior| atr[prior]), atr[index])?;
         let mut eligible = Vec::new();
-        for signal in batches.remove(&bar.start).unwrap_or_default() {
+        for mut signal in batches.remove(&bar.start).unwrap_or_default() {
+            bind_projected_signal(&mut signal, atr[index])?;
             let mut event = ledger.projected_risk(bar, &signal, &plan.request)?;
             if matches!(signal["action"].as_str(), Some("BUY" | "SELL")) {
                 ledger.update_candidate_daily_risk(bar, &mut event)?;

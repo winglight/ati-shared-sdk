@@ -636,6 +636,11 @@ pub(crate) fn check_local_candidate_report(source: impl Read) -> Result<()> {
     check_task(source, LocalModel::CandidateReport)
 }
 
+fn has_frozen_model_overlay(request: &Value) -> bool {
+    ["mlDecisionOverlay", "mlSignalScoreOverlay", "mlTargetPositionOverlay"]
+        .iter().any(|field| !request[*field].is_null())
+}
+
 fn check_task(mut source: impl Read, local_model: LocalModel) -> Result<()> {
     let (mut plan, _) = read_plan::<Plan>(&mut source)?;
     check_envelope(&plan)?;
@@ -643,7 +648,7 @@ fn check_task(mut source: impl Read, local_model: LocalModel) -> Result<()> {
         LocalModel::Execution => { take_local_overlay(&mut plan)?; }
         LocalModel::CandidateReport => {
             take_candidate_capture(&mut plan, true)?;
-            if plan.request["mlDecisionOverlay"].is_object() {
+            if has_frozen_model_overlay(&plan.request) {
                 take_local_overlay(&mut plan)?;
             }
         }
@@ -898,8 +903,8 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
         }
         None
     };
-    let capture_filtered_candidates = local_model == LocalModel::CandidateReport && plan.request["mlDecisionOverlay"].is_object();
-    let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution) || capture_filtered_candidates;
+    let capture_model_candidates = local_model == LocalModel::CandidateReport && has_frozen_model_overlay(&plan.request);
+    let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution) || capture_model_candidates;
     let overlay = if local_ml_replay { Some(take_local_overlay(&mut plan)?) } else { None };
     let simulation_order_reference = plan.simulation_order_reference.take();
     let simulation_execution_calibration = plan.simulation_execution_calibration.take();
@@ -967,7 +972,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
                 return Err(invalid("ml_projected_signals_invalid"));
             };
-            if capture_filtered_candidates {
+            if capture_model_candidates {
                 let (hash, identity) = candidate_context.as_ref().expect("validated candidate context");
                 let outcomes = single_clock::counterfactual::capture(&program, &workflow, &plan, &rows, start,
                     task_exit_rules(&plan.request, &workflow)?.as_ref(), (hash, identity.as_ref()), &signals, None)?;
@@ -983,7 +988,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             };
             let orders = super::ml_projection::estimate_orders(
                 &risk_events, &plan.request, &input.spec.run_id, start, end, simulation_execution_calibration.as_ref())?;
-            let final_orders = if counterfactual && !capture_filtered_candidates {
+            let final_orders = if counterfactual && !capture_model_candidates {
                 Some(super::ml_projection::retain_final_orders(&orders, &execution_risks, start, end)?)
             } else { None };
             let diagnostic_risks = if final_orders.is_some() { &execution_risks } else { &risk_events };

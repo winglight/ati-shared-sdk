@@ -5,7 +5,7 @@ use chrono::{SecondsFormat, Utc};
 
 use crate::recorded::ml_projection::hash;
 
-use super::{Bar, ConditionalExit, EntryOrder, ExitDecision, HardStop, Ledger, Lot, Result, Side,
+use super::{Bar, ConditionalExit, EntryOrder, ExitDecision, HardStop, Ledger, Lot, ProfitTarget, Result, Side,
     ReverseRule, SourceSignal, invalid, json, quantize, utc_clock, Value};
 
 struct Position {
@@ -91,6 +91,7 @@ impl Position {
         let terminal = ledger.exit.terminal(lot, bar, atr, hard_stop, signals, None, tick);
         let crossed = lot.stop.filter(|stop| (bar.close - stop) * direction <= 0.0);
         let mut chosen_signal = None;
+        let mut order_type = None;
         let (action, reason, rule, priority, layer, target) = if let Some(stop) = crossed
             && terminal.as_ref().is_none_or(|decision| decision.priority < 95)
         {
@@ -122,6 +123,7 @@ impl Position {
                 }
                 "atr_hard_stop_crossed" | "hard_stop_crossed" | "percent_hard_stop_crossed" => {
                     target = hard_stop;
+                    order_type = ledger.exit.stop_order_type.as_deref();
                     add_stop_facts(&mut explanation, raw_stop, hard_stop, tick);
                     let stop = &ledger.exit.stop.as_ref().expect("compiled hard stop").1;
                     let distance = stop.distance(lot.entry_price, atr);
@@ -134,6 +136,21 @@ impl Position {
                     if let HardStop::Percent(percent) = stop { explanation["percent"] = json!(percent); }
                     "risk"
                 }
+                "take_profit_rr" | "take_profit_fixed_points" | "take_profit_percent" | "take_profit_atr_multiple" => {
+                    let (_, profit) = ledger.exit.target.as_ref().expect("terminal profit rule");
+                    let distance = profit.distance(lot.entry_price, side, lot.initial_risk, lot.initial_atr)
+                        .ok_or_else(|| invalid("ml_exit_preview_profit_target_missing"))?;
+                    target = Some(lot.entry_price + direction * distance);
+                    order_type = ledger.exit.target_order_type.as_deref();
+                    explanation["takeProfitPoints"] = json!(distance);
+                    explanation["takeProfitThresholdPrice"] = json!(target);
+                    match profit {
+                        ProfitTarget::Rr(rr) => explanation["rr"] = json!(rr),
+                        ProfitTarget::Percent(percent) => explanation["percent"] = json!(percent),
+                        _ => explanation["initialAtr"] = json!(lot.initial_atr),
+                    }
+                    "profit"
+                }
                 _ => return Err(invalid(format!("ml_exit_preview_rule_not_covered:{reason}"))),
             };
             ("EXIT_POSITION", reason, Some(rule), priority, layer, target)
@@ -145,6 +162,7 @@ impl Position {
             add_stop_facts(&mut explanation, raw_stop, Some(stop.price), tick);
             let (action, _) = adjustment.apply(lot);
             self.stop_rule = Some(stop.rule.to_owned());
+            order_type = ledger.exit.stop_order_type.as_deref();
             let reason = if action == "PLACE_STOP" {"initial_stop"} else {"tighten_stop"};
             (action, reason, Some(stop.rule), stop.priority, "risk", Some(stop.price))
         } else {
@@ -154,10 +172,10 @@ impl Position {
         let decision_key = hash(&json!({"context":context_key,"timestamp":bar.end}))?;
         events.push(json!({"experimentId":"baseline","timestamp":utc_clock(bar.end),"symbol":lot.order.symbol,
             "side":side.position(),"source":"evaluate_ee","signal":chosen_signal,
-            "decision":{"eeId":null,"contextId":format!("ee-pos-{}", &context_key[..12]),
+            "decision":{"eeId":ledger.exit.decision_spec_id,"contextId":format!("ee-pos-{}", &context_key[..12]),
                 "decisionId":format!("ee-decision-{}", &decision_key[..12]),
                 "timestamp":Utc::now().to_rfc3339_opts(SecondsFormat::Micros,false),"action":{"type":action,"reason":reason,"targetPrice":target,
-                "orderType":null,"quantity":lot.quantity,"closePercent":null},
+                "orderType":order_type,"quantity":lot.quantity,"closePercent":null},
             "source":{"layer":layer,"ruleId":rule,"priority":priority},"explanation":explanation,
             "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}}}));
         Ok((action == "EXIT_POSITION").then_some(reason))
@@ -206,7 +224,7 @@ impl AppliedExit {
             }
             _ => return None,
         };
-        Some(json!({"eeId":null,"action":{"type":"EXIT_POSITION","reason":decision.reason,
+        Some(json!({"eeId":rules.decision_spec_id,"action":{"type":"EXIT_POSITION","reason":decision.reason,
             "targetPrice":bar.close,"orderType":null,"quantity":lot.quantity,"closePercent":null},
             "source":{"layer":layer,"ruleId":decision.rule,"priority":decision.priority},"explanation":explanation,
             "safety":{"duplicateAction":false,"monotonicStopValidated":true,"riskLayerOverridden":false}}))

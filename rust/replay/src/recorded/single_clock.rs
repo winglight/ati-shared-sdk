@@ -985,17 +985,15 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 trend_nodes.extend([pack,source]);
             }
             graph.single_input(decision, "decision")?
-        } else if kind == "risk.runtime_rule" {
-            let scalar_order_guard = guard["scope"] == "order" && matches!(guard["type"].as_str(),
-                Some("max_order_quantity" | "max_notional"));
-            if !scalar_order_guard || guard["ruleId"].as_str().is_none_or(str::is_empty)
-                || workflow["workflowConfig"]["evaluationMode"] != "vectorized"
-            {
-                return Err(invalid("unsupported runtime risk node for vectorized historical decisions"));
-            }
-            // These nodes evaluate the latest decision while forwarding the raw vector of historical signals.
-            input(decision, "decision", "$")?
         } else {
+            if kind == "risk.runtime_rule" {
+                let recognized = matches!((guard["scope"].as_str(), guard["type"].as_str()),
+                    (Some("order"), Some("max_order_quantity" | "max_notional"))
+                    | (Some("position"), Some("max_open_positions" | "max_symbol_position")));
+                if !recognized || guard["ruleId"].as_str().is_none_or(str::is_empty) {
+                    return Err(invalid("unsupported workflow runtime risk node"));
+                }
+            }
             let mut ports = BTreeSet::new();
             for edge in graph.incoming(decision) {
                 let port = edge["toInputKey"].as_str().unwrap_or_default();
@@ -1016,7 +1014,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 if !graph.incoming(snapshot).is_empty() {
                     return Err(invalid("historical signal guardrails require direct snapshot sources"));
                 }
-                // The historical trade signal projection does not read marketPrice or guardrail statistics.
+                // Both snapshot guards preserve the upstream historical and runtime signal rows.
                 snapshot_nodes.insert(snapshot);
             }
             graph.single_input(decision, "decision")?
@@ -1826,7 +1824,7 @@ impl<'workflow> Program<'workflow> {
         if self.trend_guard.is_some() && (projected_signals.is_some() || plan.daily_clock_owner.is_some()) {
             return Err(invalid("historical trend guard requires the native intraday workflow clock"));
         }
-        ledger.projected_model = projected_signals.is_some();
+        if projected_signals.is_some() { ledger.bind_model_projection(); }
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
         let mut source = bars.filter(|row| row.as_ref().map_or(true, |frame| {

@@ -102,6 +102,9 @@ struct ExitRules {
     exits: Vec<(String, ConditionalExit)>,
     partials: Vec<PartialLevel>,
     reverse_rule: Option<ReverseRule>,
+    decision_spec_id: Option<String>,
+    stop_order_type: Option<String>,
+    target_order_type: Option<String>,
 }
 
 struct ReverseRule { id: String, owner_only: bool, reduce_only: bool }
@@ -1086,6 +1089,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     atr: Option<RollingTrueRange>,
     atr_period: usize,
     candidate_entry_atr: bool,
+    candidate_risk_distance: Option<RiskDistance>,
     counts: BTreeMap<i64, u32>,
     lot: Option<Lot>,
     pending_entry: Option<EntryOrder>,
@@ -1428,6 +1432,15 @@ impl<'a> Ledger<'a> {
             .unwrap_or(14);
         if atr_period > 10_000 { return Err(invalid("Studio ATR period exceeds retained bar limit")); }
         let atr_period = atr_period as usize;
+        let candidate_risk_distance = workflow["runtimeSpecs"]["eeSpec"]["rules"].as_array()
+            .into_iter().flatten().filter(|rule| rule["enabled"] != false).find_map(|rule| {
+                let distance = positive_number(&rule["triggerParams"], "value").ok()?;
+                match rule["semantic"].as_str()? {
+                    "hard_stop.fixed_points" => Some(RiskDistance::Fixed(distance)),
+                    "hard_stop.atr_multiple" => Some(RiskDistance::Atr(distance)),
+                    _ => None,
+                }
+            });
         let atr = if matches!(stop,Some((_,HardStop::Atr {..}))) || matches!(target,Some((_,ProfitTarget::Atr {..}))) || trailing.is_some()
             || exits.iter().any(|(_, rule)| matches!(rule, ConditionalExit::Giveback {..}))
             || risk.iter().any(|rule| matches!(rule, Risk::PerTrade { limit: TradeRiskLimit { distance: RiskDistance::Atr(_), .. }, .. })) {
@@ -1436,7 +1449,8 @@ impl<'a> Ledger<'a> {
             None
         };
         Ok(Self {
-            exit: ExitRules { stop, target, break_even, trailing, exits, partials, reverse_rule },
+            exit: ExitRules { stop, target, break_even, trailing, exits, partials, reverse_rule,
+                decision_spec_id:None, stop_order_type:None, target_order_type:None },
             risk,
             position_risk,
             pending_risk,
@@ -1453,7 +1467,7 @@ impl<'a> Ledger<'a> {
             existing_quantity:0.0,existing_cost:0.0,reservations:0,
             cash_session: None,
             atr,
-            atr_period,
+            atr_period, candidate_risk_distance,
             counts: BTreeMap::new(),
             lot: None,
             pending_entry: None,
@@ -1484,6 +1498,14 @@ impl<'a> Ledger<'a> {
     }
 
     pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
+        let exit = &plan.request["exitEngine"]["compiledSpec"];
+        self.exit.decision_spec_id = exit["eeSpecId"].as_str().map(str::to_owned);
+        let layers = &exit["strategyEESpec"]["layers"];
+        let order_type = |layer: &str, id: Option<&str>| layers[layer].as_array().into_iter().flatten()
+            .find(|rule| id.is_some_and(|id| rule["ruleId"] == id))
+            .and_then(|rule| rule["params"]["orderType"].as_str()).map(str::to_owned);
+        self.exit.stop_order_type = order_type("risk", self.exit.stop.as_ref().map(|(id,_)|id.as_str()));
+        self.exit.target_order_type = order_type("profit", self.exit.target.as_ref().map(|(id,_)|id.as_str()));
         self.report_risk = plan.risk_spec.as_ref();
         self.candidate_entry_atr = plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1";
         self.flatten_at_end = plan.request["execution"]["flattenAtEnd"] != false;
@@ -2253,8 +2275,11 @@ impl<'a> Ledger<'a> {
         self.risk.retain(|rule| matches!(rule, Risk::Daily { .. } | Risk::LossCooldown { .. }));
     }
 
-    pub(super) fn bind_candidate_fold(&mut self) {
+    pub(super) fn bind_model_projection(&mut self) {
         self.projected_model = true;
+        if self.atr.is_none() {
+            self.atr = Some(RollingTrueRange::new(self.atr_period));
+        }
     }
 
     pub(super) fn update_candidate_daily_risk(&self, bar: Bar, event: &mut Value) -> Result<()> {
@@ -2300,10 +2325,20 @@ impl<'a> Ledger<'a> {
         Ok(())
     }
 
-    pub(super) fn candidate_initial_risk(&self, signal: &Value) -> Option<f64> {
-        let stop = &self.exit.stop.as_ref()?.1;
-        if !matches!(stop, HardStop::Atr { .. } | HardStop::Fixed(_)) { return None; }
-        stop.distance(signal["entryPrice"].as_f64()?, signal["atr"].as_f64()).filter(|risk| *risk > 0.0)
+    pub(super) fn candidate_initial_risk(&self, signal: &Value, fill_price: f64) -> Option<f64> {
+        if let Some(risk) = ["initialRiskPoints", "stopDistancePoints", "stop_distance_points", "hardStopPoints"]
+            .into_iter().find_map(|field| signal[field].as_f64().filter(|risk| *risk > 0.0)) {
+            return Some(risk);
+        }
+        if let Some(stop) = ["stopPrice", "stop_price", "stopLoss", "stop_loss"].into_iter()
+            .find_map(|field| signal[field].as_f64().filter(|price| *price != 0.0)) && stop != fill_price {
+            return Some((fill_price - stop).abs());
+        }
+        match self.candidate_risk_distance? {
+            RiskDistance::Fixed(distance) => Some(distance),
+            RiskDistance::Atr(multiple) => signal["atr"].as_f64().filter(|atr| *atr > 0.0).map(|atr| atr * multiple),
+            RiskDistance::ExitEngine => None,
+        }
     }
 
     pub(super) fn observe_candidate_atr(&mut self, bar: Bar) -> Option<f64> {
@@ -2328,9 +2363,9 @@ impl<'a> Ledger<'a> {
                 "explicit_exit_signal"
             }
         } else if let Some(spec) = self.report_risk.filter(|spec| spec.as_object().is_some_and(|spec| !spec.is_empty())) {
-            match self.exit.stop.as_ref().map(|(_, stop)| stop) {
-                Some(HardStop::Atr { multiplier }) => enriched["atrMultiple"] = json!(multiplier),
-                Some(HardStop::Fixed(distance)) => enriched["stopDistancePoints"] = json!(distance),
+            match self.candidate_risk_distance {
+                Some(RiskDistance::Atr(multiple)) if enriched["atrMultiple"].is_null() => enriched["atrMultiple"] = json!(multiple),
+                Some(RiskDistance::Fixed(distance)) if enriched["stopDistancePoints"].is_null() => enriched["stopDistancePoints"] = json!(distance),
                 _ => {}
             }
             if spec["enabled"] == false {
