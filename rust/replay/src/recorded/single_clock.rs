@@ -1048,14 +1048,31 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         let symbol = workflow["executionProfile"]["symbol"].as_str().ok_or_else(|| invalid("missing routing symbol"))?;
         Some(routing::Definition::discover(&graph,decision,symbol)?)
     } else { None };
-    let decision_config = if routed.is_none() { Some(config(decision, "decision.signal_rule_engine")?) } else { None };
+    let decision_kind = graph.node_type(decision);
+    let enhanced = decision_kind == "decision.ee_signal_engine";
+    let decision_config = if routed.is_none() {
+        Some(config(decision, if enhanced { decision_kind } else { "decision.signal_rule_engine" })?)
+    } else { None };
     let direct_named = decision_config.is_some_and(|config| config["version"] == "signal_rule_engine.dsl.v3");
+    if enhanced && direct_named {
+        return Err(invalid("EE Signal Engine does not pass aliased inputs to its decision rules"));
+    }
     let anchor = if direct_named {
         decision_config.and_then(|config| config["anchorInput"].as_str()).ok_or_else(|| invalid("missing historical decision anchor"))?
     } else { "features" };
     let mut inputs = BTreeMap::new();
+    let mut analysis = None;
     if let Some(route) = &routed { inputs.insert(anchor,route.anchor); }
     for edge in graph.incoming(decision).iter().filter(|_| routed.is_none()) {
+        if enhanced && edge["toInputKey"] == "analysis" {
+            if !matches!(edge["fromPath"].as_str(), Some("$" | "$.data")) || !edge["when"].is_null()
+                || !edge["toInputAlias"].is_null() || !edge["toInputHandle"].is_null()
+                || analysis.replace(edge["fromNodeId"].as_str().expect("validated analysis node")).is_some()
+            {
+                return Err(invalid("unsupported historical EE analysis input"));
+            }
+            continue;
+        }
         if edge["toInputKey"] != "features" || edge["fromPath"] != "$" || !edge["when"].is_null()
             || !edge["toInputHandle"].is_null() {
             return Err(invalid("unsupported historical decision feature input"));
@@ -1171,6 +1188,29 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let shared_features = usize::from(stage_nodes.contains(upstream));
     let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, upstream, source_node])
         .chain(signal_guards.iter().copied()).collect();
+    if let Some(analysis) = analysis {
+        // The EE node mutates its scalar summary and preserves its historical
+        // signal rows. Studio replay consumes those rows through the batch.
+        let kind = graph.node_type(analysis);
+        config(analysis, kind)?;
+        let edges = graph.incoming(analysis);
+        let content = graph.single_input(analysis, "content")?;
+        config(content, "content.news_fetch")?;
+        let input_count = match kind {
+            "analysis.news_sentiment" => 1,
+            "analysis.market_regime" if graph.single_input(analysis, "bars")? == source_node => 2,
+            _ => return Err(invalid("unsupported historical EE analysis node")),
+        };
+        if edges.len() != input_count || !graph.incoming(content).is_empty()
+            || edges.iter().any(|edge| !edge["when"].is_null() || !edge["toInputAlias"].is_null()
+                || !edge["toInputHandle"].is_null()
+                || !matches!(edge["fromPath"].as_str(), Some("$" | "$.data" | "$.data.bars" | "$.data.items")))
+        {
+            return Err(invalid("unsupported historical EE analysis topology"));
+        }
+        counted.extend([analysis, content]);
+        extra_edges += 1 + edges.len();
+    }
     if let Some(route) = &routed { counted.extend(route.nodes.iter().copied()); } else { counted.insert(decision); }
     for node in merge_nodes {
         if counted.insert(node) {
