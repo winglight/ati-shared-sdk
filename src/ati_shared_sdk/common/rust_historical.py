@@ -634,7 +634,42 @@ def _encode_plan(
         payload["riskSpec"] = compile_strategy_v3_risk((workflow.get("runtimeSpecs") or {}).get("riskSpec") or {})
     if market_close := _freeze_market_close_clocks(payload.get("riskSpec"), request, start, end):
         payload["marketCloseClocks"] = market_close
+    if coded_features := _freeze_coded_indicator_metadata(workflow):
+        payload["codedIndicatorMetadata"] = coded_features
     return _pack_plan(payload)
+
+
+def _freeze_coded_indicator_metadata(workflow: Mapping[str, Any]) -> dict[str, Any] | None:
+    nodes = {
+        node["nodeId"]: node for node in workflow.get("nodes") or ()
+        if isinstance(node, Mapping) and isinstance(node.get("nodeId"), str) and node.get("enabled", True)
+    }
+    coded_nodes = {node_id for node_id, node in nodes.items() if node.get("type") == "decision.coded_signal"}
+    if not coded_nodes:
+        return None
+    features = [
+        nodes.get(edge.get("fromNodeId"), {})
+        for edge in workflow.get("edges") or ()
+        if isinstance(edge, Mapping) and edge.get("toNodeId") in coded_nodes and edge.get("toInputKey") == "features"
+    ]
+    if len(features) != 1 or features[0].get("type") != "feature.indicator_pack":
+        return None
+    from .workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
+
+    feature = features[0]
+    config = feature["config"]
+    plan = compile_runtime_computation_plan(config)
+    return {
+        "nodeId": feature["nodeId"],
+        "indicatorConfig": config,
+        "computationPlan": {
+            "sourceVersion": plan.source_version,
+            "requiredHistory": plan.required_history.as_dict(),
+            "fingerprint": plan.fingerprint,
+            "catalogFingerprint": plan.catalog_fingerprint,
+            "implementations": [f"{item.implementation_name}@{item.implementation_version}" for item in plan.computations],
+        },
+    }
 
 
 def _freeze_instrument_execution(

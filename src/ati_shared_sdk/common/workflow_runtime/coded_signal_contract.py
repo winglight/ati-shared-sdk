@@ -268,7 +268,10 @@ def coded_signal_helpers(
 
 def coded_signal_restore_inputs(inputs: dict[str, Any], raw_bars: bool) -> dict[str, Any]:
     if raw_bars:
-        for bar in inputs["features"]["artifacts"]["bars"]:
+        bars = inputs.get("bars")
+        if bars is None:
+            bars = inputs["features"]["artifacts"]["bars"]
+        for bar in bars:
             timestamp = datetime.fromisoformat(bar["timestamp"])
             bar["timestamp"] = timestamp
             bar["time"] = timestamp

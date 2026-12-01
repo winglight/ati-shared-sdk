@@ -64,6 +64,8 @@ struct Plan {
     source_execution_receipt: Option<single_clock::source_pine::HistoryReceipt>,
     certified_source_calendar_hash: Option<String>,
     uploaded_bars_receipt: Option<UploadReceipt>,
+    #[cfg_attr(not(feature = "studio-script"), allow(dead_code))]
+    coded_indicator_metadata: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -729,8 +731,12 @@ fn check_task(mut source: impl Read, mode: ModelReplay) -> Result<()> {
         return owner.check(&workflow, start, &terms);
     }
     if let Some(width) = native_workflow_width(&plan)? {
+        #[cfg(feature = "studio-script")]
+        let coded_indicator_metadata = plan.coded_indicator_metadata.take();
         let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
+        #[cfg(feature = "studio-script")]
+        program.bind_coded_indicator_metadata(coded_indicator_metadata)?;
         plan.check_source(program.source())?;
         program.bind_cash(&plan)?;
         program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
@@ -1032,8 +1038,12 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         return studio::build(input, output, task, report_only, clock, false, inline_stress, inline_backtest_analysis);
     }
     if let Some(width) = native_workflow_width(&plan)? {
+        #[cfg(feature = "studio-script")]
+        let coded_indicator_metadata = plan.coded_indicator_metadata.take();
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
+        #[cfg(feature = "studio-script")]
+        program.bind_coded_indicator_metadata(coded_indicator_metadata)?;
         plan.check_source(program.source())?;
         let mut ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
             task_exit_rules(&plan.request, &workflow)?.as_ref())?;

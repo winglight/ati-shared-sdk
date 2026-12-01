@@ -100,7 +100,7 @@ impl ScriptVm {
     }
 
     pub(super) fn rows(&mut self, inputs: Value, projection: &str, raw_bars: bool) -> Result<Vec<Value>> {
-        let row_count = inputs.pointer("/features/data/featureRows").and_then(Value::as_array)
+        let row_count = inputs.get("bars").or_else(|| inputs.pointer("/features/data/featureRows")).and_then(Value::as_array)
             .map_or(0, Vec::len);
         let vector_fuel = (row_count.saturating_sub(2) as u64)
             .saturating_mul(FUEL_PER_VECTOR_ROW).min(MAX_VECTOR_FUEL);
