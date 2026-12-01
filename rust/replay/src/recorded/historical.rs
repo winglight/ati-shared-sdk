@@ -311,6 +311,19 @@ fn check_research_coverage(request: &Value, admission: bool) -> Result<()> {
     Ok(())
 }
 
+fn verify_window_epoch(request: &Value, field: &str, projected: i64, lower_bound: bool) -> Result<()> {
+    let matching = request[field].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|value| {
+            value.timestamp() + i64::from(lower_bound && value.timestamp_subsec_nanos() != 0)
+                == projected
+        });
+    if matching {
+        Ok(())
+    } else {
+        Err(invalid("RUST_STUDIO_PLAN_WINDOW_MISMATCH"))
+    }
+}
+
 fn check_envelope(plan: &Plan, admission: bool) -> Result<()> {
     if plan.schema_version != PLAN_VERSION
         || plan.run_id.is_empty()
@@ -325,13 +338,8 @@ fn check_envelope(plan: &Plan, admission: bool) -> Result<()> {
         return Err(invalid("RUST_STUDIO_PLAN_INVALID"));
     }
     studio::shadow::validate_supported(&plan.request, &plan.workflow, plan.kind == "simulation")?;
-    for (field, epoch) in [("startTime", plan.start), ("endTime", plan.end)] {
-        if plan.request[field].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .is_none_or(|value| value.timestamp() != epoch || value.timestamp_subsec_nanos() != 0)
-        {
-            return Err(invalid("RUST_STUDIO_PLAN_WINDOW_MISMATCH"));
-        }
-    }
+    verify_window_epoch(&plan.request, "startTime", plan.start, true)?;
+    verify_window_epoch(&plan.request, "endTime", plan.end, false)?;
     let research_window = research_window(&plan.request)?;
     check_research_coverage(&plan.request, admission)?;
     let uploaded = plan.request["dataSource"]["type"] == "uploaded_dataset";
@@ -1216,6 +1224,18 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_seconds_stay_inside_the_original_legacy_window() {
+        let request = json!({"startTime":"2025-12-31T00:00:00.000001-05:00",
+            "endTime":"2025-12-31T23:59:59.999999-05:00"});
+        let start = DateTime::parse_from_rfc3339(request["startTime"].as_str().unwrap()).unwrap().timestamp();
+        let end = DateTime::parse_from_rfc3339(request["endTime"].as_str().unwrap()).unwrap().timestamp();
+        assert!(verify_window_epoch(&request, "startTime", start + 1, true).is_ok());
+        assert!(verify_window_epoch(&request, "endTime", end, false).is_ok());
+        assert!(verify_window_epoch(&request, "startTime", start, true).is_err());
+        assert!(verify_window_epoch(&request, "endTime", end + 1, false).is_err());
+    }
 
     #[test]
     fn frozen_research_window_checks_evaluation_times_in_utc() {

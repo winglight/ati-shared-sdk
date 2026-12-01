@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
 from ati_shared_sdk.common.market_data.references import MarketDataReferenceError, StudioMarketDataReferenceReader, encode_reference_locator
-from ati_shared_sdk.common.rust_historical import _encode_columns, _pack_plan, _read_report, _write_series
+from ati_shared_sdk.common.rust_historical import _encode_columns, _encode_plan, _pack_plan, _read_report, _write_series
 
 
 def columns(*labels: datetime, null_price: bool = False) -> HistoricalBarColumns:
@@ -40,6 +40,20 @@ def test_column_packing_rejects_subsecond_and_null_values():
         _encode_columns(columns(clock + timedelta(microseconds=1)), 300)
     with pytest.raises(ValueError, match="RUST_STUDIO_BAR_INVALID"):
         _encode_columns(columns(clock, null_price=True), 300)
+
+
+def test_plan_projects_legacy_inclusive_window_without_mutating_frozen_request():
+    start = datetime.fromisoformat("2025-12-31T00:00:00.000001-05:00")
+    execution_start = datetime.fromisoformat("2025-12-31T09:30:00.000001-05:00")
+    end = datetime.fromisoformat("2025-12-31T23:59:59.999999-05:00")
+    request = {"workflowId": "frozen", "startTime": start.isoformat(), "endTime": end.isoformat()}
+    packed = _encode_plan(kind="backtest", run_id="legacy", workflow={"workflowId": "frozen"},
+                          request=request, start=start, end=end, execution_start=execution_start)
+    plan = json.loads(packed[4:])
+    assert plan["start"] == int(start.timestamp()) + 1
+    assert plan["executionStart"] == int(execution_start.timestamp()) + 1
+    assert plan["end"] == int(end.timestamp())
+    assert plan["request"] == request
 
 
 def test_plan_retains_long_context_publication_receipts():

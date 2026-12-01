@@ -436,12 +436,16 @@ pub(super) fn build(
         ReportReplay::MarketMomentum { economics, .. } => trace::build(&input, economics, sources, &trades, output, report_only)?,
         ReportReplay::SingleClock(_) => single_clock_trace.expect("captured single-clock trace"),
     };
-    let requested = request["startTime"].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map_or(input.spec.start, |value| value.timestamp());
+    let requested = request["startTime"].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok());
+    let requested_start = requested.as_ref().map_or(input.spec.start, |value| {
+        value.timestamp() + i64::from(value.timestamp_subsec_nanos() != 0)
+    });
+    let requested_text = requested.map_or_else(|| utc_clock(input.spec.start),
+        |value| value.to_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true));
     let window = json!({"startTime":utc_clock(input.spec.start),"endTime":utc_clock(input.spec.end),
-        "requestedStartTime":utc_clock(requested),"executionStartTime":utc_clock(input.spec.start),
-        "warmupSkippedInterval":(requested<input.spec.start).then(||json!({
-            "startTime":utc_clock(requested),"endTime":utc_clock(input.spec.start),"endExclusive":true,
+        "requestedStartTime":requested_text,"executionStartTime":utc_clock(input.spec.start),
+        "warmupSkippedInterval":(requested_start<input.spec.start).then(||json!({
+            "startTime":requested_text,"endTime":utc_clock(input.spec.start),"endExclusive":true,
         }))});
     let data = metrics::Data::new(&input, &trades, simulation)?;
     let generated_at = || json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));

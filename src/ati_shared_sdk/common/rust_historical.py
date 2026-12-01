@@ -239,6 +239,13 @@ def _epoch(clock: datetime) -> int:
     return int(clock.timestamp())
 
 
+def _window_epoch(clock: datetime, *, lower_bound: bool) -> int:
+    # Replay events use integral seconds. Project a closed interval without
+    # admitting a whole-second event outside the original request.
+    whole = _epoch(clock.replace(microsecond=0))
+    return whole + int(lower_bound and clock.microsecond != 0)
+
+
 @lru_cache(maxsize=4096)
 def _ny_offset_at_hour(hour: int) -> int:
     # New York changes its offset on whole UTC hours over the supported history.
@@ -576,8 +583,8 @@ def _encode_plan(
         "runId": run_id,
         "workflow": workflow,
         "request": request,
-        "start": _epoch(start),
-        "end": _epoch(end),
+        "start": _window_epoch(start, lower_bound=True),
+        "end": _window_epoch(end, lower_bound=False),
         "requestIdentity": request_identity,
         "reportOnly": report_only,
         "chart": chart,
@@ -588,7 +595,7 @@ def _encode_plan(
             "bytes": len(uploaded_bars), "sha256": hashlib.sha256(uploaded_bars).hexdigest(),
         }
     if execution_start is not None and execution_start != start:
-        payload["executionStart"] = _epoch(execution_start)
+        payload["executionStart"] = _window_epoch(execution_start, lower_bound=True)
     if daily_clock is not None:
         payload["dailyClockOwner"] = {key: daily_clock.receipt[key]
                                       for key in ("dailyClockOwnerRef", "sourceVersionId", "ownerHash")}
