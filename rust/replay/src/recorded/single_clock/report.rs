@@ -365,8 +365,10 @@ impl Plan {
             && request["taskTemplateSnapshot"]["templateHash"] == request["taskTemplateHash"]
             && request["taskTemplateSnapshot"]["riskSpec"].is_object()
             && execution["entryCapacitySpec"].is_null();
+        let valid_symbols = request["symbols"] == json!([symbol]) || prepared && request["symbols"].as_array()
+            .is_some_and(|symbols| symbols.iter().all(|value| value.as_str().is_some_and(|s| !s.trim().is_empty())));
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
-            || request["symbols"] != json!([symbol]) || !valid_frames
+            || !valid_symbols || !valid_frames
             || !execution["flattenAtEnd"].is_null() && !execution["flattenAtEnd"].is_boolean()
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
             || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw"
@@ -390,7 +392,11 @@ impl Plan {
                 | "sourceExecutionContract" | "sourceExecutionHistoryBinding" | "sourceExecutionFeeOverride" | "sourceScoringContract"
                 | "sourceScoreCalendar" | "sourceSelectionBinding"
             ) && !execution[key].is_null()))
-            || execution["allowPyramiding"] == true
+            || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)
+            // Ordinary historical admission still checks flat or paired entry eligibility.
+            || execution["allowPyramiding"] == true && (simulation
+                || execution["fillModel"]["sameOpenReentry"] == true
+                || !execution["entryCapacitySpec"].is_null())
         {
             return Err(invalid("unsupported single-clock Studio request"));
         }

@@ -1195,8 +1195,11 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let timezone = workflow["executionProfile"]["timezone"].as_str().unwrap_or_default();
     let supported_timezone = if routed.is_some() { timezone.parse::<chrono_tz::Tz>().is_ok() }
         else { timezone == "America/New_York" };
-    if workflow["nodes"].as_array().map(Vec::len) != Some(node_count)
-        || workflow["edges"].as_array().map(Vec::len) != Some(edge_count)
+    let enabled_node_count = workflow["nodes"].as_array().expect("validated workflow nodes")
+        .iter().filter(|node| node["enabled"] != false).count();
+    let enabled_destination_edges = workflow["edges"].as_array().expect("validated workflow edges")
+        .iter().filter(|edge| graph.node(edge["toNodeId"].as_str().expect("validated edge"))["enabled"] != false).count();
+    if enabled_node_count != node_count || enabled_destination_edges != edge_count
         || !graph.incoming(source_node).is_empty()
         || !evaluation_supported || routed.is_some() && (!stateful || feedback)
         || !supported_timezone

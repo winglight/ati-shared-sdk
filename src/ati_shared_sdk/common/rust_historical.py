@@ -593,7 +593,7 @@ def _freeze_instrument_execution(
     from .pricing_defaults import resolve_index_future_point_value, resolve_min_price_increment
 
     symbols = request.get("symbols")
-    if not isinstance(symbols, (list, tuple)) or len(symbols) != 1:
+    if not isinstance(symbols, (list, tuple)) or not symbols:
         return None
     symbol = symbols[0]
     # The recorded MNQ contract keeps its legacy economics for archived plans.

@@ -967,6 +967,9 @@ async def verify(args):
         for kind in args.kind or ("backtest", "simulation"):
             market = PreparedData(redis, columnar=not args.row_transport)
             packet = packet_for(args.fixture, workflow, bars, kind)
+            if args.requested_symbol:
+                symbols = list(dict.fromkeys([primary_symbol, *args.requested_symbol]))
+                packet["request"]["symbols"] = packet["summary"]["symbols"] = symbols
             if kind == "backtest" and args.batch_id:
                 packet["summary"]["batchId"] = args.batch_id
             packet["request"]["timeframes"] = packet["summary"]["timeframes"] = frames
@@ -1195,6 +1198,7 @@ def main():
     parser.add_argument("--initial-cash", type=float, default=100_000)
     parser.add_argument("--scored-bars", type=int, help="Cap the observed bars to keep the complete trace")
     parser.add_argument("--extra-fixture", action="append", default=[], help="Additional independently observed SYMBOL=PATH")
+    parser.add_argument("--requested-symbol", action="append", default=[], help="Additional symbol in the ordinary Studio request")
     parser.add_argument("--check-feature-observations", action="store_true", help="Compare bounded state-machine observations")
     parser.add_argument("--explicit-closure", action="store_true", help="Preserve observed closed intervals in the Redis fixture")
     parser.add_argument("--slippage-ticks", type=float, default=1)
